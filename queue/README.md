@@ -80,7 +80,7 @@ side to expand.
 | `disk` | `disk?` | `None` | (dir to check, alert below this many GB free, urgent below this many GB or None) |
 | `gpu_log` | `bool` | `False` | record GPU use at boot (taskq gpu usage) |
 | `tunnel` | `tunnel` | `()` | file transfer direction between this machine and the store: push (store -> here), pull (here -> store) |
-| `quick_tunnel` | `bool` | `False` | transfer files over a temporary trycloudflare address |
+| `quick_tunnel` | `bool` | `False` | transfer files over the store's temporary tunnel (its quick) instead of its fixed address |
 | `transfer_job` | `str?` | `None` | slurm: srun args for large transfers on a compute node |
 | `env_job` | `str?` | `None` | slurm: srun args for building envs on a compute node; None = use transfer_job |
 | `roles` | `roles` | `()` | hub (hub queue, health check), store (home of results, data dir in data), backup (archive backups go to backup) |
@@ -88,7 +88,7 @@ side to expand.
 | `data` | `str?` | `None` | store: data dir (home of results) |
 | `backup` | `str?` | `None` | backup: where archive backups go (data dir layout) |
 | `transfer` | `pair?` | `None` | store: file service (public address, listen address:port) |
-| `quick` | `pair?` | `None` | store: temporary tunnel (cloudflared image, regex matching temporary addresses) |
+| `quick` | `str?` | `None` | store: metrics address of the standing temporary tunnel to its file service (a cloudflared quick tunnel started with --metrics, such as http://127.0.0.1:20999); executors with quick_tunnel get the address it reports |
 | `ui_proxy` | `strs` | `()` | the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each health round hands them to it); empty = neither |
 | `root` | `str?` | `None` | root (blobs, data, code, queue, state, tmp); executors and the store need it |
 | `scheduler` | `sched?` | `None` | executor type: pueue (resident workers), slurm (submit worker jobs) or one from the executors plugin |
@@ -624,7 +624,10 @@ operations is at the top of `site_ops.py`: for an executor root, `status`, `stat
 #### Transfer
 
 Bulk files between the store and executors go through `sync/tunnel.py`: the store runs a file service at the machine table's store
-`transfer` address (a temporary address with `quick`), and all connections are initiated by the executor. The machine table's `tunnel`
+`transfer` address, and all connections are initiated by the executor. An executor with `quick_tunnel` gets instead the address of
+the store's standing temporary tunnel: a cloudflared quick tunnel to the file service's listen address, run beside the store with
+`--metrics <quick>`; each transfer reads its current address from that metrics server (`/ready`, `/quicktunnel`), since it changes
+when the tunnel restarts, and the health check reports `quick:<store>` while it is not ready. The machine table's `tunnel`
 says which direction this machine uses: `push` (store -> here, the other side downloads; on Slurm it may run on the `transfer_job` node),
 `pull` (here -> store, chunked upload). Transfers on the same machine (such as a store that is also an executor, or an executor with
 `ssh=None`) copy directly, hardlinking blobs, write to `.tunnelpart` and rename. `taskq tunnel rsync` is an rsync stand-in: transfer

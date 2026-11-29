@@ -31,7 +31,7 @@ MACHINES = {
                 manual_groups={"gpu": (1, "0", {"TASK_WAIT_GPU": "600"})},
                 disk=("/data/others/DEMO_DATA", 100, None),
                 transfer=("https://transfer.example.org", "172.18.0.1:18090"),
-                quick=("cloudflare/cloudflared:2026.10.4", r"https://[a-z0-9-]+\.trycloudflare\.com")),
+                quick="http://127.0.0.1:20999"),
     "site-pueue": dict(label="pueue", hostname=r"gpu-host", ssh="fake-pueue-host", scheduler="pueue", root=WS1_ROOT,
                        conda=(FAKE_CONDA, "w0"), envs={"base": ("conda", "w0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
                                                        "alt2": ("venv", FAKE + "/venv/alt2", "base")},

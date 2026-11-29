@@ -25,7 +25,7 @@ MACHINE_FIELDS = {
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
     "gpu_log": ("bool", False, "record GPU use at boot (taskq gpu usage)"),
     "tunnel": ("tunnel", (), "file transfer direction between this machine and the store: push (store -> here), pull (here -> store)"),
-    "quick_tunnel": ("bool", False, "transfer files over a temporary trycloudflare address"),
+    "quick_tunnel": ("bool", False, "transfer files over the store's temporary tunnel (its quick) instead of its fixed address"),
     "transfer_job": ("str?", None, "slurm: srun args for large transfers on a compute node"),
     "env_job": ("str?", None, "slurm: srun args for building envs on a compute node; None = use transfer_job"),
     # roles
@@ -34,7 +34,7 @@ MACHINE_FIELDS = {
     "data": ("str?", None, "store: data dir (home of results)"),
     "backup": ("str?", None, "backup: where archive backups go (data dir layout)"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
-    "quick": ("pair?", None, "store: temporary tunnel (cloudflared image, regex matching temporary addresses)"),
+    "quick": ("str?", None, "store: metrics address of the standing temporary tunnel to its file service (a cloudflared quick tunnel started with --metrics, such as http://127.0.0.1:20999); executors with quick_tunnel get the address it reports"),
     "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each health round hands them to it); empty = neither"),
     # execution
     "root": ("str?", None, "root (blobs, data, code, queue, state, tmp); executors and the store need it"),

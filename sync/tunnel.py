@@ -46,6 +46,8 @@ IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
 EXITING = 3  # seconds our server that is exiting (idle) may still hold bind without answering; "other" only if it lasts
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
 UA = {"User-Agent": "xfer/1"}
+QUICK_HOST, QUICK_READY = "/quicktunnel", "/ready"  # cloudflared metrics server: the quick tunnel's host name; its connection count
+QUICK_WAIT = 120
 STAGE_RE = re.compile(r"\.tunnel_stage_[0-9a-f]{12}$")
 # file server protocol (this file runs on both sides; the other side gets it from the transfer process each run):
 # a session's token travels in TOKEN_HEADER, never in the URL (paths are /<relpath>, only those in the session's list);
@@ -539,7 +541,6 @@ class Session:
         self.url, self.bind = os.environ.get("TUNNEL_URL", url), os.environ.get("TUNNEL_BIND", bind)
         if not url_ok(self.url):
             raise RuntimeError(f"the file server address {self.url} is not https (session tokens and files cross the network; plain http only to this machine)")
-        self.cid = None
         self.dir = srv_dir()
         self.key = server_key(self.dir)
         self.base = os.path.join(self.dir, self.token)
@@ -552,15 +553,14 @@ class Session:
         return ensure_server(self.bind, self.dir, self.key)
 
     def open(self, quick=False):
-        """→ address for the other side. quick: use a temporary address (this machine's quick, an executor's quick_tunnel) instead of this machine's fixed address.
-        The session is asked for through the address only once the server on bind answers as ours."""
+        """→ address for the other side. quick: the standing temporary tunnel's current address (this machine's quick, for an
+        executor with quick_tunnel) instead of this machine's fixed address; read again on each try, since it changes when that
+        tunnel restarts. The session is asked for through the address only once the server on bind answers as ours."""
         quick = quick and "TUNNEL_URL" not in os.environ
         for attempt in range(3 if quick else 1):
             self.ensure()
             if quick:
-                if self.cid:
-                    subprocess.run(["docker", "stop", self.cid], capture_output=True)
-                self.cid, self.url = quick_tunnel(self.bind)
+                self.url = quick_url()
                 if not url_ok(self.url):
                     raise RuntimeError(f"the temporary tunnel address {self.url} is not https; not using it")
             wait = 0.2
@@ -596,8 +596,6 @@ class Session:
                 self.done[a] = c
 
     def close(self):
-        if self.cid:
-            subprocess.run(["docker", "stop", self.cid], capture_output=True)
         for ext in (".json", ".out"):
             try:
                 os.unlink(self.base + ext)
@@ -622,18 +620,34 @@ def here():
     return M.machine(me)
 
 
-def quick_tunnel(bind):
-    image, pat = here()["quick"]
-    cid = subprocess.run(["docker", "run", "-d", "--rm", "--network", "host", image, "tunnel", "--no-autoupdate", "--url", f"http://{bind}"],
-                         capture_output=True, text=True, check=True).stdout.strip()
-    for _ in range(60):
-        r = subprocess.run(["docker", "logs", cid], capture_output=True, text=True)
-        m = re.search(pat, r.stdout + r.stderr)
-        if m:
-            return cid, m.group(0)
-        time.sleep(1)
-    subprocess.run(["docker", "stop", cid], capture_output=True)
-    raise RuntimeError("temporary tunnel gave no address")
+def quick_url(metrics=None, wait=QUICK_WAIT):
+    """The standing temporary tunnel's current public address → https://<host>: read from the metrics server of its cloudflared
+    (metrics: default this machine's quick) once that has a connection to Cloudflare. Not ready within wait seconds, no answer
+    or no host name → RuntimeError."""
+    base = (metrics or here()["quick"]).rstrip("/")
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def get(path):
+        try:
+            with direct.open(base + path, timeout=10) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:  # /ready answers 503 with the same fields until a connection is up
+            return json.loads(e.read() or b"{}")
+    end, why = time.time() + wait, "no answer"
+    while True:
+        try:
+            if not get(QUICK_READY).get("readyConnections"):
+                why = "no connection to Cloudflare yet"
+            else:
+                host = get(QUICK_HOST).get("hostname") or ""
+                if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host):
+                    return f"https://{host}"
+                why = f"no host name ({host!r})"
+        except (OSError, ValueError) as e:
+            why = f"no answer ({e})"
+        if time.time() >= end:
+            raise RuntimeError(f"the temporary tunnel (metrics at {base}) is not ready after {wait} s: {why}")
+        time.sleep(2)
 
 
 def lock_path(host=None):

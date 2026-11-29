@@ -212,6 +212,13 @@ def gather(remote=True):
                 agent_box.server()
             except Exception as e:  # noqa: BLE001
                 s["agents_err"] = str(e)
+    if remote and M.whoami() == st and M.machine(st).get("quick") and any(M.machine(n).get("quick_tunnel") for n in M.MACHINES):
+        sys.path.insert(0, os.path.join(CORE, "sync"))
+        import tunnel
+        try:
+            tunnel.quick_url(M.machine(st)["quick"], wait=0)
+        except RuntimeError as e:
+            s["quick_err"] = str(e)
     return s
 
 
@@ -351,6 +358,9 @@ def check(s):
                 f"(taskq site agent status {name}; start it again: taskq site agent start {name})", data=dict(seen=a))
     if s.get("agents_err"):
         add(alert_id("agent", M.hub()), f"The hub's file server (the agents call it; the hub API and web console are on it) cannot start: {s['agents_err']}")
+    if s.get("quick_err"):
+        add(alert_id("quick", M.store()), f"{L(M.store())}: transfers for {', '.join(L(n) for n in M.MACHINES if M.machine(n).get('quick_tunnel'))} "
+            f"go over its temporary tunnel, which is not ready: {s['quick_err']}", after=30)
     if s.get("front_err"):
         add(alert_id("web", M.hub()), "The front proxy addresses in the machine table (ui_proxy) could not be handed to the hub's file "
             f"server, so the hub API and web console still answer to the ones it had: {s['front_err']}")

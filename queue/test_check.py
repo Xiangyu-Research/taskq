@@ -74,7 +74,7 @@ edit("policy.py", "AUTO = dict(advance=True,", "AUTO = dict(advance=True, ledger
 edit("policy.py", "PAUSE = {\n}", 'PAUSE = {"site-pueue": ("11/8", "broken"), "gone": (None, "x")}\nOFFLINE = {"site-pueue"}')
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
-edit("machines.py", r'r"https://[a-z0-9-]+\.trycloudflare\.com"', 'r"https://[a-z"')
+edit("machines.py", '"http://127.0.0.1:20999"', '"127.0.0.1:20999/quicktunnel"')
 edit("machines.py", 'cap=90, budget=(15, 30)', 'cap=20, budget=(15, 30), workers=[dict(gpu="0")], job_names="nosuch"')
 edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", group="gpu",')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="pueue", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
@@ -99,7 +99,7 @@ ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) 
 ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is set but scheduler is not" in err
    and "root of MACHINES['hub']" not in err)
 ok("venv base not among envs", "nobase" in err)
-ok("quick's second item is not a regex", "MACHINES['hub']: quick's second item is not a regex" in err)
+ok("quick is not an address", "MACHINES['hub']: quick '127.0.0.1:20999/quicktunnel' is not an address" in err)
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
 ok("PLACE: not an executor, not a step or recipe, no executor has such a worker",
    "PLACE['p1'] has ['nosuch'], not executors" in err and "PLACE['nostep'] is not any step" in err

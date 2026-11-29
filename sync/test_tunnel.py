@@ -572,5 +572,79 @@ try:
 finally:
     tunnel.os.link, tunnel.shutil.copy2 = real_link, real_copy
 
+# the standing temporary tunnel: its address is read from cloudflared's metrics server (here a stand-in on 127.0.0.1)
+import http.server  # noqa: E402
+import threading  # noqa: E402
+
+QS = dict(ready=0, host="", up=True)
+
+
+class Metrics(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not QS["up"]:
+            self.send_response(500)
+            self.end_headers()
+            return
+        body, code = {"/ready": (dict(status=200 if QS["ready"] else 503, readyConnections=QS["ready"], connectorId="x"), 200 if QS["ready"] else 503),
+                      "/quicktunnel": (dict(hostname=QS["host"]), 200)}.get(self.path, ({}, 404))
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def log_message(self, *a):
+        pass
+
+
+ms = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Metrics)
+threading.Thread(target=ms.serve_forever, daemon=True).start()
+MURL = f"http://127.0.0.1:{ms.server_address[1]}"
+os.environ["http_proxy"] = os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+
+
+def quick(wait=0):
+    try:
+        return tunnel.quick_url(MURL, wait=wait)
+    except RuntimeError as e:
+        return f"error: {e}"
+
+
+QS.update(ready=4, host="abc-def.trycloudflare.com")
+ok("quick_url: https and the host name from /quicktunnel once /ready counts a connection; no proxy for the metrics server",
+   quick() == "https://abc-def.trycloudflare.com")
+QS.update(ready=0)
+t0 = time.time()
+r = quick(wait=3)
+ok(f"quick_url: no connection yet → waits, then says so ({r})", r.startswith("error:") and "no connection to Cloudflare yet" in r and time.time() - t0 >= 2)
+QS.update(ready=4, host="")
+ok("quick_url: no host name → error", "no host name" in quick())
+QS.update(host="evil.com/x")
+ok("quick_url: a host name with more than a name in it → error", "no host name" in quick())
+QS.update(up=False)
+ok("quick_url: metrics server errors → error, not ready", "not ready" in quick())
+ms.shutdown()
+ms.server_close()
+ok("quick_url: nothing listening → error naming the metrics address", MURL in quick())
+for k in ("http_proxy", "HTTP_PROXY"):
+    os.environ.pop(k, None)
+QS.update(up=True, ready=1, host="q.trycloudflare.com")
+tries = []
+real_quick, real_url = tunnel.quick_url, os.environ.pop("TUNNEL_URL")
+tunnel.quick_url = lambda *a, **k: tries.append(1) or ENV["TUNNEL_URL"]
+try:
+    sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srvq"))
+    got = sv.open(quick=True)
+    sv.close()
+    ok("Session.open(quick=True): the address quick_url reports, read for this try, and the server answers through it", got == ENV["TUNNEL_URL"] and len(tries) == 1)
+    tunnel.quick_url = lambda *a, **k: "http://example.com"
+    sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srvq"))
+    try:
+        sv.open(quick=True)
+        ok("Session.open(quick=True): an address that is not https is refused", False)
+    except RuntimeError as e:
+        ok("Session.open(quick=True): an address that is not https is refused", "not https" in str(e))
+    sv.close()
+finally:
+    tunnel.quick_url, os.environ["TUNNEL_URL"] = real_quick, real_url
+
 print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)
