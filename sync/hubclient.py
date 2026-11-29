@@ -433,7 +433,10 @@ def forward(words, rest, root):
         if login is None:
             raise Failed("this machine is not signed in to a hub (taskq login <url>)")
         hub = Hub(login)
-        body = json.dumps(request(words, rest, root), ensure_ascii=False, separators=(",", ":")).encode()
+        req = request(words, rest, root)
+        if root and req["project"] is None:
+            say(words, f"{root} is not a git checkout with an origin and a commit: the hub runs it in its own project")
+        body = json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode()
         try:
             o = hub.run(P.API_RUNS, body, START_TIMEOUT)
         except Refused as e:

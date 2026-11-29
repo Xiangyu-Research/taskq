@@ -483,6 +483,8 @@ def forward(cmd, argv, here, root):
             return None
     except KeyError:
         return None
+    if not os.path.lexists(os.path.expanduser(os.environ.get("TASKQ_LOGIN") or proto.LOGIN)):
+        return None
     hc = load("hubclient")
     if hc is None or not hc.signed_in():
         return None
