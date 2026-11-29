@@ -295,15 +295,20 @@ class DiskError(Exception):
     """The data dir cannot be read (disk not mounted, store unreachable): done and log age cannot be judged, so no claiming or assigning."""
 
 
-def facts(tasks):
+def facts(tasks, full=None):
     """Results and logs in the data dir for these tasks (spec.facts) -> {task name: ...}; tasks with a bad spec are left out.
+    full: the keys that get every fact, the others only what state() reads (spec.facts lean); None: every key.
     An executor queue, or the hub when it is the store, uses the local data dir (cfg.data_dir); the hub queue with the store elsewhere uses the store (site_ops facts, same function). Unreadable -> DiskError."""
     items = []
     for t in tasks:
         s = spec_of(t)
-        if s is not None:
+        if s is None:
+            continue
+        if full is None or t["key"] in full:
             ci = claim_info(t["key"]) or {}
             items.append(dict(spec=s, since=t.get("added"), tags=[ci.get("log") or ci.get("worker")]))
+        else:
+            items.append(dict(spec=s, since=t.get("added"), tags=[], lean=True))
     root, at = cfg.data_dir(), time.time()
     try:
         if root:
@@ -1224,10 +1229,12 @@ def cmd_show(a):
 
 
 # ---------------- status ----------------
-def local_status():
-    """Queue and each task's state (taskq status --json). Unreadable data dir -> DiskError."""
+def local_status(full=None):
+    """Queue and each task's state (taskq status --json). full: the keys that get every field (proto.STATUS_FIELDS); the others get
+    their task line with spec, state, note, worker, host, since, assigned and beat, for which the data dir is read only for done
+    markers and, when not done, the training log (the hub API); None: every key. Unreadable data dir -> DiskError."""
     tasks = read_tasks()
-    F = facts(tasks)
+    F = facts(tasks, full)
     out = []
     tails = ST().names("failtail")
     for t in tasks:
@@ -1235,6 +1242,10 @@ def local_status():
         st, note = state(t, f) if f else ("bad", t.get("bad", ""))
         s = spec_of(t)
         ci = claim_info(t["key"]) or {}
+        if full is not None and t["key"] not in full:
+            out.append(dict(t, spec=s, state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
+                            assigned=ci.get("assigned"), beat=ci.get("beat")))
+            continue
         sk, at = skip_state(t["key"])
         out.append(dict(t, spec=s, state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                         assigned=ci.get("assigned"), input_since=(input_info(t["key"]) or (None,))[0],

@@ -169,6 +169,16 @@ g = W.gather(K[0])
 ok("taskq hub get task key=<key>: the task row, the object of taskq why --json and the page taskq why prints",
    rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "not_sent" and o["why"] == json.loads(json.dumps(g))
    and o["page"] == W.show(g), (rc, err))
+reads, real_ls = [], taskq.local_status
+taskq.local_status = lambda full=None: (reads.append(full), real_ls(full))[1]
+try:
+    rc1 = hub("task", f"key={K[0]}")[0]
+    rc2 = hub("tasks")[0]
+    rc3 = hub("summary")[0]
+finally:
+    taskq.local_status = real_ls
+ok("the hub queue is read once per document, every field only for the task document's key",
+   (rc1, rc2, rc3) == (0, 0, 0) and reads == [(K[0],), (), ()], reads)
 ok("the task document carries the same legends as summary and tasks (hub, labels, words)",
    all(o[k] == json.loads(hub("tasks")[1])[k] for k in ("hub", "labels", "words")))
 rc, out, err = hub("index")

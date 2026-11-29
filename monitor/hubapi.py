@@ -121,10 +121,10 @@ def task(now, key, d=None):
     import summary as SU
     import taskstate as TS
     import why
-    o = why.gather(key)
+    d = SU.read_local(now, (key,)) if d is None else d
+    o = why.gather(key, (d["queue"] or {}).get("tasks"))
     if o is None:
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
-    d = SU.read_local(now) if d is None else d
     t = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now).get(key)
     return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=why.show(o)))
 

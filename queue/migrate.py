@@ -97,7 +97,7 @@ def _status(taskq, store, F, t0):
     """taskq.local_status() as read from store (None: the queue dir), with the task files read once (F) and time fixed at t0,
     normalized for comparing: tasks by key, every task field present."""
     real_facts, real_time = taskq.facts, taskq.time
-    taskq.facts = lambda ts: F.setdefault("f", real_facts(ts))
+    taskq.facts = lambda ts, full=None: F.setdefault("f", real_facts(ts, full))
     taskq.time = _Frozen(t0)
     try:
         taskq.use_db(store)

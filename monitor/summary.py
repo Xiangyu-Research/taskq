@@ -41,12 +41,12 @@ def when(ts, now):
 
 
 # ---------------- reading ----------------
-def read_local(now):
+def read_local(now, full=()):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, notices, changes, failed, stored);
-    notices: {name: dict(text, since, at)} of the due ones."""
+    notices: {name: dict(text, since, at)} of the due ones; queue: taskq.local_status(full), every field only for the keys in full."""
     import taskq
     try:
-        queue = taskq.local_status()
+        queue = taskq.local_status(full)
     except taskq.DiskError:
         queue = None
     relay = HS.sites()

@@ -938,6 +938,47 @@ try:
           and [k for k, f in F_m.items() if f["ran"]] == [f"r/m{i}" for i in range(0, 40, 2)]
           and all((f["tag_age"]["W"] is not None) == f["ran"] for f in F_m.values())
           and all(taskq.S.ran(DATA, k) == f["ran"] for k, f in F_m.items()))
+    specs = [dict(taskq.spec_of(t), log="train.log") for t in many[:6]]
+    for s in specs[:2]:
+        os.makedirs(os.path.join(DATA, s["out"]), exist_ok=True)
+        open(os.path.join(DATA, s["out"], "train.log"), "w").close()
+    open(os.path.join(DATA, specs[0]["out"], ".done"), "w").close()
+    k0, k1 = specs[0]["key"], specs[1]["key"]
+    real_da, seen_da, seen_ld = taskq.S.dir_age, [], []
+    taskq.S.os.listdir = lambda d=".": (seen_ld.append(os.path.normpath(d)), real_ld(d))[1]
+    taskq.S.dir_age = lambda d: (seen_da.append(d), real_da(d))[1]
+    try:
+        F_l = taskq.S.facts([dict(spec=s, since=None, tags=["W"], lean=True) for s in specs], DATA)
+        lean_ld, lean_da = seen_ld.count(os.path.normpath(logs_d)), len(seen_da)
+        F_f = taskq.S.facts([dict(spec=s, since=None, tags=["W"]) for s in specs], DATA)
+    finally:
+        taskq.S.os.listdir, taskq.S.dir_age = real_ld, real_da
+    check("facts lean: only done, at and (when not done) log_age, as the full facts have them; no output dir or part log dir is listed",
+          all(set(f) == {"done", "log_age", "at"} for f in F_l.values())
+          and [f["done"] for f in F_l.values()] == [f["done"] for f in F_f.values()] == [True] + [False] * 5
+          and F_l[k0]["log_age"] is None and F_f[k0]["log_age"] is not None
+          and abs(F_l[k1]["log_age"] - F_f[k1]["log_age"]) < 60 and all(F_l[s["key"]]["log_age"] is None for s in specs[2:])
+          and (lean_ld, lean_da) == (0, 0) and len(seen_da) == len(specs))
+    os.environ["TASKQ_DATA"] = DATA
+    taskq.write_tasks(many[:6])
+    seen_da.clear()
+    taskq.S.dir_age = lambda d: (seen_da.append(d), real_da(d))[1]
+    try:
+        st_full = taskq.local_status()
+        n_full = len(seen_da)
+        st_lean = taskq.local_status(full={many[1]["key"]})
+    finally:
+        taskq.S.dir_age = real_da
+        del os.environ["TASKQ_DATA"]
+    lean_fields = {"spec", "state", "note", "worker", "host", "since", "assigned", "beat"}
+    rows_f, rows_l = st_full["tasks"], st_lean["tasks"]
+    check("local_status(full): every task with the state and note of local_status(), the keys in full with every field, the others "
+          "with the task line, spec, state, note and claim; output dirs are listed only for the keys in full",
+          [r["key"] for r in rows_f] == [r["key"] for r in rows_l] == [t["key"] for t in many[:6]]
+          and [(r["state"], r["note"]) for r in rows_f] == [(r["state"], r["note"]) for r in rows_l] and rows_f[0]["state"] == "done"
+          and all(set(r) == set(taskq.read_tasks()[0]) | lean_fields for r in rows_l[:1] + rows_l[2:])
+          and set(rows_l[1]) == set(rows_f[1]) and all(rows_l[1][k] == v for k, v in rows_f[1].items() if k != "log_age") and {k: v for k, v in st_full.items() if k != "tasks"} == {k: v for k, v in st_lean.items() if k != "tasks"}
+          and n_full == 6 and len(seen_da) - n_full == 1)
     held_at_facts = []
     real_facts = taskq.facts
     taskq.facts = lambda ts: (held_at_facts.append(taskq.Lock.held), real_facts(ts))[1]

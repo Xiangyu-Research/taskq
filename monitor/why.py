@@ -34,8 +34,9 @@ def hm(t):
     return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "?"
 
 
-def gather(key):
-    """-> dict with every part taskq why shows, or None when the key is unknown (neither in the hub queue nor the experiment table)."""
+def gather(key, q=None):
+    """-> dict with every part taskq why shows, or None when the key is unknown (neither in the hub queue nor the experiment table).
+    q: the hub queue's tasks when already read (taskq.local_status, with every field for key)."""
     import events
     import hubstate as HS
     import intents as I
@@ -45,7 +46,7 @@ def gather(key):
     import switches
     import taskq
     import taskstate as TS
-    q = taskq.local_status().get("tasks") or []
+    q = taskq.local_status((key,)).get("tasks") or [] if q is None else q
     x = next((t for t in q if t["key"] == key), None)
     db = NT.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now()).get(key)

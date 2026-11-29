@@ -501,16 +501,22 @@ def ran(root, key, since=None, names=None):
 
 
 def facts(items, root):
-    """[dict(spec, since, tags)] -> {task key: dict(done, log_age, out_age, resumable, ran, tag_age={tag: seconds}, at)}: each task's
+    """[dict(spec, since, tags, lean)] -> {task key: dict(done, log_age, out_age, resumable, ran, tag_age={tag: seconds}, at)}: each task's
     results and logs in data dir root (since: the task's added, older part logs do not count; tags: job names in the claim; at: the
-    time just before measuring, so at - log_age is never later than the log's mtime). An executor computes its own queue; the hub
-    computes the hub queue on the store (site_ops facts). root unreadable or done cannot be judged -> OSError (not treated as not
-    done). The part log dir is listed once for all tasks."""
+    time just before measuring, so at - log_age is never later than the log's mtime). lean: only done, at and, when not done,
+    log_age (what a queue state needs). An executor computes its own queue; the hub computes the hub queue on the store (site_ops
+    facts). root unreadable or done cannot be judged -> OSError (not treated as not done). The part log dir is listed once for all
+    tasks."""
     os.listdir(root)
-    at, names = time.time(), part_logs(root)
+    at = time.time()
+    names = part_logs(root) if any(not it.get("lean") for it in items) else []
     out = {}
     for it in items:
         s = it["spec"]
+        if it.get("lean"):
+            done = is_done(s, root)
+            out[s["key"]] = dict(done=done, log_age=None if done else log_age(s, root), at=at)
+            continue
         fd = out_dir(s, root)
         try:
             res = bool(s.get("resume")) and resumable(s, fd)
