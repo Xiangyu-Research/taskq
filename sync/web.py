@@ -253,6 +253,12 @@ class Gateway:
         return True
 
     def handle(self, h, method):
+        try:
+            self.answer(h, method)
+        except (BrokenPipeError, ConnectionResetError):  # the caller stopped waiting, e.g. for a slow document
+            h.close_connection = True
+
+    def answer(self, h, method):
         path, _, query = h.path.partition("?")
         m = self.mount(path)
         bare, rest = path == m.prefix.rstrip("/"), path[len(m.prefix):]
