@@ -119,9 +119,14 @@ def code():
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def argv():
+    """This process's command line, to start it again (bin/taskq replaces sys.argv while a command runs)."""
+    return [sys.executable, *sys.orig_argv[1:]]
+
+
 def loads():
     """The scheduler code on disk now loads this command → True."""
-    r = subprocess.run([sys.executable, sys.argv[0], *sys.argv[1:], "--help"], capture_output=True, timeout=120)
+    r = subprocess.run([*argv(), "--help"], capture_output=True, timeout=120)
     return r.returncode == 0
 
 
@@ -229,7 +234,7 @@ def locked(me, fd):
                 if loads():
                     log(f"scheduler code changed ({fp[:12]} -> {new[:12]}): starting again in place")
                     sys.stdout.flush()
-                    os.execv(sys.executable, [sys.executable, *sys.argv])
+                    os.execv(sys.executable, argv())
                 log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
                 fp = new
             time.sleep(STEP - time.time() % STEP + 1)

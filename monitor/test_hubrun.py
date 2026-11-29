@@ -162,14 +162,17 @@ def fake_execv(exe, argv):
 HR.loads, HR.os.execv, HR.time.sleep, shut[:] = (lambda: True), fake_execv, stop_after(5), []
 codes[:] = ["a", "b"]
 setups_rc, after_setup = [0], [(300, 1)]
+was_argv, sys.argv = sys.argv, ["taskq hub run"]
 try:
     rc, out, _ = quiet(HR.main, [])
 finally:
+    sys.argv = was_argv
     HR.os.execv, HR.time.sleep, HR.subprocess.run = real_execv, real_sleep, real_run
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-ok("code that changed and loads: this command again in place (the same interpreter and arguments); the lock is free after",
-   rc == 0 and execs == [[sys.executable, *sys.argv]] and "starting again in place" in out, (rc, execs, out))
+ok("code that changed and loads: this process's command line again in place (the same interpreter and arguments, although "
+   "bin/taskq replaced sys.argv while it ran)", rc == 0 and execs == [[sys.executable, *sys.orig_argv[1:]]]
+   and "starting again in place" in out, (rc, execs, out))
 
 print(f"\n{fails} failures" if fails else "\nAll passed")
 sys.exit(1 if fails else 0)
