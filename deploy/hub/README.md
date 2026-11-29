@@ -6,7 +6,7 @@ machine table's `transfer` bind (the hub API, the web console, agents' mailboxes
 standing temporary tunnel to that file server, for executors with `quick_tunnel`.
 
 The image holds the system, pueue and the start script only. The scheduler code is cloned into the home volume at the first start
-(`TASKQ_ORIGIN`) and kept current by `taskq self update`; `taskq hub run` starts itself again in place when it changes. The project
+(`HUB_TASKQ_ORIGIN`) and kept current by `taskq self update`; `taskq hub run` starts itself again in place when it changes. The project
 clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 
 ## Install

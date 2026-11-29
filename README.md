@@ -293,6 +293,7 @@ and `bin/taskq` mean the full suite):
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
 | `monitor/hubact.py` | `test_hubact.py`, `test_web.py`, `test_hubclient.py` |
+| `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py` |
 | `monitor/gpu_usage.py`, `monitor/gpu_log.sh` | `test_gpu_usage.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |

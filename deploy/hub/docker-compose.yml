@@ -16,8 +16,8 @@ services:
     environment:
       TZ: ${HUB_TZ:-UTC}
       TASKQ_PROJECT: ${HUB_PROJECT:?set HUB_PROJECT in .env}
-      TASKQ_PROJECT_ORIGIN: ${HUB_PROJECT_ORIGIN:-}
-      TASKQ_ORIGIN: ${HUB_TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}
+      HUB_PROJECT_ORIGIN: ${HUB_PROJECT_ORIGIN:-}
+      TASKQ_ORIGIN: ${HUB_TASKQ_ORIGIN:-}
     volumes:
       - ./home:/home/${HUB_USER}
       - ${HUB_SSH_DIR:?set HUB_SSH_DIR in .env}:/home/${HUB_USER}/.ssh:ro

@@ -17,7 +17,7 @@ WORDS = re.compile(r"nnunet|nnU-?Net|BRAIN_TUMOR|\bfold|RQ[0-9]|Dataset[0-9]|tra
                    r"|\brunlog\b|\.run\.json|__<?\{?plans\}?>?__", re.I)
 
 FIXTURE = "queue/testdata"
-ALLOW = {"install.sh": "Xiangyu-Research/taskq", "README.md": "Xiangyu-Research/taskq"}  # the core's own repo URL
+ALLOW = {"install.sh": "Xiangyu-Research/taskq", "README.md": "Xiangyu-Research/taskq", "deploy/hub/entry.sh": "Xiangyu-Research/taskq"}  # the core's own repo URL
 
 bad = []
 for f in CLEAN:

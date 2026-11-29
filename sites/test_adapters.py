@@ -131,12 +131,17 @@ def setup():
     c = clock("hub")
     assert c[0][0] == "@reboot" and "--gpu-log" not in c[0][1] and c[1:] == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"]
                                                                             for t, sub in cfg.outputs("cron")], c
+    assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
+    ok("site setup (hub without an agent, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] "
+       "go into its clock (run by taskq hub run); crontab loses the lines earlier versions wrote (boot, the hub entry) and the agent's "
+       "lines, keeps others")
+
+    r, _, cron = run("site-pueue", crontab="MAILTO=x\n")
     lines = cron.splitlines()
-    assert lines[:2] == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and len(lines) == 3, lines
-    assert lines[2].startswith("* * * * * ") and f"{ag} ensure hub" in lines[2] and lines[2].endswith("# taskq-agent hub"), lines
-    ok("site setup (hub, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] go into the agent "
-       "clock; crontab loses the lines earlier versions wrote (boot, the hub entry, the agent's two lines) and keeps others, plus the "
-       "agent's one line every minute")
+    assert r.returncode == 0 and lines[0] == "MAILTO=x" and len(lines) == 2 and lines[1].startswith("* * * * * ") \
+        and f"{ag} ensure site-pueue" in lines[1] and lines[1].endswith("# taskq-agent site-pueue"), (r.stderr, lines)
+    ok("site setup (an executor with the agent installed, without agent in the table): crontab gets the agent's one line every minute, "
+       "which runs its clock")
 
     r, log, cron = run("hub", "site-pueue")
     assert r.returncode == 0, r.stdout + r.stderr

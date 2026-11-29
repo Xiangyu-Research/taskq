@@ -946,7 +946,7 @@ API_COMMANDS = {
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
 API_HERE = ("exp", "tunnel", "worker", "spec", "check", "gpu usage", "pad room", "pueue-add", "path", "machines", "self update",
-            "self version", "self test", "who", "dag", "login", "logout", "boot", "env lock")
+            "self version", "self test", "who", "dag", "login", "logout", "boot", "env lock", "hub run")
 API_BARE = ("site setup",)
 
 

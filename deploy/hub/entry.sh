@@ -10,9 +10,9 @@ case ${1:-run} in
         fi
         bash "$T/install.sh"
         if [[ ! -d $TASKQ_PROJECT/.git ]]; then
-            : "${TASKQ_PROJECT_ORIGIN:?set TASKQ_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
+            : "${HUB_PROJECT_ORIGIN:?set HUB_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
             mkdir -p "$(dirname "$TASKQ_PROJECT")"
-            git clone -q --recurse-submodules "$TASKQ_PROJECT_ORIGIN" "$TASKQ_PROJECT"
+            git clone -q --recurse-submodules "$HUB_PROJECT_ORIGIN" "$TASKQ_PROJECT"
         fi
         exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run ;;
     check)
