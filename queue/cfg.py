@@ -8,6 +8,7 @@ an executor: that machine's root). See "Switches and config" in queue/README.md.
     cfg.py data                      this process's data dir (data_dir; empty when absent)
     cfg.py log <name>                where the log file <name>.log goes (~ expanded)
     cfg.py boot-log                  where this machine's @reboot output goes (boot_log)
+    cfg.py cron [machine]            OUTPUTS["cron"] entries that run on that machine (default the hub): "time<TAB>subcommand" per line
     cfg.py gpu-log-dir               this machine's GPU usage records dir (gpu_log_dir)
 
 Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below (KINDS) are taken for each kind; other names
@@ -252,6 +253,13 @@ def machine_state(*parts):
     return state(*parts)
 
 
+def cron(machine=None):
+    """OUTPUTS["cron"] entries that run on machine (default: the hub) → [(time, subcommand)]. An entry names its machine third, or
+    runs on the hub."""
+    hub = mtab().hub()
+    return [(e[0], e[1]) for e in outputs("cron") if (e[2] if len(e) > 2 else hub) == (machine or hub)]
+
+
 def boot_log():
     """This machine's @reboot output (setup.sh's agent clock entry; the health check reads its last line): OUTPUTS["logs"] dir >
     logs/ in this machine's own state dir (machine_state)."""
@@ -361,6 +369,9 @@ if __name__ == "__main__":
         print(log(a[1]))
     elif a == ["boot-log"]:
         print(boot_log())
+    elif a[:1] == ["cron"] and len(a) <= 2:
+        for t, sub in cron(*a[1:]):
+            print(f"{t}\t{sub}")
     elif a == ["gpu-log-dir"]:
         print(gpu_log_dir())
     elif a[:1] == ["get"] and len(a) == 2:

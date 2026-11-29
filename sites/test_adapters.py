@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -81,7 +82,7 @@ def setup():
             f.write(text)
         os.chmod(path, 0o755)
 
-    def run(me, *args, crontab=None):
+    def run(me, *args, crontab=None, config=None):
         for x in ("pueue.log", "crontab.txt", "ssh.argv"):
             if os.path.exists(os.path.join(home, x)):
                 os.remove(os.path.join(home, x))
@@ -92,7 +93,7 @@ def setup():
             json.dump({"default": {}, "gpu1": {}, "other": {}}, f)  # gpu1 exists already; other was made by hand
         env = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_MACHINE=me, TASKQ_REPO=CORE,
                    TASKQ_STATE=os.path.join(home, "state"),  # the boot log goes here, not under the table's root (not writable on a test machine)
-                   SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE)
+                   SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, **({"TASKQ_CONFIG": config} if config else {}))
         r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=env, capture_output=True, text=True, timeout=120)
         log = open(os.path.join(home, "pueue.log")).read().splitlines() if os.path.exists(os.path.join(home, "pueue.log")) else []
         cron = open(os.path.join(home, "crontab.txt")).read() if os.path.exists(os.path.join(home, "crontab.txt")) else ""
@@ -144,6 +145,24 @@ def setup():
         and f"SETUP_GROUPS='gpu1:1 gpu0:1 cpu:1 {proto.IO_GROUP}:0 '" in a[1] and f"{M.code('site-pueue')}/{QR}/setup.sh" in a[1], a
     assert [x for x in log if x.startswith("parallel ")][-1] == f"parallel -g {proto.IO_GROUP} 0" and not any("remove" in x for x in log), log
     ok("site setup <name>: ssh over and run setup.sh from that bundle with TASKQ_MACHINE and the groups the hub computed; groups are not removed there either")
+
+    cc = os.path.join(home, "config2")
+    shutil.copytree(fixture.CONFIG, cc)
+    with open(os.path.join(cc, "machines.py")) as f:
+        mt = f.read().replace('scheduler="pueue", root=WS1_ROOT,', 'scheduler="pueue", root=WS1_ROOT, repo="~/auto/demo",', 1)
+    with open(os.path.join(cc, "machines.py"), "w") as f:
+        f.write(mt)
+    with open(os.path.join(cc, "policy.py")) as f:
+        pt = re.sub(r"\n    cron=\((.*)\),\n", r'\n    cron=(\1, ("0 * * * *", "reg", "site-pueue")),\n', f.read(), count=1)
+    with open(os.path.join(cc, "policy.py"), "w") as f:
+        f.write(pt)
+    r, _, _ = run("site-pueue", config=cc)
+    assert r.returncode == 0, r.stdout + r.stderr
+    c = clock("site-pueue")
+    assert c[0][0] == "@reboot" and c[1:] == [["0 * * * *", f"bash {home}/auto/demo/bin/loop.sh reg"]], c
+    r, _, _ = run("hub", config=cc)
+    assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == 1 + len(cfg.outputs("cron")), clock("hub")
+    ok("site setup: an OUTPUTS['cron'] entry naming a machine goes into that machine's clock, calling entry in its repo, and not into the hub's")
 
     r, log, _ = run("site-slurm")
     assert r.returncode == 1 and "has no pueue groups" in r.stderr and not log, (r.returncode, r.stderr, log)

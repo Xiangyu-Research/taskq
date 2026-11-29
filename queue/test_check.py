@@ -71,6 +71,7 @@ def edit(name, old, new, d=cfgdir):
 edit("policy.py", '"p1": ["site-slurm"],', '"p1": ["nosuch"], "nostep": "any", "eval": ["site-slurm2"],')
 edit("policy.py", 'READY = {"site-slurm2": 2', 'READY = {"site-slurm2": -1, "hub": 1')
 edit("policy.py", "AUTO = dict(advance=True,", "AUTO = dict(advance=True, ledger=True, site_pueue=False,")
+edit("policy.py", '("30 8-20/2 * * *", "registry")', '("30 8-20/2 * * *", "registry", "nosuch"), ("0 * * * *", "x", "site-slurm")')
 edit("policy.py", "PAUSE = {\n}", 'PAUSE = {"site-pueue": ("11/8", "broken"), "gone": (None, "x")}\nOFFLINE = {"site-pueue"}')
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
@@ -99,6 +100,9 @@ ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) 
 ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is set but scheduler is not" in err
    and "root of MACHINES['hub']" not in err)
 ok("venv base not among envs", "nobase" in err)
+ok("OUTPUTS cron: an entry on a machine not in the table, or on one without a repo",
+   "OUTPUTS cron entry ('30 8-20/2 * * *', 'registry', 'nosuch') runs on 'nosuch', not a machine" in err
+   and "OUTPUTS cron entry ('0 * * * *', 'x', 'site-slurm') runs on site-slurm, which has no repo" in err)
 ok("quick is not an address", "MACHINES['hub']: quick '127.0.0.1:20999/quicktunnel' is not an address" in err)
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
 ok("PLACE: not an executor, not a step or recipe, no executor has such a worker",

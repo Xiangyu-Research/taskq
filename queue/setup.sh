@@ -10,7 +10,7 @@
 # (written by taskq site agent install, refreshed here when the agent is installed). Lines earlier versions wrote are removed.
 #   every pueue machine: @reboot on_boot.sh (start pueued, put tasks interrupted by the reboot back; add --gpu-log with gpu_log),
 #                        run from the bundle, a repo clone or an installed taskq (taskq boot)
-#   role hub: clone policy.py's OUTPUTS["origin"] into this machine's repo and add OUTPUTS["cron"] entries calling OUTPUTS["entry"]
+#   OUTPUTS["cron"] entries for this machine (cfg.py cron): clone OUTPUTS["origin"] into this machine's repo, each entry calls OUTPUTS["entry"] there
 set -euo pipefail
 CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)  # this scheduler code's root (cfg.py finds the project itself)
 M="python3 $CORE/sites/mtab.py"
@@ -66,14 +66,14 @@ else OB="python3 $CORE/bin/taskq --project $($M get . repo) boot$GL"; fi
 BL=$($C boot-log)
 mkdir -p "$(dirname "$BL")"
 clock+=("@reboot"$'\t'"$OB >> $BL 2>&1")
-roles=" $($M get . roles) " entry=$($C get entry) old_entry=
-if [[ $roles == *" hub "* && -n $entry ]]; then  # run from the hub-only clone (this machine's repo), so only committed code runs
+entry=$($C get entry) mine=$($C cron "$me") old_entry=
+if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone only scripts change, so only committed code runs
     H=$($M get . repo)
     old_entry="$H/$entry"
     [[ -d $H/.git ]] || git clone -q --recurse-submodules "$($C get origin)" "$H"
-    while read -r line; do
-        [[ -n $line ]] && clock+=("${line% *}"$'\t'"bash $H/$entry ${line##* }")
-    done <<< "$($C get cron)"
+    while IFS=$'\t' read -r when sub; do
+        [[ -n $when ]] && clock+=("$when"$'\t'"bash $H/$entry $sub")
+    done <<< "$mine"
 fi
 printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t", 1) for l in sys.stdin if l.strip()]))' \
     | python3 "$CORE/sync/agent.py" clock "$me"

@@ -77,9 +77,9 @@ POLICY_FIELDS = {
 
 OUTPUT_FIELDS = {
     "state": ("str", "~/.local/state/taskq/", "state dir"),
-    "entry": ("str?", None, "main loop entry (relative to the hub's repo)"),
-    "cron": ("cron", (), "((time, subcommand), ...): taskq site setup puts it into the hub's agent clock"),
-    "origin": ("str?", None, "where the hub's repo is cloned from"),
+    "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
+    "cron": ("cron", (), "((time, subcommand[, machine]), ...): taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo"),
+    "origin": ("str?", None, "where the repo of each machine in cron is cloned from"),
     "bundle": ("strs", (), "extra dirs or files carried in the executor bundle"),
     "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards)"),
     "bundle_check": ("str?", None, "check that the bundle compiles, using this machine's env python"),

@@ -4,6 +4,8 @@ env(); cfg.py get / state / log; plugin merging (extend) duplicates. Temp files 
     python3 queue/test_cfg.py
 """
 import os
+import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -232,6 +234,13 @@ ok("cfg.py log: <NAME>_LOG wins", r.stdout == os.path.join(HOME, "x.log") + "\n"
 write(os.path.join(T, "c_cron", "policy.py"), 'OUTPUTS = dict(cron=(("5 * * * *", "a"), ("@daily", "b")), code_dirs=("x", "y"))\n')
 r, r2 = cfg_get(os.path.join(T, "c_cron"), "get", "cron"), cfg_get(os.path.join(T, "c_cron"), "get", "code_dirs")
 ok("cfg.py get: a tuple of tuples one per line, a flat tuple still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
+cc = os.path.join(T, "c_cron2")
+shutil.copytree(fixture.CONFIG, cc)
+write(os.path.join(cc, "policy.py"), re.sub(r"\n    cron=\(.*\),\n", '\n    cron=(("5 * * * *", "a"), ("30 8-20/2 * * *", "b", "site-pueue"), ("@daily", "c", "hub")),\n',
+                                             open(os.path.join(fixture.CONFIG, "policy.py")).read(), count=1))
+r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-pueue"), cfg_get(cc, "cron", "site-slurm")
+ok("cfg.py cron: entries without a machine and those naming the hub run on the hub; one naming a machine runs only there; "
+   "time<TAB>subcommand", r.stdout == "5 * * * *\ta\n@daily\tc\n" and r2.stdout == "30 8-20/2 * * *\tb\n" and r3.stdout == "")
 
 
 # plugin merging

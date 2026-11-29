@@ -171,7 +171,7 @@ TYPES = {  # type name -> (check, how to write it)
     "place": (lambda v: isinstance(v, dict) and all(x == "any" or _tup(x) and x and all(isinstance(n, str) for n in x) for x in v.values()),
               "{step or recipe: [executor, ...] or \"any\"}"),
     "slurm": (lambda v: isinstance(v, dict), "{machine: dict(gpu=..., cpu=...)}"),
-    "cron": (lambda v: _tup(v) and all(_tup(x, 2) and all(isinstance(y, str) for y in x) for x in v), "((time, subcommand), ...)"),
+    "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "((time, subcommand[, machine]), ...)"),
     "outputs": (lambda v: isinstance(v, dict), "a dict (see OUTPUT_FIELDS)"),
 }
 assert {t for tab in (schema.MACHINE_FIELDS, schema.WORKER_FIELDS, schema.POLICY_FIELDS, schema.OUTPUT_FIELDS,
@@ -429,6 +429,12 @@ def check_policy(r):
     out = getattr(P, "OUTPUTS", None)
     if isinstance(out, dict):
         fields(r, g, "policy.py OUTPUTS", out, schema.OUTPUT_FIELDS)
+        for e in out.get("cron") or ():
+            mn = e[2] if _tup(e) and len(e) > 2 else M.hub()
+            if mn not in every:
+                r.bad(g, f"OUTPUTS cron entry {tuple(e)!r} runs on {mn!r}, not a machine")
+            elif out.get("entry") and not M.MACHINES[mn].get("repo"):
+                r.bad(g, f"OUTPUTS cron entry {tuple(e)!r} runs on {mn}, which has no repo to run entry from")
 
 
 # ---------------- plugins ----------------

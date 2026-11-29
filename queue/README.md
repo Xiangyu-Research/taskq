@@ -146,9 +146,9 @@ Each worker of a pueue executor (each entry in `workers`):
 | field | type | default | description |
 |---|---|---|---|
 | `state` | `str` | `'~/.local/state/taskq/'` | state dir |
-| `entry` | `str?` | `None` | main loop entry (relative to the hub's repo) |
-| `cron` | `cron` | `()` | ((time, subcommand), ...): taskq site setup puts it into the hub's agent clock |
-| `origin` | `str?` | `None` | where the hub's repo is cloned from |
+| `entry` | `str?` | `None` | main loop entry (relative to the repo of each machine in cron) |
+| `cron` | `cron` | `()` | ((time, subcommand[, machine]), ...): taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo |
+| `origin` | `str?` | `None` | where the repo of each machine in cron is cloned from |
 | `bundle` | `strs` | `()` | extra dirs or files carried in the executor bundle |
 | `bundle_skip` | `strs` | `()` | left out of the bundle (fnmatch wildcards) |
 | `bundle_check` | `str?` | `None` | check that the bundle compiles, using this machine's env python |
@@ -669,8 +669,8 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   `~/.local/state/taskq/agent-<machine>.log` on that machine.
 - Clock: the agent also runs the machine's timed commands, so crontab holds only the agent's own line. `taskq site setup` writes
   them into `~/.config/taskq/agent-<machine>.clock.json`: on every pueue machine the boot step (`@reboot`: `on_boot.sh` or
-  `taskq boot`, output to the boot log), on the hub also each `OUTPUTS["cron"]` entry calling `OUTPUTS["entry"]` (the health
-  check). Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
+  `taskq boot`, output to the boot log), and each `OUTPUTS["cron"]` entry for that machine (`python3 queue/cfg.py cron <machine>`:
+  an entry names its machine third, by default the hub, as for the health check) calling `OUTPUTS["entry"]` in that machine's repo. Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
   Minutes missed while the agent was down are made up for at most 10 minutes back, each command once; commands run detached and
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 ~/.local/share/taskq/agent.py clock <hub>`, start it again with `taskq site setup`.
