@@ -362,9 +362,11 @@ def uncommitted(root):
     specs = []
     try:
         import cfg
-        specs.append(os.path.relpath(cfg.config_dir(), root))
         g = cfg.outputs("experiments")
-        specs += [f":(glob){x}" for x in ([g] if isinstance(g, str) else g or []) if x]
+        for x, glob in [(cfg.config_dir(), False), *((y, True) for y in ([g] if isinstance(g, str) else g or []) if y)]:
+            rel = os.path.relpath(os.path.join(root, os.path.expanduser(x)), root)
+            if rel != ".." and not rel.startswith(".." + os.sep):
+                specs.append(f":(glob){rel}" if glob else rel)
     except Exception:  # noqa: BLE001  a project whose config cannot be read: the hub says what is wrong with it
         pass
     out = git(root, "status", "--porcelain", "--untracked-files=no", "--", *specs) if specs else None
