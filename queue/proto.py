@@ -878,8 +878,10 @@ API_DONE = ("version", "action", "rc", "out", "err")  # rc: the exit code of tas
 # The hub runs taskq --project <dir> <argv> in a session of its own, for the caller (TASKQ_BY: "device <name>"; TASKQ_RUN: the
 # run), without TASKQ_DRY (bin/taskq sets it for read-only commands there as everywhere), stdin from the request (else none),
 # COLUMNS from cols. dir: the hub's live project (LIVE) for a command whose tree is live or a request without project; else a
-# checkout of that commit, whose origin must be the live project's and which must be on its origin/main. A run's record is
-# kept RUN_KEEP after it ends; a follow-style one is stopped once its device has not read it for RUN_IDLE
+# checkout of that commit, whose origin must be the live project's. A commit not on its origin/main (once fetched) is refused
+# for a command of scope operate or admin (bad_request); a read-only one runs in the live project instead, and its project
+# says so (pushed false). A run's record is kept RUN_KEEP after it ends; a follow-style one is stopped once its device has not
+# read it for RUN_IDLE
 API_RUNS = "runs"  # never a document's or an action's name
 RUN_ID = r"[0-9a-f]{16}"
 # argv: [text] the command words, then their arguments (no global options); stdin: text or null; files: {"<i>": RUN_FILE}, the
@@ -887,9 +889,11 @@ RUN_ID = r"[0-9a-f]{16}"
 # or null; cols: the terminal's width or null
 RUN_START = ("argv", "stdin", "files", "project", "cols")
 RUN_FILE = ("name", "text")  # name: the file's name without dirs; text: its content
-RUN_PROJECT = ("origin", "commit", "behind")  # origin: as project.origin gives it; commit: 40 or 64 hex; behind: commits on origin/main after it
-# argv: as started; by: TASKQ_BY; scope: what it needed; follow: stopped once not read for RUN_IDLE; project: RUN_PROJECT, null for
-# the hub's live project; started, ended: epoch seconds; rc: its exit code (128 + n when signal n ended it; null while it runs,
+# origin: as project.origin gives it; commit: 40 or 64 hex; in an answer also pushed: the commit is on origin/main, and behind:
+# the commits origin/main has after it (null when not pushed: then the hub ran it in its live project)
+RUN_PROJECT = ("origin", "commit", "pushed", "behind")
+# argv: as started; by: TASKQ_BY; scope: what it needed; follow: stopped once not read for RUN_IDLE; project: RUN_PROJECT as the
+# hub took the request's, null for a request without one or a command whose tree is live; started, ended: epoch seconds; rc: its exit code (128 + n when signal n ended it; null while it runs,
 # or lost); state: a key of RUN_STATES; out, err: what it printed from the offsets asked, as text (a character is never cut in
 # two; bytes that are not UTF-8 become U+FFFD); next: {out, err} the byte offsets to ask for next; more: there is more to read
 # from them already (more than RUN_CHUNK was waiting): a caller reads on, also once the run has ended, until more is false

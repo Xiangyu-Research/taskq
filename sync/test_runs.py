@@ -322,7 +322,15 @@ ok("in a checkout: the hub runs its commit, and says how far behind origin/main 
 git(dclone, "pull", "-q", "--rebase")
 c3 = commit(dclone, "notes.txt", "three\n")
 r = dev("status", "--json", cwd=dclone, **DC)
-ok("a commit not pushed: refused, push it first", r.returncode == P.EXIT["api_bad"] and "push it first" in r.stderr, r.stderr)
+ok("a commit not pushed, a read-only command: run in the hub's own project, and a line says so", r.returncode == 0
+   and "not pushed" in r.stderr and "behind" not in r.stderr and not os.path.exists(os.path.join(E, P.RUN_TREES_DIR, c3)), r.stderr)
+o = start("rd", ["status", "--json"], project=dict(origin=project.origin(dclone), commit=c3))
+ok("its state: the commit asked, not pushed", o["project"] == dict(origin=project.origin(dclone), commit=c3, pushed=False, behind=None), o["project"])
+login("op")
+r = dev("nice", "--nice", "7", key, cwd=dclone, **DC)
+ok("a commit not pushed, a command that changes something: refused, push it first", r.returncode == P.EXIT["api_bad"]
+   and "push it first" in r.stderr, r.stderr)
+login("rd")
 git(dclone, "push", "-q", "origin", "main")
 r = dev("status", "--json", cwd=dclone, **DC)
 ok("pushed since the hub last fetched: the hub fetches it", r.returncode == 0 and "behind" not in r.stderr

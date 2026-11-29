@@ -194,16 +194,21 @@ class Runs:
         except (OSError, subprocess.SubprocessError) as e:
             return subprocess.CompletedProcess(args, 1, "", str(e))
 
-    def tree(self, live, origin, commit):
-        """A checkout of commit, which must be on origin/main of the live project's clone -> (the project dir in it, commits of
-        origin/main after it); raises Refused."""
+    def pushed(self, live, commit):
+        """Whether commit is on origin/main of the live project's clone, fetching once when not -> (bool, why it could not fetch
+        or "")."""
         def on_main():
             return self.git(live, "merge-base", "--is-ancestor", commit, "origin/main").returncode == 0
-        if not on_main():
-            r = self.git(live, "fetch", "-q", "origin", timeout=FETCH_WAIT)
-            if not on_main():
-                why = f" (the hub could not fetch it: {(r.stderr.strip().splitlines() or ['?'])[-1][:200]})" if r.returncode else ""
-                raise Refused("bad_request", f"commit {commit[:12]} is not on origin/main of {origin}: push it first{why}")
+        if on_main():
+            return True, ""
+        r = self.git(live, "fetch", "-q", "origin", timeout=FETCH_WAIT)
+        if on_main():
+            return True, ""
+        return False, f" (the hub could not fetch it: {(r.stderr.strip().splitlines() or ['?'])[-1][:200]})" if r.returncode else ""
+
+    def tree(self, live, commit):
+        """A checkout of commit, which is on origin/main of the live project's clone -> (the project dir in it, commits of
+        origin/main after it); raises Refused."""
         n = self.git(live, "rev-list", "--count", f"{commit}..origin/main").stdout.strip()
         top = self.git(live, "rev-parse", "--show-toplevel").stdout.strip() or live
         rel = os.path.relpath(os.path.realpath(live), os.path.realpath(top))
@@ -262,7 +267,7 @@ class Runs:
             if not (isinstance(f, dict) and set(f) == set(P.RUN_FILE) and isinstance(f["name"], str) and isinstance(f["text"], str)
                     and len(f["text"].encode()) <= P.RUN_TEXT):
                 raise Refused("bad_request", f"files[{i}] is {{name, text}}, text of at most {P.RUN_TEXT} bytes")
-        if proj is not None and not (isinstance(proj, dict) and set(proj) <= set(P.RUN_PROJECT) and isinstance(proj.get("origin"), str)
+        if proj is not None and not (isinstance(proj, dict) and set(proj) == set(P.RUN_PROJECT[:2]) and isinstance(proj.get("origin"), str)
                                      and COMMIT_RE.fullmatch(str(proj.get("commit")))):
             raise Refused("bad_request", "project is {origin, commit} (a full commit id), or null")
         if len(self.running()) >= P.RUN_MOST:
@@ -273,8 +278,12 @@ class Runs:
                                          "run it where that project is checked out, or with --here for this machine")
         where, state = live, None
         if proj is not None and c["tree"] == "commit":
-            where, behind = self.tree(live, origin, proj["commit"])
-            state = dict(origin=origin, commit=proj["commit"], behind=behind)
+            ok, why = self.pushed(live, proj["commit"])
+            state = dict(origin=origin, commit=proj["commit"], pushed=ok, behind=None)
+            if ok:
+                where, state["behind"] = self.tree(live, proj["commit"])
+            elif need != "read":
+                raise Refused("bad_request", f"commit {proj['commit'][:12]} is not on origin/main of {origin}: push it first{why}")
         return self.spawn(caller, argv, words, rest, need, P.command_follows(c, rest), state, where, stdin, files, cols)
 
     def spawn(self, caller, argv, words, rest, need, follow, state, where, stdin, files, cols):
@@ -316,7 +325,7 @@ class Runs:
             self.kids[rid] = p
             with open(os.open(os.path.join(rd, "pid"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
                 f.write(f"{p.pid}\n")
-        self.log(f"run {rid} for {by} ({need}): taskq {shlex.join(argv)}"[:500] + (f" at {state['commit'][:12]}" if state else ""))
+        self.log(f"run {rid} for {by} ({need}): taskq {shlex.join(argv)}"[:500] + (f" at {state['commit'][:12]}" if state and state["pushed"] else ""))
         return self.view(rid, meta, 0, 0)
 
     def read(self, caller, rid, query):

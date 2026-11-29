@@ -722,9 +722,10 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   follow-style command (`events -f`, `wait`) not read for 60 seconds is stopped. At most 6 run at once (`busy` otherwise);
   each is kept a day after it ends, in `tunnel_srv/runs/` in the state dir (0700). The project: a request naming a commit
   (typed in a checkout of the hub's project, same origin) runs in a checkout of that commit (`git worktree add --detach` in the
-  live clone, in `tunnel_srv/trees/`; the 4 used last are kept), which must be on origin/main (when it is not, the hub fetches
-  once, then refuses with `push it first`), and its state says how many commits origin/main has after it (`behind`); commands
-  that run the hub itself (scope admin, but `plan`) and requests without a commit run in the live project.
+  live clone, in `tunnel_srv/trees/`; the 4 used last are kept) when it is on origin/main (the hub fetches once when it is not),
+  and its state says how many commits origin/main has after it (`behind`). A commit not on origin/main is refused with `push
+  it first` for a command of scope operate or admin; a read-only one runs in the live project, its state saying so (`pushed`
+  false). Commands that run the hub itself (scope admin, but `plan`) and requests without a commit run in the live project.
 - **Gateway** (`sync/web.py`, on the file service): the same documents under two mounts, `/ui/` for people and `/device/` for
   machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
   `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
@@ -786,8 +787,9 @@ On the signed-in machine (`sync/hubclient.py`):
   the hub), inside a run, or in a project on its own hub. The machine sends the command line, its stdin when the command reads
   it (`note`, `notify` and `notice set` without text, `add --spec-stdin`, `hub do`), the content of each file a file option names
   (`add --file`) and, inside a checkout of the hub's project (found here, or named with `--project` or `TASKQ_PROJECT`), its
-  HEAD, which must be pushed: changes not committed in the config dir or the experiment table are not used, and a line on
-  stderr says so, as another does when the checkout is behind origin/main. It prints what the command prints there as it comes
+  HEAD: changes not committed in the config dir or the experiment table are not used, and a line on stderr says so, as
+  another does when the checkout is behind origin/main, or when its HEAD is not pushed and a read-only command ran in the hub's
+  own project instead (one that changes something is refused until it is pushed). It prints what the command prints there as it comes
   and exits with its exit code there. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting (exit 130). While
   the hub cannot be reached it keeps trying for 2 minutes. A command the key's scope does not cover exits 3, naming the scope
   needed and how to get it. Help (`-h`) is this machine's own.

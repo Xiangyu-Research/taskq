@@ -9,8 +9,9 @@ Signed in, every command of proto.API_COMMANDS typed here runs on the hub instea
 key's scope covers it: this machine sends the command line, its stdin when the command reads it and the content of the files
 its file options name, and prints what the command prints there while it runs, then exits with its exit code there. The
 project: inside a checkout of the hub's project (found here or given with --project), the hub runs that checkout's commit
-(HEAD, which must be pushed; changes not committed here are not used, and a line says so for the config dir and the
-experiment table); elsewhere the hub's own project. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting
+(HEAD; changes not committed here are not used, and a line says so for the config dir and the experiment table; a commit
+not pushed is refused for a command that changes something, while a read-only one runs in the hub's own project, and a line
+says so); elsewhere the hub's own project. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting
 (it may still run there). While the hub cannot be reached it keeps trying for proto.RUN_RETRY seconds.
 
 These read-only forms are answered from the hub's documents instead, drawn as on the hub (monitor/views.py), so they print
@@ -442,6 +443,9 @@ def forward(words, rest, root):
         except Refused as e:
             raise Failed(refused_text(hub, words, e), CODES.get(e.kind, 1)) from None
         p = o.get("project") or {}
+        if p and not p.get("pushed"):
+            say(words, f"commit {p['commit'][:12]} of this checkout is not on origin/main (not pushed): the hub runs it in its own "
+                       "project instead (push it for this commit)")
         if p.get("behind"):
             say(words, f"this checkout is {p['behind']} commit{'s' if p['behind'] > 1 else ''} behind origin/main; the hub runs it as it is here (git pull for the newer one)")
         return follow(hub, words, o)
