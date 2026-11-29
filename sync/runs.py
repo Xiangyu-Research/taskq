@@ -118,8 +118,9 @@ def read_int(p):
 
 
 class Runs:
-    def __init__(self, d, log=None, live=None):
-        """d: the file service's dir; live: the file naming the hub's live project (default proto.LIVE)."""
+    def __init__(self, d, log=None, live=None, changed=None):
+        """d: the file service's dir; live: the file naming the hub's live project (default proto.LIVE); changed: called once a
+        run of scope operate or admin is seen ended (the documents made before no longer serve)."""
         self.d = d
         self.root = os.path.join(d, P.RUN_DIR)
         self.trees = os.path.join(d, P.RUN_TREES_DIR)
@@ -128,6 +129,8 @@ class Runs:
         self.lock = threading.RLock()
         self.tree_lock = threading.Lock()
         self.kids = {}  # id -> Popen of the wrapper this file service started (reaped here)
+        self.changed = changed or (lambda: None)
+        self.settled = set()
         self.pruned = 0.0
 
     # ---- one run on disk ----
@@ -363,6 +366,9 @@ class Runs:
     def view(self, rid, meta, off_out, off_err, texts=True):
         st, rc, ended = self.state(rid)
         final = st not in ALIVE
+        if final and meta.get("scope") != "read" and rid not in self.settled:
+            self.settled.add(rid)
+            self.changed()
         out, n_out, more_out = chunk(os.path.join(self.dir(rid), "out"), off_out, final) if texts else ("", off_out, False)
         err, n_err, more_err = chunk(os.path.join(self.dir(rid), "err"), off_err, final) if texts else ("", off_err, False)
         o = dict(version=P.API_VERSION, id=rid, argv=meta["argv"], by=meta["by"], scope=meta["scope"], follow=meta["follow"],
@@ -446,6 +452,7 @@ class Runs:
                 shutil.rmtree(self.dir(rid), ignore_errors=True)
                 with self.lock:
                     self.kids.pop(rid, None)
+                    self.settled.discard(rid)
         try:
             trees = [os.path.join(self.trees, n) for n in os.listdir(self.trees) if COMMIT_RE.fullmatch(n)]
         except OSError:

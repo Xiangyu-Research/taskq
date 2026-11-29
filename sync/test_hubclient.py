@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for sync/hubclient.py and its routing in bin/taskq: a machine signed in to a hub (taskq login, logout) asks the hub's
 file service (the real one, on 127.0.0.1, making documents with taskq hub get in the fixture project) and prints what the hub
-prints; the actions a key of scope operate has the hub run, and who did what; when it does not ask; what it says when the answer
-cannot be used (stand-in servers). Run on the hub."""
+prints; the four typed actions a key of scope operate has the hub run (as runs: sync/test_runs.py), and who did what; when it
+does not ask; what it says when the answer cannot be used (stand-in servers). Run on the hub."""
 import atexit
 import email.utils
 import getpass
@@ -158,13 +158,17 @@ ok("help for these commands with no project here: what this machine can ask the 
    [(x.stdout[:200], x.stderr) for x in r])
 
 # ---------------- when it does not ask ----------------
-r = [dev(*a) for a in (["status", "--json"], ["problems", "--all"], ["problems", "--json"], ["events"])]
-ok("forms the documents do not hold are this machine's own (here: no project)", all(x.returncode == 2 and "no project found" in x.stderr for x in r),
-   [x.stderr for x in r])
-ok("--here, --project, TASKQ_PROJECT, inside a task: this machine's own",
-   all("no project found" in x.stderr or "not a taskq project" in x.stderr or x.returncode != 0 and "hub" not in x.stdout
-       for x in (dev("status", "--here"), dev("--project", away, "status"), dev("status", TASKQ_PROJECT=away), dev("status", TASKQ_TASK="x/y/0"),
-                 dev("status", TASKQ_ROOT=away))))
+r = [(on_hub(*a), dev(*a)) for a in (["problems", "--all"], ["problems", "--json"], ["events", "-n", "3"])]
+ok("forms the documents do not hold: run by the hub (sync/test_runs.py), the same output and exit code",
+   all(x.returncode == y.returncode == 0 and x.stdout == y.stdout for x, y in r), [(x.stdout[:200], y.stdout[:200], y.stderr) for x, y in r])
+r = [dev("--here", "status"), dev("status", TASKQ_ROOT=away)]
+ok("--here, or inside a task on its executor's queue (TASKQ_ROOT): this machine's own",
+   all(x.returncode == 2 and "no project found" in x.stderr for x in r), [(x.returncode, x.stdout[:200], x.stderr) for x in r])
+r = dev("status", TASKQ_TASK="x/y/0")
+ok("inside a task without TASKQ_ROOT (a task asking for the hub queue): the hub's answer", r.returncode == 0
+   and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], r.stderr)
+r = [dev("--project", away, "status"), dev("status", TASKQ_PROJECT=away)]
+ok("--project or TASKQ_PROJECT naming a dir that is no project: said here", all(x.returncode == 2 and "has no" in x.stderr for x in r), [x.stderr for x in r])
 here = on_hub("status", "--json")
 r = dev("status", cwd=proj, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_STATE=ST)
 ok("in a project on its own hub: the hub's own status, without a word about the login", r.returncode == here.returncode and "asking the hub" not in r.stderr
@@ -192,7 +196,7 @@ ok("a key of scope read: an action refused, exit forbidden, with what to do on t
 opk = keys.add("ops", "operate", "test@here")
 r = dev("login", URL, input=devices.key_text("ops", opk["secret"]) + "\n")
 ok("a key of scope operate: the login says which commands the hub now runs", r.returncode == 0 and "scope operate" in r.stdout
-   and "taskq nice, stop, resume, retry have it run them" in r.stdout, r.stdout)
+   and re.search(r"the hub runs taskq's \d+ hub commands of scope read, operate typed here \(not those of scope admin\)", r.stdout), r.stdout)
 here, there = on_hub("nice", "--nice", "7", "-n", key), dev("nice", "--nice", "7", "-n", key)
 ok("taskq nice -n: what the hub prints, the same exit code; a dry run changes nothing and is not recorded",
    there.returncode == here.returncode == 0 and there.stdout == here.stdout and key in there.stdout and task_of(key)["nice"] == nice0 and ops(t0) == [],
@@ -221,10 +225,10 @@ ok("taskq hub get ops: who changed what, newest first, with its arguments, exit 
    and o[-2]["text"] == "taskq stop --why 'a test from a device' by device ops", o)
 ok("taskq why <key>: the actions among its events", "taskq nice --nice 7 by device ops" in dev("why", key).stdout)
 on_hub("nice", "--nice", str(nice0), key)
-r = [dev(a, "--help", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.API_ACTIONS]
-ok("help for the actions: what this machine can have the hub run, with no answer and no good login needed",
-   [x.returncode for x in r] == [0] * len(P.API_ACTIONS) and all(x.stdout.startswith(f"usage: taskq {a}") and re.search(r"Run\s+by\s+the\s+hub", x.stdout)
-                                                                for x, a in zip(r, P.API_ACTIONS)) and "--dry-run" in r[0].stdout, [x.stdout[:300] for x in r])
+r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-pueue", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.API_ACTIONS]
+ok("help for the actions: this machine's own, in a project (no answer and no good login needed)",
+   [x.returncode for x in r] == [0] * len(P.API_ACTIONS) and all(x.stdout.startswith(f"usage: taskq {a}") for x, a in zip(r, P.API_ACTIONS))
+   and "--dry-run" in r[0].stdout, [(x.stdout[:300], x.stderr) for x in r])
 r = dev("login", URL, input=devices.key_text("mac", mac["secret"]) + "\n")
 keys.remove("ops")
 
@@ -305,18 +309,18 @@ ok("a proxy's own error page in place of the hub's answer: says so, and that the
 for m in ("older", "drop", "proxy"):
     MODE["now"] = m
     said[m] = dev("stop", key, TASKQ_LOGIN=FLOGIN)
-ok("an action refused unsigned with 405: the hub's taskq is older and runs no actions", said["older"].returncode == 1
-   and "runs no actions: its taskq is older than this one" in said["older"].stderr, said["older"].stderr)
-ok("an action whose answer is lost: it may have run all the same, and where to look", said["drop"].returncode == 1
+ok("a run refused unsigned with 405: the hub's taskq is older and runs no commands for other machines", said["older"].returncode == 1
+   and "runs no commands for other machines: its taskq is older than this one" in said["older"].stderr, said["older"].stderr)
+ok("a run whose start is not answered: it may have run all the same, and where to look", said["drop"].returncode == 1
    and "the hub may have run it all the same (taskq hub get ops lists what ran)" in said["drop"].stderr, said["drop"].stderr)
-ok("an action answered by a proxy's error page: it may have run all the same", said["proxy"].returncode == 1
+ok("a start answered by a proxy's error page: it may have run all the same", said["proxy"].returncode == 1
    and "answered HTTP 504 instead" in said["proxy"].stderr and "the hub may have run it all the same" in said["proxy"].stderr, said["proxy"].stderr)
 fake.shutdown()
 fake.server_close()
 r = dev("status", TASKQ_LOGIN=FLOGIN)
 ok("nothing listening: cannot reach the hub, exit 1", r.returncode == 1 and f"taskq status: cannot reach the hub at {FURL}" in r.stderr, r.stderr)
 r = dev("stop", key, TASKQ_LOGIN=FLOGIN)
-ok("an action with nothing listening: not sent, so nothing ran", r.returncode == 1 and f"taskq stop: cannot reach the hub at {FURL}" in r.stderr
+ok("a run with nothing listening: not sent, so nothing ran", r.returncode == 1 and f"taskq stop: cannot reach the hub at {FURL}" in r.stderr
    and "may have run" not in r.stderr, r.stderr)
 os.chmod(FLOGIN, 0o644)
 r = dev("status", TASKQ_LOGIN=FLOGIN)

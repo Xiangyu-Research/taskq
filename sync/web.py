@@ -314,7 +314,7 @@ class Gateway:
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log)
         self.acts = Actions(d, act, log, self.docs.forget)
-        self.runs = runs.Runs(d, log, live)
+        self.runs = runs.Runs(d, log, live, self.docs.forget)
         self.keys = devices.Registry(d)
         self.check = devices.Verifier(self.keys, log)
         self.mounts = (Mount(P.UI_PREFIX, self.person, True, True, False), Mount(P.DEVICE_PREFIX, self.device, False, False, True))

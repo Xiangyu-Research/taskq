@@ -451,8 +451,9 @@ def refused_text(hub, words, e):
     if e.kind == "not_found" and e.text.startswith("no action"):
         return f"the hub at {hub.url} runs no commands for other machines: its taskq is older than this one (taskq self update there)"
     if e.kind == "forbidden":
+        need = re.search(r"needs scope (\w+)", e.text)
         return (f"the hub refused: {e.text}. To let device {hub.name} do that, on the hub: taskq device add {hub.name} --replace --scope "
-                f"<scope>; here: taskq login {hub.url}")
+                f"{need.group(1) if need else '<scope>'}; here: taskq login {hub.url}")
     return f"the hub refused: {e.text} ({e.kind})"
 
 

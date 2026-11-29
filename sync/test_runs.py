@@ -342,9 +342,12 @@ shutil.copytree(dclone, other, symlinks=True)
 git(other, "remote", "set-url", "origin", os.path.join(T, "elsewhere.git"))
 r = dev("status", "--json", cwd=other, **DC)
 ok("a checkout of another origin: refused, says both", r.returncode == P.EXIT["api_bad"] and "the hub's project's is" in r.stderr, r.stderr)
-r = [dev("status", "--json", "--here"), dev("status", "--json", TASKQ_ROOT=away), dev("status", "--json", cwd=dclone, TASKQ_ROOT=away, **DC)]
-ok("--here, or inside a task on an executor's queue (TASKQ_ROOT): this machine's own", all("no project found" in x.stderr or x.returncode != 0 and "{" not in x.stdout
-                                                                                        or "hub" not in x.stderr for x in r), [x.stderr for x in r])
+n = len(os.listdir(os.path.join(E, P.RUN_DIR)))
+r = [dev("--here", "status", "--json"), dev("status", "--json", TASKQ_ROOT=away), dev("--here", "status", "--json", cwd=dclone, **DC),
+     dev("status", "--json", cwd=dclone, TASKQ_ROOT=away, **DC)]
+ok("--here, or inside a task on an executor's queue (TASKQ_ROOT): this machine's own, no run on the hub",
+   len(os.listdir(os.path.join(E, P.RUN_DIR))) == n and all(x.returncode == 2 and "no project found" in x.stderr for x in r[:2])
+   and all("behind" not in x.stderr for x in r[2:]), [(x.returncode, x.stderr) for x in r])
 r = dev("status", "--json", TASKQ_TASK="a/b/0")
 ok("inside a task without TASKQ_ROOT (how a task asks for the hub queue): forwarded", r.returncode == 0 and "{" in r.stdout, r.stderr)
 r = dev("nice", "--help")
