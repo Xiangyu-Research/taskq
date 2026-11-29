@@ -100,6 +100,17 @@ def server(bind):
         return f"not running: {e}"
 
 
+def reap():
+    """Collect children that ended: the file server is started as ours, and after starting again in place no Popen knows it."""
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not pid:
+            return
+
+
 def stop_server(bind):
     import tunnel as T
     try:
@@ -109,6 +120,7 @@ def stop_server(bind):
     if pid:
         os.kill(pid, signal.SIGTERM)
         for _ in range(100):
+            reap()
             if not T.alive(pid):
                 return
             time.sleep(0.1)
@@ -132,6 +144,7 @@ def loads():
 
 def step(me, beat, bind, now):
     """One step at time now (beat: the heartbeat so far, updated)."""
+    reap()
     d = pueued()
     if d is None or beat["setup"] != 0:
         log("taskq site setup" + ("" if d else " (the pueue daemon is not running)"))

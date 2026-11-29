@@ -120,6 +120,12 @@ for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.LA
 os.unlink(HR.paths()[0])
 ok("--check: no hub run here → 1", quiet(HR.main, ["--check"])[0] == 1)
 
+kid = os.posix_spawnp("true", ["true"], dict(os.environ))
+HR.time.sleep(0.5)
+had = open(f"/proc/{kid}/stat").read().rsplit(")", 1)[1].split()[0]
+HR.reap()
+ok("reap: a child that ended and nobody waits for is collected", had == "Z" and not os.path.exists(f"/proc/{kid}"), had)
+
 # ---- 3 ----
 codes, execs, shut = [], [], []
 real_sleep, real_execv, real_run = time.sleep, os.execv, HR.subprocess.run

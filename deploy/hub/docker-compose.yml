@@ -1,0 +1,36 @@
+services:
+  taskq-hub:
+    build:
+      context: .
+      args:
+        TASKQ_USER: ${HUB_USER:?set HUB_USER in .env}
+        TASKQ_UID: ${HUB_UID:-1000}
+        TASKQ_GID: ${HUB_GID:-1000}
+    image: taskq-hub:local
+    container_name: taskq-hub
+    hostname: ${HUB_HOSTNAME:-taskq-hub}
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    stop_grace_period: 90s
+    environment:
+      TZ: ${HUB_TZ:-UTC}
+      TASKQ_PROJECT: ${HUB_PROJECT:?set HUB_PROJECT in .env}
+      TASKQ_PROJECT_ORIGIN: ${HUB_PROJECT_ORIGIN:-}
+      TASKQ_ORIGIN: ${HUB_TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}
+    volumes:
+      - ./home:/home/${HUB_USER}
+      - ${HUB_SSH_DIR:?set HUB_SSH_DIR in .env}:/home/${HUB_USER}/.ssh:ro
+      - ${HUB_DATA:?set HUB_DATA in .env}:${HUB_DATA}
+    security_opt:
+      - no-new-privileges:true
+
+  taskq-quick:
+    image: cloudflare/cloudflared:2026.10.4
+    container_name: taskq-quick
+    profiles: [quick]
+    restart: unless-stopped
+    network_mode: host
+    command: tunnel --no-autoupdate --url http://${HUB_SERVE:?set HUB_SERVE in .env} --metrics ${HUB_QUICK_METRICS:?set HUB_QUICK_METRICS in .env}
+    security_opt:
+      - no-new-privileges:true

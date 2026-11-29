@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+T=${TASKQ_HOME:-$HOME/.local/share/taskq}
+: "${TASKQ_PROJECT:?set TASKQ_PROJECT (.env)}"
+case ${1:-run} in
+    run)
+        if [[ ! -d $T/.git ]]; then
+            mkdir -p "$(dirname "$T")"
+            git clone -q "${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}" "$T"
+        fi
+        bash "$T/install.sh"
+        if [[ ! -d $TASKQ_PROJECT/.git ]]; then
+            : "${TASKQ_PROJECT_ORIGIN:?set TASKQ_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
+            mkdir -p "$(dirname "$TASKQ_PROJECT")"
+            git clone -q --recurse-submodules "$TASKQ_PROJECT_ORIGIN" "$TASKQ_PROJECT"
+        fi
+        exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run ;;
+    check)
+        exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run --check ;;
+    *)
+        exec "$@" ;;
+esac
