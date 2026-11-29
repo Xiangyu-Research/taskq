@@ -155,10 +155,7 @@ def _clear_skips(key, site):
 
 
 def _hub_only(cmd):
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq {cmd} runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
-        return True
-    return False
+    return taskq.off_hub(cmd)
 
 
 # ---------------- commands ----------------

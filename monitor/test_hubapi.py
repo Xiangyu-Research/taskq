@@ -246,7 +246,8 @@ try:
     rc, out, err = hub("summary")
 finally:
     taskq.here = _here
-ok("not on the hub: nothing on stdout, says where it runs, exit 2", rc == 2 and not out and "runs on the hub" in err, err)
+ok("not on the hub: nothing on stdout, says where it runs and how a signed-in machine sends it there, exit 2",
+   rc == 2 and not out and "runs on the hub (" in err and "taskq login <url>" in err, err)
 
 print("All passed" if not fails else f"{fails} failed")
 sys.exit(1 if fails else 0)

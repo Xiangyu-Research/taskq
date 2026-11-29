@@ -64,8 +64,7 @@ def main(argv):
     except SystemExit as e:
         return P.WAIT_EXIT["usage"] if e.code else 0
     import taskq
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq wait: runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
+    if taskq.off_hub("wait"):
         return P.WAIT_EXIT["usage"]
     end, step, last, seen, out = time.time() + a.timeout, a.every, {}, set(), {}
     while True:

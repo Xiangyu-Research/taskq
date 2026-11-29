@@ -196,7 +196,8 @@ class Routing(unittest.TestCase):
         r = taskq("add", "--nice", "1", "--recipe", "toy", "ds=D9", "variant=V", "frag=0",
                   env=dict(ENV, TASKQ_DIR=os.path.join(T, "none"), TASKQ_MACHINE="site-pueue"))
         self.assertEqual(r.returncode, 2)
-        self.assertIn("the hub queue is on", r.stderr)
+        self.assertIn("taskq add: runs on the hub (", r.stderr)
+        self.assertIn("taskq login <url>", r.stderr)
         self.assertEqual(r.stdout, "")
 
     def test_unknown(self):

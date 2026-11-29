@@ -215,8 +215,7 @@ def main(argv):
     p.add_argument("names", nargs="+", metavar="name")
     a = ap.parse_args(argv)
     import taskq
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq device: runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
+    if taskq.off_hub(f"device {a.cmd}"):
         return P.EXIT["no_queue"]
     import tunnel
     try:

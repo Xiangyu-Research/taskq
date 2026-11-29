@@ -116,8 +116,7 @@ def main(argv):
     a = ap.parse_args(argv)
     import switches
     import taskq
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq hub do: runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
+    if taskq.off_hub("hub do"):
         return P.EXIT["no_queue"]
     if sys.stdin.isatty():
         print("taskq hub do: reading the parameters (a JSON object) from stdin; end with Ctrl-D", file=sys.stderr)

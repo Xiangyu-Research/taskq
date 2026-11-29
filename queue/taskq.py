@@ -826,8 +826,10 @@ def cmd_retry(a):
 def _retry_workers(targets):
     """taskq retry worker <machine>/<worker>: its failed pueue worker is started again at the next round, with the automatic
     restarts counted from now."""
-    if here() != queue_host() or not targets:
-        print("taskq retry worker <machine>/<worker> ... runs on the hub", file=sys.stderr)
+    if off_hub("retry"):
+        return 2
+    if not targets:
+        print("usage: taskq retry worker <machine>/<worker> ...", file=sys.stderr)
         return 2
     import events
     M, bad = cfg.mtab(), 0
@@ -1291,6 +1293,18 @@ def here():
     return os.environ.get("TASKQ_MACHINE") or M.whoami()  # TASKQ_MACHINE for tests only
 
 
+def off_hub(words):
+    """taskq <words> runs on the hub: on another machine say so on stderr, with how a signed-in machine sends it there when
+    the hub runs it for others (proto.API_COMMANDS) -> True; on the hub -> False."""
+    hub, me = queue_host(), here()
+    if me == hub:
+        return False
+    via = ("; a machine signed in to the hub (taskq login <url>) sends it there by itself, except with --here or in a task"
+           if words in proto.API_COMMANDS else "")
+    print(f"taskq {words}: runs on the hub ({hub}); this is {me}{via}", file=sys.stderr)
+    return True
+
+
 def cmd_status(a):
     if not (have_queue() or here() == queue_host()):
         print("cannot read the queue", file=sys.stderr)
@@ -1417,9 +1431,7 @@ def main(argv):
     cmd = {"nice": "set-nice", "rm": "remove"}.get(a.cmd, a.cmd)
     if cmd in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
         return X["no_queue"]
-    if cmd in ("add", "set", "set-nice", "take", "show", "remove", "stop", "resume", "status") \
-            and not have_queue() and here() != queue_host():
-        print(f"the hub queue is on {queue_host()}, run it there (no {ST().where()} here)", file=sys.stderr)
+    if cmd in ("add", "set", "set-nice", "take", "show", "remove", "stop", "resume", "status") and not have_queue() and off_hub(a.cmd):
         return X["no_queue"]
     rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
               set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,

@@ -193,8 +193,7 @@ def main(argv):
         print(usage(), file=sys.stdout if argv else sys.stderr)
         return 0 if argv else P.EXIT["api_bad"]
     import taskq
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq hub get: runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
+    if taskq.off_hub("hub get"):
         return P.EXIT["no_queue"]
     name, params = argv[0], {}
     try:

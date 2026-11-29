@@ -169,8 +169,7 @@ def main(argv):
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     import taskq
-    if taskq.here() != taskq.queue_host():
-        print(f"taskq why: runs on the hub ({taskq.queue_host()}); this is {taskq.here()}", file=sys.stderr)
+    if taskq.off_hub("why"):
         return 2
     o = gather(a.key)
     if o is None:
