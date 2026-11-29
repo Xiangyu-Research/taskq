@@ -7,7 +7,9 @@
 
 Reads only what is on the hub: the hub queue, executor state recorded by relay.py each round (hubstate.sites), problems,
 notices and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
-health round (shown at the top). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
+health round (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
+builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py), as on a machine signed in to the hub
+(taskq login). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
 """
 import os
 import sys
@@ -26,8 +28,8 @@ X = cfg.executors()
 P = proto
 
 import taskstate as TS  # noqa: E402
-from taskstate import (OVERDUE, RUNNING, SENDING, HELD, WAITING, BACK, FAILED, MISSING, NOT_SENT, NOT_QUEUED, DONE,  # noqa: E402
-                       ORDER)
+import views  # noqa: E402
+from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
 def label(n):
@@ -35,14 +37,7 @@ def label(n):
 
 
 def when(ts, now):
-    """Epoch seconds -> HH:MM today, otherwise MM-DD HH:MM."""
-    d = datetime.fromtimestamp(ts)
-    return d.strftime("%H:%M") if d.date() == now.date() else d.strftime("%m-%d %H:%M")
-
-
-def ago(sec):
-    sec = max(0, int(sec))
-    return f"{sec // 60} min" if sec < 2 * 3600 else f"{sec / 3600:.1f} h" if sec < 2 * 86400 else f"{sec / 86400:.1f} days"
+    return views.when(ts, now.timestamp())
 
 
 # ---------------- reading ----------------
@@ -137,7 +132,7 @@ def build(d, now):
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
         if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (policy.py PAUSE)
             attention.append(dict(id=f"stale:{n}", since=None,
-                                  text=f"no news from {label(n)} for {ago(age)} (last recorded {when(r['time'], now)})"))
+                                  text=f"no news from {label(n)} for {views.ago(age)} (last recorded {when(r['time'], now)})"))
     steps = {}
     for t in tasks.values():
         s = steps.setdefault(t["step"], dict(total=0, **{w: 0 for w in ORDER}))
@@ -151,113 +146,19 @@ def build(d, now):
                 tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed))
 
 
-# ---------------- text ----------------
-def attention_lines(o, ids=False):
-    """The "Needs you" section, shared by taskq status and taskq problems; ids=True adds each item's id (for taskq notice ack)
-    and since when."""
-    out = []
-    for a in o["attention"]:
-        out.append(f"  ! {a['text']}")
-        if ids:
-            more = a.get("more") or []
-            out.append(f"      {a['id']}" + (f" and {len(more)} more ({', '.join(more[:3])}{', ...' if len(more) > 3 else ''})" if more else "")
-                       + (f" (since {a['since']})" if a.get("since") else ""))
-    return ["", "Needs you"] + out if out else []
-
-
-def task_line(t, now, where=False):
-    """where=True (listings grouped by state): a machine column instead of the state word."""
-    bits = [] if where else [t["word"]]
-    if t["frac"]:
-        bits.append(f"{100 * t['frac']:.0f}%")
-    if t["eta"] and t["word"] == RUNNING:
-        bits.append(f"done ~{when(t['eta'].timestamp(), now)}")
-    elif t["since"] and t["word"] in (RUNNING, OVERDUE) and not t["frac"]:
-        bits.append(f"for {ago(now.timestamp() - t['since'])}")
-    w = f"{label(t['where']):<7}" if where and t["where"] else (" " * 7 if where else "")
-    return f"    {w}{t['key']:<58} {'  '.join(bits)}".rstrip()
-
-
-def machine_head(m):
-    c = m["count"]
-    run = c[RUNNING] + c[OVERDUE]
-    bits = [f"running {run}"]
-    if m["slots"] is not None:
-        bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
-    if m.get("later"):
-        bits.append(f"{m['later']} more slot{'s' if m['later'] > 1 else ''} {m['windows']}")
-    if m["jobs"] is not None:
-        bits.append(f"jobs {m['jobs'][0]} running, {m['jobs'][1]} queued")
-    wait = c[WAITING] + c[SENDING] + c[HELD]
-    if wait:
-        bits.append(f"waiting {wait}" + (f" ({c[SENDING]} being sent)" if c[SENDING] else "") + (f" ({c[HELD]} held)" if c[HELD] else ""))
-    if c[BACK]:
-        bits.append(f"coming back {c[BACK]}")
-    if m["paused"]:
-        bits.append(f"paused: {m['paused']}")
-    return f"  {m['label']:<7}" + ", ".join(bits)
-
-
-def text(o):
-    now = o["now"]
-    n = len(o["attention"])
-    head = "running normally" if n == 0 and o["queue_ok"] else (f"{n} things need you" if n != 1 else "1 thing needs you") if o["queue_ok"] else "hub queue unreadable"
-    out = [f"taskq  {now:%Y-%m-%d %H:%M}   {head}", f"as of the health check at {o['checked'] or '(none yet)'}"]
-    out += attention_lines(o)
-    out += ["", "Machines"]
-    for m in o["machines"]:
-        out.append(machine_head(m))
-        out += [task_line(t, now) for t in sorted(m["running"], key=lambda t: t["key"])]
-        out += [f"    held: {h['key']} ({h['why']})" for h in m["held"]]
-    if o["soon"]:
-        out += ["", f"Due in the next {P.SUMMARY_WINDOW // 3600} hours ({len(o['soon'])})"]
-        out += [f"  {when(t['eta'].timestamp(), now):<12} {label(t['where']):<7} {t['key']}" for t in o["soon"]]
-    out += ["", "Progress (done / all)"]
-    for s, c in sorted(o["steps"].items(), key=lambda x: -x[1]["total"]):
-        extra = [f"{c[w]} {w}" for w in (RUNNING, OVERDUE, FAILED, MISSING) if c[w]]
-        left = c[WAITING] + c[SENDING] + c[HELD] + c[NOT_SENT]
-        extra += [f"{left} waiting"] if left else []
-        extra += [f"{c[NOT_QUEUED]} not queued yet"] if c[NOT_QUEUED] else []
-        out.append(f"  {s:<10} {c[DONE]:>4} / {c['total']:<5}" + ("  " + ", ".join(extra) if extra else ""))
-    out += ["", f"Last {P.SUMMARY_WINDOW // 3600} hours: {o['done']} done, {o['failed']} failed"]
-    if o["notices"]:
-        out.append(f"Notes ({len(o['notices'])}): {', '.join(o['notices'])}   (taskq problems)")
-    out.append("More: taskq status --all | taskq status <machine> | taskq status <part of a key>")
-    return "\n".join(out)
-
-
-def listing(o, tasks, title):
-    """Tasks grouped by state, each group by machine then key."""
-    now = o["now"]
-    out = [f"taskq  {now:%Y-%m-%d %H:%M}   {title}, as of the health check at {o['checked'] or '(none yet)'}"]
-    for w in ORDER:
-        g = sorted((t for t in tasks if t["word"] == w), key=lambda t: (label(t["where"] or ""), t["key"]))
-        if g:
-            out += ["", f"{w} ({len(g)})"] + [task_line(t, now, where=True) for t in g]
-    return "\n".join(out) if len(out) > 1 else out[0] + "\n\nno such task"
-
-
 def main(argv):
     import argparse
+    import hubapi
     ap = argparse.ArgumentParser(prog="taskq status", description="The summary (hub); --all: every task; <word>: a machine or matching tasks")
     ap.add_argument("--all", action="store_true", help="every task, grouped by state")
     ap.add_argument("words", nargs="*", help="a machine name or label, or words every listed key must contain")
     a = ap.parse_args(argv)
     now = datetime.now()
-    o = build(read_local(now), now)
-    tasks = list(o["tasks"].values())
-    if a.all:
-        print(listing(o, tasks, "every task"))
-    elif a.words:
-        m = next((x for x in o["machines"] if len(a.words) == 1 and a.words[0] in (x["name"], x["label"])), None)
-        if m:
-            print(machine_head(m))
-            print(listing(o, [t for t in tasks if t["where"] == m["name"]], f"tasks on {m['label']}"))
-        else:
-            print(listing(o, [t for t in tasks if all(w in t["key"] for w in a.words)], "tasks matching " + " ".join(a.words)))
-    else:
-        print(text(o))
-    return 0 if o["queue_ok"] else 1
+    d = read_local(now)
+    docs = dict(summary=hubapi.summary, tasks=hubapi.tasks)
+    text, rc = views.status(lambda name: docs[name](now, d), a.all, a.words)
+    print(text)
+    return rc
 
 
 if __name__ == "__main__":

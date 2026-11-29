@@ -111,7 +111,7 @@ def tasks(now, d=None):
     d = SU.read_local(now) if d is None else d
     row = rower(d)
     rows = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now)
-    return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), tasks=[row(t) for t in rows.values()]))
+    return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=d["queue"] is not None, tasks=[row(t) for t in rows.values()]))
 
 
 def task(now, key, d=None):
@@ -159,10 +159,9 @@ def out(o):
 
 
 def usage():
-    w = max(map(len, P.API_DOCS)) + 2
-    rows = [f"  {n:{w}}{' '.join(f'{k}=<value>' for k in needs)}{' ' if needs else ''}{text}" for n, (needs, takes, text) in P.API_DOCS.items()]
+    import views
     return "\n".join(["usage: taskq hub get <document> [<parameter>=<value> ...]", "", __doc__.split("\n\n")[0].split(": ", 1)[1], "", "documents:"]
-                     + rows + ["", "Fields: queue/proto.py (API_*). A refused request prints {version, error: {kind, text}} and exits with "
+                     + views.doc_list() + ["", "Fields: queue/proto.py (API_*). A refused request prints {version, error: {kind, text}} and exits with "
                                f"{CODES['bad_request']} (bad_request) or {CODES['not_found']} (not_found)."])
 
 

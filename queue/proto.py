@@ -540,6 +540,7 @@ ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one 
 ENV["TASKQ_ADMITTED"] = ("run", "1 = the consumer checked the GPU before claiming (gpu_idle plugin); run_task.sh no longer waits for it")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
+ENV["TASKQ_LOGIN"] = ("run", "this machine's login to a hub instead of LOGIN (sync/hubclient.py)")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan / tick -n): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/pueue.py worker commands strip them
@@ -744,6 +745,7 @@ EV_FAILED = "failed"  # event kind: a task failed on an executor without progres
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one round (queue/intents.py) was made or changed state
+EV_DEVICE = "device"  # event kind: a device key was made, replaced or revoked (taskq device; key: the device)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_KINDS = dict(
@@ -782,12 +784,15 @@ API_KEPT = 64                 # answers kept for API_CACHE
 API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
 API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
 API_HELLO = ("api", "caller")  # api: API_VERSION; caller: API_CALLER
-API_CALLER = ("kind", "name")  # kind: a key of API_CALLERS
-API_CALLERS = dict(person="someone the front proxy signed in (the UI_PREFIX mount); name: who, as the proxy names them")
+API_CALLER = ("kind", "name", "scope")  # kind: a key of API_CALLERS; scope: a key of API_SCOPES, what the caller may do
+API_CALLERS = dict(person="someone the front proxy signed in (the UI_PREFIX mount); name: who, as the proxy names them",
+                   device="a machine holding a device key (the DEVICE_PREFIX mount); name: the device's name (taskq device)")
+API_SCOPES = dict(read="read the documents")  # a person reads; a device has the scope its key was made with
 # A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
 # EXIT api_bad / api_none for the first two; the others come from the file service only
 API_ERROR = ("version", "error")
 API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request
+                  unauthorized=401,  # DEVICE_PREFIX: no device credentials, or ones that do not hold (unsigned; WWW-Authenticate: DEVICE_AUTH)
                   not_found=404,    # no such document, or nothing under that parameter
                   not_allowed=405,  # a method the path does not take
                   failed=500,       # the document could not be made
@@ -822,7 +827,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
-API_TASKS = ("version", "now", "checked", "hub", "labels", "words", "tasks")  # tasks: [API_TASK]: experiment table order, then tasks only in the queue
+# hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK] (never smoke tasks): experiment table order, then tasks only in the queue
+API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq why
 # --json (its own times are text); page: the text taskq why prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
@@ -831,6 +837,32 @@ UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a re
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each health
 # round writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
 UI_FRONT = "serve.front"
+# Machines read the API under DEVICE_PREFIX with a device key (sync/devices.py): a secret the hub makes for one device
+# (taskq device add) and the device keeps (taskq login, sync/hubclient.py). The secret never travels: each request carries
+# Authorization: DEVICE_AUTH <device>:<ts>:<nonce>:<sig>, sig = HMAC-SHA256 of the secret over the lines DEVICE_AUTH + " request",
+# device, ts, nonce, method, the request target as sent (path and query), SHA-256 of the body (hex; empty for GET). ts: epoch
+# seconds, within DEVICE_SKEW of the hub's clock; nonce: DEVICE_NONCE, never taken twice. Every answer to a request that
+# holds carries DEVICE_SIG = HMAC over DEVICE_AUTH + " reply", device, nonce, status, SHA-256 of the body before any
+# Content-Encoding, so the device knows the hub answered and nothing in between changed it
+DEVICE_PREFIX = "/device/"
+DEVICE_AUTH = "taskq-v1"
+DEVICE_SIG = "X-Taskq-Sig"
+DEVICE_SKEW = 300
+DEVICE_NAME = r"[a-z0-9][a-z0-9_-]{0,31}"
+DEVICE_NONCE = r"[0-9a-f]{32}"
+DEVICE_UA = "taskq/1"  # User-Agent of a device's requests
+# in the file service's dir: DEVICES/<name>.json (DEVICE_FIELDS, readable by this account only; made: epoch seconds, by: who
+# made it), DEVICES/<name>.seen (its mtime: the device's last request that held, updated at most every DEVICE_SEEN seconds)
+DEVICES = "devices"
+DEVICE_FIELDS = ("name", "secret", "scope", "made", "by", "note")
+DEVICE_SEEN = 60
+DEVICE_KEY = "tq1"  # a device key as taskq device add prints it and taskq login reads it: tq1.<name>.<secret>
+DEVICE_LIST = ("version", "devices")  # taskq device list --json; each device DEVICE_ROW (seen: epoch seconds, null: never)
+DEVICE_ROW = ("name", "scope", "made", "by", "note", "seen")
+# on a device: LOGIN (TASKQ_LOGIN overrides), LOGIN_FIELDS, readable by this account only. url: the hub's file service
+# (https, an origin without a path); t: when it was written
+LOGIN = "~/.config/taskq/login.json"
+LOGIN_FIELDS = ("url", "device", "secret", "t")
 
 # ---------------- for bash ----------------
 def sh_vars():

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Tests for sync/hubclient.py and its routing in bin/taskq: a machine signed in to a hub (taskq login, logout) asks the hub's
+file service (the real one, on 127.0.0.1, making documents with taskq hub get in the fixture project) and prints what the hub
+prints; when it does not ask; what it says when the answer cannot be used (stand-in servers). Run on the hub."""
+import atexit
+import email.utils
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CORE = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(CORE, "queue", "testdata"))
+import fixture  # noqa: E402
+
+fixture.use()
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(CORE, "queue"))
+import proto as P  # noqa: E402
+import devices  # noqa: E402
+import relay_bundle  # noqa: E402
+import web  # noqa: E402
+
+BIN = os.path.join(CORE, "bin", "taskq")
+T = tempfile.mkdtemp(prefix="test_hubclient_")
+PROCS = []
+
+
+def cleanup():
+    for p in PROCS:
+        if p.poll() is None:
+            p.terminate()
+    shutil.rmtree(T, ignore_errors=True)
+
+
+atexit.register(cleanup)
+FAILS = []
+
+
+def ok(name, cond, why=None):
+    print(("PASS:" if cond else "FAIL:") + name)
+    if not cond:
+        FAILS.append(name)
+        if why is not None:
+            print("     ", repr(why)[:1500])
+
+
+# ---------------- the hub: its project, queue and file service ----------------
+home, proj, E, ST = (os.path.join(T, x) for x in ("home", "proj", "srv", "state"))
+os.makedirs(os.path.join(home, ".config", "taskq"))
+os.makedirs(proj)
+os.mkdir(E, 0o700)
+os.mkdir(ST, 0o700)
+with open(os.path.join(proj, web.project.NAME), "w") as f:
+    f.write(f"config = {json.dumps(fixture.CONFIG)}\nplugins = [{json.dumps(fixture.PLUGINS)}]\n")
+with open(os.path.join(home, os.path.relpath(os.path.expanduser(P.LIVE), os.path.expanduser("~"))), "w") as f:
+    json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
+HUB = dict(os.environ, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", HOME=home, TASKQ_STATE=ST, TUNNEL_IDLE="1", PYTHONDONTWRITEBYTECODE="1")
+subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import db; db.connect(create=True).close()", os.path.join(CORE, "queue")],
+               env=HUB, check=True)
+keys = devices.Registry(E)
+mac = keys.add("mac", "read", "test@here")
+port = fixture.free_port(32000, 38000)
+with open(os.path.join(T, "serve.log"), "w") as lf:
+    srv = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), "_serve", f"127.0.0.1:{port}", E], cwd=E, env=HUB,
+                           stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+PROCS.append(srv)
+URL = f"http://127.0.0.1:{port}"
+for _ in range(100):
+    try:
+        urllib.request.urlopen(URL + "/", timeout=2).read()
+        break
+    except OSError:
+        time.sleep(0.1)
+
+
+def on_hub(*args):
+    return subprocess.run([sys.executable, BIN, *args], cwd=proj, env=HUB, capture_output=True, text=True, timeout=120)
+
+
+# ---------------- the device: no project, no taskq settings but its login ----------------
+chome, away = os.path.join(T, "chome"), os.path.join(T, "away")
+os.makedirs(chome)
+os.makedirs(away)
+CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
+DEV = dict(CLEAN, HOME=chome, PYTHONDONTWRITEBYTECODE="1")
+LOGIN = os.path.join(chome, os.path.relpath(os.path.expanduser(P.LOGIN), os.path.expanduser("~")))
+
+
+def dev(*args, cwd=away, input=None, **env):
+    return subprocess.run([sys.executable, BIN, *args], cwd=cwd, env=dict(DEV, **env), input=input, capture_output=True, text=True, timeout=120)
+
+
+r = dev("login")
+ok("not signed in: taskq login says so and how", r.returncode == 1 and "not signed in to a hub" in r.stderr and "taskq device add" in r.stderr, r.stderr)
+r = dev("status")
+ok("not signed in and no project: as before", r.returncode == 2 and "no project found" in r.stderr, r.stderr)
+r = dev("login", URL, input=devices.key_text("mac", mac["secret"]) + "\n")
+ok("taskq login <url> with the key on stdin: checked with the hub, then kept, readable by this account only",
+   r.returncode == 0 and f"signed in to {URL} as device mac, scope read." in r.stdout and os.stat(LOGIN).st_mode & 0o777 == 0o600
+   and os.stat(os.path.dirname(LOGIN)).st_mode & 0o777 == 0o700
+   and {k: v for k, v in json.load(open(LOGIN)).items() if k != "t"} == dict(url=URL, device="mac", secret=mac["secret"]), (r.stdout, r.stderr))
+r = dev("login")
+ok("taskq login: the hub and device, and that the hub still takes the key", r.returncode == 0 and f"signed in to {URL} as device mac" in r.stdout
+   and "the hub takes the key (scope read)" in r.stdout, (r.stdout, r.stderr))
+
+# ---------------- what the hub prints ----------------
+for args in (["status"], ["status", "--all"], ["status", "pueue"]):
+    here, there = on_hub(*args), dev(*args)
+    ok(f"taskq {' '.join(args)}: the same as on the hub (but the clock in the first line), the same exit code",
+       there.returncode == here.returncode and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:] and there.stdout.count("\n") > 3
+       and there.stderr == "", (here.stdout, there.stdout, there.stderr))
+here, there = on_hub("problems"), dev("problems")
+ok("taskq problems: the same as on the hub", there.returncode == here.returncode == 0 and there.stdout == here.stdout and "as of the health check" in there.stdout,
+   (here.stdout, there.stdout, there.stderr))
+tasks = json.loads(dev("hub", "get", "tasks").stdout)
+key = tasks["tasks"][0]["key"]
+word = key.split("/")[-1]
+here, there = on_hub("status", word), dev("status", word)
+ok("taskq status <words>: the same as on the hub", there.returncode == here.returncode == 0 and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:]
+   and key in there.stdout, (here.stdout, there.stdout))
+here, there = on_hub("why", key), dev("why", key)
+ok("taskq why <key>: the hub's page", there.returncode == here.returncode == 0 and there.stdout == here.stdout and key in there.stdout, (here.stdout, there.stdout, there.stderr))
+here, there = on_hub("why", key, "--json"), dev("why", key, "--json")
+ok("taskq why <key> --json: the same object", there.returncode == 0 and json.loads(there.stdout.split(P.JSON_MARK, 1)[-1])["why"]
+   == json.loads(here.stdout.split(P.JSON_MARK, 1)[-1])["why"] and there.stdout.startswith(P.JSON_MARK), (here.stdout[:500], there.stdout[:500]))
+r = dev("why", "no/such/key")
+ok("taskq why for a key the hub does not know: said, exit gone", r.returncode == P.EXIT["gone"] and "neither in the hub queue nor in the experiment table" in r.stderr, r.stderr)
+r = dev("hub", "get", "index")
+o = json.loads(r.stdout)
+ok("taskq hub get: the hub's document as it sent it, on one line", r.returncode == 0 and tuple(o) == P.API_INDEX and r.stdout.count("\n") == 1
+   and [d["name"] for d in o["documents"]] == list(P.API_DOCS), r.stdout[:500])
+ok("taskq hub get with parameters, the hub's refusals with its exit codes, and the client's own for a command line it cannot send",
+   [(x.returncode, json.loads(x.stdout)["error"]["kind"]) for x in (dev("hub", "get", "nosuch"), dev("hub", "get", "task"), dev("hub", "get", "task", "key"),
+                                                                     dev("hub", "get", "task", "key=a", "key=b"), dev("hub", "get", "Bad!"))]
+   == [(P.EXIT["api_none"], "not_found"), (P.EXIT["api_bad"], "bad_request")] + [(P.EXIT["api_bad"], "bad_request")] * 2 + [(P.EXIT["api_none"], "not_found")]
+   and json.loads(dev("hub", "get", "task", f"key={key}").stdout)["key"] == key)
+here, there = on_hub("hub", "get"), dev("hub", "get")
+ok("taskq hub get without a document: the usage on stderr, exit bad_request, as on the hub", there.returncode == here.returncode == P.EXIT["api_bad"]
+   and there.stdout == "" and there.stderr.startswith("usage: taskq hub get <document>"), (here.stderr, there.stderr))
+with open(os.path.join(T, "broken"), "w") as f:
+    f.write("{}")
+r = [dev(*a, TASKQ_LOGIN=os.path.join(T, "broken")) for a in (["why", "--help"], ["problems", "-h"], ["hub", "get", "--help"], ["status", "--help"])]
+ok("help for these commands with no project here: what this machine can ask the hub (it needs neither an answer nor a good login)",
+   [x.returncode for x in r] == [0] * 4 and r[0].stdout.startswith("usage: taskq why") and r[1].stdout.startswith("usage: taskq problems")
+   and "documents:" in r[2].stdout and all(f"  {n} " in r[2].stdout for n in P.API_DOCS) and "On a machine signed in to a hub" in r[3].stdout,
+   [(x.stdout[:200], x.stderr) for x in r])
+
+# ---------------- when it does not ask ----------------
+r = [dev(*a) for a in (["status", "--json"], ["problems", "--all"], ["problems", "--json"], ["events"])]
+ok("forms the documents do not hold are this machine's own (here: no project)", all(x.returncode == 2 and "no project found" in x.stderr for x in r),
+   [x.stderr for x in r])
+ok("--here, --project, TASKQ_PROJECT, inside a task: this machine's own",
+   all("no project found" in x.stderr or "not a taskq project" in x.stderr or x.returncode != 0 and "hub" not in x.stdout
+       for x in (dev("status", "--here"), dev("--project", away, "status"), dev("status", TASKQ_PROJECT=away), dev("status", TASKQ_TASK="x/y/0"),
+                 dev("status", TASKQ_ROOT=away))))
+here = on_hub("status", "--json")
+r = dev("status", cwd=proj, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_STATE=ST)
+ok("in a project on its own hub: the hub's own status, without a word about the login", r.returncode == here.returncode and "asking the hub" not in r.stderr
+   and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
+r = dev("status", cwd=proj, TASKQ_MACHINE="site-pueue")
+ok("in a project on another machine: the hub asked, and said so on stderr", r.returncode == 0 and f"asking the hub this machine is signed in to instead of {proj}" in r.stderr
+   and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
+
+# ---------------- answers that cannot be used ----------------
+MODE = {}
+
+
+class Fake(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        m = MODE["now"]
+        nonce = devices.CRED_RE.fullmatch(self.headers.get("Authorization") or "").group(3)
+        body = b'{"api":1,"caller":{"kind":"device","name":"mac","scope":"read"}}'
+        if m == "skew":
+            self.send_response_only(401)
+            self.send_header("Date", email.utils.formatdate(time.time() - 3600, usegmt=True))
+            self.send_header("WWW-Authenticate", P.DEVICE_AUTH)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response({"redirect": 302, "unsigned_401": 401}.get(m, 200))
+        if m == "redirect":
+            self.send_header("Location", "https://auth.example.org/?rd=x")
+        sig = {"signed": nonce, "old": "0" * 32, "html": nonce}.get(m)
+        if m == "html":
+            body = b"<html>sign in</html>"
+        if sig:
+            self.send_header(P.DEVICE_SIG, devices.reply_sig(mac["secret"], "mac", sig, 200, body))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+FURL = f"http://127.0.0.1:{fake.server_address[1]}"
+FLOGIN = os.path.join(T, "fake_login.json")
+with open(os.open(FLOGIN, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+    json.dump(dict(url=FURL, device="mac", secret=mac["secret"], t=1), f)
+said = {}
+for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew"):
+    MODE["now"] = m
+    said[m] = dev("problems", TASKQ_LOGIN=FLOGIN) if m in ("html",) else dev("login", TASKQ_LOGIN=FLOGIN)
+ok("a stand-in that signs for the request is taken (this test's own check)", said["signed"].returncode == 0, said["signed"].stderr)
+ok("an answer without the hub's signature for this request is not used: none, or one made for another request",
+   all(said[m].returncode == 1 and "is not signed by the hub for this request" in said[m].stderr for m in ("unsigned", "old")), [said[m].stderr for m in ("unsigned", "old")])
+ok("a signed answer that is not a JSON object: said", said["html"].returncode == 1 and "is not a JSON object" in said["html"].stderr, said["html"].stderr)
+ok("sent on to a sign-in page: names where, and that the proxy must pass /device/", said["redirect"].returncode == 1
+   and "sends /device/ on to https://auth.example.org/?rd=x" in said["redirect"].stderr, said["redirect"].stderr)
+ok("refused: what to do on the hub and here", said["unsigned_401"].returncode == 1 and "does not take this key of device mac" in said["unsigned_401"].stderr
+   and f"taskq device add mac --replace; here: taskq login {FURL}" in said["unsigned_401"].stderr, said["unsigned_401"].stderr)
+ok("refused with the hub's clock far off: says the clock is the matter", said["skew"].returncode == 1 and re.search(r"clock is 360[0-9] s ahead of the hub's", said["skew"].stderr),
+   said["skew"].stderr)
+fake.shutdown()
+r = dev("status", TASKQ_LOGIN=FLOGIN)
+ok("nothing listening: cannot reach the hub, exit 1", r.returncode == 1 and f"taskq status: cannot reach the hub at {FURL}" in r.stderr, r.stderr)
+os.chmod(FLOGIN, 0o644)
+r = dev("status", TASKQ_LOGIN=FLOGIN)
+ok("a login others can read is not used", r.returncode == 1 and "not readable by this account only" in r.stderr, r.stderr)
+with open(FLOGIN, "w") as f:
+    f.write("{}")
+os.chmod(FLOGIN, 0o600)
+r = dev("status", TASKQ_LOGIN=FLOGIN)
+ok("a file that is not a login is not used", r.returncode == 1 and "is not a taskq login" in r.stderr, r.stderr)
+
+# ---------------- taskq login refusals; another key; logout ----------------
+ok("taskq login refuses an address that is not a hub's: plain http to another machine, a path, a user, not a URL",
+   all(dev("login", u, input="x\n").returncode == 2 for u in ("http://example.org", URL + "/device/", "https://u@example.org", "example.org", "https://")))
+before = open(LOGIN).read()
+r = dev("login", URL, input="tq1.mac.short\n")
+ok("taskq login refuses text that is not a key, and keeps the login", r.returncode == 2 and "not a device key" in r.stderr and open(LOGIN).read() == before, r.stderr)
+r = dev("login", URL, input=devices.key_text("mac", "Z" * 43) + "\n")
+ok("taskq login with a key the hub does not take: refused there, the login kept", r.returncode == 1 and "does not take this key of device mac" in r.stderr
+   and open(LOGIN).read() == before, r.stderr)
+pc = keys.add("pc", "read", "test@here")
+r = dev("login", URL, input=devices.key_text("pc", pc["secret"]) + "\n")
+ok("taskq login as another device: says which login it replaces", r.returncode == 0 and f"(instead of {URL} as device mac)" in r.stdout
+   and json.load(open(LOGIN))["device"] == "pc", r.stdout)
+keys.remove("pc")
+r = dev("status")
+ok("a key revoked on the hub: refused, with what to do", r.returncode == 1 and "does not take this key of device pc" in r.stderr, r.stderr)
+r = dev("logout")
+ok("taskq logout: the login gone, and the key named that the hub still knows", r.returncode == 0 and not os.path.exists(LOGIN)
+   and f"signed out of {URL} (device pc)" in r.stdout and "taskq device rm pc" in r.stdout, r.stdout)
+r = dev("logout")
+ok("taskq logout again: nothing to do", r.returncode == 0 and "not signed in to a hub" in r.stdout, r.stdout)
+r = dev("status")
+ok("signed out: as before", r.returncode == 2 and "no project found" in r.stderr, r.stderr)
+
+# ---------------- an executor's bundle: no client in it ----------------
+B = os.path.join(T, "bundle")
+for f in relay_bundle.RUNTIME:
+    os.makedirs(os.path.join(B, os.path.dirname(f)), exist_ok=True)
+    shutil.copy2(os.path.join(CORE, f), os.path.join(B, f))
+shutil.copy2(FLOGIN, LOGIN)
+r = subprocess.run([sys.executable, os.path.join(B, "bin", "taskq"), "status"], cwd=away, env=DEV, capture_output=True, text=True, timeout=120)
+ok("a copy without the client (an executor's bundle) with a login there: its own status, as before", r.returncode == 2 and "no project found" in r.stderr, r.stderr)
+
+keys.remove("mac")
+srv.terminate()
+print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
+sys.exit(1 if FAILS else 0)

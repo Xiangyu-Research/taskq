@@ -1,29 +1,39 @@
 #!/usr/bin/env python3
 """The hub's web side on the store's file service (sync/tunnel.py _serve): who may ask, the hub API over HTTP, the console page.
 
-A mount is a path prefix with its own way of knowing the caller. There is one, proto.UI_PREFIX, for people: a request counts
-only when it comes from a front proxy (one that signs people in) and names the signed-in person in proto.UI_USER_HEADER.
-Anything else under the mount gets 404, as if there were nothing: the file service also answers on temporary tunnel
-addresses and on its listen address, where nobody signs in. The proxy has to put every path under the mount behind its
-sign-in and set the header itself. Paths are taken as written: one that needs decoding or tidying to match is not found, so
-the proxy and this file cannot disagree about what is under the mount.
+A mount is a path prefix with its own way of knowing the caller. There are two:
 
-The front proxies are the hub's ui_proxy in the machine table. The file service does not read the table: each health round
-hands the addresses over in <server dir>/proto.UI_FRONT (record), and the file service reads that record again whenever it
-changes. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names,
-a change takes effect with the next health round, and without a record there is no web side at all.
+proto.UI_PREFIX, for people: a request counts only when it comes from a front proxy (one that signs people in) and names the
+signed-in person in proto.UI_USER_HEADER. Anything else under the mount gets 404, as if there were nothing: the file service
+also answers on temporary tunnel addresses and on its listen address, where nobody signs in. The proxy has to put every path
+under the mount behind its sign-in and set the header itself.
 
-  GET <mount>                              the console page (sync/ui/; read from disk each time)
+proto.DEVICE_PREFIX, for machines: a request counts only when it carries device credentials that hold (sync/devices.py,
+protocol in proto.py), whoever passed it on; the front proxy lets it through without a sign-in. One without them gets 401
+with WWW-Authenticate: proto.DEVICE_AUTH, the same for every path, and every other answer is signed for the device. No
+console page here.
+
+On both, paths are taken as written: one that needs decoding or tidying to match is not found, so the proxy and this file
+cannot disagree about what is under a mount, and a device signs the very path it sends.
+
+The front proxies are the hub's ui_proxy in the machine table, the device keys the ones taskq device made. The file service
+reads neither the table nor the hub database: each health round hands the proxy addresses over in <server dir>/proto.UI_FRONT
+(record), taskq device writes the keys under <server dir>/proto.DEVICES, and the file service reads both again whenever they
+change. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names
+and devices with the keys that are there now.
+
+  GET <mount>                              the console page (people only; sync/ui/, read from disk each time)
   GET <mount><API_PATH>                    proto.API_HELLO: the API version and who the caller is
   GET <mount><API_PATH><document>?<query>  that document (proto.API_DOCS); query: its parameters, form-encoded UTF-8
 
-HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405; a path that is
-none of them is 404 whatever the method.
+HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405 (under
+DEVICE_PREFIX before the credentials are looked at, since its body is left unread); for people a path that is none of them
+is 404 whatever the method.
 
 A document is made by taskq hub get in a child process, in the hub's live project (bin/taskq's rule for read-only commands
 run outside a project), so documents follow taskq self update and a project sync without a restart here, and a fault in one
 cannot take transfers down. An answer, a refusal included, serves later requests for the same document and parameters for
-API_CACHE seconds; requests for one being made wait for it; at most API_BUILDS are made at once. Refusals are
+API_CACHE seconds, whoever asks; requests for one being made wait for it; at most API_BUILDS are made at once. Refusals are
 {version, error: {kind, text}} with the status proto.API_ERRORS gives the kind.
 """
 import gzip
@@ -42,6 +52,8 @@ CORE = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import project  # noqa: E402
 import proto as P  # noqa: E402
+sys.path.insert(0, HERE)
+import devices  # noqa: E402
 
 PAGES = os.path.join(HERE, "ui")
 STATIC = {"": ("index.html", "text/html; charset=utf-8"), "app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -54,6 +66,8 @@ NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
 Caller = namedtuple("Caller", P.API_CALLER)
 Answer = namedtuple("Answer", "status raw gz")
+Mount = namedtuple("Mount", "prefix who page hidden")  # who: request -> Grant or None; page: serves the console; hidden: strangers get 404
+Grant = namedtuple("Grant", "caller seal")  # seal: (status, raw body) -> headers that sign the answer, or None
 
 
 def dump(o):
@@ -201,18 +215,34 @@ class Gateway:
     def __init__(self, d, cmd=None, log=None):
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log)
-        self.mounts = ((P.UI_PREFIX, self.person, True),)  # (prefix, request -> Caller or None, serves the console page)
+        self.keys = devices.Registry(d)
+        self.check = devices.Verifier(self.keys, log)
+        self.mounts = (Mount(P.UI_PREFIX, self.person, True, True), Mount(P.DEVICE_PREFIX, self.device, False, False))
+
+    def wanted(self):
+        """Someone may call at any time: a front proxy is recorded, or a device has a key."""
+        return bool(self.proxies() or self.keys.names())
 
     # ---- callers ----
     def person(self, h):
         name = (h.headers.get(P.UI_USER_HEADER) or "").strip() if h.client_address[0] in self.proxies() else ""
-        return Caller("person", name) if name else None
+        return Grant(Caller("person", name, "read"), None) if name else None
+
+    def device(self, h):
+        got = self.check(h.command, h.path, h.headers.get("Authorization"))
+        if got is None:
+            return None
+        r, nonce = got
+        return Grant(Caller("device", r["name"], r["scope"]),
+                     lambda status, raw: {P.DEVICE_SIG: devices.reply_sig(r["secret"], r["name"], nonce, status, raw)})
 
     # ---- what the file service asks ----
+    def mount(self, path):
+        return next((m for m in self.mounts if path == m.prefix.rstrip("/") or path.startswith(m.prefix)), None)
+
     def owns(self, path):
         """The request path (with its query) is under a mount, or is a mount without its closing slash."""
-        p = path.split("?", 1)[0]
-        return any(p == m.rstrip("/") or p.startswith(m) for m, _, _ in self.mounts)
+        return self.mount(path.split("?", 1)[0]) is not None
 
     def front(self, h):
         """GET / from a browser that came through the front proxy: sent on to the console, where the proxy asks who it is
@@ -224,37 +254,48 @@ class Gateway:
 
     def handle(self, h, method):
         path, _, query = h.path.partition("?")
-        mount, who, page = next(m for m in self.mounts if path == m[0].rstrip("/") or path.startswith(m[0]))
-        caller = who(h)
-        rest = path[len(mount):]
+        m = self.mount(path)
+        bare, rest = path == m.prefix.rstrip("/"), path[len(m.prefix):]
         name = rest[len(P.API_PATH):] if rest.startswith(P.API_PATH) else None
-        known = path == mount.rstrip("/") or (page and rest in STATIC) if name is None else name == "" or bool(NAME_RE.fullmatch(name))
+        known = m.page and (bare or rest in STATIC) if name is None else name == "" or bool(NAME_RE.fullmatch(name))
         if method not in READS:
             h.close_connection = True  # its body is left unread
-        if caller is None or not known:  # the same answer to a stranger and for a path that is nothing here
-            return h.reply(404)
+        if m.hidden:
+            g = m.who(h)
+            if g is None or not known:  # the same answer to a stranger and for a path that is nothing here
+                return h.reply(404)
+        else:
+            if method not in READS:
+                return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)})
+            g = m.who(h)
+            if g is None:
+                return self.send(h, refusal("unauthorized", f"no device credentials that hold ({P.DEVICE_AUTH}; taskq login)"), JSON,
+                                 {"WWW-Authenticate": P.DEVICE_AUTH})
+            if not known:
+                return self.send(h, refusal("not_found", f"nothing at {path}"), JSON, seal=g.seal)
         if method not in READS:
-            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)})
-        if path == mount.rstrip("/"):
-            return self.redirect(h, mount)
+            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)}, g.seal)
+        if bare:
+            return self.redirect(h, m.prefix)
         if name is None:
             f, ctype = STATIC[rest]
             with open(os.path.join(PAGES, f), "rb") as fh:
                 return self.send(h, answer(200, fh.read()), ctype)
         if name == "":
-            return self.send(h, answer(200, dict(zip(P.API_HELLO, (P.API_VERSION, caller._asdict())))), JSON)
+            return self.send(h, answer(200, dict(zip(P.API_HELLO, (P.API_VERSION, g.caller._asdict())))), JSON, seal=g.seal)
         try:
             params = parameters(query)
         except ValueError as e:
-            return self.send(h, refusal("bad_request", str(e)), JSON)
-        return self.send(h, self.docs.get(name, params), JSON)
+            return self.send(h, refusal("bad_request", str(e)), JSON, seal=g.seal)
+        return self.send(h, self.docs.get(name, params), JSON, seal=g.seal)
 
     # ---- answering ----
-    def send(self, h, a, ctype, more=None):
+    def send(self, h, a, ctype, more=None, seal=None):
         zipped = a.gz is not None and "gzip" in (h.headers.get("Accept-Encoding") or "")
         body = a.gz if zipped else a.raw
         h.send_response(a.status)
-        for k, v in {**HEADERS, **(more or {}), "Content-Type": ctype, "Content-Length": str(len(body)), "Vary": "Accept-Encoding"}.items():
+        more = {**(more or {}), **(seal(a.status, a.raw) if seal else {})}
+        for k, v in {**HEADERS, **more, "Content-Type": ctype, "Content-Length": str(len(body)), "Vary": "Accept-Encoding"}.items():
             h.send_header(k, v)
         if zipped:
             h.send_header("Content-Encoding", "gzip")

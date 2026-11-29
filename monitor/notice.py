@@ -136,16 +136,13 @@ def cmd_problems(argv):
         print(json.dumps(dict(version=proto.VERSION, checked=checked, problems=rows), ensure_ascii=False))
         return 0
     sys.path.insert(0, HERE)
-    import summary as SU  # the same "Needs you" list as taskq status (problems, overdue tasks, executors with no news)
+    import hubapi  # the same "Needs you" list as taskq status (problems, overdue tasks, executors with no news)
+    import views
     from datetime import datetime
-    now = datetime.now()
-    o = SU.build(SU.read_local(now), now)
-    out = [f"as of the health check at {checked or '(none yet)'}"] + (SU.attention_lines(o, ids=True) or ["", "Nothing needs you"])
-    notes = notices(db) if db else {}
-    if notes:
-        out += ["", f"Notes ({len(notes)})"] + [f"  {n}: {v['text']}" for n, v in notes.items()]
+    doc = hubapi.summary(datetime.now())
+    out = views.problems(doc)
     if a.all:
-        seen = {i for x in o["attention"] for i in [x["id"], *x.get("more", ())]} | {proto.alert_id("notice", n) for n in notes}
+        seen = {i for x in doc["attention"] for i in [x["id"], *x["more"]]} | {proto.alert_id("notice", n["name"]) for n in doc["notices"]}
         rest = [r for r in rows if r["id"] not in seen]
         out += ["", f"Info and not reported yet ({len(rest)})"] + [f"  [{r['level']}] {r['plain'] or r['msg']}\n      {r['id']} (since {r['first']})"
                                                                 for r in rest] if rest else []

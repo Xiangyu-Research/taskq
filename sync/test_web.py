@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for sync/web.py: the hub API over HTTP and the console page on the file service (127.0.0.1 stands in for the front
-proxy). Run on the hub."""
+"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices, and the
+console page, on the file service. Run on the hub."""
 import atexit
 import gzip
 import http.client
@@ -24,6 +24,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import proto as P  # noqa: E402
+import devices  # noqa: E402
 import tunnel  # noqa: E402
 import web  # noqa: E402
 
@@ -242,7 +243,9 @@ def err(r):
 
 U, API = P.UI_PREFIX, P.UI_PREFIX + P.API_PATH
 USER = {P.UI_USER_HEADER: "alice"}
-port = serve(D, web.Gateway(D, CMD))
+glog = []
+gw = web.Gateway(D, CMD, glog.append)
+port = serve(D, gw)
 NONE = ask(port, "/nothing/here")
 ok("no record yet: nothing under the mount, signed-in header or not, and a browser at the root is not sent on",
    [ask(port, U + n, **USER) for n in ("", "app.js", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 4 and NONE[:2] == (404, b"")
@@ -258,7 +261,7 @@ s, b_, h = ask(port, U.rstrip("/") + "?x=1", **USER)
 ok("the mount without its closing slash is sent to the page", (s, b_, h["Location"]) == (302, b"", U))
 s, b_, h = ask(port, API, **USER)
 ok("hello: the API version and who the caller is, as the front proxy names them",
-   s == 200 and json.loads(b_) == dict(api=P.API_VERSION, caller=dict(kind="person", name="alice")) and tuple(json.loads(b_)) == P.API_HELLO
+   s == 200 and json.loads(b_) == dict(api=P.API_VERSION, caller=dict(kind="person", name="alice", scope="read")) and tuple(json.loads(b_)) == P.API_HELLO
    and tuple(json.loads(b_)["caller"]) == P.API_CALLER and json.loads(b_)["caller"]["kind"] in P.API_CALLERS and h["Content-Type"].startswith("application/json"))
 runs()
 s, b_, h = ask(port, API + "echo?key=a%2Fb%2F1&n=%E4%B8%AD", **USER)
@@ -306,6 +309,75 @@ ok("the record names another address: requests from here find nothing, header or
    [ask(port, U + n, **USER) for n in ("", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 3 and ask(port, "/", Accept="text/html", **USER)[:2] == (200, b"ok"))
 web.record(D, ())
 ok("the record taken away: no web side", ask(port, U, **USER) == NONE)
+
+# ---------------- devices: signed requests and answers ----------------
+DV, DAPI = P.DEVICE_PREFIX, P.DEVICE_PREFIX + P.API_PATH
+keys = devices.Registry(D)
+mac = keys.add("mac", "read", "test@here")
+
+
+def dask(path, rec=None, method="GET", sign=None, now=None, auth=None, **headers):
+    """A device request -> (status, body, headers, whether the answer is signed for it)."""
+    rec = rec or mac
+    nonce = None
+    if auth is None:
+        auth, nonce = devices.credential(rec["name"], rec["secret"], method, sign or path, now=now)
+    s, b, h = ask(port, path, method, Authorization=auth, **headers)
+    raw = gzip.decompress(b) if h.get("Content-Encoding") == "gzip" else b
+    good = nonce is not None and h.get(P.DEVICE_SIG) == devices.reply_sig(rec["secret"], rec["name"], nonce, s, raw)
+    return s, raw, h, good
+
+
+def unsigned(path, method="GET", **headers):
+    s, b, h = ask(port, path, method, **headers)
+    return s, err((s, b, h))[1], h.get("WWW-Authenticate"), P.DEVICE_SIG in h
+
+
+NOAUTH = (401, "unauthorized", P.DEVICE_AUTH, False)
+ok("no device credentials: 401 unauthorized with WWW-Authenticate, unsigned, the same for every path under the mount and for the mount itself; "
+   "a person's header counts for nothing here",
+   [unsigned(p) for p in (DAPI, DAPI + "echo", DV + "nope", DV, DV.rstrip("/"), DAPI + "echo?k=1")] == [NOAUTH] * 6
+   and unsigned(DAPI, **USER) == NOAUTH and unsigned(DAPI, Authorization="Bearer x") == NOAUTH)
+s, b_, h, good = dask(DAPI)
+ok("hello for a device: who it is and the scope its key was made with, signed for the request",
+   s == 200 and good and json.loads(b_) == dict(api=P.API_VERSION, caller=dict(kind="device", name="mac", scope="read")), (s, b_, h))
+runs()
+s, b_, h, good = dask(DAPI + "echo?key=a%2Fb%2F7&n=%E4%B8%AD")
+ok("a document for a device: made like any other, signed", s == 200 and good and json.loads(b_)["argv"] == ["echo", "key=a/b/7", "n=中"] and runs() == "se")
+s, b_, h, good = dask(DAPI + "big", **{"Accept-Encoding": "gzip"})
+ok("compressed: the signature is over the body before compression", s == 200 and good and h.get("Content-Encoding") == "gzip" and b_ == plain[1])
+ok("refusals for a device are signed too: a query that cannot be taken, the command's own, a path that is nothing here",
+   [(x[0], err(x[:3])[1], x[3]) for x in (dask(DAPI + "echo?k=1&k=2"), dask(DAPI + "gone"), dask(DV + "nope"), dask(DAPI.rstrip("/")),
+                                          dask(DV), dask(DAPI + "Echo"))]
+   == [(400, "bad_request", True), (404, "not_found", True)] + [(404, "not_found", True)] * 4)
+r = [ask(port, p, m, **USER) for p in (DAPI, DAPI + "echo", DV + "nope") for m in ("POST", "PUT")]
+ok("another method: 405 naming GET and HEAD, before credentials are looked at (its body is left unread), unsigned",
+   [err(x) for x in r] == [(405, "not_allowed")] * 6 and all(x[2]["Allow"] == "GET, HEAD" and P.DEVICE_SIG not in x[2] for x in r))
+auth, _ = devices.credential("mac", mac["secret"], "GET", DAPI)
+first, again = ask(port, DAPI, Authorization=auth), ask(port, DAPI, Authorization=auth)
+ok("a request sent again (the same nonce) is refused", first[0] == 200 and (again[0], err(again)[1]) == (401, "unauthorized"))
+now = time.time()
+ok("a request whose time is more than DEVICE_SKEW off the hub's clock is refused; within it, taken",
+   dask(DAPI, now=now - P.DEVICE_SKEW - 5)[0] == 401 and dask(DAPI, now=now + P.DEVICE_SKEW + 5)[0] == 401
+   and dask(DAPI, now=now - P.DEVICE_SKEW + 30)[0] == 200)
+ok("a signature that does not hold is refused: another secret, another path or query than the one signed, another method",
+   dask(DAPI, rec=dict(mac, secret="x" * 43))[0] == 401 and dask(DAPI + "echo?key=2", sign=DAPI + "echo?key=1")[0] == 401
+   and dask(DAPI, sign=DAPI.rstrip("/"))[0] == 401 and ask(port, DAPI, Authorization=devices.credential("mac", mac["secret"], "HEAD", DAPI)[0])[0] == 401)
+ok("credentials that are not of the form: refused like none",
+   [unsigned(DAPI, Authorization=a)[:2] for a in (auth + "0", auth.replace("mac", "MAC"), f"{P.DEVICE_AUTH} mac:1:2:3", P.DEVICE_AUTH)] == [NOAUTH[:2]] * 4)
+ok("a device without a key is refused", dask(DAPI, rec=dict(mac, name="nokey"))[0] == 401)
+said = [x for x in glog if x.startswith("hub API: refused device")]
+ok("each refusal of a device's credentials says why in the log, once a minute for the same reason (none for requests without such credentials)",
+   all(any(w in x for x in said) for w in ("nonce was taken", "clock is -", "clock is +", "signature does not hold", "nokey: no such key"))
+   and len(said) == len(set(said)) == 5, said)
+ok("someone may call while a device has a key", gw.wanted() is True)
+new = keys.add("mac", "read", "test@here", replace=True)
+ok("a key replaced: the old one is refused, the new one taken, at once", dask(DAPI)[0] == 401 and dask(DAPI, rec=new)[:1] == (200,))
+mac = new
+keys.remove("mac")
+ok("a key revoked: refused at once", dask(DAPI)[0] == 401)
+ok("device credentials count for nothing under the people's mount", ask(port, API, Authorization=devices.credential("x", "y" * 43, "GET", API)[0]) == NONE)
+mac = keys.add("mac", "read", "test@here")
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------
 home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T, "real")
@@ -360,12 +432,21 @@ ok("refusals from the command: a task that is not there, a missing parameter, on
 time.sleep(2.5)
 ok("the file service stays up past its idle time while a front proxy is recorded, and its log says whom the web side is for",
    real.poll() is None and "for the front proxy at 127.0.0.1" in open(os.path.join(E, "serve.log")).read())
+ekeys = devices.Registry(E)
+dev = ekeys.add("box2", "read", "test@here")
 web.record(E, ())
+time.sleep(2.5)
+auth, nonce = devices.credential("box2", dev["secret"], "GET", P.DEVICE_PREFIX + P.API_PATH + "summary")
+s, b_, h = ask(eport, P.DEVICE_PREFIX + P.API_PATH + "summary", Authorization=auth)
+ok("with the record taken away it stays up while a device has a key, and the device gets the hub's documents, signed",
+   real.poll() is None and s == 200 and tuple(json.loads(b_)) == P.API_SUMMARY
+   and h.get(P.DEVICE_SIG) == devices.reply_sig(dev["secret"], "box2", nonce, 200, b_), (s, b_[:300]))
+ekeys.remove("box2")
 for _ in range(80):
     if real.poll() is not None:
         break
     time.sleep(0.1)
-ok("with the record taken away (and no session or agent) it exits when idle, as before", real.poll() == 0, open(os.path.join(E, "serve.log")).read())
+ok("with neither a record nor a device key (and no session or agent) it exits when idle, as before", real.poll() == 0, open(os.path.join(E, "serve.log")).read())
 
 # ---------------- a copy without the web files (an executor's bundle) ----------------
 web.record(D, ("127.0.0.1",))

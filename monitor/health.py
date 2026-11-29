@@ -188,11 +188,16 @@ def gather(remote=True):
     db = NT.open_db(write=False)
     s["notices"] = {n: v["text"] for n, v in NT.notices(db).items()} if db else {}
     if remote:  # resident agents (sync/agent_box.py): when each last called the hub; also starts the file server again when it is
-        # down: the agents call it, and the hub API and web console (sync/web.py) are on it
+        # down: the agents call it, and the hub API for people and devices (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
+        import devices
         s["agents"] = agent_box.ages()
-        if s["agents"] or M.machine(M.hub()).get("ui_proxy"):
+        try:
+            keys = devices.Registry(agent_box.server(start=False)[0]).names()
+        except Exception:  # noqa: BLE001  no private server dir: ensuring the server below says why
+            keys = []
+        if s["agents"] or M.machine(M.hub()).get("ui_proxy") or keys:
             try:
                 agent_box.server()
             except Exception as e:  # noqa: BLE001

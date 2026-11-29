@@ -645,8 +645,8 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
 `-O check` answers for an ssh master the same way.
 
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in
-  `sync/agent_box.py`). The file server stays up while any machine has a mailbox or a front proxy is recorded (Web console
-  below); each health round restarts it if it died.
+  `sync/agent_box.py`). The file server stays up while any machine has a mailbox, a front proxy is recorded or a device has
+  a key (Hub API below); each health round restarts it if it died.
 - Security: each machine has its own key (on the hub in the mailbox, on the machine in `~/.config/taskq/agent-<machine>.json`,
   both 0600). Every agent request is signed (timestamp within 5 minutes, nonce never reused); commands, stdin and agent code from
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
@@ -666,9 +666,10 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 ~/.local/share/taskq/agent.py clock <hub>`, start it again with `taskq site setup`.
 
-#### Web console
+#### Hub API: the web console and other machines
 
-The hub's queue can be read in a browser at `<public address>/ui/`. Three layers, each usable on its own:
+The hub's queue can be read in a browser at `<public address>/ui/`, and from other machines signed in to the hub (`taskq login`)
+with the usual commands. Four layers, each usable on its own:
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last health round left on disk (it connects to no machine). `index` lists the
@@ -676,16 +677,19 @@ The hub's queue can be read in a browser at `<public address>/ui/`. Three layers
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`) or 4 (`not_found`).
-- **Gateway** (`sync/web.py`, on the file service): `GET /ui/api/v1/` says the API version and who is asking;
-  `GET /ui/api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's live
-  project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at once.
-  Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Only GET and HEAD.
+- **Gateway** (`sync/web.py`, on the file service): the same documents under two mounts, `/ui/` for people and `/device/` for
+  machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
+  `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
+  live project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
+  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Only GET and HEAD.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
   when it should finish, what is due in the next 24 hours, progress by step), a table of every task to filter and sort, and one
   page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
+- **Text** (`monitor/views.py`): what `taskq status` (with `--all`, `<machine>` or `<words>`) and `taskq problems` print, drawn
+  from the documents alone. The hub and a signed-in machine both use it, so they print the same.
 
-Who gets in:
+Who gets in, people (`/ui/`):
 
 - Only requests that come from a front proxy that signs people in and carry the signed-in person in `Remote-User`; everything
   else under `/ui/` gets 404, so neither the temporary tunnel addresses nor the listen address have a console. The proxy must
@@ -695,8 +699,35 @@ Who gets in:
   the store and have `transfer`; `taskq check` reports otherwise). Each health round writes them to `tunnel_srv/serve.front` in
   the state dir, which the file service reads again whenever it changes; without `ui_proxy` the record goes and the console with
   it. When the record cannot be written the health check reports `web:<hub>`.
-- Executor bundles carry no console files. A file server started from a bundle copy (a store operation found none running)
-  serves transfers and agents only; the hub's next health round sees its lower level and restarts it with the console.
+- Executor bundles carry neither the console nor the device files. A file server started from a bundle copy (a store operation
+  found none running) serves transfers and agents only; the hub's next health round sees its lower level and restarts it with
+  the console.
+
+Who gets in, machines (`/device/`):
+
+- Each machine has its own key, made on the hub: `taskq device add <name>` prints it once (`tq1.<name>.<secret>`) with the
+  `taskq login` line to run there; `taskq device list` shows each device, who made its key and its last request;
+  `taskq device rm <name>` revokes. Keys are kept in `tunnel_srv/devices/` in the state dir (0600), which the file service reads
+  at every request, so a new or revoked key counts at once; each change is an event (kind `device`). A key has a scope; `read`
+  is the only one so far (`proto.API_SCOPES`).
+- Every request is signed with the key: method, path and query, the body's digest, the time (within 5 minutes of the hub's) and
+  a nonce used once (`proto.DEVICE_AUTH`). Anything else under `/device/` gets 401 with `WWW-Authenticate: taskq-v1`; why a
+  signed request was refused goes to `serve.log`, once a minute per reason. Every answer, refusals included, carries the hub's
+  signature over that request's nonce, the status and the body (`X-Taskq-Sig`), and the device uses no answer without it, so
+  the proxy in front or another server at the address cannot change what it reads.
+- The front proxy must pass `/device/` to the file service without its sign-in (devices sign their own requests); a device that
+  is sent to a sign-in page instead says so.
+
+On the signed-in machine (`sync/hubclient.py`):
+
+- `taskq login <url>` (the address `taskq device add` printed) reads the key (asked for, or one line on stdin), checks it with
+  the hub and keeps it in `~/.config/taskq/login.json` (0600; `TASKQ_LOGIN` names another file). `taskq login` alone shows the
+  login and whether the hub still takes the key; `taskq logout` forgets it here (the hub takes it until `taskq device rm`).
+- Signed in, `taskq status` (without `--json` or `--queue`), `taskq problems` (without `--all` or `--json`), `taskq why` and
+  `taskq hub get` are answered by the hub, with the hub's exit codes, except with `--here`, `--project` or `TASKQ_PROJECT`,
+  inside a task, or in a project on its own hub; in a project on another machine a line on stderr says the hub answered. When no
+  usable answer comes (the hub cannot be reached, it refuses the key, an answer without its signature) the command says what to
+  do and exits 1.
 
 ### GPU pad
 

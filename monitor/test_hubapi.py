@@ -132,12 +132,13 @@ ok("steps: most tasks first, counts by word name without zeros that add up to th
    [tuple(x) for x in st] == [P.API_STEP] * len(st) and [x["total"] for x in st] == sorted((x["total"] for x in st), reverse=True)
    and all(sum(x["count"].values()) == x["total"] and 0 not in x["count"].values() and set(x["count"]) <= set(P.TASK_WORDS) for x in st), st)
 ok("done and failed in the window", (s["done"], s["failed"]) == (1, 1))
-ok("an unreadable hub queue: queue_ok false, the document is still made", HA.summary(NOW, dict(d, queue=None))["queue_ok"] is False)
+ok("an unreadable hub queue: queue_ok false, the documents are still made",
+   HA.summary(NOW, dict(d, queue=None))["queue_ok"] is False and HA.tasks(NOW, dict(d, queue=None))["queue_ok"] is False)
 
 t = HA.tasks(NOW, d)
 T = {x["key"]: x for x in t["tasks"]}
 ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment table once, smoke tasks left out",
-   tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys
+   tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
 ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE, keys[20], keys[21])]
    == ["running", "overdue", "waiting", "held", "failed", "not_sent", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])

@@ -80,7 +80,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
 | `taskq show` | one task's full spec and state |
 | `taskq log` | one task's training parts (part logs), event log rows about it, hub task records |
-| `taskq status` | on the hub: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks) |
+| `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, failures and the failure tail here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
@@ -157,6 +157,16 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq who` | which instance produces this file |
 | `taskq dag` | order between instances (--dot draws it, --check verifies) |
 
+**Reading the hub from another machine** (signed in, `taskq status`, `problems`, `why` and `hub get` are answered by the hub; `--here` asks this machine; queue/README.md "Hub API")
+
+| command | what it does |
+|---|---|
+| `taskq login` | sign this machine in to a hub with a device key; then status, problems, why and hub get ask the hub (no url: the current login) |
+| `taskq logout` | forget this machine's device key (the hub takes it until taskq device rm there) |
+| `taskq device add` | on the hub: make a key for one device and print it, once (<name> [--scope read] [--note TEXT] [--replace]) |
+| `taskq device list` | on the hub: the devices, who made each key and when each last asked something ([--json]) |
+| `taskq device rm` | on the hub: revoke keys; their requests are refused from now on (<name>...) |
+
 **Other**
 
 | command | what it does |
@@ -170,7 +180,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
 | `taskq pueue-status` | each pueue machine's queue (read-only) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
-| `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; on the hub) |
+| `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; on the hub or a machine signed in to it) |
 | `taskq db migrate` | create the database or run pending migrations (hub only) |
 | `taskq db path` | where it is |
 | `taskq db version` | on-disk and code schema version |
@@ -232,7 +242,7 @@ and `bin/taskq` mean the full suite):
 <!-- tests -->
 | changed | run |
 |---|---|
-| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py` |
+| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py`, `test_hubclient.py` |
 | `monitor/why.py` | `test_why.py`, `test_relay_store.py` |
 | `queue/run_tests.py` | `test_run_tests.py` |
 | `README.md`, `queue/README.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
@@ -273,10 +283,12 @@ and `bin/taskq` mean the full suite):
 | `sync/tunnel.py`, `sync/tunnel_push.sh` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py` |
+| `sync/devices.py` | `test_devices.py`, `test_web.py`, `test_hubclient.py` |
+| `sync/hubclient.py` | `test_hubclient.py`, `test_cli.py` |
 | `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/overview.py` | `test_overview.py` |
-| `monitor/summary.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
-| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
+| `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
+| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
 | `monitor/gpu_usage.py`, `monitor/gpu_log.sh` | `test_gpu_usage.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |

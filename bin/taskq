@@ -255,11 +255,12 @@ TREE = {
     "nice": Cmd("change nice (order); a task sent to an executor changes there too (-n: only show)", py("taskq", "nice"), own_help=True),
     "show": Cmd("one task's full spec and state", py("taskq", "show"), own_help=True),
     "log": Cmd("one task's training parts (part log), event log rows about it, hub task records", py("tasklog", prog="taskq log"), own_help=True),
-    "status": Cmd("on the hub: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks)", cmd_status,
+    "status": Cmd("on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks)", cmd_status,
                   "[--all] [--json] [--queue] [machine | words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last health check;\n"
                   "monitor/summary.py). --all: every task grouped by state; <machine>: one machine's tasks; <words>: tasks whose key has every word.\n"
-                  "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json\n"
+                  "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
+                  "On a machine signed in to a hub (taskq login), the hub answers the forms without --json and --queue (--here: this machine).\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
@@ -397,6 +398,16 @@ TREE = {
     "spec": Group("task specs (frozen)", {**{k: Cmd(d, py("spec", k, prog="taskq spec"), u) for k, (u, d) in SPEC_DOC.items()},
                                          **{k: Cmd(d, py("cli_json", f"spec-{k}", prog="taskq spec"), own_help=True) for k, d in RELAY_DOC.items()}},
                   hidden=True),
+    "login": Cmd("sign this machine in to a hub with a device key; then status, problems, why and hub get ask the hub (no url: the current login)",
+                 py("hubclient", "login", prog="taskq"), own_help=True, project=False),
+    "logout": Cmd("forget this machine's device key (the hub takes it until taskq device rm there)", py("hubclient", "logout", prog="taskq"),
+                  own_help=True, project=False),
+    "device": Group("device keys: machines that read the hub API over the network (taskq login there); on the hub", {
+        "add": Cmd("make a key for one device and print it, once (<name> [--scope read] [--note TEXT] [--replace])",
+                   py("devices", "add", prog="taskq device"), own_help=True),
+        "list": Cmd("the devices, who made each key and when each last asked something ([--json])", py("devices", "list", prog="taskq device"), own_help=True),
+        "rm": Cmd("revoke keys: their requests are refused from now on (<name>...)", py("devices", "rm", prog="taskq device"), own_help=True),
+    }),
     "hub": Group("the hub's API (documents are frozen: fields are add-only)", {
         "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
                    py("hubapi", prog="taskq hub get"), own_help=True),
@@ -414,6 +425,7 @@ SECTIONS = [("queue", ["add", "set", "nice", "show", "why", "log", "status", "st
             ("switches", ["queue", "drain", "undrain", "pause", "unpause", "switch"]),
             ("executors and experiments", ["site", "env", "smoke", "exp"]),
             ("dependencies", ["who", "dag"]),
+            ("reading the hub from another machine", ["login", "logout", "device"]),
             ("other", ["tunnel", "gpu", "pad", "pueue-add", "pueue-status", "check", "db", "path", "machines", "self"])]
 
 
@@ -428,7 +440,8 @@ def top_help():
     hidden = [n for n, c in TREE.items() if isinstance(c, Group) and c.hidden]
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
               "  --here          read this checkout; without it, read-only commands run in another checkout of the hub's project",
-              "                  (or outside any project) read the project the hub's health check runs", "  --version       version", "  -h, --help      this page", "",
+              "                  (or outside any project) read the project the hub's health check runs; on a machine signed in to a hub",
+              "                  (taskq login), status, problems, why and hub get ask that hub", "  --version       version", "  -h, --help      this page", "",
               f"help for one command: taskq <command> --help. Low-level commands ({', '.join(hidden)}): taskq <name> --help"]
     return "\n".join(lines)
 
@@ -441,8 +454,24 @@ def unknown(name, choices, prog):
 
 
 READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
-             "switch list", "intents", "hub get"}
+             "switch list", "intents", "hub get", "device list"}
 WRITES = {"intents": "--drop"}
+REMOTE = {"status", "problems", "why", "hub get"}  # read-only commands a machine signed in to a hub asks it for (sync/hubclient.py)
+
+
+def remote(cmd, argv, given, root):
+    """A REMOTE command run with neither --here nor a project given: the hub this machine is signed in to answers it (-> the
+    hubclient module), unless this runs inside a task, or this machine is the hub of the project found here (-> None)."""
+    if cmd not in REMOTE or given or os.environ.get("TASKQ_TASK") or os.environ.get("TASKQ_ROOT"):
+        return None
+    hc = load("hubclient")
+    if hc is None or not hc.answers(cmd, argv) or not hc.signed_in():
+        return None
+    if root and has_config():
+        tq = load("taskq")
+        if tq.here() == tq.queue_host():
+            return None
+    return hc
 
 
 def live_root(found):
@@ -536,11 +565,18 @@ def main(argv):
         return OK
     if not node.project:
         return node.fn(rest, prog)
+    given = explicit or os.environ.get("TASKQ_PROJECT")
     try:
-        use_project(explicit, read_only)
+        root = use_project(explicit, read_only)
     except ValueError as e:
         say(str(e))
         return USAGE
+    helping = reads and not here and set(rest) & set(HELP) and root is None
+    hc = remote(prog[len("taskq "):], rest, given, root) if read_only or helping else None
+    if hc:
+        if root:
+            say(f"asking the hub this machine is signed in to instead of {root} (--here reads this checkout)")
+        return run(lambda: hc.answer(prog[len("taskq "):], rest), prog, rest)
     if not has_config():
         say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")
         return USAGE

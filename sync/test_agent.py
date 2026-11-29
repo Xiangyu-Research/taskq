@@ -158,11 +158,10 @@ def clock_tests():
         ok("clock: and not again in that boot", got == [], got)
 
         A.clock_start("m", "* * * * *", "echo started-$((1+1)) > clock_out")
-        for _ in range(50):
-            if os.path.exists(os.path.join(h, "clock_out")):
-                break
+        out, end = "", time.time() + 30
+        while not out.endswith("\n") and time.time() < end:
             time.sleep(0.1)
-        out = open(os.path.join(h, "clock_out")).read() if os.path.exists(os.path.join(h, "clock_out")) else ""
+            out = open(os.path.join(h, "clock_out")).read() if os.path.exists(os.path.join(h, "clock_out")) else ""
         ok("clock_start: runs the command in bash from HOME and logs it", out == "started-2\n" and "echo started" in
            open(A.clock_log_path("m")).read(), out)
 
