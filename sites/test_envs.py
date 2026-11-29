@@ -147,7 +147,7 @@ ok("the generated script passes bash -n", all(subprocess.run(["bash", "-n"], inp
 
 # ---------- states ----------
 def fake(txt):
-    return lambda cmd, host, timeout, input=None: (0, txt, "")
+    return lambda name, cmd, timeout, input=None: (0, txt, "")
 
 
 now = 2_000_000_000
@@ -315,8 +315,8 @@ def run_op(name, what, data):
     return dict(ok=free[0] >= data["need"], free=free[0], need=data["need"])
 
 
-def run_cmd(cmd, host, timeout, input=None):
-    calls.append(("run", host))
+def run_cmd(name, cmd, timeout, input=None):
+    calls.append(("run", name))
     return 0, "built", ""
 
 

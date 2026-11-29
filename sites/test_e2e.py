@@ -316,8 +316,8 @@ def start_pueued(home, groups):
         assert rc == 0, out
 
 
-def run_local(cmd, host, timeout, input=None):
-    return C.run(cmd, host, timeout, input=input, ssh=[FAKE])
+def run_local(name, cmd, timeout, input=None):
+    return C.run_on(name, cmd, timeout, input=input, ssh=[FAKE])
 
 
 def setup_common():

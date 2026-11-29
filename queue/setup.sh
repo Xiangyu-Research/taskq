@@ -2,8 +2,9 @@
 # On a machine with pueue groups (mtab.py groups: pueue executors' workers, the hub and store core groups, manual_groups), start
 # the pueue daemon, create groups and write crontab; repeating is fine.
 #   taskq site setup           on this machine (that is, bash queue/setup.sh)
-#   taskq site setup <name>    on the hub for another machine: compute groups and gpu_log from the machine table, ssh over and run
-#                              setup.sh from that bundle (telling it TASKQ_MACHINE); ssh=None (the hub's machine) runs here
+#   taskq site setup <name>    on the hub for another machine: compute groups and gpu_log from the machine table, go there the
+#                              way mtab.py via says (its agent, or ssh) and run setup.sh from that bundle (telling it TASKQ_MACHINE);
+#                              a machine via says is here (this one, or the hub's machine without an agent) runs here
 # Create all groups for the whole machine and set their concurrency; leave other groups (not in the table, created by hand) alone.
 # Timed commands go into this machine's agent clock (sync/agent.py clock), not crontab; crontab keeps only the agent's own line
 # (written by taskq site agent install, refreshed here when the agent is installed). Lines earlier versions wrote are removed.
@@ -21,13 +22,18 @@ unset TASKQ_PROG
 rc=0
 [[ -z ${1:-} ]] || $M get "$1" label > /dev/null 2>&1 || rc=$?
 (( rc != TQ_EXIT_GONE )) || { echo "$PROG: no $1 in the machine table" >&2; exit "$rc"; }
-# a machine with ssh=None is the hub's machine: do it here
-[[ -n ${1:-} && -z $($M get "$1" ssh 2> /dev/null) ]] && set --
-if [[ -n ${1:-} && $1 != "$($M whoami 2> /dev/null)" ]]; then
-    # scheduler code on that machine (mtab core: in the bundle or a repo clone)
-    ssh=$($M get "$1" ssh) core=$($M get "$1" core)
-    [[ -n $ssh && -n $core ]] || { echo "$1: no ssh, or no root/repo in the table (cannot tell where its scheduler code is)" >&2; exit 1; }
-    exec "$CORE/sync/xssh" "$ssh" "TASKQ_MACHINE='$1' SETUP_GROUPS='$($M groups "$1" | tr '\n' ' ')' SETUP_GPU_LOG='$($M get "$1" gpu_log)' bash $core/queue/setup.sh"
+if [[ -n ${1:-} ]]; then
+    how=$($M via "$1") || exit 1
+    if [[ $how == here ]]; then
+        export TASKQ_MACHINE=$1
+        set --
+    else
+        # scheduler code on that machine (mtab core: in the bundle or a repo clone)
+        core=$($M get "$1" core)
+        [[ -n $core ]] || { echo "$1: no root or repo in the table (cannot tell where its scheduler code is)" >&2; exit 1; }
+        [[ $how == agent* ]] && to=(--machine "${how#agent }") || to=("${how#ssh }")
+        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GROUPS='$($M groups "$1" | tr '\n' ' ')' SETUP_GPU_LOG='$($M get "$1" gpu_log)' bash $core/queue/setup.sh"
+    fi
 fi
 me=$($M whoami) || { echo "this machine ($(hostname -s)) is not in the machine table (machines.py)" >&2; exit 1; }
 P=$($M get . pueue)

@@ -78,19 +78,18 @@ def master_down(m):
 
 
 def site_argv(name, cmd, timeout=300):
-    """Argument list for running one shell command on an executor: over ssh (with a remote timeout too, common.remote_timeout);
-    a local executor (ssh=None) runs it in the home dir on this machine with hub-only variables removed (proto.HUB_ONLY_ENV),
-    the same as when logging in over ssh. With agent=True both go through the machine's resident agent (xssh, sync/agent_box.py)."""
-    host = conf(name)["ssh"]
-    if host is None and conf(name).get("agent"):
-        return [C.XSSH, "--machine", name, C.remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
-    if host is None:
-        return ["env", *[a for v in proto.HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
-    return ssh_argv() + [host, C.remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
+    """Argument list for running one shell command on an executor, the way mtab.via says (common.argv_on): here in the home dir
+    with hub-only variables removed (proto.HUB_ONLY_ENV), the same as when logging in over ssh; through its resident agent
+    (agent=True, xssh, sync/agent_box.py); or over ssh, with a remote timeout too. No way there: mtab.Unreachable."""
+    return C.argv_on(name, cmd, timeout, ssh=ssh_argv())
 
 
 def rsh(name, cmd, input=None, timeout=300):
-    return C.run(site_argv(name, cmd, timeout), None, timeout, input=input)
+    try:
+        argv = site_argv(name, cmd, timeout)
+    except LookupError as e:
+        return 255, "", str(e)
+    return C.run(argv, None, timeout, input=input)
 
 
 def prefix(name, guard=None, bundle=None):
@@ -254,5 +253,7 @@ def store_op(what, data, timeout=600, say=None):
 
 def same_disk_srcs(name):
     """Data dirs on this machine to look in first when ingesting into blobs (hard links to matching content on the same disk,
-    no retransfer): its own data dir, plus the store's data dir when it is also the store."""
-    return [f"{root(name)}/{proto.ROOT['data']}"] + ([M.data()] if name == M.store() else [])
+    no retransfer): its own data dir, plus the store's data dir when it is the store or shares the store's files (both
+    ssh None: the hub's machine)."""
+    st = M.store()
+    return [f"{root(name)}/{proto.ROOT['data']}"] + ([M.data()] if name == st or (M.local(name) and M.local(st)) else [])

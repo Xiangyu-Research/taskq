@@ -211,6 +211,27 @@ def run(cmd, host=None, timeout=120, input=None, ssh=None):
         return _proto().EXIT["timeout"], "", str(e)
 
 
+def argv_on(name, cmd, timeout=300, ssh=None):
+    """Argument list that runs one shell command on machine name, as mtab.via says: here in the home dir with the hub-only
+    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh: the ssh argument
+    list, default SSH). Away from here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
+    import shlex
+    how, to = _cfg().mtab().via(name)
+    if how == "here":
+        return ["env", *[a for v in _proto().HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
+    wrapped = remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
+    return [XSSH, "--machine", to, wrapped] if how == "agent" else (ssh or SSH) + [to, wrapped]
+
+
+def run_on(name, cmd, timeout=120, input=None, ssh=None):
+    """Run one shell command on machine name (argv_on) -> (exit code, stdout, stderr) as run(); no way there -> (255, "", why)."""
+    try:
+        argv = argv_on(name, cmd, timeout, ssh)
+    except LookupError as e:
+        return 255, "", str(e)
+    return run(argv, None, timeout, input=input)
+
+
 def pueue_time(x):
     """pueue time (with timezone; the fractional part may have 0, 3, 6 or 9 digits) -> timestamp; missing -> None."""
     import re

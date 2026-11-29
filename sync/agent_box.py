@@ -331,6 +331,11 @@ def xssh_main(argv):
                 sys.stderr.write(f"xssh: {opts.get('machine')} has no agent (agent=True in the machine table)\n")
                 return 255
             real_ssh(argv)
+        if M.whoami() != M.store():  # agents call the file service on the store: only there can their mailbox be used
+            if host is None:
+                sys.stderr.write(f"xssh: {name} is reached through its agent, which only the store ({M.store()}) can use\n")
+                return 255
+            real_ssh(argv)
         d, _ = server()
     except Exception as e:  # noqa: BLE001  no config, not the hub: ssh as before
         if host is None:
@@ -492,13 +497,24 @@ sys.exit(1 if r2 else 0)
 '''
 
 
-def on(ent, script, inp, timeout=120):
-    """Run a bash line on that machine over the real ssh (bootstrap only), or here for the hub's own machine."""
+class NoBootstrap(Exception):
+    """That machine has no ssh and is reached only through its agent: its agent cannot be put there or started from here."""
+
+
+def on(name, script, inp, timeout=120):
+    """Run a bash line on that machine to put its agent there or start it (bootstrap only): over the real ssh; here when it is
+    this machine, or shares the hub's machine and has no agent yet. A machine without ssh reached only through its agent (one
+    that shares the hub's files but not its processes) → NoBootstrap."""
+    M = tunnel().machines()
+    ent, me = M.machine(name), M.whoami()
     if ent.get("ssh"):
         ssh = os.environ.get("TASKQ_REAL_SSH", "ssh")
         cmd = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", ent["ssh"], f"bash -c {shlex.quote(script)}"]
-    else:
+    elif name == me or (not ent.get("agent") and me is not None and M.MACHINES[me].get("ssh") is None):
         cmd = ["bash", "-c", script]
+    else:
+        raise NoBootstrap(f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started "
+                          f"from here; on {name} its crontab line starts it every minute (agent.py ensure {name})")
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
@@ -521,7 +537,11 @@ def install(name, cron=True):
     url = os.environ.get("TASKQ_AGENT_URL", url)
     t0 = time.time()
     script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
-    r = on(ent, script, json.dumps(dict(code=code_bytes().decode(), machine=name, cron=cron, conf=dict(machine=name, url=url, key=key))))
+    try:
+        r = on(name, script, json.dumps(dict(code=code_bytes().decode(), machine=name, cron=cron, conf=dict(machine=name, url=url, key=key))))
+    except NoBootstrap as e:
+        print(f"{name}: {e}", file=sys.stderr)
+        return 2
     print(f"{name}: {(r.stdout + r.stderr).strip()}")
     if r.returncode:
         return 1
@@ -539,7 +559,11 @@ def install(name, cron=True):
 def start(name):
     T = tunnel()
     M = T.machines()
-    r = on(M.machine(name), f"exec \"$(command -v python3)\" ~/.local/share/taskq/agent.py ensure {shlex.quote(name)}", "")
+    try:
+        r = on(name, f"exec \"$(command -v python3)\" ~/.local/share/taskq/agent.py ensure {shlex.quote(name)}", "")
+    except NoBootstrap as e:
+        print(f"{name}: {e}", file=sys.stderr)
+        return 2
     print(f"{name}: {'started (or already running)' if r.returncode == 0 else 'FAILED: ' + (r.stdout + r.stderr).strip()}")
     return r.returncode
 

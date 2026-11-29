@@ -97,7 +97,7 @@ def same_as_before():
         assert M.workers(n) == old_workers(n), n
         assert M.groups(n) == old_groups(n) and list(M.groups(n)) == list(old_groups(n)), n
         if M.is_exec(n):
-            assert f"{{ {old_launch(n)} bash " in EV.runner(n)[0] and EV.runner(n)[1] == M.machine(n).get("ssh"), n
+            assert f"{{ {old_launch(n)} bash " in EV.runner(n)[0] and EV.runner(n)[1] == n, n
     ok("mtab workers and groups, and the env build launch, are what the core computed before for every test machine")
     assert PQ.status_args("site-pueue") == dict(pueue=M.machine("site-pueue")["pueue"]) and SL.status_args("site-slurm") == {}
     lab = proto.WORKER_LABEL + "site-pueue-gpu1"

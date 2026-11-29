@@ -137,9 +137,19 @@ AGENT_DOWN = 30 * 60  # seconds without a call from a machine's agent before age
 AGENT_REVIVE = 5 * 60  # seconds without a call before the round starts that agent again over ssh (AUTO["revive"])
 
 
-def run_on(m, script, timeout=120):
-    remote = f"timeout -k 10 {max(timeout - 15, 10)} bash -s"
-    return sh(["bash", "-s"] if m["ssh"] is None else C.SSH + [m["ssh"], remote], inp=script, timeout=timeout)
+def run_on(name, script, timeout=120):
+    """A bash script (stdin) on that machine, the way mtab.via says (common.run_on) -> (exit code, stdout; stderr when it
+    failed without output)."""
+    rc, out, err = C.run_on(name, "bash -s", timeout, input=script)
+    return rc, out if rc == 0 or out else err
+
+
+def runs_here(name):
+    """Commands for that machine run on this one (mtab.via): what a round without the network (gather(remote=False)) reaches."""
+    try:
+        return M.via(name)[0] == "here"
+    except M.Unreachable:
+        return False
 
 
 # ---------------- collect ----------------
@@ -147,7 +157,7 @@ def gather(remote=True):
     """State of the machines (read-only). remote=False: only this machine (no network)."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
     hosts = M.pueue_hosts()
-    here = [n for n in hosts if (remote or M.local(n)) and not M.paused(n)]
+    here = [n for n in hosts if (remote or runs_here(n)) and not M.paused(n)]
     for n in hosts:
         if M.paused(n):
             s["ok"][n], s["why"][n] = False, f"paused: {M.paused(n)}"
@@ -170,7 +180,7 @@ def gather(remote=True):
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
     for name in here:
         m = M.machine(name)
-        rc, out = run_on(m, probe_script(m))
+        rc, out = run_on(name, probe_script(m))
         ok = probe_ok(rc, out)
         if ok:
             lines = out.splitlines()
@@ -180,7 +190,7 @@ def gather(remote=True):
     specs = spec.task_specs(queue)
     st = M.store()  # each task's job status on the store (spec.collect, runs there); executor ones are read by relay status
     s["collect"] = {}  # collection failures: {store: reason} (unreachable, bundle unusable, storage stuck; not treated as machine down)
-    if (remote or M.local(st)) and s["ok"].get(st, True):
+    if (remote or runs_here(st)) and s["ok"].get(st, True):
         try:
             s["src"][st] = RM.store_op("collect", dict(specs=specs, wait=spec.COLLECT_WAIT), timeout=2 * spec.COLLECT_WAIT + 120)
         except RuntimeError as e:
@@ -234,6 +244,9 @@ def revive_agents(s, dry=False):
         if a is None or a <= AGENT_REVIVE or M.paused(name):
             continue
         m = M.machine(name)
+        if not m.get("ssh") and name != M.whoami():
+            still[name] = "not started again automatically: it has no ssh; its crontab line on that machine starts it every minute"
+            continue
         if m.get("ssh_master") and m.get("ssh") and subprocess.run(
                 [os.environ.get("TASKQ_REAL_SSH", "ssh"), "-O", "check", m["ssh"]], capture_output=True, timeout=30).returncode:
             still[name] = "not started again automatically: its ssh master connection is down"
@@ -282,7 +295,7 @@ def revive(s, seen, dry=False):
         if dry:
             events.append(f"{L(name)} pueued is not responding: it will be recovered automatically ({script})")
             continue
-        rc, out = run_on(m, script, timeout=180)
+        rc, out = run_on(name, script, timeout=180)
         rc2, out2 = sh([os.path.join(CORE, "queue", "qs"), "--json", name], timeout=90)
         try:
             back = rc2 == 0 and "error" not in json.loads(out2).get(name, {"error": 1})

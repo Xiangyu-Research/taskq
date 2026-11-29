@@ -26,11 +26,12 @@ ME = M.whoami()
 
 
 def pueue(machine, args):
-    """Run pueue <args> on this machine (its pueue from the machine table; a leading ~ on other machines is left for that side) -> (exit code, stdout, stderr)."""
+    """Run pueue <args> on that machine (its pueue from the machine table; elsewhere, as mtab.via says, a leading ~ is left for
+    that side) -> (exit code, stdout, stderr)."""
     p = M.machine(machine)["pueue"]
     if machine == ME:
         return C.run([M.expand(p), *args], timeout=60)
-    return C.run(" ".join([p, *args]), M.MACHINES[machine]["ssh"], timeout=60)
+    return C.run_on(machine, " ".join([p, *args]), timeout=60)
 
 
 def status(machine):

@@ -312,12 +312,18 @@ def main():
     r = x("fake-slurm-login", "echo via-ssh")
     ok("a machine without agent=True uses the real ssh", r.stdout == "via-ssh\n" and os.path.exists(os.path.join(HOME, "used_ssh")), repr(r))
 
-    # relay_remote.site_argv routes the hub's own machine through its agent with --machine when agent=True
+    # relay_remote.site_argv: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import relay_remote as RM
     RM.M.MACHINES["hub"]["agent"] = True
-    argv = RM.site_argv("hub", "true")
-    ok("site_argv: hub machine with agent=True -> xssh --machine", argv[:3] == [RM.C.XSSH, "--machine", "hub"], argv)
+    was = os.environ.get("TASKQ_MACHINE")
+    os.environ["TASKQ_MACHINE"] = "site-pueue"
+    away = RM.site_argv("hub", "true")
+    os.environ["TASKQ_MACHINE"] = "hub"
+    here = RM.site_argv("hub", "true")
+    os.environ.pop("TASKQ_MACHINE") if was is None else os.environ.update(TASKQ_MACHINE=was)
+    ok("site_argv: ssh=None with agent=True -> xssh --machine from elsewhere, runs here on itself",
+       away[:3] == [RM.C.XSSH, "--machine", "hub"] and here[0] == "env" and here[-1] == "cd ~ && true", (away, here))
 
     # store operations run from the hub machine's bundle (TASKQ_ROOT set) use the same file server dir as the hub's commands
     probe = "import sys; sys.path.insert(0, sys.argv[1]); import tunnel; print(tunnel.srv_dir(), tunnel.lock_path())"

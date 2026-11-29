@@ -28,10 +28,14 @@ each part runs, where files live, and how to add things.
 - The hub claims tasks from the hub queue on behalf of each executor (the queue records which executor got it), sends the inputs there
   and puts the task in that executor's own queue (`R/queue`, same key as the hub queue); the worker there claims, trains and releases;
   when the hub sees it finished, it fetches the results to the store. Executors do not talk to each other.
-- One machine can hold several roles; the one with `ssh=None` is the hub's machine and can also be an executor (commands run locally,
-  transfers copy locally). An executor that sees the store's files keeps its data dir (`R/data`) apart from the store's data dir: neither
-  may be the other or inside it (`taskq check`), or finished results there would count as already on the store and the executor's copy,
-  the only one, would be deleted.
+- One machine can hold several roles. A machine with `ssh=None` shares the hub's files: its paths are reached directly and
+  transfers copy locally. Where the hub runs a command on a machine (`python3 sites/mtab.py via <machine>` prints it): here when it
+  is this machine; through its agent with `agent=True`; over ssh when it has one; otherwise here, when this machine has `ssh=None`
+  too (the hub's own machine, no agent). A hub in a container names itself as its own entry with `ssh=None`, and the machine
+  around it, when that runs work, as an executor with `ssh=None` and `agent=True`: files shared through the container's mounts,
+  commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
+  store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
+  store and the executor's copy, the only one, would be deleted.
 - Executors run bundles built by the hub (`queue/relay_bundle.py`: the core files executors need go into `scripts/taskq/` inside the
   bundle, plus the project's config dir and the dirs listed in `OUTPUTS["bundle"]`, minus `bundle_skip`, both read from `policy.py` at
   the commit being bundled); the bundle name is a content hash; it is pushed to
@@ -637,6 +641,7 @@ is stopped and replaced.
 Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
 polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in. For a machine with `agent=True` in the machine table
 it goes to that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh unchanged.
+Only the store can use agents (they call its file service); elsewhere xssh to a machine without ssh exits 255.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs (so
@@ -652,7 +657,8 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
   cannot inject commands.
 - Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, or runs here for the hub's own
-  machine) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
+  machine; a machine with neither ssh nor the hub's processes, such as the one around a hub container, keeps the agent it has:
+  install refuses there) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
   runs) and starts it. Then set `agent=True` for that machine in the machine table. The agent updates itself: when the
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Watch: `taskq site agent status` (last call, host, python, version); the health check reports `agent:<machine>` when an agent

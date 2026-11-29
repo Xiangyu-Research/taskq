@@ -8,6 +8,8 @@ executor (has root and scheduler, an executor type in sites/executors.py: pueue 
 
 Commands:
   mtab.py whoami                 this machine's name (exit 1 when unrecognised)
+  mtab.py via <name>             how this machine runs commands there: here, agent <name> or ssh <host> (via()); exit 1
+                                 when it cannot, 4 when the machine is unknown
   mtab.py get <name|.> <field>   field value (defaults filled in); tuples and lists joined by spaces; on this machine
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
                                  scheduler code's root); exit 4 when the machine is unknown, 1 when the field is unknown
@@ -113,8 +115,33 @@ def pueue_hosts():
 
 
 def local(name):
-    """This machine is the hub's machine (ssh is None)."""
+    """This machine shares the hub's files (ssh is None): its paths are reached directly; where its commands run, via() says."""
     return MACHINES[name].get("ssh") is None
+
+
+class Unreachable(LookupError):
+    """This machine cannot run commands on that machine."""
+
+    def __str__(self):
+        return self.args[0]
+
+
+def via(name):
+    """How this machine runs a command on machine name: ("here", None) when name is this machine, or when both share the hub's
+    machine (ssh None) and name has no agent; ("agent", name) through its resident agent (agent=True, sync/agent_box.py), such
+    as a machine that shares the hub's files but not its processes (the hub in a container); ("ssh", host) over ssh. No way
+    there raises Unreachable."""
+    m = MACHINES[name]
+    me = whoami()
+    if name == me:
+        return "here", None
+    if m.get("agent"):
+        return "agent", name
+    if m.get("ssh"):
+        return "ssh", m["ssh"]
+    if me is not None and MACHINES[me].get("ssh") is None:
+        return "here", None
+    raise Unreachable(f"{name} is on the hub's machine without an agent and this is {me or 'a machine not in the table'}: no way to run commands there from here")
 
 
 # ---------------- workers ----------------
@@ -505,8 +532,8 @@ def main(argv):
         if name in (".", None):
             return err("cannot tell which machine this is", 1)
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
-    usage = {"get": "<name|.> <field>", "q-env": "<group>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "groups": "[name|.]", "names": "[role|scheduler]"}
-    nargs = {"whoami": (0, 0), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "q-env": (1, 1), "groups": (0, 1),
+    usage = {"via": "<name>", "get": "<name|.> <field>", "q-env": "<group>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "groups": "[name|.]", "names": "[role|scheduler]"}
+    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "q-env": (1, 1), "groups": (0, 1),
              "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES) + 1)}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
@@ -518,6 +545,14 @@ def main(argv):
         if not me:
             return 1
         print(me)
+    elif cmd == "via":
+        if args[0] not in MACHINES:
+            return gone(args[0])
+        try:
+            how, to = via(args[0])
+        except Unreachable as e:
+            return err(str(e), 1)
+        print(how if to is None else f"{how} {to}")
     elif cmd == "fields":
         if not args:
             print(fields_text())

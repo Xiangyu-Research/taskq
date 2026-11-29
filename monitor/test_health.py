@@ -161,8 +161,8 @@ def fake_sh(cmd, inp=None, timeout=120):
     return 0, json.dumps({n: {"groups": {}, "tasks": []} for n in (cmd[2:] or H.M.pueue_hosts())})
 
 
-def fake_run_on(m, script, timeout=120):
-    calls.append(("run_on", m["label"]))
+def fake_run_on(name, script, timeout=120):
+    calls.append(("run_on", H.M.MACHINES[name]["label"]))
     return 0, "BOOT|2026-10-01 08:00:00|\nDISK|123\nGPU|0, GPU-a, 37, 1200\nAPP|GPU-a| 42| 1100|python x|y\n"
 
 
@@ -686,7 +686,7 @@ H.pueue_seen(_seen_s)
 ok("pueue_seen: writes when not dry", json.load(open(_sp))["loc"]["running"] == ["cpu", "wait"])
 _ran, _qs = [], {"out": ""}
 _ro, _sh = H.run_on, H.sh
-H.run_on = lambda m, script, timeout=120: (_ran.append((m["ssh"], script)), (0, "2026-11-06 08:17:00 pueued restarted: put back 3 4\n"))[1]
+H.run_on = lambda name, script, timeout=120: (_ran.append((H.M.MACHINES[name]["ssh"], script)), (0, "2026-11-06 08:17:00 pueued restarted: put back 3 4\n"))[1]
 H.sh = lambda cmd, inp=None, timeout=120: (0, _qs["out"])
 _ev_added = []
 import events as _EV  # noqa: E402

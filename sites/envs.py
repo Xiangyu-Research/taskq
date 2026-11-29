@@ -301,7 +301,7 @@ def online_lines(env, sp, v):
 
 
 def runner(name):
-    """→ (the command to run on that machine, ssh name (None = this machine)). The command saves stdin to a temp file in
+    """→ (the command to run on that machine, the machine: common.run_on runs it there as mtab.via says). The command saves stdin to a temp file in
     the state dir before running it (conda and pip in the build must not read the rest of the script), and runs on the
     CPU only: the executor type's env_launch (Slurm: the entry's env_job in a CPU-partition srun that queues and waits; the hub
     waits at most BUILD_TIMEOUT); anything else uses nice, sees no GPUs and stops after BUILD_MIN minutes."""
@@ -317,7 +317,7 @@ def runner(name):
     sd = sh_path(state_dir(m))
     cmd = (f'mkdir -p {sd} && f=$(mktemp {sd}/.build.XXXXXX) && cat > "$f" && {{ {launch} bash "$f" < /dev/null; rc=$?; '
            f'rm -f "$f"; exit $rc; }}')
-    return cmd, m.get("ssh")
+    return cmd, name
 
 
 def mark(name, env, h, mode, need=0, run_op=None):
@@ -339,7 +339,8 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     """Build env on that machine → (exit code, the last lines of output). dry: return the command and script only. v:
     variant (default from the table entry). With a lock: check the space first (not enough → no build, write .failed,
     exit 1), and an executor first gets the packages into its blobs (pinned until the build ends; no CPU job slot →
-    EXIT["stage_later"]). A machine with an ssh master that is down → EnvError (no fresh connection)."""
+    EXIT["stage_later"]). A machine with an ssh master that is down → EnvError (no fresh connection). run(machine, command,
+    timeout, input=) → (rc, out, err) runs the build there (default common.run_on)."""
     import relay_remote as RM
     m = M.machine(name)
     v = v or variant_of(name, env)
@@ -350,18 +351,18 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     store = (RM.root(name) + "/" + ROOT["blobs"] if relay else wheelhouse()) if lk else None
     files = lock_files(lk) if lk else {}
     script = build_script(name, env, v, store)
-    cmd, host = runner(name)
+    cmd, where = runner(name)
     if dry:
         pre = f"first put {len(files)} packages into {store}\n" if lk and relay else ""
-        return 0, pre + f"run on {host or 'this machine'}: {cmd}\n" + script
+        return 0, pre + f"run on {where}: {cmd}\n" + script
     if RM.master_down(m):
         raise EnvError(f"the ssh master to {name} is down, not building this time")
     import common as C
-    run = run or C.run
+    run = run or C.run_on
     h = vhash(env, v)
 
     def go():
-        rc, out, err = run(cmd, host, timeout, input=script) if host else run(["bash", "-c", cmd], None, timeout, input=script)
+        rc, out, err = run(where, cmd, timeout, input=script)
         return rc, "\n".join((out + err).strip().splitlines()[-15:])
     if not lk:
         return go()
@@ -434,7 +435,7 @@ def classify(rows, want, now):
 
 
 def read_rows(name, envs_, run=None):
-    """→ (the remote marker files, the time over there); unreachable (or the ssh master down) → None."""
+    """→ (the remote marker files, the time over there); unreachable (or the ssh master down) → None. run: as build takes it."""
     m = M.machine(name)
     if not envs_:
         return {}, time.time()
@@ -442,10 +443,10 @@ def read_rows(name, envs_, run=None):
     if run is None and RM.master_down(m):
         return None
     import common as C
-    run = run or C.run
+    run = run or C.run_on
     sh = f"ROOT={sh_path(M.env_root(name))}; SD={sh_path(state_dir(m))}\n" + STATUS_SH
     cmd = f"bash -s -- {' '.join(shlex.quote(s) for s in envs_)}"
-    rc, txt, _ = run(cmd, m.get("ssh"), 120, input=sh) if m.get("ssh") else run(["bash", "-s", "--", *envs_], None, 120, input=sh)
+    rc, txt, _ = run(name, cmd, 120, input=sh)
     return None if rc else rows_of(txt)
 
 
