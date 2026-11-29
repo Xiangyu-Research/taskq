@@ -85,6 +85,7 @@ side to expand.
 | `backup` | `str?` | `None` | backup: where archive backups go (data dir layout) |
 | `transfer` | `pair?` | `None` | store: file service (public address, listen address:port) |
 | `quick` | `pair?` | `None` | store: temporary tunnel (cloudflared image, regex matching temporary addresses) |
+| `ui_proxy` | `strs` | `()` | the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each health round hands them to it); empty = neither |
 | `root` | `str?` | `None` | root (blobs, data, code, queue, state, tmp); executors and the store need it |
 | `scheduler` | `sched?` | `None` | executor type: pueue (resident workers), slurm (submit worker jobs) or one from the executors plugin |
 | `workers` | `workers` | `()` | pueue executor: this machine's workers, each see WORKER_FIELDS |
@@ -645,7 +646,8 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
 `-O check` answers for an ssh master the same way.
 
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in
-  `sync/agent_box.py`). The file server stays up while any machine has a mailbox; each health round restarts it if it died.
+  `sync/agent_box.py`). The file server stays up while any machine has a mailbox or a front proxy is recorded (Web console
+  below); each health round restarts it if it died.
 - Security: each machine has its own key (on the hub in the mailbox, on the machine in `~/.config/taskq/agent-<machine>.json`,
   both 0600). Every agent request is signed (timestamp within 5 minutes, nonce never reused); commands, stdin and agent code from
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
@@ -664,6 +666,38 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   Minutes missed while the agent was down are made up for at most 10 minutes back, each command once; commands run detached and
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 ~/.local/share/taskq/agent.py clock <hub>`, start it again with `taskq site setup`.
+
+#### Web console
+
+The hub's queue can be read in a browser at `<public address>/ui/`. Three layers, each usable on its own:
+
+- **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
+  as a line of JSON, on the hub, from what the last health round left on disk (it connects to no machine). `index` lists the
+  documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq why`
+  prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
+  which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
+  exits 2 (`bad_request`) or 4 (`not_found`).
+- **Gateway** (`sync/web.py`, on the file service): `GET /ui/api/v1/` says the API version and who is asking;
+  `GET /ui/api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's live
+  project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at once.
+  Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Only GET and HEAD.
+- **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
+  when it should finish, what is due in the next 24 hours, progress by step), a table of every task to filter and sort, and one
+  page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
+  with a banner when a refresh fails.
+
+Who gets in:
+
+- Only requests that come from a front proxy that signs people in and carry the signed-in person in `Remote-User`; everything
+  else under `/ui/` gets 404, so neither the temporary tunnel addresses nor the listen address have a console. The proxy must
+  route every path under `/ui` through its sign-in and set `Remote-User` itself (overwriting one the caller sent). Transfers and
+  agents are untouched: they never use `/ui/` and need no sign-in.
+- Turn it on: set the hub's `ui_proxy` to the proxy's IP address or addresses, as the file service sees them (the hub must be
+  the store and have `transfer`; `taskq check` reports otherwise). Each health round writes them to `tunnel_srv/serve.front` in
+  the state dir, which the file service reads again whenever it changes; without `ui_proxy` the record goes and the console with
+  it. When the record cannot be written the health check reports `web:<hub>`.
+- Executor bundles carry no console files. A file server started from a bundle copy (a store operation found none running)
+  serves transfers and agents only; the hub's next health round sees its lower level and restarts it with the console.
 
 ### GPU pad
 

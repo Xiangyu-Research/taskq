@@ -35,6 +35,7 @@ MACHINE_FIELDS = {
     "backup": ("str?", None, "backup: where archive backups go (data dir layout)"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
     "quick": ("pair?", None, "store: temporary tunnel (cloudflared image, regex matching temporary addresses)"),
+    "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each health round hands them to it); empty = neither"),
     # execution
     "root": ("str?", None, "root (blobs, data, code, queue, state, tmp); executors and the store need it"),
     "scheduler": ("sched?", None, "executor type: pueue (resident workers), slurm (submit worker jobs) or one from the executors plugin"),

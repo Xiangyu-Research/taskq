@@ -278,6 +278,8 @@ EXIT = dict(
     stage_later=75,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
     old_bundle=66,
+    # taskq hub get (monitor/hubapi.py): API_ERRORS bad_request, not_found
+    api_bad=2, api_none=4,
     # common.run: timeout, failed to start
     timeout=124,
 )
@@ -404,7 +406,8 @@ ALERTS = dict(
     health=("sub",),  # the health check itself (slow: the last round took longer than TICK_SLOW)
     revive=("sub",),  # automatic pueued recovery (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
-    agent=("machine",),  # a machine's resident agent has not called the hub (sync/agent_box.py)
+    agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call cannot start (sync/agent_box.py)
+    web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     intent=("id",),  # taskq rm / move / now / after failed or gave up this round, or its step raised (queue/intents.py)
 )
 
@@ -764,6 +767,70 @@ PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
 PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
 
+
+# ---------------- hub API and web console ----------------
+# The hub answers reads with documents: named, versioned JSON objects of hub state. One command makes them (taskq hub get,
+# monitor/hubapi.py); the file service passes them on over HTTP to callers it knows (sync/web.py); the console page (sync/ui/)
+# is one such reader. A document depends only on its name and parameters, never on who asks, and is read from what the hub
+# has on disk (as of the last health round); making one connects to no machine.
+API_VERSION = 1               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_PATH = "api/v1/"          # under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document
+API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
+API_TIMEOUT = 60              # seconds one document may take
+API_BUILDS = 4                # documents made at once; further requests wait
+API_KEPT = 64                 # answers kept for API_CACHE
+API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
+API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
+API_HELLO = ("api", "caller")  # api: API_VERSION; caller: API_CALLER
+API_CALLER = ("kind", "name")  # kind: a key of API_CALLERS
+API_CALLERS = dict(person="someone the front proxy signed in (the UI_PREFIX mount); name: who, as the proxy names them")
+# A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
+# EXIT api_bad / api_none for the first two; the others come from the file service only
+API_ERROR = ("version", "error")
+API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request
+                  not_found=404,    # no such document, or nothing under that parameter
+                  not_allowed=405,  # a method the path does not take
+                  failed=500,       # the document could not be made
+                  timeout=504)      # not made within API_TIMEOUT
+# document -> (parameters it needs, parameters it takes, what it is). In every document: times are whole seconds since the
+# epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
+API_DOCS = dict(
+    index=((), (), "the documents there are (API_INDEX)"),
+    summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
+    tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
+    task=(("key",), (), "one task: everything that decides where it is and why (what taskq why prints; API_TASK_PAGE)"),
+)
+API_INDEX = ("version", "documents")  # documents: [API_DOC]
+API_DOC = ("name", "needs", "takes", "text")
+# now: when it was made; checked: the last health round; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
+# could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
+# soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it
+API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "notices", "machines", "steps", "soon",
+               "window", "done", "failed")
+# what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
+# (overdue:<key>) or an executor without news (stale:<machine>)
+API_ATTENTION = ("id", "text", "since", "more")
+API_NOTICE = ("name", "text", "since")  # due notices (taskq notice)
+# an executor. paused: why (null: not paused); read: when relay last read it (null: never); stale: not read within SITE_FRESH;
+# count: {word: tasks there} without zeros; slots: slots of resident workers inside their hours now (null: it has none),
+# later: slots outside their hours, windows: those hours as written; jobs: {running, queued} at its scheduler (null: it has
+# none); held: [API_HELD] kept back by the send gate; running: [API_TASK] running or overdue there
+API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "later", "windows", "jobs", "held", "running")
+API_HELD = ("key", "why", "since")
+API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first
+# exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;
+# since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
+# unfinished) and note are the hub queue's, null for a task not in it
+API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
+API_TASKS = ("version", "now", "checked", "hub", "labels", "words", "tasks")  # tasks: [API_TASK]: experiment table order, then tasks only in the queue
+# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq why
+# --json (its own times are text); page: the text taskq why prints
+API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
+UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
+UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
+# in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each health
+# round writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
+UI_FRONT = "serve.front"
 
 # ---------------- for bash ----------------
 def sh_vars():

@@ -49,10 +49,14 @@ UA = {"User-Agent": "xfer/1"}
 STAGE_RE = re.compile(r"\.tunnel_stage_[0-9a-f]{12}$")
 # file server protocol (this file runs on both sides; the other side gets it from the transfer process each run):
 # a session's token travels in TOKEN_HEADER, never in the URL (paths are /<relpath>, only those in the session's list);
-# GET / with CHALLENGE_HEADER: a nonce -> "ok <SERVER_VERSION> <proof>", proof = HMAC of the nonce with the key only this
+# GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 3  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes
+SERVER_VERSION = 4  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them
+# what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
+# files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
+# the hub's own copy restarts it with the console
+LEVEL = 2 * SERVER_VERSION + os.path.isfile(os.path.join(HERE, "web.py"))
 TOKEN_HEADER = "X-Xfer-Token"
 NO_CACHE = "no-store, no-transform, private"
 RUN = secrets.token_hex(8)
@@ -221,7 +225,7 @@ def probe(bind, d, key):
     except (OSError, http.client.HTTPException):
         pass
     if len(body) == 3 and body[0] == "ok" and hmac.compare_digest(body[2].encode(), proof(key, nonce).encode()):
-        return "ours" if body[1].isdigit() and int(body[1]) >= SERVER_VERSION else "older"
+        return "ours" if body[1].isdigit() and int(body[1]) >= LEVEL else "older"
     return "older" if server_pid(bind, d) else "other"
 
 
@@ -302,7 +306,7 @@ class Registry:
         return n
 
 
-def handler(reg, key, box=None):
+def handler(reg, key, box=None, web=None):
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -331,12 +335,27 @@ def handler(reg, key, box=None):
                 return None, None, None
             return reg.get(self.headers.get(TOKEN_HEADER) or ""), urllib.parse.unquote(p.path[1:]), urllib.parse.parse_qs(p.query)
 
+        def routed(self, method):
+            """A request for the agents' mailboxes or the web side, told by its path, is answered there (True). One carrying a
+            session token is a transfer's whatever its path: a session's files may be named anything."""
+            if TOKEN_HEADER in self.headers:
+                return False
+            if box and method in ("GET", "POST") and self.path.startswith("/agent/"):
+                box.handle(self, method)
+                return True
+            if web and web.owns(self.path):
+                web.handle(self, method)
+                return True
+            return False
+
         def do_GET(self):
-            if box and self.path.startswith("/agent/"):
-                return box.handle(self, "GET")
+            if self.routed("GET"):
+                return
             if self.path == "/" and TOKEN_HEADER not in self.headers:
+                if web and CHALLENGE_HEADER not in self.headers and web.front(self):
+                    return  # a browser at the public address, sent on to the console
                 n = self.headers.get(CHALLENGE_HEADER) or ""
-                return self.reply(200, f"ok {SERVER_VERSION} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
+                return self.reply(200, f"ok {LEVEL} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
             S, rel, _ = self.session()
             if S is not None and rel == "":
                 return self.reply(200, b"ok")  # the transfer process checks that the server knows this session
@@ -358,7 +377,13 @@ def handler(reg, key, box=None):
             if n == size:
                 S.emit("S", rel, h.hexdigest())
 
+        def do_HEAD(self):
+            if not self.routed("HEAD"):
+                self.send_error(501, "Unsupported method ('HEAD')")
+
         def do_PUT(self):
+            if self.routed("PUT"):
+                return
             S, rel, q = self.session()
             if S is None or S.dst is None or rel not in S.files:
                 return self.reply(404)
@@ -385,8 +410,8 @@ def handler(reg, key, box=None):
             self.reply(200 if got == n else 400)
 
         def do_POST(self):
-            if box and self.path.startswith("/agent/"):
-                return box.handle(self, "POST")
+            if self.routed("POST"):
+                return
             S, rel, q = self.session()
             if S is None or S.dst is None or rel not in S.files:
                 return self.reply(404)
@@ -415,11 +440,17 @@ def serve_main(bind, d):
     except ImportError as e:  # an old bundle without the agent files: files only
         log(f"no agent routes ({e})")
         agent_box = box = None
+    try:
+        import web
+        gate = web.Gateway(d, log=log)
+    except Exception as e:  # noqa: BLE001  a bundle copy (it has no web files): files and agents only
+        log(f"no hub API or web console ({e})")
+        gate = None
     reg = Registry(d)
     key = server_key(d)
     host, port = bind.rsplit(":", 1)
     try:
-        srv = http.server.ThreadingHTTPServer((host, int(port)), handler(reg, key, box))
+        srv = http.server.ThreadingHTTPServer((host, int(port)), handler(reg, key, box, gate))
     except OSError as e:
         log(f"{bind} already has a server ({e}), not starting another")
         return 0
@@ -429,6 +460,8 @@ def serve_main(bind, d):
         f.write(f"{os.getpid()}\n")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log(f"file server up on {bind} (pid {os.getpid()})")
+    if gate:
+        gate.proxies()  # logs whom the web side is for
     last = time.time()
     while True:
         time.sleep(min(10, IDLE / 3))
@@ -437,7 +470,7 @@ def serve_main(bind, d):
             break
         if box:
             box.prune()
-        if n or (box and agent_box.resident(d)):
+        if n or (gate and gate.proxies()) or (box and agent_box.resident(d)):  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break

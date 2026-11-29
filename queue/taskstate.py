@@ -1,7 +1,7 @@
 """Where each task is, in plain words (proto.TASK_WORDS): the one rule taskq status, taskq status --all --json and the progress
 snapshot each health round use.
 
-    compute(queue, sites, stored, now) -> {key: dict(key, step, word, where, since, frac, eta, last, epochs, total)}
+    compute(queue, sites, stored, now) -> {key: dict(key, exp, step, word, where, since, frac, eta, last, epochs, total)}
 
 queue: hub queue tasks (taskq.local_status()["tasks"]); sites: what relay last read on each executor (hubstate.sites); stored:
 keys whose results are on the store (events.stored). A task claimed for an executor gets its word from what that executor
@@ -37,7 +37,7 @@ def compute(queue, sites, stored, now):
         k, sp = t["key"], t["spec"]
         x = qt.get(k)
         word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
-        tasks[k] = dict(key=k, step=sp.get("step") or sp.get("recipe") or "?", word=word,
+        tasks[k] = dict(key=k, exp=(t["e"] or {}).get("id") or (x or {}).get("exp"), step=sp.get("step") or sp.get("recipe") or "?", word=word,
                         where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
                         last=None, epochs=None, total=None)
     for k, x in qt.items():

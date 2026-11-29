@@ -397,6 +397,10 @@ TREE = {
     "spec": Group("task specs (frozen)", {**{k: Cmd(d, py("spec", k, prog="taskq spec"), u) for k, (u, d) in SPEC_DOC.items()},
                                          **{k: Cmd(d, py("cli_json", f"spec-{k}", prog="taskq spec"), own_help=True) for k, d in RELAY_DOC.items()}},
                   hidden=True),
+    "hub": Group("the hub's API (documents are frozen: fields are add-only)", {
+        "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
+                   py("hubapi", prog="taskq hub get"), own_help=True),
+    }, hidden=True),
     "internal": Group("steps the scheduler queues itself", {
         "stage": Cmd("transfer data, add to the executor queue (exit code 75 when no slot)", py("relay", "stage", prog="taskq internal"), own_help=True),
         "fetch": Cmd("fetch finished tasks (into the store)", py("relay", "fetch", prog="taskq internal"), own_help=True),
@@ -437,7 +441,7 @@ def unknown(name, choices, prog):
 
 
 READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
-             "switch list", "intents"}
+             "switch list", "intents", "hub get"}
 WRITES = {"intents": "--drop"}
 
 

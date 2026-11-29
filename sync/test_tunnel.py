@@ -185,7 +185,7 @@ nonce = "n" * 24
 c_ = urllib.request.urlopen(urllib.request.Request(url + "/", headers=dict(tunnel.UA, **{tunnel.CHALLENGE_HEADER: nonce})))
 key = open(os.path.join(SRV, tunnel.KEY_FILE)).read().strip()
 ok("GET / with a challenge: ok, this version and the proof made with the key only this account can read (0600 in the 0700 server dir)",
-   c_.read().decode().split() == ["ok", str(tunnel.SERVER_VERSION), tunnel.proof(key, nonce)] and os.stat(os.path.join(SRV, tunnel.KEY_FILE)).st_mode & 0o777 == 0o600
+   c_.read().decode().split() == ["ok", str(tunnel.LEVEL), tunnel.proof(key, nonce)] and os.stat(os.path.join(SRV, tunnel.KEY_FILE)).st_mode & 0o777 == 0o600
    and os.stat(SRV).st_mode & 0o777 == 0o700 and tunnel.proof("other key", nonce) != tunnel.proof(key, nonce))
 sv.close()
 ok("after the session closes its token is 404", code("GET", "/", token=tok) == 404 and code("PUT", "/a/x.bin?off=0", b"xxxxx", tok) == 404)

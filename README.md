@@ -170,6 +170,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
 | `taskq pueue-status` | each pueue machine's queue (read-only) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
+| `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; on the hub) |
 | `taskq db migrate` | create the database or run pending migrations (hub only) |
 | `taskq db path` | where it is |
 | `taskq db version` | on-disk and code schema version |
@@ -271,9 +272,11 @@ and `bin/taskq` mean the full suite):
 | `sites/envlock.py` | `test_envlock.py` |
 | `sync/tunnel.py`, `sync/tunnel_push.sh` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
+| `sync/web.py`, `sync/ui/` | `test_web.py` |
 | `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/overview.py` | `test_overview.py` |
 | `monitor/summary.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
+| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/gpu_usage.py`, `monitor/gpu_log.sh` | `test_gpu_usage.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |

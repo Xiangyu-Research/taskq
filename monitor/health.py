@@ -187,11 +187,12 @@ def gather(remote=True):
             s["collect"][st] = str(e)[-300:]
     db = NT.open_db(write=False)
     s["notices"] = {n: v["text"] for n, v in NT.notices(db).items()} if db else {}
-    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; also restarts the file server they call
+    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; also starts the file server again when it is
+        # down: the agents call it, and the hub API and web console (sync/web.py) are on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
         s["agents"] = agent_box.ages()
-        if s["agents"]:
+        if s["agents"] or M.machine(M.hub()).get("ui_proxy"):
             try:
                 agent_box.server()
             except Exception as e:  # noqa: BLE001
@@ -331,7 +332,10 @@ def check(s):
             add(alert_id("agent", name), f"The agent on {L(name)} has not called the hub {'yet' if a is None else f'for {int(a // 60)} minutes'} "
                 f"(taskq site agent status {name}; start it again: taskq site agent start {name})", data=dict(seen=a))
     if s.get("agents_err"):
-        add(alert_id("agent", M.hub()), f"The file server the agents call cannot start: {s['agents_err']}")
+        add(alert_id("agent", M.hub()), f"The hub's file server (the agents call it; the hub API and web console are on it) cannot start: {s['agents_err']}")
+    if s.get("front_err"):
+        add(alert_id("web", M.hub()), "The front proxy addresses in the machine table (ui_proxy) could not be handed to the hub's file "
+            f"server, so the hub API and web console still answer to the ones it had: {s['front_err']}")
     # --- hub queue (on the hub) ---
     hub = M.hub()
     ctq = s.get("taskq", {}).get(hub)
@@ -569,6 +573,20 @@ def main(argv=None):
         return 1
 
 
+def web_front():
+    """Hand the hub's ui_proxy (the front proxies that sign people in) to the file service on this machine: its web side
+    (sync/web.py) takes people from those addresses only, and is off without any. -> what went wrong, or None."""
+    sys.path.insert(0, os.path.join(CORE, "sync"))
+    try:
+        import tunnel
+        import web
+        v = M.machine(M.hub()).get("ui_proxy") or ()
+        web.record(tunnel.srv_dir(), [v] if isinstance(v, str) else v)
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"[:300]
+    return None
+
+
 def mark_live():
     """Record this round's project as the hub's live one (proto.LIVE), for read-only commands run in other checkouts."""
     import project
@@ -658,6 +676,7 @@ def one_round(a):
     s = gather()
     if not a.dry_run:
         s["records"] = C.update_records(lambda recs: C.sync_records(s["pueue"], recs))
+        s["front_err"] = web_front()
     lap("gather")
     P = check(s)
     try:

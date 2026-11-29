@@ -47,7 +47,8 @@ def ago(sec):
 
 # ---------------- reading ----------------
 def read_local(now):
-    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, notices, changes, failed, stored)."""
+    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, notices, changes, failed, stored);
+    notices: {name: dict(text, since, at)} of the due ones."""
     import taskq
     try:
         queue = taskq.local_status()
@@ -58,13 +59,14 @@ def read_local(now):
     probs, checked = NT.problems(db) if db else ({}, None)
     import events
     since = now.timestamp() - P.SUMMARY_WINDOW
-    return dict(queue=queue, relay=relay, problems=NT.problem_rows(probs), checked=checked, notices=sorted(NT.notices(db)) if db else [],
+    return dict(queue=queue, relay=relay, problems=NT.problem_rows(probs), checked=checked, notices=NT.notices(db) if db else {},
                 changes=events.transitions(db, since, (P.S_DONE,)) if db else [], failed=events.failed_since(db, since) if db else [],
                 stored=events.stored(db) if db else set())
 
 
 # ---------------- building ----------------
-def held_line(k, h, r, now):
+def held_why(h, r, now):
+    """One entry of what the send gate holds on an executor (r: that executor's record) -> why, in words."""
     why = h.get("why")
     if why == P.HELD["bundle"] and h.get("bundle"):
         since = f", since {when(h['since'], now)}" if h.get("since") else ""
@@ -72,7 +74,7 @@ def held_line(k, h, r, now):
             why = f"{why}: the current bundle {h['bundle']} cannot run it; needs a new bundle{since}"
         else:
             why = f"{why}: waits for the workers still on the older bundle {h['bundle']} to switch at their next claim{since}"
-    return f"    held: {k} ({why})"
+    return why
 
 
 def slot_plan(n, now):
@@ -92,7 +94,9 @@ def slot_plan(n, now):
 
 
 def build(d, now):
-    """read_local() -> dict(now, checked, attention, notices, machines, tasks, steps, changes)."""
+    """read_local() -> dict(now, checked, queue_ok, attention, notices, machines, tasks, steps, soon, done, failed). attention:
+    [dict(id, text, since, more)]; notices: names; machines: [dict(name, label, paused, read, age, stale, count, slots, later,
+    windows, jobs, held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     qt = {t["key"]: t for t in (q or {}).get("tasks") or [] if not P.is_smoke(t["key"])}
     relay = d["relay"]
@@ -125,10 +129,11 @@ def build(d, now):
         count = {w: sum(t["word"] == w for t in mine) for w in ORDER}
         slots, later, wins = slot_plan(n, now) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else (None, 0, "")
         jobs = [j[2] for j in r.get("squeue") or []]
-        machines.append(dict(name=n, label=label(n), paused=M.paused(n), age=age if r else None, stale=not r or age >= proto.SITE_FRESH,
+        machines.append(dict(name=n, label=label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
+                             stale=not r or age >= proto.SITE_FRESH,
                              count=count, slots=slots, later=later, windows=wins,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
-                             held=[held_line(k, h, r, now) for k, h in sorted(held.items())],
+                             held=[dict(key=k, why=held_why(h, r, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
         if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (policy.py PAUSE)
             attention.append(dict(id=f"stale:{n}", since=None,
@@ -142,7 +147,7 @@ def build(d, now):
                   key=lambda t: t["eta"])
     ch = [c for c in d["changes"] if not P.is_smoke(c["key"])]
     failed = {c["key"] for c in d.get("failed") or [] if not P.is_smoke(c["key"])}
-    return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, notices=d["notices"], machines=machines,
+    return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, notices=sorted(d["notices"]), machines=machines,
                 tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed))
 
 
@@ -203,7 +208,7 @@ def text(o):
     for m in o["machines"]:
         out.append(machine_head(m))
         out += [task_line(t, now) for t in sorted(m["running"], key=lambda t: t["key"])]
-        out += m["held"]
+        out += [f"    held: {h['key']} ({h['why']})" for h in m["held"]]
     if o["soon"]:
         out += ["", f"Due in the next {P.SUMMARY_WINDOW // 3600} hours ({len(o['soon'])})"]
         out += [f"  {when(t['eta'].timestamp(), now):<12} {label(t['where']):<7} {t['key']}" for t in o["soon"]]

@@ -230,6 +230,19 @@ def check_machines(r):
         if agents and (not sm.get("transfer") or st != hub):
             r.bad(g, f"{', '.join(agents)} have agent=True: their agents call the file service on the store, and the hub and the "
                   f"store send them commands from the same mailbox, so the store ({st}) must be the hub's machine and have transfer")
+        for n in [n for n in M.MACHINES if M.MACHINES[n].get("ui_proxy")]:
+            if n != hub or n != st or not sm.get("transfer"):
+                r.bad(g, f"{n} has ui_proxy: the hub API and web console are on the store's file service and read the hub's own files, "
+                      f"so it belongs to the hub's machine ({hub}), which must be the store too and have transfer")
+            import ipaddress
+            v = M.MACHINES[n]["ui_proxy"]
+            for a in [v] if isinstance(v, str) else v if _tup(v) else ():
+                try:
+                    plain = str(ipaddress.ip_address(a)) == a
+                except ValueError:
+                    plain = False
+                if not plain:
+                    r.bad(g, f"{n}: ui_proxy {a!r} is not an IP address as the file service sees it (requests are matched by their source address)")
         local = [n for n in M.executors() if M.MACHINES[n].get("ssh") is None]
         if local and sm.get("ssh") is not None:
             r.bad(g, f"{', '.join(local)} share the hub's machine (ssh is None); store ({st}) on another machine cannot reach it, so the store must also be here")

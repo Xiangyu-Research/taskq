@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>taskq</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="#">taskq</a>
+  <span id="hub" class="muted"></span>
+  <nav class="tabs" aria-label="Views">
+    <a href="#" data-view="overview">Overview</a>
+    <a href="#tasks" data-view="tasks">Tasks</a>
+  </nav>
+  <span class="grow"></span>
+  <span id="fresh" class="muted" aria-live="polite"></span>
+  <span id="who" class="muted"></span>
+</header>
+<div id="banner" class="banner" role="alert" hidden>
+  <span id="banner-text"></span>
+  <button id="banner-act" type="button"></button>
+</div>
+<main id="view" aria-busy="true"><p class="muted">Reading the hub…</p></main>
+</body>
+</html>

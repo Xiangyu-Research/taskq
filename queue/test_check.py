@@ -153,6 +153,25 @@ ok("transfer address over plain http to another host: reported", rc == 1
    and "MACHINES['hub']: transfer's address 'http://transfer.example.org' is not https" in err)
 rc, err = machines_err((TRANSFER, 'transfer=("http://127.0.0.1:18090", "127.0.0.1:18090"),'))
 ok("transfer address over plain http to this machine: fine", rc == 0 and "is not https" not in err)
+# the hub API and web console sit on the store's file service and read the hub's files: ui_proxy only on the hub's machine,
+# which is the store too and has transfer; requests are matched by source address, so each item is a plain IP literal
+UI = TRANSFER + ' ui_proxy=("172.18.255.10", "fd00::1"),'
+rc, err = machines_err((TRANSFER, UI))
+ok("ui_proxy on the hub that is the store and has transfer: fine", rc == 0 and "ui_proxy" not in err)
+rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="172.18.255.10",'))
+ok("ui_proxy as one string: fine", rc == 0 and "ui_proxy" not in err)
+rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy=("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8"),'))
+ok("ui_proxy items that are not plain IP addresses (a name, a leading zero, upper case IPv6, a network): each reported", rc == 1
+   and all(f"hub: ui_proxy {a!r} is not an IP address" in err for a in ("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8")))
+rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="proxy.example.org",'))
+ok("ui_proxy as one string that is not an IP address: reported", rc == 1 and "hub: ui_proxy 'proxy.example.org' is not an IP address" in err)
+rc, err = machines_err(('gpu_log=True, tunnel=("push", "pull"), budget=(100, 50),',
+                        'gpu_log=True, tunnel=("push", "pull"), budget=(100, 50), ui_proxy=("172.18.255.10",),'))
+ok("ui_proxy on an executor: reported", rc == 1 and "site-pueue has ui_proxy" in err and "hub has ui_proxy" not in err)
+rc, err = machines_err((TRANSFER, 'ui_proxy=("172.18.255.10",),'))
+ok("ui_proxy on a hub without transfer: reported", rc == 1 and "hub has ui_proxy" in err)
+rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 'ui_proxy=("172.18.255.10",),'), ST)
+ok("ui_proxy on a hub whose store is another machine: reported", rc == 1 and "hub has ui_proxy" in err and "must be the store too" in err)
 
 rc, err = machines_err(('jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1"), cpu=dict(partition="cpu-b"))',
                         'jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", slots=0), cpu=dict(partition="cpu-b"))'))

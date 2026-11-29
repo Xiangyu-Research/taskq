@@ -830,5 +830,33 @@ try:
 finally:
     PU.urllib.request.urlopen, PU._out = _real_uo, _real_out
 
+# web_front: each real round hands the hub's ui_proxy to the file service (serve.front in its dir); a failure is the problem web:<hub>
+_hubm = H.M.MACHINES["hub"]
+try:
+    _hubm["ui_proxy"] = ("172.18.255.10", "fd00::1")
+    _err = H.web_front()
+    import tunnel as _TU  # noqa: E402
+    import web as _WEB  # noqa: E402
+    _front = os.path.join(_TU.srv_dir(), H.proto.UI_FRONT)
+    ok("web_front: writes the hub's front proxies for the file service, readable only by this account",
+       _err is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10", "fd00::1"] and os.stat(_front).st_mode & 0o077 == 0)
+    _hubm["ui_proxy"] = "172.18.255.10"
+    ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10"])
+    _hubm.pop("ui_proxy")
+    ok("web_front: no ui_proxy takes the record away (the web side is off)", H.web_front() is None and not os.path.lexists(_front))
+    _real_srv = _TU.srv_dir
+    _TU.srv_dir = lambda: (_ for _ in ()).throw(RuntimeError("not a private dir"))
+    try:
+        _hubm["ui_proxy"] = ("172.18.255.10",)
+        _err = H.web_front()
+    finally:
+        _TU.srv_dir = _real_srv
+    ok("web_front: a failure comes back as text", _err == "RuntimeError: not a private dir")
+    _pw = H.check(snap(front_err=_err))
+    ok("web_front failed -> problem web:hub, saying the console keeps the proxies it had", "web:hub" in _pw and "still answer" in _pw["web:hub"]["msg"])
+    ok("web_front fine -> no web problem", not any(k.startswith("web:") for k in H.check(snap())))
+finally:
+    _hubm.pop("ui_proxy", None)
+
 print("All passed" if fails == 0 else f"{fails} failed")
 sys.exit(1 if fails else 0)
