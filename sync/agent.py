@@ -443,16 +443,17 @@ def clock_start(m, when, cmd):
             log("clock: cannot start %r: %s" % (cmd, e))
 
 
-def clock_tick(m, now, start=clock_start):
+def clock_tick(m, now, start=clock_start, boot=None):
     """One clock step at time now: @reboot entries once per boot, crontab entries for each minute since the last step (at
-    most CATCHUP back), each once. → the commands started, as (when, command)."""
+    most CATCHUP back), each once. boot: what names the current boot (default the kernel's boot id; taskq hub run passes the
+    start of its pueue daemon). → the commands started, as (when, command)."""
     st = read_json(clock_state_path(m), None)
     entries = read_json(clock_path(m), [])
     cur = int(now // 60)
     ran = []
+    b = boot_id() if boot is None else boot
     if not isinstance(st, dict):
-        st = dict(boot=boot_id(), minute=cur - 1)  # first start: no record of an earlier boot, so no @reboot
-    b = boot_id()
+        st = dict(boot=b, minute=cur - 1)  # first start: no record of an earlier boot, so no @reboot
     todo = []
     if b != st.get("boot"):
         todo += [e for e in entries if e[0] == "@reboot"]

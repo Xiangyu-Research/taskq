@@ -156,6 +156,11 @@ def clock_tests():
         ok("clock: a new boot id runs the @reboot entries once", got == ["echo boot"], got)
         tick("2026-11-22 13:33")
         ok("clock: and not again in that boot", got == [], got)
+        got.clear()
+        A.clock_tick("m", at("2026-11-22 13:34"), start=lambda m, w, c: got.append(c), boot="daemon-1")
+        A.clock_tick("m", at("2026-11-22 13:35"), start=lambda m, w, c: got.append(c), boot="daemon-1")
+        ok("clock: a boot given by the caller (taskq hub run: its pueue daemon's start) runs @reboot once when it changes",
+           got == ["echo boot", "echo health"], got)
 
         A.clock_start("m", "* * * * *", "echo started-$((1+1)) > clock_out")
         out, end = "", time.time() + 30

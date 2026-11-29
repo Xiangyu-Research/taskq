@@ -673,7 +673,16 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   an entry names its machine third, by default the hub, as for the health check) calling `OUTPUTS["entry"]` in that machine's repo. Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
   Minutes missed while the agent was down are made up for at most 10 minutes back, each command once; commands run detached and
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
-  `echo '[]' | python3 ~/.local/share/taskq/agent.py clock <hub>`, start it again with `taskq site setup`.
+  `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
+  with `taskq site setup`.
+- A hub without an agent (its own entry, as a hub in a container): `taskq hub run` (`monitor/hubrun.py`) runs its clock instead,
+  in the foreground, as the container's main process (`deploy/hub/`). Once a minute it runs `taskq site setup` when needed (the
+  first step, after one that failed, the pueue daemon gone), steps the clock (`@reboot` once per start of its pueue daemon, since
+  that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
+  records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check). When `taskq self update`
+  brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
+  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. It refuses
+  a hub with `agent=True`, whose agent runs the clock.
 
 #### Hub API: the web console and other machines
 
