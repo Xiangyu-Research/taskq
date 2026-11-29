@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Device keys: machines that use the hub API over the network, under proto.DEVICE_PREFIX on the store's file service.
 
-    taskq device add <name> [--scope read|operate] [--note TEXT] [--replace]   make a key for one device and print it, once
+    taskq device add <name> [--scope read|operate|admin] [--note TEXT] [--replace]   make a key for one device and print it, once
     taskq device list [--json]                                         the devices, who made each key, when each last asked something
     taskq device rm <name>...                                          revoke keys
 

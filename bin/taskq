@@ -260,7 +260,8 @@ TREE = {
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last health check;\n"
                   "monitor/summary.py). --all: every task grouped by state; <machine>: one machine's tasks; <words>: tasks whose key has every word.\n"
                   "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
-                  "On a machine signed in to a hub (taskq login), the hub answers the forms without --json and --queue (--here: this machine).\n"
+                  "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine); the forms without --json and --queue\n"
+                  "are drawn from the hub's documents.\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
@@ -398,12 +399,12 @@ TREE = {
     "spec": Group("task specs (frozen)", {**{k: Cmd(d, py("spec", k, prog="taskq spec"), u) for k, (u, d) in SPEC_DOC.items()},
                                          **{k: Cmd(d, py("cli_json", f"spec-{k}", prog="taskq spec"), own_help=True) for k, d in RELAY_DOC.items()}},
                   hidden=True),
-    "login": Cmd("sign this machine in to a hub with a device key; then status, problems, why and hub get ask the hub (no url: the current login)",
+    "login": Cmd("sign this machine in to a hub with a device key; then the hub runs its commands typed here, as far as the key's scope goes (no url: the current login)",
                  py("hubclient", "login", prog="taskq"), own_help=True, project=False),
     "logout": Cmd("forget this machine's device key (the hub takes it until taskq device rm there)", py("hubclient", "logout", prog="taskq"),
                   own_help=True, project=False),
-    "device": Group("device keys: machines that read the hub API over the network (taskq login there); on the hub", {
-        "add": Cmd("make a key for one device and print it, once (<name> [--scope read] [--note TEXT] [--replace])",
+    "device": Group("device keys: machines that use the hub API over the network (taskq login there); on the hub", {
+        "add": Cmd("make a key for one device and print it, once (<name> [--scope read|operate|admin] [--note TEXT] [--replace])",
                    py("devices", "add", prog="taskq device"), own_help=True),
         "list": Cmd("the devices, who made each key and when each last asked something ([--json])", py("devices", "list", prog="taskq device"), own_help=True),
         "rm": Cmd("revoke keys: their requests are refused from now on (<name>...)", py("devices", "rm", prog="taskq device"), own_help=True),
@@ -446,7 +447,7 @@ def top_help():
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
               "  --here          read this checkout; without it, read-only commands run in another checkout of the hub's project",
               "                  (or outside any project) read the project the hub's health check runs; on a machine signed in to a hub",
-              "                  (taskq login), status, problems, why and hub get ask that hub", "  --version       version", "  -h, --help      this page", "",
+              "                  (taskq login), the hub runs its commands instead (queue/README.md \"Runs\")", "  --version       version", "  -h, --help      this page", "",
               f"help for one command: taskq <command> --help. Low-level commands ({', '.join(hidden)}): taskq <name> --help"]
     return "\n".join(lines)
 

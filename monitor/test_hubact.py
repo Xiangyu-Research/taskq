@@ -58,7 +58,7 @@ ok("argv_of: a scope that covers the action, or none given (the widest)",
 long = "x" * (P.API_PARAMS[1] + 1)
 cases = [("an action that is not one", ("Nice", {}), "not_found"), ("a document", ("summary", {}), "not_allowed"),
          ("a scope that does not cover it", ("nice", dict(keys=["k"], nice=1), "read"), "forbidden"),
-         ("a scope that is none", ("nice", dict(keys=["k"], nice=1), "admin"), "forbidden"),
+         ("a scope that is none", ("nice", dict(keys=["k"], nice=1), "root"), "forbidden"),
          ("parameters that are not an object", ("resume", ["k"]), "bad_request"), ("a parameter it does not take", ("resume", dict(keys=["k"], nice=1)), "bad_request"),
          ("a parameter it needs left out", ("nice", dict(keys=["k"])), "bad_request")]
 cases += [(f"{k} as {v!r:.20}", ("nice" if k in ("nice", "dry_run") else "stop" if k == "why" else "retry", dict({"keys": ["k"], "nice": 1} if k in ("nice", "dry_run") else {}, **{k: v})), "bad_request")

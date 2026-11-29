@@ -157,13 +157,13 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq who` | which instance produces this file |
 | `taskq dag` | order between instances (--dot draws it, --check verifies) |
 
-**Using the hub from another machine** (signed in, `taskq status`, `problems`, `why` and `hub get` are answered by the hub, and with a key of scope operate `taskq nice`, `stop`, `resume` and `retry` are run by it, recorded with the device's name; `--here` uses this machine; queue/README.md "Hub API")
+**Using the hub from another machine** (signed in, every command the hub has is run by it as far as the key's scope goes, read, operate or admin, its output streamed back and its exit code kept; changes are recorded with the device's name; `--here` uses this machine; queue/README.md "Hub API")
 
 | command | what it does |
 |---|---|
-| `taskq login` | sign this machine in to a hub with a device key; then status, problems, why and hub get ask the hub, and with scope operate nice, stop, resume and retry are run by it (no url: the current login) |
+| `taskq login` | sign this machine in to a hub with a device key; then the hub runs its commands typed here, as far as the key's scope goes (no url: the current login) |
 | `taskq logout` | forget this machine's device key (the hub takes it until taskq device rm there) |
-| `taskq device add` | on the hub: make a key for one device and print it, once (<name> [--scope read\|operate] [--note TEXT] [--replace]) |
+| `taskq device add` | on the hub: make a key for one device and print it, once (<name> [--scope read\|operate\|admin] [--note TEXT] [--replace]) |
 | `taskq device list` | on the hub: the devices, who made each key and when each last asked something ([--json]) |
 | `taskq device rm` | on the hub: revoke keys; their requests are refused from now on (<name>...) |
 
@@ -244,7 +244,7 @@ and `bin/taskq` mean the full suite):
 <!-- tests -->
 | changed | run |
 |---|---|
-| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py`, `test_hubclient.py` |
+| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py`, `test_hubclient.py`, `test_runs.py` |
 | `monitor/why.py` | `test_why.py`, `test_relay_store.py` |
 | `queue/run_tests.py` | `test_run_tests.py` |
 | `README.md`, `queue/README.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
@@ -284,9 +284,10 @@ and `bin/taskq` mean the full suite):
 | `sites/envlock.py` | `test_envlock.py` |
 | `sync/tunnel.py`, `sync/tunnel_push.sh` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
-| `sync/web.py`, `sync/ui/` | `test_web.py` |
+| `sync/web.py`, `sync/ui/` | `test_web.py`, `test_runs.py` |
+| `sync/runs.py` | `test_runs.py` |
 | `sync/devices.py` | `test_devices.py`, `test_web.py`, `test_hubclient.py` |
-| `sync/hubclient.py` | `test_hubclient.py`, `test_cli.py` |
+| `sync/hubclient.py` | `test_hubclient.py`, `test_runs.py`, `test_cli.py` |
 | `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/overview.py` | `test_overview.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
