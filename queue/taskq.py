@@ -1410,10 +1410,32 @@ def main(argv):
             and not have_queue() and here() != queue_host():
         print(f"the hub queue is on {queue_host()}, run it there (no {ST().where()} here)", file=sys.stderr)
         return X["no_queue"]
-    return dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
-                set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
-                stop=cmd_stop, resume=cmd_resume,
-                missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
+    rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
+              set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
+              stop=cmd_stop, resume=cmd_resume,
+              missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
+    if cmd in OPS and not getattr(a, "dry_run", False) and here() == queue_host():
+        record_op(OPS[cmd], a, argv[1:], rc)
+    return rc
+
+
+OPS = {"set-nice": "nice", "stop": "stop", "resume": "resume", "retry": "retry"}  # the commands of proto.API_ACTIONS, by their name here
+
+
+def record_op(name, a, args, rc):
+    """The hub queue was changed by one of OPS: one proto.EV_OP event for each key given, naming who (switches.by)."""
+    import events
+    import shlex
+    import switches
+    who = switches.by()
+    opts = {"nice": lambda: [f"--nice {a.nice}"], "stop": lambda: [f"--why {shlex.quote(a.why)}" if a.why else ""], "resume": lambda: [],
+            "retry": lambda: [f"--site {a.worker}" if a.worker else "", f"--exp {a.exp}" if a.exp else "", "--all-failed" if a.all_failed else ""]}[name]()
+    keys = list(dict.fromkeys(a.keys))
+    if name == "retry" and keys[:1] == ["worker"]:
+        opts, keys = ["worker", *keys[1:]], []
+    msg = " ".join(filter(None, [f"taskq {name}", *opts, f"by {who}"])) + (f" (exit {rc})" if rc else "")
+    data, now = dict(zip(proto.OP_DATA, (who, name, list(args), rc))), time.time()
+    events.add_many([events._row("taskq", msg, kind=proto.EV_OP, key=k, data=data, t=now) for k in keys or [None]])
 
 
 if __name__ == "__main__":

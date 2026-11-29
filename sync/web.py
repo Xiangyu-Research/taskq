@@ -25,16 +25,24 @@ and devices with the keys that are there now.
   GET <mount>                              the console page (people only; sync/ui/, read from disk each time)
   GET <mount><API_PATH>                    proto.API_HELLO: the API version and who the caller is
   GET <mount><API_PATH><document>?<query>  that document (proto.API_DOCS); query: its parameters, form-encoded UTF-8
+  POST <mount><API_PATH><action>           run that action (proto.API_ACTIONS; devices only, for now): the body is a JSON
+                                           object of its parameters, at most proto.API_BODY bytes with Content-Length
 
-HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405 (under
+HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405 and Allow (under
 DEVICE_PREFIX before the credentials are looked at, since its body is left unread); for people a path that is none of them
-is 404 whatever the method.
+is 404 whatever the method. A POST's body is read first, since a device's credentials cover it; one that is too long, has no
+Content-Length or is not all sent within BODY_WAIT seconds is refused unsigned and the connection closed. A person cannot run
+actions yet: the console would first need a guard against other sites posting with the person's sign-in.
 
 A document is made by taskq hub get in a child process, in the hub's live project (bin/taskq's rule for read-only commands
 run outside a project), so documents follow taskq self update and a project sync without a restart here, and a fault in one
 cannot take transfers down. An answer, a refusal included, serves later requests for the same document and parameters for
 API_CACHE seconds, whoever asks; requests for one being made wait for it; at most API_BUILDS are made at once. Refusals are
 {version, error: {kind, text}} with the status proto.API_ERRORS gives the kind.
+
+An action is run by taskq hub do in a child process the same way, for the caller (by: "<kind> <name>", with its scope; the
+hub records it), never kept or run twice: one at a time, a request waiting at most proto.API_DO_WAIT for the one before.
+Once one has run, the answers kept so far no longer serve, so a caller reads what it changed.
 """
 import gzip
 import json
@@ -64,9 +72,13 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-
                                       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
 NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
+RUNS = ("POST",)  # an action
+BODY_WAIT = 30
+DO_SLACK = 10  # seconds taskq hub do may take beyond API_DO_TIMEOUT (it stops taskq <action> then and says so)
 Caller = namedtuple("Caller", P.API_CALLER)
 Answer = namedtuple("Answer", "status raw gz")
-Mount = namedtuple("Mount", "prefix who page hidden")  # who: request -> Grant or None; page: serves the console; hidden: strangers get 404
+# who: (request, its body) -> Grant or None; page: serves the console; hidden: strangers get 404; acts: takes actions
+Mount = namedtuple("Mount", "prefix who page hidden acts")
 Grant = namedtuple("Grant", "caller seal")  # seal: (status, raw body) -> headers that sign the answer, or None
 
 
@@ -104,34 +116,44 @@ def parameters(query):
 
 
 class Documents:
-    """Answers for (document, parameters): made by cmd in a child process, kept API_CACHE seconds."""
+    """Answers for (document, parameters): made by cmd in a child process, kept API_CACHE seconds or until forget()."""
 
     def __init__(self, d, cmd=None, log=None):
         self.d = d
         self.cmd = cmd or [sys.executable, os.path.join(CORE, "bin", "taskq"), "hub", "get"]
         self.log = log or (lambda msg: None)
         self.lock = threading.Lock()
-        self.slots = {}  # (document, parameters) -> [lock, made at (monotonic), Answer, requests using it]
+        self.slots = {}  # (document, parameters) -> [lock, made at (monotonic), Answer, requests using it, made in generation]
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
+        self.gen = 0
+
+    def forget(self):
+        """Answers made so far no longer serve: the queue has changed."""
+        with self.lock:
+            self.gen += 1
+
+    def fresh(self, slot, now):
+        return slot[2] is not None and now - slot[1] < P.API_CACHE and slot[4] == self.gen
 
     def get(self, name, params):
         key = (name, tuple(sorted(params)))
         with self.lock:
             now = time.monotonic()
-            for k in [k for k, s in self.slots.items() if not s[3] and now - s[1] >= P.API_CACHE]:
+            for k in [k for k, s in self.slots.items() if not s[3] and not self.fresh(s, now)]:
                 del self.slots[k]
             slot = self.slots.get(key)
             if slot is None and len(self.slots) < P.API_KEPT:
-                slot = self.slots[key] = [threading.Lock(), 0.0, None, 0]
+                slot = self.slots[key] = [threading.Lock(), 0.0, None, 0, 0]
             if slot:
                 slot[3] += 1
         if slot is None:  # every place holds a fresh answer or one being made: make this one without keeping it
             return self.make(name, params)
         try:
             with slot[0]:
-                if slot[2] is None or time.monotonic() - slot[1] >= P.API_CACHE:
+                if not self.fresh(slot, time.monotonic()):
+                    gen = self.gen
                     slot[2] = self.make(name, params)
-                    slot[1] = time.monotonic()
+                    slot[1], slot[4] = time.monotonic(), gen
                 return slot[2]
         finally:
             with self.lock:
@@ -149,19 +171,74 @@ class Documents:
             except OSError as e:
                 self.log(f"hub API: {name}: {e}")
                 return refusal("failed", f"{name} could not be made: {e}")
-        line = (r.stdout.strip().splitlines() or [b""])[-1]
+        return outcome(r, name, "made", self.log)
+
+
+def outcome(r, name, done, log):
+    """A finished taskq hub get or hub do -> the Answer: its last line of output, a refusal it printed, or failed."""
+    line = (r.stdout.strip().splitlines() or [b""])[-1]
+    try:
+        o = json.loads(line)
+    except ValueError:
+        o = None
+    if r.returncode == 0 and isinstance(o, dict) and "error" not in o:
+        return answer(200, line)
+    e = o.get("error") if isinstance(o, dict) else None
+    if r.returncode and isinstance(e, dict) and e.get("kind") in P.API_ERRORS and isinstance(e.get("text"), str):
+        return refusal(e["kind"], e["text"])
+    last = (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:300]
+    log(f"hub API: {name}: exit {r.returncode}: {last}")
+    return refusal("failed", f"{name} could not be {done} (exit {r.returncode}): {last}")
+
+
+class Actions:
+    """Actions run by cmd (taskq hub do) in a child process for a caller, one at a time; never kept or repeated. changed: called
+    after each one that was started (the documents made before it may no longer hold)."""
+
+    def __init__(self, d, cmd=None, log=None, changed=None):
+        self.d = d
+        self.cmd = cmd or [sys.executable, os.path.join(CORE, "bin", "taskq"), "hub", "do"]
+        self.log = log or (lambda msg: None)
+        self.changed = changed or (lambda: None)
+        self.one = threading.Lock()
+
+    def do(self, name, body, caller):
+        argv = [*self.cmd, name, "--by", f"{caller.kind} {caller.name}", "--scope", caller.scope]
+        env = {k: v for k, v in os.environ.items() if k not in project.REBASE and k not in ("TASKQ_DRY", "TASKQ_BY")}
+        if not self.one.acquire(timeout=P.API_DO_WAIT):
+            return refusal("timeout", f"{name} was not started: the action before it was still running after {P.API_DO_WAIT} s; try again")
         try:
-            o = json.loads(line)
-        except ValueError:
-            o = None
-        if r.returncode == 0 and isinstance(o, dict) and "error" not in o:
-            return answer(200, line)
-        e = o.get("error") if isinstance(o, dict) else None
-        if r.returncode and isinstance(e, dict) and e.get("kind") in P.API_ERRORS and isinstance(e.get("text"), str):
-            return refusal(e["kind"], e["text"])
-        last = (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:300]
-        self.log(f"hub API: {name}: exit {r.returncode}: {last}")
-        return refusal("failed", f"{name} could not be made (exit {r.returncode}): {last}")
+            r = subprocess.run(argv, cwd=self.d, env=env, input=body, capture_output=True, timeout=P.API_DO_TIMEOUT + DO_SLACK)
+        except subprocess.TimeoutExpired:
+            self.log(f"hub API: {name} for {caller.kind} {caller.name} not done within {P.API_DO_TIMEOUT + DO_SLACK} s")
+            return refusal("timeout", f"{name} was not done in time; it may have changed something (taskq hub get ops lists what ran)")
+        except OSError as e:
+            self.log(f"hub API: {name}: {e}")
+            return refusal("failed", f"{name} could not be run: {e}")
+        finally:
+            self.changed()
+            self.one.release()
+        return outcome(r, name, "run", self.log)
+
+
+def body_of(h):
+    """The body of a POST: Content-Length bytes, at most API_BODY, sent within BODY_WAIT seconds -> them, or None (not read)."""
+    try:
+        n = int(h.headers.get("Content-Length") or "")
+    except ValueError:
+        return None
+    if h.headers.get("Transfer-Encoding") or not 0 <= n <= P.API_BODY:
+        return None
+    sock = h.connection
+    was = sock.gettimeout()
+    sock.settimeout(BODY_WAIT)
+    try:
+        b = h.rfile.read(n)
+    except OSError:
+        return None
+    finally:
+        sock.settimeout(was)
+    return b if len(b) == n else None
 
 
 def read_front(d):
@@ -212,24 +289,26 @@ class Front:
 
 
 class Gateway:
-    def __init__(self, d, cmd=None, log=None):
+    def __init__(self, d, cmd=None, log=None, act=None):
+        """cmd, act: the commands that make documents and run actions (tests give their own)."""
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log)
+        self.acts = Actions(d, act, log, self.docs.forget)
         self.keys = devices.Registry(d)
         self.check = devices.Verifier(self.keys, log)
-        self.mounts = (Mount(P.UI_PREFIX, self.person, True, True), Mount(P.DEVICE_PREFIX, self.device, False, False))
+        self.mounts = (Mount(P.UI_PREFIX, self.person, True, True, False), Mount(P.DEVICE_PREFIX, self.device, False, False, True))
 
     def wanted(self):
         """Someone may call at any time: a front proxy is recorded, or a device has a key."""
         return bool(self.proxies() or self.keys.names())
 
     # ---- callers ----
-    def person(self, h):
+    def person(self, h, body=b""):
         name = (h.headers.get(P.UI_USER_HEADER) or "").strip() if h.client_address[0] in self.proxies() else ""
         return Grant(Caller("person", name, "read"), None) if name else None
 
-    def device(self, h):
-        got = self.check(h.command, h.path, h.headers.get("Authorization"))
+    def device(self, h, body=b""):
+        got = self.check(h.command, h.path, h.headers.get("Authorization"), body)
         if got is None:
             return None
         r, nonce = got
@@ -264,23 +343,31 @@ class Gateway:
         bare, rest = path == m.prefix.rstrip("/"), path[len(m.prefix):]
         name = rest[len(P.API_PATH):] if rest.startswith(P.API_PATH) else None
         known = m.page and (bare or rest in STATIC) if name is None else name == "" or bool(NAME_RE.fullmatch(name))
-        if method not in READS:
+        takes = READS + (RUNS if m.acts and name else ())  # name: a document or an action (the command that makes or runs it tells which)
+        body = body_of(h) if method in RUNS and method in takes else b""
+        if body is None or method not in takes:
             h.close_connection = True  # its body is left unread
         if m.hidden:
             g = m.who(h)
             if g is None or not known:  # the same answer to a stranger and for a path that is nothing here
                 return h.reply(404)
         else:
-            if method not in READS:
-                return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)})
-            g = m.who(h)
+            if method not in takes:
+                return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)})
+            if body is None:
+                return self.send(h, refusal("bad_request", f"an action's body: a JSON object of at most {P.API_BODY} bytes, with Content-Length"), JSON)
+            g = m.who(h, body)
             if g is None:
                 return self.send(h, refusal("unauthorized", f"no device credentials that hold ({P.DEVICE_AUTH}; taskq login)"), JSON,
                                  {"WWW-Authenticate": P.DEVICE_AUTH})
             if not known:
                 return self.send(h, refusal("not_found", f"nothing at {path}"), JSON, seal=g.seal)
-        if method not in READS:
-            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)}, g.seal)
+        if method not in takes:
+            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)}, g.seal)
+        if method in RUNS:
+            if query:
+                return self.send(h, refusal("bad_request", "an action takes its parameters in the body, not in the query"), JSON, seal=g.seal)
+            return self.send(h, self.acts.do(name, body, g.caller), JSON, {"Allow": ", ".join(READS)}, g.seal)
         if bare:
             return self.redirect(h, m.prefix)
         if name is None:
@@ -293,14 +380,16 @@ class Gateway:
             params = parameters(query)
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON, seal=g.seal)
-        return self.send(h, self.docs.get(name, params), JSON, seal=g.seal)
+        return self.send(h, self.docs.get(name, params), JSON, {"Allow": ", ".join(RUNS) if m.acts else ""}, g.seal)
 
     # ---- answering ----
     def send(self, h, a, ctype, more=None, seal=None):
+        """more: headers; Allow only goes out with a 405 (the methods the path does take)."""
         zipped = a.gz is not None and "gzip" in (h.headers.get("Accept-Encoding") or "")
         body = a.gz if zipped else a.raw
         h.send_response(a.status)
-        more = {**(more or {}), **(seal(a.status, a.raw) if seal else {})}
+        more = {k: v for k, v in (more or {}).items() if k != "Allow" or a.status == 405}
+        more.update(seal(a.status, a.raw) if seal else {})
         for k, v in {**HEADERS, **more, "Content-Type": ctype, "Content-Length": str(len(body)), "Vary": "Accept-Encoding"}.items():
             h.send_header(k, v)
         if zipped:

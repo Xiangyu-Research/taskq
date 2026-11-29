@@ -668,20 +668,35 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
 
 #### Hub API: the web console and other machines
 
-The hub's queue can be read in a browser at `<public address>/ui/`, and from other machines signed in to the hub (`taskq login`)
-with the usual commands. Four layers, each usable on its own:
+The hub's queue can be read in a browser at `<public address>/ui/`, and read and changed from other machines signed in to the hub
+(`taskq login`) with the usual commands. Five layers, each usable on its own:
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last health round left on disk (it connects to no machine). `index` lists the
   documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq why`
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
-  exits 2 (`bad_request`) or 4 (`not_found`).
+  exits 2 (`bad_request`, or `not_allowed` for an action's name) or 4 (`not_found`). `ops [since=<seconds since the epoch>]`
+  is who changed what: the actions below, newest first (default: the last 7 days, at most 500).
+- **Actions** (`monitor/hubact.py`): `taskq hub do <action> [--by WHO] [--scope SCOPE]` runs one change to the hub queue on the
+  hub: `nice`, `stop`, `resume`, `retry` (`proto.API_ACTIONS`). Its parameters, a JSON object on stdin (`proto.API_ARGS`), are
+  checked and become the arguments of `taskq <action>` (task keys after `--`), run for WHO and stopped after 60 seconds; it
+  prints `API_DONE`, the command's exit code and the lines it printed, as one line of JSON. A request that cannot be run prints
+  the refusal object and exits 2, 3 (`forbidden`: SCOPE does not cover the action) or 4. Each run of these four commands on the
+  hub, typed there or asked over the API, is recorded unless it is a dry run: one event per key given (kind `op`; data: who,
+  the command, its arguments, its exit code), naming the caller (`TASKQ_BY`, which `hub do` sets to WHO: `device <name>` over
+  the API; else `<user>@<host>`). `taskq why` shows them among the task's events.
 - **Gateway** (`sync/web.py`, on the file service): the same documents under two mounts, `/ui/` for people and `/device/` for
   machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
   `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
   live project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
-  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Only GET and HEAD.
+  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Under `/device/`,
+  `POST /device/api/v1/<action>` with the parameters as a JSON body (at most 64 KiB, with `Content-Length`) runs that action
+  through `taskq hub do` for a device whose scope covers it. Actions run one at a time: a request waits at most 20 seconds for
+  the one before, then the action at most 60, so the answer comes within the 100 seconds Cloudflare waits for one
+  (`API_DO_WAIT`, `API_DO_TIMEOUT`). An action is never kept or run twice, and once one has run the kept documents no longer
+  serve. Any other method is refused with 405 and `Allow`. People run no actions yet: the console would first need a guard
+  against other sites posting with the person's sign-in.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
   when it should finish, what is due in the next 24 hours, progress by step), a table of every task to filter and sort, and one
   page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
@@ -708,8 +723,9 @@ Who gets in, machines (`/device/`):
 - Each machine has its own key, made on the hub: `taskq device add <name>` prints it once (`tq1.<name>.<secret>`) with the
   `taskq login` line to run there; `taskq device list` shows each device, who made its key and its last request;
   `taskq device rm <name>` revokes. Keys are kept in `tunnel_srv/devices/` in the state dir (0600), which the file service reads
-  at every request, so a new or revoked key counts at once; each change is an event (kind `device`). A key has a scope; `read`
-  is the only one so far (`proto.API_SCOPES`).
+  at every request, so a new or revoked key counts at once; each change is an event (kind `device`). A key has a scope
+  (`proto.API_SCOPES`): `read` reads the documents, `operate` also runs the actions (`taskq device add <name> --scope operate`;
+  with `--replace` for a device that has a key, which then needs `taskq login` again).
 - Every request is signed with the key: method, path and query, the body's digest, the time (within 5 minutes of the hub's) and
   a nonce used once (`proto.DEVICE_AUTH`). Anything else under `/device/` gets 401 with `WWW-Authenticate: taskq-v1`; why a
   signed request was refused goes to `serve.log`, once a minute per reason. Every answer, refusals included, carries the hub's
@@ -728,6 +744,10 @@ On the signed-in machine (`sync/hubclient.py`):
   inside a task, or in a project on its own hub; in a project on another machine a line on stderr says the hub answered. When no
   usable answer comes (the hub cannot be reached, it refuses the key, an answer without its signature) the command says what to
   do and exits 1.
+- With a key of scope `operate`, `taskq nice`, `stop`, `resume` and `retry` (the options `proto.API_ARGS` lists) are run by the
+  hub under the same rule, recorded with the device as who did it; the machine prints what the command printed there and exits
+  with its exit code. With a key of scope `read` they exit 3 saying how to get `operate`. An action whose answer is lost on the
+  way may have run all the same: `taskq hub get ops` lists what ran and who asked.
 
 ### GPU pad
 

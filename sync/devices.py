@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Device keys: machines that read the hub API over the network, under proto.DEVICE_PREFIX on the store's file service.
+"""Device keys: machines that use the hub API over the network, under proto.DEVICE_PREFIX on the store's file service.
 
-    taskq device add <name> [--scope read] [--note TEXT] [--replace]   make a key for one device and print it, once
+    taskq device add <name> [--scope read|operate] [--note TEXT] [--replace]   make a key for one device and print it, once
     taskq device list [--json]                                         the devices, who made each key, when each last asked something
     taskq device rm <name>...                                          revoke keys
 
@@ -205,7 +205,8 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("add", help="make a key for one device and print it, once")
     p.add_argument("name", help=f"the device's name ({P.DEVICE_NAME})")
-    p.add_argument("--scope", choices=list(P.API_SCOPES), default="read", help="what the device may do (default read)")
+    p.add_argument("--scope", choices=list(P.API_SCOPES), default="read",
+                   help="what the device may do: " + "; ".join(f"{k}: {v}" for k, v in P.API_SCOPES.items()) + " (default read)")
     p.add_argument("--note", help="what the device is, shown by taskq device list")
     p.add_argument("--replace", action="store_true", help="the device has a key already: make a new one; the old one stops working")
     p = sub.add_parser("list", help="the devices, who made each key and when each last asked something")
@@ -233,9 +234,10 @@ def main(argv):
             print("no device keys (taskq device add <name>)")
         else:
             w = max(len("device"), *(len(r["name"]) for r in rows)) + 2
-            print(f"{'device':<{w}}{'scope':<7}{'made':<18}{'last request':<18}note")
+            s = max(map(len, P.API_SCOPES)) + 2
+            print(f"{'device':<{w}}{'scope':<{s}}{'made':<18}{'last request':<18}note")
             for r in rows:
-                print(f"{r['name']:<{w}}{r['scope']:<7}{when(r['made']):<18}{when(r['seen']):<18}" + " ".join(filter(None, (r["note"], f"(by {r['by']})"))))
+                print(f"{r['name']:<{w}}{r['scope']:<{s}}{when(r['made']):<18}{when(r['seen']):<18}" + " ".join(filter(None, (r["note"], f"(by {r['by']})"))))
         return 0
     import events
     import switches

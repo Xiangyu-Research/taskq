@@ -151,6 +151,12 @@ def doc_list():
     return [f"  {n:{w}}{' '.join(f'{k}=<value>' for k in needs)}{' ' if needs else ''}{text}" for n, (needs, takes, text) in P.API_DOCS.items()]
 
 
+def action_list():
+    """The actions of the hub API (proto.API_ACTIONS), one line each with the scope they need, as taskq hub do --help lists them."""
+    w = max(map(len, P.API_ACTIONS)) + 2
+    return [f"  {n:{w}}{text} [{scope}; {', '.join([*needs, *(f'[{k}]' for k in takes)])}]" for n, (needs, takes, scope, text) in P.API_ACTIONS.items()]
+
+
 def problems(doc):
     """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids, and the notes."""
     out = [f"as of the health check at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])

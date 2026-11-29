@@ -2,6 +2,7 @@
 """Tests for sync/devices.py: device keys and their text, signing, the hub's key files and their check, and taskq device
 add / list / rm (temp HOME and state dir, the fixture's hub). Connects to no machine.  python3 sync/test_devices.py"""
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -185,14 +186,15 @@ new = devices.parse_key(r.stdout.splitlines()[-1]) if r.returncode == 0 else Non
 ok("--replace: a new key; the old one no longer works", r.returncode == 0 and "replaced (the old one no longer works)" in r.stdout and new[1] != key[1]
    and devices.Registry(os.path.dirname(KEYS)).get("mac")["secret"] == new[1], (r.stdout, r.stderr))
 ok("a name that is not one, a scope that is not one: refused", tq("device", "add", "My-Mac").returncode == 2 and tq("device", "add", "pc", "--scope", "x").returncode == 2)
-tq("device", "add", "box2", "--note", "spare")
+tq("device", "add", "box2", "--note", "spare", "--scope", "operate")
 r, j = tq("device", "list"), tq("device", "list", "--json")
 o = json.loads(j.stdout) if j.returncode == 0 else {}
 ok("list: each device with its scope, when it was made, its last request (never yet) and note, and who made it; never a secret",
    r.returncode == 0 and r.stdout.splitlines()[0].split() == ["device", "scope", "made", "last", "request", "note"]
    and [x.split()[0] for x in r.stdout.splitlines()[1:]] == ["box2", "mac"] and "never" in r.stdout and " spare (by " in r.stdout
    and r.stdout.splitlines()[2].endswith("never             (by " + r.stdout.split("(by ")[-1].strip()), r.stdout)
-ok("list: the columns line up", len({x.index("read") for x in r.stdout.splitlines()[1:]} | {r.stdout.index("scope")}) == 1
+ok("list: the columns line up, the widest scope too", len({x.index(w) for x, w in zip(r.stdout.splitlines(), ("scope", "operate", "read"))}) == 1
+   and len({re.search(r"\d{4}-\d\d-\d\d", x).start() for x in r.stdout.splitlines()[1:]} | {r.stdout.index("made")}) == 1
    and new[1] not in r.stdout + j.stdout, r.stdout)
 ok("list --json: proto.DEVICE_LIST of DEVICE_ROW", tuple(o) == P.DEVICE_LIST and o["version"] == P.VERSION and all(tuple(x) == P.DEVICE_ROW for x in o["devices"])
    and [(x["name"], x["note"], x["seen"]) for x in o["devices"]] == [("box2", "spare", None), ("mac", None, None)], j.stdout)
@@ -203,7 +205,7 @@ ev = tq("events", "--kind", P.EV_DEVICE, "--json", "--since", "all")
 rows = [json.loads(x) for x in ev.stdout.splitlines() if x.startswith("{")]
 ok("each key made, replaced and revoked is in the event log, with the device as its key and who did it",
    [(x["key"], x["msg"]) for x in rows] == [("mac", "device key made: mac (read)"), ("mac", "device key replaced: mac (read)"),
-                                              ("box2", "device key made: box2 (read)"), ("box2", "device key revoked: box2")]
+                                              ("box2", "device key made: box2 (operate)"), ("box2", "device key revoked: box2")]
    and all(x["data"].get("by") for x in rows), ev.stdout + ev.stderr)
 r = tq("device", "list", TASKQ_MACHINE="site-pueue")
 ok("on another machine than the hub: refused, naming the hub", r.returncode == P.EXIT["no_queue"] and "runs on the hub (hub)" in r.stderr, r.stderr)

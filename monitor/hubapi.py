@@ -9,7 +9,8 @@ and the web console (sync/ui/) draws its page from them. A document depends only
 what the hub has on disk, so it is as of the last health round; making one connects to no machine.
 
 A request that cannot be answered prints {version, error: {kind, text}} instead (proto.API_ERROR) and exits with 2
-(bad_request: unknown, repeated or missing parameter) or 4 (not_found: no such document, or nothing under that parameter).
+(bad_request: unknown, repeated, missing or malformed parameter; not_allowed: an action, run by taskq hub do) or 4 (not_found:
+no such document, or nothing under that parameter).
 """
 import json
 import os
@@ -24,7 +25,7 @@ sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
 NAME = {text: word for word, text in P.TASK_WORDS.items()}
-CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"])
+CODES = dict(bad_request=P.EXIT["api_bad"], not_allowed=P.EXIT["api_bad"], not_found=P.EXIT["api_none"])
 
 
 class Refused(Exception):
@@ -81,7 +82,9 @@ def count(c):
 # ---------------- documents ----------------
 def index(now):
     docs = [cut(P.API_DOC, dict(name=n, needs=list(needs), takes=list(takes), text=text)) for n, (needs, takes, text) in P.API_DOCS.items()]
-    return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
+    acts = [cut(P.API_ACTION, dict(name=n, needs=list(needs), takes=list(takes), scope=scope, text=text))
+            for n, (needs, takes, scope, text) in P.API_ACTIONS.items()]
+    return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs, actions=acts))
 
 
 def summary(now, d=None):
@@ -126,13 +129,33 @@ def task(now, key, d=None):
     return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=why.show(o)))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task)
+def ops(now, since=None):
+    import db as D
+    import events
+    if since is not None and not re.fullmatch(r"\d{1,12}", since):
+        raise Refused("bad_request", "since must be whole seconds since the epoch")
+    t0 = epoch(now) - P.API_OPS_BACK if since is None else int(since)
+    db = D.connect(ro=True)
+    rows = events.query(db, since=t0, kind=P.EV_OP) if db is not None else []
+    done = {}  # one action wrote one event per key it named, all at one time with the same data
+    for r in rows:
+        o = done.setdefault((r["t"], r["data"]), dict(t=int(r["t"]), data=json.loads(r["data"] or "null") or {}, keys=[], text=r["msg"]))
+        if r["key"]:
+            o["keys"].append(r["key"])
+    out = [cut(P.API_OP, dict(t=o["t"], by=o["data"].get("by"), action=o["data"].get("cmd"), args=o["data"].get("args"), rc=o["data"].get("rc"),
+                              keys=o["keys"], text=o["text"])) for o in list(done.values())[::-1][:P.API_OPS_MOST]]
+    return cut(P.API_OPS, dict(version=P.API_VERSION, now=epoch(now), since=t0, ops=out))
+
+
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, ops=ops)
 
 
 def get(name, params=None, now=None):
     """-> the document (a dict whose top level is the table API_DOCS names); raises Refused."""
     params = dict(params or {})
     if name not in P.API_DOCS:
+        if name in P.API_ACTIONS:
+            raise Refused("not_allowed", f"{name} is an action: run it (POST; taskq hub do)")
         raise Refused("not_found", f"no document {name} (there are: {', '.join(P.API_DOCS)})")
     needs, takes, _ = P.API_DOCS[name]
     for k in params:
@@ -162,7 +185,7 @@ def usage():
     import views
     return "\n".join(["usage: taskq hub get <document> [<parameter>=<value> ...]", "", __doc__.split("\n\n")[0].split(": ", 1)[1], "", "documents:"]
                      + views.doc_list() + ["", "Fields: queue/proto.py (API_*). A refused request prints {version, error: {kind, text}} and exits with "
-                               f"{CODES['bad_request']} (bad_request) or {CODES['not_found']} (not_found)."])
+                               f"{CODES['bad_request']} (bad_request, not_allowed) or {CODES['not_found']} (not_found)."])
 
 
 def main(argv):

@@ -278,8 +278,8 @@ EXIT = dict(
     stage_later=75,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
     old_bundle=66,
-    # taskq hub get (monitor/hubapi.py): API_ERRORS bad_request, not_found
-    api_bad=2, api_none=4,
+    # taskq hub get and hub do (monitor/hubapi.py, hubact.py): API_ERRORS bad_request and not_allowed, not_found, forbidden
+    api_bad=2, api_none=4, api_forbidden=3,
     # common.run: timeout, failed to start
     timeout=124,
 )
@@ -541,6 +541,7 @@ ENV["TASKQ_ADMITTED"] = ("run", "1 = the consumer checked the GPU before claimin
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_LOGIN"] = ("run", "this machine's login to a hub instead of LOGIN (sync/hubclient.py)")
+ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in what it changes (EV_OP events, switches); taskq hub do sets it to the API caller; default <user>@<host>")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan / tick -n): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/pueue.py worker commands strip them
@@ -746,6 +747,10 @@ EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one round (queue/intents.py) was made or changed state
 EV_DEVICE = "device"  # event kind: a device key was made, replaced or revoked (taskq device; key: the device)
+# event kind: a command of API_ACTIONS changed the hub queue, typed on the hub or asked over the hub API; one event per key given
+# (none: one without a key), not for a dry run. data: OP_DATA
+EV_OP = "op"
+OP_DATA = ("by", "cmd", "args", "rc")  # by: who (TASKQ_BY, else <user>@<host>); cmd: the action; args: the command's arguments; rc: its exit code
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_KINDS = dict(
@@ -775,28 +780,43 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to callers it knows (sync/web.py); the console page (sync/ui/)
 # is one such reader. A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last health round); making one connects to no machine.
+# It takes changes as actions: each one is a taskq command run on the hub for the caller (taskq hub do, monitor/hubact.py), its
+# answer what that command printed and its exit code, recorded with who asked (EV_OP). Callers whose scope covers it only.
 API_VERSION = 1               # in the path and in every document; fields are add-only, bump only when one changes or goes
-API_PATH = "api/v1/"          # under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document
+# under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document;
+# POST <mount><API_PATH><action> with a JSON object of its parameters as the body (application/json) -> API_DONE
+API_PATH = "api/v1/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
 API_TIMEOUT = 60              # seconds one document may take
 API_BUILDS = 4                # documents made at once; further requests wait
 API_KEPT = 64                 # answers kept for API_CACHE
 API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
-API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
+API_NAME = r"[a-z][a-z0-9_]*"  # a document's, an action's or a parameter's name
 API_HELLO = ("api", "caller")  # api: API_VERSION; caller: API_CALLER
 API_CALLER = ("kind", "name", "scope")  # kind: a key of API_CALLERS; scope: a key of API_SCOPES, what the caller may do
 API_CALLERS = dict(person="someone the front proxy signed in (the UI_PREFIX mount); name: who, as the proxy names them",
                    device="a machine holding a device key (the DEVICE_PREFIX mount); name: the device's name (taskq device)")
-API_SCOPES = dict(read="read the documents")  # a person reads; a device has the scope its key was made with
-# A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
-# EXIT api_bad / api_none for the first two; the others come from the file service only
+# what a caller may do; each covers the ones before it. A person reads; a device has the scope its key was made with
+API_SCOPES = dict(read="read the documents", operate="read the documents and run the actions (API_ACTIONS)")
+
+
+def covers(scope, need):
+    """Whether a caller with scope may do what needs the scope need."""
+    order = list(API_SCOPES)
+    return scope in order and need in order and order.index(scope) >= order.index(need)
+
+
+# A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get and taskq hub do print the same object
+# and exit with EXIT api_bad (bad_request, not_allowed), api_forbidden (forbidden) or api_none (not_found); unauthorized,
+# failed and timeout come from the file service only
 API_ERROR = ("version", "error")
 API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request
                   unauthorized=401,  # DEVICE_PREFIX: no device credentials, or ones that do not hold (unsigned; WWW-Authenticate: DEVICE_AUTH)
-                  not_found=404,    # no such document, or nothing under that parameter
-                  not_allowed=405,  # a method the path does not take
-                  failed=500,       # the document could not be made
-                  timeout=504)      # not made within API_TIMEOUT
+                  forbidden=403,    # the caller's scope does not cover the action
+                  not_found=404,    # no such document or action, or nothing under that parameter
+                  not_allowed=405,  # a method the path does not take: a document is read (GET, HEAD), an action is run (POST)
+                  failed=500,       # the document could not be made, or the action not run
+                  timeout=504)      # not made within API_TIMEOUT, not done within API_DO_TIMEOUT
 # document -> (parameters it needs, parameters it takes, what it is). In every document: times are whole seconds since the
 # epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
 API_DOCS = dict(
@@ -804,9 +824,38 @@ API_DOCS = dict(
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq why prints; API_TASK_PAGE)"),
+    ops=((), ("since",), "who changed what: the actions run on the hub queue since then (whole seconds since the epoch; default "
+                         "API_OPS_BACK ago), newest first, at most API_OPS_MOST (API_OPS)"),
 )
-API_INDEX = ("version", "documents")  # documents: [API_DOC]
+API_INDEX = ("version", "documents", "actions")  # documents: [API_DOC]; actions: [API_ACTION]
 API_DOC = ("name", "needs", "takes", "text")
+API_ACTION = ("name", "needs", "takes", "scope", "text")
+# action -> (parameters it needs, parameters it takes, the scope it needs, what it does). The command run is taskq <action>,
+# its arguments made from the parameters (API_ARGS); what it changes is recorded as EV_OP with the caller as by. Never kept
+# or repeated: a request whose answer was lost may have been done (the document ops lists what ran)
+API_ACTIONS = dict(
+    nice=(("keys", "nice"), ("dry_run",), "operate", "change tasks' nice; a task sent to an executor changes there too (taskq nice)"),
+    stop=(("keys",), ("why",), "operate", "stop tasks: not claimed again, a running one stops (taskq stop)"),
+    resume=(("keys",), (), "operate", "undo taskq stop (taskq resume)"),
+    retry=((), ("keys", "exp", "all_failed", "site"), "operate", "run failed or skipped tasks again now (taskq retry)"),
+)
+# an action's parameter -> (JSON type: text, int, bool or [text]; its option in taskq <action>, then aliases (none: the
+# command's positional arguments, after --); what it is). A bool is the bare option when true; text has no line breaks
+API_ARGS = dict(
+    keys=("[text]", (), "task keys"),
+    nice=("int", ("--nice",), "the nice to set"),
+    dry_run=("bool", ("-n", "--dry-run"), "only show what would change"),
+    why=("text", ("--why",), "why, kept with the stop"),
+    exp=("text", ("--exp",), "every task of this experiment"),
+    all_failed=("bool", ("--all-failed",), "every task with failures, a failure tail or a failure skip"),
+    site=("text", ("--site", "--worker"), "only that executor's skips and claim"),
+)
+API_BODY = 65536              # most bytes in an action's body
+# actions run one at a time: the file service waits at most API_DO_WAIT for the one before, then API_DO_TIMEOUT for this one,
+# together within the 100 s Cloudflare waits for a reply (taskq hub do stops taskq <action> at API_DO_TIMEOUT)
+API_DO_WAIT = 20
+API_DO_TIMEOUT = 60           # seconds one action may take (it may reach executors)
+API_DONE = ("version", "action", "rc", "out", "err")  # rc: the exit code of taskq <action> on the hub; out, err: the lines it printed there
 # now: when it was made; checked: the last health round; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it
@@ -832,6 +881,12 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq why
 # --json (its own times are text); page: the text taskq why prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
+API_OPS = ("version", "now", "since", "ops")  # ops: [API_OP]
+# one action run on the hub (its EV_OP events): t: when; by, action, args, rc: OP_DATA (action: its cmd); keys: the tasks it
+# named (none for retry --exp, --all-failed or worker); text: the line taskq events shows
+API_OP = ("t", "by", "action", "args", "rc", "keys", "text")
+API_OPS_BACK = 7 * 86400
+API_OPS_MOST = 500
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each health

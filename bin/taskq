@@ -408,9 +408,12 @@ TREE = {
         "list": Cmd("the devices, who made each key and when each last asked something ([--json])", py("devices", "list", prog="taskq device"), own_help=True),
         "rm": Cmd("revoke keys: their requests are refused from now on (<name>...)", py("devices", "rm", prog="taskq device"), own_help=True),
     }),
-    "hub": Group("the hub's API (documents are frozen: fields are add-only)", {
+    "hub": Group("the hub's API: documents to read, actions to run (fields are add-only)", {
         "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
                    py("hubapi", prog="taskq hub get"), own_help=True),
+        "do": Cmd("run one action of the hub API (a change to the hub queue) as the file service runs it for a caller (<action> [--by WHO] "
+                  "[--scope SCOPE], parameters as a JSON object on stdin; prints what the command printed and its exit code as a line of JSON)",
+                  py("hubact", prog="taskq hub do"), own_help=True),
     }, hidden=True),
     "internal": Group("steps the scheduler queues itself", {
         "stage": Cmd("transfer data, add to the executor queue (exit code 75 when no slot)", py("relay", "stage", prog="taskq internal"), own_help=True),
@@ -457,12 +460,14 @@ READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "
              "switch list", "intents", "hub get", "device list"}
 WRITES = {"intents": "--drop"}
 REMOTE = {"status", "problems", "why", "hub get"}  # read-only commands a machine signed in to a hub asks it for (sync/hubclient.py)
+ACTS = {"nice", "stop", "resume", "retry"}  # the hub API's actions (proto.API_ACTIONS): a machine signed in to a hub has the hub run them
+LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 
 
 def remote(cmd, argv, given, root):
-    """A REMOTE command run with neither --here nor a project given: the hub this machine is signed in to answers it (-> the
-    hubclient module), unless this runs inside a task, or this machine is the hub of the project found here (-> None)."""
-    if cmd not in REMOTE or given or os.environ.get("TASKQ_TASK") or os.environ.get("TASKQ_ROOT"):
+    """A REMOTE or ACTS command run with neither --here nor a project given: the hub this machine is signed in to answers or runs
+    it (-> the hubclient module), unless this runs inside a task, or this machine is the hub of the project found here (-> None)."""
+    if cmd not in REMOTE | ACTS or given or os.environ.get("TASKQ_TASK") or os.environ.get("TASKQ_ROOT"):
         return None
     hc = load("hubclient")
     if hc is None or not hc.answers(cmd, argv) or not hc.signed_in():
@@ -493,18 +498,19 @@ def live_root(found):
     return root
 
 
-def use_project(explicit, read_only=False):
+def use_project(explicit, live=False):
     """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout).
-    read_only (a READ_ONLY command without --here): the hub's live project instead, when live_root gives one."""
+    live (a READ_ONLY or LIVE command without --here, or help asked for outside a project): the hub's live project instead,
+    when live_root gives one."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import project
     root = project.find(explicit)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     if given and not os.path.isfile(os.path.join(root, project.NAME)):
         raise ValueError(f"{root} has no {project.NAME}")
-    live = live_root(root) if read_only and not given else None
+    live = live_root(root) if live and not given else None
     if live:
-        say(f"reading the hub's live project {live}" + (f" instead of {root} (--here reads this checkout)" if root else ""))
+        say(f"using the hub's live project {live}" + (f" instead of {root} (--here: this checkout)" if root else ""))
         os.environ["TASKQ_PROJECT"] = root = live
     if root:
         project.export(root, force=bool(explicit or live))
@@ -547,6 +553,7 @@ def main(argv):
     if reads:
         os.environ["TASKQ_DRY"] = "1"
     read_only = reads and not here and not set(rest) & set(HELP)
+    acting = name in ACTS and not here
     if name == "help":  # taskq help [command...] = taskq [command...] --help
         return main([*rest, "--help"]) if rest else main(["--help"])
     node = TREE.get(name)
@@ -567,15 +574,18 @@ def main(argv):
         return node.fn(rest, prog)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     try:
-        root = use_project(explicit, read_only)
+        asking = bool(set(rest) & set(HELP))
+        root = use_project(explicit, read_only or (prog[len("taskq "):] in LIVE and not here and not asking))
+        if root is None and asking and not here:  # help outside a project: the hub's live project's, on the hub
+            root = use_project(explicit, True)
     except ValueError as e:
         say(str(e))
         return USAGE
-    helping = reads and not here and set(rest) & set(HELP) and root is None
-    hc = remote(prog[len("taskq "):], rest, given, root) if read_only or helping else None
+    helping = (reads or acting) and not here and set(rest) & set(HELP) and root is None
+    hc = remote(prog[len("taskq "):], rest, given, root) if read_only or acting or helping else None
     if hc:
         if root:
-            say(f"asking the hub this machine is signed in to instead of {root} (--here reads this checkout)")
+            say(f"asking the hub this machine is signed in to instead of {root} (--here: this checkout)")
         return run(lambda: hc.answer(prog[len("taskq "):], rest), prog, rest)
     if not has_config():
         say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")

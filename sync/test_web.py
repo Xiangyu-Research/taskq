@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices, and the
-console page, on the file service. Run on the hub."""
+"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices (documents
+and actions), and the console page, on the file service. Run on the hub."""
 import atexit
 import gzip
 import http.client
@@ -8,10 +8,12 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import re
 import time
 import urllib.parse
 
@@ -111,6 +113,45 @@ mark("e")
 sys.exit(code)
 ''' % (RUNS, web.project.REBASE))
 CMD = [sys.executable, FAKE]
+ACTF = os.path.join(T, "act.py")
+ACTS = os.path.join(T, "acts")
+with open(ACTF, "w") as f:
+    f.write('''import json, os, sys, time
+name, by, scope = sys.argv[1], sys.argv[sys.argv.index("--by") + 1], sys.argv[sys.argv.index("--scope") + 1]
+body = sys.stdin.buffer.read()
+def mark(c):
+    with open(%r, "a") as f:
+        f.write(c)
+def err(kind, text, code):
+    print(json.dumps(dict(version=1, error=dict(kind=kind, text=text))))
+    mark("e")
+    sys.exit(code)
+mark("s")
+if name == "slow":
+    time.sleep(json.loads(body)["t"])
+if scope != "operate":
+    err("forbidden", f"{name} needs the scope operate; this caller has {scope}", 3)
+if name == "summary":
+    err("not_allowed", "summary is a document: read it (GET)", 2)
+if name == "crash":
+    sys.stderr.write("Traceback (most recent call last):\\nValueError: boom\\n")
+    mark("e")
+    sys.exit(1)
+seen = dict(argv=sys.argv[1:], body=body.decode(), cwd=os.getcwd(), env=[k for k in %r + ("TASKQ_DRY", "TASKQ_BY") if k in os.environ])
+print(json.dumps(dict(version=1, action=name, rc=0, out=[json.dumps(seen)], err=["a line on stderr"])))
+mark("e")
+''' % (ACTS, web.project.REBASE))
+ACT = [sys.executable, ACTF]
+
+
+def acts():
+    try:
+        with open(ACTS) as f:
+            s = f.read()
+        os.unlink(ACTS)
+        return s
+    except OSError:
+        return ""
 
 
 def runs(reset=True):
@@ -223,10 +264,10 @@ def serve(d, gate):
     return port
 
 
-def ask(port, path, method="GET", **headers):
+def ask(port, path, method="GET", body=None, **headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
     try:
-        c.request(method, path, body=b"x=1" if method in ("POST", "PUT") else None, headers=headers)
+        c.request(method, path, body=b"x=1" if body is None and method in ("POST", "PUT") else body, headers=headers)
         r = c.getresponse()
         return r.status, r.read(), {k: v for k, v in r.getheaders() if k not in ("Date", "Server")}
     finally:
@@ -244,7 +285,7 @@ def err(r):
 U, API = P.UI_PREFIX, P.UI_PREFIX + P.API_PATH
 USER = {P.UI_USER_HEADER: "alice"}
 glog = []
-gw = web.Gateway(D, CMD, glog.append)
+gw = web.Gateway(D, CMD, glog.append, ACT)
 port = serve(D, gw)
 NONE = ask(port, "/nothing/here")
 ok("no record yet: nothing under the mount, signed-in header or not, and a browser at the root is not sent on",
@@ -278,9 +319,10 @@ ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encodi
    and int(h["Content-Length"]) == len(z) < len(plain[1]))
 s, b_, h = ask(port, API + "big", "HEAD", **USER)
 ok("HEAD: what GET answers, without the body", (s, b_, h["Content-Length"]) == (200, b"", str(len(plain[1]))) and ask(port, U, "HEAD", **USER)[:2] == (200, b""))
-r = [ask(port, p, m, **USER) for p in (API + "echo", API, U, U + "app.js") for m in ("POST", "PUT")]
-ok("another method on a route: not_allowed, naming the methods it takes",
-   [err(x) for x in r] == [(405, "not_allowed")] * 8 and all(x[2]["Allow"] == "GET, HEAD" for x in r))
+acts()
+r = [ask(port, p, m, **USER) for p in (API + "echo", API + "nice", API, U, U + "app.js") for m in ("POST", "PUT")]
+ok("another method on a route: not_allowed, naming the methods it takes; people run no actions (POST is not taken on a name)",
+   [err(x) for x in r] == [(405, "not_allowed")] * 10 and all(x[2]["Allow"] == "GET, HEAD" for x in r) and acts() == "")
 ok("only the routes exist: any other path under the mount is the file service's plain 404, whatever the method",
    [ask(port, p, **USER) for p in (U + "nope", U + "index.html", U + "app.js/", U + "../serve.key", U + "%2e%2e/serve.key", U + "/", U + "./", "/%75i/", "/UI/",
                                    U + "api", U + "api/", API.rstrip("/"), U + "api/v2/echo", API + "Echo", API + "echo/", API + "echo/x", API + "%65cho")] == [NONE] * 17
@@ -316,13 +358,14 @@ keys = devices.Registry(D)
 mac = keys.add("mac", "read", "test@here")
 
 
-def dask(path, rec=None, method="GET", sign=None, now=None, auth=None, **headers):
-    """A device request -> (status, body, headers, whether the answer is signed for it)."""
+def dask(path, rec=None, method="GET", sign=None, now=None, auth=None, body=None, signed=None, **headers):
+    """A device request (body: a POST's; signed: the body its credentials are made for, default body) -> (status, body, headers,
+    whether the answer is signed for it)."""
     rec = rec or mac
     nonce = None
     if auth is None:
-        auth, nonce = devices.credential(rec["name"], rec["secret"], method, sign or path, now=now)
-    s, b, h = ask(port, path, method, Authorization=auth, **headers)
+        auth, nonce = devices.credential(rec["name"], rec["secret"], method, sign or path, (body if signed is None else signed) or b"", now=now)
+    s, b, h = ask(port, path, method, body, Authorization=auth, **headers)
     raw = gzip.decompress(b) if h.get("Content-Encoding") == "gzip" else b
     good = nonce is not None and h.get(P.DEVICE_SIG) == devices.reply_sig(rec["secret"], rec["name"], nonce, s, raw)
     return s, raw, h, good
@@ -350,9 +393,11 @@ ok("refusals for a device are signed too: a query that cannot be taken, the comm
    [(x[0], err(x[:3])[1], x[3]) for x in (dask(DAPI + "echo?k=1&k=2"), dask(DAPI + "gone"), dask(DV + "nope"), dask(DAPI.rstrip("/")),
                                           dask(DV), dask(DAPI + "Echo"))]
    == [(400, "bad_request", True), (404, "not_found", True)] + [(404, "not_found", True)] * 4)
-r = [ask(port, p, m, **USER) for p in (DAPI, DAPI + "echo", DV + "nope") for m in ("POST", "PUT")]
-ok("another method: 405 naming GET and HEAD, before credentials are looked at (its body is left unread), unsigned",
-   [err(x) for x in r] == [(405, "not_allowed")] * 6 and all(x[2]["Allow"] == "GET, HEAD" and P.DEVICE_SIG not in x[2] for x in r))
+r = [ask(port, p, m, **USER) for p, m in ((DAPI, "POST"), (DV + "nope", "POST"), (DAPI, "PUT"), (DV + "nope", "PUT"), (DAPI + "echo", "PUT"))]
+ok("another method: 405 naming the methods the path takes (POST only on a name: a document's or an action's), before credentials "
+   "are looked at (its body is left unread), unsigned",
+   [err(x) for x in r] == [(405, "not_allowed")] * 5 and [x[2]["Allow"] for x in r] == ["GET, HEAD"] * 4 + ["GET, HEAD, POST"]
+   and not any(P.DEVICE_SIG in x[2] for x in r), r)
 auth, _ = devices.credential("mac", mac["secret"], "GET", DAPI)
 first, again = ask(port, DAPI, Authorization=auth), ask(port, DAPI, Authorization=auth)
 ok("a request sent again (the same nonce) is refused", first[0] == 200 and (again[0], err(again)[1]) == (401, "unauthorized"))
@@ -378,6 +423,99 @@ keys.remove("mac")
 ok("a key revoked: refused at once", dask(DAPI)[0] == 401)
 ok("device credentials count for nothing under the people's mount", ask(port, API, Authorization=devices.credential("x", "y" * 43, "GET", API)[0]) == NONE)
 mac = keys.add("mac", "read", "test@here")
+
+# ---------------- devices: actions ----------------
+op = keys.add("op", "operate", "test@here")
+acts()
+os.environ.update(TASKQ_PROJECT="/somewhere/else", TASKQ_DRY="1", TASKQ_BY="someone else")
+s, b_, h, good = dask(DAPI + "nice", rec=op, method="POST", body='{"keys":["a/b/1"],"nice":5}'.encode(), **{"Content-Type": "application/json"})
+for k in ("TASKQ_PROJECT", "TASKQ_DRY", "TASKQ_BY"):
+    del os.environ[k]
+o = json.loads(b_) if s == 200 else {}
+seen = json.loads(o["out"][0]) if o else {}
+ok("an action for a device of scope operate: run by the command in the file service's dir for the caller (by: device <name>, its "
+   "scope), the body on its stdin, without project variables, TASKQ_DRY or TASKQ_BY; its answer as it printed it, signed",
+   s == 200 and good and seen["argv"] == ["nice", "--by", "device op", "--scope", "operate"] and seen["body"] == '{"keys":["a/b/1"],"nice":5}'
+   and os.path.samefile(seen["cwd"], D) and seen["env"] == [] and o["err"] == ["a line on stderr"] and "Allow" not in h and acts() == "se", (s, b_))
+ok("the same action again is run again: never kept", dask(DAPI + "nice", rec=op, method="POST", body=b"{}")[0] == 200 and acts() == "se")
+r = [dask(DAPI + n, rec=rec, method="POST", body=b"{}") for n, rec in (("nice", mac), ("summary", op), ("crash", op))]
+ok("the command's refusals and failures for an action, signed: forbidden for a key of scope read, not_allowed (with Allow) for a "
+   "document, failed for a crash with its last error line",
+   [(x[0], err(x[:3])[1], x[3]) for x in r] == [(403, "forbidden", True), (405, "not_allowed", True), (500, "failed", True)]
+   and r[1][2]["Allow"] == "GET, HEAD" and "ValueError: boom" in json.loads(r[2][1])["error"]["text"] and acts() == "sesese", r)
+runs()
+r = [dask(DAPI + "echo?k=2", rec=op)[0] for _ in range(2)]
+seen = runs()
+dask(DAPI + "nice", rec=op, method="POST", body=b"{}")
+acts()
+ok("a document made before an action does not serve after it: the queue may have changed",
+   r == [200, 200] and seen == "se" and dask(DAPI + "echo?k=2", rec=op)[0] == 200 and runs() == "se", (r, seen))
+x = dask(DAPI + "nice?keys=a", rec=op, method="POST", body=b"{}")
+ok("an action with a query: bad_request, signed; nothing run", (x[0], err(x[:3])[1], x[3]) == (400, "bad_request", True) and acts() == "", x)
+x = dask(DAPI + "nice", rec=op, method="POST", body=b'{"nice":6}', signed=b'{"nice":5}')
+ok("the credentials cover the body: another body than the one signed is refused; nothing run", x[0] == 401 and acts() == "", x)
+x = dask(DAPI + "Nice", rec=op, method="POST", body=b"{}")
+ok("an action name that is not one: not_found, signed; nothing run", (x[0], err(x[:3])[1], x[3]) == (404, "not_found", True) and acts() == "")
+
+
+def raw(head, body=b"", wait=10):
+    """Send this request as written -> (status, unsigned, whether the server closed the connection)."""
+    c = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    try:
+        c.sendall(head.encode() + body)
+        got = b""
+        while True:
+            b = c.recv(65536)
+            if not b:
+                return int(got.split()[1]), P.DEVICE_SIG.encode() not in got, True
+            got += b
+            if b"\r\n\r\n" in got and len(got.split(b"\r\n\r\n", 1)[1]) >= int(re.search(rb"Content-Length: (\d+)", got).group(1)):
+                c.settimeout(1)
+                try:
+                    closed = c.recv(1) == b""
+                except socket.timeout:
+                    closed = False
+                return int(got.split()[1]), P.DEVICE_SIG.encode() not in got, closed
+    finally:
+        c.close()
+
+
+auth, _ = devices.credential("op", op["secret"], "POST", DAPI + "nice", b"{}")
+head = f"POST {DAPI}nice HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n"
+web.BODY_WAIT = 0.5
+t0 = time.time()
+r = [raw(head + f"Content-Length: {P.API_BODY + 1}\r\n\r\n", b"{" * 10), raw(head + "Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"),
+     raw(head + "\r\n"), raw(head + "Content-Length: 10\r\n\r\n", b"{}"), raw(head + "Content-Length: x\r\n\r\n", b"{}")]
+web.BODY_WAIT = 30
+ok("a body that is too long, chunked, without Content-Length, not all sent within BODY_WAIT, or of a length that is not one: "
+   "bad_request, unsigned, the connection closed; nothing run",
+   r == [(400, True, True)] * 5 and acts() == "" and time.time() - t0 < 5, r)
+r = raw(head + "Content-Length: 2\r\n\r\n", b"{}")
+ok("a body sent as it should be, over a connection kept open: run, and the connection stays open", r == (200, False, False) and acts() == "se", r)
+
+got = []
+ts = [threading.Thread(target=lambda: got.append(dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":0.5}'))) for _ in range(2)]
+[x.start() for x in ts]
+[x.join() for x in ts]
+ok("actions run one at a time: the second waits for the first", [x[0] for x in got] == [200, 200] and acts() == "sese", [x[:2] for x in got])
+web.P.API_DO_WAIT = 0.2
+got = []
+ts = [threading.Thread(target=lambda: got.append(dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":1}'))) for _ in range(2)]
+ts[0].start()
+time.sleep(0.3)
+ts[1].start()
+[x.join() for x in ts]
+web.P.API_DO_WAIT = 20
+ok("an action waiting more than API_DO_WAIT for the one before: timeout, signed, not run",
+   sorted((x[0], err(x[:3])[1], x[3]) for x in got) == [(200, None, True), (504, "timeout", True)] and acts() == "se"
+   and "try again" in json.loads(next(x[1] for x in got if x[0] == 504))["error"]["text"], [x[:2] for x in got])
+web.P.API_DO_TIMEOUT, web.DO_SLACK = 0.3, 0
+x = dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":3}')
+web.P.API_DO_TIMEOUT, web.DO_SLACK = 60, 10
+ok("an action not done in time: timeout, signed, saying it may have changed something, and a line in the log",
+   (x[0], err(x[:3])[1], x[3]) == (504, "timeout", True) and "may have changed something" in json.loads(x[1])["error"]["text"]
+   and any("slow for device op not done within" in y for y in glog), x)
+keys.remove("op")
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------
 home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T, "real")

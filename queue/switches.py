@@ -167,7 +167,8 @@ def check(name, target, value):
 
 
 def by():
-    return f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}"
+    """Who this command runs for: TASKQ_BY (the hub API's caller, set by taskq hub do), else <user>@<host>."""
+    return os.environ.get("TASKQ_BY") or f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}"
 
 
 def put(name, target, value, until=None, why_="", who=None, now=None):
