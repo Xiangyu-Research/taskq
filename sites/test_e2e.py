@@ -383,20 +383,23 @@ def snapshot():
 
 
 def check(adv=False, src_ok=True):
-    """The scheduling part of one health check (advance.run → relay.run_all); error messages, stuck problems, errors
-    collecting remote task state on the store (when src_ok) → AssertionError. → (messages, this state)."""
+    """The scheduling part of one health check (relay.update_code → advance.run → relay.run_all); error messages, stuck problems,
+    errors collecting remote task state on the store (when src_ok) → AssertionError. → (messages, this state)."""
+    stuck = {}
+    msgs = relay.update_code(stuck)
+    LOG.extend(msgs)
     s = snapshot()
     if src_ok and (s["why"] or s["collect"]):
         raise AssertionError(f"check failed: {s['why']} {s['collect']}")
-    stuck = {}
     if adv:
         import advance
         did, st = advance.run(s)
         LOG.extend(f"advance: {x}" for x in did)
         stuck.update(st)
         s["taskq"][HUB] = taskq.local_status()
-    msgs, st = relay.run_all(s, False)
-    LOG.extend(msgs)
+    more, st = relay.run_all(s, False)
+    LOG.extend(more)
+    msgs += more
     stuck.update(st)
     bad = [m for m in msgs if "failed" in m or "could not" in m]
     if bad or stuck:
@@ -468,12 +471,11 @@ def blob_files(root):
 
 
 def step_deploy(bid):
-    _, s = check(src_ok=False)  # no bundle on the store yet: operations on the store (collecting remote task state; hub queue state too when the store is not the hub) are all unreadable
-    step("first check (not deployed yet): the only unreadable things are operations on the store, not the hub or store being down",
-         set(s["why"]) <= {"taskq"} and (s["why"] or s["collect"]) and all(s["ok"].values()), (s["why"], s["collect"], s["ok"]))
+    assert relay.current_bundle(M.store()) == ""
+    _, s = check()
     cur = relay.current_bundle(M.store())
-    step("the first check deploys the bundle to the store (the bundle is switched even when the hub queue is unreadable; later checks can read it)", cur == bid, f"current on the store is {cur!r}")
-    check()
+    step("the first check pushes the store's bundle before reading through it: the hub queue and job status on the store are read in that same round",
+         cur == bid and not s["why"] and not s["collect"] and all(s["ok"].values()), (cur, s["why"], s["collect"], s["ok"]))
     roots = [m["root"] for m in M.MACHINES.values() if m.get("root")]
     cur = {r: os.path.basename(os.path.realpath(os.path.join(r, proto.ROOT["current"]))) for r in roots}
     step(f"first check: bundle {bid} deployed to every machine with a root (store, executors; this machine too)", all(v == bid for v in cur.values()), cur)

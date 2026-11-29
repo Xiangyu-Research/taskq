@@ -35,7 +35,8 @@ Needs: Python 3 (the core uses only the standard library; PyYAML is needed on th
 (`queue/install_pueue.sh` installs it, checking each file's sha256: pinned for the default version, given on the command line for any
 other); conda on executors (the machine table's `conda`).
 `taskq site setup [machine]` creates each machine's pueue daemon and groups and writes its agent clock (boot step; on the hub the
-health check).
+health check). For another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it
+writes there comes from the current core and project, and a new machine can be set up before the health check has reached it.
 
 ## Project (`.taskq.toml`)
 
@@ -139,7 +140,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq site envs` | dry run: each env's state on that machine |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--record` for a periodic job, `--backtest`, `--replay`) |
-| `taskq site setup` | pueue daemon, groups, agent clock (no name: this machine; takes the table name only) |
+| `taskq site setup` | pueue daemon, groups, agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
 | `taskq env lock` | resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere) |
 | `taskq smoke status` | each machine's records ([executor] [--json]) |
 | `taskq smoke retry` | queue failed kinds again (<executor> [kind]) |

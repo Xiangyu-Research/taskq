@@ -198,6 +198,17 @@ def bundle(name, have=None, claims=None):
     return f"{RM.conf(name)['label']} switched to code {bid}"
 
 
+def bundle_cmd(prog, name, push):
+    """taskq site bundle <name> (taskq site setup <name> runs it first): push() → its message or "unchanged"; a failed build or
+    push → one line on stderr, exit 1."""
+    try:
+        print(push() or "unchanged")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        print(f"{prog} bundle {name}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def code_only():
     """Machines with a root that are not executors (the store; the hub when envs are locked): they also run site_ops
     operations, with the same bundle as executors."""
@@ -205,9 +216,13 @@ def code_only():
 
 
 def update_code(stuck):
-    """Push the wanted bundle to code_only machines whose current differs → messages."""
+    """Push the wanted bundle to code_only machines whose current differs, and to the store when it is an executor without a
+    bundle yet (a new root; its later switches happen in prepare, which knows its claims) → messages (also in the event log).
+    Called by feed.update_code at the start of each health round, before anything runs in those bundles (reading the hub queue,
+    collecting job status), so a new root works from its first round and a changed site_ops is used the round it ships."""
     out = []
-    for name in code_only():
+    co = code_only()
+    for name in co + [n for n in (M.store(),) if n not in co]:
         if M.paused(name):
             continue
         try:
@@ -215,8 +230,12 @@ def update_code(stuck):
             if cur is None:
                 stuck[alert_id("code", name)] = f"cannot reach {RM.conf(name)['label']} to read its bundle"
                 continue
-            msg = bundle(name, cur, claims=[])  # not an executor: no workers and no claimed tasks
-            out += [msg] if msg else []
+            if cur and name not in co:
+                continue
+            msg = bundle(name, cur, claims=[])  # not an executor, or one with no bundle yet: no workers and no claimed tasks
+            if msg:
+                log([msg], name)
+                out.append(msg)
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("code", name)] = f"building or pushing the bundle to {RM.conf(name)['label']} failed: {e}"[:300]
     return out
@@ -924,7 +943,8 @@ def env_builds(s, name, rows, now, dry, stuck):
 def run_all(s, dry=False, times=None):
     """Called by health.py → (messages, stuck {problem id: text}). Read and prepare each executor (prepare), assign unclaimed
     hub tasks to them in one pass (assign), act per machine (finish), then the store's daily orphan sweep (sweep_orphans).
-    times: a dict that gets each part's seconds (code, prepare:<machine>, assign, finish:<machine>, orphans)."""
+    times: a dict that gets each part's seconds (prepare:<machine>, assign, finish:<machine>, orphans). Executors get their
+    bundle in prepare; the store and other code_only machines got theirs at the start of the round (update_code)."""
     events, stuck, ctxs = [], {}, {}
     times = {} if times is None else times
     t0 = [time.time()]
@@ -933,9 +953,6 @@ def run_all(s, dry=False, times=None):
         t = time.time()
         times[part] = round(t - t0[0], 1)
         t0[0] = t
-    if not dry:  # switch bundles first: store and executor operations (hub queue status, collect) use them, even when the hub queue is unreadable (a fresh install or format change recovers on its own)
-        events += update_code(stuck)
-        lap("code")
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
     for name in M.executors():
@@ -1159,8 +1176,7 @@ def main(argv):
             return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
         return 0
     if a.cmd == "bundle" and a.name in code_only():
-        print(bundle(a.name, current_bundle(a.name), claims=[]) or "unchanged")
-        return 0
+        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, current_bundle(a.name), claims=[]))
     if not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return 2 if a.cmd == "stage" else proto.EXIT["gone"]
@@ -1180,7 +1196,7 @@ def main(argv):
             return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
     elif a.cmd == "bundle":
         rs = remote_status(a.name)
-        print(bundle(a.name, (rs or {}).get("bundle"), claim_times(rs)) or "unchanged")
+        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, (rs or {}).get("bundle"), claim_times(rs)))
     elif a.cmd == "resend":
         RT.resend(a.name)
     elif a.cmd == "status":

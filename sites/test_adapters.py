@@ -65,6 +65,13 @@ FAKE_SSH = """#!/bin/bash
 printf "%s\\n" "$@" > "$HOME/ssh.argv"
 exec bash -c "${2//$SETUP_CODE/$SETUP_CORE}"
 """
+# fake relay.py bundle (TASKQ_TEST_SETUP_BUNDLE): record the machine; fail or report unchanged on cue
+FAKE_BUNDLE = """#!/bin/bash
+echo "$@" >> "$HOME/bundle.argv"
+[[ -e $HOME/bundle.fail ]] && { echo "relay.py bundle $1: could not push bundle b2 to $1: unreachable" >&2; exit 1; }
+[[ -e $HOME/bundle.same ]] && { echo unchanged; exit 0; }
+echo "$1 switched to code b2"
+"""
 
 
 def setup():
@@ -77,13 +84,13 @@ def setup():
     os.makedirs(fb)
     os.makedirs(os.path.join(home, "auto", "demo", ".git"))  # the hub's repo: already cloned
     for path, text in ((os.path.join(home, ".local", "bin", "pueue"), FAKE_PUEUE), (os.path.join(fb, "crontab"), FAKE_CRONTAB),
-                       (os.path.join(fb, "ssh"), FAKE_SSH)):
+                       (os.path.join(fb, "ssh"), FAKE_SSH), (os.path.join(fb, "fake-bundle"), FAKE_BUNDLE)):
         with open(path, "w") as f:
             f.write(text)
         os.chmod(path, 0o755)
 
     def run(me, *args, crontab=None, config=None):
-        for x in ("pueue.log", "crontab.txt", "ssh.argv"):
+        for x in ("pueue.log", "crontab.txt", "ssh.argv", "bundle.argv"):
             if os.path.exists(os.path.join(home, x)):
                 os.remove(os.path.join(home, x))
         if crontab is not None:
@@ -93,7 +100,8 @@ def setup():
             json.dump({"default": {}, "gpu1": {}, "other": {}}, f)  # gpu1 exists already; other was made by hand
         env = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_MACHINE=me, TASKQ_REPO=CORE,
                    TASKQ_STATE=os.path.join(home, "state"),  # the boot log goes here, not under the table's root (not writable on a test machine)
-                   SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, **({"TASKQ_CONFIG": config} if config else {}))
+                   SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"),
+                   **({"TASKQ_CONFIG": config} if config else {}))
         r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=env, capture_output=True, text=True, timeout=120)
         log = open(os.path.join(home, "pueue.log")).read().splitlines() if os.path.exists(os.path.join(home, "pueue.log")) else []
         cron = open(os.path.join(home, "crontab.txt")).read() if os.path.exists(os.path.join(home, "crontab.txt")) else ""
@@ -150,6 +158,20 @@ def setup():
         and f"SETUP_GROUPS='gpu1:1 gpu0:1 cpu:1 {proto.IO_GROUP}:0 '" in a[1] and f"{M.code('site-pueue')}/{QR}/setup.sh" in a[1], a
     assert [x for x in log if x.startswith("parallel ")][-1] == f"parallel -g {proto.IO_GROUP} 0" and not any("remove" in x for x in log), log
     ok("site setup <name>: ssh over and run setup.sh from that bundle with TASKQ_MACHINE and the groups the hub computed; groups are not removed there either")
+    bundled = open(os.path.join(home, "bundle.argv")).read().split()
+    assert bundled == ["site-pueue"] and "site-pueue switched to code b2" in r.stdout, (bundled, r.stdout)
+    open(os.path.join(home, "bundle.same"), "w").close()
+    r, _, _ = run("hub", "site-pueue")
+    assert r.returncode == 0 and "unchanged" not in r.stdout and os.path.exists(os.path.join(home, "ssh.argv")), r.stdout + r.stderr
+    os.remove(os.path.join(home, "bundle.same"))
+    ok("site setup <name>: brings that machine's bundle up to date before running setup.sh there and says when it switched "
+       "(so the clock and groups come from this core and the current settings)")
+    open(os.path.join(home, "bundle.fail"), "w").close()
+    r, _, _ = run("hub", "site-pueue")
+    os.remove(os.path.join(home, "bundle.fail"))
+    assert r.returncode == 1 and not os.path.exists(os.path.join(home, "ssh.argv")) and "unreachable" in r.stderr \
+        and "site-pueue not set up" in r.stderr, r.stdout + r.stderr
+    ok("site setup <name>: a bundle that cannot be brought up to date stops it there (nothing written from an old bundle) and says why")
 
     cc = os.path.join(home, "config2")
     shutil.copytree(fixture.CONFIG, cc)

@@ -701,6 +701,14 @@ def one_round(a):
         print("test message pushed")
         return 0
     lap("open")
+    code_stuck = {}
+    if not a.dry_run:  # the store's bundle before anything runs in it (feed.update_code)
+        try:
+            import feed
+            code_stuck = feed.update_code()
+        except Exception as e:  # noqa: BLE001
+            code_stuck = {"feed:error": f"queue/feed.py failed: {type(e).__name__}: {e}"[:300]}
+    lap("code")
     s = gather()
     if not a.dry_run:
         s["records"] = C.update_records(lambda recs: C.sync_records(s["pueue"], recs))
@@ -774,7 +782,7 @@ def one_round(a):
     except Exception as e:  # noqa: BLE001
         stuck2[alert_id("intent", "error")] = f"queue/intents.py failed: {type(e).__name__}: {e}"[:300]
     steps.update({f"relay {k}": v for k, v in relay_t.items()})
-    for pid, v in {**stuck, **stuck2}.items():
+    for pid, v in {**code_stuck, **stuck, **stuck2}.items():
         P[pid] = from_step(v)
     took = NT.D.get_meta(db, "tick_took") if db is not None else None
     if isinstance(took, (int, float)) and took > proto.TICK_SLOW:

@@ -2,9 +2,12 @@
 # On a machine with pueue groups (mtab.py groups: pueue executors' workers, the hub and store core groups, manual_groups), start
 # the pueue daemon, create groups and write crontab; repeating is fine.
 #   taskq site setup           on this machine (that is, bash queue/setup.sh)
-#   taskq site setup <name>    on the hub for another machine: compute groups and gpu_log from the machine table, go there the
-#                              way mtab.py via says (its agent, or ssh) and run setup.sh from that bundle (telling it TASKQ_MACHINE);
-#                              a machine via says is here (this one, or the hub's machine without an agent) runs here
+#   taskq site setup <name>    on the hub for another machine: bring that machine's bundle up to date first (taskq site bundle; a
+#                              machine without a root runs from its repo clone instead), so what is written there comes from this core
+#                              and the project's current settings, and a new machine gets a bundle at all; then compute groups and
+#                              gpu_log from the machine table, go there the way mtab.py via says (its agent, or ssh) and run
+#                              setup.sh from that bundle (telling it TASKQ_MACHINE); a machine via says is here (this one, or the
+#                              hub's machine without an agent) runs here
 # Create all groups for the whole machine and set their concurrency; leave other groups (not in the table, created by hand) alone.
 # Timed commands go into this machine's clock (sync/agent.py clock), not crontab; its agent runs them, or on the hub without an
 # agent taskq hub run. crontab keeps only the agent's own line (written by taskq site agent install, refreshed here when the agent
@@ -32,6 +35,12 @@ if [[ -n ${1:-} ]]; then
         # scheduler code on that machine (mtab core: in the bundle or a repo clone)
         core=$($M get "$1" core)
         [[ -n $core ]] || { echo "$1: no root or repo in the table (cannot tell where its scheduler code is)" >&2; exit 1; }
+        if [[ -n $($M get "$1" code) ]]; then
+            bundle=(python3 "$CORE/queue/relay.py" bundle)
+            [[ -z ${TASKQ_TEST_SETUP_BUNDLE:-} ]] || read -ra bundle <<< "$TASKQ_TEST_SETUP_BUNDLE"
+            out=$("${bundle[@]}" "$1") || { echo "$PROG: $1 not set up: its bundle could not be brought up to date (see above)" >&2; exit 1; }
+            [[ $out == unchanged ]] || echo "$out"
+        fi
         [[ $how == agent* ]] && to=(--machine "${how#agent }") || to=("${how#ssh }")
         exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GROUPS='$($M groups "$1" | tr '\n' ' ')' SETUP_GPU_LOG='$($M get "$1" gpu_log)' bash $core/queue/setup.sh"
     fi

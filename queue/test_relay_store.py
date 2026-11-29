@@ -277,7 +277,7 @@ def sweep_last():
     import types
     order, st = [], {"orphans_at": {}}
     fm = types.SimpleNamespace(executors=lambda: ["store", "b"], paused=lambda n: False, hub=lambda: "h", store=lambda: "store")
-    stub = dict(M=fm, taskq=types.SimpleNamespace(queue_host=lambda: "q"), update_code=lambda stuck: [], prune_bundles=lambda b: None,
+    stub = dict(M=fm, taskq=types.SimpleNamespace(queue_host=lambda: "q"), prune_bundles=lambda b: None,
                 wanted_bundle=lambda: ("bid", "path"), log=lambda lines, n: None,
                 assign=lambda s, c, stuck, sn, placed=None: (placed.update(keys={"k": "b: full"}, by_site={"k": [("b", "full")]}), ({}, {"b": "full"}))[1],
                 prepare=lambda s, n, dry: (order.append(("prepare", n)), dict(rs={}))[1],

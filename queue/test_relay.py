@@ -846,6 +846,14 @@ def test_log_site():
     with patched(relay, remote_status=lambda n: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
         assert relay.main(["status", M.machine(NAME)["label"]]) == 1 and asked == [NAME], asked
     ok("taskq site status takes the machine's label as well as its key")
+    err = io.StringIO()
+
+    def no_push(*a, **k):
+        raise RuntimeError("could not push bundle b2 to the machine: unreachable")
+    with patched(relay, remote_status=lambda n: None, bundle=no_push), contextlib.redirect_stderr(err):
+        rc = relay.main(["bundle", NAME])
+    assert rc == 1 and err.getvalue().count("\n") == 1 and "unreachable" in err.getvalue(), (rc, err.getvalue())
+    ok("taskq site bundle: a push that fails is one line and exit 1 (taskq site setup <name> stops on it)")
 
 
 def test_paused():
@@ -855,7 +863,7 @@ def test_paused():
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
     ctx = lambda n: dict(rs={}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
     with pdict(relay.P.PAUSE, **{NAME: (None, "test")}), \
-            patched(relay, update_code=lambda stuck: [], prepare=lambda s, n, dry: (seen.append(n), ctx(n))[1],
+            patched(relay, prepare=lambda s, n, dry: (seen.append(n), ctx(n))[1],
                     assign=lambda s, ctxs, stuck, notes, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
                     finish=lambda s, n, c, more, why, sn, dry: (seen.append(("finish", n)), ([], {}))[1]):
         relay.run_all(s, dry=True)
@@ -1023,8 +1031,18 @@ def test_e2e():
     sp = S.resolve("toy", dict(ds=TN.DS, frag="0"))
     RT.lookup = lambda k: sp
     bid, path = relay_bundle.build(None, os.path.join(T, "bundles"))
+
+    def lacks():
+        try:
+            RM.op(NAME, "no_such_op", {})
+        except RM.OldBundle as e:
+            return e.bundle, str(e)
+    before = lacks()
     for n in (Q, NAME):
         relay.deploy(n, bid, path)
+    after = lacks()
+    assert before[0] is None and "no bundle in use yet" in before[1] and after[0] == bid and f"bundle {bid} " in after[1], (before, after)
+    ok("an operation before any bundle is pushed says there is no bundle yet; one the bundle lacks names that bundle")
     assert relay.current_bundle(Q) == bid
     rs = relay.remote_status(NAME)
     assert rs and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [], rs

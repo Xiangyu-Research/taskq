@@ -52,11 +52,12 @@ class StoreError(DefError):
 
 
 class StoreOldBundle(StoreError):
-    """The store's bundle is older than this core (no site_ops script or operation)."""
+    """The store's bundle is older than this core (no site_ops script or operation), or it has none yet (bundle None)."""
 
     def __init__(self, bundle):
         self.bundle = bundle
-        super().__init__(f"the store's bundle {bundle or 'in use'} is older than this core; store-side smoke evaluation skipped")
+        super().__init__((f"the store's bundle {bundle} is older than this core" if bundle else "the store has no bundle in use yet")
+                         + "; store-side smoke evaluation skipped")
 
 
 def real_params(sp):

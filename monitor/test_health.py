@@ -429,9 +429,10 @@ ok("notices are not pushed, only listed under problems", run(N, datetime(2026, 1
 # ---------------- feed / advance errors do not stop the health check ----------------
 import types  # noqa: E402
 got = {}
-H.gather, H.update = (lambda: snap()), (lambda P, now, db, dry=False: got.update(P))
-fd = types.ModuleType("feed")
 feed_calls = []
+H.gather, H.update = (lambda: (feed_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False: got.update(P))
+fd = types.ModuleType("feed")
+fd.update_code = lambda: (feed_calls.append("code"), {"c:d": "e"})[1]
 fd.run_all = lambda s, dry=False, times=None: (feed_calls.append(dry), ([], {"x:y": "z"}))[1]
 sys.modules["feed"] = fd
 sys.modules["relay"] = None  # health.py does not call relay.py directly (sending only enters through feed.run_all)
@@ -443,7 +444,12 @@ H.main()
 ok("advance.py failed: reported, the health check still finishes",
    "advance:error" in got and "ZeroDivisionError" in got["advance:error"]["msg"])
 ok("sending has one entry point: feed.run_all called once, its problems arrive, health does not import relay directly",
-   feed_calls == [False] and got.get("x:y", {}).get("msg") == "z" and "relay:error" not in got)
+   feed_calls[-1:] == [False] and got.get("x:y", {}).get("msg") == "z" and "relay:error" not in got)
+ok("the store's bundle is updated first (feed.update_code, before gather), its problems arrive",
+   feed_calls == ["code", "gather", False] and got.get("c:d", {}).get("msg") == "e")
+feed_calls.clear()
+H.main(["-n"])
+ok("a dry run (taskq plan) pushes no bundle", "code" not in feed_calls and "gather" in feed_calls)
 sys.modules["feed"] = None  # import fails
 got.clear()
 H.main()
