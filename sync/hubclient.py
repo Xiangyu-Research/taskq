@@ -54,6 +54,7 @@ import views  # noqa: E402
 
 TIMEOUT = P.API_TIMEOUT + 15  # seconds for one answer: the hub may take API_TIMEOUT to make it
 DO_TIMEOUT = P.API_DO_WAIT + P.API_DO_TIMEOUT + 20  # for an action: it may wait for the one before
+MAY_HAVE_RUN = "; the hub may have run it all the same (taskq hub get ops lists what ran)"
 # as taskq hub get and taskq hub do on the hub; other refusals: 1
 CODES = dict(bad_request=P.EXIT["api_bad"], not_allowed=P.EXIT["api_bad"], forbidden=P.EXIT["api_forbidden"], not_found=P.EXIT["api_none"])
 
@@ -159,8 +160,7 @@ class Hub:
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             why = getattr(e, "reason", None) or e
             sent = method == "POST" and not isinstance(why, (ConnectionRefusedError, socket.gaierror))
-            raise Failed(f"cannot reach the hub at {self.url}: {why}" + ("; the hub may have run it all the same (taskq hub get ops lists "
-                                                                         "what ran)" if sent else ""))
+            raise Failed(f"cannot reach the hub at {self.url}: {why}" + (MAY_HAVE_RUN if sent else ""))
         if (head.get("Content-Encoding") or "").lower() == "gzip":
             try:
                 body = gzip.decompress(body)
@@ -176,6 +176,9 @@ class Hub:
         if sig is None and 300 <= status < 400:
             raise Failed(f"{self.url} sends {P.DEVICE_PREFIX} on to {head.get('Location')}: the proxy there must pass {P.DEVICE_PREFIX} "
                          "to the hub's file service without a sign-in")
+        if sig is None and status >= 500:
+            raise Failed(f"no answer from the hub at {self.url}: something in front of it answered HTTP {status} instead (the hub's file "
+                         "service is down, or did not answer in time)" + (MAY_HAVE_RUN if method == "POST" else ""))
         if not hmac.compare_digest(sig or "", devices.reply_sig(self.secret, self.name, nonce, status, body)):
             raise Failed(f"the answer from {self.url} (HTTP {status}) is not signed by the hub for this request: another server at that "
                          "address, or it was changed on the way; not used")

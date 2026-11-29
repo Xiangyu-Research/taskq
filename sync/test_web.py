@@ -206,9 +206,10 @@ ok("failed too: exit 2 without an object (a usage message is not a bad request),
 web.P.API_TIMEOUT = 0.4
 t = docs.get("slow", [("t", "5")])
 web.P.API_TIMEOUT = 60
-ok("a document not made within API_TIMEOUT: timeout", kind(t) == (504, "timeout") and "0.4 s" in body(t)["error"]["text"], body(t))
-ok("every refusal status is the one proto.API_ERRORS gives its kind",
-   all(body(web.refusal(k, "x"))["error"]["kind"] == k and web.refusal(k, "x").status == s for k, s in P.API_ERRORS.items()))
+ok("a document not made within API_TIMEOUT: timeout", kind(t) == (503, "timeout") and "0.4 s" in body(t)["error"]["text"], body(t))
+ok("every refusal status is the one proto.API_ERRORS gives its kind, and none is 502 or 504 (Cloudflare replaces those, unsigned)",
+   all(body(web.refusal(k, "x"))["error"]["kind"] == k and web.refusal(k, "x").status == s for k, s in P.API_ERRORS.items())
+   and not {502, 504} & set(P.API_ERRORS.values()))
 runs()
 got = []
 ts = [threading.Thread(target=lambda: got.append(docs.get("slow", [("t", "0.5")]))) for _ in range(6)]
@@ -506,14 +507,14 @@ time.sleep(0.3)
 ts[1].start()
 [x.join() for x in ts]
 web.P.API_DO_WAIT = 20
-ok("an action waiting more than API_DO_WAIT for the one before: timeout, signed, not run",
-   sorted((x[0], err(x[:3])[1], x[3]) for x in got) == [(200, None, True), (504, "timeout", True)] and acts() == "se"
-   and "try again" in json.loads(next(x[1] for x in got if x[0] == 504))["error"]["text"], [x[:2] for x in got])
+ok("an action waiting more than API_DO_WAIT for the one before: busy, signed, not run",
+   sorted((x[0], err(x[:3])[1], x[3]) for x in got) == [(200, None, True), (503, "busy", True)] and acts() == "se"
+   and "try again" in json.loads(next(x[1] for x in got if x[0] == 503))["error"]["text"], [x[:2] for x in got])
 web.P.API_DO_TIMEOUT, web.DO_SLACK = 0.3, 0
 x = dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":3}')
 web.P.API_DO_TIMEOUT, web.DO_SLACK = 60, 10
 ok("an action not done in time: timeout, signed, saying it may have changed something, and a line in the log",
-   (x[0], err(x[:3])[1], x[3]) == (504, "timeout", True) and "may have changed something" in json.loads(x[1])["error"]["text"]
+   (x[0], err(x[:3])[1], x[3]) == (503, "timeout", True) and "may have changed something" in json.loads(x[1])["error"]["text"]
    and any("slow for device op not done within" in y for y in glog), x)
 keys.remove("op")
 

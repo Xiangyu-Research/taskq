@@ -206,7 +206,7 @@ class Actions:
         argv = [*self.cmd, name, "--by", f"{caller.kind} {caller.name}", "--scope", caller.scope]
         env = {k: v for k, v in os.environ.items() if k not in project.REBASE and k not in ("TASKQ_DRY", "TASKQ_BY")}
         if not self.one.acquire(timeout=P.API_DO_WAIT):
-            return refusal("timeout", f"{name} was not started: the action before it was still running after {P.API_DO_WAIT} s; try again")
+            return refusal("busy", f"{name} was not started: the action before it was still running after {P.API_DO_WAIT} s; try again")
         try:
             r = subprocess.run(argv, cwd=self.d, env=env, input=body, capture_output=True, timeout=P.API_DO_TIMEOUT + DO_SLACK)
         except subprocess.TimeoutExpired:

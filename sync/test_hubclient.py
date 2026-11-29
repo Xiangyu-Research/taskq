@@ -230,6 +230,7 @@ keys.remove("ops")
 
 # ---------------- answers that cannot be used ----------------
 MODE = {}
+PROXY_PAGE = b"<html><title>504: Gateway time-out</title>cloudflare</html>"
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -247,12 +248,12 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send_response({"redirect": 302, "unsigned_401": 401}.get(m, 200))
+        self.send_response({"redirect": 302, "unsigned_401": 401, "proxy": 504}.get(m, 200))
         if m == "redirect":
             self.send_header("Location", "https://auth.example.org/?rd=x")
         sig = {"signed": nonce, "old": "0" * 32, "html": nonce}.get(m)
-        if m == "html":
-            body = b"<html>sign in</html>"
+        if m in ("html", "proxy"):
+            body = b"<html>sign in</html>" if m == "html" else PROXY_PAGE
         if sig:
             self.send_header(P.DEVICE_SIG, devices.reply_sig(mac["secret"], "mac", sig, 200, body))
         self.send_header("Content-Length", str(len(body)))
@@ -263,6 +264,12 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if MODE["now"] == "drop":
             self.close_connection = True
+            return
+        if MODE["now"] == "proxy":
+            self.send_response(504)
+            self.send_header("Content-Length", str(len(PROXY_PAGE)))
+            self.end_headers()
+            self.wfile.write(PROXY_PAGE)
             return
         body = b'{"version":1,"error":{"kind":"not_allowed","text":"POST is not taken here"}}'
         self.send_response(405)
@@ -279,7 +286,7 @@ FLOGIN = os.path.join(T, "fake_login.json")
 with open(os.open(FLOGIN, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
     json.dump(dict(url=FURL, device="mac", secret=mac["secret"], t=1), f)
 said = {}
-for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew"):
+for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew", "proxy"):
     MODE["now"] = m
     said[m] = dev("problems", TASKQ_LOGIN=FLOGIN) if m in ("html",) else dev("login", TASKQ_LOGIN=FLOGIN)
 ok("a stand-in that signs for the request is taken (this test's own check)", said["signed"].returncode == 0, said["signed"].stderr)
@@ -292,13 +299,18 @@ ok("refused: what to do on the hub and here", said["unsigned_401"].returncode ==
    and f"taskq device add mac --replace; here: taskq login {FURL}" in said["unsigned_401"].stderr, said["unsigned_401"].stderr)
 ok("refused with the hub's clock far off: says the clock is the matter", said["skew"].returncode == 1 and re.search(r"clock is 360[0-9] s ahead of the hub's", said["skew"].stderr),
    said["skew"].stderr)
-for m in ("older", "drop"):
+ok("a proxy's own error page in place of the hub's answer: says so, and that the hub is down or slow", said["proxy"].returncode == 1
+   and f"no answer from the hub at {FURL}: something in front of it answered HTTP 504 instead" in said["proxy"].stderr
+   and "may have run" not in said["proxy"].stderr, said["proxy"].stderr)
+for m in ("older", "drop", "proxy"):
     MODE["now"] = m
     said[m] = dev("stop", key, TASKQ_LOGIN=FLOGIN)
 ok("an action refused unsigned with 405: the hub's taskq is older and runs no actions", said["older"].returncode == 1
    and "runs no actions: its taskq is older than this one" in said["older"].stderr, said["older"].stderr)
 ok("an action whose answer is lost: it may have run all the same, and where to look", said["drop"].returncode == 1
    and "the hub may have run it all the same (taskq hub get ops lists what ran)" in said["drop"].stderr, said["drop"].stderr)
+ok("an action answered by a proxy's error page: it may have run all the same", said["proxy"].returncode == 1
+   and "answered HTTP 504 instead" in said["proxy"].stderr and "the hub may have run it all the same" in said["proxy"].stderr, said["proxy"].stderr)
 fake.shutdown()
 fake.server_close()
 r = dev("status", TASKQ_LOGIN=FLOGIN)

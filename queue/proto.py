@@ -808,7 +808,8 @@ def covers(scope, need):
 
 # A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get and taskq hub do print the same object
 # and exit with EXIT api_bad (bad_request, not_allowed), api_forbidden (forbidden) or api_none (not_found); unauthorized,
-# failed and timeout come from the file service only
+# failed, busy and timeout come from the file service only. Never 502 or 504: Cloudflare in front of the hub puts its own page,
+# unsigned, in place of those
 API_ERROR = ("version", "error")
 API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request
                   unauthorized=401,  # DEVICE_PREFIX: no device credentials, or ones that do not hold (unsigned; WWW-Authenticate: DEVICE_AUTH)
@@ -816,7 +817,8 @@ API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or
                   not_found=404,    # no such document or action, or nothing under that parameter
                   not_allowed=405,  # a method the path does not take: a document is read (GET, HEAD), an action is run (POST)
                   failed=500,       # the document could not be made, or the action not run
-                  timeout=504)      # not made within API_TIMEOUT, not done within API_DO_TIMEOUT
+                  busy=503,         # an action not started: the one before it was still running after API_DO_WAIT (nothing ran)
+                  timeout=503)      # not made within API_TIMEOUT, not done within API_DO_TIMEOUT (the action may have run)
 # document -> (parameters it needs, parameters it takes, what it is). In every document: times are whole seconds since the
 # epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
 API_DOCS = dict(

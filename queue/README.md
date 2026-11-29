@@ -690,7 +690,8 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
   `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
   live project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
-  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`). Under `/device/`,
+  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers 503, never 502 or
+  504, for which Cloudflare puts its own page, unsigned, in place of the hub's. Under `/device/`,
   `POST /device/api/v1/<action>` with the parameters as a JSON body (at most 64 KiB, with `Content-Length`) runs that action
   through `taskq hub do` for a device whose scope covers it. Actions run one at a time: a request waits at most 20 seconds for
   the one before, then the action at most 60, so the answer comes within the 100 seconds Cloudflare waits for one
@@ -742,7 +743,8 @@ On the signed-in machine (`sync/hubclient.py`):
 - Signed in, `taskq status` (without `--json` or `--queue`), `taskq problems` (without `--all` or `--json`), `taskq why` and
   `taskq hub get` are answered by the hub, with the hub's exit codes, except with `--here`, `--project` or `TASKQ_PROJECT`,
   inside a task, or in a project on its own hub; in a project on another machine a line on stderr says the hub answered. When no
-  usable answer comes (the hub cannot be reached, it refuses the key, an answer without its signature) the command says what to
+  usable answer comes (the hub cannot be reached, it refuses the key, an answer without its signature, a proxy's error page in its
+  place) the command says what to
   do and exits 1.
 - With a key of scope `operate`, `taskq nice`, `stop`, `resume` and `retry` (the options `proto.API_ARGS` lists) are run by the
   hub under the same rule, recorded with the device as who did it; the machine prints what the command printed there and exits
