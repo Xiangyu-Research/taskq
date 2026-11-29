@@ -16,8 +16,8 @@ Once a minute, one step:
           the daemon and the file server keep running
 and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
 Stop (SIGTERM, SIGINT): pueue shutdown (the boot step of the next start puts back what it interrupted), the file server stopped
-by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub or an agent runs
-its clock (agent in the machine table).
+by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, an agent runs
+its clock (agent in the machine table), or the project it runs with is not the hub's repo in the machine table.
 """
 import argparse
 import fcntl
@@ -189,6 +189,11 @@ def run():
     if M.machine(me).get("agent"):
         print(f"taskq hub run: {me}'s agent runs its clock (agent in the machine table); hub run is for a hub without one",
               file=sys.stderr)
+        return 1
+    repo = M.machine(me).get("repo")
+    if repo and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
+        print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
+              f"timed commands use and keep up to date): run it with --project {repo}", file=sys.stderr)
         return 1
     lock_path = paths()[1]
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)

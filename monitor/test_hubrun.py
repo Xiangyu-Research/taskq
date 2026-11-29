@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for hubrun.py (taskq hub run) with the fixture config under a temp HOME; setup, the pueue daemon, the file server and
 re-starting in place are stand-ins, so nothing is started and no machine is contacted.
-  1. refusals: not the hub, a hub its agent runs, one already up (the lock);
+  1. refusals: not the hub, a hub its agent runs, a project that is not the hub's repo, one already up (the lock);
   2. step: setup at the first step, after a failure and when the daemon is gone; the clock with @reboot once per daemon start;
      the file server; the heartbeat; --check on it;
   3. the loop: code that changed but does not load is not started, code that loads is (in place); SIGTERM stops the daemon and
@@ -56,6 +56,11 @@ mtab.MACHINES["hub"]["agent"] = True
 rc, _, err = quiet(HR.main, [])
 mtab.MACHINES["hub"]["agent"] = False
 ok("a hub its agent runs: refused (its agent runs the clock)", rc == 1 and "agent runs its clock" in err, (rc, err))
+mtab.MACHINES["hub"]["repo"] = os.path.join(HOME, "another-clone")
+rc, _, err = quiet(HR.main, [])
+mtab.MACHINES["hub"]["repo"] = HR.cfg.REPO
+ok("a project that is not the hub's repo in the machine table: refused, naming both (from here on its repo is the project)",
+   rc == 1 and "another-clone" in err and HR.cfg.REPO in err, (rc, err))
 lock = HR.paths()[1]
 os.makedirs(os.path.dirname(lock), exist_ok=True)
 held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)

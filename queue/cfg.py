@@ -10,6 +10,7 @@ an executor: that machine's root). See "Switches and config" in queue/README.md.
     cfg.py boot-log                  where this machine's @reboot output goes (boot_log)
     cfg.py cron [machine]            OUTPUTS["cron"] entries that run on that machine (default the hub): "time<TAB>subcommand" per line
     cfg.py gpu-log-dir               this machine's GPU usage records dir (gpu_log_dir)
+    cfg.py repo                      the project's root (REPO)
 
 Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below (KINDS) are taken for each kind; other names
 (helpers, imports) do not enter the core; a plugin exporting none is an error. A plugin imports only taskq_api (taskq_api.py) from
@@ -374,6 +375,8 @@ if __name__ == "__main__":
             print(f"{t}\t{sub}")
     elif a == ["gpu-log-dir"]:
         print(gpu_log_dir())
+    elif a == ["repo"]:
+        print(REPO)
     elif a[:1] == ["get"] and len(a) == 2:
         try:
             v = outputs(a[1])

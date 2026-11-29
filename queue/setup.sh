@@ -59,17 +59,17 @@ done
 clock=()  # "when<TAB>command" lines for the agent clock
 # This core is this machine's scheduler code (mtab core: found through the current link inside a bundle, still found after a switch;
 # or in a repo clone): run its on_boot.sh. Installed elsewhere (taskq installed on the hub): use this core's taskq boot with the
-# table's repo as project (the current dir at boot has no .taskq.toml)
-core=$($M get . core)
+# table's repo as project (the current dir at boot has no .taskq.toml), or without one the project this setup runs for
+core=$($M get . core) H=$($M get . repo)
+[[ -n $H ]] || H=$($C repo)
 [[ -n ${SETUP_GPU_LOG-$($M get . gpu_log)} ]] && GL=" --gpu-log" || GL=
 if [[ -n $core && $CORE == "$(readlink -f "$core")" ]]; then OB="bash $core/queue/on_boot.sh$GL"
-else OB="python3 $CORE/bin/taskq --project $($M get . repo) boot$GL"; fi
+else OB="python3 $CORE/bin/taskq --project $H boot$GL"; fi
 BL=$($C boot-log)
 mkdir -p "$(dirname "$BL")"
 clock+=("@reboot"$'\t'"$OB >> $BL 2>&1")
 entry=$($C get entry) mine=$($C cron "$me") old_entry=
 if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone only scripts change, so only committed code runs
-    H=$($M get . repo)
     old_entry="$H/$entry"
     [[ -d $H/.git ]] || git clone -q --recurse-submodules "$($C get origin)" "$H"
     while IFS=$'\t' read -r when sub; do
