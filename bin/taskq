@@ -460,19 +460,30 @@ def unknown(name, choices, prog):
 
 READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
              "switch list", "intents", "hub get", "device list"}
-WRITES = {"intents": "--drop"}
-REMOTE = {"status", "problems", "why", "hub get"}  # read-only commands a machine signed in to a hub asks it for (sync/hubclient.py)
-ACTS = {"nice", "stop", "resume", "retry"}  # the hub API's actions (proto.API_ACTIONS): a machine signed in to a hub has the hub run them
 LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 
 
-def remote(cmd, argv, given, root):
-    """A REMOTE or ACTS command run with neither --here nor a project given: the hub this machine is signed in to answers or runs
-    it (-> the hubclient module), unless this runs inside a task, or this machine is the hub of the project found here (-> None)."""
-    if cmd not in REMOTE | ACTS or given or os.environ.get("TASKQ_TASK") or os.environ.get("TASKQ_ROOT"):
+def raised(cmd, argv):
+    """A READ_ONLY command line with an option that changes something (proto.API_COMMANDS raises), such as intents --drop."""
+    import proto
+    c = proto.API_COMMANDS.get(cmd)
+    return bool(c and proto._given(argv, c[1]))
+
+
+def forward(cmd, argv, here, root):
+    """The hubclient module when the hub this machine is signed in to runs this command line (proto.API_COMMANDS), else None:
+    with --here, in a task on its executor's queue (TASKQ_ROOT), in a run on the hub (TASKQ_RUN), or on the hub of the project
+    found here (root)."""
+    if here or os.environ.get("TASKQ_ROOT") or os.environ.get("TASKQ_RUN"):
+        return None
+    import proto
+    try:
+        if proto.command([*cmd.split(), *argv])[2] is None:
+            return None
+    except KeyError:
         return None
     hc = load("hubclient")
-    if hc is None or not hc.answers(cmd, argv) or not hc.signed_in():
+    if hc is None or not hc.signed_in():
         return None
     if root and has_config():
         tq = load("taskq")
@@ -550,12 +561,11 @@ def main(argv):
         print(top_help(), file=sys.stderr)
         return USAGE
     name, rest, prog = argv[0], argv[1:], f"taskq {argv[0]}"
-    reads = ((name in READ_ONLY or f"{name} {rest[0] if rest else ''}" in READ_ONLY)
-             and not any(a.split("=")[0] == WRITES.get(name) for a in rest))
+    sys.path.insert(0, os.path.join(CORE, "queue"))
+    reads = (name in READ_ONLY or f"{name} {rest[0] if rest else ''}" in READ_ONLY) and not raised(name, rest)
     if reads:
         os.environ["TASKQ_DRY"] = "1"
     read_only = reads and not here and not set(rest) & set(HELP)
-    acting = name in ACTS and not here
     if name == "help":  # taskq help [command...] = taskq [command...] --help
         return main([*rest, "--help"]) if rest else main(["--help"])
     node = TREE.get(name)
@@ -574,7 +584,6 @@ def main(argv):
         return OK
     if not node.project:
         return node.fn(rest, prog)
-    given = explicit or os.environ.get("TASKQ_PROJECT")
     try:
         asking = bool(set(rest) & set(HELP))
         root = use_project(explicit, read_only or (prog[len("taskq "):] in LIVE and not here and not asking))
@@ -583,12 +592,14 @@ def main(argv):
     except ValueError as e:
         say(str(e))
         return USAGE
-    helping = (reads or acting) and not here and set(rest) & set(HELP) and root is None
-    hc = remote(prog[len("taskq "):], rest, given, root) if read_only or acting or helping else None
-    if hc:
+    cmd = prog[len("taskq "):]
+    hc = forward(cmd, rest, here, root)
+    if hc and hc.answers(cmd, rest) and (not asking or root is None):  # the forms the hub's documents hold; their help needs no project
         if root:
             say(f"asking the hub this machine is signed in to instead of {root} (--here: this checkout)")
-        return run(lambda: hc.answer(prog[len("taskq "):], rest), prog, rest)
+        return run(lambda: hc.answer(cmd, rest), prog, rest)
+    if hc and not asking:
+        return run(lambda: hc.forward(cmd, rest, root), prog, rest)
     if not has_config():
         say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")
         return USAGE

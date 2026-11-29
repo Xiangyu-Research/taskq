@@ -27,6 +27,9 @@ and devices with the keys that are there now.
   GET <mount><API_PATH><document>?<query>  that document (proto.API_DOCS); query: its parameters, form-encoded UTF-8
   POST <mount><API_PATH><action>           run that action (proto.API_ACTIONS; devices only, for now): the body is a JSON
                                            object of its parameters, at most proto.API_BODY bytes with Content-Length
+  POST <mount><API_PATH>runs               start a run: a command of proto.API_COMMANDS (devices only; sync/runs.py)
+  GET <mount><API_PATH>runs/<id>?<query>   what it printed since the offsets in the query, and whether it ended
+  POST <mount><API_PATH>runs/<id>/stop     stop it
 
 HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405 and Allow (under
 DEVICE_PREFIX before the credentials are looked at, since its body is left unread); for people a path that is none of them
@@ -62,6 +65,7 @@ import project  # noqa: E402
 import proto as P  # noqa: E402
 sys.path.insert(0, HERE)
 import devices  # noqa: E402
+import runs  # noqa: E402
 
 PAGES = os.path.join(HERE, "ui")
 STATIC = {"": ("index.html", "text/html; charset=utf-8"), "app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -73,6 +77,8 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-
 NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
 RUNS = ("POST",)  # an action
+# a run's paths under API_PATH (proto.API_RUNS) -> the methods each takes
+RUN_TAKES = dict(start=RUNS, read=READS, stop=RUNS)
 BODY_WAIT = 30
 DO_SLACK = 10  # seconds taskq hub do may take beyond API_DO_TIMEOUT (it stops taskq <action> then and says so)
 Caller = namedtuple("Caller", P.API_CALLER)
@@ -221,13 +227,13 @@ class Actions:
         return outcome(r, name, "run", self.log)
 
 
-def body_of(h):
-    """The body of a POST: Content-Length bytes, at most API_BODY, sent within BODY_WAIT seconds -> them, or None (not read)."""
+def body_of(h, most=P.API_BODY):
+    """The body of a POST: Content-Length bytes, at most most, sent within BODY_WAIT seconds -> them, or None (not read)."""
     try:
         n = int(h.headers.get("Content-Length") or "")
     except ValueError:
         return None
-    if h.headers.get("Transfer-Encoding") or not 0 <= n <= P.API_BODY:
+    if h.headers.get("Transfer-Encoding") or not 0 <= n <= most:
         return None
     sock = h.connection
     was = sock.gettimeout()
@@ -239,6 +245,18 @@ def body_of(h):
     finally:
         sock.settimeout(was)
     return b if len(b) == n else None
+
+
+def run_route(name):
+    """A path under API_PATH -> (start | read | stop, the run's id or None) when it is a run's (proto.API_RUNS), else None."""
+    parts = name.split("/")
+    if parts[0] != P.API_RUNS:
+        return None
+    if len(parts) == 1:
+        return "start", None
+    if not runs.RID_RE.fullmatch(parts[1]) or len(parts) > 3 or (len(parts) == 3 and parts[2] != "stop"):
+        return None
+    return ("stop" if len(parts) == 3 else "read"), parts[1]
 
 
 def read_front(d):
@@ -289,18 +307,25 @@ class Front:
 
 
 class Gateway:
-    def __init__(self, d, cmd=None, log=None, act=None):
-        """cmd, act: the commands that make documents and run actions (tests give their own)."""
+    def __init__(self, d, cmd=None, log=None, act=None, live=None):
+        """cmd, act: the commands that make documents and run actions (tests give their own); live: the file naming the hub's
+        live project, for runs (default proto.LIVE)."""
+        self.log = log or (lambda msg: None)
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log)
         self.acts = Actions(d, act, log, self.docs.forget)
+        self.runs = runs.Runs(d, log, live)
         self.keys = devices.Registry(d)
         self.check = devices.Verifier(self.keys, log)
         self.mounts = (Mount(P.UI_PREFIX, self.person, True, True, False), Mount(P.DEVICE_PREFIX, self.device, False, False, True))
 
     def wanted(self):
-        """Someone may call at any time: a front proxy is recorded, or a device has a key."""
-        return bool(self.proxies() or self.keys.names())
+        """Someone may call at any time: a front proxy is recorded, or a device has a key; or a run is going on."""
+        return bool(self.proxies() or self.keys.names() or self.runs.active())
+
+    def tick(self):
+        """From the file service's loop: stops carried on, runs nobody follows stopped, old runs and checkouts removed."""
+        self.runs.tick()
 
     # ---- callers ----
     def person(self, h, body=b""):
@@ -342,9 +367,12 @@ class Gateway:
         m = self.mount(path)
         bare, rest = path == m.prefix.rstrip("/"), path[len(m.prefix):]
         name = rest[len(P.API_PATH):] if rest.startswith(P.API_PATH) else None
-        known = m.page and (bare or rest in STATIC) if name is None else name == "" or bool(NAME_RE.fullmatch(name))
-        takes = READS + (RUNS if m.acts and name else ())  # name: a document or an action (the command that makes or runs it tells which)
-        body = body_of(h) if method in RUNS and method in takes else b""
+        route = run_route(name) if m.acts and name else None
+        known = m.page and (bare or rest in STATIC) if name is None else route is not None or name == "" or bool(NAME_RE.fullmatch(name))
+        # name: a document or an action (the command that makes or runs it tells which), or a run's path
+        takes = RUN_TAKES[route[0]] if route else READS + (RUNS if m.acts and name else ())
+        most = P.RUN_BODY if route and route[0] == "start" else P.API_BODY
+        body = body_of(h, most) if method in RUNS and method in takes else b""
         if body is None or method not in takes:
             h.close_connection = True  # its body is left unread
         if m.hidden:
@@ -355,7 +383,7 @@ class Gateway:
             if method not in takes:
                 return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)})
             if body is None:
-                return self.send(h, refusal("bad_request", f"an action's body: a JSON object of at most {P.API_BODY} bytes, with Content-Length"), JSON)
+                return self.send(h, refusal("bad_request", f"the body: a JSON object of at most {most} bytes, with Content-Length"), JSON)
             g = m.who(h, body)
             if g is None:
                 return self.send(h, refusal("unauthorized", f"no device credentials that hold ({P.DEVICE_AUTH}; taskq login)"), JSON,
@@ -364,6 +392,8 @@ class Gateway:
                 return self.send(h, refusal("not_found", f"nothing at {path}"), JSON, seal=g.seal)
         if method not in takes:
             return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)}, g.seal)
+        if route:
+            return self.send(h, self.run(route, query, body, g.caller), JSON, seal=g.seal)
         if method in RUNS:
             if query:
                 return self.send(h, refusal("bad_request", "an action takes its parameters in the body, not in the query"), JSON, seal=g.seal)
@@ -381,6 +411,22 @@ class Gateway:
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON, seal=g.seal)
         return self.send(h, self.docs.get(name, params), JSON, {"Allow": ", ".join(RUNS) if m.acts else ""}, g.seal)
+
+    def run(self, route, query, body, caller):
+        kind, rid = route
+        try:
+            if kind != "read" and query:
+                raise runs.Refused("bad_request", "this takes no query")
+            if kind == "start":
+                return answer(200, self.runs.start(caller, body))
+            if kind == "stop":
+                return answer(200, self.runs.stop(caller, rid, body))
+            return answer(200, self.runs.read(caller, rid, query))
+        except runs.Refused as e:
+            return refusal(e.kind, e.text)
+        except OSError as e:
+            self.log(f"run: {e}")
+            return refusal("failed", f"the hub could not do it: {e}")
 
     # ---- answering ----
     def send(self, h, a, ctype, more=None, seal=None):

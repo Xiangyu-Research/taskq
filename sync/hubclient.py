@@ -5,26 +5,26 @@
     taskq login           the hub this machine is signed in to, and whether the hub still takes its key
     taskq logout          forget the key here (the hub takes it until taskq device rm there)
 
-Signed in, these read-only commands are answered by the hub instead of this machine. They are drawn from the same documents
-as on the hub (monitor/views.py), so they print what they print there:
+Signed in, every command of proto.API_COMMANDS typed here runs on the hub instead (a run: sync/runs.py there), as far as the
+key's scope covers it: this machine sends the command line, its stdin when the command reads it and the content of the files
+its file options name, and prints what the command prints there while it runs, then exits with its exit code there. The
+project: inside a checkout of the hub's project (found here or given with --project), the hub runs that checkout's commit
+(HEAD, which must be pushed; changes not committed here are not used, and a line says so for the config dir and the
+experiment table); elsewhere the hub's own project. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting
+(it may still run there). While the hub cannot be reached it keeps trying for proto.RUN_RETRY seconds.
+
+These read-only forms are answered from the hub's documents instead, drawn as on the hub (monitor/views.py), so they print
+what they print there, faster:
 
     taskq status [--all | <machine> | <words>...]
     taskq problems
     taskq why <key> [--json]
     taskq hub get <document> [<parameter>=<value> ...]
 
-With a key of scope operate, these change the hub queue: the hub runs them (proto.API_ACTIONS, taskq hub do there), records
-who asked (by: device <name>), and this machine prints what they printed there and exits with their exit code:
-
-    taskq nice --nice N [-n] <key>...
-    taskq stop [--why TEXT] <key>...
-    taskq resume <key>...
-    taskq retry [--site EXECUTOR] [--exp EXP] [--all-failed] [<key>...]
-
-bin/taskq decides when (answers() names the forms the hub holds): never with --here, --project or TASKQ_PROJECT, inside a
-task, or on the project's hub itself. Every answer must carry the hub's signature for that very request (proto.DEVICE_SIG);
-one without it is not used, so a server that is not the hub, or anything in between, cannot put words in the hub's mouth.
-An action whose answer is lost on the way may still have run: taskq hub get ops lists what ran, and who asked.
+bin/taskq decides when: never with --here, inside a task on its executor's queue (TASKQ_ROOT), inside a run, or on the hub
+of the project found here. Every answer must carry the hub's signature for that very request (proto.DEVICE_SIG); one without
+it is not used, so a server that is not the hub, or anything in between, cannot put words in the hub's mouth. A command whose
+answer is lost on the way may still have run: taskq hub get ops lists what ran of scope operate and admin, and who asked.
 """
 import argparse
 import email.utils
@@ -35,7 +35,9 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -48,12 +50,14 @@ sys.path.insert(0, os.path.join(CORE, "queue"))
 sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
+import project  # noqa: E402
 import devices  # noqa: E402
 import tunnel  # noqa: E402
 import views  # noqa: E402
 
 TIMEOUT = P.API_TIMEOUT + 15  # seconds for one answer: the hub may take API_TIMEOUT to make it
-DO_TIMEOUT = P.API_DO_WAIT + P.API_DO_TIMEOUT + 20  # for an action: it may wait for the one before
+START_TIMEOUT = 110  # for starting a run: the hub may fetch the commit and check it out (Cloudflare gives up at 100)
+READ_TIMEOUT = P.RUN_WAIT + 30
 MAY_HAVE_RUN = "; the hub may have run it all the same (taskq hub get ops lists what ran)"
 # as taskq hub get and taskq hub do on the hub; other refusals: 1
 CODES = dict(bad_request=P.EXIT["api_bad"], not_allowed=P.EXIT["api_bad"], forbidden=P.EXIT["api_forbidden"], not_found=P.EXIT["api_none"])
@@ -65,6 +69,10 @@ class Failed(Exception):
     def __init__(self, text, code=1):
         super().__init__(text)
         self.code = code
+
+
+class Gone(Failed):
+    """No answer from the hub itself (unreachable, or something in front of it answered instead)."""
 
 
 class Refused(Exception):
@@ -143,9 +151,9 @@ class Hub:
     def __init__(self, login):
         self.url, self.name, self.secret = login["url"], login["device"], login["secret"]
 
-    def ask(self, target, body=None):
+    def ask(self, target, body=None, timeout=TIMEOUT):
         """GET target (path and query, exactly as sent), or POST body (JSON) to it -> (status, body) of an answer the hub signed
-        for that request; raises Failed."""
+        for that request; raises Failed (gone: the hub may not have answered at all, so trying again may help)."""
         method = "GET" if body is None else "POST"
         auth, nonce = devices.credential(self.name, self.secret, method, target, body or b"")
         head = {"Authorization": auth, "User-Agent": P.DEVICE_UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
@@ -153,14 +161,14 @@ class Hub:
             head["Content-Type"] = "application/json"
         req = urllib.request.Request(self.url + target, data=body, headers=head, method=method)
         try:
-            with OPEN(req, timeout=TIMEOUT if body is None else DO_TIMEOUT) as r:
+            with OPEN(req, timeout=timeout) as r:
                 status, head, body = r.status, r.headers, r.read()
         except urllib.error.HTTPError as e:
             status, head, body = e.code, e.headers, e.read()
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             why = getattr(e, "reason", None) or e
             sent = method == "POST" and not isinstance(why, (ConnectionRefusedError, socket.gaierror))
-            raise Failed(f"cannot reach the hub at {self.url}: {why}" + (MAY_HAVE_RUN if sent else ""))
+            raise Gone(f"cannot reach the hub at {self.url}: {why}" + (MAY_HAVE_RUN if sent else ""))
         if (head.get("Content-Encoding") or "").lower() == "gzip":
             try:
                 body = gzip.decompress(body)
@@ -170,14 +178,14 @@ class Hub:
         if sig is None and status == 401:
             raise Failed(self.refused(head))
         if sig is None and method == "POST" and status == 405:
-            raise Failed(f"the hub at {self.url} runs no actions: its taskq is older than this one (taskq self update there)")
+            raise Failed(f"the hub at {self.url} runs no commands for other machines: its taskq is older than this one (taskq self update there)")
         if sig is None and method == "POST" and status == 400:
             raise Failed(f"the hub at {self.url} did not take the request: {body[:300].decode('utf-8', 'replace')}")
         if sig is None and 300 <= status < 400:
             raise Failed(f"{self.url} sends {P.DEVICE_PREFIX} on to {head.get('Location')}: the proxy there must pass {P.DEVICE_PREFIX} "
                          "to the hub's file service without a sign-in")
         if sig is None and status >= 500:
-            raise Failed(f"no answer from the hub at {self.url}: something in front of it answered HTTP {status} instead (the hub's file "
+            raise Gone(f"no answer from the hub at {self.url}: something in front of it answered HTTP {status} instead (the hub's file "
                          "service is down, or did not answer in time)" + (MAY_HAVE_RUN if method == "POST" else ""))
         if not hmac.compare_digest(sig or "", devices.reply_sig(self.secret, self.name, nonce, status, body)):
             raise Failed(f"the answer from {self.url} (HTTP {status}) is not signed by the hub for this request: another server at that "
@@ -212,21 +220,19 @@ class Hub:
         e = o.get("error") if isinstance(o.get("error"), dict) else {}
         raise Refused(str(e.get("kind")), str(e.get("text")), body)
 
-    def do(self, name, params):
-        """Run an action with its parameters (a dict) -> what the hub answered (proto.API_DONE); raises Refused or Failed."""
-        if not re.fullmatch(P.API_NAME, name):
-            raise Refused("not_found", f"no action {name}", None)
-        status, body = self.ask(P.DEVICE_PREFIX + P.API_PATH + name, json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode())
+    def run(self, target, body=None, timeout=READ_TIMEOUT):
+        """Start, read or stop a run -> its state (proto.API_RUN); raises Refused or Failed."""
+        status, raw = self.ask(P.DEVICE_PREFIX + P.API_PATH + target, body, timeout)
         try:
-            o = json.loads(body)
+            o = json.loads(raw)
         except ValueError:
             o = None
         if not isinstance(o, dict):
-            raise Failed(f"the hub's answer for {name} is not a JSON object (HTTP {status})")
-        if status == 200 and all(k in o for k in P.API_DONE):
+            raise Failed(f"the hub's answer for the run is not a JSON object (HTTP {status})")
+        if status == 200 and all(k in o for k in P.API_RUN):
             return o
         e = o.get("error") if isinstance(o.get("error"), dict) else {}
-        raise Refused(str(e.get("kind")), str(e.get("text")), body)
+        raise Refused(str(e.get("kind")), str(e.get("text")), raw)
 
     def need(self, name, params=()):
         """A document the command cannot do without -> it; raises Failed."""
@@ -312,45 +318,11 @@ def hub_get(hub, argv):
     return rc
 
 
-def action_form(name):
-    """The command line of an action as taskq <name> takes it on the hub, from proto.API_ACTIONS and API_ARGS."""
-    needs, takes, scope, text = P.API_ACTIONS[name]
-    ap = argparse.ArgumentParser(prog=f"taskq {name}", description=f"{text[0].upper()}{text[1:]}. Run by the hub this machine is signed in to "
-                                 f"(taskq login), for a device key of scope {scope}; --here: this machine's own queue.")
-    for k in needs + takes:
-        kind, flags, about = P.API_ARGS[k]
-        if not flags:
-            ap.add_argument(k, nargs="+" if k in needs else "*", help=about)
-        elif kind == "bool":
-            ap.add_argument(*flags, dest=k, action="store_true", help=about)
-        else:
-            ap.add_argument(*flags, dest=k, type=int if kind == "int" else str, required=k in needs, help=about)
-    return ap
-
-
-def act(name):
-    def run(hub, argv):
-        a = vars(action_form(name).parse_args(argv))
-        params = {k: v for k, v in a.items() if v is not None and v is not False and v not in ([], "")}
-        try:
-            o = hub.do(name, params)
-        except Refused as e:
-            if e.kind == "forbidden":
-                raise Failed(f"the hub refused: {e.text}. To let device {hub.name} change the queue, on the hub: taskq device add {hub.name} "
-                             f"--replace --scope operate; here: taskq login {hub.url}", CODES["forbidden"])
-            raise Failed(f"the hub refused {name}: {e.text} ({e.kind})", CODES.get(e.kind, 1))
-        for k, f in (("out", sys.stdout), ("err", sys.stderr)):
-            for ln in o[k] if isinstance(o[k], list) else []:
-                print(ln, file=f)
-        return o["rc"] if isinstance(o["rc"], int) and not isinstance(o["rc"], bool) else 1
-    return run
-
-
-FORMS = {"status": status, "problems": problems, "why": why, "hub get": hub_get, **{n: act(n) for n in P.API_ACTIONS}}
+FORMS = {"status": status, "problems": problems, "why": why, "hub get": hub_get}
 
 
 def answers(cmd, argv):
-    """Whether a signed-in machine has the hub answer or run this command line: the forms the documents and actions hold."""
+    """Whether a signed-in machine draws this command line from the hub's documents: the forms they hold."""
     if cmd == "status":
         return not {"--json", "--queue", "--internal"} & set(argv)
     if cmd == "problems":
@@ -370,6 +342,176 @@ def answer(cmd, argv):
     except Failed as e:
         print(f"taskq {cmd}: {e}", file=sys.stderr)
         return e.code
+
+
+# ---------------- commands the hub runs (runs) ----------------
+def say(cmd, text):
+    print(f"taskq {cmd}: {text}", file=sys.stderr)
+
+
+def git(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def uncommitted(root):
+    """Tracked files under the config dir or of the experiment table with changes not committed in the checkout at root."""
+    specs = []
+    try:
+        import cfg
+        specs.append(os.path.relpath(cfg.config_dir(), root))
+        g = cfg.outputs("experiments")
+        specs += [f":(glob){x}" for x in ([g] if isinstance(g, str) else g or []) if x]
+    except Exception:  # noqa: BLE001  a project whose config cannot be read: the hub says what is wrong with it
+        pass
+    out = git(root, "status", "--porcelain", "--untracked-files=no", "--", *specs) if specs else None
+    return [ln[3:] for ln in (out or "").splitlines() if len(ln) > 3]
+
+
+def project_of(cmd, root):
+    """The project to send for a command typed in the checkout at root (None: none) -> RUN_PROJECT {origin, commit} or None."""
+    if not root:
+        return None
+    origin, head = project.origin(root), (git(root, "rev-parse", "HEAD") or "").strip()
+    if not origin or not head:
+        return None
+    dirty = uncommitted(root)
+    if dirty:
+        say(cmd, f"the hub runs commit {head[:12]} of this checkout; not committed here, so not used: "
+                 + ", ".join(dirty[:3]) + (f" and {len(dirty) - 3} more" if len(dirty) > 3 else ""))
+    return dict(origin=origin, commit=head)
+
+
+def text_of(cmd, what, data):
+    if len(data) > P.RUN_TEXT:
+        raise Failed(f"{what} is longer than the hub takes ({P.RUN_TEXT} bytes)", CODES["bad_request"])
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Failed(f"{what} is not UTF-8 text, which the hub needs", CODES["bad_request"]) from None
+
+
+def request(words, rest, root):
+    """The body that starts taskq <words> <rest> on the hub (proto.RUN_START)."""
+    c = dict(zip(P.API_COMMAND, P.API_COMMANDS[words]))
+    argv = [*words.split(), *rest]
+    files = {}
+    for i, prefix in P.command_files(argv, len(words.split()), c["files"]).items():
+        path = argv[int(i)][len(prefix):]
+        try:
+            with open(path, "rb") as f:
+                data = f.read(P.RUN_TEXT + 1)
+        except OSError as e:
+            raise Failed(f"cannot read {path}: {e.strerror}", CODES["bad_request"]) from None
+        files[i] = dict(name=os.path.basename(path), text=text_of(words, path, data))
+    stdin = None
+    if P.command_reads_stdin(c, rest) and (c["stdin"] in ("always",) or c["stdin"].startswith("--") or not sys.stdin.isatty()):
+        if sys.stdin.isatty():
+            say(words, "reading stdin for the hub; end with Ctrl-D")
+        stdin = text_of(words, "stdin", sys.stdin.buffer.read(P.RUN_TEXT + 1))
+    cols = shutil.get_terminal_size((0, 0)).columns if sys.stdout.isatty() else 0
+    return dict(argv=argv, stdin=stdin, files=files, project=project_of(words, root), cols=cols or None)
+
+
+def emit(text, f):
+    if text:
+        f.flush()
+        f.buffer.write(text.encode("utf-8", "replace"))
+        f.buffer.flush()
+
+
+def forward(words, rest, root):
+    """Have the hub run taskq <words> <rest> (a command of proto.API_COMMANDS; root: the checkout it was typed in, or None) and
+    print what it prints there as it does -> its exit code there."""
+    try:
+        login = read()
+        if login is None:
+            raise Failed("this machine is not signed in to a hub (taskq login <url>)")
+        hub = Hub(login)
+        body = json.dumps(request(words, rest, root), ensure_ascii=False, separators=(",", ":")).encode()
+        try:
+            o = hub.run(P.API_RUNS, body, START_TIMEOUT)
+        except Refused as e:
+            raise Failed(refused_text(hub, words, e), CODES.get(e.kind, 1)) from None
+        p = o.get("project") or {}
+        if p.get("behind"):
+            say(words, f"this checkout is {p['behind']} commit{'s' if p['behind'] > 1 else ''} behind origin/main; the hub runs it as it is here (git pull for the newer one)")
+        return follow(hub, words, o)
+    except Failed as e:
+        say(words, str(e))
+        return e.code
+
+
+def refused_text(hub, words, e):
+    if e.kind == "not_found" and e.text.startswith("no action"):
+        return f"the hub at {hub.url} runs no commands for other machines: its taskq is older than this one (taskq self update there)"
+    if e.kind == "forbidden":
+        return (f"the hub refused: {e.text}. To let device {hub.name} do that, on the hub: taskq device add {hub.name} --replace --scope "
+                f"<scope>; here: taskq login {hub.url}")
+    return f"the hub refused: {e.text} ({e.kind})"
+
+
+def follow(hub, words, o):
+    """Print a run's output as the hub reports it until it ends -> its exit code. Ctrl-C: ask the hub to stop it; again: stop
+    waiting. Without the hub for RUN_RETRY seconds: give up."""
+    rid, nxt, stopping, lost_since, delay = o["id"], dict(out=0, err=0), False, None, 1
+    left = f"run {rid} may still be running on the hub" + (" (taskq hub get ops lists what ran)" if o.get("scope") != "read" else "")
+    first = True
+    while True:
+        try:
+            if not first:
+                try:
+                    o = hub.run(f"{P.API_RUNS}/{rid}?out={nxt['out']}&err={nxt['err']}&wait={P.RUN_WAIT}")
+                except Gone as e:
+                    now = time.monotonic()
+                    if lost_since is None:
+                        lost_since = now
+                        say(words, f"{e}; trying again for up to {P.RUN_RETRY} s")
+                    if now - lost_since >= P.RUN_RETRY:
+                        raise Failed(f"no answer from the hub for {P.RUN_RETRY} s; {left}") from None
+                    time.sleep(delay)
+                    delay = min(delay * 2, 15)
+                    continue
+                except Refused as e:
+                    raise Failed(f"the hub refused to report on run {rid}: {e.text} ({e.kind})", CODES.get(e.kind, 1)) from None
+                if lost_since is not None:
+                    say(words, "the hub answers again")
+                lost_since, delay = None, 1
+            first = False
+            try:
+                emit(o["out"], sys.stdout)
+                emit(o["err"], sys.stderr)
+            except BrokenPipeError:
+                try:
+                    hub.run(f"{P.API_RUNS}/{rid}/stop", b"")
+                except (Failed, Refused):
+                    pass
+                raise
+            if isinstance(o.get("next"), dict):
+                nxt = o["next"]
+            if o["state"] in ("done", "lost") and not o.get("more"):
+                if o["state"] == "lost":
+                    raise Failed(f"run {rid} ended on the hub without an exit code (its processes are gone)")
+                rc = o.get("rc")
+                return rc if isinstance(rc, int) and not isinstance(rc, bool) else 1
+        except KeyboardInterrupt:
+            if stopping:
+                print(file=sys.stderr)
+                say(words, f"stopped waiting; {left}")
+                return 130
+            stopping = True
+            print(file=sys.stderr)
+            say(words, "asking the hub to stop it (Ctrl-C again: stop waiting)")
+            try:
+                hub.run(f"{P.API_RUNS}/{rid}/stop", b"")
+            except (Failed, Refused) as e:
+                say(words, f"could not ask the hub to stop it: {e}")
+            except KeyboardInterrupt:
+                say(words, f"stopped waiting; {left}")
+                return 130
 
 
 # ---------------- taskq login / logout ----------------
@@ -419,8 +561,10 @@ def login(argv):
 
 def uses(scope):
     """What a signed-in machine with this scope has the hub do, in words."""
-    acts = ", ".join(n for n, (_, _, need, _) in P.API_ACTIONS.items() if P.covers(scope, need))
-    return "taskq status, problems, why and hub get ask the hub" + (f", and taskq {acts} have it run them" if acts else "")
+    n = sum(P.covers(scope, c[0]) for c in P.API_COMMANDS.values())
+    more = [s for s in P.API_SCOPES if not P.covers(scope, s)]
+    return (f"the hub runs taskq's {n} hub commands of scope {', '.join(s for s in P.API_SCOPES if P.covers(scope, s))} typed here"
+            + (f" (not those of scope {', '.join(more)})" if more else ""))
 
 
 def logout(argv):

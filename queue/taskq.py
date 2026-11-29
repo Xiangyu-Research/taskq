@@ -1445,7 +1445,9 @@ def record_op(name, a, args, rc):
     if name == "retry" and keys[:1] == ["worker"]:
         opts, keys = ["worker", *keys[1:]], []
     msg = " ".join(filter(None, [f"taskq {name}", *opts, f"by {who}"])) + (f" (exit {rc})" if rc else "")
-    data, now = dict(zip(proto.OP_DATA, (who, name, list(args), rc))), time.time()
+    data, now = dict(zip(proto.OP_DATA, (who, name, list(args), rc, os.environ.get("TASKQ_RUN")))), time.time()
+    if data["run"] is None:
+        del data["run"]
     events.add_many([events._row("taskq", msg, kind=proto.EV_OP, key=k, data=data, t=now) for k in keys or [None]])
 
 

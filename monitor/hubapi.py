@@ -143,7 +143,7 @@ def ops(now, since=None):
         if r["key"]:
             o["keys"].append(r["key"])
     out = [cut(P.API_OP, dict(t=o["t"], by=o["data"].get("by"), action=o["data"].get("cmd"), args=o["data"].get("args"), rc=o["data"].get("rc"),
-                              keys=o["keys"], text=o["text"])) for o in list(done.values())[::-1][:P.API_OPS_MOST]]
+                              keys=o["keys"], text=o["text"], run=o["data"].get("run"))) for o in list(done.values())[::-1][:P.API_OPS_MOST]]
     return cut(P.API_OPS, dict(version=P.API_VERSION, now=epoch(now), since=t0, ops=out))
 
 

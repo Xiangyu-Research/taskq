@@ -54,7 +54,7 @@ STAGE_RE = re.compile(r"\.tunnel_stage_[0-9a-f]{12}$")
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 7  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (sync/devices.py), stays up while a device has a key; 6: actions (POST) for devices of scope operate; 7: busy and slow answers are 503, which Cloudflare passes on signed (it replaces 502 and 504)
+SERVER_VERSION = 8  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (sync/devices.py), stays up while a device has a key; 6: actions (POST) for devices of scope operate; 7: busy and slow answers are 503, which Cloudflare passes on signed (it replaces 502 and 504); 8: runs (any hub command for a signed-in device, sync/runs.py), stays up while one runs
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -472,6 +472,8 @@ def serve_main(bind, d):
             break
         if box:
             box.prune()
+        if gate:
+            gate.tick()
         if n or (gate and gate.wanted()) or (box and agent_box.resident(d)):  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
