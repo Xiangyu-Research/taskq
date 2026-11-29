@@ -99,7 +99,7 @@ OUTPUT_FIELDS = {
 # ---------------- experiment table (each module in OUTPUTS["experiments"]: EXPERIMENTS, FINAL) ----------------
 EXP_FIELDS = {
     "id": ("str", REQUIRED, "unique short name (instance id, taskq add --exp)"),
-    "exp": ("str", "", "experiment number (ledger, board)"),
+    "exp": ("str", "", "experiment number (ledger)"),
     "label": ("str", "", "one-line description"),
     "model": ("str", "", "model name (ledger grouping)"),
     "hours": ("num?", None, "hours each task counts as (ledger total progress)"),
@@ -111,7 +111,6 @@ EXP_FIELDS = {
     "group_after": ("steps", (), "experiment-wide steps (STEP_FIELDS); order follows inputs and outputs"),
     "names": ("dict", {}, "extra names available in step templates (analysis scripts also read name-of)"),
     "nice": ("int", 0, "nice when taskq add --exp has no --nice"),
-    "board": ("dict", {}, "board data (each table decides)"),
     "design": ("str", "", "neutral note on what was done (for the facts file)"),
 }
 
@@ -164,7 +163,7 @@ RECIPE_FIELDS = {
     "relay": ("str", "path", "plugin used to list inputs and check results: path = inputs are those in inputs (sites/names.py); others = relay_plugins.py"),
     "machines": ("strs?", None, "only run on these executors (intersected with PLACE); None = any"),
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
-    "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): PLACE, HOLD and the board use it"),
+    "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): PLACE and HOLD use it"),
     "out_gb": ("num?", None, "roughly how many GB of output (leaves room when choosing a machine); None = proto.OUT_GB"),
 }
 # a recipe's own keys besides the fields: params (params and defaults), open (True = a task may carry any params and set any field),

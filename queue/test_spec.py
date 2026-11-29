@@ -477,15 +477,14 @@ ok("names_of: t24cov skips the four external sets G and uses t24_splits.json",
 ok("names_of: t22a only tests held-out G-A", E.names_of(M.format("D151_gamma_loA"), "only_ext") == ["G-A"])
 ok("names_of: the t0 model skips nothing and has no split", E.names_of(M.format("D101_alpha"), "skip_ext", "only_ext", "splits") == ["", "", ""])
 ok("names_of: a model not in the tables is an error (no guessing)", raises(lambda: E.names_of("/x/D999_x/foo", "skip_ext")))
-ok("every experiment has a nice and board names", all(isinstance(e.get("nice"), int) and set(e.get("board") or {}) == {"group", "en", "zh"}
-                                for e in exps if e["rq"] == "demo"))
+ok("every experiment has a nice", all(isinstance(e.get("nice"), int) for e in exps if e["rq"] == "demo"))
 ok("every experiment with an oof step has a split file", all(e["names"]["splits"] for e in exps if e["rq"] == "demo"
                                      and any(s["name"] == "oof" for s in e["group_after"])))
 import importlib.util  # noqa: E402
 spec_ = importlib.util.spec_from_file_location("demo_exps", os.path.join(fixture.EXPS, "demo", "experiments.py"))
 R = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(R)
-x = R._x("toy", "T99", "Toy", "base", "D999_x", ("G", "en", "zh"), 0, steps=R.OOF5 + ["ens"] + R.PROBE, splits="s.json", probe="p")
+x = R._x("toy", "T99", "Toy", "base", "D999_x", 0, steps=R.OOF5 + ["ens"] + R.PROBE, splits="s.json", probe="p")
 
 
 # field checks on experiment tables: unknown fields are errors naming the experiment, field and allowed ones
@@ -502,7 +501,7 @@ def _field_err(mod):
     return None
 
 
-_e = R._x("toy", "T99", "Toy", "base", "D999_x", ("G", "en", "zh"), 0)
+_e = R._x("toy", "T99", "Toy", "base", "D999_x", 0)
 ok("field check: demo table experiments are known", _field_err(_Mod(R.EXPERIMENTS, R.FINAL)) is None and _field_err(_Mod([_e])) is None)
 _bad = dict(_e, nicee=1)
 _m = _field_err(_Mod([_bad]))
@@ -533,7 +532,7 @@ ok("_x: steps expand into per-part and experiment-level steps (flat list, order 
 
 def bad(**kw):
     try:
-        R._x("toy", "T99", "Toy", "base", "D999_x", ("G", "en", "zh"), 0, **kw)
+        R._x("toy", "T99", "Toy", "base", "D999_x", 0, **kw)
     except ValueError:
         return True
     return False

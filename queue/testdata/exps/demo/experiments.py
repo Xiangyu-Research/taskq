@@ -1,12 +1,12 @@
 """Test experiment table: same shape as a real one (per-part steps, experiment-level steps, cross-experiment inputs, FINAL,
-nice, skipped external sets, out-of-sample splits, board names), recipe toy (testdata/plugins/recipes.py), step commands are fake
+nice, skipped external sets, out-of-sample splits), recipe toy (testdata/plugins/recipes.py), step commands are fake
 scripts under testdata/bin/. Fields in queue/schema.py.
 
 Each step is written once: cmd, out, done (files under out), inputs (real paths, wildcards allowed, may be another experiment's
 output); the core derives order from inputs and outputs. {data} is the data dir on the executor.
 
 Each experiment (arguments of _x): id, exp, label, model, ds, variant, env, frags (which parts to train), steps (steps after
-training, names in STEPS), nice, board, skip_ext, only_ext, splits, probe, hours, vars, plan, step_only.
+training, names in STEPS), nice, skip_ext, only_ext, splits, probe, hours, vars, plan, step_only.
 """
 import os
 import sys
@@ -93,7 +93,7 @@ GS = ["G-A", "G-B", "G-C", "G-D"]
 SNAP = {"DEMO_SNAPSHOTS": "100,250,500"}
 
 
-def _x(id, exp, label, model, ds, board, nice, steps=KEEP, variant="V_save", frags=F5, env=None,
+def _x(id, exp, label, model, ds, nice, steps=KEEP, variant="V_save", frags=F5, env=None,
        skip_ext=(), only_ext=(), splits=None, probe=None, hours=None, design=None, vars=None, plan=None, step_only=None):
     unknown = [s for s in steps if s not in STEPS]
     if unknown:
@@ -108,30 +108,27 @@ def _x(id, exp, label, model, ds, board, nice, steps=KEEP, variant="V_save", fra
     return dict(id=id, exp=exp, label=label, model=model, hours=hours or HOURS[model], recipe="toy", params=params,
                 fields=dict(metrics=METRICS, **({"vars": vars} if vars else {})),
                 each=dict(frag=list(frags)), after=after, group_after=[STEPS[s] for s in steps if s not in FRAG_STEPS],
-                names=names, nice=nice, board=dict(zip(("group", "en", "zh"), board)), **({"design": design} if design else {}))
+                names=names, nice=nice, **({"design": design} if design else {}))
 
 
-B0 = ("Baseline", "Base, 5 parts", "baseline")
-B1 = ("Architectures", "Base, 5 parts", "baseline")
-B2 = ("Data", "In-domain", "in-domain")
 OOF_T3 = dict(steps=OOF5E, splits="t3_splits.json")
 
 EXPERIMENTS = [
-    _x("t0", "T0", "baseline", "base", "D101_alpha", B0, 0, steps=KEEP_L),
-    _x("arch_s", "T0", "baseline", "s", "D101_alpha", B1, 3000, steps=["infer", "eval", "edit", "ens"], variant="V_s", env="alt",
+    _x("t0", "T0", "baseline", "base", "D101_alpha", 0, steps=KEEP_L),
+    _x("arch_s", "T0", "baseline", "s", "D101_alpha", 3000, steps=["infer", "eval", "edit", "ens"], variant="V_s", env="alt",
        step_only={"edit": ["0"]}),
-    _x("arch_m", "T0", "baseline", "m", "D101_alpha", B1, 50, steps=KEEP + PROBE, variant="V_m", env="alt2", probe="arch_m"),
-    _x("arch_st", "T0", "baseline", "st", "D101_alpha", B1, 3000, steps=KEEP, variant="V_st"),
-    _x("t0b", "T0b", "all data", "base", "D102_alpha_dev", B0, 1000, steps=FRAG_ALL, frags=["all"], vars=SNAP),
-    _x("t3b", "T3", "in-domain B", "base", "D111_beta", B2, 0, steps=OOF5E + PROBE, splits="t3_splits.json", skip_ext=["B"], probe="t3b"),
-    _x("t3g", "T3", "in-domain G", "base", "D116_gamma", B2, 0, steps=OOF5E + PROBE, splits="t3_splits.json", skip_ext=GS, probe="t3g"),
-    _x("t14g", "T14", "A + G mix", "base", "D121_alphagamma", B2, 0, steps=OOF5E, splits="t3_splits.json", skip_ext=GS),
-    _x("t14b", "T14", "A + B mix", "base", "D122_alphabeta", B2, 0, steps=OOF5E, splits="t3_splits.json", skip_ext=["B"]),
-    _x("t15b", "T15", "B aligned to 470 cases", "base", "D111_beta", B2, 0, variant="V_save_n470", skip_ext=["B"], **OOF_T3),
-    _x("t15g", "T15", "G aligned to 470 cases", "base", "D116_gamma", B2, 0, variant="V_save_n470", skip_ext=GS, **OOF_T3),
-    _x("t16", "T16", "one channel only", "base", "D103_alpha_one", B0, 50, steps=KEEP + PROBE, probe="t16"),
-    _x("t18", "T18", "synthetic samples", "base", "D132_alpha_s18", B0, 60),
-    _x("t18b", "T18b", "synthetic sample control", "base", "D133_alpha_s18b", B0, 60, steps=KEEP + ["t18cmp"]),
-    _x("t22a", "T22", "hold out G-A", "base", "D151_gamma_loA", B2, 80, steps=FRAG_ALL, frags=["0"], only_ext=["G-A"]),
-    _x("t24cov", "T24", "G only seen cases", "base", "D155_gamma_ecov", B2, 80, steps=OOF5, splits="t24_splits.json", skip_ext=GS),
+    _x("arch_m", "T0", "baseline", "m", "D101_alpha", 50, steps=KEEP + PROBE, variant="V_m", env="alt2", probe="arch_m"),
+    _x("arch_st", "T0", "baseline", "st", "D101_alpha", 3000, steps=KEEP, variant="V_st"),
+    _x("t0b", "T0b", "all data", "base", "D102_alpha_dev", 1000, steps=FRAG_ALL, frags=["all"], vars=SNAP),
+    _x("t3b", "T3", "in-domain B", "base", "D111_beta", 0, steps=OOF5E + PROBE, splits="t3_splits.json", skip_ext=["B"], probe="t3b"),
+    _x("t3g", "T3", "in-domain G", "base", "D116_gamma", 0, steps=OOF5E + PROBE, splits="t3_splits.json", skip_ext=GS, probe="t3g"),
+    _x("t14g", "T14", "A + G mix", "base", "D121_alphagamma", 0, steps=OOF5E, splits="t3_splits.json", skip_ext=GS),
+    _x("t14b", "T14", "A + B mix", "base", "D122_alphabeta", 0, steps=OOF5E, splits="t3_splits.json", skip_ext=["B"]),
+    _x("t15b", "T15", "B aligned to 470 cases", "base", "D111_beta", 0, variant="V_save_n470", skip_ext=["B"], **OOF_T3),
+    _x("t15g", "T15", "G aligned to 470 cases", "base", "D116_gamma", 0, variant="V_save_n470", skip_ext=GS, **OOF_T3),
+    _x("t16", "T16", "one channel only", "base", "D103_alpha_one", 50, steps=KEEP + PROBE, probe="t16"),
+    _x("t18", "T18", "synthetic samples", "base", "D132_alpha_s18", 60),
+    _x("t18b", "T18b", "synthetic sample control", "base", "D133_alpha_s18b", 60, steps=KEEP + ["t18cmp"]),
+    _x("t22a", "T22", "hold out G-A", "base", "D151_gamma_loA", 80, steps=FRAG_ALL, frags=["0"], only_ext=["G-A"]),
+    _x("t24cov", "T24", "G only seen cases", "base", "D155_gamma_ecov", 80, steps=OOF5, splits="t24_splits.json", skip_ext=GS),
 ]

@@ -314,7 +314,7 @@ def test_hidden():
     import overview
     o = overview.build(dict(s, now=None, ok={}, src={}), relay={})
     assert K not in {t["key"] for t in o["tasks"]}
-    ok("smoke tasks are invisible in taskq status text and --json, all_tasks (registry, board), overview, advance and flow (only status --internal lists them)")
+    ok("smoke tasks are invisible in taskq status text and --json, all_tasks (registry), overview, advance and flow (only status --internal lists them)")
     rs = RS(dict(key=K, state="claimed", worker="w", nice=-1000, beat=9e18))
     acts, _ = relay.plan(S0(), NAME, rs, {"keys": {NAME: {K: dict(outs=[])}}})
     assert [a["op"] for a in acts if a["key"] == K] == ["beat"], acts
