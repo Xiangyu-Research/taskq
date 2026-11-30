@@ -264,7 +264,7 @@ TREE = {
                   "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
                   "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine).\n"
                   + status_doc()),
-    "stop": Cmd("stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
+    "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
     "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker)", py("taskq", "retry"), own_help=True),
     "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only, --hold: hold their downstream steps); one in use is stopped "

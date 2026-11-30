@@ -231,14 +231,16 @@ def digests():
     writes its maps in a new order on each call) and change with a task or job; run for real in bash with fake pueue and squeue."""
     home = fixture.tmpdir()
     os.makedirs(os.path.join(home, ".local", "bin"))
-    for path in (os.path.join(home, ".local", "bin", "pueue"), os.path.join(home, "squeue")):
+    os.makedirs(os.path.join(home, "sbin"))
+    with open(os.path.join(home, ".bashrc"), "w") as f:
+        f.write('export PATH="$HOME/sbin:$PATH"\n')
+    for path in (os.path.join(home, ".local", "bin", "pueue"), os.path.join(home, "sbin", "squeue")):
         with open(path, "w") as f:
             f.write(FAKE_SCHED)
         os.chmod(path, 0o755)
 
     def run(cmd, **env):
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1",
-                           PATH=home + os.pathsep + os.environ["PATH"], **env))
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1", **env))
         return r.returncode, r.stdout
 
     every, cmd = PQ.digest_cmd("site-pueue")
@@ -267,8 +269,8 @@ def digests():
     assert rc == 0 and out == "J cpu RUNNING 1\nJ gpu PENDING 1\nJ gpu RUNNING 2\nJ other PENDING 1\nJ other RUNNING 1\n", out
     assert open(os.path.join(home, "squeue.argv")).read().split()[:3] == ["-h", "-u", "u1"]
     assert run(cmd, FAKE_FAIL="1")[0] == 1
-    ok("slurm.digest_cmd: every WATCH_SCHED_EVERY, one squeue -h -u $USER: sorted J <kind> <state> <count>, kind from the submitted "
-       "script (FILES), other jobs as other; squeue failing exits 1, not read as no jobs")
+    ok("slurm.digest_cmd: every WATCH_SCHED_EVERY, one squeue -h -u $USER found through ~/.bashrc: sorted J <kind> <state> <count>, kind "
+       "from the submitted script (FILES), other jobs as other; squeue failing exits 1, not read as no jobs")
     for name in M.MACHINES:
         mod = EX.of(name)
         assert mod is None or mod.digest_cmd(name) is None or isinstance(mod.digest_cmd(name)[1], str)

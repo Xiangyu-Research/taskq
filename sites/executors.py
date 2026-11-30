@@ -11,15 +11,16 @@ Every type provides the names in INTERFACE (run: fn(command) -> (exit code, outp
   status_args(name)            -> {arg: value} the hub adds to site_ops status's args
   read_status(A)               -> raw scheduler output or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None)
-  plan(name, rs, run)          -> (subs, why none, {problem id: alert}): workers to start this round, the only place that decides
+  plan(name, rs, run)          -> (subs, why none, {problem id: alert}): workers to start this pass, the only place that decides
                                how many (relay.topup); the alerts are for earlier workers that failed
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit)
   env_launch(name, m, minutes) -> command prefix that runs an env build on a CPU there, or None for the local form (nice, no
                                GPUs, minutes limit); a bad entry raises ValueError (envs.runner)
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
-  digest_cmd(name)             -> (every seconds, one shell command whose stdout is a stable digest of that machine's scheduler
-                               state: no times or progress) the agent's watch runs there, or None
+  digest_cmd(name)             -> (every seconds, one bash command whose stdout is a stable digest of that machine's scheduler
+                               state: no times or progress) the agent's watch runs there in a clean environment (the
+                               command sources ~/.bashrc itself when it needs it), or None
 """
 import importlib
 import os

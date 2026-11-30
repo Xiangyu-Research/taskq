@@ -132,8 +132,6 @@ TYPES = {  # type name -> (check, how to write it)
     "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
     "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
     "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),
-    "prebuild": (lambda v: _tup(v) and all(isinstance(x, str) or _tup(x) and 1 <= len(x) <= 2 and all(isinstance(y, str) for y in x) for x in v),
-                 "a list of env names or (env, variant)"),
     "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "[[time, subcommand(, machine)], ...]"),
 }
 assert {t for tab in schema.TABLES for t, _, _ in getattr(schema, tab).values()} <= set(TYPES)
@@ -242,16 +240,10 @@ def check_machines(r):
             clash = sorted(set(m.get("manual_groups") or {}) & set(ids))
             if clash:
                 r.bad(g, f"{where}: manual_groups and worker groups have the same names: {clash}")
-            for x in m.get("prebuild") or () if TYPES["prebuild"][0](m.get("prebuild") or ()) else ():
-                e = x if isinstance(x, str) else x[0]
-                if M.spec_hash(e) is None:
-                    r.bad(g, f"{where}: prebuild {x!r} has no env description {e}.yml")
             if TYPES["int"][0](m.get("ready", 1)) and m.get("ready", 1) < 0:
                 r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
-        else:
-            for k in ("prebuild", "ready"):
-                if m.get(k) not in (None, (), []):
-                    r.bad(g, f"{where}: {k} is for executors")
+        elif m.get("ready") is not None:
+            r.bad(g, f"{where}: ready is for executors")
         for en, ev in (m.get("envs") or {}).items():
             if M.is_spec(ev):
                 if M.spec_hash(en) is None:

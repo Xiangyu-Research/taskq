@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Downstream steps (a step's after, group_after, FINAL) on the hub: each health check calls run.
+"""Downstream steps (a step's after, group_after, FINAL) on the hub: each pass calls run.
 
-The order comes from flow/compile.py. Each round: queue instances whose dependencies are done; rerun a step when an input
+The order comes from flow/compile.py. Each pass: queue instances whose dependencies are done; rerun a step when an input
 is newer than its done file; delete temp files once every user is done and fetched. Steps matching taskq hold are skipped;
 with advance off in .taskq.toml's [auto] only what would be queued is written. An error in the experiment table holds back only the instances it
-concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this round would do (health.py -n).
+concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this pass would do (health.py -n).
 """
 import fnmatch
 import os
@@ -28,7 +28,7 @@ from flow import compile as FC  # noqa: E402
 from flow.graph import Graph  # noqa: E402
 from flow.model import SOURCE  # noqa: E402
 
-NOTES = []  # why nothing was queued this round (written to the event log, not reported as a problem)
+NOTES = []  # why nothing was queued this pass (written to the event log, not reported as a problem)
 STORED = None  # keys whose results are on the store, from the last plan() that could read the store (run() saves it in taskq.db)
 
 
@@ -104,7 +104,7 @@ def plan(s):
     try:
         miss = RM.store_op("done", dict(items={k: done_items(i) for k, i in inst.items()}))
     except RuntimeError as e:
-        return [], dict(stuck, **{alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this round"})
+        return [], dict(stuck, **{alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this pass"})
     done = {k for k, m in miss.items() if not m and k not in moving}
     reruns = {}  # instance id -> done files to delete
     cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.blocked
@@ -115,7 +115,7 @@ def plan(s):
             pr = RM.store_op("probe", dict(pats=sorted({p for i in cand for p in i.inputs + files[i.id]})))
         except RuntimeError as e:
             pr = {}
-            NOTES.append(f"cannot check modification times on the store ({e}), not checking for reruns this round")
+            NOTES.append(f"cannot check modification times on the store ({e}), not checking for reruns this pass")
         newest = lambda ps: max((pr[p]["newest"] or 0 for p in ps if p in pr), default=0)  # noqa: E731
         for i in cand:
             if pr and newest(i.inputs) > newest(files[i.id]) and g.ancestors(i.id) <= done:
@@ -172,9 +172,9 @@ def taskq_add(nice, params):
 
 
 def sync(dry=False, say=None, now=None):
-    """Follow nice changes in the experiment table: when an experiment's nice differs from the one seen at the last round, its tasks in
+    """Follow nice changes in the experiment table: when an experiment's nice differs from the one seen at the last pass, its tasks in
     the hub queue still at the old nice get the new one (a nice changed by hand differs and is left alone; an assigned task follows on
-    its executor through relay's rnice). The first round only records the table's values (meta exp_nice). -> keys changed (or that
+    its executor through relay's rnice). The first pass only records the table's values (meta exp_nice). -> keys changed (or that
     would change, dry)."""
     import db as D
     import events

@@ -299,7 +299,7 @@ def test_plan():
             msgs = relay.execute(NAME, [dict(op="rnice", key=K, rkey=A, nice=-101)], S0([mtask(K)]))
     finally:
         RM.rtq = old_rtq
-    assert calls == [] and "after this check read it" in msgs[0], (calls, msgs)
+    assert calls == [] and "after this pass read it" in msgs[0], (calls, msgs)
     ok("the hub queue's nice changed after the check read it (taskq nice set it over there meanwhile) → not set back")
     with patched(relay.taskq, read_tasks=lambda: [dict(key=K, nice=-3)]):
         assert relay.hub_nice(K) == -3 and relay.hub_nice("other") is None
@@ -333,7 +333,7 @@ def test_plan():
     assert ops(acts) == [("beat", K), ("stage", K)] and not stuck, (acts, stuck)
     acts, stuck = relay.plan(S0([mtask(K, since=time.time() - 4 * 3600)], ns, [dict(rec, added=time.time() - 3600)]), NAME, RS(), {})
     assert ops(acts) == [("beat", K), ("stage", K)] and f"site:{NAME}:stage" in stuck, (acts, stuck)
-    ok("staging cannot get a CPU job (exit 75) → retry next check without alerting; alert only after 3 hours of claims without a slot")
+    ok("staging cannot get a CPU job (exit 75) → retry next pass without alerting; alert only after 3 hours of claims without a slot")
 
     acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "done")), st)
     assert ops(acts) == [("beat", K), ("fetch", K)], acts
@@ -499,7 +499,7 @@ def test_plan():
     assert put == [(("drain", NAME, "soft"), dict(why_="w", who=proto.DRAIN_BY))] and pushed == [dict(now=True)] and "pushed" in msgs, (put, pushed, msgs)
     txt = plain.problem(f"site:{NAME}:drained", dict(msg="m", data={}))
     assert f"taskq drain {NAME} --clear" in txt, txt
-    ok("DRAIN_FAILS different tasks failing on one executor within DRAIN_WINDOW (this round's included): a soft drain switch by the relay with"
+    ok("DRAIN_FAILS different tasks failing on one executor within DRAIN_WINDOW (this pass's included): a soft drain switch by the relay with"
        " the reason, pushed at once, and a pushed problem site:<name>:drained while that drain stands; fewer, or already drained: no new drain")
 
     ri = dict(rtask(A, "input"), input_since=5000.0)
@@ -529,7 +529,7 @@ def test_plan():
     assert set(st_) == {f"relayadd:{NAME}:relay_stage:{K}", f"relayadd:{NAME}:relay_fetch:{K}"} and len(msgs) == 2 and all("failed" in m for m in msgs), (st_, msgs)
     import plain
     assert "Could not queue" in plain.problem(next(iter(st_)), dict(msg=st_[next(iter(st_))]["msg"], data=st_[next(iter(st_))]["data"])), st_
-    ok("failing to queue staging or fetch on the hub → alert relayadd (retried next check) and keep running later actions")
+    ok("failing to queue staging or fetch on the hub → alert relayadd (retried next pass) and keep running later actions")
 
     acts, _ = relay.plan(S0([mtask(K, "stopped")]), NAME, RS(rtask(A, "claimed", "123")), st)
     assert ops(acts) == [("beat", K), ("rstop", K)], acts
@@ -680,14 +680,14 @@ def test_assign():
             out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "free"), rtask(K5, "free"), tasks={K5: f}), st2)})
             assert out == {NAME: [("drop", K), ("release", K), ("take", K2)]}, (f, out)  # swap in the one without progress
         out, _, _ = run([mtask(K), mtask(K5, nice=6)] + cands, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("drop", K5), ("release", K5), ("take", K2)]}, out  # only one swap per kind per round
+        assert out == {NAME: [("drop", K5), ("release", K5), ("take", K2)]}, out  # only one swap per kind per pass
         out, _, _ = run([mtask(K), mtask(K5, nice=6)] + [mtask(K2, "free", None, nice=6)], {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
         assert out == {NAME: []}, out
         out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "free", "9"), rtask(K5, "free", "9")), st2)})
         assert out == {NAME: []}, out
         out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (dict(RS(rtask(K, "free"), rtask(K5, "free")), free=45e9), st2)})
         assert out == {NAME: []}, out
-        ok("full and a higher-priority hub task exists: release a staged unclaimed one (drop remotely first, then release) and swap it in; never swap a running or claimed one, the same nice, or one with progress (released at the time limit); no swap without room; one per kind per round")
+        ok("full and a higher-priority hub task exists: release a staged unclaimed one (drop remotely first, then release) and swap it in; never swap a running or claimed one, the same nice, or one with progress (released at the time limit); no swap without room; one per kind per pass")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
@@ -717,7 +717,7 @@ def test_assign():
             assert out == {NAME: [], "site-slurm": [("take", K2)]} and K3 not in str(out), (out, why)
             out, _, _ = run(cands[:2], {NAME: (small, {}), "site-slurm": (dict(small, dev=8), {})})
             assert out == {NAME: [("take", K3)], "site-slurm": [("take", K2)]}, out
-        ok("machines on the same disk (same ssh, same disk id): deduct what this round already planned together; different disks count separately")
+        ok("machines on the same disk (same ssh, same disk id): deduct what this pass already planned together; different disks count separately")
 
         on = (rtask(K, "claimed", "1"), rtask("D9_h/tr/0", "done"), rtask("D9_h/tr/1", "claimed", "2"))
         OUT = proto.OUT_GB
@@ -733,7 +733,7 @@ def test_assign():
         assert out == {NAME: [("take", K2)]}, out  # same disk: inputs are deducted here too, 55 − 20 leaves 35, the second 15
         out, _, _ = run([mtask(K)] + cands, {NAME: (dict(same, blob_dev=2), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, out
-        ok("reserve out_gb (default proto.OUT_GB) for every remote task (done but not fetched, and claimed this round) and add back what they already wrote; "
+        ok("reserve out_gb (default proto.OUT_GB) for every remote task (done but not fetched, and claimed this pass) and add back what they already wrote; "
            "when blobs are on another disk, check inputs there; on the same disk, deduct together")
 
         out, why, _ = run([mtask(K)] + cands, {NAME: (None, st)})
@@ -794,7 +794,7 @@ def test_drop_refused():
                 raise RuntimeError("ssh down")
             with patched(RM, rtq=lambda name, cmd: (0, ""), op=broken):
                 msgs = relay.execute(NAME, acts, S0([]))
-            assert central and any("will retry next check" in m for m in msgs), (central, msgs)
+            assert central and any("will retry next pass" in m for m in msgs), (central, msgs)
             st = ST.load_state()
             assert st["keys"][NAME][K].get("dropped"), st
             acts2, _ = relay.plan(S0([]), NAME, RS(), st)
@@ -805,7 +805,7 @@ def test_drop_refused():
         finally:
             ST.update_state(lambda st: st.get("keys", {}).get(NAME, {}).pop(K, None))
     ok("remote refuses to drop (exit 3), or another failure/unreachable → remove no results and do not release; task already dropped (exit 4) → clean results as usual; "
-       "task dropped but paths left → release as usual, record dropped, remove paths next round")
+       "task dropped but paths left → release as usual, record dropped, remove paths next pass")
 
 
 def test_plan_task_error():
@@ -850,7 +850,7 @@ def test_refused():
 
 
 def test_beat_lost():
-    """The hub claim is no longer its (beat --strict exit 13): leave these keys alone this round (no stage, fetch, drop or
+    """The hub claim is no longer its (beat --strict exit 13): leave these keys alone this pass (no stage, fetch, drop or
     release); everything else proceeds."""
     K, K2 = "D1_x/tr/0", "D1_x/tr/1"
     calls, removed = [], []
@@ -867,12 +867,12 @@ def test_beat_lost():
     assert calls[0][:2] == ["beat", "--strict"] and set(calls[0][-2:]) == {K, K2}, calls
     assert removed == [K2] and [c for c in calls if c[0] == "release"] == [["release", "--worker", NAME, "--", K2]], (removed, calls)
     assert any("no longer holds the claim" in m and K in m for m in msgs), msgs
-    ok("relay renews with beat --strict: keys whose claim it no longer holds are left alone this round; others proceed")
+    ok("relay renews with beat --strict: keys whose claim it no longer holds are left alone this pass; others proceed")
 
 
 def test_fresh_site():
     """First time on a new machine: reachable but no bundle in the root (status fails) → deploy first, then read status; when
-    deploying fails, treat it as unreachable this round. With an old bundle, a failed switch (push error, timeout or build
+    deploying fails, treat it as unreachable this pass. With an old bundle, a failed switch (push error, timeout or build
     error) also counts as unreachable: only beat."""
     W = "site-pueue"
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"tasks": []}}}
@@ -905,7 +905,7 @@ def test_fresh_site():
             assert calls == [("plan", None)] and c["rs"] is None, (fail, old, cur, calls)
         else:
             assert calls == [("deploy", W, "b1"), ("status", "b1"), ("plan", "b1")] and c["rs"]["bundle"] == "b1", (cur, calls)
-    ok("a new machine with no bundle deploys first, then reads status; a failed deploy (new machine or bundle switch) counts as unreachable this round")
+    ok("a new machine with no bundle deploys first, then reads status; a failed deploy (new machine or bundle switch) counts as unreachable this pass")
     ok("status unreadable with an old remote bundle (it cannot run the new status script) → try one switch and read again; already new but unreachable → no deploy, treat as unreachable")
 
 
@@ -931,7 +931,7 @@ def test_log_site():
 
 
 def test_paused():
-    """Executors paused (taskq pause): do not read, assign or submit jobs this round; open their half-done tasks to other
+    """Executors paused (taskq pause): do not read, assign or submit jobs this pass; open their half-done tasks to other
     executors."""
     seen = []
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
@@ -947,7 +947,7 @@ def test_paused():
 
 
 def test_held_by():
-    """Half-done tasks return to their original machine: use what was read this round and at the last check for the rest; open
+    """Half-done tasks return to their original machine: use what was read this pass and at the last pass for the rest; open
     them up when that machine is paused or not an executor."""
     other = next(n for n in M.executors() if n != NAME)
     with sites_as({other: {"tasks": {"h/x": {"resumable": True}, "h/y": {}}}, NAME: {"tasks": {"h/old": {"ran": True}}},
@@ -958,7 +958,7 @@ def test_held_by():
             with paused_as(other):
                 assert relay.held_all({NAME: dict(rs={}, st={})}) == {"h/me": [NAME]}
             assert relay.held_all({NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
-    ok("half-done tasks return to their original machine: use this round's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
+    ok("half-done tasks return to their original machine: use this pass's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
 
 
 def test_tilde_root():
@@ -1581,13 +1581,7 @@ def test_env_auto():
         assert relay.env_builds(s, NAME, {}, now, True, {}) and adds == []
         ok("envs off in [auto]: no queueing, no alerts, log once to the event log; dry only says what would be built")
         AUTO["envs"] = True
-        M.MACHINES[NAME].update(envs={"base": ("conda", "x")}, prebuild=["alt"])
-        relay.env_builds(s, NAME, {}, now, False, {})
-        assert [x[1] for x in adds] == [lab("base")] and "--variant default" in adds[0][4], adds
-        adds.clear()
-        ok("the machine's prebuild: prebuild entries that are not spec-based too (their venv uses the spec-built base env, base first)")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
-        M.MACHINES[NAME].pop("prebuild")
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "pueue": {hub: {"tasks": []}}}
         with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), patched(ST, gc=lambda *a, **kw: None):
@@ -1611,7 +1605,7 @@ def test_env_auto():
             assert EV.read_rows(NAME, ["base"]) is None
         finally:
             os.remove(os.path.join(T, "master_down"))
-        ok("each check also builds envs while reading status (even without tasks using them); with the ssh master down: unreadable, no build, no new connection")
+        ok("each pass also builds envs while reading status (even without tasks using them); with the ssh master down: unreadable, no build, no new connection")
 
 
 def test_run_lines():

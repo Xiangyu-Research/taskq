@@ -1,5 +1,5 @@
 """Where each task is, in plain words (proto.TASK_WORDS): the one rule taskq status, taskq status --all --json and the progress
-snapshot each health round use.
+snapshot each pass use.
 
     compute(queue, sites, stored, now) -> {key: dict(key, exp, step, word, where, since, frac, eta, last, epochs, total)}
 

@@ -139,7 +139,7 @@ got, res = pick([ctq("c/0", order=0), ctq("c/1", order=1, out_gb="big"), ctq("c/
 ok("one task's bad spec (out_gb='big') or a raising plugin: only that task is not sent (errors), the others are",
    got == {"c/0": "site-pueue", "c/2": "site-pueue"} and list(res["errors"]) == ["c/1"] and "ValueError" in res["errors"]["c/1"])
 got, res = pick(four, [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
-ok("not enough slots: the rest are not sent this round, say why for each", len(got) == 2 and set(res["why"]) == {"c/2", "c/3"}
+ok("not enough slots: the rest are not sent this pass, say why for each", len(got) == 2 and set(res["why"]) == {"c/2", "c/3"}
    and "site-pueue: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and res["noroom"] == []
    and res["by_site"]["c/2"] == [("site-pueue", "full"), ("site-slurm", "full")])
 got, res = pick([ctq("s/1", skipped_by=["site-pueue"])], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
@@ -154,7 +154,7 @@ ok("half-done: only to the executor with progress, first within its nice", got =
 got, res = pick([ctq("h/3")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], held={"h/3": ["site-slurm"]})
 ok("half-done, that executor full: wait for it, do not start over elsewhere", got == {} and "site-slurm: full" in res["why"]["h/3"])
 got, res = pick([ctq("h/4")], [site("site-pueue", dict(gpu=1))], held={"h/4": ["site-slurm"]})
-ok("half-done, that executor unreachable this round: not sent, name it", got == {} and "site-slurm" in res["why"]["h/4"])
+ok("half-done, that executor unreachable this pass: not sent, name it", got == {} and "site-slurm" in res["why"]["h/4"])
 got, _ = pick([ctq("o/1")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], only={"o/1": dict(to="site-slurm", restart=False)})
 ok("only (taskq move): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
 got, res = pick([ctq("o/2")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
@@ -196,7 +196,7 @@ ok("space: fit returns a structured reason (kind noroom, the text unchanged for 
 idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=100, out=10.0)]}
 sp_ = site("site-pueue", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
-ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per round)", got == {"w/1": "site-pueue"}
+ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per pass)", got == {"w/1": "site-pueue"}
    and [(a["key"], b["key"]) for a, b in sp_.swaps] == [("old/1", "w/1")] and "full" in res["why"]["w/2"])
 got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-pueue", dict(gpu=0))])
 ok("nice < 0 does not take a slot", got == {"n/1": "site-pueue", "n/2": "site-pueue"})

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Show the queues of machines with pueue groups (the config dir's machines.py; mtab.pueue_hosts): one line per task, ordered by
-machine and group; finished ones only for the last 24 hours.
+machine and group; finished ones only for the last proto.PUEUE_DONE_KEEP.
 
     taskq pueue-status              all (run on the hub; other machines over ssh)
     taskq pueue-status <machine>    only this machine
@@ -20,7 +20,7 @@ cfg.use_config()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "sites"))
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
-from proto import EXIT  # noqa: E402
+from proto import EXIT, PUEUE_DONE_KEEP  # noqa: E402
 
 ME = M.whoami()
 
@@ -94,7 +94,7 @@ def main(argv=None):
     if as_json:
         print(json.dumps(out, ensure_ascii=False))
         return
-    cut = dt.datetime.now() - dt.timedelta(hours=24)
+    cut = dt.datetime.now() - dt.timedelta(seconds=PUEUE_DONE_KEEP)
     t = C.local_time
     for m, d in out.items():
         print(f"== {m}")

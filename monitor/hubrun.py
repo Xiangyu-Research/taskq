@@ -39,8 +39,6 @@ import cfg  # noqa: E402
 import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
-STEP = 60
-LATE = 3 * STEP
 SETUP_TIMEOUT = 900
 HEARTBEAT = ("pid", "started", "step", "setup", "pueued", "boot", "server", "code", "loop", "last_pass", "timers")
 
@@ -192,7 +190,7 @@ def check():
         print(f"taskq hub run is not up here ({e})", file=sys.stderr)
         return 1
     late = time.time() - b["step"]
-    if late > LATE:
+    if late > P.HUB_LATE:
         print(f"taskq hub run (pid {b['pid']}) last stepped {late:.0f} s ago", file=sys.stderr)
         return 1
     print(f"taskq hub run up (pid {b['pid']}): pueue daemon {b['pueued'] or 'not running'}, file server {b['server'] or 'not here'}")
@@ -248,7 +246,7 @@ def locked(me, fd):
             now = time.time()
             if now >= next_step:
                 step(me, beat, bind, now, loop.children())
-                next_step = now - now % STEP + STEP + 1
+                next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
                 new = code()
                 if new and fp and new != fp:
                     if loads():
@@ -280,7 +278,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="taskq hub run", description=__doc__.split("\n\n")[0].split(": ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[2])
     ap.add_argument("--check", action="store_true", help="exit 0 when a hub run is up here, its last step within "
-                                                         f"{LATE} s and the pueue daemon running")
+                                                         f"{P.span(P.HUB_LATE)} and the pueue daemon running")
     a = ap.parse_args(argv)
     return check() if a.check else run()
 

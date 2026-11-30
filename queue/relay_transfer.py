@@ -25,7 +25,7 @@ from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 
-PIN_EVERY = 3600  # rewrite the pin this often while staging (remote cleanup only honours pins younger than 12 hours)
+PIN_EVERY = 3600  # rewrite the pin this often while staging (remote cleanup only honours pins younger than proto.PIN_TTL)
 MOVE_TIMEOUT = 3 * 86400  # max run time for one stage, fetch or archive (the tunnel stops after STALL seconds without progress)
 
 
@@ -52,7 +52,7 @@ def unwanted(name, key, say=print):
 def stage(name, key, nice=None, add=True, say=print):
     """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue. → key.
     A task the hub queue no longer wants there (unwanted) is not sent: asked before the transfer and again once the data is over
-    there, before anything is placed or added (None, as when there is no job slot: the next check decides what happens to it)."""
+    there, before anything is placed or added (None, as when there is no job slot: the next pass decides what happens to it)."""
     if add and unwanted(name, key, say):
         return None
     real = lookup(key)
@@ -87,7 +87,7 @@ def pinned(name, key, hashes, say=print):
         try:
             RM.op(name, "pin", dict(key=pin, hashes=None))
         except RuntimeError as e:
-            say(f"could not clear the pin for {key} ({e}); cleanup stops honouring it after 12 hours")
+            say(f"could not clear the pin for {key} ({e}); cleanup stops honouring it after {proto.span(proto.PIN_TTL)}")
 
 
 _tl = threading.local()  # .held: executors whose target_lock this thread holds
@@ -205,7 +205,7 @@ def _stage(name, key, nice, add, say, real, ex, links):
         try:
             ensure_blobs(name, {h: [inner, size, path] for _, h, size, inner, path in ex["files"]}, say, what=key, n=len(links))
         except RM.NoSlot as e:
-            say(f"{e}; not staging this time, will retry on the next check")
+            say(f"{e}; not staging this time, will retry on the next pass")
             return None
         if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
             return None
@@ -322,7 +322,7 @@ def archive(key, say=print):
 
 # ---------------- drop the remote task ----------------
 class PathsLeft(Exception):
-    """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next round."""
+    """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
 
 
 def drop_remote(name, key, rk, gone=False):

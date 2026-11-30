@@ -11,7 +11,7 @@ Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to 
 xssh takes ssh's arguments, the host being a machine name, --machine <name>, or an ssh name: for a machine with agent=True in
 the machine table it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh
 (rsync -e works); a machine named otherwise goes to the real ssh with its ssh entry; anything else runs the real ssh as given.
-An agent not seen for STALE seconds is unreachable: exit 255 at once, like ssh.
+An agent not seen for STALE seconds (proto.AGENT_STALE) is unreachable: exit 255 at once, like ssh.
 """
 import json
 import os
@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import agent as A  # noqa: E402
 import proto as P  # noqa: E402
 
-STALE = float(os.environ.get("TASKQ_AGENT_STALE", 120))  # agent heartbeat older than this: unreachable
+STALE = float(os.environ.get("TASKQ_AGENT_STALE", P.AGENT_STALE))
 GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older than this: it gave up (killed), stop the command
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
 NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")

@@ -80,9 +80,7 @@ edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30
 edit("machines.py", "quick_tunnel=True, ready=2,", "quick_tunnel=True, ready=-1,")
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos=("normal", "08:00:00", 2)', 'qos=("normal", 2)')
-edit("machines.py", 'manual_groups={"gpu"', 'ready=1, prebuild=["alt"], manual_groups={"gpu"')
-edit("machines.py", "task_vars=WS_TASK_VARS, ready=2", 'task_vars=WS_TASK_VARS, ready=2, prebuild=["nosuch_env"]')
-edit("machines.py", "ssh_master=True, ready=2,\n", 'ssh_master=True, ready=2, prebuild=["alt", ("alt2", "v", "x")],\n')
+edit("machines.py", 'manual_groups={"gpu"', 'ready=1, manual_groups={"gpu"')
 edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", group="gpu",')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="pueue", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
@@ -119,9 +117,6 @@ ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHI
    and "MACHINES['hub']: ready is for executors" in err)
 ok("Slurm qos: the wrong shape for gpu and for cpu", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
    and "MACHINES['site-slurm']: jobs cpu: cpu qos must be (QOS, time limit, most jobs)" in err)
-ok("prebuild: an env without a description, the wrong shape, set on a machine that is no executor",
-   "MACHINES['site-pueue']: prebuild 'nosuch_env' has no env description nosuch_env.yml" in err
-   and "MACHINES['site-slurm']: prebuild must be a list of env names or (env, variant)" in err and "MACHINES['hub']: prebuild is for executors" in err)
 ok("a policy.py left in the config dir: says it is no longer read and where each part goes",
    f"{os.path.join(cfgdir, 'policy.py')} is no longer read: settings go in .taskq.toml" in err and "taskq pause, taskq hold" in err)
 ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
@@ -197,8 +192,8 @@ rc, err = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres
 rc2, err2 = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres="gpu:a:1", slots=2, qos={"long": ("3-00:00:00", 4)}'))
 ok("a Slurm jobs entry's slots must be a positive int (0 reported, 2 fine)", rc == 1 and "slots=trainings at once" in err
    and rc2 == 0 and "slots" not in err2)
-rc, err = machines_err(("task_vars=WS_TASK_VARS, ready=2", 'task_vars=WS_TASK_VARS, ready=0, prebuild=["alt", ("alt2", "gpu")]'))
-ok(f"ready 0 and prebuild of described envs (a name or (env, variant)): fine ({err[-300:]})", rc == 0 and "ERROR [" not in err)
+rc, err = machines_err(("task_vars=WS_TASK_VARS, ready=2", "task_vars=WS_TASK_VARS, ready=0"))
+ok(f"ready 0: fine ({err[-300:]})", rc == 0 and "ERROR [" not in err)
 
 # the store's data dir and an executor's data dir (<root>/data) on the same machine must not overlap either way: a worker's done
 # markers would make results count as already on the store, and the hub would delete the executor's copy (the only one)

@@ -651,7 +651,7 @@ def task_specs(queue=()):
 
 
 def collect(specs, root, wait=None):
-    """Each task on this machine (health check, ledger): {"tasks": {key: ...}, "seglogs": [...]}, plus "stuck": [key...] when some
+    """Each task on this machine (passes, ledger): {"tasks": {key: ...}, "seglogs": [...]}, plus "stuck": [key...] when some
     reads did not finish, and "errors": {key: reason} when reading failed (not stuck; other tasks carry on).
     specs: [spec] (at least key, out, done, log, progress, info, metrics); root: this machine's data dir.
     Part logs are under logs/tasks/.

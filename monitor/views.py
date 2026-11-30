@@ -90,7 +90,7 @@ def summary(doc):
     now = doc["now"]
     n = len(doc["attention"])
     head = ("running normally" if n == 0 else f"{n} things need you" if n != 1 else "1 thing needs you") if doc["queue_ok"] else "hub queue unreadable"
-    out = [f"taskq  {stamp(now)}   {head}", f"as of the health check at {stamp(doc['checked'])}"]
+    out = [f"taskq  {stamp(now)}   {head}", f"as of the pass at {stamp(doc['checked'])}"]
     out += attention_lines(doc)
     out += ["", "Machines"]
     for m in doc["machines"]:
@@ -118,7 +118,7 @@ def summary(doc):
 
 def listing(doc, tasks, title):
     """API_TASKS and some of its tasks -> them grouped by where they are, each group by machine then key."""
-    out = [f"taskq  {stamp(doc['now'])}   {title}, as of the health check at {stamp(doc['checked'])}"]
+    out = [f"taskq  {stamp(doc['now'])}   {title}, as of the pass at {stamp(doc['checked'])}"]
     for w, text in doc["words"]:
         g = sorted((t for t in tasks if t["word"] == w), key=lambda t: (label(doc, t["where"]), t["key"]))
         if g:
@@ -146,7 +146,7 @@ def doc_list():
 
 def problems(doc):
     """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids, and the notes."""
-    out = [f"as of the health check at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])
+    out = [f"as of the pass at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])
     if doc["notices"]:
         out += ["", f"Notes ({len(doc['notices'])})"] + [f"  {n['name']}: {n['text']}" for n in doc["notices"]]
     return out

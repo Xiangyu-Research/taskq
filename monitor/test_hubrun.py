@@ -109,7 +109,7 @@ ok("after a setup that failed: setup again although the daemon is up; the same d
 rc, out, _ = quiet(HR.main, ["--check"])
 ok("--check: up, stepped just now, the daemon running → 0", rc == 0 and "pueue daemon 200" in out, (rc, out))
 b = json.load(open(HR.paths()[0]))
-for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.LATE - 5)), ("no daemon", dict(pueued=None)),
+for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.P.HUB_LATE - 5)), ("no daemon", dict(pueued=None)),
                      ("its pid gone", dict(pid=2 ** 22 + 7))):
     A.write_json(HR.paths()[0], dict(b, **change))
     rc, _, err = quiet(HR.main, ["--check"])

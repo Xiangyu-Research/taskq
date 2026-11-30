@@ -110,7 +110,7 @@ steps = o["steps"]["toy"]
 ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 2)
 txt = V.summary(S)
 ok("summary text: head counts what needs you, machines, due list, progress, notes, pointers",
-   txt.splitlines()[0].endswith("3 things need you") and txt.splitlines()[1] == "as of the health check at 2026-10-16 11:35"
+   txt.splitlines()[0].endswith("3 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
    and "Machines" in txt and "Due in the next 24 hours (1)" in txt and "Progress (done / all)" in txt
    and "Notes (1): board   (taskq problems)" in txt and "taskq status --all" in txt, txt)
 ok("machine heads: free slots on pueue, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
@@ -151,10 +151,10 @@ _st = status(d, every=True)
 ok("status --all: every task", _st[0] == lst and _st[2] == ["tasks"])
 ok("status of an unreadable hub queue: exit 1", status(dict(d, queue=None))[1] == 1 and status(dict(d, queue=None), every=True)[1] == 1)
 _pr = V.problems(S)
-ok("problems: as of the health check, what needs you with ids, the notes with their text",
-   _pr[0] == "as of the health check at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"]
+ok("problems: as of the pass, what needs you with ids, the notes with their text",
+   _pr[0] == "as of the pass at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"]
    and _pr[-2:] == ["Notes (1)", "  board: None"], _pr)
-ok("problems with nothing to do say so", V.problems(dict(S, attention=[], notices=[])) == ["as of the health check at 2026-10-16 11:35", "", "Nothing needs you"])
+ok("problems with nothing to do say so", V.problems(dict(S, attention=[], notices=[])) == ["as of the pass at 2026-10-16 11:35", "", "Nothing needs you"])
 
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)

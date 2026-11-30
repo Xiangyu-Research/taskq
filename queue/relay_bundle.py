@@ -93,7 +93,7 @@ CORE_REF = "HEAD"  # core files come from this commit of the core repo (the inst
 # task runner, queue, task specs, experiment table, GPU pad, local copies of inputs; the machine table and executor types (workers,
 # groups, the status op's scheduler read); machine-level pieces (boot, pueue setup,
 # group setup, GPU usage log and summary; pueue executors also use the bundle, not a repo clone); bin/taskq (if present) and
-# the taskq log it uses over there; the rest (hub planning, staging, health checks, sync) does not go in.
+# the taskq log it uses over there; the rest (hub planning, staging, passes, sync) does not go in.
 RUNTIME = (
     "queue/worker_start.sh", "queue/run_task.sh", "queue/gpu_pad_start.sh", "queue/gpu_pad.py",
     "queue/consume.py", "queue/consumers/__init__.py", "queue/consumers/slurm.py", "queue/consumers/resident.py",

@@ -29,7 +29,7 @@ M = H.M
 
 
 def relay_sources(now_ts):
-    """Executor progress recorded by relay.py on each check (hubstate.sites) -> {label: dict(name, time, tasks, seglogs)}
+    """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {label: dict(name, time, tasks, seglogs)}
     (within proto.SITE_FRESH)."""
     st = HS.sites()
     out = {}
@@ -104,7 +104,7 @@ def health_view():
 
 
 def stored():
-    """Keys whose results were on the store at the last advance round (events.stored)."""
+    """Keys whose results were on the store at the last advance (events.stored)."""
     import events
     db = H.NT.open_db(write=False)
     return events.stored(db) if db else set()

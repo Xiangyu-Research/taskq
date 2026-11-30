@@ -31,7 +31,6 @@ NAME_RE = re.compile(P.DEVICE_NAME)
 SECRET_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
 CRED_RE = re.compile(rf"{re.escape(P.DEVICE_AUTH)} ({P.DEVICE_NAME}):([0-9]{{1,12}}):({P.DEVICE_NONCE}):([0-9a-f]{{64}})")
 REQUEST, REPLY = P.DEVICE_AUTH + " request", P.DEVICE_AUTH + " reply"
-SAY_AGAIN = 60  # seconds before the same refusal is logged again
 
 
 # ---------------- signing (both sides) ----------------
@@ -189,7 +188,7 @@ class Verifier:
         return r, nonce
 
     def refuse(self, why, now):
-        if now - self.said.get(why, 0) >= SAY_AGAIN:
+        if now - self.said.get(why, 0) >= P.SAY_AGAIN:
             self.said[why] = now
             self.log(f"hub API: refused {why}")
         return None

@@ -634,7 +634,7 @@ check("workers do not claim tasks assigned in the hub queue", rc == 10)
 rc, out = tq7("remove", kt7, "infer/x/frag_3")
 check("remove: an assigned task is not removed, says stop first", rc == taskq.REFUSED and "stop it first" in out)
 rc, out = tq7("stop", kt7)
-check("stop: an assigned task says the hub stops it on its next check", rc == 0 and "assigned to slurm-login" in out)
+check("stop: an assigned task says the hub stops it at its next pass", rc == 0 and "assigned to slurm-login" in out)
 rc, out = tq7("take", "--worker", "slurm-login", "--assign", kt7)  # stopped: even its current holder cannot claim it
 check("take: a stopped task (even one it holds) is not assigned", rc == 10 and "stopped" in out)
 tq7("resume", kt7)
@@ -1451,7 +1451,7 @@ def dlog(key, name):
 
 tqd("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([dict(cspec(k), log="train_log*.txt") for k in ("d/a", "d/b", "d/c")]))
 d0 = dg()
-boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+boot = open(proto.BOOT_ID).read().strip()
 check("digest: sorted lines T <key> <state> <worker|->, Q <switch> <pause>, K <boot id>; no B outside a root, no D without --disk",
       d0 == ["K " + boot, "Q enabled -", "T d/a free -", "T d/b free -", "T d/c free -"])
 tqd("next", "--worker", "w1", "--envs", "stats")

@@ -6,14 +6,14 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
 
 ## Sync and release
 
-- Run `git pull --rebase` before changing anything; there is only one version, `main`, and pushing to it is going live (the hub's cron
-  runs `taskq self update` next round). Never force-push; resolve conflicts before committing.
+- Run `git pull --rebase` before changing anything; there is only one version, `main`, and pushing to it is going live (`taskq hub run`
+  sees the new commit within `GIT_EVERY` and runs `taskq self update`). Never force-push; resolve conflicts before committing.
 - When the user's repo must change at the same time, push taskq first and the user's repo after (the core must arrive first when the
   user needs something new from it).
-- If you changed files executors use, the bundle is rebuilt automatically at the next health check and running workers switch when they
+- If you changed files executors use, the bundle is rebuilt automatically at the next pass and running workers switch when they
   go idle; batch such changes (comments included) into one push.
 - Never edit a running shell script in place (Write / Edit and `sed -i` both count): write a temp file and `mv` it over.
-- Before releasing a new scheduler script, run it once in the cron environment: `env -i HOME=$HOME PATH=/usr/bin:/bin bin/taskq --project <user repo> plan`
+- Before releasing a new scheduler script, run it once in a clean environment: `env -i HOME=$HOME PATH=/usr/bin:/bin bin/taskq --project <user repo> plan`
   (the dry-run form), not only the unit tests.
 
 ## Skills
@@ -36,7 +36,7 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
 ## Changing formats (on-disk layout, queue, marker files, JSON fields, bundles)
 
 - When a format changes, put the rewrite of old state into `taskq self migrate` (`queue/migrate.py`) and do it in the same cutover: stop
-  the hub's clock, push the code, switch every executor to the new bundle, run migrate, start the clock. Hand back running tasks when the
+  `taskq hub run`, push the code, switch every executor to the new bundle, run `taskq self migrate --apply`, start `taskq hub run` again. Hand back running tasks when the
   executor format or the worker interface changes; a change to the hub's own storage keeps claims and is migrated one to one. Code keeps
   no branch reading the old format and no old entry point "to delete after the transition".
 - Changes that go live without a cutover do not change:
@@ -55,7 +55,7 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
   add a general mechanism to the core (place, condition, plugin kind) with tests, not a special path per step or machine.
 - **Do not classify by model**: how many tasks share a GPU, when to refill the GPU pad, whether training can start all follow live state
   (GPU utilisation, memory, failure records); do not add "training code -> kind / threshold" tables.
-- **One path per job**: sending tasks is one step inside the health check; reading Slurm / pueue state, submitting jobs and starting workers
+- **One path per job**: sending tasks is one step inside a pass; reading Slurm / pueue state, submitting jobs and starting workers
   go only through adapters in `sites/`; "how many to start" is computed once by the caller, adapters do not repeat that rule; a leading
   `~` in a remote command is left for the other side to expand.
 - **"Done" means the outputs are there**: count actual files on disk, not just marker files or manifests; when copying, write marker files

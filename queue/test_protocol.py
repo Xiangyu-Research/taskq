@@ -85,7 +85,11 @@ LITERALS = {
     # time windows and status sets with one definition (proto.hours, proto.PUEUE_LIVE)
     "3 hours": r"\b3 hours\b",
     "pueue live statuses": r"""['"]Running['"],\s*['"]Queued['"],\s*['"]Stashed['"]""",
+    "boot id": r"/proc/sys/kernel/random/boot_id",
 }
+AGENT = "sync/agent.py"  # runs without the core: it keeps its own copies of these proto values (its name -> proto's), checked equal
+AGENT_COPIES = {"BOOT_ID": "BOOT_ID", "CATCHUP": "AGENT_CATCHUP"}
+AGENT_LITERALS = {"boot id"}
 
 
 class ProtoAlone(unittest.TestCase):
@@ -205,9 +209,14 @@ class NoCopies(unittest.TestCase):
             rel = os.path.relpath(p, CORE)
             for i, ln in code_lines(p):
                 for name, pat in LITERALS.items():
-                    if re.search(pat, ln):
+                    if re.search(pat, ln) and not (rel == AGENT and name in AGENT_LITERALS):
                         bad.append(f"{rel}:{i} {name}: {ln.strip()[:100]}")
         self.assertEqual(bad, [], "these names are defined only in proto.py")
+
+    def test_agent_copies(self):
+        sys.path.insert(0, os.path.join(CORE, "sync"))
+        import agent
+        self.assertEqual({a: getattr(agent, a) for a in AGENT_COPIES}, {a: getattr(proto, p) for a, p in AGENT_COPIES.items()})
 
 
 if __name__ == "__main__":

@@ -281,14 +281,14 @@ saved = (E.load, TQ.read_tasks, TQ.write_tasks)
 E.load = lambda *a, **k: ([dict(id=i, nice=n) for i, n in TABLE.items()], [])
 TQ.read_tasks = lambda *a, **k: [dict(t) for t in HUBQ]
 TQ.write_tasks = lambda ts, *a, **k: HUBQ.__setitem__(slice(None), [dict(t) for t in ts])
-ok("sync, first round: only records the table", A.sync() == [] and [t["nice"] for t in HUBQ] == [50, 7, 50])
+ok("sync, first pass: only records the table", A.sync() == [] and [t["nice"] for t in HUBQ] == [50, 7, 50])
 TABLE["ex1"] = 20
 say = []
 ok("sync -n: says what it would set, changes nothing", A.sync(dry=True, say=say) == ["a/1"] and say[0].startswith("would set a/1: nice 50 -> 20")
    and [t["nice"] for t in HUBQ] == [50, 7, 50])
 ok("sync: tasks still at the old nice follow; one set by hand and other experiments are left alone",
    A.sync() == ["a/1"] and [t["nice"] for t in HUBQ] == [20, 7, 50])
-ok("sync, next round: nothing more", A.sync() == [])
+ok("sync, next pass: nothing more", A.sync() == [])
 E.load, TQ.read_tasks, TQ.write_tasks = saved
 
 print("all passed" if not fails else f"{fails} failures")

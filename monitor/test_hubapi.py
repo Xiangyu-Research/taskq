@@ -98,7 +98,7 @@ d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35:00"
          changes=[dict(t=0, key=DONE, state="done")], failed=[dict(t=0, key=FAIL, site=None)], stored={keys[20]})
 s = HA.summary(NOW, d)
 ok("summary: exactly the fields of API_SUMMARY, and plain JSON (no time objects left)", tuple(s) == P.API_SUMMARY and json.loads(json.dumps(s)) == s)
-ok("summary: version, when it was made and the last health round in seconds, the hub, every machine's label, the window",
+ok("summary: version, when it was made and the last pass in seconds, the hub, every machine's label, the window",
    s["version"] == P.API_VERSION and s["now"] == int(NOW.timestamp()) and s["checked"] == HA.epoch("2026-10-16 11:35:00")
    and s["hub"] == "hub" and s["labels"]["site-slurm"] == "Slurm" and s["window"] == P.SUMMARY_WINDOW and s["queue_ok"] is True, s)
 ok("summary: the words in display order, each with its text", s["words"] == [list(x) for x in P.TASK_WORDS.items()])
@@ -155,7 +155,7 @@ o = json.loads(out)
 ok("taskq hub get tasks: exit 0 and one line of JSON", rc == 0 and out.count("\n") == 1 and tuple(o) == P.API_TASKS, (rc, err))
 ok("the added tasks are not sent yet, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("not_sent", 50))
 rc, out, err = hub("summary")
-ok("taskq hub get summary on a hub without a health round yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
+ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
 rc, out, err = hub("task", f"key={K[0]}")
 o = json.loads(out)
 g = W.gather(K[0])

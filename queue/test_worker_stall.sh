@@ -45,7 +45,7 @@ table << EOT
 t/z base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 FAKE_HANG=t/z timeout 40 bash "$HERE/worker_start.sh") > "$T/wz2.out" 2>&1
-check "second stall: record one failure" 'grep -q "stalled again this week (2 times); recording a failure" $T/wz2.out && grep -q "stalled (2 times this week)" $TASKQ_DIR/failtail/t__z'
+check "second stall: record one failure" 'grep -q "stalled again within 7 d (2 times); recording a failure" $T/wz2.out && grep -q "stalled (2 times within 7 d)" $TASKQ_DIR/failtail/t__z'
 
 # heartbeat finds the claim is no longer ours: stop the training, no release, no failure
 reset

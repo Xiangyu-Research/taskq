@@ -111,7 +111,7 @@ PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent (spec.eta_at
 DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
 STALL_LINE = "STALLED"         # a part log line starting with it = stopped by the worker as stalled (consume.py writes and counts)
 
-# ---------------- GPU usage records (monitor/gpu_log.sh writes; run_task.sh's TASK_GPU_IDLE and the health check read) ----------------
+# ---------------- GPU usage records (monitor/gpu_log.sh writes; run_task.sh's TASK_GPU_IDLE and the pass read) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs; on_boot.sh checks the lock
@@ -122,6 +122,7 @@ PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent 
 # ---------------- the @reboot log (cfg.boot_log) ----------------
 LOGS = "logs"                    # in this machine's own state dir
 BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS
+BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (the digest's K line; sync/agent.py keeps a copy, it runs alone)
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
@@ -150,10 +151,14 @@ LOCK_KEEP = 30
 LOCK_DEAD, LOCK_REMOTE, LOCK_MAX = 120, 600, 900
 LOCK_WAIT = 0.5        # retry interval while waiting for a lock
 BEAT = 5 * 60          # worker heartbeat interval
+STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
+STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
+STALL_WINDOW = 7 * 86400  # a task that stalls again within this long of an earlier stall (its part logs) records a failure
+UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
 SWITCH_HOLD_S = 90           # self migrate: after switching an executor's bundle, keep unclaimed tasks aside this long (a worker of the old bundle that checked the bundle just before can still claim once)
-CODE_KEEP_S = 4 * 86400      # bundles under the root's code/ touched within this long are kept (running workers touch theirs every round)
+CODE_KEEP_S = 4 * 86400      # bundles under the root's code/ touched within this long are kept (running workers touch theirs every loop)
 CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before the earliest claim among tasks still claimed: a task that keeps running after a switch still uses its claim's bundle
 # retries: each list holds the waits (seconds) before automatic retry 1, 2, ...; once it is used up the failure needs you.
 # A task that failed on an executor keeps its claim there: a failure of a class in RETRY_CLASSES is run again there after each wait
@@ -197,6 +202,13 @@ PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waite
 PASS_MAX = 30 * 60           # hub run kills a pass still running after this long
 AGENT_REVIVE = 5 * 60        # an agent silent this long is restarted by the next pass
 AGENT_DOWN = 30 * 60         # an agent silent this long is reported
+SAY_AGAIN = 60               # the file service logs the same refused request to serve.log at most this often
+AGENT_STALE = 2 * 60         # a machine whose agent has not called for this long is unreachable: xssh exits 255 at once
+AGENT_CATCHUP = 10 * 60      # clock entries missed while the agent was down still run, once each, when due this recently (sync/agent.py keeps a copy)
+HUB_STEP = 60                # hub run's own step (taskq site setup when needed, its clock, the file server, hub-run.json) runs this often
+HUB_LATE = 3 * HUB_STEP      # taskq hub run --check (the container's health check) fails when the last step is older than this
+PUEUE_DONE_KEEP = 24 * 3600  # taskq pueue-status and taskq site status list finished pueue tasks this recent
+EVENTS_BACK = 24 * 3600      # taskq events without --since, -n or --key reaches back this far
 STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is tried again after this long
 HUB_WATCH = 5                # hub run reads the hub's own pueue (IO jobs ending) this often
 DEBOUNCE = 3                 # hub run starts a pass this long after the first change it has not handled (a burst of commands makes one pass)
@@ -221,8 +233,10 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "HU
            "WATCH_STALL", "FLOOD_MAX", "FLOOD_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN", "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY",
            "GIT_ALERT", "ETA_EVERY", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS", "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP",
            "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "DEVICE_SKEW",
-           "RUN_WAIT", "RUN_IDLE", "RUN_GRACE", "RUN_RETRY", "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "API_OPS_BACK")
-COUNTS = ("WATCH_STALL", "FLOOD_MAX", "DRAIN_FAILS")  # in TIMINGS but counts, not seconds
+           "RUN_WAIT", "RUN_IDLE", "RUN_GRACE", "RUN_RETRY", "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "API_OPS_BACK",
+           "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
+           "SAY_AGAIN", "PUEUE_DONE_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "RUN_MOST", "RUN_KEEP", "RUN_TREES")
+COUNTS = ("WATCH_STALL", "FLOOD_MAX", "DRAIN_FAILS", "RUN_MOST", "RUN_TREES")  # in TIMINGS but counts, not seconds
 
 
 def span(sec):
@@ -378,7 +392,7 @@ STATUS_DOC = (
     ("taskq status --all --json: every task with its copies (overview.py)", dict(
         version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
         sources="where state was read and when", machines="each machine: reachable, GPUs, pueue", tasks="one entry per task, fields below",
-        health="the last health check's problems (taskq problems --json fields)", code="code version")),
+        health="the last pass's problems (taskq problems --json fields)", code="code version")),
     ("each task (--all)", dict(
         key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="always null",
         out="output dir", checkpoint="always null (recipes do not name a checkpoint file)", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
@@ -536,7 +550,7 @@ def alert(msg, after=0, level=None, **data):
 
 # ---------------- env vars (TASKQ_*): who sets them, what they mean; kind = run (set in production) / test (tests only; thresholds keep their defaults in production) ----------------
 ENV = dict(
-    TASKQ_AGENT_STALE=("test", "seconds without a call from a machine's agent before xssh treats it as unreachable (default 120; sync/agent_box.py)"),
+    TASKQ_AGENT_STALE=("test", "seconds without a call from a machine's agent before xssh treats it as unreachable (default AGENT_STALE; sync/agent_box.py)"),
     TASKQ_AGENT_GONE=("test", "seconds a caller's .alive may go stale before the agent stops its command (default 30)"),
     TASKQ_AGENT_CLAIM=("test", "seconds a command may wait for the agent to pick it up (default 60)"),
     TASKQ_AGENT_WAIT=("test", "seconds one long poll of the agent may hang on the hub (default 25; sync/agent.py)"),
@@ -647,7 +661,7 @@ NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was la
 ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
-    "envs": "build and switch executors' spec envs from lock files (plus each machine's prebuild, sites/envs.py)",
+    "envs": "build and switch executors' spec envs from lock files (sites/envs.py)",
     "revive": "a pass restores pueued and agents when they are gone",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
@@ -663,10 +677,10 @@ SWITCHES = dict(
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
-PUEUE_SEEN = "pueue_seen.json"  # in the health check's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
+PUEUE_SEEN = "pueue_seen.json"  # in the hub's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
 
 ENV_BUILD = "env_build"    # step name of a task that builds an env for an executor (task record, pueue label env_build:<machine>:<env>): queued in the hub core group (IO_GROUP), env built on that executor
-RELAY_OWNED = ("relay_stage", "relay_fetch", "relay_archive", ENV_BUILD)  # IO_GROUP steps relay.py watches and reports itself (relaystage, relayfetch, site:<machine>:env): the health check does not report their pueue failures again
+RELAY_OWNED = ("relay_stage", "relay_fetch", "relay_archive", ENV_BUILD)  # IO_GROUP steps relay.py watches and reports itself (relaystage, relayfetch, site:<machine>:env): the pass does not report their pueue failures again
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py and monitor/plain.py compare; they reach status --json) ----------------
 ENV_STATE = dict(
@@ -770,7 +784,7 @@ EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "ms
 EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
-EV_INTENT = "intent"  # event kind: an operation that takes more than one round (queue/intents.py) was made or changed state
+EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_DEVICE = "device"  # event kind: a device key was made, replaced or revoked (taskq device; key: the device)
 # event kind: a command of OP_SELF changed the hub queue, typed on the hub or run for a signed-in machine; one event per key
 # given (none: one without a key), not for a dry run. Also one, without a key, for each run (RUN_ID) of another command of scope
@@ -866,11 +880,9 @@ API_DOC = ("name", "needs", "takes", "text")
 # read it for RUN_IDLE
 API_RUNS = "runs"  # never a document's name
 RUN_ID = r"[0-9a-f]{16}"
-# argv: [text] the command words, then their arguments (no global options); stdin: text or null; files: {"<i>": RUN_FILE}, the
-# content of the file argv[i] names, i the value of a file option (every one needs it); project: {origin, commit} (RUN_PROJECT)
-# or null; cols: the terminal's width or null
-RUN_START = ("argv", "stdin", "files", "project", "cols")
-RUN_FILE = ("name", "text")  # name: the file's name without dirs; text: its content
+# argv: [text] the command words, then their arguments (no global options); stdin: text or null; project: {origin, commit}
+# (RUN_PROJECT) or null; cols: the terminal's width or null
+RUN_START = ("argv", "stdin", "project", "cols")
 # origin: as project.origin gives it; commit: 40 or 64 hex; in an answer also pushed: the commit is on origin/main, and behind:
 # the commits origin/main has after it (null when not pushed: then the hub ran it in its live project)
 RUN_PROJECT = ("origin", "commit", "pushed", "behind")
@@ -882,29 +894,29 @@ RUN_PROJECT = ("origin", "commit", "pushed", "behind")
 API_RUN = ("version", "id", "argv", "by", "scope", "follow", "project", "started", "ended", "rc", "state", "out", "err", "next", "more")
 RUN_STATES = dict(running="running", stopping="asked to stop, still running", done="ended, rc says how",
                   lost="ended without an exit code (its processes are gone, e.g. the hub's machine restarted)")
-RUN_MOST = 6
+RUN_MOST = 6  # runs at once (more are refused as busy)
 RUN_WAIT = 20  # seconds a request for a run's output waits for more
 RUN_IDLE = 60  # a follow-style run not read this long is stopped
-RUN_KEEP = 86400
+RUN_KEEP = 86400  # a run's dir is kept this long after it ends
 RUN_GRACE = (5, 5)  # seconds from SIGINT to SIGTERM, from SIGTERM to SIGKILL
 RUN_BODY = 4 << 20
-RUN_TEXT = 1 << 20  # most bytes of stdin, and of each file
+RUN_TEXT = 1 << 20  # most bytes of stdin
 RUN_CHUNK = 256 << 10  # most bytes of out, and of err, in one answer
 RUN_TREES = 4  # checkouts of commits kept on the hub, the most recently used
 RUN_RETRY = 120  # seconds a signed-in machine keeps trying to reach the hub while it follows a run
-# in the file service's dir, this account only: RUN_DIR/<id>/ (the request, stdin, files, out, err, the exit code), RUN_TREES_DIR/<commit>
+# in the file service's dir, this account only: RUN_DIR/<id>/ (the request, stdin, out, err, the exit code), RUN_TREES_DIR/<commit>
 RUN_DIR = "runs"
 RUN_TREES_DIR = "trees"
 # command words -> API_COMMAND, for every command of bin/taskq a signed-in machine has the hub run; the others are in API_HERE.
-# scope: what it needs (a key of API_SCOPES); raises: {option: scope} options that need more; files: options whose value names a
-# file whose content travels (RUN_FILE); follow: "always", or options that make it run until stopped; stdin: when it reads stdin,
+# scope: what it needs (a key of API_SCOPES); raises: {option: scope} options that need more; follow: "always", or options that
+# make it run until stopped; stdin: when it reads stdin,
 # so that the machine sends it: None (never), "always", "--<option>" (when given), "text:<n>[:<option>,...]" (when given no text after
 # its first n arguments; each of its options takes a value except those listed); tree: "commit" (the caller's commit when it sends one) or "live" (the hub's live project)
-API_COMMAND = ("scope", "raises", "files", "follow", "stdin", "tree")
+API_COMMAND = ("scope", "raises", "follow", "stdin", "tree")
 
 
-def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
-    return scope, dict(raises or {}), tuple(files), follow, stdin, tree
+def _cmd(scope, tree="commit", raises=None, follow=(), stdin=None):
+    return scope, dict(raises or {}), follow, stdin, tree
 
 
 API_COMMANDS = {
@@ -949,23 +961,6 @@ def _given(rest, opts):
     """Options of opts among rest, before a bare --."""
     rest = rest[:rest.index("--")] if "--" in rest else rest
     return [o for o in opts if any(a == o or a.startswith(o + "=") for a in rest)]
-
-
-def command_files(argv, n, opts):
-    """Places in argv of the values of the file options opts, after n command words and before a bare -- -> {"<i>": prefix}:
-    the value is argv[i] after prefix ("<option>=" when written so, else "")."""
-    out, i = {}, n
-    while i < len(argv) and argv[i] != "--":
-        a = argv[i]
-        if a in opts and i + 1 < len(argv):
-            out[str(i + 1)] = ""
-            i += 2
-            continue
-        hit = next((o for o in opts if a.startswith(o + "=")), None)
-        if hit:
-            out[str(i)] = hit + "="
-        i += 1
-    return out
 
 
 def command_scope(c, rest):

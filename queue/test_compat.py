@@ -128,7 +128,7 @@ def env_for(core, q, data, **kw):
     """Environment for running core's scripts on queue q with data dir data, core's own test config."""
     td = os.path.join(core, "queue", "testdata")
     e = dict(os.environ, TASKQ_CONFIG=os.path.join(td, "config"), TASKQ_PLUGINS=os.path.join(td, "plugins"), TASKQ_DIR=q,
-             TASKQ_DATA=data, TASKQ_MACHINE=MACHINE, TASKQ_LOGIN=os.path.join(T, "nologin"), COMPAT_RUN_TASK=RUN_TASK,
+             TASKQ_DATA=data, TASKQ_MACHINE=MACHINE, COMPAT_RUN_TASK=RUN_TASK,
              PYTHONDONTWRITEBYTECODE="1")
     e.update(kw)
     return e

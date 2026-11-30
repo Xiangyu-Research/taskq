@@ -214,8 +214,8 @@ def site_key(name):
 
 
 def cmd_events(argv):
-    ap = argparse.ArgumentParser(prog="taskq events", description="event log: what happened (scheduler, health check, notes)")
-    ap.add_argument("--since", help="from when (default 24 hours ago; unlimited with -n or --key; 'all' is everything)")
+    ap = argparse.ArgumentParser(prog="taskq events", description="event log: what happened (scheduler, passes, notes)")
+    ap.add_argument("--since", help=f"from when (default {proto.span(proto.EVENTS_BACK)} ago; unlimited with -n or --key; 'all' is everything)")
     ap.add_argument("--until", help="to when (same form as --since)")
     ap.add_argument("--key", help="only this task (task name; events without a task name match text that mentions it)")
     ap.add_argument("--site", help="only this machine (name or label)")
@@ -228,7 +228,7 @@ def cmd_events(argv):
     ap.add_argument("--json", action="store_true", help="one JSON object per line (proto.EVENT_FIELDS)")
     a = ap.parse_args(argv)
     try:
-        since = None if a.since == "all" else when(a.since) if a.since else (None if a.n or a.key else time.time() - 86400)
+        since = None if a.since == "all" else when(a.since) if a.since else (None if a.n or a.key else time.time() - proto.EVENTS_BACK)
         until = when(a.until) if a.until else None
         if a.grep:
             re.compile(a.grep)
@@ -339,7 +339,7 @@ def failed_since(db, since):
     return sorted(rows, key=lambda r: r["t"])
 
 
-# ---------------- results on the store (advance checks every step's done files each round) ----------------
+# ---------------- results on the store (advance checks every step's done files each pass) ----------------
 def set_stored(db, keys, t=None):
     """Replace the set of task / step keys whose done files are on the store (not being fetched)."""
     t = time.time() if t is None else t
@@ -349,7 +349,7 @@ def set_stored(db, keys, t=None):
 
 
 def stored(db):
-    """-> set of keys whose results were on the store at the last advance round (empty before the first one)."""
+    """-> set of keys whose results were on the store at the last advance (empty before the first one)."""
     return {k for (k,) in db.execute("SELECT key FROM stored")} if D.has(db, "stored") else set()
 
 

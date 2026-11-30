@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for show.py (taskq show) on a temp hub database with the fixture config; no machine contacted.
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
-  2. the last round's reasons per executor; all full: suggests a lower nice; --json carries the same;
+  2. the last pass's reasons per executor; all full: suggests a lower nice; --json carries the same;
   3. stopped: the stop and taskq resume; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
   4. not queued and matching a hold switch: held, and the command that clears it;
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
@@ -58,15 +58,15 @@ k0, k1, k2 = K[0], K[1], K[2]
 rc, out = why("nope/x/0")
 ok("unknown key: exit 4", rc == taskq.GONE and "neither in the hub queue" in out, out)
 rc, out = why(k0)
-ok("in the queue, no round recorded yet: not sent, where it can go, says nothing is recorded",
+ok("in the queue, no pass recorded yet: not sent, where it can go, says nothing is recorded",
    rc == 0 and "not sent yet" in out and "can go to: " in out and "not recorded yet" in out, out)
 
 # ---- 2 ----
 HS.put_placement(dict(t=1.8e9, keys={k0: "site-pueue: full; site-slurm: full"}, by_site={k0: [["site-pueue", "full"], ["site-slurm", "full"]]},
                       sites={"site-pueue": "full", "site-slurm": "full", "site-slurm2": "unreachable"}))
 rc, out = why(k0)
-ok("the last round's reasons, one line per executor, and executors that got nothing that round",
-   "site-pueue: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that round: unreachable" in out, out)
+ok("the last pass's reasons, one line per executor, and executors that got nothing that pass",
+   "site-pueue: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that pass: unreachable" in out, out)
 ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]

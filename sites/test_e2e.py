@@ -374,7 +374,7 @@ def snapshot():
 
 
 def check(adv=False, src_ok=True):
-    """The scheduling part of one health check (relay.update_code → advance.run → relay.run_all); error messages, stuck problems,
+    """The scheduling part of one pass (relay.update_code → advance.run → relay.run_all); error messages, stuck problems,
     errors collecting remote task state on the store (when src_ok) → AssertionError. → (messages, this state)."""
     stuck = {}
     msgs = relay.update_code(stuck)
@@ -465,7 +465,7 @@ def step_deploy(bid):
     assert relay.RM.current_bundle(M.store()) == ""
     _, s = check()
     cur = relay.RM.current_bundle(M.store())
-    step("the first check pushes the store's bundle before reading through it: the hub queue and job status on the store are read in that same round",
+    step("the first check pushes the store's bundle before reading through it: the hub queue and job status on the store are read in that same pass",
          cur == bid and not s["why"] and not s["collect"] and all(s["ok"].values()), (cur, s["why"], s["collect"], s["ok"]))
     roots = [m["root"] for m in M.MACHINES.values() if m.get("root")]
     cur = {r: os.path.basename(os.path.realpath(os.path.join(r, proto.ROOT["current"]))) for r in roots}
@@ -556,7 +556,7 @@ def step_stage():
     step("same paths as the store: views are the input dirs, results stay at out, the remote keys are the hub queue keys",
          k1["views"] == ["guest/e2e/code", "guest/e2e/d1"] and k1["params"]["out"] == "guest/e2e/r/t1" and k1["outs"] == ["guest/e2e/r/t1"]
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
-    step("no worker started over there yet (nothing was ready when this check began)", jobs(PQS) == [], jobs(PQS))
+    step("no worker started over there yet (nothing was ready when this pass began)", jobs(PQS) == [], jobs(PQS))
     # views of two tasks at the same time: restaging one clears only its own views
     k2 = keys()[KEYS[1]]
     own2 = [v for v in k2["views"] if v not in k1["views"]][0]
@@ -576,7 +576,7 @@ def step_stage():
     os.remove(os.path.join(D, "guest/e2e/code", "stray0.txt"))
     check()
     js = jobs(PQS)
-    step("next check: tasks are ready, so one worker is started", len(js) == 1 and js[0][1] == f"{proto.WORKER_LABEL}{NAME}-gpu1", js)
+    step("next pass: tasks are ready, so one worker is started", len(js) == 1 and js[0][1] == f"{proto.WORKER_LABEL}{NAME}-gpu1", js)
 
 
 def remote_out(key):
@@ -671,7 +671,7 @@ K8 = "guest/e2e/t8"
 
 def step_stop_in_transfer():
     """Stopped in the hub queue while its data is moving to the executor: the data arrives, nothing is placed or added over
-    there, the next check releases it; resumed, it is sent and runs as usual."""
+    there, the next pass releases it; resumed, it is sent and runs as usual."""
     wb(os.path.join(T, "sheets/job8.json"), json.dumps([sheet(
         K8, ["guest/e2e/code", "guest/e2e/d3"],
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", [NAME])],
@@ -699,7 +699,7 @@ def step_stop_in_transfer():
          lambda: (t, keys(), LOG[n0:][-10:]))
     check()
     t = hub_tasks()[K8]
-    step("next check: the hub releases it, still nothing over there", t["state"] == "stopped" and not t["worker"] and absent(), t)
+    step("next pass: the hub releases it, still nothing over there", t["state"] == "stopped" and not t["worker"] and absent(), t)
     central(f"resume {K8}")
     wait(lambda: hub_tasks()[K8]["state"] == "done", 300, "after resume t8 is sent, runs and is fetched back", every=2, act=check)
     res = json.load(open(os.path.join(HD, "guest/e2e/r/t8/result.json")))
@@ -1278,7 +1278,7 @@ def step_slurm_submit(bid):
     step("the first check stages the task and submits no job", not [j for j in sjobs() if j["state"] in ("PENDING", "RUNNING")], sjobs())
     check()
     js = [j for j in sjobs() if j["state"] in ("PENDING", "RUNNING")]
-    step(f"the next check submits worker jobs for the staged task, up to the QOS limit ({SL_LIMIT})", len(js) == SL_LIMIT,
+    step(f"the next pass submits worker jobs for the staged task, up to the QOS limit ({SL_LIMIT})", len(js) == SL_LIMIT,
          [(j["id"], j["state"]) for j in js])
     j = js[0]
     a = j["argv"]

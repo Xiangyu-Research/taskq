@@ -4,7 +4,7 @@
     taskq site env <machine> <env> [--variant V] [-n]
                                       build <config dir>/specs/<env>.yml on that machine's CPU (from the lock and offline
                                       when <env>.<variant>.lock.json exists), run its check, then write <env>.ok. Also
-                                      builds entries still listed as conda / venv in the machine table (prebuild). The
+                                      builds entries still listed as conda / venv in the machine table (before switching them). The
                                       variant comes from the table entry, default when the entry is not "spec"
                                       (-n / --dry-run: print the commands and script only)
     taskq site env <machine> -n       each env's state there (ok / spec changed / not built / check failed / no space /

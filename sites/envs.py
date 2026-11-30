@@ -73,7 +73,7 @@ def variant(e):
 
 def variant_of(name, env):
     """Which variant of env this machine uses: mtab.spec_variant for a "spec" entry; default for entries not yet "spec"
-    (prebuild) and for unknown envs."""
+    and for unknown envs."""
     e = (M.machine(name).get("envs") or {}).get(env)
     return M.spec_variant(name, env) if M.is_spec(e) else "default"
 
@@ -121,8 +121,8 @@ def own_base(name, env, v):
 
 
 def spec_activation(name, env):
-    """Activation of an env built from its spec under env_root (ignores the machine entry: used for prebuilds and when
-    the lock records a base)."""
+    """Activation of an env built from its spec under env_root (ignores the machine entry: used for a base env built here
+    and when the lock records a base)."""
     return "\n".join([DEACT, f"source {sh_path(M.env_root(name))}/{shlex.quote(env)}/.activate"])
 
 
@@ -208,8 +208,8 @@ def wheel_name(x):
 def build_script(name, env, v=None, store=None):
     """→ the bash that builds env on that machine (it carries the check and the marker files). v: variant (default from
     the table entry); store: where the packages are over there when there is a lock (<first two>/<sha256>: the
-    executor's blobs, the hub's wheelhouse). Also builds entries not yet "spec" in the table (prebuild, sending is
-    unaffected)."""
+    executor's blobs, the hub's wheelhouse). Also builds entries not yet "spec" in the table (by hand, before switching
+    the entry; sending is unaffected)."""
     m = M.machine(name)
     v = v or variant_of(name, env)
     sp, h = load(env), vhash(env, v)
@@ -378,7 +378,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
             return go()
     except RM.NoSlot as e:
         mark(name, env, h, "clear", run_op=run_op)
-        return proto.EXIT["stage_later"], f"{e}; not building this time, will retry on the next check"
+        return proto.EXIT["stage_later"], f"{e}; not building this time, will retry on the next pass"
     except (RT.RelayError, RuntimeError, OSError) as e:
         mark(name, env, h, "clear", run_op=run_op)
         raise EnvError(f"packages were not put on {name}: {e}") from None
@@ -465,13 +465,12 @@ def states(name, run=None):
     return out
 
 
-# ---------------- automatic builds (the hub's health check calls this through relay.py) ----------------
-def wanted(name, extra=()):
-    """{env: variant} to build on this machine (base envs first): the entries' "spec" envs plus extra (prebuild: env name
-    or (env, variant)); a venv's base also counts when it has a spec. Envs without a spec do not."""
+# ---------------- automatic builds (each pass calls this through relay.py) ----------------
+def wanted(name):
+    """{env: variant} to build on this machine (base envs first): the entries' "spec" envs; a base also counts when it has a
+    spec. Envs without a spec do not."""
     out = {}
-    pre = [(x, variant_of(name, x)) if isinstance(x, str) else (x[0], x[1] if len(x) > 1 else "default") for x in extra]
-    todo = [(k, M.spec_variant(name, k)) for k, e in (M.machine(name).get("envs") or {}).items() if M.is_spec(e)] + pre
+    todo = [(k, M.spec_variant(name, k)) for k, e in (M.machine(name).get("envs") or {}).items() if M.is_spec(e)]
 
     def add(k, v, depth=0):
         if k in out or depth > 5 or M.spec_hash(k) is None:
