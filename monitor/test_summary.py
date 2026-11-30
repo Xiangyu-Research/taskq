@@ -54,7 +54,7 @@ def q(key, state, assigned=None):
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
                                   q(SEND, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
                                   q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done")])
-relay = {"site-res": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
@@ -101,7 +101,7 @@ ok("problems with one cause: one item under Needs you, with how many more and th
    [a["text"] for a in _og["attention"] if a["id"].startswith("tqroom")] == ["k0: no room (+4 more with the same cause)"]
    and any("tqroom:k0 and 4 more (tqroom:k1, tqroom:k2, tqroom:k3, ...)" in x for x in _gl))
 Mx = {m["name"]: m for m in o["machines"]}
-ok("pueue machine: free slots = worker slots - running", Mx["site-res"]["slots"] == 3 and Mx["site-res"]["count"][TS.RUNNING] == 1)
+ok("resident machine: free slots = worker slots - running", Mx["site-res"]["slots"] == 3 and Mx["site-res"]["count"][TS.RUNNING] == 1)
 ok("Slurm machine: jobs running / queued from squeue, no slots", Mx["site-slurm"]["jobs"] == (1, 1) and Mx["site-slurm"]["slots"] is None)
 ok("due in the next 24 hours: only running tasks with a future estimate", [t["key"] for t in o["soon"]] == [RUN])
 ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",
@@ -113,7 +113,7 @@ ok("summary text: head counts what needs you, machines, due list, progress, note
    txt.splitlines()[0].endswith("3 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
    and "Machines" in txt and "Due in the next 24 hours (1)" in txt and "Progress (done / all)" in txt
    and "Notes (1): board   (taskq problems)" in txt and "taskq status --all" in txt, txt)
-ok("machine heads: free slots on pueue, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
+ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
    "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
@@ -122,7 +122,7 @@ ok("progress lines: done / all and the words of the rest", any(x.startswith("  t
 TD = HA.tasks(NOW, d)
 lst = V.listing(TD, TD["tasks"], "every task")
 ok("listing: grouped by state in screen order, overdue first, with each task's machine",
-   lst.index("overdue (1)") < lst.index("running (1)") < lst.index("done (2)") and any(x.startswith("    pueue  " + RUN) for x in lst.splitlines()), lst)
+   lst.index("overdue (1)") < lst.index("running (1)") < lst.index("done (2)") and any(x.startswith("    res    " + RUN) for x in lst.splitlines()), lst)
 ok("listing of nothing says so", V.listing(TD, [], "x").endswith("no such task"))
 o2 = dict(d, problems=[], relay={n: dict(r, time=NOW.timestamp()) for n, r in relay.items()},
           queue=dict(queue, tasks=[t for t in queue["tasks"] if t["key"] != LATE]))
@@ -142,8 +142,8 @@ def status(dd, every=False, words=()):
 
 _st = status(d)
 ok("status: the summary alone, exit 0", _st[0] == txt and _st[1:] == (0, ["summary"]))
-_st = status(d, words=("pueue",))
-ok("status <word> that is a machine label: matched against keys like any word, no machine form", "tasks matching pueue" in _st[0]
+_st = status(d, words=("res",))
+ok("status <word> that is a machine label: matched against keys like any word, no machine form", "tasks matching res" in _st[0]
    and "tasks on" not in _st[0] and _st[2] == ["tasks"], _st[0])
 _st = status(d, words=(RUN.split("/")[-1], RUN.split("/")[0]))
 ok("status <words>: the tasks whose key holds every word", "tasks matching" in _st[0] and RUN in _st[0] and _st[2] == ["tasks"], _st[0])
