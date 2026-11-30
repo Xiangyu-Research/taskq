@@ -314,8 +314,9 @@ it into the hub queue (with the machine), so it stays after the executor drops t
 the task's line, and the hub's event and alert for the failure name it too.
 
 `taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`) and the failure record
-in the hub queue and in the queue of the executor holding the task (`relay_remote.push_forget`), and logs an `EV_RETRY_CLEAR` event
-from which automatic retries count again. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
+in the hub queue, and logs an `EV_RETRY_CLEAR` event (with `--site`, naming that executor) from which automatic retries count again;
+the next pass clears a failure that ended before that event in the queue of the executor holding the task, without waiting for
+`RETRY_WAITS` and whatever its class. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
 also removes that key's failed hub jobs, so the next pass queues its staging, fetch or archive again.
 
@@ -323,7 +324,7 @@ Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `r
 database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
 `taskq add` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
-on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (relay, `taskq nice`) run outside task
+on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (the relay) run outside task
 commands, and a local executor's calls drop `TASKQ_TASK` with the other hub-only variables.
 
 Claim order: lower nice first; within a nice, half-done tasks first (has a checkpoint, or this machine has part logs and no failure record);
@@ -339,7 +340,7 @@ Operations that need more than one pass are rows of the hub database's `intent` 
 pass before sending (rm intents again after it) and each change of state logged as an `EV_INTENT` event; `taskq intents` lists
 them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires, undoes its stop and
 is reported once (`intent:<id>`).
-- `taskq rm` of a task in use: stopped at once (and the stop pushed to its executor, `relay_remote.push_stop`), removed once released;
+- `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...] [--hold]`
   does this for the experiment's tasks in the hub queue; `--hold` adds a `hold` switch per task label so `advance` queues none of their
   later steps; `-n` only shows what would be done.
@@ -476,13 +477,13 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
      backup machine; release only after success);
    - failed there: keep the claim and follow the retry policy (see "Failures" below): `forget` there once its wait has passed, or report
-     it; a failure record there that the hub queue does not have yet -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
-   - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`;
-     `taskq nice` on the hub does the `rnice` part at once for the keys it changes (`relay_remote.push_nice`: reads that queue, then
-     `set-nice` there for keys queued or running there; a running task keeps running, only its stored nice changes; keys not sent yet,
-     done, failed or bad are left as is; not reachable now: not contacted, a later pass follows); `-n` prints both sides only.
-     `rnice` reads the hub queue's nice again just before sending (`relay.hub_nice`): a pass can run for minutes, and a value
-     `taskq nice` set meanwhile is not set back to the one the pass read;
+     it; `forget` at once when `taskq retry` was asked after the failure ended (`EV_RETRY_CLEAR` later than the failure record's time;
+     not counted as an automatic retry); a failure record there that the hub queue does not have yet and that no such `taskq retry`
+     covers -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
+   - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`. These
+     follow `taskq stop`, `rm`, `move`, `resume` and `nice`, which change only the hub queue; `rnice` sets only the stored nice of a
+     task queued or running there (a running task keeps running), and reads the hub queue's nice again just before sending
+     (`relay.hub_nice`): a pass can run for minutes, and a value `taskq nice` set meanwhile is not set back to the one the pass read;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
      and again before placing and adding), and the claim is released only once its staging has ended;
    - its spec refused by that queue at staging (`add` exits `EXIT["spec_refused"]`: its bundle cannot read it) -> the staged inputs are

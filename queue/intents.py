@@ -86,21 +86,15 @@ def _where(ci):
     return ci.get("assigned") or (f"{ci.get('host') or taskq.here()} worker {ci.get('worker')}" if ci.get("worker") else "")
 
 
-def _stop(keys, why, push=True):
-    """Stop keys in the hub queue; push: also in the queue of the executor each is assigned to, right away (the next pass would
-    otherwise) -> lines."""
+def _stopping(ci):
+    s = ci.get("assigned")
+    return f"stopped; the hub stops it on {s} at its next pass" if s else f"stopped on {_where(ci)}"
+
+
+def _stop(keys, why):
+    """Stop keys in the hub queue (the next pass stops them in the queue of the executor each is assigned to) -> lines."""
     rc, out, err = taskq.run(["stop", "--why", why, "--", *keys])
-    lines = [ln for ln in (out + err).splitlines() if ln.strip()]
-    by = {}
-    for k in keys:
-        s = _claim(k).get("assigned")
-        if push and s and cfg.mtab().is_exec(s):
-            by.setdefault(s, []).append(k)
-    if by:
-        import relay_remote as RM
-        for s, ks in sorted(by.items()):
-            lines += RM.push_stop(s, ks, why)
-    return lines
+    return [ln for ln in (out + err).splitlines() if ln.strip()]
 
 
 def _ours(key, why):
@@ -193,7 +187,7 @@ def remove(keys, dry):
         ci = _claim(k)
         lines = _stop([k], "taskq rm")
         new("rm", k, dict(site=ci.get("assigned")), f"stopped on {_where(ci)}; removed once it is released")
-        print(f"{k}: stopped on {_where(ci)}; removed once it is released (taskq intents)")
+        print(f"{k}: {_stopping(ci)}; removed once it is released (taskq intents)")
         for ln in lines:
             if not ln.startswith("stopped: "):
                 print(f"  {ln}")
@@ -256,7 +250,7 @@ def cmd_move(a):
     lines = _stop([a.key], f"taskq move to {a.to}") if ci else []
     note = (f"stopped on {_where(ci)}; sent only to {a.to} once released" if ci else f"sent only to {a.to}")
     new("move", a.key, dict(to=a.to, restart=a.restart, stopped=bool(ci), site=ci.get("assigned")), note)
-    print(f"{a.key}: {note}" + (" (starting over)" if a.restart else ""))
+    print(f"{a.key}: " + (f"{_stopping(ci)}; sent only to {a.to} once released" if ci else note) + (" (starting over)" if a.restart else ""))
     for ln in lines:
         if not ln.startswith("stopped: "):
             print(f"  {ln}")
@@ -343,7 +337,7 @@ def step_move(it, rd):
             return None, None
         if a.get("stopped"):
             return "dropped", "resumed meanwhile, before it was released"
-        rd.act(f"stop {k} on {_where(ci)}", lambda: _stop([k], f"taskq move to {to}", push=False))
+        rd.act(f"stop {k} on {_where(ci)}", lambda: _stop([k], f"taskq move to {to}"))
         a["stopped"] = True
         return None, f"stopping it on {_where(ci)}; sent only to {to} once released"
     if a.get("stopped") and _ours(k, f"taskq move to {to}"):

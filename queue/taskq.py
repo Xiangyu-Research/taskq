@@ -406,14 +406,19 @@ def tail_reason(tail, width=200):
     return " ".join(((tail or {}).get("why") or "").split())[:width]
 
 
+def fail_time(tail):
+    """When a failure record was written -> epoch seconds; None when it has no readable time."""
+    try:
+        return time.mktime(time.strptime((tail or {}).get("time") or "", "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, TypeError):
+        return None
+
+
 def retry_due(tail, done):
     """When the hub runs a failed task again on its executor (proto.RETRY_CLASSES, RETRY_WAITS) -> epoch seconds; None: it needs
     you (a class that is not retried, or the waits are used up). tail: its failure record; done: times of its automatic retries."""
-    if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS):
-        return None
-    try:
-        at = time.mktime(time.strptime(tail.get("time") or "", "%Y-%m-%d %H:%M:%S"))
-    except ValueError:
+    at = fail_time(tail)
+    if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS) or at is None:
         return None
     return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
 
@@ -784,8 +789,8 @@ def cmd_forget(a):
 
 def cmd_retry(a):
     """Let failed or skipped tasks run again: remove their skip lines (--worker: only that executor's) and failure record here, and
-    on the hub also remove the key's failed hub jobs (stage, fetch, archive: the next pass starts them again) and clear the failure
-    record in the queue of the executor each one is assigned to (relay_remote.push_forget)."""
+    on the hub also remove the key's failed hub jobs (stage, fetch, archive: the next pass starts them again) and log an
+    EV_RETRY_CLEAR event: the next pass clears a failure that ended before it in the queue of the executor each one is assigned to."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
     tasks = read_tasks()
@@ -811,7 +816,6 @@ def cmd_retry(a):
         return 0
     import events
     import jobs
-    import relay_remote as RM
     for k in keys:
         events.add("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k, site=a.worker)
     d = cfg.state(proto.JOBS)
@@ -820,8 +824,8 @@ def cmd_retry(a):
             print(f"{j['key']}: removed failed hub job {j['id']} ({j['name']}); the next pass starts it again")
     for s, ks in sorted(sites.items()):
         if cfg.mtab().is_exec(s):
-            for ln in RM.push_forget(s, ks):
-                print(ln)
+            for k in ks:
+                print(f"{k}: assigned to {s}; if it failed there, the hub clears that failure at its next pass")
     return 0
 
 
@@ -1067,8 +1071,8 @@ def cmd_set(a):
 
 
 def cmd_set_nice(a):
-    """Change nice in this queue; on the hub, also in the queue of the executor each task is assigned to (relay_remote.push_nice).
-    -n: only print what would change, here and there."""
+    """Change nice in this queue (on the hub, the next pass follows it in the queue of the executor each task is assigned to: its
+    rnice). -n: only print what would change."""
     would = "would set " if a.dry_run else ""
     with Lock():
         tasks = read_tasks()
@@ -1081,17 +1085,11 @@ def cmd_set_nice(a):
     have = {t["key"] for t in tasks}
     for k in sorted(set(a.keys) - have):
         print(f"not in queue: {k}", file=sys.stderr)
-    sites = {}
     if here() == queue_host():
         for k in a.keys:
             s = (claim_info(k) or {}).get("assigned") if k in have else None
             if s and cfg.mtab().is_exec(s):
-                sites.setdefault(s, []).append(k)
-    if sites:
-        import relay_remote as RM
-        for s, ks in sorted(sites.items()):
-            for ln in RM.push_nice(s, ks, a.nice, dry=a.dry_run):
-                print(ln)
+                print(f"{k}: assigned to {s}; the hub {'would set' if a.dry_run else 'sets'} it there at its next pass")
     return 0 if have >= set(a.keys) else GONE
 
 
@@ -1429,7 +1427,7 @@ def main(argv):
     p.add_argument("keys", nargs="+")
     p = sub.add_parser("forget")
     p.add_argument("keys", nargs="+")
-    p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips and failure record here and on the executor holding them")
+    p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
     p.add_argument("--worker", "--site", dest="worker", metavar="EXECUTOR", help="only that executor's skips and claim")
     p.add_argument("--exp", help="every task of this experiment")
     p.add_argument("--all-failed", action="store_true", help="every task with a failure record")
@@ -1451,7 +1449,7 @@ def main(argv):
     p.add_argument("kv", nargs="+")
     p = named("set-nice", "nice")
     p.add_argument("--nice", type=int, required=True)
-    p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change, in this queue and in the executor queues the tasks were sent to")
+    p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     p.add_argument("keys", nargs="+")
     p = named("remove", "rm")
     p.add_argument("keys", nargs="+")

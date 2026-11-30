@@ -328,9 +328,12 @@ def plan(s, name, rs, st, now=None):
             key = t["key"]
             k = keys.get(key)
             a = rt.get(key) if k else None
+            asked = False
             if a:
                 owned.add(a["key"])
-                if newer_tail(a.get("fail_tail"), t.get("fail_tail")):
+                at = taskq.fail_time(a.get("fail_tail")) if a["state"] == proto.S_FAILED else None
+                asked = at is not None and events.retried(key, name, at)
+                if newer_tail(a.get("fail_tail"), t.get("fail_tail")) and not asked:
                     acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name)))
             if t["state"] == "done":
                 ft = io_job(s, "relay_fetch", key, t.get("since") or 0)
@@ -410,6 +413,8 @@ def plan(s, name, rs, st, now=None):
                         acts.append(dict(op="restage", key=key))
                 elif failed(sg) and retry is False:
                     stuck[alert_id("relaystage", key)] = job_failed(sg, f"restaging missing inputs for {key} to {L}", key, "claim kept", name, "restage")
+            elif ast == "failed" and asked:
+                acts.append(dict(op="forget", key=key, rkey=a["key"], why="taskq retry", asked=True))
             elif ast == "failed":
                 ft = a.get("fail_tail") or {}
                 why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now)
@@ -744,7 +749,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 if r and r[0] == 0:
                     taskq.ST().drop("failtail", k)
                     msgs.append(f"cleared the failure record of {k} on {L} so it runs again there ({a['why']})")
-                    events.add("relay", f"{k} retried on {L}: {a['why']}", kind=proto.EV_RETRY, key=k, site=name)
+                    events.add("relay", f"{k} retried on {L}: {a['why']}", kind=None if a.get("asked") else proto.EV_RETRY, key=k, site=name)
                 else:
                     msgs.append(f"could not clear the failure record of {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
             elif a["op"] in ("rstop", "rresume"):

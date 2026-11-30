@@ -464,6 +464,45 @@ def test_plan():
        " retry, forget there, drop the hub's copy of the failure record and log a retry event; before the wait nothing; missing: alert at once;"
        " after the last retry an alert naming the class and taskq retry")
 
+    K9 = A9 = "D1_x/tr/9"
+    st9 = keymap(K9)
+
+    def failed9(ago, lines):
+        return dict(rtask(A9, "failed"), fail_tail=dict(time=time.strftime("%F %T", time.localtime(time.time() - ago)), job="w1", lines=list(lines)))
+    oom, err = ("Traceback", "RuntimeError: CUDA out of memory"), ("Traceback", "ValueError: bad value")
+
+    def plan9(ago, lines):
+        return relay.plan(S0([mtask(K9)]), NAME, RS(failed9(ago, lines)), st9)
+
+    def clear(site, ago):
+        events.add("taskq", f"taskq retry {K9}", kind=proto.EV_RETRY_CLEAR, key=K9, site=site, t=time.time() - ago)
+    acts, stuck = plan9(600, oom)
+    assert ops(acts) == [("beat", K9), ("failtail", K9)] and not stuck, (acts, stuck)
+    clear("site-res", 300)
+    acts, stuck = plan9(600, oom)
+    assert ops(acts) == [("beat", K9), ("failtail", K9)] and not stuck, (acts, stuck)
+    clear(None, 300)
+    acts, stuck = plan9(600, oom)
+    fg = [a for a in acts if a["op"] == "forget"]
+    assert ops(acts) == [("beat", K9), ("forget", K9)] and fg[0]["asked"] and fg[0]["why"] == "taskq retry" and not stuck, (acts, stuck)
+    acts, stuck = plan9(600, err)
+    assert ops(acts) == [("beat", K9), ("forget", K9)] and not stuck, (acts, stuck)
+    acts, stuck = plan9(60, err)
+    assert ops(acts) == [("beat", K9), ("failtail", K9)] and f"site:{NAME}:fail:{K9}" in stuck, (acts, stuck)
+    clear(NAME, 30)
+    acts, stuck = plan9(60, err)
+    assert ops(acts) == [("beat", K9), ("forget", K9)] and not stuck, (acts, stuck)
+    sent = []
+    with patched(relay.RM, rtq=lambda n, args, **kw: sent.append(args) or (0, "")):
+        msgs = relay.execute(NAME, fg, S0([]))
+    assert sent == [f"forget -- {A9}"] and "(taskq retry)" in msgs[0] and events.retries(K9, NAME) == [], (sent, msgs, events.retries(K9, NAME))
+    with patched(relay.RM, rtq=lambda n, args, **kw: (0, "")):
+        relay.execute(NAME, [dict(fg[0], asked=False, why="w")], S0([]))
+    assert len(events.retries(K9, NAME)) == 1, events.retries(K9, NAME)
+    ok("taskq retry asked after a failure ended (EV_RETRY_CLEAR naming no executor or this one): the next pass forgets it there at once,"
+       " inside the retry wait and for an error-class failure, without copying the failure record again; a retry for another executor"
+       " or one asked before the failure ended changes nothing; that forget is not counted as an automatic retry")
+
     why = "RuntimeError: CUDA out of memory"
     tail = dict(time="2026-11-27 08:00:00", job="w9", log="x.log", machine=None,
                 lines=["step 1", why, "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
@@ -1345,26 +1384,13 @@ def test_e2e():
     def rnice():
         return {r["key"]: r["nice"] for r in (json.loads(x) for x in open(rq) if x.strip())}
     before = open(rq).read()
-    lines = RM.push_nice(NAME, [sp["key"], "D9_none/tr/0"], -7, dry=True)
-    assert open(rq).read() == before and lines == [f"would set {sp['key']} on Slurm2: 5 -> -7",
-                                                   "D9_none/tr/0 on Slurm2: not in its queue yet, staging sends it with nice -7"], lines
-    assert RM.push_nice(NAME, [sp["key"]], -7) == [f"{sp['key']} on Slurm2: 5 -> -7"] and rnice() == {sp["key"]: -7}
+    r = RM.set_nice(NAME, [sp["key"]], -7)
+    assert r and r[0] == 0 and rnice() == {sp["key"]: -7}, r
     after = [json.loads(x) for x in open(rq) if x.strip()]
     assert [dict(r, nice=5) for r in after] == [json.loads(x) for x in before.splitlines() if x.strip()], after
-    assert RM.push_nice(NAME, [sp["key"]], -7) == [f"{sp['key']} on Slurm2: already -7"]
-    open(os.path.join(T, "master_down"), "w").close()
-    try:
-        assert "not contacted" in RM.push_nice(NAME, [sp["key"]], 5)[0] and rnice() == {sp["key"]: -7}
-    finally:
-        os.remove(os.path.join(T, "master_down"))
-    with patched(RM, rtq=lambda name, args, timeout=180, input=None: (0, proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, tasks=[
-            dict(key="a/b/0", state="done", nice=1), dict(key="a/b/1", state="claimed", nice=1)])))):
-        lines = RM.push_nice(NAME, ["a/b/0", "a/b/1"], 2, dry=True)
-    assert lines == ["a/b/0 on Slurm2: done there, left at 1",
-                     "would set a/b/1 on Slurm2: 1 -> 2 (running there: it keeps running, only the stored nice changes)"], lines
-    assert RM.push_nice(NAME, [sp["key"]], 5) == [f"{sp['key']} on Slurm2: -7 -> 5"] and rnice() == {sp["key"]: 5}
-    ok("push_nice (taskq nice on the hub): -n changes nothing; otherwise only that key's nice in the executor queue (rest of the record as it was); "
-       "not sent yet, done there, or already that nice: left as is; running: only the stored nice; ssh master down: not contacted")
+    r = RM.set_nice(NAME, [sp["key"]], 5)
+    assert r and r[0] == 0 and rnice() == {sp["key"]: 5}, r
+    ok("set_nice (the pass's rnice): only that key's nice in the executor queue changes, the rest of the record as it was")
 
     D = os.path.join(RROOT, "data")
     rout = os.path.join(D, sp["out"])

@@ -134,6 +134,18 @@ def retries(key, site, now=None):
         db.close()
 
 
+def retried(key, site, since):
+    """Whether taskq retry was asked for key on site (an EV_RETRY_CLEAR naming that site, or none) at or after since; no database
+    -> False."""
+    db = D.connect(ro=True)
+    if db is None:
+        return False
+    try:
+        return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR))
+    finally:
+        db.close()
+
+
 def failed_keys(site, since):
     """Keys of the tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed; no database
     -> set()."""

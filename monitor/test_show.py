@@ -12,7 +12,6 @@ import io
 import json
 import os
 import sys
-import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Q = os.path.join(os.path.dirname(HERE), "queue")
@@ -33,7 +32,6 @@ import switches  # noqa: E402
 import taskq  # noqa: E402
 import show as W  # noqa: E402
 
-sys.modules["relay_remote"] = types.SimpleNamespace(push_stop=lambda name, keys, why: [], push_nice=lambda name, keys, nice, dry=False: [])
 fails = 0
 
 

@@ -252,7 +252,7 @@ TREE = {
     # queue
     "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", py("taskq", "add"), own_help=True),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
-    "nice": Cmd("change nice (order); a task sent to an executor changes there too (-n: only show)", py("taskq", "nice"), own_help=True),
+    "nice": Cmd("change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show)", py("taskq", "nice"), own_help=True),
     "show": Cmd("one task on one page: its state, claim, marks, failures, why the last pass sent it nowhere, switches, intents, events, next step "
                 "(--spec: its spec and state; --log: its training parts, events and hub jobs)", py("show", prog="taskq show"), own_help=True),
     "log": Cmd("one task's training parts, event log rows and hub jobs for one data dir (<key> --data DIR [--json]; scripts read it)",
@@ -266,9 +266,9 @@ TREE = {
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
-    "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", py("taskq", "retry"), own_help=True),
+    "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here, the hub's next pass clears it on the executor (--site, --exp, --all-failed; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", py("taskq", "retry"), own_help=True),
     "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only, --hold: hold their downstream steps); one in use is stopped "
-              "now and removed once its executor releases it (-n: only show)", py("intents", "rm"), own_help=True),
+              "(on its executor at the hub's next pass) and removed once released (-n: only show)", py("intents", "rm"), own_help=True),
     "move": Cmd("send a task to one executor (--to; stops it where it is first; --restart: start over though half-done elsewhere)",
                 py("intents", "move"), own_help=True),
     "intents": Cmd("operations under way (rm, move) and what each is waiting for (--all, --json, --drop ID)",

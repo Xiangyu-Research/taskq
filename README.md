@@ -83,13 +83,13 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 |---|---|
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq set` | change a task's params |
-| `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
+| `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
 | `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
-| `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and on the executor, and its failed hub jobs (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed resident worker) |
-| `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped now and removed once its executor releases it (`-n`: only show) |
+| `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed resident worker) |
+| `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped (on its executor at the hub's next pass) and removed once released (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
 **One-step operations** (kept in the hub database and carried on by each pass; `taskq intents` lists them)

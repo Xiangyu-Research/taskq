@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for intents.py: taskq rm of a task in use, rm --exp, move and taskq intents, advanced pass by pass, on a temp hub database
-with the fixture config; pushes to executors are faked (no machine contacted).
-  1. rm: unclaimed removed at once; in use stopped (pushed to its executor), removed once released; resumed meanwhile: dropped;
+with the fixture config; no executor is contacted (the pass carries stops there).
+  1. rm: unclaimed removed at once; in use stopped in the hub queue only, removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
   3. dry passes change nothing; a move past its deadline expires; rm --exp: -n lists, --only, --hold holds the downstream steps.
     python3 queue/test_intents.py
@@ -26,9 +26,16 @@ import switches  # noqa: E402
 import taskq  # noqa: E402
 
 fails = 0
-pushed = []
-sys.modules["relay_remote"] = types.SimpleNamespace(push_stop=lambda name, keys, why: pushed.append((name, list(keys), why)) or [],
-                                                    push_nice=lambda name, keys, nice, dry=False: [])
+contacted = []
+
+
+class NoRemote(types.ModuleType):
+    def __getattr__(self, name):
+        contacted.append(name)
+        raise AttributeError(name)
+
+
+sys.modules["relay_remote"] = NoRemote("relay_remote")
 
 
 def ok(what, cond, extra=""):
@@ -67,10 +74,15 @@ ok("five tasks in the hub queue", len(K) == 5, K)
 
 # ---- 1. rm ----
 tq("take", "--worker", "site-res", "--assign", K[0])
-rc = cli("rm", K[1], K[0])
+import contextlib  # noqa: E402
+import io  # noqa: E402
+b = io.StringIO()
+with contextlib.redirect_stdout(b):
+    rc = cli("rm", K[1], K[0])
 ok("rm: the unclaimed one is gone at once", K[1] not in keys() and rc == 0)
-ok("rm: the one in use is stopped, the stop pushed to its executor, an rm intent left",
-   taskq.stopped_info(K[0]) and pushed[-1] == ("site-res", [K[0]], "taskq rm") and it_of(K[0], "rm")["state"] == I.ACTIVE)
+ok("rm: the one in use is stopped in the hub queue only (its executor is not contacted; the pass stops it there), an rm intent left",
+   taskq.stopped_info(K[0]) and not contacted and it_of(K[0], "rm")["state"] == I.ACTIVE
+   and f"{K[0]}: stopped; the hub stops it on site-res at its next pass; removed once it is released" in b.getvalue(), b.getvalue())
 ok("rm again: refused politely (already being removed)", cli("rm", K[0]) == 0 and len(I.rows(key=K[0])) == 1)
 I.run()
 ok("pass: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")["state"] == I.ACTIVE)
@@ -88,9 +100,11 @@ tq("release", "--worker", "site-res", K[2])
 k = K[2]
 tq("take", "--worker", "site-res", "--assign", k)
 ok("move to a machine that is not an executor: refused", cli("move", k, "--to", "hub") == taskq.REFUSED and not I.rows(key=k))
-pushed.clear()
-ok("move: stopped where it is, the stop pushed", cli("move", k, "--to", "site-slurm") == 0 and taskq.stopped_info(k)
-   and pushed == [("site-res", [k], "taskq move to site-slurm")])
+b = io.StringIO()
+with contextlib.redirect_stdout(b):
+    rc = cli("move", k, "--to", "site-slurm")
+ok("move: stopped in the hub queue only, its executor not contacted", rc == 0 and taskq.stopped_info(k) and not contacted
+   and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 I.run()
