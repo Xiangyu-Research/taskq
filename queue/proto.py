@@ -50,7 +50,7 @@ MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/log
 FORMAT = 3
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
-SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub queue, database and stamp self migrate takes before applying
+SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
 SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 

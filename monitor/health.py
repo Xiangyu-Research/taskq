@@ -23,7 +23,6 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id, alert_type  # noqa: E402
-import qstore  # noqa: E402
 import switches  # noqa: E402
 from push import push  # noqa: E402  (falls back to the default channel file when policy.py cannot be read)
 
@@ -31,7 +30,6 @@ NT = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the round must still push (load_failed)
     REPO = cfg.REPO  # root of the user's repo
     cfg.use_config()
-    TQS = cfg.state("taskq", expand=False)
     import mtab as M  # noqa: E402
     import policy  # noqa: E402
     import remote as R  # noqa: E402  sites/remote.py (reads policy.py at import)
@@ -369,13 +367,12 @@ def check(s):
     ctq = s.get("taskq", {}).get(hub)
     for name, why in (s.get("collect") or {}).items():
         add(alert_id("collect", name), f"Collecting job status on {L(name)} failed: {why}", after=30)
-    hdb = qstore.hub_db()
     if hub in s.get("taskq", {}) and ctq is None:
-        add(alert_id("taskq", hub), f"{L(hub)} cannot read the hub queue ({hdb.where() if hdb else TQS + '/'}){(': ' + s['why']['taskq']) if s.get('why', {}).get('taskq') else ''}")
+        add(alert_id("taskq", hub), f"{L(hub)} cannot read the hub queue ({taskq.tasks_path()}){(': ' + s['why']['taskq']) if s.get('why', {}).get('taskq') else ''}")
     elif ctq and not ctq.get("enabled"):
-        sw = switches.queue_off() if hdb else None
+        sw = switches.queue_off()
         off = (f"taskq queue off: {switches.why(sw)}; taskq queue on turns it back on" if sw else
-               "its queue switch in the hub database is off" if hdb else f"{TQS}/{proto.QUEUE['enabled']} missing")
+               "its queue switch in the hub database is off")
         add(alert_id("tqoff", hub), f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
     # --- pueue ---
     for name in M.pueue_hosts():

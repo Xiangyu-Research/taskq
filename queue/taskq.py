@@ -41,18 +41,12 @@ NOTHING, WAIT, PAUSED = X["nothing"], X["wait"], X["paused"]   # claim exit code
 REFUSED, GONE = X["refused"], X["gone"]  # remove exit codes: refused (assigned, claimed, busy, files unreadable) / gone
 LOST = X["lost"]  # beat --strict: some claims are no longer ours
 safe = proto.safe
-_DB = qstore.hub_db()  # the hub queue in the hub database (format 3 on); None: the queue dir TQ
+_DB = qstore.hub_db()  # the hub queue in the hub database; None: the queue dir TQ
 
 
 def ST():
     """This queue's store (qstore.py): the hub database's queue tables, or the queue dir TQ."""
     return _DB or qstore.FileStore(TQ)
-
-
-def use_db(store):
-    """From now on this process keeps the queue in store (a qstore.DbStore; self migrate, right after copying the queue in)."""
-    global _DB
-    _DB = store
 
 
 def tasks_path():

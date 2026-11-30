@@ -9,7 +9,7 @@ each machine's root and the store data dir all in temp dirs, stamped with this c
   3. the default (and --list) only lists: not one byte changes anywhere (no bundle pushed, no lock, no database written);
   4. Stops (a root cannot be read, a root newer than this code, a root older than MIN_FORMAT, a hub step that cannot be done,
      a health check round running): exit 1, disk unchanged;
-  5. --apply: snapshot of the hub queue, database and stamp; each root switched to the new bundle (claimed tasks left), the
+  5. --apply: snapshot of the hub database and stamp; each root switched to the new bundle (claimed tasks left), the
      root step applied once, stamped; the hub step applied once, the hub stamped last;
   6. running --apply again: nothing to do, nothing on disk changes; a root left behind is migrated alone;
   7. snapshots: only the newest proto.SNAPSHOT_KEEP stay; this code itself (no fake step) finds nothing to do;
@@ -78,7 +78,7 @@ def _fake_mark(p, rec, say, dry):
 def _fake_hub(ctx, say, dry):
     if os.path.exists(os.path.join(ctx["home"], "fake_stop")):
         raise Stop("the fake hub step cannot be done")
-    _fake_mark(os.path.join(ctx["home"], "fake_step"), dict(queue=ctx["queue"]), say, dry)
+    _fake_mark(os.path.join(ctx["home"], "fake_step"), dict(home=ctx["home"]), say, dry)
 
 
 def _fake_root(ctx, say, dry):
@@ -238,17 +238,16 @@ MG.STEPS, MG.MIN_FORMAT, proto.FORMAT = KEEP_STEPS
 # ---------------- disk state in this code's format ----------------
 sf = proto.safe
 Q = proto.QUEUE
-TQ = os.path.join(STATE, "taskq")
 R1, R2, R3 = ROOTS["site-pueue"], ROOTS["site-slurm"], ROOTS["site-slurm2"]
 Q1, Q2 = os.path.join(R1, proto.ROOT["queue"]), os.path.join(R2, proto.ROOT["queue"])
-A, CK, BUSY = "infer/t0_f0", "D101_alpha/V_save/0", "D101_alpha/V_save/1"
-HUBQ = write(os.path.join(TQ, Q["tasks"]), jl([dict(order=1, nice=0, key=CK, exp=None, recipe="command", params=dict(cmd="x"), added=0)]))
+A, BUSY = "infer/t0_f0", "D101_alpha/V_save/1"
 # executors: an unclaimed task and a claimed one (its worker keeps it)
 write(os.path.join(Q1, Q["tasks"]), jl([dict(order=1, nice=0, key=A, exp=None, recipe="command", params=dict(cmd="a"), added=0),
                                         dict(order=2, nice=0, key=BUSY, exp=None, recipe="command", params=dict(cmd="c"), added=0)]))
 BUSY_CLAIM = write(os.path.join(Q1, Q["claims"], sf(BUSY), proto.CLAIM_INFO), json.dumps(dict(worker="1234", token="tk")))
 write(os.path.join(Q2, Q["tasks"]), "")
 # hub database (only the snapshot reads it)
+os.makedirs(STATE, exist_ok=True)
 con = sqlite3.connect(os.environ["TASKQ_DB"])
 for i in range(3):
     con.executescript(DB.SCHEMA[i])
@@ -368,7 +367,6 @@ t0[os.path.dirname(LOCKFILE)], t0[LOCKFILE] = ("dir",), ("file", b"")
 ok("after the Stop cases: disk is back to how it was (but for the round lock file)", diff(t0, tree()) == [])
 
 # ---------------- 5. --apply ----------------
-before_hubq = read(HUBQ)
 with open(os.environ["TASKQ_DB"], "rb") as f:
     before_db = f.read()
 rc, out, err = run("--apply")
@@ -381,15 +379,14 @@ snap_ok = False
 if len(snaps) == 1:
     sd = os.path.join(SNAPS, snaps[0])
     sc = sqlite3.connect(os.path.join(sd, proto.DB))
-    snap_ok = (snaps[0].endswith(f"-format{F}") and read(os.path.join(sd, "taskq", Q["tasks"])) == before_hubq
-               and sc.execute("PRAGMA user_version").fetchone()[0] == 3
+    snap_ok = (snaps[0].endswith(f"-format{F}") and sc.execute("PRAGMA user_version").fetchone()[0] == 3
                and sc.execute("SELECT v FROM meta WHERE k='mark'").fetchone() == ('"before"',)
                and read(os.path.join(sd, proto.FORMAT_FILE)) == f"{F}\n")
     sc.close()
-ok(f"a snapshot before applying: the hub queue, the database and the stamp as they were ({snaps})", snap_ok)
+ok(f"a snapshot before applying: the hub database and the stamp as they were ({snaps})", snap_ok)
 with open(os.environ["TASKQ_DB"], "rb") as f:
-    ok("the hub queue and database themselves: the step did not touch them, nor did the run", read(HUBQ) == before_hubq and f.read() == before_db)
-ok(f"the hub step ran once, on the hub queue ({marks(HUB_MARK)})", marks(HUB_MARK) == [dict(queue=TQ)])
+    ok("the hub database itself: the step did not touch it, nor did the run", f.read() == before_db)
+ok(f"the hub step ran once, in the hub state dir ({marks(HUB_MARK)})", marks(HUB_MARK) == [dict(home=STATE)])
 ok("executors switched to the new bundle, the machine name recorded, no held tasks left",
    all(os.readlink(os.path.join(ROOTS[n], proto.ROOT["current"])) == NEWB
        and read(os.path.join(ROOTS[n], proto.ROOT["machine"])) == n + "\n"

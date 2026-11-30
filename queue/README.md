@@ -876,12 +876,10 @@ of older bundles do not read the stamp. A new root made by relay and a new hub (
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
 records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs and
 what the hub's steps would change; it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps
-(anything wrong: nothing changes), holds the health check's round lock, copies the hub queue, database and stamp to
+(anything wrong: nothing changes), holds the health check's round lock, copies the hub database and stamp to
 `<state dir>/snapshots/<time>-format<N>/` (the newest `proto.SNAPSHOT_KEEP` stay), migrates each root that is behind from the new
 bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
-it does nothing; a root that was unreachable is migrated on a later run. A step that changes only the hub's own storage (format 3: the
-hub queue moves from `taskq/` into `taskq.db`) keeps every claim, copies the records one to one and compares the hub queue's status
-before and after inside the same transaction; any difference rolls it back and stops.
+it does nothing; a root that was unreachable is migrated on a later run.
 
 A format change bumps `proto.FORMAT` and adds its step in the same commit; steps up to `migrate.MIN_FORMAT` are deleted once every place
 is past them. The cutover: stop the hub's clock, push the code, (switch executors with `taskq site bundle`, or let migrate do it), `taskq self
@@ -901,8 +899,7 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | `tmp/` | half-transferred files |
 | `envs/` | envs built on this machine |
 
-Hub state dir (`proto.STATE_NAMES`): `taskq/` (the hub queue up to format 2; format 3 moves it into `taskq.db`), `relay/` (bundles and stage locks; `proto.RELAY_NAMES`), `health/`
-(`proto.HEALTH_NAMES`), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
+Hub state dir: `relay/` (bundles and stage locks), `health/` (`proto.PUEUE_SEEN`, the round lock `proto.TICK`), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
 what relay last read on each executor, the task records of pueue tasks the core added, relay's placement record per staged task and
 each distinct set of staged input links once; the health check compacts it when mostly free pages), `format` (on-disk format stamp),
 `snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc.

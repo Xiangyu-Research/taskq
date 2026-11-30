@@ -50,8 +50,7 @@ SCHEMA = [
     CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
     CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
     """,
-    # 5: the hub queue (qstore.DbStore; formerly the hub queue dir: tasks.jsonl, claims/, the record dirs, smoke/ and ENABLED;
-    # self migrate step 3 copies it in). Record rows are named like the files were (proto.safe(key)).
+    # 5: the hub queue (qstore.DbStore): rows named like an executor queue dir's files (proto.safe(key)).
     """
     CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
                       spec TEXT, added REAL);

@@ -1030,6 +1030,7 @@ def test_e2e():
     TN.setup()
     sp = S.resolve("toy", dict(ds=TN.DS, frag="0"))
     RT.lookup = lambda k: sp
+    relay.taskq.ST().claim_new(sp["key"], dict(worker=NAME))
     bid, path = relay_bundle.build(None, os.path.join(T, "bundles"))
 
     def lacks():
@@ -1865,7 +1866,7 @@ def test_pin_refresh():
     pins = []
     done = threading.Event()
     ex = dict(params={}, views=[], outs=[], cleanup=[], texts={}, files=[["a/b.dat", "h1", 1, "a/b.dat", "/x/b.dat"]])
-    with patched(RT, PIN_EVERY=0.05, lookup=lambda key: {}, in_use=lambda name: [],
+    with patched(RT, PIN_EVERY=0.05, lookup=lambda key: {}, in_use=lambda name: [], unwanted=lambda *a: False,
                  _stage=lambda *a: (time.sleep(0.4), done.set(), "k")[2]), \
             patched(RM, op=lambda name, what, data=None, **kw: pins.append(data["hashes"]) if what == "pin" else None,
                     store_op=lambda what, data, **kw: ex if what == "export" else None):

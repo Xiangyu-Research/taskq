@@ -1150,6 +1150,7 @@ check("--update-only: a running task with only a command change (out, done uncha
 
 # ---------------- next --log-tag (pueue-host's part log name is not the worker name), status --json, proto.claim_alive ----------------
 import proto  # noqa: E402
+import qstore  # noqa: E402
 TQL = os.path.join(T, "taskq_l")
 os.makedirs(TQL)
 open(os.path.join(TQL, "tasks.jsonl"), "w").close()
@@ -1408,8 +1409,9 @@ XR = os.path.join(T, "xroot")
 os.makedirs(os.path.join(XR, proto.ROOT["queue"]))
 open(os.path.join(XR, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
 HS = os.path.join(T, "hubstate")
-os.makedirs(os.path.join(HS, "taskq"))
-open(os.path.join(HS, "taskq", "tasks.jsonl"), "w").close()
+os.makedirs(HS)
+HDB = qstore.DbStore(os.path.join(HS, proto.DB))
+HDB.write_tasks([])
 base = {k: v for k, v in ENV.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_ROOT", "TASKQ_TASK")}
 base.update(TASKQ_FORMAT_ANY="1", TASKQ_DATA=DATA)
 
@@ -1423,7 +1425,7 @@ def keys_in(q):
     return {t["key"] for t in taskq.read_tasks(os.path.join(q, "tasks.jsonl"))}
 
 
-XQ, HQ = os.path.join(XR, proto.ROOT["queue"]), os.path.join(HS, "taskq")
+XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
 rc, out = tqe(in_task, "add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE")
 rcs = [tqe(in_task, *c)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
@@ -1435,9 +1437,10 @@ rc2, out2 = tqe(in_task, "status")
 rc3, _ = tqe(dict(TASKQ_ROOT=XR, TASKQ_MACHINE="site-slurm2"), "add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h2")))
 check("reads stay allowed there; the hub's own calls into an executor queue (TASKQ_ROOT, no TASKQ_TASK) still add", rc2 == 0 and rc3 == 0
       and keys_in(XQ) == {"x/h2"})
-rc4, out4 = tqe(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS), "add", "--nice", "0", "--recipe", "command", "key=x/h3", "cmd=true", "env=stats",
+rc4, out4 = tqe(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, TASKQ_DB=""), "add", "--nice", "0", "--recipe", "command", "key=x/h3", "cmd=true", "env=stats",
                 "out=x/x/h3", "done=DONE")
-check("a task's command calling taskq without TASKQ_ROOT (the project's hub() helper): adds to the hub queue", rc4 == 0 and keys_in(HQ) == {"x/h3"}
+check("a task's command calling taskq without TASKQ_ROOT (the project's hub() helper): adds to the hub queue", rc4 == 0
+      and {t["key"] for t in HDB.read_tasks()[0]} == {"x/h3"}
       and keys_in(XQ) == {"x/h2"})
 check("a local executor's calls drop TASKQ_TASK with the other hub-only variables", "TASKQ_TASK" in proto.HUB_ONLY_ENV)
 
@@ -1457,7 +1460,7 @@ check("inside a task's command on an executor: note, notify and notice set/clear
 rc5, out5 = tqm(dict(in_task, **dbe), "monitor/notice.py", "list")
 rc6, out6 = tqm(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, **dbe), "queue/events.py", "note", "x")
 check("notice list stays allowed there; note without TASKQ_ROOT (the project's hub() helper) goes to the hub's database",
-      rc5 == 0 and rc6 != 2 and "edits the hub" not in out6 and HS in out6)
+      rc5 == 0 and rc6 == 0 and out6 == "recorded")
 
 print("\nall passed" if ok else "\nfailed")
 sys.exit(0 if ok else 1)

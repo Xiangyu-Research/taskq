@@ -1,8 +1,7 @@
 """Where one task queue keeps its records (taskq.py reads and judges them the same way in both):
 
-  FileStore: a queue dir (proto.QUEUE): every executor, a queue named by TASKQ_DIR, and the hub before format 3.
-  DbStore:   the hub database's queue tables (db.py schema 5): the hub from format 3 on (self migrate step 3 copies the
-             queue dir in, then sets meta QUEUE_META; hub_db() picks it from then on).
+  FileStore: a queue dir (proto.QUEUE): every executor and a queue named by TASKQ_DIR.
+  DbStore:   the hub database's queue tables (db.py schema 5): the hub queue.
 
 Both keep the same records under the same names (proto.safe(key)): a record file there is a row here, its text the row's
 body, so a record reads the same whichever store holds it. The hub queue's master switch is the file ENABLED there and a
@@ -243,7 +242,7 @@ class DbStore:
         return f"{self.p} (queue tables)"
 
     def exists(self):
-        return True
+        return os.path.exists(self.p)
 
     # ---- tasks ----
     def read_tasks(self, path=None):
@@ -360,29 +359,16 @@ class DbStore:
         return sorted(r[0] for r in self.q("SELECT site FROM smoke"))
 
 
-QUEUE_META = "queue_store"  # meta row: "db" once the hub queue lives in the database (self migrate step 3)
-DB_FROM = 3                 # hub state stamped with this format or later keeps its queue in the database (a new hub from the start)
-
-
 def hub_db():
-    """The hub queue's DbStore when this process works on the hub queue (no TASKQ_DIR, no executor root) and the hub
-    database holds it (meta QUEUE_META, or the hub stamped DB_FROM or later); otherwise None (the queue dir). TASKQ_QSTORE=db
-    forces it (tests)."""
-    if os.environ.get("TASKQ_QSTORE") == "db":
-        return DbStore()
-    if os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT") or os.environ.get("TASKQ_QSTORE") == "files":
+    """The hub queue's DbStore when this process works on the hub queue (no TASKQ_DIR, no executor root, a core with the hub
+    database code: an executor's bundle has no db.py); otherwise None (the queue dir). TASKQ_QSTORE=db / files forces either (tests)."""
+    force = os.environ.get("TASKQ_QSTORE")
+    if force:
+        return DbStore() if force == "db" else None
+    if os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT"):
         return None
     try:
-        import db as D
-        c = D.connect(ro=True)
-    except Exception:  # noqa: BLE001  no hub database here (an executor's bundle has no db.py)
+        import db  # noqa: F401
+    except ImportError:
         return None
-    try:
-        on = c is not None and D.has(c, "task") and D.get_meta(c, QUEUE_META) == "db"
-    finally:
-        if c is not None:
-            c.close()
-    if not on:
-        import common as C
-        on = (C.format_on_disk() or 0) >= DB_FROM
-    return DbStore() if on else None
+    return DbStore()
