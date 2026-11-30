@@ -453,7 +453,7 @@ def in_hub(cmd, argv, kind, here, root):
         return None
     home = os.environ.get("TASKQ_HOME") or os.path.expanduser(proto.HOME_DIR)
     if os.path.realpath(CORE) != os.path.realpath(home):
-        raise ValueError(f"taskq {cmd} runs on the hub, and on this host the installed taskq runs it in the hub's container ({h['container']}); "
+        raise ValueError(f"runs on the hub, and on this host the installed taskq runs it in the hub's container ({h['container']}); "
                          f"this is the checkout {CORE}: run the installed taskq, or this checkout inside the container")
     env = {"TASKQ_BY": load("switches").by()}
     if "COLUMNS" in os.environ:
@@ -462,7 +462,7 @@ def in_hub(cmd, argv, kind, here, root):
     head = r.stdout.strip() if r and r.returncode == 0 else ""
     if head:
         if git("merge-base", "--is-ancestor", "HEAD", "origin/main", at=root).returncode:
-            raise ValueError(f"taskq {cmd} runs on the hub, in its clone of origin/main, and this checkout's commit {head[:12]} is not "
+            raise ValueError(f"runs on the hub, in its clone of origin/main, and this checkout's commit {head[:12]} is not "
                              "on origin/main: push it first")
         import project
         env["TASKQ_AT"] = f"{project.origin(root) or ''} {head}"
@@ -543,7 +543,7 @@ def main(argv):
         root = use_project(explicit)
         hub = in_hub(cmd, rest, kind, here, root)
     except ValueError as e:
-        say(str(e))
+        print(f"taskq {cmd}: {e}", file=sys.stderr)
         return USAGE
     if hub:
         os.execvp(hub[0], hub)
@@ -555,7 +555,7 @@ def main(argv):
         try:
             load("hubloop").reach(at, root)
         except RuntimeError as e:
-            say(f"taskq {cmd}: {e}")
+            print(f"taskq {cmd}: {e}", file=sys.stderr)
             return ERR
     try:
         rc = node.fn(rest, prog)
