@@ -17,63 +17,40 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 
 NETFS = ("nfs", "nfs4", "lustre", "beegfs", "cifs", "smb3", "smbfs", "gpfs", "fuse.sshfs", "9p", "ceph", "glusterfs")
-SCHEMA = [
-    # 1
-    """
-    CREATE TABLE log(id INTEGER PRIMARY KEY, t REAL NOT NULL, source TEXT NOT NULL, kind TEXT, level TEXT, key TEXT, site TEXT,
-                     msg TEXT NOT NULL, data TEXT, uid TEXT UNIQUE);
-    CREATE INDEX log_t ON log(t);
-    CREATE INDEX log_key ON log(key, t);
-    CREATE INDEX log_source ON log(source, t);
-    CREATE TABLE problem(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-    CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE ack(id TEXT PRIMARY KEY, t TEXT NOT NULL);
-    CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT);
-    CREATE TABLE hash(k TEXT PRIMARY KEY, sha TEXT NOT NULL);
-    CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, PRIMARY KEY(key, t));
-    CREATE INDEX progress_t ON progress(t);
-    """,
-    # 2: the sha256 cache moved to the store (site_ops.hashes)
-    """
-    DROP TABLE hash;
-    """,
-    # 3: keys whose done files are on the store (advance writes the whole set each round; taskq status reads it for tasks not in the queue)
-    """
-    CREATE TABLE stored(key TEXT PRIMARY KEY, t REAL NOT NULL);
-    """,
-    # 4: hub bookkeeping that lived in JSON files (hubstate.py; formerly relay/state.json, relay/linksets/,
-    # relay/status.json and tasks.json)
-    """
-    CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
-    CREATE TABLE record(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
-    CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
-    CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
-    CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
-    """,
-    # 5: the hub queue (qstore.DbStore): rows named like an executor queue dir's files (proto.safe(key)).
-    """
-    CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
-                      spec TEXT, added REAL);
-    CREATE TABLE claim(name TEXT PRIMARY KEY, info TEXT, t REAL NOT NULL);
-    CREATE TABLE mark(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL, PRIMARY KEY(kind, name));
-    CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
-    CREATE INDEX line_name ON line(kind, name);
-    CREATE TABLE smoke(site TEXT PRIMARY KEY, body TEXT NOT NULL);
-    CREATE TABLE switch(name TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, t REAL NOT NULL, until REAL, why TEXT, by TEXT,
-                        PRIMARY KEY(name, target));
-    """,
-    # 6: operations that take more than one round (queue/intents.py)
-    """
-    CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args TEXT NOT NULL, state TEXT NOT NULL, t REAL NOT NULL,
-                        deadline REAL, note TEXT, by TEXT);
-    CREATE INDEX intent_state ON intent(state);
-    """,
-    # 7: a notice can ask to be pushed (taskq notice set --push)
-    """
-    ALTER TABLE notice ADD COLUMN push INTEGER NOT NULL DEFAULT 0;
-    """,
-]
-VERSION = len(SCHEMA)
+SCHEMA = """
+CREATE TABLE log(id INTEGER PRIMARY KEY, t REAL NOT NULL, source TEXT NOT NULL, kind TEXT, level TEXT, key TEXT, site TEXT,
+                 msg TEXT NOT NULL, data TEXT, uid TEXT UNIQUE);
+CREATE INDEX log_t ON log(t);
+CREATE INDEX log_key ON log(key, t);
+CREATE INDEX log_source ON log(source, t);
+CREATE TABLE problem(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, PRIMARY KEY(key, t));
+CREATE INDEX progress_t ON progress(t);
+CREATE TABLE stored(key TEXT PRIMARY KEY, t REAL NOT NULL);
+CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE record(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
+CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
+CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
+                  spec TEXT, added REAL);
+CREATE TABLE claim(name TEXT PRIMARY KEY, info TEXT, t REAL NOT NULL);
+CREATE TABLE mark(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL, PRIMARY KEY(kind, name));
+CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
+CREATE INDEX line_name ON line(kind, name);
+CREATE TABLE switch(name TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, t REAL NOT NULL, until REAL, why TEXT, by TEXT,
+                    PRIMARY KEY(name, target));
+CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args TEXT NOT NULL, state TEXT NOT NULL, t REAL NOT NULL,
+                    deadline REAL, note TEXT, by TEXT);
+CREATE INDEX intent_state ON intent(state);
+"""
+VERSION = 8
+UPGRADE = (7, """
+DROP TABLE IF EXISTS smoke;
+DROP TABLE IF EXISTS ack;
+""")
 
 
 def path():
@@ -167,12 +144,21 @@ def connect(create=False, ro=False, p=None):
 
 
 def migrate(db, v):
+    """Fresh database -> SCHEMA; schema UPGRADE[0] -> UPGRADE[1]; any other older schema -> RuntimeError (nothing changed)."""
     with tx(db):
         cur = db.execute("PRAGMA user_version").fetchone()[0]
-        for i in range(cur, VERSION):
-            for stmt in SCHEMA[i].split(";"):
-                if stmt.strip():
-                    db.execute(stmt)
+        if cur == VERSION:
+            return
+        if cur == 0 and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+            script = SCHEMA
+        elif cur == UPGRADE[0]:
+            script = UPGRADE[1]
+        else:
+            raise RuntimeError(f"hub database at schema {cur}: this taskq brings only schema {UPGRADE[0]} to {VERSION} "
+                               "(run taskq self migrate of an older taskq first)")
+        for stmt in script.split(";"):
+            if stmt.strip():
+                db.execute(stmt)
         db.execute(f"PRAGMA user_version={VERSION}")
 
 

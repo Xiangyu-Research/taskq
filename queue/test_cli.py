@@ -407,15 +407,14 @@ class Project(unittest.TestCase):
         p = os.path.join(T, "olddb", "taskq.db")
         os.makedirs(os.path.dirname(p))
         c = sqlite3.connect(p, isolation_level=None)
-        for stmt in D.SCHEMA[:D.VERSION - 1]:
-            c.executescript(stmt)
-        c.execute(f"PRAGMA user_version={D.VERSION - 1}")
+        c.executescript(D.SCHEMA)
+        c.execute(f"PRAGMA user_version={D.UPGRADE[0]}")
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
         for args in (("events", "--json"), ("problems", "--json"), ("plan",)):
             r = taskq(*args, env=env)
-            self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
+            self.assertEqual(v(), D.UPGRADE[0], (args, r.stderr[-800:]))
         self.assertIn("uses a migrated copy", r.stderr)
         r = taskq("notice", "set", "older", "a notice", env=env)
         self.assertEqual(v(), D.VERSION, "a command that changes something migrates it: " + r.stderr[-800:])

@@ -79,7 +79,155 @@ def pending(v, where="the state here"):
 
 
 # ---------------- the steps (each format change adds one; MIN_FORMAT moves up once every place is past a step) ----------------
-STEPS = []
+# step 4: names of the state it removes, as the taskq that wrote them spelled them
+OLD_SMOKE = "_smoke/"
+OLD_SMOKE_DIR = "smoke"
+OLD_QUEUE_FILES = ("ENABLED", "gpu_pad_DISABLED")
+OLD_FAILURES = "failures"
+OLD_HUB_FILES = ("logs/advance.log", "logs/feed.log", "logs/health.log", "logs/ledger.log", "logs/refill.log", "logs/relay.log",
+                 "health/tick.lock", "last/advance.json", "gpu_pad/DISABLED", "ENABLED")
+OLD_META = ("queue_store", "tick_steps", "tick_took")
+OLD_META_PREFIX = "switches_pushed:"
+OLD_RELAY_ROWS = ("orphans_at", "held")
+OLD_INTENTS = ("now", "after")
+OLD_NOW_STOP = "(taskq now)"
+OLD_SKIP_FAILED = "failed on "
+
+
+def params4(p):
+    """Task params (or a spec) in format 3 -> 4: relay -> verify (relay "path" was the default: dropped); machines -> place on
+    tasks without a step (a step's place is read from the experiment table every pass)."""
+    q = dict(p)
+    if "relay" in q:
+        v = q.pop("relay")
+        if v != "path":
+            q["verify"] = v
+    if "machines" in q:
+        v = q.pop("machines")
+        if not q.get("step"):
+            q["place"] = v
+    if isinstance(q.get("params"), dict):
+        q["params"] = params4(q["params"])
+    return q
+
+
+def hub4(ctx, say, dry):
+    import db as D
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
+    import mtab as M
+    smoke, ssmoke = OLD_SMOKE, safe(OLD_SMOKE)
+    db = D.connect(ro=dry)
+    n = dict(smoke=0, params=0, skips=0, failures=0, meta=[], relay=[], intents=0, now_stops=0)
+    if db is not None:
+        def drop(table, col, val):
+            if not dry:
+                db.execute(f"DELETE FROM {table} WHERE {col}=?", (val,))
+
+        with D.tx(db) if not dry else contextlib.nullcontext():
+            for key, params, spec in db.execute("SELECT key, params, spec FROM task").fetchall():
+                if key.startswith(smoke):
+                    n["smoke"] += 1
+                    drop("task", "key", key)
+                    continue
+                p, s = json.loads(params), json.loads(spec) if spec else None
+                p2, s2 = params4(p), params4(s) if s else s
+                if (p2, s2) != (p, s):
+                    n["params"] += 1
+                    if not dry:
+                        db.execute("UPDATE task SET params=?, spec=? WHERE key=?", (json.dumps(p2, ensure_ascii=False),
+                                                                                     json.dumps(s2, ensure_ascii=False) if s2 else spec, key))
+            for table in ("claim", "mark", "line"):
+                for (name,) in db.execute(f"SELECT DISTINCT name FROM {table}").fetchall():
+                    if name.startswith(ssmoke):
+                        drop(table, "name", name)
+            for site, key, body in db.execute("SELECT site, key, body FROM placed").fetchall():
+                b = json.loads(body)
+                if key.startswith(smoke):
+                    if not dry:
+                        db.execute("DELETE FROM placed WHERE site=? AND key=?", (site, key))
+                elif isinstance(b.get("params"), dict) and params4(b["params"]) != b["params"] and not dry:
+                    db.execute("UPDATE placed SET body=? WHERE site=? AND key=?",
+                               (json.dumps(dict(b, params=params4(b["params"])), ensure_ascii=False), site, key))
+            for seq, body in db.execute("SELECT seq, body FROM record").fetchall():
+                if str(json.loads(body).get("key") or "").startswith(smoke):
+                    drop("record", "seq", seq)
+            for table in ("progress", "stored"):
+                for (key,) in db.execute(f"SELECT DISTINCT key FROM {table}").fetchall():
+                    if key.startswith(smoke):
+                        drop(table, "key", key)
+            for i, kind, body in db.execute("SELECT id, kind, body FROM line").fetchall():
+                if kind == OLD_FAILURES or kind == "skips" and (body.split("\t") + ["", "", ""])[2].startswith(OLD_SKIP_FAILED):
+                    n["failures" if kind == OLD_FAILURES else "skips"] += 1
+                    drop("line", "id", i)
+            for (k,) in db.execute("SELECT k FROM meta").fetchall():
+                if k in OLD_META or k.startswith(OLD_META_PREFIX):
+                    n["meta"].append(k)
+                    drop("meta", "k", k)
+            for (name,) in db.execute("SELECT name FROM relay").fetchall():
+                if name in OLD_RELAY_ROWS:
+                    n["relay"].append(name)
+                    drop("relay", "name", name)
+            for i, kind in db.execute("SELECT id, kind FROM intent").fetchall():
+                if kind in OLD_INTENTS:
+                    n["intents"] += 1
+                    drop("intent", "id", i)
+            for name, body in db.execute("SELECT name, body FROM mark WHERE kind='stopped'").fetchall():
+                if OLD_NOW_STOP in body:
+                    n["now_stops"] += 1
+                    if not dry:
+                        db.execute("DELETE FROM mark WHERE kind='stopped' AND name=?", (name,))
+        db.close()
+    home = ctx["home"]
+    files = [f for f in OLD_HUB_FILES if os.path.lexists(os.path.join(home, f))]
+    known = {proto.STAGE_LOCK.format(safe(m)) for m in M.MACHINES}
+    pre, post = proto.STAGE_LOCK.split("{}")
+    rd = os.path.join(home, "relay")
+    files += [os.path.join("relay", f) for f in sorted(os.listdir(rd) if os.path.isdir(rd) else [])
+              if f.startswith(pre) and f.endswith(post) and f not in known]
+    if not dry:
+        for f in files:
+            os.remove(os.path.join(home, f))
+        for d in {os.path.dirname(f) for f in files if os.path.dirname(f)}:
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.join(home, d))
+    say(f"hub queue: {n['smoke']} smoke task(s) removed with their claims, marks, placement records and job records; params of "
+        f"{n['params']} task(s) rewritten (relay -> verify, machines -> place)")
+    say(f"hub queue: {n['skips']} skip line(s) '{OLD_SKIP_FAILED}...' and {n['failures']} failure line(s) removed (failures are "
+        f"recorded once per task now); {n['intents']} now/after intent(s), {n['now_stops']} stop(s) made by taskq now removed")
+    say(f"hub database: meta rows removed: {', '.join(n['meta']) or 'none'}; relay rows removed: {', '.join(n['relay']) or 'none'}")
+    say(f"hub state dir: files removed: {', '.join(files) or 'none'}")
+
+
+def root4(ctx, say, dry):
+    Q = ctx["queue"]
+    if not Q:
+        return
+    import taskq
+    tasks = taskq.read_tasks()
+    smoke = {t["key"] for t in tasks if t["key"].startswith(OLD_SMOKE)}
+    run = sorted(k for k in smoke if safe(k) in ctx["busy"])
+    if run:
+        raise Stop(f"smoke task(s) running here: {', '.join(run)}; wait for them to end (or taskq stop them), then run again")
+    ssmoke = safe(OLD_SMOKE)
+    per_key = []
+    for kind in ("claims", "skips", "inputs", "released", "failtail", "stopped"):
+        d = os.path.join(Q, proto.QUEUE[kind])
+        per_key += [os.path.join(d, f) for f in (os.listdir(d) if os.path.isdir(d) else []) if f.startswith(ssmoke)]
+    files = [os.path.join(Q, f) for f in OLD_QUEUE_FILES if os.path.lexists(os.path.join(Q, f))]
+    dirs = [d for d in (os.path.join(Q, OLD_FAILURES), os.path.join(ctx["data"][0], OLD_SMOKE_DIR)) if os.path.isdir(d)]
+    if not dry:
+        if smoke:
+            taskq.write_tasks([t for t in tasks if t["key"] not in smoke])
+        for p in per_key + dirs:
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+        for p in files:
+            os.remove(p)
+    say(f"{len(smoke)} smoke task(s) removed ({len(per_key)} records); removed: "
+        + (", ".join(os.path.relpath(p, ctx["root"]) for p in files + dirs) or "no old switch files or dirs"))
+
+
+STEPS = [Step(4, "release 2: smoke tasks, executor switch files, per-machine failure records, retired logs and locks removed; "
+                 "task params relay -> verify, machines -> place", hub=hub4, root=root4)]
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
 
 
@@ -302,6 +450,10 @@ def main(argv):
         if db_v is not None and db_v > D.VERSION:
             problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
             say(problems[-1])
+        elif db_v and db_v not in (D.UPGRADE[0], D.VERSION):
+            problems.append(f"hub database {dbp}: schema {db_v}, this taskq brings only schema {D.UPGRADE[0]} to {D.VERSION} "
+                            "(run self migrate of an older taskq first)")
+            say(problems[-1])
         else:
             db_todo = db_v is None or db_v < D.VERSION
             say(f"hub database {dbp}: " + ("none yet" if db_v is None else f"schema {db_v}")
@@ -368,7 +520,7 @@ def main(argv):
     except Stop as e:
         print(f"taskq self migrate: {e}", file=sys.stderr)
         return 1
-    say(f"migration complete, every place in format {proto.FORMAT} ({time.strftime('%F %T')}); start the clock again (taskq site setup)")
+    say(f"migration complete, every place in format {proto.FORMAT} ({time.strftime('%F %T')}); start taskq hub run again")
     return 0
 
 

@@ -223,9 +223,8 @@ db.execute(f"PRAGMA user_version={D.VERSION}")
 OLD = os.path.join(T, "old", "taskq.db")
 os.makedirs(os.path.dirname(OLD))
 c = sqlite3.connect(OLD, isolation_level=None)
-for stmt in D.SCHEMA[:D.VERSION - 1]:
-    c.executescript(stmt)
-c.execute(f"PRAGMA user_version={D.VERSION - 1}")
+c.executescript(D.SCHEMA)
+c.execute(f"PRAGMA user_version={D.UPGRADE[0]}")
 c.execute("""INSERT INTO meta VALUES ('x', '"kept"')""")
 c.close()
 live_db = os.environ["TASKQ_DB"]
@@ -235,7 +234,7 @@ copy = cp.execute("PRAGMA database_list").fetchone()[2]
 old_v = lambda: sqlite3.connect(OLD).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
 ok("TASKQ_DRY, older database: a migrated copy with its rows; the database itself stays at its version",
    copy != OLD and cp.execute("PRAGMA user_version").fetchone()[0] == D.VERSION and D.get_meta(cp, "x") == "kept"
-   and old_v() == D.VERSION - 1)
+   and old_v() == D.UPGRADE[0])
 with D.tx(cp):
     D.set_meta(cp, "x", "changed")
 ok("TASKQ_DRY: later opens in this process (by the old path too, read-only too) and child processes get the same copy; writes stay in it",
@@ -247,7 +246,21 @@ os.environ.pop("TASKQ_DRY")
 os.environ["TASKQ_DB"] = OLD
 D._DRY.clear()
 D.connect(create=True).close()
-ok("without TASKQ_DRY: migrated in place (a real round)", old_v() == D.VERSION)
+ok("without TASKQ_DRY: migrated in place (a real pass)", old_v() == D.VERSION)
+ANCIENT = os.path.join(T, "ancient", "taskq.db")
+os.makedirs(os.path.dirname(ANCIENT))
+c = sqlite3.connect(ANCIENT, isolation_level=None)
+c.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+c.execute(f"PRAGMA user_version={D.UPGRADE[0] - 1}")
+c.close()
+os.environ["TASKQ_DB"] = ANCIENT
+try:
+    D.connect(create=True)
+    said = ""
+except RuntimeError as e:
+    said = str(e)
+ok("a schema older than UPGRADE's: refused with what to do, left as it is",
+   "older taskq" in said and sqlite3.connect(ANCIENT).execute("PRAGMA user_version").fetchone()[0] == D.UPGRADE[0] - 1)
 os.environ["TASKQ_DB"] = live_db
 
 print("all passed" if not fails else f"{fails} failed")
