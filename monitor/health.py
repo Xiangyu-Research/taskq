@@ -40,6 +40,8 @@ try:  # everything that reads the config dir, the experiment table or plugins: w
     import taskq  # noqa: E402  queue/taskq.py: hub queue (on the hub)
     import plain as PL  # noqa: E402  monitor/plain.py: push text in plain words
     import common as C  # noqa: E402  queue/common.py
+    import jobs as JB  # noqa: E402  queue/jobs.py
+    import executors as EX  # noqa: E402  sites/executors.py
 except Exception as _e:
     if __name__ != "__main__":
         raise
@@ -77,11 +79,6 @@ def load_failed(e, dry=False):
            f"steps are stopped.\n{type(e).__name__}: {e}", "load_error", dry)
 
 
-def stopped(t):
-    """Stopped by hand (pueue kill, or SIGTERM giving exit code 143): only logged, not pushed."""
-    return t.get("result") == "Killed" or t.get("code") == 143
-
-
 GPU_PROBE = r"""timeout 20 nvidia-smi --query-gpu=index,uuid,utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU|/'
 timeout 20 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS=, read u p m; do
   echo "APP|$u|$p|$m|$(ps -o args= -p $p 2>/dev/null | cut -c1-400)"; done"""
@@ -104,6 +101,15 @@ def probe_ok(rc, out):
     return rc == 0 and "BOOT|" in out
 
 
+def jobs_of(probe):
+    """The JOBS| line of a probe (the machine's worker jobs as queue/jobs.py dicts) → list, or None when it is not readable."""
+    try:
+        js = json.loads(probe.pop("JOBS", ""))
+    except ValueError:
+        return None
+    return js if isinstance(js, list) else None
+
+
 def own_state(m, *parts):
     """A path in machine m's own state dir as m sees it (cfg.machine_state over there: its root's state/, else the state
     dir), shell-quoted with a leading ~ left for m to expand."""
@@ -111,11 +117,11 @@ def own_state(m, *parts):
     return R.q("/".join([base, *parts]))
 
 
-def probe_script(m, observe=False):
-    """What to check on a machine with a pueue group (per machine-table fields), one "item|value" per line. observe: also its GPUs
-    and its GPU usage log (observations: a progress pass and taskq overview read them, a scheduling pass does not)."""
-    boot = own_state(m, proto.LOGS, proto.BOOT_LOG + ".log")
-    lines = [f'echo "BOOT|$(uptime -s)|$(tail -1 {boot} 2>/dev/null)"'] + ([GPU_PROBE] if observe else [])
+def probe_script(m, observe=False, jobs=None):
+    """What to check on a probed machine (mtab.probed; per machine-table fields), one "item|value" per line. observe: also its
+    GPUs and its GPU usage log (observations: a progress pass and taskq overview read them, a scheduling pass does not); jobs:
+    the command that lists its worker jobs as JSON (a resident executor)."""
+    lines = ['echo "BOOT|$(uptime -s)"'] + ([GPU_PROBE] if observe else []) + ([f'echo "JOBS|$({jobs} 2>/dev/null)"'] if jobs else [])
     if m["disk"]:
         lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
     if m["gpu_log"] and observe:
@@ -147,21 +153,16 @@ def runs_here(name):
 # ---------------- collect ----------------
 def gather(remote=True, observe=False):
     """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
-    (probe_script)."""
+    (probe_script). s["jobs"]: the hub's jobs (read here) and each probed resident executor's worker jobs (None: unreadable)."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
-    hosts = M.pueue_hosts()
+    hosts = M.probed()
     here = [n for n in hosts if (remote or runs_here(n)) and not M.paused(n)]
     for n in hosts:
         if M.paused(n):
             s["ok"][n], s["why"][n] = False, f"paused: {M.paused(n)}"
-    if here:  # qs without machine names asks all: only ask this pass's machines
-        rc, out = sh([os.path.join(CORE, "queue", "qs"), "--json"] + here, timeout=180)
-        s["pueue"] = json.loads(out) if rc == 0 else {n: {"error": out} for n in here}
-    else:
-        s["pueue"] = {}
-    s["records"] = C.sync_records(s["pueue"], C.load_records())  # task records (queue/common.py), written back in main()
-    # the hub queue is on the hub: collecting job status needs the queued tasks
     hub = M.hub()
+    s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
+    # the hub queue is on the hub: collecting job status needs the queued tasks
     try:
         s["taskq"][hub] = taskq.local_status()
     except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this pass (relay still swaps the bundle)
@@ -169,11 +170,16 @@ def gather(remote=True, observe=False):
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
     for name in here:
         m = M.machine(name)
-        rc, out = run_on(name, probe_script(m, observe))
+        res = M.resident(name)
+        rc, out = run_on(name, probe_script(m, observe, EX.of(name).jobs_cmd(name, "list", "--json") if res else None))
         ok = probe_ok(rc, out)
+        if res:
+            s["jobs"][name] = None
         if ok:
             lines = out.splitlines()
             s["probe"][name] = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
+            if res:
+                s["jobs"][name] = jobs_of(s["probe"][name])
             s["gpus"][name] = gpus_of(lines)
             if "GPULOG" in s["probe"][name]:
                 s.setdefault("gpulog", {})[name] = dict(last=s["probe"][name]["GPULOG"], at=int(s["now"].timestamp()))
@@ -227,22 +233,6 @@ def server_down():
             "other": f"{bind} is taken by a process that is not this account's file server"}[who]
 
 
-def pueue_seen(s, dry=False):
-    """Machines where pueued answered this pass: record time and running groups (proto.PUEUE_SEEN). -> records (including older ones)."""
-    p = os.path.join(HDIR, proto.PUEUE_SEEN)
-    try:
-        seen = json.load(open(p))
-    except (OSError, ValueError):
-        seen = {}
-    t = int(s["now"].timestamp())
-    for name, d in (s.get("pueue") or {}).items():
-        if isinstance(d, dict) and "error" not in d:
-            seen[name] = dict(t=t, running=sorted(g for g, st in (d.get("groups") or {}).items() if st == "Running"))
-    if not dry:
-        C.write_json(p, seen)
-    return seen
-
-
 def revive_agents(s, dry=False):
     """Agents that stopped calling (revive in .taskq.toml's [auto]): start them again the way taskq site agent start does (real ssh),
     only when that ssh can be opened safely (agent_box.no_bootstrap). Agents that never called (not installed) are left alone.
@@ -277,46 +267,6 @@ def revive_agents(s, dry=False):
             EV.add("health", events[-1], kind="revive", site=name)
         else:
             still[name] = f"starting it again over ssh failed (exit {rc})" if rc else "started again over ssh but it has not called within 60s"
-    return events, still
-
-
-def revive(s, seen, dry=False):
-    """pueued not responding and the machine reachable (revive in .taskq.toml's [auto]): run on_boot.sh --since (last time it was seen)
-    --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
-    uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo). The hub's own daemon is left to taskq
-    hub run, which starts it again.
-    -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this pass."""
-    if not cfg.auto("revive"):
-        return [], {}
-    events, still = [], {}
-    for name in M.pueue_hosts():
-        d = (s.get("pueue") or {}).get(name)
-        if name == M.hub() or M.paused(name) or not s["ok"].get(name) or not (isinstance(d, dict) and "error" in d):
-            continue
-        m, last, core = M.machine(name), seen.get(name) or {}, M.core(name)
-        if core is None:
-            still[name] = "cannot tell where the scheduling code on that machine is (machine table has neither root nor repo), cannot recover automatically"
-            continue
-        since = int(last["t"]) - 60 if last.get("t") else int(s["now"].timestamp())  # no record: just start it, put no task back
-        args = ["--since", str(since)] + (["--resume", ",".join(last["running"])] if last.get("running") else [])
-        script = " ".join([f"TASKQ_MACHINE={name}", "bash", core + "/queue/on_boot.sh"] + args
-                          + (["--gpu-log"] if m.get("gpu_log") else []))
-        if dry:
-            events.append(f"{L(name)} pueued is not responding: it will be recovered automatically ({script})")
-            continue
-        rc, out = run_on(name, script, timeout=180)
-        rc2, out2 = sh([os.path.join(CORE, "queue", "qs"), "--json", name], timeout=90)
-        try:
-            back = rc2 == 0 and "error" not in json.loads(out2).get(name, {"error": 1})
-        except ValueError:
-            back = False
-        tail = " ".join(ln.split(" ", 2)[-1] for ln in out.strip().splitlines()[-3:])
-        if back:
-            events.append(f"{L(name)} pueued was not responding; recovered automatically: {tail or 'started pueued'}")
-            import events as EV
-            EV.add("health", events[-1], kind="revive", site=name)
-        else:
-            still[name] = f"automatic recovery failed (exit {rc}): {(out or out2).strip()[-200:]}"
     return events, still
 
 
@@ -379,40 +329,6 @@ def check(s):
         off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
                "its queue switch in the hub database is off")
         add(alert_id("tqoff", hub), f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
-    # --- pueue ---
-    for name in M.pueue_hosts():
-        if not s["ok"].get(name):
-            continue
-        d = s["pueue"].get(name) or {"error": "no result"}
-        if "error" in d:
-            hub = name == M.hub()
-            add(alert_id("pueued", name), f"pueue on {L(name)} is not responding: {d['error'][:120]}"
-                + (" (taskq hub run starts it again; check taskq hub run --check on the hub)" if hub else ""), after=5 if hub else 0)
-            continue
-        own = set(M.groups(name))  # groups the machine table gives this machine; others belong to someone else's work on a shared pueue
-        d = dict(d, tasks=[t for t in d["tasks"] if t["group"] in own])
-        ident = {t["id"]: C.identify(name, t, s.get("records") or []) for t in d["tasks"]}
-        newer = {}
-        for i, r in ident.items():
-            if r:
-                newer[r["step"], r["key"]] = max(i, newer.get((r["step"], r["key"]), i))
-        for t in d["tasks"]:
-            r = ident[t["id"]]
-            tname = t["label"] or f"#{t['id']}"
-            st = t["status"]
-            step = (r or {}).get("step") or tname.split(":", 1)[0]
-            if st in proto.PUEUE_LIVE or st == "Success" or step in proto.RELAY_OWNED:
-                continue
-            if stopped(t) and tname.startswith(proto.WORKER_LABEL):  # worker stopped at hours end or to yield a card; worker errors are reported by relay as site:<machine>:worker
-                continue
-            end = C.local_time(t["end"])
-            if end and now - end > timedelta(hours=24):
-                continue
-            if r and newer[r["step"], r["key"]] > t["id"]:  # the same step and key queued again later (re-queued after a failure): only the newest counts
-                continue
-            add(alert_id("pueue", name, t["id"], str(t["end"])), f"{L(name)} task {t['id']} {tname} {st}",
-                level="info" if stopped(t) else "normal", kind="event", data=dict(label=tname, status=st, step=step))
-
     # --- disk, GPU log, reboot ---
     for name, pr in s["probe"].items():
         m = M.machine(name)
@@ -429,14 +345,20 @@ def check(s):
                 age = None
             if age is None or age > timedelta(minutes=10):
                 add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {g['last'] or 'none'})")
-        boot, _, line = pr.get("BOOT", "").partition("|")
+        boot = pr.get("BOOT", "").strip()
         try:
             t = datetime.strptime(boot, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             continue
         if now - t < timedelta(hours=24):
-            add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}: {line[20:] or 'no boot record (on_boot.sh did not run?)'}",
-                kind="event", data=dict(time=boot))
+            add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (
+                "; its workers start again when there is work for them" if M.resident(name) else ""), kind="event", data=dict(time=boot))
+    sweep = [j for j in s.get("jobs", {}).get(hub) or [] if j["name"] == f"relay_sweep:{M.store()}"]
+    if sweep and sweep[-1]["state"] in ("failed", "stopped"):
+        j = sweep[-1]
+        add(alert_id("health", "sweep", M.store()), f"The store's orphan sweep failed ({L(hub)} job {j['id']}, "
+            f"{'stopped by hand' if j['state'] == 'stopped' else 'exit ' + str(j['rc'])}); its output: taskq jobs log {j['id']}."
+            " The daily upkeep runs it again", data=dict(job=j["id"], rc=j["rc"]))
     for name, v in (s.get("notices") or {}).items():
         add(alert_id("notice", name), v["text"], data=dict(name=name, push=True) if v["push"] else dict(name=name))
     for pid, text in (s.get("loop_alerts") or {}).items():
@@ -668,8 +590,8 @@ def loop_alerts():
 
 
 def housekeep(db):
-    """The daily upkeep pass: compact the hub database, prune old bundles on the hub, queue the store's orphan sweep as a hub IO
-    job (taskq internal sweep; a pass never waits for it) -> messages."""
+    """The daily upkeep pass: compact the hub database, prune old bundles on the hub, start the store's orphan sweep as a hub job
+    (taskq internal sweep; a pass never waits for it; a failed one is reported by check) -> messages."""
     import events
     import relay
     import refill
@@ -686,14 +608,14 @@ def housekeep(db):
     except Exception as e:  # noqa: BLE001
         out.append(f"failed to clean up old bundles on the hub: {e}")
     if M.store() in M.executors():
-        lab = relay.label("relay_sweep", M.store())
         cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} sweep"
         try:
-            tid = refill.add(M.hub(), lab, "relay_sweep", M.store(), f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd),
-                             to=M.store(), group=proto.IO_GROUP)
-            out.append(f"queued the store's orphan sweep ({M.hub()} task {tid})")
+            jid = refill.add("relay_sweep", M.store(), cmd, M.store(), "the store's orphan sweep")
+            out.append(f"started the store's orphan sweep ({M.hub()} job {jid})")
+        except JB.Busy:
+            out.append("the store's orphan sweep is still running")
         except Exception as e:  # noqa: BLE001
-            out.append(f"could not queue the store's orphan sweep: {e}")
+            out.append(f"could not start the store's orphan sweep: {e}")
     events.lines("health", out, db=db)
     return out
 
@@ -756,30 +678,15 @@ def one_pass(a):
     s["gpulog"] = NT.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
     s["loop_alerts"] = loop_alerts()
     if not a.dry_run:
-        s["records"] = C.update_records(lambda recs: C.sync_records(s["pueue"], recs))
         s["front_err"] = web_front()
     lap("gather")
     P = check(s)
     try:
-        revived, still = revive(s, pueue_seen(s, dry=a.dry_run), dry=a.dry_run)
+        revived, still_a = revive_agents(s, dry=a.dry_run)
     except Exception as e:  # noqa: BLE001
-        revived, still = [], {}
-        P[alert_id("revive", "error")] = problem(f"automatic pueued recovery failed: {type(e).__name__}: {e}"[:300])
-    for line in revived:
-        name = next((n for n in M.pueue_hosts() if line.startswith(L(n) + " ")), None)
-        if name and "recovered automatically" in line:
-            P.pop(alert_id("pueued", name), None)
-    for name, why in still.items():
-        pid = alert_id("pueued", name)
-        if pid in P:
-            P[pid] = dict(P[pid], msg=f"{P[pid]['msg']}; {why}")
-    try:
-        back, still_a = revive_agents(s, dry=a.dry_run)
-    except Exception as e:  # noqa: BLE001
-        back, still_a = [], {}
+        revived, still_a = [], {}
         P[alert_id("revive", "error")] = problem(f"automatic agent restart failed: {type(e).__name__}: {e}"[:300])
-    revived = list(revived) + back
-    for line in back:
+    for line in revived:
         name = next((n for n in (s.get("agents") or {}) if line.startswith(L(n) + " ")), None)
         if name and "started again automatically" in line:
             P.pop(alert_id("agent", name), None)
