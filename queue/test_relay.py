@@ -1080,7 +1080,7 @@ def test_e2e():
         os.remove(os.path.join(T, "srun_args"))
     assert RM.op(NAME, "missing", ["ab" * 32], job="-p cpu -t 10") == ["ab" * 32]
     sa = open(os.path.join(T, "srun_args")).read()
-    assert f"-I{RM.JOB_WAIT} -p cpu -t 10 -J " in sa and " bash -c " in sa, sa
+    assert f"-I{RM.proto.JOB_WAIT} -p cpu -t 10 -J " in sa and " bash -c " in sa, sa
     open(os.path.join(T, "no_slot"), "w").close()
     try:
         RM.op(NAME, "missing", [], job="-p cpu")

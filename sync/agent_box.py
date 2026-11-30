@@ -26,13 +26,13 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import agent as A  # noqa: E402
+import proto as P  # noqa: E402
 
 STALE = float(os.environ.get("TASKQ_AGENT_STALE", 120))  # agent heartbeat older than this: unreachable
 GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older than this: it gave up (killed), stop the command
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
-DOWN = 30 * 60  # health check: agent not seen for this long -> agent:<machine> problem
-SKEW = 300  # request timestamps further off are refused
 NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ID_RE = re.compile(r"[0-9a-f]{24}")
 CODE = os.environ.get("TASKQ_AGENT_CODE") or os.path.join(HERE, "agent.py")  # the variable: tests only
@@ -118,7 +118,7 @@ class Box:
             if nonce in self.nonces:
                 return False
             if len(self.nonces) > 10000 or not hasattr(self, "pruned") or now - self.pruned > 60:
-                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * SKEW}
+                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * P.DEVICE_SKEW}
                 self.pruned = now
             self.nonces[nonce] = now
             return True
@@ -137,7 +137,7 @@ class Box:
         key = read_key(self.d, m)
         ts, nonce, sig = (h.headers.get(x, "") for x in ("X-Agent-Ts", "X-Agent-Nonce", "X-Agent-Sig"))
         now = time.time()
-        if not key or not ts.isdigit() or abs(now - int(ts)) > SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
+        if not key or not ts.isdigit() or abs(now - int(ts)) > P.DEVICE_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
                 not A.hmac.compare_digest(sig, A.sign(key, "req", m, ts, nonce, method, h.path, A.sha256(body))) or \
                 not self.fresh_nonce(nonce, now):
             return send(h, 403)

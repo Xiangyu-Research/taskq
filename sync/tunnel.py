@@ -36,7 +36,6 @@ CORE = os.path.dirname(HERE)  # scheduler code root
 CHUNK = int(os.environ.get("TUNNEL_CHUNK", 90 * 2 ** 20))
 NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
 MIN_JOB = float(os.environ.get("TUNNEL_MIN_JOB", 1e9))
-JOB_WAIT = 600
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
@@ -54,7 +53,7 @@ STAGE_RE = re.compile(r"\.tunnel_stage_[0-9a-f]{12}$")
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 9  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (sync/devices.py), stays up while a device has a key; 6: actions (POST) for devices of scope operate; 7: busy and slow answers are 503, which Cloudflare passes on signed (it replaces 502 and 504); 8: runs (any hub command for a signed-in device, sync/runs.py), stays up while one runs; 9: a document slow to make is answered with the one kept from before, with its Age
+SERVER_VERSION = 10  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (sync/devices.py), stays up while a device has a key; 6: actions (POST) for devices of scope operate (gone in 10); 7: busy and slow answers are 503, which Cloudflare passes on signed (it replaces 502 and 504); 8: runs (any hub command for a signed-in device, sync/runs.py), stays up while one runs; 9: a document slow to make is answered with the one kept from before, with its Age; 10: no actions, hub API 2
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -697,7 +696,7 @@ def run_remote(host, mode, plan, serve, total, site=None):
         t = max(30, int(total / 5e6 / 60) + 10)
         sys.path.insert(0, os.path.join(CORE, "sites"))
         import slurm  # random job name each time
-        run.append(f"srun -I{JOB_WAIT} {job} -t {t} -J {slurm.jobname(m.get('job_names'))} {pyx} {script} {mode} plan.json >> log 2>&1")
+        run.append(f"srun -I{proto.JOB_WAIT} {job} -t {t} -J {slurm.jobname(m.get('job_names'))} {pyx} {script} {mode} plan.json >> log 2>&1")
     run.append(f"grep -q '^complete' log 2> /dev/null || {pyx} {script} {mode} plan.json >> log 2>&1")
     run.append("touch done")
     ssh(host, f"cat > {wd}/run.sh", input="\n".join(run) + "\n")

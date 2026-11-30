@@ -22,8 +22,6 @@ import common as C  # noqa: E402
 import remote as R  # noqa: E402
 import slurm as SL  # noqa: E402
 
-JOB_WAIT = 600  # max wait to get scheduled when running in a CPU job (machines.py transfer_job)
-
 
 class NoSlot(RuntimeError):
     """The CPU job could not be scheduled this time."""
@@ -252,8 +250,8 @@ def op(name, what, data=None, timeout=600, job=None, say=None, script="site_ops.
     guard += f" || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard, bundle)} {py(name)} {sh} {what}"
     if job:
-        cmd = f"srun -I{JOB_WAIT} {job} -J {SL.jobname(m.get('job_names'))} bash -c {shlex.quote(cmd)}"
-        timeout += JOB_WAIT
+        cmd = f"srun -I{proto.JOB_WAIT} {job} -J {SL.jobname(m.get('job_names'))} bash -c {shlex.quote(cmd)}"
+        timeout += proto.JOB_WAIT
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:
