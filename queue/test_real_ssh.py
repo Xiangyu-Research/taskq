@@ -97,13 +97,13 @@ ok(f"common.run: the remote timeout ends a stuck command over there ({int(took)}
 # ---------------- health.run_on ----------------
 import health as H  # noqa: E402
 
-_pm = next(n for n, m in H.M.MACHINES.items() if m.get("scheduler") == "pueue")
+_pm = next(n for n, m in H.M.MACHINES.items() if m.get("scheduler") == "resident")
 H.M.MACHINES[_pm] = dict(H.M.MACHINES[_pm], ssh=HOST, agent=False)  # reached over the real ssh (mtab.via)
 rc, out = H.run_on(_pm, 'a=$(echo "hi there")\necho "A|$a"\necho "B|$((6*7))"\n', timeout=60)
 ok("health.run_on: a script on stdin through bash -s", rc == 0 and out == "A|hi there\nB|42\n")
 
 # ---------------- relay_remote: a hand-built bundle under a temp root, reached over ssh ----------------
-NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "pueue")
+NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "resident")
 ROOT = os.path.join(T, "root dir")  # a space in the root: quoting in prefix() and site_argv()
 conda = fixture.store_bundle(ROOT)
 real_conf = RM.conf

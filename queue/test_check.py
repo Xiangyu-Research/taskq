@@ -80,19 +80,19 @@ edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30
 edit("machines.py", "quick_tunnel=True, ready=2,", "quick_tunnel=True, ready=-1,")
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos=("normal", "08:00:00", 2)', 'qos=("normal", 2)')
-edit("machines.py", 'manual_groups={"gpu"', 'ready=1, manual_groups={"gpu"')
-edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", group="gpu",')
-edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="pueue", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
+edit("machines.py", 'disk=("/data/others/DEMO_DATA", 100, None),', 'disk=("/data/others/DEMO_DATA", 100, None), ready=1,')
+edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", partition="gpu",')
+edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
-     '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="pueue", workers=[dict(gpu="0")]),\n'
-     '    "loc4": dict(label="L4", hostname=r"x4", scheduler="pueue", root="/tmp/loc4", workers=[dict(gpu="0")]),\n'
+     '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="resident", workers=[dict(gpu="0")]),\n'
+     '    "loc4": dict(label="L4", hostname=r"x4", scheduler="resident", root="/tmp/loc4", workers=[dict(gpu="0")]),\n'
      '    "loc5": dict(label="L5", hostname=r"x5", ssh="loc2"),\n}\n')
 edit("specs/alt.yml", "pip: []", 'pip: ["pkg{bogus}"]')
 edit("specs/alt2.check.py", "import sys", "def (")
 rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir, "TASKQ_PROJECT": pdir})
 ok("broken config: exit 1", rc == 1)
 ok("unknown field: names the machine and field, suggests taskq machines fields",
-   "MACHINES['site-slurm']: unknown field group" in err
+   "MACHINES['site-slurm']: unknown field partition" in err
    and "workers[0] of MACHINES['site-res']: unknown field slot" in err and "taskq machines fields" in err)
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
@@ -157,7 +157,7 @@ rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 
 ok("hub and store separate, no local executor, no locked env: hub needs no root or transfer", rc == 0 and "ERROR [" not in err)
 rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, ""), ST,
                        ('envs={"base": ("conda", "w0"),', 'envs={"sp": "spec", "base": ("conda", "w0"),'),
-                       ('\n}\n', '\n    "loc": dict(label="L", hostname=r"xl", scheduler="pueue", root="/tmp/locx", workers=[dict(gpu="0")]),\n}\n'))
+                       ('\n}\n', '\n    "loc": dict(label="L", hostname=r"xl", scheduler="resident", root="/tmp/locx", workers=[dict(gpu="0")]),\n}\n'))
 ok("an executor with ssh=None and the store on another machine: the store must also be here", "loc share the hub's machine (ssh is None); store (st) on another machine" in err)
 ok("an executor with a locked env: hub needs root, and transfer when sent over a tunnel",
    "hub (hub) needs root: site-res use locked envs" in err and "hub (hub) needs transfer: site-res" in err)
@@ -198,7 +198,7 @@ ok(f"ready 0: fine ({err[-300:]})", rc == 0 and "ERROR [" not in err)
 # the store's data dir and an executor's data dir (<root>/data) on the same machine must not overlap either way: a worker's done
 # markers would make results count as already on the store, and the hub would delete the executor's copy (the only one)
 OVER = "data dir {} and the store's data dir {} overlap"
-EXEC = ('roles=("hub", "store"), repo="~/auto/demo",', 'roles=("hub", "store"), repo="~/auto/demo", scheduler="pueue", workers=[dict(cpus=2)],')
+EXEC = ('roles=("hub", "store"), repo="~/auto/demo",', 'roles=("hub", "store"), repo="~/auto/demo", scheduler="resident", workers=[dict(cpus=2)],')
 dd = os.path.realpath(fixture.tmpdir())
 
 
@@ -223,7 +223,7 @@ rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/st2"
 ok_err("the executor's data dir is a link to the store's data dir: found after resolving links, reported",
        rc == 1 and OVER.format(f"{dd}/st2", f"{dd}/st2") in err, err)
 rc, err = machines_err(('data="/data/others/DEMO_DATA"', f'data="{dd}/loc/data"'),
-                       ('\n}\n', f'\n    "loc": dict(label="L", hostname=r"xl", agent=True, scheduler="pueue", root="{dd}/loc", workers=[dict(gpu="0")]),\n}}\n'))
+                       ('\n}\n', f'\n    "loc": dict(label="L", hostname=r"xl", agent=True, scheduler="resident", root="{dd}/loc", workers=[dict(gpu="0")]),\n}}\n'))
 ok_err("another executor on the store's machine (both ssh=None) whose data dir is the store's: reported",
        rc == 1 and "MACHINES['loc']: its " + OVER.format(f"{dd}/loc/data", f"{dd}/loc/data") in err, err)
 
