@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test tasklog.py (taskq log): a few part logs, the event log (test database) and task records in a fake data dir.
+"""Test tasklog.py (taskq log): a few part logs, the event log (test database) and hub jobs in a fake data dir.
 
     python3 queue/test_tasklog.py
 """
@@ -15,6 +15,7 @@ import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir()
 os.environ.pop("TASKQ_DATA", None)
+os.environ["TASKQ_STATE"] = os.path.join(T, "state")
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import tasklog as L  # noqa: E402
@@ -66,17 +67,22 @@ write(f"{proto.safe('demo/b/0')}__2003_part1.log", head(2003, 1, key="demo/b/0")
 
 import db as DB  # noqa: E402
 import events as EV  # noqa: E402
-import common as C  # noqa: E402
+import cfg  # noqa: E402
+import jobs  # noqa: E402
 DB.connect(create=True).close()
 _t = lambda *x: time.mktime(x + (0, 0, -1))  # noqa: E731
-EV.add("relay", f"site-res claimed {KEY} (gpu1 group)", t=_t(2026, 11, 1, 9, 0, 0))  # rows without a key match on text
+EV.add("relay", f"site-res claimed {KEY} for gpu1", t=_t(2026, 11, 1, 9, 0, 0))  # rows without a key match on text
 EV.add("relay", f"site-res claimed {KEY}0 (not counted)", t=_t(2026, 11, 1, 9, 0, 1))
 EV.add("relay", f"site-res claimed {KEY}/x (not counted)", t=_t(2026, 11, 1, 9, 0, 2))
 EV.add("advance", f"queued fetch: {KEY}", key=KEY, t=_t(2026, 10, 31, 8, 0, 0))
 EV.add("note", "looked at it", key=KEY, kind="fix", t=_t(2026, 11, 2, 9, 0, 0))
 EV.add("note", "other task", key=KEY + "/x")
-C.update_records(lambda _: [dict(machine="hub", id=5, label="fetch:a0", added=1762300000.0, step="fetch", key=KEY, src="site-res"),
-                             dict(machine="hub", id=6, label="fetch:b0", added=1762300001.0, step="fetch", key="demo/b/0")])
+JD = cfg.state(proto.JOBS)
+J1 = jobs.start(JD, f"relay_fetch:{KEY}", "exit 3", step="relay_fetch", key=KEY, to="site-res", label="fetch from site-res")
+jobs.start(JD, "relay_fetch:demo/b/0", "true", step="relay_fetch", key="demo/b/0", to="site-res", label="fetch from site-res")
+t0 = time.time()
+while any(j["state"] == "running" for j in jobs.jobs(JD)) and time.time() - t0 < 10:
+    time.sleep(0.05)
 
 r = L.collect(KEY, D)
 A = r["attempts"]
@@ -90,7 +96,7 @@ a = A[2]
 ok("job name without part number, part, host, env, code, start", (a["job"], a["part"], a["host"], a["env"], a["code"], a["start"]) ==
    ("gpu-host-202611030900", 2, "node1", "base", "abc1234", "2026-11-03 09:00:00"), a)
 ok("several command ends: the last one wins", (a["exit"], a["end"]) == (0, "2026-11-03 09:15:00"), a)
-ok("machine label from the job name (plain numbers are the shared prefix of Slurm labels, others by hostname)", A[0]["machine"] == "Slurm" and a["machine"] == "pueue", (A[0]["machine"], a["machine"]))
+ok("machine label from the job name (plain numbers are the shared prefix of Slurm labels, others by hostname)", A[0]["machine"] == "Slurm" and a["machine"] == "res", (A[0]["machine"], a["machine"]))
 ok("stalled: end time and reason", (A[0]["end"], A[0]["note"]) == ("2026-11-01 12:00:00", "log and output dir unchanged for 30 minutes, job 1001 stopped it"), A[0])
 ok("no end: last is the last line with a time", (A[1]["end"], A[1]["last"]) == (None, "2026-11-02 09:00:00"), A[1])
 ok("not started: reason", A[3]["note"] == "this machine has no env x" and A[3]["env"] == "unknown", A[3])
@@ -102,7 +108,8 @@ ok("event log rows about it (by key when recorded, else by text; a key followed 
    ev == [("advance", "2026-10-31 08:00:00"), ("relay", "2026-11-01 09:00:00"), ("note", "2026-11-02 09:00:00")], ev)
 ok("event fields", all(tuple(e) == proto.TASKLOG_EVENT for e in r["events"]))
 ok("event text as stored", r["events"][0]["text"] == f"queued fetch: {KEY}", r["events"][0])
-ok("task records only for this key, as stored", [x["id"] for x in r["records"]] == [5] and r["records"][0]["src"] == "site-res", r["records"])
+ok("hub jobs only for this key, as jobs.py reads them", [(j["id"], j["state"], j["rc"], j["to"], j["label"]) for j in r["jobs"]]
+   == [(J1, "failed", 3, "site-res", "fetch from site-res")], r["jobs"])
 ok("top-level fields", tuple(r) == proto.TASKLOG_TOP, list(r))
 
 # command line: taskq log --data (--json, text), taskq show --log
@@ -115,8 +122,10 @@ env["TASKQ_DATA"] = D
 p = subprocess.run([sys.executable, tq, "log", KEY], capture_output=True, text=True, env=env)
 ok("taskq log without --data: refused (taskq show --log is the everyday form)", p.returncode == 2 and "--data" in p.stderr, p.stderr)
 p = subprocess.run([sys.executable, tq, "show", KEY, "--log"], capture_output=True, text=True, env=env)
-ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job gpu-host-202611030900 (pueue)" in p.stdout
-   and "stopped by the worker as stalled" in p.stdout and "3 event log rows about it" in p.stdout, p.stdout + p.stderr)
+ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job gpu-host-202611030900 (res)" in p.stdout
+   and "stopped by the worker as stalled" in p.stdout and "3 event log rows about it" in p.stdout
+   and "1 hub jobs (output: taskq jobs log <id>):" in p.stdout and f"job {J1}  failed 3  relay_fetch:{KEY}  (fetch from site-res)" in p.stdout,
+   p.stdout + p.stderr)
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)
 

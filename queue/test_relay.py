@@ -164,47 +164,52 @@ def pdict(d, **kw):
 
 
 # ---------------- 1. decisions ----------------
-def test_pueue_worker():
+def test_resident_worker():
     g1, g0, cw = M.workers("site-res")
     assert (g1["id"], g0["id"], cw["id"], cw["kind"]) == ("site-res-gpu1", "site-res-gpu0", "site-res-cpu", "cpu"), (g1, g0, cw)
-    lab = lambda w: proto.WORKER_LABEL + w["id"]  # noqa: E731
+    wj = lambda w, state, id=3, rc=None: dict(id=id, name=w["id"], state=state, rc=rc, started=time.time() - 600, ended=None)  # noqa: E731
     ids = lambda subs: [w["id"] for w in subs]  # noqa: E731
     ready = dict(tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="claimed")])
     none = dict(tasks=[dict(key="a/x/1", state="claimed")])
     nocpu = f"no staged unclaimed CPU task over there for {cw['id']}"
-    assert relay.topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read pueue", {})
+    assert relay.topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read its workers' jobs", {})
     subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]] and why == nocpu, (subs, why)
-    subs, why, _ = relay.topup("site-res", dict(jobs=[[3, lab(g1), "Running", None]], taskq=ready))
+    subs, why, _ = relay.topup("site-res", dict(jobs=[wj(g1, "running")], taskq=ready))
     assert ids(subs) == [g0["id"]] and why == f"{g1['id']} is running; {nocpu}", (subs, why)
-    subs, why, _ = relay.topup("site-res", dict(jobs=[[3, lab(g1), "Done", "Killed"], [4, "other", "Running", None]], taskq=ready))
-    assert ids(subs) == [g1["id"], g0["id"]], (subs, why)
+    for state in ("stopped", "lost", "done"):
+        subs, why, failed = relay.topup("site-res", dict(jobs=[wj(g1, state, rc=0), dict(wj(g0, "running"), name="other")], taskq=ready))
+        assert ids(subs) == [g1["id"], g0["id"]] and not subs[0].get("retry") and not failed, (state, subs, why)
+    subs, _, _ = relay.topup("site-res", dict(jobs=[wj(g1, "failed", id=2, rc=1), wj(g1, "running", id=4)], taskq=ready))
+    assert ids(subs) == [g0["id"]], subs
     import events
-    gone = [[3, lab(g1), "Done", "{'Failed': 1}"]]
+    gone = [wj(g1, "failed", rc=1)]
     with patched(events, retries=lambda k, site, now=None: []):
         subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
-    assert ids(subs) == [g1["id"], g0["id"]] and subs[0]["retry"] == "pueue task 3 failed ({'Failed': 1}); restart 1 of 3" and not failed, (subs, why, failed)
+    assert ids(subs) == [g1["id"], g0["id"]] and subs[0]["retry"] == "its job 3 exited 1; restart 1 of 3" and not failed, (subs, why, failed)
     with patched(events, retries=lambda k, site, now=None: [time.time() - 60] if k == proto.RETRY_WORKER + g1["id"] else []):
         subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
-    assert ids(subs) == [g0["id"]] and why.startswith(f"previous {g1['id']} (pueue task 3) failed ({{'Failed': 1}}); started again from") and not failed, (subs, why)
+    assert ids(subs) == [g0["id"]] and why.startswith(f"{g1['id']} failed (its job 3 exited 1); started again from") and not failed, (subs, why)
     with patched(events, retries=lambda k, site, now=None: [time.time() - 3 * 86400 + 60] * 3):
         subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
     fid = f"site:site-res:worker:{g1['id']}"
     assert ids(subs) == [g0["id"]] and list(failed) == [fid] and failed[fid]["data"] == dict(worker=g1["id"], start=False, retries=3) \
-        and "after 3 automatic restarts" in failed[fid]["msg"] and f"taskq retry worker site-res/{g1['name']}" in failed[fid]["msg"], failed
-    ok("pueue executor (site-res): each worker in the machine table is judged separately; start one only when none is alive; a failed one is"
-       " started again after the RETRY worker wait (carrying why), and once those restarts are used up it is an alert pointing at taskq retry worker")
+        and "after 3 automatic restarts" in failed[fid]["msg"] and "taskq jobs log 3 site-res" in failed[fid]["msg"] \
+        and f"taskq retry worker site-res/{g1['name']}" in failed[fid]["msg"], failed
+    ok("resident executor (site-res): each worker in the machine table is judged by its newest job; start one only when none runs (stopped, lost or done:"
+       " nothing to wait for); a failed one is started again after the WORKER_WAITS wait (carrying why), and once those restarts are used up it is"
+       " an alert pointing at taskq jobs log and taskq retry worker")
     gpu_none = "; ".join(f"no staged unclaimed task over there for {w['id']}" for w in (g1, g0))
     assert relay.topup("site-res", dict(jobs=[], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
-    assert relay.topup("site-res", dict(jobs=[[3, lab(g1), "Done", "Success"]], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
-    ok("pueue executor: no worker is started without such a staged task (an idle exit is not a failure), and one starts when work appears")
+    assert relay.topup("site-res", dict(jobs=[wj(g1, "done", rc=0)], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
+    ok("resident executor: no worker is started without such a staged task (an idle exit is not a failure), and one starts when work appears")
     cpu = dict(tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu")), dict(key="a/x/1", state="claimed")])
     subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=cpu))
     assert ids(subs) == [cw["id"]] and why == gpu_none, (subs, why)
     with patched(events, retries=lambda k, site, now=None: [time.time()] * 3):
-        subs, why, _ = relay.topup("site-res", dict(jobs=[[5, lab(cw), "Done", "{'Failed': 1}"]], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
-    assert ids(subs) == [g1["id"], g0["id"]] and why == f"previous {cw['id']} (pueue task 5) failed ({{'Failed': 1}}), restarts used up", (subs, why)
-    ok("pueue executor: a CPU worker only looks at pure CPU tasks")
+        subs, why, _ = relay.topup("site-res", dict(jobs=[wj(cw, "failed", id=5, rc=1)], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
+    assert ids(subs) == [g1["id"], g0["id"]] and why == f"{cw['id']} failed (its job 5 exited 1), restarts used up", (subs, why)
+    ok("resident executor: a CPU worker only looks at pure CPU tasks")
 
 
 def test_slurm_topup_ready():
@@ -252,9 +257,17 @@ def record(k, **kw):
                      outs=[f"out/{k}"]), **kw)
 
 
-def S0(mt, hubq=(), recs=()):
-    return dict(taskq={Q: dict(enabled=True, tasks=mt)}, pueue={M.hub(): dict(tasks=list(hubq))}, records=list(recs),
-                ok={M.hub(): True}, src={n: dict(tasks={}) for n in M.executors()})
+def hjob(step, key, state, id=7, started=2000.0, rc=None, ended=None):
+    """A hub job (queue/jobs.py dict) of step for key; an ended one ended now unless ended is given."""
+    return dict(id=id, name=f"{step}:{key}", step=step, key=key, to=NAME, label=step, cmd="true", cwd="/", pid=None, started=started,
+                state=state, rc=dict(done=0, failed=1, stopped=143).get(state) if rc is None else rc,
+                ended=None if state in ("running", "lost") else time.time() if ended is None else ended,
+                stop=started + 30 if state == "stopped" else None)
+
+
+def S0(mt, hub_jobs=()):
+    return dict(taskq={Q: dict(enabled=True, tasks=mt)}, jobs={M.hub(): list(hub_jobs)}, ok={M.hub(): True},
+                src={n: dict(tasks={}) for n in M.executors()})
 
 
 def keymap(*keys, name=NAME):
@@ -2092,7 +2105,7 @@ if __name__ == "__main__":
     test_plan_task_error()
     test_refused()
     test_assign()
-    test_pueue_worker()
+    test_resident_worker()
     test_slurm_topup_ready()
     test_tilde_root()
     test_adapters_in_relay()

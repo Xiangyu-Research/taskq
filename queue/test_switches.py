@@ -3,8 +3,8 @@
   1. no hub database: no switches; set / clear / expiry each write one event; bad names, values, machines
      and workers are refused; prune removes what has ended;
   2. readers: holds, pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
-  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.pueue_plan skips a drained worker,
-     relay.push_switches writes the executor's copy once, SIGTERMs running hard-drained pueue workers, puts the GPU pad switch
+  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.resident_plan skips a drained worker,
+     relay.push_switches writes the executor's copy once, stops running hard-drained resident workers, puts the GPU pad switch
      into the same copy; consumers/drain.py and gpu_pad.py read that copy (admit, tick, expiry);
   4. the command line: drain / pause / hold / queue / pad off, each with --clear, and switches.
     python3 queue/test_switches.py"""
@@ -117,10 +117,10 @@ rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dic
 orig_unclaimed = refill.unclaimed
 refill.unclaimed = lambda tq, kind: True
 try:
-    subs, why, _ = refill.pueue_plan("site-res", rs)
+    subs, why, _ = refill.resident_plan("site-res", rs)
 finally:
     refill.unclaimed = orig_unclaimed
-ok("pueue_plan: a drained worker is not started", g0["id"] not in [w["id"] for w in subs] and "drained" in why, (subs, why))
+ok("resident_plan: a drained worker is not started", g0["id"] not in [w["id"] for w in subs] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 SW.put("drain", "site-res", "soft")
 subs, why, _ = relay.topup("site-res", rs)
@@ -135,17 +135,19 @@ def run(c, i=None):
     return 0, "", ""
 
 
-rs = dict(jobs=[[7, f"{proto.WORKER_LABEL}{g0['id']}", "Running", None]])
+wj = dict(id=7, name=g0["id"], state="running", rc=None)
+rs = dict(jobs=[wj])
 msgs, stuck = relay.push_switches("site-res", rs, dry=True)
 ok("push dry: says what, sends nothing", msgs and "would push" in msgs[0] and not sent, msgs)
 msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
 wrote = [x for x in sent if x[1] is not None]
-kills = [x for x in sent if "kill -s SIGTERM" in x[0]]
+kills = [x for x in sent if " stop " in x[0]]
 ok("push: writes the executor's copy", len(wrote) == 1 and json.loads(wrote[0][1]) == doc and proto.ROOT["overrides"] in wrote[0][0], sent)
-ok("push: SIGTERMs the running drained worker's group", len(kills) == 1 and f"-g {g0['group']}" in kills[0][0], sent)
+ok("push: stops the running drained worker's job", len(kills) == 1 and "jobs.py stop " in kills[0][0]
+   and kills[0][0].endswith(f"/{proto.ROOT['jobs']} {g0['id']}"), sent)
 ok("push: no GPU pad entry without its switch", "gpu_pad" not in json.loads(wrote[0][1]))
 sent.clear()
-msgs, stuck = relay.push_switches("site-res", dict(jobs=[[7, f"{proto.WORKER_LABEL}{g0['id']}", "Done", "Success"]]), dry=False, run=run)
+msgs, stuck = relay.push_switches("site-res", dict(jobs=[dict(wj, state="stopped", rc=0)]), dry=False, run=run)
 ok("push again, nothing changed and the worker stopped: nothing sent", sent == [] and msgs == [], sent)
 SW.put("gpu_pad", "site-slurm", "off", until=time.time() + 3600, why_="cluster quiet")
 ok("site_doc: the GPU pad switch only in its own machine's copy", "gpu_pad" not in SW.site_doc("site-slurm2", {})

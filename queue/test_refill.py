@@ -19,7 +19,6 @@ import refill as R  # noqa: E402
 
 fails = 0
 D = fixture.tmpdir()
-R.C.run = lambda *a, **k: (_ for _ in ()).throw(AssertionError("tests must not run commands on real machines"))
 NN, UM = "V_save", "V_m"
 DS = {101: "D101_alpha", 103: "D103_alpha_one", 111: "D111_beta"}
 PP = "prepared/"
@@ -43,7 +42,7 @@ QUEUE = [tq(K_T14, 0, 1), tq(K_UM, 50, 2), tq(K_T1C[0], 50, 3), tq(K_T1C[1], 50,
 
 def snap(queue=QUEUE):
     return dict(ok={"hub": True, "site-slurm": True}, src={"hub": {"tasks": {}}, "site-slurm": {"tasks": {}}},
-                taskq={"hub": dict(enabled=True, tasks=copy.deepcopy(list(queue)), recent_skips={})}, pueue={"hub": {"tasks": []}})
+                taskq={"hub": dict(enabled=True, tasks=copy.deepcopy(list(queue)), recent_skips={})}, jobs={"hub": []})
 
 
 # ---------------- Slurm top-up ----------------

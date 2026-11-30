@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Concurrency and half-failed cases: lock takeover, relay only renewing when the hub's pueue is unreadable, cleanup racing
-stage for pins, and lock wait timeouts.
-Run: python3 queue/test_races.py [lock|lock_noowner|relay_err_release|relay_err_fetch|gc_pin|db_race] (all without arguments,
+"""Concurrency and half-failed cases: lock takeover, cleanup racing stage for pins, and lock wait timeouts.
+Run: python3 queue/test_races.py [lock|lock_noowner|gc_pin|db_race] (all without arguments,
 each reported separately).
 Everything is in temp dirs: HOME, TASKQ_STATE and TASKQ_DIR point there, with fixture config and test_relay's fake ssh; no network."""
 import json
@@ -24,11 +23,6 @@ os.environ["TASKQ_DIR"] = os.path.join(TMP, "tq")
 os.environ["TASKQ_LOCK_WAIT"] = "0.05"  # lock retry interval
 sys.path.insert(0, HERE)
 import test_relay as TR  # noqa: E402  (fixture.use(), temp TASKQ_STATE, fake ssh; runs module setup only, not the tests)
-import common as C  # noqa: E402
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
-import mtab as M  # noqa: E402
-import relay  # noqa: E402
-import relay_transfer as RT  # noqa: E402
 import taskq  # noqa: E402
 
 assert taskq.TQ == os.environ["TASKQ_DIR"], taskq.TQ
@@ -129,37 +123,8 @@ def _lock_noowner(base):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def _plan_with_hub_error(mt, rt):
-    K = "D1_x/tr/0"
-    S = TR.S0([TR.mtask(K, mt)])
-    S["pueue"] = {M.hub(): {"error": "pueue does not respond"}}  # health.gather: this is what a failed qs --json or unreadable hub pueue looks like
-    RS = dict(taskq=dict(tasks=[TR.rtask(K, rt)], paused=False), tasks={}, free=500e9)
-    old_lookup, old_down = RT.lookup, C.backup_down
-    RT.lookup = lambda k: dict(archive=True)
-    C.backup_down = lambda ok=None: None
-    try:
-        return K, relay.plan(S, TR.NAME, RS, TR.keymap(K))
-    finally:
-        RT.lookup, C.backup_down = old_lookup, old_down
-
-
-def test_relay_err_release():
-    """The hub's pueue is unreadable (s["pueue"]["hub"] = {"error": ...}, s["ok"]["hub"] still True): a task that needs archiving
-    shows done in the hub queue -> renew only and wait for next time; treating it as "never fetched, no archive needed" would
-    delete the results there, release, and never queue the archive."""
-    K, (acts, stuck) = _plan_with_hub_error("done", "done")
-    assert "release" not in [a["op"] for a in acts], f"released a task needing archive while the hub pueue was unreadable: {TR.ops(acts)}, {acts}"
-
-
-def test_relay_err_fetch():
-    """The hub's pueue is unreadable: the other side finished and a fetch is already running on the hub (just unreadable) -> do
-    not queue another fetch; this case would."""
-    K, (acts, stuck) = _plan_with_hub_error("claimed", "done")
-    assert "fetch" not in [a["op"] for a in acts], f"queued another fetch while the hub pueue was unreadable: {TR.ops(acts)}"
-
-
 def test_gc_pin():
-    """Cleanup reads the pins, then stage writes one (stage runs in the hub core group, parallel to the pass's cleanup):
+    """Cleanup reads the pins, then stage writes one (stage runs as a hub job, parallel to the pass's cleanup):
     stage's missing already saw this blob as present and will not send it, cleanup deletes it anyway -> the view lacks a blob.
     Cleanup must check pins once more before deleting each blob."""
     R = os.path.join(TMP, "gcroot")
@@ -234,8 +199,7 @@ def test_db_race():
     assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND name='{k0.replace('/', '__')}'"), (waited, rc, out)
 
 
-TESTS = dict(lock=test_lock, lock_noowner=test_lock_noowner, relay_err_release=test_relay_err_release, relay_err_fetch=test_relay_err_fetch, gc_pin=test_gc_pin,
-             db_race=test_db_race)
+TESTS = dict(lock=test_lock, lock_noowner=test_lock_noowner, gc_pin=test_gc_pin, db_race=test_db_race)
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(TESTS)

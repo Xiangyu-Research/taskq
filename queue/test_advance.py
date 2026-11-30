@@ -80,8 +80,8 @@ def finish(iid, age=0, inst=None):
         touch(f"{it['out']}/{d[0] if isinstance(d, list) else d}", age=age)
 
 
-def snap(queue=(), pueue=(), records=()):
-    return {"taskq": {HUB: dict(tasks=list(queue))}, "pueue": {HUB: dict(tasks=list(pueue))}, "records": list(records)}
+def snap(queue=(), jobs=()):
+    return {"taskq": {HUB: dict(tasks=list(queue))}, "jobs": {HUB: list(jobs)}}
 
 
 def adds(todo):
@@ -110,10 +110,10 @@ ok("already in the queue: not queued again", adds(todo) == [])
 finish("infer/t0_f0")
 todo, _ = A.plan(snap())
 ok("infer done -> eval (lprob needs eval's report, not queued yet)", adds(todo) == ["eval/t0_f0"])
-rec = dict(machine=HUB, id=7, label="relay_fetch infer/t0_f0", step="relay_fetch", key="infer/t0_f0")
-todo, _ = A.plan(snap(pueue=[dict(id=7, label=rec["label"], status="Running")], records=[rec]))
+fj = dict(id=7, name="relay_fetch:infer/t0_f0", step="relay_fetch", key="infer/t0_f0", to="site-res", label="fetch", state="running")
+todo, _ = A.plan(snap(jobs=[fj]))
 ok("infer results still being fetched into the store: not done, eval not queued, infer not queued again", adds(todo) == [])
-todo, _ = A.plan(snap(pueue=[dict(id=7, label=rec["label"], status="Success")], records=[rec]))
+todo, _ = A.plan(snap(jobs=[dict(fj, state="done", rc=0)]))
 ok("fetch finished: queued as usual", adds(todo) == ["eval/t0_f0"])
 finish("eval/t0_f0")
 todo, _ = A.plan(snap())

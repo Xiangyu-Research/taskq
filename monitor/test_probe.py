@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""health.probe_script / probe_ok: run the probe script with bash on this machine (no network): disk, GPU log, truncated output, ssh failure."""
+"""health.probe_script / probe_ok / jobs_of: run the probe script with bash on this machine (no network): boot time, disk, GPU log,
+worker jobs, truncated output, ssh failure."""
 import os
 import subprocess
 import sys
@@ -14,31 +15,45 @@ fixture.use()
 sys.path.insert(0, HERE)
 import health  # noqa: E402
 
+
+def run(script):
+    r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30)
+    return r, dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
+
+
 health.GPU_PROBE = "true"
-script = health.probe_script(dict(disk=[T, 50, 10], gpu_log=True), observe=True)
-r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30)
+r, lines = run(health.probe_script(dict(disk=[T, 50, 10], gpu_log=True), observe=True))
 assert health.probe_ok(r.returncode, r.stdout), (r.returncode, r.stdout)
-lines = dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
-assert lines["DISK"].strip().isdigit() and "GPULOG" in lines, r.stdout
-print("PASS:real run: reachable, disk free and GPU log lines present")
-# boot log and GPU records: in the machine's own state dir (its root's state/; ~ expanded over there), nothing in the home dir
+assert lines["DISK"].strip().isdigit() and "GPULOG" in lines and "JOBS" not in lines, r.stdout
+up = subprocess.run(["uptime", "-s"], capture_output=True, text=True).stdout.strip()
+assert lines["BOOT"] == up, (lines["BOOT"], up)
+print("PASS:real run: reachable, boot time (uptime -s only), disk free and GPU log lines present; no JOBS line without a jobs command")
 import time  # noqa: E402
 st = os.path.join(T, "mroot", "state")
-os.makedirs(os.path.join(st, "logs"))
 os.makedirs(os.path.join(st, "gpu_usage"))
-with open(os.path.join(st, "logs", "on_boot.log"), "w") as f:
-    f.write("old\n2026-01-01 00:00:00 boot: no interrupted tasks\n")
 with open(os.path.join(st, "gpu_usage", time.strftime("gpu_%Y-%m.csv")), "w") as f:
     f.write("time,gpu\n2026-01-02 03:04:05,0\n")
 script = health.probe_script(dict(disk=None, gpu_log=True, root="~/mroot"), observe=True)
 assert "~/mroot/state/" in script and "'~" not in script, script
-r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30)
-lines = dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
-assert lines["BOOT"].endswith("|2026-01-01 00:00:00 boot: no interrupted tasks") and lines["GPULOG"] == "2026-01-02 03:04:05", r.stdout
+r, lines = run(script)
+assert lines["GPULOG"] == "2026-01-02 03:04:05", r.stdout
 script = health.probe_script(dict(disk=None, gpu_log=True, root=None), observe=True)
-sh = health.cfg.state_home()  # the configured one, as the other machine has it (not this process's TASKQ_STATE)
-assert f"{sh}logs/on_boot.log" in script and f"{sh}gpu_usage/" in script, script
-print("PASS:boot log and GPU records read from the machine's own state dir (its root's state/, else the state dir)")
+assert f"{health.cfg.state_home()}gpu_usage/" in script, script
+print("PASS:GPU records read from the machine's own state dir (its root's state/, else the state dir)")
+import jobs as JB  # noqa: E402
+jd = os.path.join(T, "jobs")
+jid = JB.start(jd, "gpu1", "true")
+t0 = time.time()
+while JB.get(jd, jid)["state"] == "running" and time.time() - t0 < 10:
+    time.sleep(0.05)
+lister = f"{sys.executable} {os.path.join(health.CORE, 'queue', 'jobs.py')} list {jd} --json"
+r, lines = run(health.probe_script(dict(disk=None, gpu_log=False), jobs=lister))
+got = health.jobs_of(lines)
+assert health.probe_ok(r.returncode, r.stdout) and [(j["id"], j["name"], j["state"]) for j in got] == [(jid, "gpu1", "done")] \
+    and "JOBS" not in lines, r.stdout
+r, lines = run(health.probe_script(dict(disk=None, gpu_log=False), jobs="false"))
+assert health.probe_ok(r.returncode, r.stdout) and health.jobs_of(lines) is None, r.stdout
+print("PASS:worker jobs: the jobs command's JSON comes back on the JOBS line (jobs_of reads it); a failing command reads as unknown (None)")
 assert not health.probe_ok(0, "") and not health.probe_ok(255, r.stdout) and not health.probe_ok(0, "DISK|1\n")
 print("PASS:truncated output (no BOOT line) or ssh FAIL: counts as unreachable")
 print("All passed")

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Tests for hubloop.py (the hub loop inside taskq hub run) with the fixture config under a temp HOME. The pass is a stand-in
-script that records its arguments and ends as told; the hub's pueue is a stand-in binary; timings are shortened. Nothing is
-contacted.
+script that records its arguments and ends as told; timings are shortened. Nothing is contacted.
   1. the start is a full pass; ten pokes within the debounce make one pass, which consumes their wake files and lists them;
      a poke during a pass makes exactly one more after the gap; taskq hub poke writes its wake file;
   2. the due time a pass records wakes the loop; a crash keeps the reasons and backs off; the lock held elsewhere is retried
      without backing off; a hang is killed at PASS_MAX and pushed once;
   3. agents: a changed watch hash wakes it, an empty watch after a restart does not, a new agent process does, two taking turns
      raise one alert and stop waking it; silence wakes it once per threshold; a stalled watch is raised;
-  4. a machine without an agent: its watch runs from here and a changed output wakes it; the hub's pueue changing wakes it;
+  4. a machine without an agent: its watch runs from here and a changed output wakes it; a hub job starting or ending wakes it;
   5. a source waking it too often is held back and raised; command pokes never are;
   6. timers: housekeep and progress passes (progress only while tasks run), their last runs survive a restart.
     python3 monitor/test_hubloop.py
@@ -29,11 +28,11 @@ os.environ.pop("TASKQ_AGENT_HOME", None)
 sys.path.insert(0, HERE)
 import hubloop as HL  # noqa: E402
 import hubstate as HS  # noqa: E402
-import mtab  # noqa: E402
 import db as D  # noqa: E402
+import jobs as JB  # noqa: E402
 
 P = HL.P
-P.DEBOUNCE, P.PASS_GAP, P.PASS_MAX, P.HUB_WATCH = 0.3, 0.6, 3, 0.2
+P.DEBOUNCE, P.PASS_GAP, P.PASS_MAX = 0.3, 0.6, 3
 fails = 0
 REC = os.path.join(HOME, "passes.jsonl")
 CTL = os.path.join(HOME, "ctl.json")
@@ -45,14 +44,6 @@ open({REC!r}, "a").write(json.dumps(dict(argv=sys.argv[1:], pass_env=os.environ.
 time.sleep(c.get("sleep", 0))
 sys.exit(c.get("rc", 0))
 """)
-PUEUE = os.path.join(HOME, "fake_pueue")
-PSTATE = os.path.join(HOME, "pueue_state.json")
-with open(PUEUE, "w") as f:
-    f.write(f"#!/bin/sh\ncat {PSTATE}\n")
-os.chmod(PUEUE, 0o755)
-with open(PSTATE, "w") as f:
-    json.dump({"tasks": {"1": {"status": "Running", "envs": {"A": "1"}}}, "groups": {}}, f)
-mtab.MACHINES["hub"]["pueue"] = PUEUE
 
 
 def ok(what, cond, extra=""):
@@ -265,18 +256,19 @@ lp.watch = {}
 lp.run_local(time.time())
 ok("no longer in the watch: its runs stop", not lp.local, lp.local)
 lp.dirty.clear()
-lp.hub_next = 0
-lp.hub_pueue(time.time())
-with open(PSTATE, "w") as f:
-    json.dump({"tasks": {"1": {"status": "Running", "envs": {"B": "2", "A": "1"}}}, "groups": {}}, f)
-lp.hub_next = 0
-lp.hub_pueue(time.time())
-ok("the hub's pueue: only the task envs differ (pueue writes them in a new order each time): no reason", not lp.dirty, lp.dirty)
-with open(PSTATE, "w") as f:
-    json.dump({"tasks": {"1": {"status": "Done", "envs": {}}}, "groups": {}}, f)
-lp.hub_next = 0
-lp.hub_pueue(time.time())
-ok("a task's status changed: a reason", "the hub's pueue" in lp.dirty, lp.dirty)
+lp.hub_jobs(time.time())
+ok("the hub's jobs dir unchanged: no reason", not lp.dirty, lp.dirty)
+jid = JB.start(lp.jobs_dir, "relay_fetch:k1", "sleep 0.5", step="relay_fetch", key="k1", to="site-res", label="fetch k1")
+lp.hub_jobs(time.time())
+ok("a hub job started: a reason", "the hub's jobs" in lp.dirty, lp.dirty)
+lp.dirty.clear()
+lp.hub_jobs(time.time())
+ok("while it runs: no further reason", not lp.dirty, lp.dirty)
+end = time.time() + 10
+while JB.get(lp.jobs_dir, jid)["state"] == "running" and time.time() < end:
+    time.sleep(0.05)
+lp.hub_jobs(time.time())
+ok("it ended: a reason", JB.get(lp.jobs_dir, jid)["state"] == "done" and "the hub's jobs" in lp.dirty, lp.dirty)
 lp.dirty.clear()
 
 # ---- 5 ----
