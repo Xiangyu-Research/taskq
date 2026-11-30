@@ -49,7 +49,7 @@ MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/log
 # this code run only where the stamp says exactly FORMAT (common.format_problem); taskq self migrate runs the numbered steps
 # up to FORMAT and writes the stamps. No stamp is format 0 (state from before stamps). A format change bumps FORMAT and adds
 # its step to migrate.STEPS in the same commit; code of older bundles does not read the stamp.
-FORMAT = 4
+FORMAT = 5
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
@@ -123,9 +123,7 @@ GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_lo
 PUSH_URL = "https://ntfy.sh"
 PUSH_TOPIC = "~/.config/taskq/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
 PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
-# ---------------- the @reboot log (cfg.boot_log) ----------------
-LOGS = "logs"                    # in this machine's own state dir
-BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS
+# ---------------- boot ----------------
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (the digest's K line; sync/agent.py keeps a copy, it runs alone)
 
 # ---------------- key -> filename ----------------
@@ -353,8 +351,8 @@ EXIT = dict(
     api_bad=2, api_none=4, api_forbidden=3,
     # common.run: timeout, failed to start
     timeout=124,
-    # queue/jobs.py: start found a job of that name running; start could not start it, stop or rm found nothing to act on
-    job_busy=3, job_none=1,
+    # queue/jobs.py: start could not start the command; start found a job of that name running; stop or rm found nothing to act on
+    job_failed=1, job_busy=3, job_none=4,
 )
 
 REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, then "<key>: <why>", for each spec it cannot read
@@ -582,7 +580,7 @@ ENV = dict(
     TASKQ_TASK=("run", "key of the task whose command this process runs (run_task.sh sets it for the command); hub queue edits (HUB_EDITS) and hub database writes (note, notify, notice) refuse to write under the executor root TASKQ_ROOT points at when it is set"),
     TASKQ_PROGRESS=("run", "where the task's command may write its progress, {\"done\": n, \"total\": m} (run_task.sh sets it to <out>/PROGRESS_FILE)"),
     TASKQ_ENVS=("run", "envs a worker may claim (comma separated); when unset machines.py's envs"),
-    TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq boot), used in usage and errors; scripts unset it after reading"),
+    TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, worker.sbatch, relay_remote.prefix and clock entries); when unset the unique hostname match"),
     TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),

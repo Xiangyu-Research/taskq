@@ -31,8 +31,8 @@ import cfg  # noqa: E402
 import experiments as E  # noqa: E402
 import names as N  # noqa: E402
 import proto  # noqa: E402
-import pueue as PQ  # noqa: E402
 import remote as R  # noqa: E402
+import resident as RS  # noqa: E402
 import spec as S  # noqa: E402
 from flow import compile as FC  # noqa: E402
 from flow.model import EACH, GATHER, GLOBAL  # noqa: E402
@@ -69,17 +69,17 @@ try:
        tuple(d) == proto.MSHOW_TOP and d["version"] == proto.VERSION and set(d["machines"]) == every
        and all(tuple(m) == proto.MSHOW_MACHINE for m in d["machines"].values())
        and all(tuple(s) == proto.MSHOW_SPEC for s in d["specs"].values()))
-    ok("machines show: hub, roles, executor, paused, kinds, workers, groups, ready envs and activate match the machine table",
+    ok("machines show: hub, roles, executor, paused, kinds, workers, ready envs and activate match the machine table",
        d["hub"] == M.hub() and all(
            m["roles"] == list(M.roles(n)) and m["executor"] == M.is_exec(n) and m["paused"] == M.paused(n)
            and m["kinds"] == list(M.kinds(n)) and m["workers"] == json.loads(json.dumps(M.workers(n)))
-           and m["groups"] == json.loads(json.dumps(M.groups(n))) and m["ready_envs"] == sorted(M.ready_envs(n))
+           and m["ready_envs"] == sorted(M.ready_envs(n))
            and m["activate"] == {e: M.activate(n, e) for e in M.machine(n)["envs"] or {}} for n, m in d["machines"].items()))
     ms = d["machines"]
     ok("machines show: executors are site-res, site-slurm, site-slurm2; hub is not",
        [n for n, m in ms.items() if m["executor"]] == ["site-res", "site-slurm", "site-slurm2"] and ms["hub"]["roles"] == ["hub", "store"])
-    ok("machines show: pueue executors get one start-worker command per worker (by worker id); Slurm and the hub get none",
-       ms["site-res"]["worker_cmds"] == {w["id"]: PQ.worker_cmd("site-res", w) for w in M.workers("site-res")}
+    ok("machines show: resident executors get one start-worker command per worker (by worker id); Slurm and the hub get none",
+       ms["site-res"]["worker_cmds"] == {w["id"]: RS.worker_cmd("site-res", w) for w in M.workers("site-res")}
        and list(ms["site-res"]["worker_cmds"]) == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
        and ms["site-slurm"]["worker_cmds"] == {} and ms["hub"]["worker_cmds"] == {})
     ok("machines show: root in shell form (~ left for the other side to expand)", ms["site-slurm"]["root_q"] == R.q("~/q") and ms["hub"]["root_q"] == R.q("~/demo_root"))

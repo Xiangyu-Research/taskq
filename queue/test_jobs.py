@@ -137,12 +137,15 @@ class Jobs(unittest.TestCase):
         self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (2, "running")])
         self.assertIn("running", cli("list", self.d).stdout)
         self.assertEqual(cli("log", self.d, "1").stdout, "hi\n")
-        self.assertEqual(cli("rm", self.d, "2").returncode, 1)
-        self.assertEqual(cli("start", self.d, "--name", "b", "--", "true").returncode, 3)
+        self.assertEqual(cli("rm", self.d, "2").returncode, P.EXIT["job_none"])
+        self.assertEqual(cli("start", self.d, "--name", "b", "--", "true").returncode, P.EXIT["job_busy"])
         self.assertEqual(cli("stop", self.d, "b").returncode, 0)
         wait_state(self.d, 2, "stopped")
+        self.assertEqual(cli("stop", self.d, "b").returncode, P.EXIT["job_none"])
+        self.assertEqual(cli("start", self.d, "--name", "c", "--cwd", os.path.join(self.d, "no-such-dir"), "--", "true").returncode,
+                         P.EXIT["job_failed"])
         self.assertEqual(cli("rm", self.d, "2").returncode, 0)
-        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n")
+        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n3 c failed\n")
 
 
 if __name__ == "__main__":

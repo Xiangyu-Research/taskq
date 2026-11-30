@@ -121,7 +121,7 @@ elif name == "text":
     print("not json")
 mark("e")
 sys.exit(code)
-''' % (RUNS, web.project.REBASE))
+''' % (RUNS, web.project.ENV_VARS))
 CMD = [sys.executable, FAKE]
 def runs(reset=True):
     try:
@@ -520,7 +520,7 @@ os.makedirs(os.path.join(home, ".config", "taskq"))
 os.makedirs(proj)
 os.mkdir(E, 0o700)
 _conf = web.project.load(fixture.FIX)
-for _k in ("config", "plugins", "experiments", "bundle", "code_dirs", "env_script"):
+for _k in ("config", "plugins", "experiments", "bundle", "code_dirs"):
     if isinstance(_conf.get(_k), str):
         _conf[_k] = os.path.join(fixture.FIX, _conf[_k])
     elif _conf.get(_k):

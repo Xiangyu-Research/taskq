@@ -193,7 +193,7 @@ class Runs:
         return live_project(self.live_file)
 
     def git(self, cwd, *args, timeout=30):
-        env = {k: v for k, v in os.environ.items() if k not in project.REBASE and not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS and not k.startswith("GIT_")}
         try:
             return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as e:
@@ -298,7 +298,7 @@ class Runs:
             meta = dict(id=rid, device=caller.name, by=by, argv=argv, words=words, rest=rest, scope=need,
                         follow=follow, project=state, dir=where, cols=cols, started=time.time(), core=CORE)
             write_json(os.path.join(rd, "run.json"), meta)
-            env = {k: v for k, v in os.environ.items() if k not in project.REBASE}
+            env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS}
             out = os.open(os.path.join(rd, "out"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             err = os.open(os.path.join(rd, "err"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
@@ -470,7 +470,7 @@ class Runs:
 # ---------------- the wrapper (runs.py _wrap <run dir>) ----------------
 def wrap(rd):
     meta = read_json(os.path.join(rd, "run.json"))
-    env = {k: v for k, v in os.environ.items() if k not in project.REBASE and k not in ("TASKQ_DRY", "TASKQ_BY", "TASKQ_RUN", "COLUMNS")}
+    env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS and k not in ("TASKQ_DRY", "TASKQ_BY", "TASKQ_RUN", "COLUMNS")}
     env.update(TASKQ_BY=meta["by"], TASKQ_RUN=meta["id"])
     if meta.get("cols"):
         env["COLUMNS"] = str(meta["cols"])

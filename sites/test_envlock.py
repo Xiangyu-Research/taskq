@@ -319,7 +319,7 @@ ok("a failure writes no lock", not os.path.exists(M.lock_path("bad")))
 
 # ---------- which variant a machine uses, --all ----------
 SAVE = {k: dict(v) for k, v in M.MACHINES.items()}
-M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="pueue", root="/r",
+M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="resident", root="/r",
                         envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec"}, workers=[dict(gpu="0")])
 ok("a venv follows the base env's variant when that variant has a lock, else default",
    M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "default" and M.spec_variant("tl", "base") == "cu128")

@@ -1,4 +1,4 @@
-"""Resident worker (in a pueue group, not in Slurm): WORKER_ID is the name; its machine table worker (read at start) gives how many trainings run at once (slots) and at most how many cores it uses (cpus); a job name per start for the part log.
+"""Resident worker (a job on its machine, not in Slurm): WORKER_ID is the name; its machine table worker (read at start) gives how many trainings run at once (slots) and at most how many cores it uses (cpus); a job name per start for the part log.
 No claims, errors or too many failures do not exit at once; it exits 0 only after IDLE_EXIT seconds with nothing running."""
 import os
 

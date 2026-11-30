@@ -231,7 +231,7 @@ class Documents:
 
     def make(self, name, params):
         """-> (the Answer, when the command started (monotonic))."""
-        env = {k: v for k, v in os.environ.items() if k not in project.REBASE}
+        env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS}
         with self.room:
             made = time.monotonic()
             try:

@@ -279,7 +279,7 @@ def main(argv):
             return P.EXIT["job_busy"]
         except RuntimeError as e:
             print(f"jobs.py: {e}", file=sys.stderr)
-            return P.EXIT["job_none"]
+            return P.EXIT["job_failed"]
     elif a.cmd == "list":
         js = jobs(d)
         if a.json:

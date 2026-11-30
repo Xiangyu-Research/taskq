@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for sites/executors.py: the registry of executor types and the built-in pueue and slurm types giving what the core
-computed before types were split out (workers, groups, status read and parse, env build launch, table checks)."""
-import json
+"""Tests for sites/executors.py: the registry of executor types and what the built-in resident and slurm types give (status read
+and parse, plan descriptions, worker commands, env build launch, table checks)."""
 import os
-import shlex
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,101 +12,57 @@ import fixture  # noqa: E402
 
 fixture.use()
 import executors as EX  # noqa: E402
-import pueue as PQ  # noqa: E402
+import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
 import envs as EV  # noqa: E402
+import jobs  # noqa: E402
+import cfg  # noqa: E402
 import proto  # noqa: E402
-import schema  # noqa: E402
 
 
 def ok(msg):
     print(f"PASS:{msg}")
 
 
-# the core's per-type branches before executor types (references for the built-ins)
-def old_workers(name):
-    m = M.machine(name)
-    out = []
-    if m.get("scheduler") == "slurm":
-        for k, o in (m["jobs"] or {}).items():
-            out.append(dict(name=k, id=f"{name}-{k}", kind=k, group=None, gpu=None, cpus=o.get("cpus"),
-                            slots=o.get("slots") or 1, idle=None, wait=None))
-    elif m.get("scheduler") == "pueue":
-        ws = m["workers"] or ()
-        ncpu = sum(1 for w in ws if w.get("gpu") is None)
-        icpu = 0
-        for w in ws:
-            w = schema.defaults(schema.WORKER_FIELDS, w)
-            if w["gpu"] is not None:
-                wn = "gpu" + str(w["gpu"]).replace(",", "")
-            else:
-                icpu += 1
-                wn = "cpu" if ncpu == 1 else f"cpu{icpu}"
-            out.append(dict(w, name=wn, id=f"{name}-{wn}", kind="gpu" if w["gpu"] is not None else "cpu", group=wn))
-    return out
-
-
-def old_groups(name):
-    m = M.machine(name)
-    out = {}
-    for w in old_workers(name):
-        if w["group"]:
-            out[w["group"]] = (1, w["gpu"], {})
-    if m.get("scheduler") == "pueue" or {"hub", "store"} & set(M.roles(name)):
-        out[proto.IO_GROUP] = (0, None, {})
-    out.update(m["manual_groups"] or {})
-    return out
-
-
-def old_launch(name):
-    m = M.machine(name)
-    if m["scheduler"] == "slurm":
-        job = m.get("env_job") or m.get("transfer_job")
-        args = shlex.split(job)
-        timed = any(a in ("-t", "--time") or a.startswith("--time=") for a in args)
-        return f"srun {job}" + ("" if timed else f" -t {EV.BUILD_MIN}")
-    return f"timeout -k 60 {EV.BUILD_MIN}m nice -n 10 env CUDA_VISIBLE_DEVICES="
-
-
 def registry():
-    assert list(EX.BUILTIN) == ["pueue", "slurm"] and set(EX.types()) == {"pueue", "slurm"}
-    assert EX.get("pueue") is PQ and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
-    assert EX.of("site-res") is PQ and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
-    assert [k for k in EX.INTERFACE for m in (PQ, SL) if not hasattr(m, k)] == [] and EX.resident() == ["pueue"]
+    assert list(EX.BUILTIN) == ["resident", "slurm"] and set(EX.types()) == {"resident", "slurm"}
+    assert EX.get("resident") is RS and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
+    assert EX.of("site-res") is RS and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
+    assert [k for k in EX.INTERFACE for m in (RS, SL) if not hasattr(m, k)] == [] and EX.resident() == ["resident"]
+    assert hasattr(RS, "stop_worker") and not hasattr(SL, "stop_worker")
     old = M.MACHINES["site-res"]["scheduler"]
     M.MACHINES["site-res"]["scheduler"] = "nope"
     try:
         EX.of("site-res")
         raise AssertionError("an unregistered type must not pass")
     except LookupError as e:
-        assert "'nope'" in str(e) and "pueue, slurm" in str(e), e
+        assert "'nope'" in str(e) and "resident, slurm" in str(e), e
     finally:
         M.MACHINES["site-res"]["scheduler"] = old
-    ok("registry: built-in pueue and slurm, of(name) by the table's scheduler (None without one, LookupError for an unregistered one), "
-       "both provide the whole interface")
+    ok("registry: built-in resident and slurm, of(name) by the table's scheduler (None without one, LookupError for an unregistered one), "
+       "both provide the whole interface, the resident one also stop_worker")
 
 
-def same_as_before():
-    for n in M.MACHINES:
-        assert M.workers(n) == old_workers(n), n
-        assert M.groups(n) == old_groups(n) and list(M.groups(n)) == list(old_groups(n)), n
-        if M.is_exec(n):
-            assert f"{{ {old_launch(n)} bash " in EV.runner(n)[0] and EV.runner(n)[1] == n, n
-    ok("mtab workers and groups, and the env build launch, are what the core computed before for every test machine")
-    assert PQ.status_args("site-res") == dict(pueue=M.machine("site-res")["pueue"]) and SL.status_args("site-slurm") == {}
-    lab = proto.WORKER_LABEL + "site-res-gpu1"
-    raw = json.dumps(dict(tasks={"3": dict(group="gpu1", label=lab, status=dict(Done=dict(result="Success"))),
-                                 "4": dict(group="other", label="x", status="Running")}))
-    assert PQ.parse_status("site-res", raw) == dict(jobs=PQ.parse(raw, [w["group"] for w in M.workers("site-res")])) \
-        and PQ.parse_status("site-res", raw)["jobs"] == [[3, lab, "Done", "Success"]]
+def types():
+    assert f"{{ timeout -k 60 {EV.BUILD_MIN}m nice -n 10 env CUDA_VISIBLE_DEVICES= bash " in EV.runner("site-res")[0]
+    assert "{ srun -p cpu-part --qos=normal -c 8 --mem=16G -t 120 bash " in EV.runner("site-slurm")[0]
+    assert f"{{ srun -p cpu-part --qos=normal -c 4 --mem=4G -t {EV.BUILD_MIN} bash " in EV.runner("site-slurm2")[0]
+    assert all(EV.runner(n)[1] == n for n in M.executors())
+    ok("env build launch: resident uses the local form (nice, no GPUs, BUILD_MIN); Slurm runs env_job (else transfer_job) in srun, "
+       "adding a time limit only when the options have none")
+    assert RS.status_args("site-res") == {} and SL.status_args("site-slurm") == {}
+    js = [dict(id=3, name="site-res-gpu1", state="running")]
+    assert RS.parse_status("site-res", js) == dict(jobs=js) and RS.parse_status("site-res", "garbage") == dict(jobs=None)
     assert SL.parse_status("site-slurm", "101|w|RUNNING|1:00|long|n1\n") == dict(squeue=[["101", "w", "RUNNING", "1:00", "long", "n1"]])
-    ok("status: pueue sends its pueue path and parses jobs of its worker groups; Slurm sends nothing more and parses squeue rows")
-    assert PQ.describe(M.workers("site-res")[0]) == "start site-res-gpu1"
+    ok("status: resident gives its jobs list (anything else: jobs None, not read as no workers); Slurm parses squeue rows")
+    assert RS.describe(M.workers("site-res")[0]) == "start site-res-gpu1"
     assert SL.describe(("long", "1:00:00", 3, "gpu")) == "submit 3 worker to long" and SL.describe(("normal", "1", 1, "cpu")) == "submit 1 CPU worker to normal"
-    assert PQ.worker_cmd("site-res", M.workers("site-res")[0]).startswith(M.machine("site-res")["pueue"] + " add -g gpu1 ")
+    root, py = M.machine("site-res")["root"], M.machine("site-res")["conda"][0] + "/bin/python3"
+    assert RS.worker_cmd("site-res", M.workers("site-res")[0]).startswith(
+        f"{py} {root}/{proto.ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')} start {root}/{proto.ROOT['jobs']} --name site-res-gpu1 -- ")
     assert SL.worker_cmd("site-slurm", M.workers("site-slurm")[0]) is None
-    ok("plan descriptions, worker start commands")
+    ok("plan descriptions; a resident worker starts as a job named by its worker id through the bundle's jobs.py, with the table's python")
     with_gpu = dict(M.MACHINES["site-slurm"], env_job="-p gpu-part --gres=gpu:1")
     for m, want in ((dict(M.MACHINES["site-slurm"], env_job=None, transfer_job=None), "site-slurm's entry has no env_job (the CPU partition's srun options)"),
                     (with_gpu, "site-slurm's env_job asks for a GPU: -p gpu-part --gres=gpu:1")):
@@ -121,41 +75,42 @@ def same_as_before():
             assert str(e) == want, e
         finally:
             M.MACHINES["site-slurm"] = old
-    assert PQ.env_launch("site-res", M.machine("site-res"), 5) is None
-    ok("env build: a Slurm entry without env_job or asking for a GPU is the same EnvError as before; pueue uses the local form")
-    assert PQ.check("x", dict(scheduler="pueue")) == ["a pueue executor needs workers"] and PQ.check("x", dict(workers=[{}])) == []
+    assert RS.env_launch("site-res", M.machine("site-res"), 5) is None
+    ok("env build: a Slurm entry without env_job or asking for a GPU is an EnvError")
+    assert RS.check("x", dict(scheduler="resident")) == ["a resident executor needs workers"] and RS.check("x", dict(workers=[{}])) == []
     assert SL.check("x", dict(workers=[{}], job_names="zz")) == [
         "a slurm executor needs jobs", "a slurm executor does not write workers (it submits jobs from jobs)",
         f"job_names 'zz' is not in slurm.STYLES ({sorted(SL.STYLES)})"]
     assert SL.check("x", dict(jobs=dict(gpu={}), job_names="star")) == []
-    ok("table checks: pueue needs workers; Slurm needs jobs, writes no workers, job_names in STYLES")
+    ok("table checks: resident needs workers; Slurm needs jobs, writes no workers, job_names in STYLES")
 
 
 def read_status():
-    """read_status runs on the executor: pueue status --json from the given path (~ expanded), squeue -u $USER with the fixed format."""
+    """read_status runs on the executor: resident reads its root's jobs dir (TASKQ_ROOT), Slurm runs squeue -u $USER with the fixed format."""
     d = fixture.tmpdir()
     fb = os.path.join(d, "bin")
     os.makedirs(fb)
-    for n, out in (("pueue", '{"tasks": {}}'), ("squeue", "101|w|RUNNING|1:00|long|n1")):
-        with open(os.path.join(fb, n), "w") as f:
-            f.write(f'#!/bin/bash\nprintf "%s\\n" "$@" > "$HOME/{n}.argv"\necho \'{out}\'\n')
-        os.chmod(os.path.join(fb, n), 0o755)
-    old = {k: os.environ.get(k) for k in ("HOME", "PATH", "USER")}
-    os.environ.update(HOME=d, PATH=fb + os.pathsep + os.environ["PATH"], USER="someone")
+    with open(os.path.join(fb, "squeue"), "w") as f:
+        f.write('#!/bin/bash\nprintf "%s\\n" "$@" > "$HOME/squeue.argv"\necho \'101|w|RUNNING|1:00|long|n1\'\n')
+    os.chmod(os.path.join(fb, "squeue"), 0o755)
+    root = os.path.join(d, "root")
+    jid = jobs.start(os.path.join(root, proto.ROOT["jobs"]), "site-res-cpu", "exit 0")
+    old = {k: os.environ.get(k) for k in ("HOME", "PATH", "USER", "TASKQ_ROOT", "TASKQ_STATE")}
+    os.environ.update(HOME=d, PATH=fb + os.pathsep + os.environ["PATH"], USER="someone", TASKQ_ROOT=root)
+    os.environ.pop("TASKQ_STATE", None)
     try:
-        assert PQ.read_status(dict(pueue="~/bin/pueue")) == '{"tasks": {}}\n'
-        assert open(os.path.join(d, "pueue.argv")).read().split() == ["status", "--json"]
+        got = RS.read_status({})
+        assert [(j["id"], j["name"]) for j in got] == [(jid, "site-res-cpu")] and RS.parse_status("site-res", got)["jobs"] == got, got
         assert SL.read_status({}) == "101|w|RUNNING|1:00|long|n1\n"
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[:4] == ["-u", "someone", "-h", "-o"]
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[4] == "%i|%j|%T|%M|%q|%R"
-        assert PQ.read_status(dict(pueue="/bin/false")) is None
     finally:
         for k, v in old.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    ok("read_status: pueue status --json (a leading ~ in the path expanded there), squeue -u $USER -h -o '%i|%j|%T|%M|%q|%R'; failing → None")
+    ok("read_status: resident lists the jobs of $TASKQ_ROOT's jobs dir; Slurm runs squeue -u $USER -h -o '%i|%j|%T|%M|%q|%R'")
 
 
 def via():
@@ -182,7 +137,7 @@ def via():
 
 def main():
     registry()
-    same_as_before()
+    types()
     read_status()
     via()
     print("all passed")

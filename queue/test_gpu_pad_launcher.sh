@@ -1,12 +1,8 @@
 #!/bin/bash
-# GPU pad launcher (gpu_pad_start.sh): when sourced through an env script (.taskq.toml's env_script, testdata/env.sh here),
-# when it starts, that it starts only once, and that it restarts after a failure.  bash queue/test_gpu_pad_launcher.sh
+# GPU pad launcher (gpu_pad_start.sh, sourced by worker_start.sh): when it starts, that it starts only once, and that it restarts after a failure.  bash queue/test_gpu_pad_launcher.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-CORE=$(dirname "$HERE")
-REPO=${TASKQ_REPO:-$CORE}; [[ -z ${TASKQ_REPO:-} && $CORE == */scripts/taskq ]] && REPO=${CORE%/scripts/taskq}
 source "$HERE/testdata/fixture.sh"
-ENV_SCRIPT=$REPO/$(python3 "$HERE/cfg.py" get env_script)
 T=$(mktemp -d)
 trap 'stop_pads; rm -rf "${T:?}"' EXIT
 SWITCH=$(TASKQ_ROOT=$T/root python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gpu_pad; print(gpu_pad.default_switch())' "$HERE")
@@ -54,7 +50,7 @@ source_it() {
                FAKE_PAD_ARGS=$T/args FAKE_PAD_FAILED=$T/failed TASKQ_CONFIG=$T/conf_pad
         local kv
         for kv in "$@"; do export "$kv"; done
-        source "$ENV_SCRIPT"
+        source "$HERE/gpu_pad_start.sh"
     )
 }
 source_it_twice() {
@@ -63,8 +59,8 @@ source_it_twice() {
                TASKQ_ROOT=$T/root TASKQ_GPU_PAD_RETRY_DELAY=0.1 \
                FAKE_PAD_ARGS=$T/args FAKE_PAD_FAILED=$T/failed \
                SLURM_JOB_ID=2001 CUDA_VISIBLE_DEVICES=0 TASKQ_CONFIG=$T/conf_pad
-        source "$ENV_SCRIPT"
-        source "$ENV_SCRIPT"
+        source "$HERE/gpu_pad_start.sh"
+        source "$HERE/gpu_pad_start.sh"
     )
 }
 stop_pads() {
