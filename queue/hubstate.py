@@ -6,6 +6,9 @@
     relay      relay's placement records per executor and task, input link sets and the rest of relay's bookkeeping
                (relay_store.update_state; relay and relay_transfer change it through there)
 
+and the hub loop's inputs outside the database: poke (a wake file for taskq hub run), later (a due time the running pass
+records; health.py writes the earliest as meta pass_due) and watches (what each executor's watch runs: relay.put_watches).
+
 Only on the hub. Writers create or migrate the database (connect(create=True)) and raise when it cannot be used (network
 file system, newer schema); readers return empty values when it is absent.
 """
@@ -20,6 +23,64 @@ import db as D  # noqa: E402
 
 TABLES = ("site", "record", "placed", "linkset", "relay")  # db.SCHEMA 4
 _TX = threading.local()  # the connection of the update_relay running in this thread (put_links writes through it)
+_DUE = []
+
+
+# ---------------- the hub loop ----------------
+def poke(kind, words=""):
+    """Ask taskq hub run for a pass: kind cmd (a command changed the queue; words: the command), poke (taskq hub poke) or full
+    (taskq hub poke --full) -> the wake file's name."""
+    import secrets
+    import cfg
+    import proto
+    d = cfg.state(proto.WAKE)
+    os.makedirs(d, exist_ok=True)
+    name = ".".join(x for x in (kind, "-".join(str(words).split()), secrets.token_hex(4)) if x)
+    with open(os.path.join(d, name), "w"):
+        pass
+    return name
+
+
+def later(t, why):
+    """Something this pass decided is not due yet becomes due at t (epoch seconds): the hub loop runs a pass then."""
+    if t is not None:
+        _DUE.append([float(t), str(why)])
+
+
+def due():
+    """The earliest [t, why] later recorded in this pass, or None."""
+    return min(_DUE) if _DUE else None
+
+
+def new_pass():
+    """Forget the due times recorded before (a process running more than one pass)."""
+    _DUE.clear()
+
+
+def _watch_path():
+    import cfg
+    import proto
+    return cfg.state(proto.WATCH + ".json")
+
+
+def watches():
+    """{executor: dict(agent=reached through its agent, run=taskq hub run runs the watch itself, entries=[[id, every, command],
+    ...])}, as the last pass recorded it; {} before any."""
+    try:
+        with open(_watch_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def put_watches(w):
+    if watches() == w:
+        return
+    p = _watch_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w") as f:
+        json.dump(w, f)
+    os.replace(p + ".tmp", p)
 
 
 def _dump(v):
@@ -63,7 +124,7 @@ def put_site(name, rec):
 
 
 def put_placement(rec):
-    """What the last real round's assignment decided (relay.run_all): dict(t, keys={key: why it was not sent}, by_site={key:
+    """What the last pass's assignment decided (relay.run_all, not a dry run): dict(t, keys={key: why it was not sent}, by_site={key:
     [[executor, reason]]}, sites={executor: why it got nothing}); read by taskq show."""
     db = _write()
     try:

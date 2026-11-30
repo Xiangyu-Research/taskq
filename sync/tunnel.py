@@ -155,7 +155,8 @@ def put_record(path, stat):
 
 # ---------------- file server on this machine ----------------
 # All transfers share one file server process on bind (_serve): the first transfer starts it, another starts it again if
-# it died, and it exits after IDLE seconds without sessions. Each transfer is a session:
+# it died, and it exits after IDLE seconds without sessions (never while a hub run is up: that one alone starts it then).
+# Each transfer is a session:
 # <server dir>/<token>.json holds the list, src / dst and the transfer process pid (the server drops sessions whose pid
 # is gone); progress (bytes moved, MD5 of sent files, whether received files match) is appended to <token>.out, which
 # the transfer process reads. Once the server has exited, any local account can listen on bind: a transfer process
@@ -469,7 +470,7 @@ def serve_main(bind, d):
         box.prune()
         if gate:
             gate.tick()
-        if n or (gate and gate.wanted()) or agent_box.resident(d):  # the web side, like an agent, may be called at any time
+        if n or (gate and gate.wanted()) or agent_box.resident(d) or hub_up():  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break
@@ -493,12 +494,32 @@ def srv_dir():
     return d
 
 
-def ensure_server(bind, d, key):
+def hub_run():
+    """The pid of the hub run up on this machine (taskq hub run, which owns the hub's services), or None."""
+    q = os.path.join(CORE, "queue")
+    if q not in sys.path:
+        sys.path.insert(0, q)
+    import cfg
+    return cfg.hub_run()
+
+
+def hub_up():
+    return hub_run() is not None
+
+
+def may_start():
+    """Whether this process may start or replace the file server: never in a dry run (TASKQ_DRY); where a hub run is up
+    only that process (which then keeps the server up: it does not exit when idle)."""
+    return not os.environ.get("TASKQ_DRY") and hub_run() in (None, os.getpid())
+
+
+def ensure_server(bind, d, key, start=None):
     """Make sure our file server runs on bind → True when it answers as ours now. Nothing there: start one (of two started at
     once, the second cannot bind and exits). Our server of an older version (or ours not answering): stop it and start
     this one; sessions live in files, so transfers of this version continue (their requests retry), an older version's
     transfers fail and are queued again. Anything else on bind (for longer than EXITING, the moment our server takes to
-    exit): RuntimeError, nothing is sent to it."""
+    exit): RuntimeError, nothing is sent to it. start: whether this process may start or replace it (default may_start());
+    when not, it only reports."""
     who = probe(bind, d, key)
     until = time.time() + EXITING
     while who == "other" and time.time() < until:  # our server exiting when idle: listening, no answer, pid file gone
@@ -509,6 +530,8 @@ def ensure_server(bind, d, key):
     if who == "other":
         raise RuntimeError(f"{bind} is taken by a process that is not this account's file server (it cannot answer with "
                            f"the key in {d}); not transferring through it")
+    if not (may_start() if start is None else start):
+        return False
     if who == "older":
         pid = server_pid(bind, d)
         if pid:
@@ -572,6 +595,9 @@ class Session:
                     pass
                 time.sleep(wait)
                 wait = min(2 * wait, 2)
+        if not may_start():
+            raise RuntimeError(f"the file server on {self.bind} does not answer as this taskq version, and only taskq hub run starts "
+                               f"or replaces it here")
         raise RuntimeError(f"cannot reach the file server at {self.url} (traefik route or tunnel)")
 
     def poll(self):

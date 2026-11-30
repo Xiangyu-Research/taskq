@@ -18,6 +18,7 @@ import db as D
 import events
 import proto
 import taskq
+import hubstate as HS
 
 ACTIVE = "active"
 
@@ -109,7 +110,6 @@ def _ours(key, why):
 
 
 def _holders(key):
-    import hubstate as HS
     import refill
     M = cfg.mtab()
     views = {n: (d or {}).get("tasks") or {} for n, d in HS.sites().items()}
@@ -246,7 +246,7 @@ def cmd_move(a):
         print(f"not moved: {bad}", file=sys.stderr)
         return taskq.REFUSED
     for it in rows(key=a.key):
-        if it["kind"] in ("move", "now", "rm"):
+        if it["kind"] in ("move", "rm"):
             print(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", file=sys.stderr)
             return taskq.REFUSED
     _clear_skips(a.key, a.to)
@@ -368,6 +368,8 @@ def run(dry=False, kinds=None):
             if state is None and rd.now > (it["deadline"] or rd.now + 1):
                 undo(it, rd)
                 state, note = "expired", f"gave up after {(rd.now - it['t']) / 3600:.0f} h: {it['note']}"
+            elif state is None and it["deadline"]:
+                HS.later(it["deadline"] + 1, f"taskq {it['kind']} {it['key']} gives up")
         except Exception as e:  # noqa: BLE001  one intent's error stays with it
             state, note = None, None
             stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this round ({type(e).__name__}: {e})"[:300]

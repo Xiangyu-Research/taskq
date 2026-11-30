@@ -5,11 +5,11 @@ queue, fetches results back to the store and archives them. The hub only coordin
 and the executor (relay_transfer.py), and executors never talk to each other. Remote commands and the root layout are in
 relay_remote.py, hub-side bookkeeping and remote cleanup in relay_store.py.
 
-Every health check (monitor/health.py, every 30 minutes) calls run_all through queue/feed.py's run_all (the only entry point
+Every scheduling pass (monitor/health.py) calls run_all through queue/feed.py's run_all (the only entry point
 for sending tasks): read remote state with one ssh; plan stage/fetch/archive/release per task; then assign unclaimed tasks to
 executors; finally execute the plan and top up worker jobs. See queue/README.md for the full flow.
 
-    taskq plan                                     what this round would do (the health check's dry run), sending included
+    taskq plan                                     what a pass would do now (its dry run), sending included
     taskq internal stage <name> <key> --nice N [--no-add]   stage inputs and add to the remote queue (--no-add: only stage, clear the missing-input marker)
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
     taskq internal archive <key>                   back up this task's store results to the backup machine and verify
@@ -234,7 +234,7 @@ def io_task(s, step, key, since=0):
 def again(s, step, key, since=0, code=0, now=None):
     """The newest run of this step failed (not stopped by hand) and the failures since the code last changed (code: state
     bundle_since; a new bundle may fix what failed) have not used up proto.XFER_WAITS -> True: the wait after the newest has
-    passed, queue it again; None: wait (neither queue nor report); False: no automatic retry."""
+    passed, queue it again; None: wait (neither queue nor report; the due time goes to hubstate.later); False: no automatic retry."""
     def failed(t):
         return (t["status"] not in LIVE and t["status"] != "Success" and t.get("code") != NOSLOT_RC
                 and not (t.get("result") == "Killed" or t.get("code") == 143))
@@ -243,7 +243,21 @@ def again(s, step, key, since=0, code=0, now=None):
     if not ts or not failed(ts[-1]) or n > len(proto.XFER_WAITS):
         return False
     end = C.pueue_time(ts[-1].get("end"))
-    return end is None or (now or time.time()) >= end + proto.XFER_WAITS[n - 1] or None
+    if end is None or (now or time.time()) >= end + proto.XFER_WAITS[n - 1]:
+        return True
+    HS.later(end + proto.XFER_WAITS[n - 1], f"{step} {key}")
+    return None
+
+
+def stage_retry(sg, key, now):
+    """A stage that found no slot (exit stage_later) is tried again STAGE_RETRY after it ended: whether that time has come (else
+    it is recorded as a due time)."""
+    end = C.local_time(sg.get("end"))
+    t = (end.timestamp() if end else 0) + proto.STAGE_RETRY
+    if now >= t:
+        return True
+    HS.later(t, f"stage {key}")
+    return False
 
 
 def plan(s, name, rs, st, now=None):
@@ -264,6 +278,9 @@ def plan(s, name, rs, st, now=None):
     if rs is None:
         acts = [dict(op="beat", key=t["key"]) for t in mine if t["state"] != "done"]
         last = (st.get("last_ok") or {}).get(name, 0)
+        if acts:  # read it again with a backoff; the alert comes once SITE_FRESH has passed
+            due = now + (min(max(300, now - last), 2400) if last else 300)
+            HS.later(min(due, last + proto.SITE_FRESH + 1) if now - last <= proto.SITE_FRESH else due, f"read {name}")
         if acts and now - last > proto.SITE_FRESH:
             stuck[alert_id("site", name, "down")] = alert(
                 f"cannot read {L}'s status{f' for {(now - last) / 3600:.0f} h' if last else ''} (ssh down, or its storage hangs);"
@@ -291,6 +308,8 @@ def plan(s, name, rs, st, now=None):
     def late(key, ft):
         """Fetched, but the hub queue still does not show it as done after a while: report it."""
         end = C.local_time(ft.get("end"))
+        if end is not None and now - end.timestamp() <= proto.FETCH_LATE:
+            HS.later(end.timestamp() + proto.FETCH_LATE + 1, f"fetched {key}")
         if end is not None and now - end.timestamp() > proto.FETCH_LATE:
             stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched and archived successfully ({M.hub()} task {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", task=ft["id"], status=ft["status"])
@@ -360,11 +379,12 @@ def plan(s, name, rs, st, now=None):
                     acts[-1:] = ([dict(op="drop", key=key, rkey=key, gone=True)] if key in keys else []) + [dict(
                         op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
                 elif sg is None or sg["status"] == "Success" or noslot or retry:
-                    acts.append(dict(op="stage", key=key, nice=t["nice"]))
+                    if not noslot or stage_retry(sg, key, now):
+                        acts.append(dict(op="stage", key=key, nice=t["nice"]))
                     if noslot and now - since > proto.NOSLOT_ALERT:
                         stuck[alert_id("site", name, "stage")] = alert(
                             f"{key} for {L} has not been staged for {(now - since) / 3600:.0f} h (no CPU job slot, or the checkpoint source is still claimed)"
-                            f" ({M.hub()} task {sg['id']}, retried every check)", key=key, hours=round((now - since) / 3600, 1), task=sg["id"])
+                            f" ({M.hub()} task {sg['id']}, tried again every so often)", key=key, hours=round((now - since) / 3600, 1), task=sg["id"])
                 elif sg["status"] not in LIVE and retry is False:
                     stuck[alert_id("relaystage", key)] = alert(f"staging {key} to {L} failed on {M.hub()} task {sg['id']} ({sg['status']}); claim kept."
                                                                f" See pueue log {sg['id']}, then pueue remove {sg['id']} to retry next check",
@@ -382,8 +402,10 @@ def plan(s, name, rs, st, now=None):
             elif ast == "input":  # remote side found missing inputs before starting (taskq.py missing): restage only the missing ones, rebuild views, then clear the marker
                 sg = io_task(s, "relay_stage", key, a.get("input_since") or since)
                 retry = again(s, "relay_stage", key, a.get("input_since") or since, code, now)
-                if sg is None or sg["status"] == "Success" or (sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC) or retry:
-                    acts.append(dict(op="restage", key=key))
+                noslot = sg is not None and sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC
+                if sg is None or sg["status"] == "Success" or noslot or retry:
+                    if not noslot or stage_retry(sg, key, now):
+                        acts.append(dict(op="restage", key=key))
                 elif sg["status"] not in LIVE and retry is False:
                     stuck[alert_id("relaystage", key)] = alert(f"restaging missing inputs for {key} to {L} failed on {M.hub()} task {sg['id']} ({sg['status']}); claim kept."
                                                                f" See pueue log {sg['id']}, then pueue remove {sg['id']} to retry next check",
@@ -394,7 +416,9 @@ def plan(s, name, rs, st, now=None):
                 due = taskq.retry_due(ft, done)
                 if due is not None and now >= due:
                     acts.append(dict(op="forget", key=key, rkey=a["key"], why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
-                elif due is None:
+                elif due is not None:
+                    HS.later(due, f"retry {key}")
+                else:
                     stuck[alert_id("site", name, "fail", key)] = alert(
                         f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
                         + (f" Last log line: {why}." if why else "")
@@ -639,13 +663,14 @@ def execute(name, acts, s, run_add=None, stuck=None):
     def master(args):
         r = taskq.run(args)
         return r[0], r[1] + r[2]
-    beats = [a["key"] for a in acts if a["op"] == "beat"]
-    lost = set()  # no longer assigned to it in the hub queue (released or reassigned elsewhere): do not touch these this round
+    busy = {a["key"] for a in acts if a["op"] != "beat"}
+    beats = [a["key"] for a in acts if a["op"] == "beat" and a["key"] in busy]  # guards those actions against a release that raced this pass
+    lost = set()  # no longer assigned to it in the hub queue (released or reassigned elsewhere): do not touch these this pass
     if beats:
         rc, out, err = taskq.run(["beat", "--strict", "--worker", name, "--"] + beats)
         if rc == proto.EXIT["lost"]:
             lost = set(out.split()) & set(beats)
-            msgs.append(f"{L} no longer holds the claim on: {', '.join(sorted(lost))}; leaving them alone this round")
+            msgs.append(f"{L} no longer holds the claim on: {', '.join(sorted(lost))}; leaving them alone this pass")
         elif rc:
             msgs.append(f"could not renew the claim for {L} ({RM.err_tail(out + err, 150)})")
     kept = set()  # not removed over there: do not release in the hub queue (another executor would claim it and run it in two places)
@@ -690,19 +715,19 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 lab = label("relay_stage", k)
                 cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} stage {name} {shlex.quote(k)} " + (
                     "--no-add" if a["op"] == "restage" else f"--nice {int(a['nice'])}")
-                tid = add(M.hub(), lab, "relay_stage", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(refill.then_check(cmd, lab)),
+                tid = add(M.hub(), lab, "relay_stage", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd),
                           to=name, group=proto.IO_GROUP)
                 msgs.append(f"queued {'restage of missing inputs' if a['op'] == 'restage' else 'staging'} for {k} to {L} ({M.hub()} task {tid})")
             elif a["op"] == "fetch":
                 lab = label("relay_fetch", k)
                 cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} fetch {name} {shlex.quote(k)}"
-                tid = add(M.hub(), lab, "relay_fetch", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(refill.then_check(cmd, lab)),
+                tid = add(M.hub(), lab, "relay_fetch", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd),
                           to=name, group=proto.IO_GROUP)
                 msgs.append(f"{k} is done on {L}; queued fetch ({M.hub()} task {tid})")
             elif a["op"] == "archive":
                 lab = label("relay_archive", k)
                 cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} archive {shlex.quote(k)}"
-                tid = add(M.hub(), lab, "relay_archive", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(refill.then_check(cmd, lab)),
+                tid = add(M.hub(), lab, "relay_archive", k, f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd),
                           to=name, group=proto.IO_GROUP)
                 msgs.append(f"queued archive of {k} from {L} ({M.hub()} task {tid})")
             elif a["op"] == "drop":
@@ -823,7 +848,7 @@ def env_builds(s, name, rows, now, dry, stuck):
     cmd = f"python3 {shlex.quote(cfg.local('sites', 'envs_cli.py'))} env {name} {shlex.quote(env)} --variant {shlex.quote(v)}"
     try:
         tid = refill.add(hub, lab, proto.ENV_BUILD, f"{name}:{env}",
-                         f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(refill.then_check(cmd, lab)), to=name, group=proto.IO_GROUP)
+                         f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd), to=name, group=proto.IO_GROUP)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relayadd", name, proto.ENV_BUILD, env)] = alert(f"env {env} on {L}: could not queue the env build on {hub} ({RM.err_tail(str(e), 200)}); will retry next check",
                                                                          machine=name, step=proto.ENV_BUILD, key=env)
@@ -833,9 +858,9 @@ def env_builds(s, name, rows, now, dry, stuck):
 
 def run_all(s, dry=False, times=None):
     """Called by health.py → (messages, stuck {problem id: text}). Read and prepare each executor (prepare), assign unclaimed
-    hub tasks to them in one pass (assign), act per machine (finish), then the store's daily orphan sweep (sweep_orphans).
-    times: a dict that gets each part's seconds (prepare:<machine>, assign, finish:<machine>, orphans). Executors get their
-    bundle in prepare; the store and other code_only machines got theirs at the start of the round (update_code)."""
+    hub tasks to them in one go (assign), then act per machine (finish). times: a dict that gets each part's seconds
+    (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare; the store and other code_only machines
+    got theirs at the start of the pass (update_code)."""
     events, stuck, ctxs = [], {}, {}
     times = {} if times is None else times
     t0 = [time.time()]
@@ -844,6 +869,11 @@ def run_all(s, dry=False, times=None):
         t = time.time()
         times[part] = round(t - t0[0], 1)
         t0[0] = t
+    if not dry:
+        try:
+            put_watches()
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("relay", "watch")] = f"recording the executors' watch failed: {type(e).__name__}: {e}"[:300]
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
     for name in M.executors():
@@ -874,17 +904,75 @@ def run_all(s, dry=False, times=None):
         events += ev
         stuck.update(st_)
         lap(f"finish:{name}")
-    if not dry:
-        try:
-            events += sweep_orphans(ctxs)
-        except Exception as e:  # noqa: BLE001
-            stuck[alert_id("relay", "orphans")] = f"queue/relay.py orphan sweep failed: {type(e).__name__}: {e}"[:300]
-        try:
-            prune_bundles(wanted_bundle()[0])
-        except Exception as e:  # noqa: BLE001
-            events.append(f"failed to clean up old bundles on the hub: {e}")
-        lap("orphans")
     return events, stuck
+
+
+def observe(s):
+    """A progress pass: read each executor that runs tasks of the hub queue and record what it shows (write_status: progress
+    and ETA rows read it); when its plan holds anything but beats, a change was missed: wake the hub for a pass (hubstate.poke).
+    -> messages."""
+    mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
+    busy = {t.get("worker") for t in mtq.get("tasks", []) if t.get("state") == proto.S_CLAIMED}
+    msgs = []
+    for name in M.executors():
+        if name not in busy or M.paused(name):
+            continue
+        rs = remote_status(name)
+        if rs is None:
+            continue
+        st = ST.load_state()
+        write_status(name, rs, st)
+        acts = [a for a in plan(s, name, rs, st)[0] if a["op"] != "beat"]
+        if acts:
+            HS.poke("missed", name)
+            msgs.append(f"{RM.conf(name)['label']}: a change was not acted on ({', '.join(sorted({a['op'] for a in acts}))}); asked for a pass")
+    return msgs
+
+
+def sweep():
+    """The store's orphan sweep (taskq internal sweep, a hub IO job the daily upkeep queues): it walks the store's whole data and
+    blob dirs (minutes on cold metadata) → exit code."""
+    name = M.store()
+    rs = remote_status(name)
+    if rs is None:
+        print(f"relay.py sweep: cannot read {name}'s status", file=sys.stderr)
+        return 1
+    msgs, _ = cleanup(name, rs, orphans=True)
+    log(msgs, name)
+    print("\n".join(msgs) or "nothing to remove")
+    return 0
+
+
+def watch_spec(name):
+    """What machine name's agent watches → [[id, every, command], ...]: its queue digest (taskq.py digest; D lines for the
+    root against the cleaning threshold and for the disk alert) and its scheduler's digest (executors digest_cmd)."""
+    m = RM.conf(name)
+    disks = [f"{RM.root(name)}:{m['budget'][0]}"] + ([f"{m['disk'][0]}:{m['disk'][1]}"] if m.get("disk") else [])
+    q = f"{RM.prefix(name)} {RM.py(name)} {cfg.bundle_rel('queue', 'taskq.py')} digest" + "".join(f" --disk {shlex.quote(d)}" for d in disks)
+    out, ex = [["queue", proto.WATCH_EVERY, q]], EX.of(name)
+    if ex is not None:
+        out.append(["sched", *ex.digest_cmd(name)])
+    return out
+
+
+def put_watches():
+    """Record what each executor's watch runs (hubstate.put_watches) for taskq hub run: it runs the commands itself for a machine
+    without an agent (not while paused) and checks that each agent's runs keep coming."""
+    w = {}
+    for name in M.executors():
+        ag = bool(RM.conf(name).get("agent"))
+        w[name] = dict(agent=ag, run=not ag and not M.paused(name), entries=watch_spec(name))
+    HS.put_watches(w)
+
+
+def sync_watch(name):
+    """Give name's agent the current watch list when the one it reports differs → notes."""
+    import agent_box
+    w, spec = agent_box.watch_state(name), watch_spec(name)
+    if w is None or w["watch_set"] == agent_box.watch_digest(spec):
+        return []
+    ok, msg = agent_box.set_watch(name, spec)
+    return [] if ok else [f"{RM.conf(name)['label']}: setting its watch failed: {msg}"]
 
 
 def prepare(s, name, dry):
@@ -914,6 +1002,8 @@ def prepare(s, name, dry):
             rs = None  # same: on timeout or build failure the remote side still has the old bundle
     if ph is not None and rs is ph:  # no deploy (same bundle) or still unreadable after deploying
         rs = None
+    if rs is not None and not dry and RM.conf(name).get("agent"):
+        notes += sync_watch(name)
     if rs is not None and not dry:
         ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))))
         write_status(name, rs, ST.load_state())
@@ -930,8 +1020,8 @@ def prepare(s, name, dry):
 
 
 def cleanup(name, rs, orphans=False):
-    """Remove data views and blobs nothing needs on name (relay_store.gc; orphans: also the store's orphan sweep, which records
-    orphans_at when it ran) → (notes, whether anything was removed)."""
+    """Remove data views and blobs nothing needs on name (relay_store.gc; orphans: also the store's orphan sweep) → (notes,
+    whether anything was removed)."""
     L = RM.conf(name)["label"]
     try:
         st = ST.load_state()
@@ -940,8 +1030,6 @@ def cleanup(name, rs, orphans=False):
         keep |= {v for v, t in reg.items() if time.time() - t < proto.VIEW_KEEP}
         g = ST.gc(name, keep, RM.op, views=reg, free=rs.get("free") if RM.conf(name).get("cap") else None,
                   blob_free=rs.get("blob_free") if RM.conf(name).get("blob_cap") else None, orphans=orphans)
-        if orphans and g is not None:
-            ST.update_state(lambda x: x.setdefault("orphans_at", {}).update({name: time.time()}))
         if g and g["removed_views"]:
             ST.update_state(lambda x: [((x.get("views") or {}).get(name) or {}).pop(v, None) for v in g["removed_views"]])
         if g and (g["removed_views"] or g["removed_blobs"]):
@@ -950,18 +1038,6 @@ def cleanup(name, rs, orphans=False):
     except Exception as e:  # noqa: BLE001
         return [f"{L} cleanup failed: {e}"], False
     return [], False
-
-
-def sweep_orphans(ctxs):
-    """The store's orphan sweep, once per proto.ORPHAN_EVERY, after every executor has been sent its work: it walks the store's
-    whole data and blob dirs (minutes on cold metadata), and the sites are handled one after another → messages."""
-    name = M.store()
-    c = ctxs.get(name)
-    if not c or c["rs"] is None or time.time() - (ST.load_state().get("orphans_at") or {}).get(name, 0) < proto.ORPHAN_EVERY:
-        return []
-    msgs = cleanup(name, c["rs"], orphans=True)[0]
-    log(msgs, name)
-    return msgs
 
 
 def push_switches(name, rs, dry, now=False, run=None):
@@ -1046,11 +1122,12 @@ def main(argv):
     p.add_argument("name")
     p = sub.add_parser("resend", help="replace staged tasks' specs in the remote queue with the hub's current ones")
     p.add_argument("name")
+    sub.add_parser("sweep", help="the store's orphan sweep: remove blobs and data no task uses")
     a = ap.parse_args(argv)
     if getattr(a, "name", None):
         a.name = machine_name.key(a.name)
-    why = C.format_problem() if a.cmd in ("stage", "fetch", "archive") else None
-    if why:  # steps of a hub round: not on state in another format (taskq self migrate first)
+    why = C.format_problem() if a.cmd in ("stage", "fetch", "archive", "sweep") else None
+    if why:  # hub IO jobs: not on state in another format (taskq self migrate first)
         print(f"{ap.prog} {a.cmd}: not run: {why}", file=sys.stderr)
         return 1
     if a.cmd == "archive":
@@ -1064,6 +1141,8 @@ def main(argv):
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
     if a.cmd == "status":
         return status_cmd(ap.prog, a.name)
+    if a.cmd == "sweep":
+        return sweep()
     if not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return 2 if a.cmd == "stage" else proto.EXIT["gone"]

@@ -17,7 +17,7 @@ import experiments as E  # noqa: E402
 
 # Display names of core steps; plugin labels.py adds more, steps without one use their name
 STEPS = {"train": "training", "archive": "archive", "relay_fetch": "fetch results", "relay_stage": "stage data", "relay_archive": "archive",
-         proto.ENV_BUILD: "build env"}
+         "relay_sweep": "orphan sweep", proto.ENV_BUILD: "build env"}
 QUIET = ["train", "archive"]  # intermediate steps: not listed in progress reports (plugin ones are appended)
 PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
 cfg.extend(globals(), "labels")

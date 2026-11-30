@@ -28,13 +28,13 @@ MACHINE_FIELDS = {
     "transfer_job": ("str?", None, "slurm: srun args for large transfers on a compute node"),
     "env_job": ("str?", None, "slurm: srun args for building envs on a compute node; None = use transfer_job"),
     # roles
-    "roles": ("roles", (), "hub (hub queue, health check), store (home of results, data dir in data), backup (archive backups go to backup)"),
+    "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (archive backups go to backup)"),
     "repo": ("str?", None, "hub: the project clone its timed commands use"),
     "data": ("str?", None, "store: data dir (home of results)"),
     "backup": ("str?", None, "backup: where archive backups go (data dir layout)"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
     "quick": ("str?", None, "store: metrics address of the standing temporary tunnel to its file service (a cloudflared quick tunnel started with --metrics, such as http://127.0.0.1:20999); executors with quick_tunnel get the address it reports"),
-    "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each health round hands them to it); empty = neither"),
+    "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each pass hands them to it); empty = neither"),
     # execution
     "root": ("str?", None, "root (blobs, data, code, queue, state, tmp); executors and the store need it"),
     "scheduler": ("sched?", None, "executor type: pueue (resident workers), slurm (submit worker jobs) or one from the executors plugin"),
@@ -90,7 +90,8 @@ OUTPUT_FIELDS = {
     "push_token": ("str", "~/.config/taskq/ntfy_token", "file holding an access token for the push server (sent as Authorization: Bearer when the file exists)"),
     "push_detail": ("bool", True, "False: a push says only how many items need attention, never task names, paths or error text"),
     "logs": ("str?", None, "dir for each machine's on_boot.log (its @reboot output); None = logs/ in the machine's own state dir (its root's state/ when it has a root)"),
-    "heartbeat": ("str?", None, "URL fetched after every finished health check round, so an outside service (a dead-man's switch) alerts when rounds stop"),
+    "heartbeat": ("str?", None, "URL taskq hub run fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop"),
+    "quiet_hours": ("hours?", (22, 8), "(start hour, end hour), hub time: in between only urgent problems are pushed, the rest when they end; None = push at any hour"),
 }
 
 

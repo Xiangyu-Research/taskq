@@ -8,7 +8,7 @@
     taskq switches [--json]
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
-stops counting at once and the health check removes it with an event. Reading never raises: no hub database (an executor, a
+stops counting at once and the next pass removes it with an event. Reading never raises: no hub database (an executor, a
 test without TASKQ_DB) means the policy.py defaults. Executors get their part (drain, GPU pad) from relay.push_switches."""
 import argparse
 import getpass
@@ -23,6 +23,7 @@ sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import db as D  # noqa: E402
 import events  # noqa: E402
+import hubstate as HS  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
 VERB = dict(queue="queue off", drain="drain", pause="pause", hold="hold", gpu_pad="pad off")
@@ -198,12 +199,14 @@ def drop(name, target="", reason="cleared", who=None, now=None):
 
 
 def prune(now=None):
-    """Remove switches whose time is up, each with an event (health check) → messages."""
+    """Remove switches whose time is up, each with an event (a pass); the next end is recorded as a due time → messages."""
     now = time.time() if now is None else now
     out = []
     for r in all_rows():
-        if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="health check", now=now):
+        if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now):
             out.append(f"switch {r['name']} {r['target']} {r['value']} ended (set until {when(r['until'])})".replace("  ", " "))
+        elif r["until"]:
+            HS.later(r["until"], f"switch {r['name']} {r['target']} ends")
     return out
 
 
@@ -258,13 +261,13 @@ def show(rs, now=None):
 
 
 def push_now(name):
-    """After a drain or GPU pad change: bring that machine's copy up to date now, as the next health check would → lines."""
+    """After a drain or GPU pad change: bring that machine's copy up to date now, as the next pass would → lines."""
     try:
         import relay
         msgs, stuck = relay.push_switches(name, None, False, now=True)
         return msgs + list(stuck.values())
     except Exception as e:  # noqa: BLE001
-        return [f"could not reach {name} now ({type(e).__name__}: {e}); the next health check does it"]
+        return [f"could not reach {name} now ({type(e).__name__}: {e}); the next pass does it"]
 
 
 CMDS = dict(drain="drain", pause="pause", hold="hold", queue="queue", off="gpu_pad")

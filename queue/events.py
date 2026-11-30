@@ -1,7 +1,7 @@
 """Event log: one table (log) in the hub database for scheduler and human events.
 
     taskq events [...]    taskq note "<text>" [...]    taskq progress [...]
-add() never raises: when the database is busy or broken, events go to a spool file next to it and are imported on the next tick (flush()). No database (executors) stores nothing. `taskq events -f` follows it.
+add() never raises: when the database is busy or broken, events go to a spool file next to it and are imported on the next pass (flush()). No database (executors) stores nothing. `taskq events -f` follows it.
 Times (--since/--until/--at): "YYYY-MM-DD[ HH:MM[:SS]]" or relative "30m", "2h", "3d".
 """
 import argparse
@@ -70,7 +70,7 @@ def lines(source, msgs, db=None, **kw):
 
 
 def flush(db):
-    """Import the spool (in a hub tick, after connect(create=True))."""
+    """Import the spool (in a hub pass, after connect(create=True))."""
     p = spool_path()
     if not os.path.exists(p):
         return 0
@@ -97,9 +97,8 @@ def flush(db):
 def when(s, now=None):
     """'2h' / '3d' / '30m' (that long ago) / 'YYYY-MM-DD[ HH:MM[:SS]]' -> epoch seconds."""
     now = now or time.time()
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)([mhd])", s.strip())
-    if m:
-        return now - float(m.group(1)) * dict(m=60, h=3600, d=86400)[m.group(2)]
+    if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", s.strip()):
+        return now - proto.seconds(s)
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
         try:
             return time.mktime(time.strptime(s.strip(), fmt))
@@ -111,7 +110,7 @@ def when(s, now=None):
 def ahead(s, now=None):
     """'2h' / '3d' / '30m' from now, or an absolute time -> epoch seconds."""
     now = now or time.time()
-    return 2 * now - when(s, now) if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", s.strip()) else when(s, now)
+    return now + proto.seconds(s) if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", s.strip()) else when(s, now)
 
 
 def retries(key, site, now=None):
@@ -238,7 +237,7 @@ def cmd_events(argv):
         return 2
     db = D.connect(ro=True)
     if db is None:
-        print(f"taskq events: no database at {D.path()} (the first tick on the hub creates it)", file=sys.stderr)
+        print(f"taskq events: no database at {D.path()} (the first pass on the hub creates it)", file=sys.stderr)
         return 1
     q = dict(since=since, until=until, key=a.key, site=site_key(a.site), source=a.source, kind=a.kind, level=a.level, grep=a.grep)
     rows = query(db, limit=a.n, **q)

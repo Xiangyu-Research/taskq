@@ -116,6 +116,13 @@ def worker_cmd(name, w):
     return f"{c['pueue']} add -g {w['group']} -l {proto.WORKER_LABEL}{w['id']} -- {shlex.quote('exec bash -c ' + shlex.quote(run))}"
 
 
+def digest_cmd(name):
+    """pueue status --json with its keys sorted and without each task's envs: pueue writes those maps in a new order on every
+    call; the rest changes only when a task or group does."""
+    canon = 'import json,sys; d=json.load(sys.stdin); [t.pop("envs",None) for t in d["tasks"].values()]; print(json.dumps(d,sort_keys=True))'
+    return proto.WATCH_EVERY, f"{R.q(M.machine(name)['pueue'])} status --json | python3 -c {shlex.quote(canon)}"
+
+
 def start_worker(name, run, w):
     """Start worker w → (ok, output). run: fn(command) → (exit code, output)."""
     rc, out = run(worker_cmd(name, w))

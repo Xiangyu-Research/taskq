@@ -5,11 +5,13 @@ joined through a machine table that claim tasks from the queue, train, and relea
 sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed, and executor
 disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
 
-On the hub, the agent's clock runs a health check every 30 minutes (`taskq tick`): check every machine, push problems, queue downstream steps,
-send tasks to executors, top up workers, and fetch results. One round runs at a time: a round started while another is still
-running (a manual `taskq tick`, a slow round) skips itself, a round slower than 25 minutes is reported, and one still running after
-2 hours makes the skipped rounds push an alert; a broken config or a crashing round is pushed too, and with `OUTPUTS["heartbeat"]`
-set, every finished round fetches that URL so an outside service notices when rounds stop. The scheduler knows no specific model or training code: how a kind of task runs,
+On the hub, `taskq hub run` runs a scheduling pass whenever something changes: check every machine, push problems, queue downstream
+steps, send tasks to executors, top up workers, and fetch results. A command that changes the queue wakes it, each executor's agent
+reports when that machine's queue or jobs change, and each pass records when it next needs to look again (a retry wait, the end of a
+switch or of the quiet hours). One pass runs at a time; a slow pass is reported and one that hangs is
+killed, a broken config or a crashing pass is pushed, and with `OUTPUTS["heartbeat"]` set the hub fetches that URL while its passes
+succeed, so an outside service notices when they stop. How the hub loop works and its timings are in [`queue/README.md`](queue/README.md)
+("The hub loop", "Timings"). The scheduler knows no specific model or training code: how a kind of task runs,
 which env and data it needs, and how it counts as done all live in the project's recipes (plugins) and experiment table; how many
 tasks share a GPU and when to yield memory follows live state (GPU utilisation, memory, failure records).
 
@@ -27,16 +29,17 @@ source. Repeating is fine: an existing install is updated (`taskq self update`, 
 
 Claude Code skills for operating taskq are in [`skills/`](skills/): `taskq-check` (check, alerts and failures), `taskq-ship` (releasing
 changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm executors: next GPU, utilisation, cancellation risk, priority). `install.sh` runs `skills/link.sh`, which links them into `~/.claude/skills` when `~/.claude` exists;
-run it again after an update that adds or removes a skill (a hub's clock can run it after `taskq self update`). The skills hold only what
+run it again after an update that adds or removes a skill (on the hub, `taskq hub run` runs it after each `taskq self update` it does). The skills hold only what
 is general; a project adds its own notes in `.claude/taskq/<skill name without taskq->.md` (`check.md`, `add.md`, ...), which each skill reads first.
 
 Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to build envs from env specs
 `<config>/specs/*.yml`), ssh; [pueue](https://github.com/Nukesor/pueue) on pueue machines, the hub and the store
 (`queue/install_pueue.sh` installs it, checking each file's sha256: pinned for the default version, given on the command line for any
 other); conda on executors (the machine table's `conda`).
-`taskq site setup [machine]` creates each machine's pueue daemon and groups and writes its agent clock (boot step; on the hub the
-health check). For another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it
-writes there comes from the current core and project, and a new machine can be set up before the health check has reached it.
+`taskq site setup [machine]` creates each machine's pueue daemon and groups and writes its agent clock (boot step and the project's
+timed commands). For another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it
+writes there comes from the current core and project, and a new machine can be set up before a pass has reached it. On the hub, where
+`taskq hub run` is up, only that process starts the pueue daemon.
 
 ## Project (`.taskq.toml`)
 
@@ -48,11 +51,11 @@ plugins = ["plugins"]    # plugins dir (recipes.py, labels.py, readers/)
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
-`.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each health round on the hub writes `~/.config/taskq/live.json`
+`.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
 (the repo it runs and its git origin): the hub's file service makes documents and runs commands for signed-in machines in that
 repo (queue/README.md "Runs"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
 the hub database: when it is older than the code running them (a checkout ahead of the installed taskq), they read a migrated private
-copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real round of the installed code.
+copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass of the installed code.
 
 | file | what it holds |
 |---|---|
@@ -78,15 +81,15 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
-| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last round sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |
+| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |
 | `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks) |
-| `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check) |
+| `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
 | `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped now and removed once its executor releases it (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
-**One-step operations** (kept in the hub database and carried on by each health check round; `taskq intents` lists them)
+**One-step operations** (kept in the hub database and carried on by each pass; `taskq intents` lists them)
 
 | command | what it does |
 |---|---|
@@ -97,8 +100,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq tick` | one health check (really does it: push, queue downstream steps, send tasks; -n is taskq plan) |
-| `taskq plan` | dry run of one health check: problems it would find, what it would queue downstream, which tasks it would send |
+| `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
 | `taskq problems` | what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json]) |
 | `taskq notice set` | post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text) |
 | `taskq notice clear` | remove (<name>...) |
@@ -161,7 +163,8 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
-| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its pueue daemon, clock and file server running, in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
+| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its pueue daemon, clock and file server running and schedule (a pass whenever something changes, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
+| `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--full`: a reconcile, as at its start; `--wait`: until it has run, then print how it ended) |
 | `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
 | `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |
@@ -175,7 +178,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 |---|---|
 | `taskq log` | `taskq show <key> --log` for one data dir (`<key> --data DIR [--json]`) |
 | `taskq boot` | boot (the clock's @reboot): start pueued, put interrupted tasks back |
-| `taskq pueue-status` | each pueue machine's queue (--json: one line for the health check; people read `taskq site status <machine>`) |
+| `taskq pueue-status` | each pueue machine's queue (--json: one line for the scheduling pass; people read `taskq site status <machine>`) |
 | `taskq worker next` | claim one task |
 | `taskq worker beat` | heartbeat |
 | `taskq worker release` | release |
@@ -188,9 +191,12 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq spec collect` | training state on this machine (for cross-version reads): one @@JSON line |
 | `taskq spec export` | what sending a task needs: files to transfer, views, dirs to fetch (JSON) |
 | `taskq spec import` | check fetched results (done markers, verify), place them in --dst (JSON) |
-| `taskq internal stage` | transfer data and add to the executor queue (exit 75 when it cannot fit this round) |
+| `taskq internal stage` | transfer data and add to the executor queue (exit 75 when no slot) |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
+| `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--full`, `--progress`: observe only, `--housekeep`: daily upkeep) |
+| `taskq internal sweep` | the store's orphan sweep (queued by the daily upkeep) |
+| `taskq internal digest` | one line per state of this machine's queue (the agent's watch reports a hash of it) |
 
 <!-- /commands -->
 
@@ -269,11 +275,12 @@ and `bin/taskq` mean the full suite):
 | `monitor/overview.py` | `test_overview.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
-| `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py` |
+| `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
+| `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py` |
 | `monitor/gpu_log.sh` | `test_gpu_log.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
-| anything crossing modules (send, transfer, finish, fetch in one round) | `test_e2e.py` (pueue, separate store and fake Slurm layouts) |
+| anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (pueue, separate store and fake Slurm layouts) |
 <!-- /tests -->
 
 ## Example project
@@ -291,8 +298,8 @@ The fixed test config [`queue/testdata/`](queue/testdata/) shows every field in 
 
 ## Conventions
 
-- One version only: pushing to `main` is going live; the hub runs `taskq self update` next round, executor bundles are rebuilt and
-  pushed next round, and running workers switch bundles when they go idle.
+- One version only: pushing to `main` is going live; `taskq hub run` sees the new commit within `GIT_EVERY` and runs `taskq self update`,
+  executor bundles are rebuilt and pushed by the next pass, and running workers switch bundles when they go idle.
 - On-disk names, time constants, task states, exit codes, field tables, alert formats and `TASKQ_*` env vars are defined only in
   `queue/proto.py`; when a format changes, `proto.FORMAT` goes up and the rewrite of old state goes into `taskq self migrate` as that
   version's step, run once in one cutover (see [`queue/README.md`](queue/README.md)'s "Format cutovers").
@@ -307,13 +314,15 @@ Exit codes (`proto.EXIT`):
 |---|---|
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
 | `taskq show`, `set`, `stop`, `nice`, `add --exp` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
-| `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log just changed, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance (`HOLD` keeps it out) |
+| `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance (`HOLD` keeps it out) |
 | `taskq status` | 1 queue unreadable |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished; 143 got SIGTERM |
 | `taskq spec done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
-| `taskq internal stage` | 75 cannot fit this round, transfer next health check (not reported) |
+| `taskq internal stage` | 75 no slot now, staged again `STAGE_RETRY` later (not reported) |
+| `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |
+| `taskq hub poke --wait` | 0 the pass ran and succeeded; 1 it failed, `taskq hub run` is not up or stopped, or no pass ran in time |
 | external commands the scheduler runs | 124 timeout or failed to start |
 | `taskq check` | 0 no problems; 1 problems |

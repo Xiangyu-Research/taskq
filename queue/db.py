@@ -1,7 +1,7 @@
 """Hub database (proto.DB under the state dir): event log, health problems, notices, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, task records, relay's placement records).
 
-Only exists on the hub. Only create=True calls (a real tick, `taskq self migrate --apply`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
+Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
 """
 import atexit
 import json

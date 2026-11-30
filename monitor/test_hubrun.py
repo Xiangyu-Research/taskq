@@ -4,8 +4,9 @@ re-starting in place are stand-ins, so nothing is started and no machine is cont
   1. refusals: not the hub, a project that is not the hub's repo, one already up (the lock);
   2. step: setup at the first step, after a failure and when the daemon is gone; the clock with @reboot once per daemon start;
      the file server; the heartbeat; --check on it;
-  3. the loop: code that changed but does not load is not started, code that loads is (in place); SIGTERM stops the daemon and
-     the file server and exits 0.
+  3. the main loop (the hub loop a stand-in, polled every second; a step once a minute): code that changed but does not load is
+     not started, code that loads is (in place), as is a loop asking for it (the project clone changed); SIGTERM stops the
+     daemon and the file server and exits 0. The hub loop itself: test_hubloop.py.
     python3 monitor/test_hubrun.py
 """
 import contextlib
@@ -121,60 +122,92 @@ HR.time.sleep(0.5)
 had = open(f"/proc/{kid}/stat").read().rsplit(")", 1)[1].split()[0]
 HR.reap()
 ok("reap: a child that ended and nobody waits for is collected", had == "Z" and not os.path.exists(f"/proc/{kid}"), had)
+kid = os.posix_spawnp("true", ["true"], dict(os.environ))
+HR.time.sleep(0.5)
+HR.reap(keep={kid})
+ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 
 # ---- 3 ----
-codes, execs, shut = [], [], []
-real_sleep, real_execv, real_run = time.sleep, os.execv, HR.subprocess.run
-HR.code = lambda: codes.pop(0)
+codes, execs, shut, polls = [], [], [], []
+real_execv, real_run, real_time = os.execv, HR.subprocess.run, HR.time
+HR.code = lambda: codes.pop(0) if codes else "same"
 HR.stop_server = lambda bind: shut.append(("server", bind))
+
+
+class FakeLoop:
+    restart_at = None
+
+    def __init__(self, beat, save, log, now, prev=None):
+        self.restart, self.n = False, 0
+
+    def children(self):
+        return set()
+
+    def poll(self, now):
+        polls.append(now)
+        self.n += 1
+        self.restart = self.n == FakeLoop.restart_at
+
+
+class Clock:
+    """time for hubrun: each sleep moves it on by at least a second; after n sleeps, SIGTERM."""
+    strftime = staticmethod(time.strftime)
+
+    def __init__(self, n):
+        self.t, self.n = (real_time.time() // 60) * 60, n
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += max(s, 1)
+        self.n -= 1
+        if self.n <= 0:
+            os.kill(os.getpid(), signal.SIGTERM)
+            real_time.sleep(5)
 
 
 def fake_run(argv, **kw):
     shut.append(("run", argv[-1]))
 
 
-def stop_after(n):
-    def sleep(_):
-        stop_after.n -= 1
-        if stop_after.n <= 0:
-            os.kill(os.getpid(), signal.SIGTERM)
-            real_sleep(5)
-    stop_after.n = n
-    return sleep
+def fake_execv(exe, argv):
+    execs.append(argv)
+    os.kill(os.getpid(), signal.SIGTERM)
+    real_time.sleep(5)
 
 
-HR.subprocess.run, HR.time.sleep = fake_run, stop_after(2)
+HR.Loop, HR.subprocess.run, HR.time = FakeLoop, fake_run, Clock(130)
 HR.loads = lambda: False
 codes[:] = ["a", "a", "b"]
 setups_rc, after_setup = [0], [(300, 1)]
 try:
     rc, out, _ = quiet(HR.main, [])
 finally:
-    HR.time.sleep = real_sleep
+    HR.time = real_time
+ok("the hub loop polled every second, a step once a minute (two in 130 s)", len(polls) == 130 and out.count("taskq site setup") == 1
+   and len(codes) == 0, (len(polls), codes))
 ok("code that changed but does not load: stays on the old one, logged; SIGTERM: pueue shutdown, the file server stopped, exit 0",
    rc == 0 and "does not load" in out and shut == [("run", "shutdown"), ("server", "172.18.0.1:18090")], (rc, out, shut))
-
-
-def fake_execv(exe, argv):
-    execs.append(argv)
-    os.kill(os.getpid(), signal.SIGTERM)
-    real_sleep(5)
-
-
-HR.loads, HR.os.execv, HR.time.sleep, shut[:] = (lambda: True), fake_execv, stop_after(5), []
+HR.loads, HR.os.execv, HR.time, shut[:] = (lambda: True), fake_execv, Clock(5), []
 codes[:] = ["a", "b"]
 setups_rc, after_setup = [0], [(300, 1)]
 was_argv, sys.argv = sys.argv, ["taskq hub run"]
 try:
     rc, out, _ = quiet(HR.main, [])
+    ok("code that changed and loads: this process's command line again in place (the same interpreter and arguments, although "
+       "bin/taskq replaced sys.argv while it ran)", rc == 0 and execs == [[sys.executable, *sys.orig_argv[1:]]]
+       and "starting again in place" in out, (rc, execs, out))
+    execs[:], FakeLoop.restart_at, HR.time = [], 3, Clock(10)
+    setups_rc, after_setup = [0], [(300, 1)]
+    rc, out, _ = quiet(HR.main, [])
+    ok("the hub loop asks to start again (its project clone changed) and the code loads: in place", rc == 0 and len(execs) == 1
+       and "the project clone changed: starting again in place" in out, (rc, execs, out))
 finally:
     sys.argv = was_argv
-    HR.os.execv, HR.time.sleep, HR.subprocess.run = real_execv, real_sleep, real_run
+    HR.os.execv, HR.time, HR.subprocess.run = real_execv, real_time, real_run
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-ok("code that changed and loads: this process's command line again in place (the same interpreter and arguments, although "
-   "bin/taskq replaced sys.argv while it ran)", rc == 0 and execs == [[sys.executable, *sys.orig_argv[1:]]]
-   and "starting again in place" in out, (rc, execs, out))
 
 print(f"\n{fails} failures" if fails else "\nAll passed")
 sys.exit(1 if fails else 0)

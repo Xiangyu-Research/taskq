@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -79,6 +80,30 @@ def x(*args, inp=None, timeout=60, binary=False):
 
 def box(*args):
     return subprocess.run([sys.executable, os.path.join(HERE, "agent_box.py"), *args], capture_output=True, text=True, env=ENV, timeout=120)
+
+
+def bx(expr):
+    """agent_box.<expr> in a child process with the test's environment → its value through JSON."""
+    code = f"import json, sys; sys.path.insert(0, {HERE!r}); import agent_box as B; print(json.dumps({expr}))"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=ENV, timeout=180)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return ["error", r.stdout + r.stderr]
+
+
+def wait_info(cond, timeout=15):
+    """The hub's info.json for site-pueue once cond(info) holds, None if it does not within timeout."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            i = json.load(open(os.path.join(MB, "info.json")))
+            if cond(i):
+                return i
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.3)
+    return None
 
 
 def remote_procs(word):
@@ -199,8 +224,131 @@ def clock_tests():
             os.environ["TASKQ_AGENT_HOME"] = old_home
 
 
+def watch_tests():
+    """The watch (in process, its own HOME; intervals below WATCH_MIN written straight into the file): runs every N s, the sha
+    of exit code and stdout changes only with them, one entry never overlaps itself, timeout, removal; agent.py watch; a
+    change posts /alive at once."""
+    h = os.path.join(T, "watch_home")
+    os.makedirs(h)
+    old_home, old_alive = os.environ.get("TASKQ_AGENT_HOME"), A.ALIVE_EVERY
+    os.environ["TASKQ_AGENT_HOME"] = h
+    changes, done = [], []
+    w = A.Watch("m", lambda: changes.append(time.time()))
+    ag = None
+
+    def put(entries):
+        A.write_json(A.watch_path("m"), entries)
+
+    def drive(sec, wt=w):
+        end = time.time() + sec
+        while time.time() < end:
+            wt.step(time.time())
+            time.sleep(0.05)
+
+    def words(f):
+        p = os.path.join(h, f)
+        return open(p).read().split() if os.path.exists(p) else []
+
+    def write(f, text):
+        with open(os.path.join(h, f), "w") as fh:
+            fh.write(text)
+    try:
+        put([["n", 0.5, "echo x >> runs"]])
+        drive(2.2)
+        n = len(words("runs"))
+        ok("watch: an entry runs every `every` seconds (every 0.5 for 2.2 s: about 5 runs)", 3 <= n <= 6, n)
+
+        write("val", "a")
+        put([["s", 0.3, "cat val"]])
+        drive(1.5)
+        r = w.report().get("s")
+        ok("watch: reports sha256 of exit code and stdout with the end of the last run; an entry removed from the file drops its state",
+           r and r[0] == A.sha256(b"0\na") and time.time() - r[1] < 1 and "n" not in w.report(), w.report())
+        ok("watch: the same output again and again is one change", len(changes) == 2, changes)
+        write("val", "b")
+        drive(1)
+        ok("watch: a changed output changes the sha, one change", w.report()["s"][0] == A.sha256(b"0\nb") and len(changes) == 3, (w.report(), changes))
+        put([["s", 0.3, "cat val; exit 3"]])
+        drive(1)
+        ok("watch: an entry whose command changed runs at once; the exit code is in the sha",
+           w.report()["s"][0] == A.sha256(b"3\nb") and len(changes) == 4, (w.report(), changes))
+
+        put([["o", 0.5, "echo start >> olog; sleep 0.8; echo end >> olog"]])
+        drive(3)
+        put([])
+        drive(0.3)
+        lg = words("olog")
+        ok("watch: one entry never runs twice at once (it runs longer than every: the next run starts after it ended)",
+           lg.count("start") >= 2 and not any(a == b == "start" for a, b in zip(lg, lg[1:])), lg)
+
+        put([["t", 0.5, "echo partial; sleep 3174"]])
+        end = time.time() + 6
+        while "t" not in w.report() and time.time() < end:
+            drive(0.1)
+        r = w.report().get("t")
+        ok("watch: a run longer than 4 x every is killed and counts as exit code 124 with the output it had",
+           r is not None and r[0] == A.sha256(b"124\npartial\n"), r)
+        put([])
+        drive(0.3)
+        end = time.time() + 5
+        while remote_procs(3174) and time.time() < end:
+            time.sleep(0.1)
+        ok("watch: removing an entry stops its running command and drops its state", not remote_procs(3174) and w.report() == {},
+           (remote_procs(3174), w.report()))
+
+        env = dict(os.environ, TASKQ_AGENT_HOME=h)
+        good = [["queue", 30, "echo q"], ["sched", 120.5, "echo s"]]
+        r = subprocess.run([sys.executable, CODE, "watch", "m"], input=json.dumps(good), capture_output=True, text=True, env=env)
+        stored = open(A.watch_path("m"), "rb").read()
+        ok("agent.py watch: stores json.dumps of the entries (watch_set = its sha256)", r.returncode == 0 and stored == json.dumps(good).encode()
+           and A.watch_set("m") == A.sha256(stored), r.stderr)
+        bad = ['{"q": 1}', '[["q", 4, "x"]]', '[["q", "30", "x"]]', '[["q", true, "x"]]', '[["q w", 30, "x"]]', '[["q", 30, " "]]',
+               '[["q", 30]]', '[["q", 30, "x"], ["q", 60, "y"]]', '[["q", Infinity, "x"]]', 'not json']
+        rs = [subprocess.run([sys.executable, CODE, "watch", "m"], input=b, capture_output=True, text=True, env=env) for b in bad]
+        ok("agent.py watch: not a list, every below WATCH_MIN or not a number, a bad id, an empty command, a wrong length, a repeated "
+           "id, not JSON → exit 2 with a message, the file kept", all(x.returncode == 2 and x.stderr.startswith("agent.py watch:") for x in rs)
+           and open(A.watch_path("m"), "rb").read() == stored, [(x.returncode, x.stderr) for x in rs])
+
+        A.write_json(A.conf_path("m"), dict(machine="m", key="k", url="http://127.0.0.1:9"))
+        ag = A.Agent("m")
+        posts = []
+
+        class Stub:
+            def call(self, method, path, body=b"", timeout=None, headers=None):
+                if done:
+                    raise SystemExit  # ends alive_loop's thread after the test
+                posts.append((time.time(), path, json.loads((headers or {}).get("X-Agent-Info", "{}"))))
+                return 200, {}, b"{}"
+        ag.http = Stub()
+        A.ALIVE_EVERY = 60
+        threading.Thread(target=ag.alive_loop, daemon=True).start()
+        write("val", "c")
+        put([["v", 0.3, "cat val"]])
+        t0 = time.time()
+
+        def hit():
+            return [p for p in posts if p[2].get("watch", {}).get("v", [None])[0] == A.sha256(b"0\nc")]
+        while not hit() and time.time() < t0 + 10:
+            drive(0.1, ag.watch)
+        got = hit()
+        ok("agent: a changed watch sha posts /alive at once (not after ALIVE_EVERY), X-Agent-Info carrying watch and watch_set",
+           got and got[0][0] - t0 < 3 and got[0][1] == "/alive" and got[0][2].get("watch_set") == A.watch_set("m"), posts)
+    finally:
+        put([])
+        done.append(1)
+        w.stop(wait=True)
+        if ag:
+            ag.watch.stop(wait=True)
+        A.ALIVE_EVERY = old_alive
+        if old_home is None:
+            os.environ.pop("TASKQ_AGENT_HOME", None)
+        else:
+            os.environ["TASKQ_AGENT_HOME"] = old_home
+
+
 def main():
     clock_tests()
+    watch_tests()
     # before install: no agent, so site-pueue (agent=True) has no mailbox -> 255 at once, without falling back to ssh
     r = box("status")
     ok("status before install lists the enabled machine as not installed", "not installed" in r.stdout, r.stdout + r.stderr)
@@ -277,8 +425,37 @@ def main():
         time.sleep(0.5)
     ok("timed-out caller -> remote command stopped", r.returncode in (124, 255) and not remote_procs(3172), r.returncode)
 
-    # self-update: the hub's agent.py changes -> the agent fetches, checks and restarts on it
+    # the watch through the running agent: agent_box sets it (agent.py watch through xssh) and reads what info.json carries
+    wf = os.path.join(HOME, ".local/state/taskq/agent-site-pueue.watch.json")
+    i = wait_info(lambda i: "watch" in i)
+    ok("before any watch: info.json has an empty watch and no watch_set", i and i["watch"] == {} and i["watch_set"] is None, i)
+    open(os.path.join(HOME, "wval"), "w").write("one")
+    entries = [["w1", 5, "cat wval"]]
+    r = bx(f"B.set_watch('site-pueue', {entries!r})")
+    want = bx(f"B.watch_digest({entries!r})")
+    ok("set_watch: agent.py watch runs there through its agent → (True, message)", r[0] is True and os.path.isfile(wf)
+       and want == A.sha256(open(wf, "rb").read()), r)
+    i = wait_info(lambda i: i.get("watch_set") == want and i.get("watch", {}).get("w1", [None])[0] == A.sha256(b"0\none"))
+    ok("info.json on the hub carries watch_set (= watch_digest of the entries) and each entry's sha", i is not None, wait_info(bool, 1))
+    st = bx("B.watch_state('site-pueue')")
     pid0 = pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-pueue.lock"))
+    ok("watch_state: watch, watch_set, pid and host from info.json, and its mtime", isinstance(st, dict) and st["watch_set"] == want
+       and st["watch"]["w1"][0] == A.sha256(b"0\none") and st["pid"] == pid0 and st["host"] and time.time() - st["mtime"] < 10, st)
+    open(os.path.join(HOME, "wval"), "w").write("two")
+    ok("a changed output reaches info.json within every and a few seconds",
+       wait_info(lambda i: i.get("watch", {}).get("w1", [None])[0] == A.sha256(b"0\ntwo")) is not None, wait_info(bool, 1))
+    r = bx("B.set_watch('site-pueue', [['w1', 1, 'cat wval']])")
+    ok("set_watch: entries agent.py refuses → (False, its message), the watch kept", r[0] is False and "at least" in r[1]
+       and json.load(open(wf)) == entries, r)
+    ok("watch_state: None for a machine whose agent never reported", bx("B.watch_state('site-slurm')") is None)
+    r = bx("B.set_watch('site-pueue', [['slow', 60, 'sleep 3173']])")
+    end = time.time() + 15
+    while not remote_procs(3173) and time.time() < end:
+        time.sleep(0.2)
+    old = [ln.split()[0] for ln in remote_procs(3173)]
+    ok("a long watch command runs on the agent's machine", r[0] is True and old, (r, old))
+
+    # self-update: the hub's agent.py changes -> the agent fetches, checks and restarts on it (a running watch does not hold it back)
     open(CODE, "ab").write(b"\n# test_agent update marker\n")
     want = hashlib.sha256(open(CODE, "rb").read()).hexdigest()
     end = time.time() + 30
@@ -291,8 +468,16 @@ def main():
         if info.get("sha") == want:
             break
         time.sleep(0.5)
-    ok("agent updates itself to the hub's agent.py", info.get("sha") == want, info)
+    ok("agent updates itself to the hub's agent.py while a watch command runs", info.get("sha") == want, info)
     ok("updated agent kept its lock (same pid after exec)", pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-pueue.lock")) == pid0)
+    ok("the update stopped the running watch command (none outlives the agent that started it)",
+       not set(old) & {ln.split()[0] for ln in remote_procs(3173)}, (old, remote_procs(3173)))
+    r = bx("B.set_watch('site-pueue', [])")
+    end = time.time() + 10
+    while remote_procs(3173) and time.time() < end:
+        time.sleep(0.2)
+    ok("an empty watch stops the running watch command and empties watch in info.json",
+       r[0] is True and not remote_procs(3173) and wait_info(lambda i: i.get("watch") == {}) is not None, (r, remote_procs(3173)))
     r = x(HOST, "echo after-update")
     ok("commands still run after the update", r.stdout == "after-update\n", repr(r))
 

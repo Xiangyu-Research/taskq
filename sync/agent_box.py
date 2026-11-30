@@ -584,13 +584,42 @@ def start(name):
 
 
 def ages():
-    """Machines with agent=True → seconds since their agent last called (None: never). For the health check."""
+    """Machines with agent=True → seconds since their agent last called (None: never). For the pass and hub run."""
     try:
         M, ag = agent_machines()
         d = tunnel().srv_dir()
     except Exception:  # noqa: BLE001
         return {}
     return {n: age(mailbox(d, n, "seen")) for n in ag}
+
+
+def watch_state(m):
+    """What machine m's agent last reported about its watch (info.json, rewritten on each of its calls) → dict(watch={id: [sha,
+    end time]}, watch_set, pid, host, mtime of info.json), None when there is no report. Starts no file server."""
+    try:
+        p = mailbox(tunnel().srv_dir(), m, "info.json")
+        mtime = os.stat(p).st_mtime
+        with open(p) as f:
+            info = json.load(f)
+    except Exception:  # noqa: BLE001  no config, no report yet, a half-read file: nothing known
+        return None
+    if not isinstance(info, dict):
+        return None
+    return dict(watch=info.get("watch") or {}, watch_set=info.get("watch_set"), pid=info.get("pid"), host=info.get("host"), mtime=mtime)
+
+
+def watch_digest(entries):
+    """The watch_set machine m's agent reports once it holds entries (agent.py watch stores json.dumps of them)."""
+    return A.sha256(json.dumps(entries).encode())
+
+
+def set_watch(m, entries, timeout=120):
+    """Give machine m's agent these watch entries [[id, every, command], ...]: agent.py watch there (through its agent, xssh),
+    the JSON on stdin → (ok, message)."""
+    import common as C
+    rc, out, err = C.run_on(m, f"python3 ~/.local/share/taskq/agent.py watch {shlex.quote(m)}", timeout, input=json.dumps(entries))
+    msg = (out + err).strip()
+    return rc == 0, msg or (f"{m}: watch set ({len(entries)} entries)" if rc == 0 else f"{m}: agent.py watch failed (exit {rc})")
 
 
 def status(names, as_json=False):

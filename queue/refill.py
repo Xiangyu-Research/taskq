@@ -25,6 +25,7 @@ import pueue as PQ  # noqa: E402
 import remote as R  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
+import hubstate as HS  # noqa: E402
 
 class Why:
     """Why an executor did not take a task: kind for decisions, text for display (as it reads in messages)."""
@@ -36,8 +37,6 @@ class Why:
     def __str__(self):
         return self.text
 
-_ENTRY = cfg.outputs("entry")  # main loop entry point (relative to the hub repo; policy.py OUTPUTS)
-KICK = _ENTRY and (_ENTRY if _ENTRY.startswith(("/", "~")) else M.MACHINES[M.hub()]["repo"] + "/" + _ENTRY)  # kick and the timer share one lock; wait at most 5 minutes
 
 
 def info(tq, key):
@@ -259,17 +258,6 @@ def add(name, label, step, key, args, run=sh, **rec):
     return tid
 
 
-def then_check(cmd, label):
-    """Command for one of the core's own pueue jobs (transfer data, fetch, archive) -> run a health check right after
-    it finishes (successfully), without waiting for the next round; it shares the timer's lock, and this task counts
-    as done in that check (health.py reads TASKQ_TASK_DONE). A check error does not fail the task. Without an entry
-    (OUTPUTS["entry"]) the command is returned as is."""
-    return f"{cmd}{KICK_SEP}{shlex.quote(label)} bash {KICK} kick || true; }}" if KICK else cmd
-
-
-KICK_SEP = " && { TASKQ_TASK_DONE="
-
-
 # ---------------- Slurm top-up ----------------
 def unclaimed(tq, device):
     """Number of unclaimed (free / stale) tasks in the queue whose device is this one."""
@@ -347,6 +335,7 @@ def pueue_plan(name, rs):
                 continue
             at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
             if now < at:
+                HS.later(at, f"restart {w['id']}")
                 why.append(f"previous {w['id']} (pueue task {tid}) failed ({state}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
             retry = f"pueue task {tid} failed ({state}); restart {len(done) + 1} of {tries}"

@@ -26,6 +26,6 @@ taskq --project example add --exp small           # add to the hub queue (~/.loc
 taskq --project example status                    # hub queue
 taskq --project example show count/small/0        # how one task would run
 taskq --project example site bundle hub           # push a bundle to the hub's root (~/taskq-example/root): store ops run from it
-taskq --project example plan                      # what this round would do: both executors unreachable, nothing sent
+taskq --project example plan                      # what a pass would do now: both executors unreachable, nothing sent
 taskq --project example rm count/small/0 count/small/1
 ```

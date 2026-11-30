@@ -3,12 +3,12 @@
 # place. With --gpu-log (machines with gpu_log in the machine table; setup.sh adds it) also start GPU usage records
 # (monitor/gpu_log.sh).
 #   on_boot.sh [--gpu-log]   without it, uses this machine's table entry
-#   on_boot.sh --since <timestamp> [--resume <group,group>]   no reboot, just pueued gone (called by the health check): do not wait;
+#   on_boot.sh --since <timestamp> [--resume <group,group>]   no reboot, just pueued gone (called by a pass's revive): do not wait;
 #                            interrupted tasks are counted from --since (when pueued was last seen alive); groups in --resume (running
 #                            then) are started if paused now, others untouched
 #   interrupted tasks: ended between 15 minutes before boot (or --since) and now, without success (killed training / inference etc.).
 #   Training resumes from its checkpoint; inference skips work already done.
-# The clock entry redirects output to cfg.boot_log (logs/on_boot.log in this machine's own state dir); the hub's health check pushes a
+# The clock entry redirects output to cfg.boot_log (logs/on_boot.log in this machine's own state dir); the hub's next pass pushes a
 # notice when it sees a reboot.
 set -u
 CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)  # scheduler core root; the user repo root REPO (TASKQ_REPO, else as in cfg.py)
@@ -35,6 +35,8 @@ if [[ -n $GL ]] && GLD=$(python3 "$CORE/queue/cfg.py" gpu-log-dir) && mkdir -p "
     setsid -f bash "$CORE/monitor/gpu_log.sh" > /dev/null 2>&1 < /dev/null && log "started GPU usage records"
 fi
 if ! $P status > /dev/null 2>&1; then
+    hr=$(python3 "$CORE/queue/cfg.py" hub-run)
+    [[ -z $hr ]] || { log "the pueue daemon is not running; taskq hub run (pid $hr) starts it"; exit 1; }
     rm -f ~/.local/share/pueue/pueue_"$(whoami)".socket  # socket left from last time
     setsid -f "$(dirname "$P")/pueued" -d > /dev/null 2>&1 < /dev/null
     sleep 5

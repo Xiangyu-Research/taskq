@@ -182,6 +182,15 @@ def worker_cmd(name, w):
     return None
 
 
+def digest_cmd(name):
+    """One squeue call -> sorted lines "J <kind> <state> <count>": kind from the submitted script (FILES, squeue %o), other jobs
+    "other"; squeue failing exits 1 (not read as "no jobs")."""
+    kind = "".join(f'b == "{f}" ? "{k}" : ' for k, f in FILES.items())
+    prog = f'NF {{ c = substr($0, length($1) + 2); split(c, w, " "); n = split(w[1], p, "/"); b = p[n]; print "J", ({kind}"other"), $1 }}'
+    return proto.WATCH_SCHED_EVERY, (f"q=$(squeue -h -u \"$USER\" -o '%T|%o') || exit 1; printf '%s\\n' \"$q\" | awk -F'|' {shlex.quote(prog)} "
+                                     "| LC_ALL=C sort | uniq -c | awk '{print $2, $3, $4, $1}'")
+
+
 def submit_cmd(name, qos, time_, kind):
     """The command that submits one kind (gpu / cpu) worker job (run over there). A leading ~ in the root is left for
     the other side to expand (assigned to R first)."""

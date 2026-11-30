@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""taskq hub run: keep the hub's own services running, in the foreground. The main process of the hub's container (deploy/hub/)
-or of a service on a bare host: nothing else runs the hub's clock.
+"""taskq hub run: keep the hub's own services running and schedule, in the foreground. The main process of the hub's container
+(deploy/hub/) or of a service on a bare host: nothing else runs the hub's clock or its scheduling passes.
 
     taskq hub run            run until SIGTERM or SIGINT
     taskq hub run --check    exit 0 when a hub run is up here and its last step is recent (the container's health check)
@@ -15,6 +15,8 @@ Once a minute, one step:
   code    the scheduler code changed (taskq self update): this command starts itself again in place once the new code loads;
           the daemon and the file server keep running
 and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
+Every second, the hub loop (monitor/hubloop.py): a scheduling pass when something changed, and the hub's timers; it starts
+with a full pass, and starts this command again in place after resetting the hub's project clone to its origin.
 Stop (SIGTERM, SIGINT): pueue shutdown (the boot step of the next start puts back what it interrupted), the file server stopped
 by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
 it runs with is not the hub's repo in the machine table.
@@ -35,11 +37,12 @@ for _d in ("queue", "sites", "sync"):
 import agent as A  # noqa: E402  sync/agent.py: the clock
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
+import hubloop as HL  # noqa: E402
 
 STEP = 60
 LATE = 3 * STEP
 SETUP_TIMEOUT = 900
-HEARTBEAT = ("pid", "started", "step", "setup", "pueued", "boot", "server", "code")
+HEARTBEAT = ("pid", "started", "step", "setup", "pueued", "boot", "server", "code", "loop", "last_pass", "timers")
 
 
 class Stop(BaseException):
@@ -52,7 +55,7 @@ def log(msg):
 
 
 def paths():
-    return cfg.state("hub-run.json"), cfg.state("hub-run.lock")
+    return cfg.state(P.HUB_RUN + ".json"), cfg.state(P.HUB_RUN + ".lock")
 
 
 def pueued():
@@ -95,20 +98,22 @@ def server(bind):
     import tunnel as T
     try:
         d = T.srv_dir()
-        return "up" if T.ensure_server(bind, d, T.server_key(d)) else "started"
+        return "up" if T.ensure_server(bind, d, T.server_key(d), start=True) else "started"
     except (OSError, RuntimeError) as e:
         return f"not running: {e}"
 
 
-def reap():
-    """Collect children that ended: the file server is started as ours, and after starting again in place no Popen knows it."""
+def reap(keep=()):
+    """Collect children that ended: the file server is started as ours, and after starting again in place no Popen knows it.
+    keep: pids the loop waits for itself (left for it, and with them whoever ended after them, until next time)."""
     while True:
         try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
+            r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
             return
-        if not pid:
+        if r is None or r.si_pid in keep:
             return
+        os.waitpid(r.si_pid, 0)
 
 
 def stop_server(bind):
@@ -142,9 +147,9 @@ def loads():
     return r.returncode == 0
 
 
-def step(me, beat, bind, now):
-    """One step at time now (beat: the heartbeat so far, updated)."""
-    reap()
+def step(me, beat, bind, now, keep=()):
+    """One step at time now (beat: the heartbeat so far, updated; keep: see reap)."""
+    reap(keep)
     d = pueued()
     if d is None or beat["setup"] != 0:
         log("taskq site setup" + ("" if d else " (the pueue daemon is not running)"))
@@ -232,26 +237,43 @@ def locked(me, fd):
     bind, fp = transfer(me), code()
     beat = dict.fromkeys(HEARTBEAT)
     beat.update(pid=os.getpid(), started=int(time.time()), code=fp)
+    save = lambda: A.write_json(paths()[0], beat, mode=0o644)  # noqa: E731
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
+        loop = Loop(beat, save, log, time.time(), prev=HL.read_state())
+        next_step = 0
         while True:
-            step(me, beat, bind, time.time())
-            new = code()
-            if new and fp and new != fp:
-                if loads():
-                    log(f"scheduler code changed ({fp[:12]} -> {new[:12]}): starting again in place")
-                    sys.stdout.flush()
-                    os.execv(sys.executable, argv())
-                log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
-                fp = new
-            time.sleep(STEP - time.time() % STEP + 1)
+            now = time.time()
+            if now >= next_step:
+                step(me, beat, bind, now, loop.children())
+                next_step = now - now % STEP + STEP + 1
+                new = code()
+                if new and fp and new != fp:
+                    if loads():
+                        restart(f"scheduler code changed ({fp[:12]} -> {new[:12]})")
+                    log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
+                    fp = new
+            loop.poll(now)
+            if loop.restart and loads():
+                restart("the project clone changed")
+            loop.restart = False
+            time.sleep(1 - time.time() % 1)
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         stopping(me, bind)
         return 0
+
+
+Loop = HL.Loop
+
+
+def restart(why):
+    log(f"{why}: starting again in place")
+    sys.stdout.flush()
+    os.execv(sys.executable, argv())
 
 
 def main(argv):

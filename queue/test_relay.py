@@ -1591,26 +1591,12 @@ def test_env_auto():
         with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), \
                 patched(ST, gc=lambda *a, **kw: calls.append(kw["orphans"]) or dict(freed=0, removed_views=[], removed_blobs=0, free=0)):
-            st0 = ST.load_state().get("orphans_at")
-            ST.update_state(lambda x: x.pop("orphans_at", None))
-            try:
-                store = M.store()
-                c = relay.prepare(ts, store, False)
-                relay.prepare(ts, NAME, False) if NAME != store else None
-                assert calls and not any(calls), calls
-                calls.clear()
-                with patched(relay, log=lambda *a: None):
-                    relay.sweep_orphans({store: c})
-                    relay.sweep_orphans({store: c})
-                    relay.sweep_orphans({NAME: c}) if NAME != store else None
-                    assert calls == [True], calls
-                    ST.update_state(lambda x: x["orphans_at"].update({store: time.time() - proto.ORPHAN_EVERY - 1}))
-                    relay.sweep_orphans({store: c})
-                    assert calls == [True, True], calls
-            finally:
-                ST.update_state(lambda x: x.update(orphans_at=st0) if st0 else x.pop("orphans_at", None))
+            store = M.store()
+            relay.prepare(ts, store, False)
+            relay.prepare(ts, NAME, False) if NAME != store else None
+            assert calls and not any(calls), calls
         adds.clear()
-        ok("the store's blobs are swept for orphans once per ORPHAN_EVERY by sweep_orphans (other executors never), never in prepare")
+        ok("a pass never sweeps the store's blobs for orphans (prepare's cleanup skips it; taskq internal sweep does it)")
         open(os.path.join(T, "master_down"), "w").close()
         try:
             c = relay.prepare(ts, NAME, False)

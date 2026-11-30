@@ -104,7 +104,7 @@ class Help(unittest.TestCase):
 
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
-        for name in ("add", "status", "plan", "tick", "site", "exp", "self"):
+        for name in ("add", "status", "plan", "site", "exp", "self"):
             self.assertIn(f"  {name} ", out)
         for name in ("worker", "spec", "internal"):
             self.assertNotIn(f"  {name} ", out)
@@ -140,6 +140,26 @@ class Routing(unittest.TestCase):
         self.assertEqual({t["key"]: t["nice"] for t in rows}["D1/V/1"], 3)
         self.assertEqual(taskq("rm", "D2/V/0").returncode, 0)
         self.assertEqual(taskq("rm", "D2/V/0").returncode, 4, "exit code unchanged (4 = not in the queue)")
+
+    def test_poke_after_a_change(self):
+        """On the hub, a command that may change the queue leaves one wake file for taskq hub run; a read, a dry run, a command run
+        by a pass and any command on another machine leave none."""
+        import proto
+        wake = os.path.join(HOME, ".local", "state", "taskq", proto.WAKE)
+
+        def files(*args, **env):
+            shutil.rmtree(wake, ignore_errors=True)
+            r = taskq(*args, env=dict(ENV, **env))
+            self.assertIn(r.returncode, (0, 4), r.stderr)
+            return sorted(os.listdir(wake)) if os.path.isdir(wake) else []
+
+        got = files("nice", "--nice", "3", "D1/V/1")
+        self.assertEqual(len(got), 1, got)
+        self.assertTrue(got[0].startswith("cmd.nice."), got)
+        self.assertEqual(files("status", "--queue"), [])
+        self.assertEqual(files("nice", "-n", "--nice", "4", "D1/V/1"), [])
+        self.assertEqual(files("nice", "--nice", "4", "D1/V/1", TASKQ_PASS="1"), [])
+        self.assertEqual(files("nice", "--nice", "5", "D1/V/1", TASKQ_MACHINE="site-pueue"), [])
 
     def test_wait(self):
         """taskq wait: exit codes from proto.WAIT_EXIT; reads only."""
@@ -216,7 +236,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(taskq("--bogus").returncode, 2)
 
     def test_plan_is_health_dry_run(self):
-        """plan is the health check's dry run (health.py -n): one round's problems, downstream steps and sending, nothing changed."""
+        """plan is a pass's dry run (health.py -n): its problems, downstream steps and sending, nothing changed."""
         fixture.use()
         os.environ.update(TASKQ_DIR=TQ, TASKQ_DATA=DATA)
         m = cli()
