@@ -76,20 +76,20 @@ try:
            and m["groups"] == json.loads(json.dumps(M.groups(n))) and m["ready_envs"] == sorted(M.ready_envs(n))
            and m["activate"] == {e: M.activate(n, e) for e in M.machine(n)["envs"] or {}} for n, m in d["machines"].items()))
     ms = d["machines"]
-    ok("machines show: executors are site-pueue, site-slurm, site-slurm2; hub is not",
-       [n for n, m in ms.items() if m["executor"]] == ["site-pueue", "site-slurm", "site-slurm2"] and ms["hub"]["roles"] == ["hub", "store"])
+    ok("machines show: executors are site-res, site-slurm, site-slurm2; hub is not",
+       [n for n, m in ms.items() if m["executor"]] == ["site-res", "site-slurm", "site-slurm2"] and ms["hub"]["roles"] == ["hub", "store"])
     ok("machines show: pueue executors get one start-worker command per worker (by worker id); Slurm and the hub get none",
-       ms["site-pueue"]["worker_cmds"] == {w["id"]: PQ.worker_cmd("site-pueue", w) for w in M.workers("site-pueue")}
-       and list(ms["site-pueue"]["worker_cmds"]) == ["site-pueue-gpu1", "site-pueue-gpu0", "site-pueue-cpu"]
+       ms["site-res"]["worker_cmds"] == {w["id"]: PQ.worker_cmd("site-res", w) for w in M.workers("site-res")}
+       and list(ms["site-res"]["worker_cmds"]) == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
        and ms["site-slurm"]["worker_cmds"] == {} and ms["hub"]["worker_cmds"] == {})
     ok("machines show: root in shell form (~ left for the other side to expand)", ms["site-slurm"]["root_q"] == R.q("~/q") and ms["hub"]["root_q"] == R.q("~/demo_root"))
-    ok("machines show: statements added to tasks (task_vars)", ms["site-pueue"]["task_sh"] == S.machine_vars(M.machine("site-pueue"))
-       and any("DEMO_FAST=1" in x for x in ms["site-pueue"]["task_sh"]) and ms["hub"]["task_sh"] == [])
+    ok("machines show: statements added to tasks (task_vars)", ms["site-res"]["task_sh"] == S.machine_vars(M.machine("site-res"))
+       and any("DEMO_FAST=1" in x for x in ms["site-res"]["task_sh"]) and ms["hub"]["task_sh"] == [])
     specs = sorted(f[:-4] for f in os.listdir(os.path.join(fixture.CONFIG, "specs")) if f.endswith(".yml"))
     ok("machines show: env description hashes and base", sorted(d["specs"]) == specs
        and all(s["hash"] == M.spec_hash(n) for n, s in d["specs"].items()) and d["specs"]["alt"]["base"] == "base")
-    d2 = js("machines", "show", "site-pueue", "hub")
-    ok("machines show NAME...: only those machines", set(d2["machines"]) == {"site-pueue", "hub"} and d2["machines"]["site-pueue"] == ms["site-pueue"])
+    d2 = js("machines", "show", "site-res", "hub")
+    ok("machines show NAME...: only those machines", set(d2["machines"]) == {"site-res", "hub"} and d2["machines"]["site-res"] == ms["site-res"])
     r = taskq("machines", "show", "nope")
     ok("machines show with an unknown machine -> 4 (proto.EXIT gone), reason on stderr", r.returncode == proto.EXIT["gone"] and "nope" in r.stderr and not r.stdout)
     r = taskq("machines", "get", "site-slurm", "root")

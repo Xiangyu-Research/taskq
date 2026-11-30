@@ -61,11 +61,11 @@ RCP.RECIPES["fixed"] = dict(params=dict(name=RCP.REQUIRED, seed=RCP.REQUIRED, n=
                             key="fixed/{name}/{seed}", env="base", cmd="bash bin/count.sh {n} {data}/fixed/{name}/seed_{seed}",
                             out="fixed/{name}/seed_{seed}", done=["DONE"], resume=["ckpt.json"])
 CL = dict(name="a", seed="0")
-_cl = S.resolve("fixed", dict(CL, key="fixed/b/0", place=["site-pueue"], res={"cpus": 2}, device="cpu", cmd="echo hi; true",
+_cl = S.resolve("fixed", dict(CL, key="fixed/b/0", place=["site-res"], res={"cpus": 2}, device="cpu", cmd="echo hi; true",
                               vars={"X": "1"}, done=["x"]))
 ok("any recipe: a task param named after a field sets that field (key, place, res, device, cmd, vars, done)",
    (_cl["key"], _cl["place"], _cl["res"], _cl["device"], _cl["cmd"], _cl["vars"], _cl["done"])
-   == ("fixed/b/0", ["site-pueue"], {"cpus": 2}, "cpu", "echo hi; true", {"X": "1"}, ["x"]))
+   == ("fixed/b/0", ["site-res"], {"cpus": 2}, "cpu", "echo hi; true", {"X": "1"}, ["x"]))
 try:
     S.resolve("fixed", dict(CL, nn="3"))
     _why = ""

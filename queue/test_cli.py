@@ -159,7 +159,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(files("status", "--queue"), [])
         self.assertEqual(files("nice", "-n", "--nice", "4", "D1/V/1"), [])
         self.assertEqual(files("nice", "--nice", "4", "D1/V/1", TASKQ_PASS="1"), [])
-        self.assertEqual(files("nice", "--nice", "5", "D1/V/1", TASKQ_MACHINE="site-pueue"), [])
+        self.assertEqual(files("nice", "--nice", "5", "D1/V/1", TASKQ_MACHINE="site-res"), [])
 
     def test_wait(self):
         """taskq wait: exit codes from proto.WAIT_EXIT; reads only."""
@@ -202,7 +202,7 @@ class Routing(unittest.TestCase):
                      ("internal", "fetch", "NOPE2", "k"), ("internal", "stage", "NOPE2", "k", "--nice", "1")):
             r = taskq(*args)
             self.assertEqual(r.returncode, 2 if args[1] == "stage" else GONE, args)
-            for x in ("NOPE2", "site-pueue"):
+            for x in ("NOPE2", "site-res"):
                 self.assertIn(x, r.stderr)
 
     def test_worker_next_exit_code(self):
@@ -221,7 +221,7 @@ class Routing(unittest.TestCase):
 
     def test_no_queue_message_on_stderr(self):
         r = taskq("add", "--nice", "1", "--recipe", "toy", "ds=D9", "variant=V", "frag=0",
-                  env=dict(ENV, TASKQ_DIR=os.path.join(T, "none"), TASKQ_MACHINE="site-pueue"))
+                  env=dict(ENV, TASKQ_DIR=os.path.join(T, "none"), TASKQ_MACHINE="site-res"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("taskq add: runs on the hub (", r.stderr)
         self.assertIn("taskq login <url>", r.stderr)
@@ -301,14 +301,14 @@ class Errors(unittest.TestCase):
 
     def test_sites(self):
         self.check(("site", "env", "NOPE", "base"), GONE, "taskq site env", "NOPE")
-        self.check(("site", "env", "site-pueue", "nosuch"), GONE, "site-pueue", "nosuch")
+        self.check(("site", "env", "site-res", "nosuch"), GONE, "site-res", "nosuch")
         self.check(("site", "env", "NOPE", "-n"), GONE, "taskq site env", "NOPE")
-        self.check(("site", "env", "site-pueue"), 2, "-n to list each env's state")
+        self.check(("site", "env", "site-res"), 2, "-n to list each env's state")
         r = self.check(("site", "setup", "NOPE"), GONE, "taskq site setup", "NOPE")
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
         env = dict(ENV, TASKQ_DIR=TQ, TASKQ_DATA=DATA)
-        self.check(("internal", "fetch", "site-pueue", "no/such/key"), GONE, "no/such/key", env=env)
+        self.check(("internal", "fetch", "site-res", "no/such/key"), GONE, "no/such/key", env=env)
         self.check(("boot", "--bogus"), 2, "taskq boot")
 
     def test_tunnel(self):
@@ -328,7 +328,7 @@ class Errors(unittest.TestCase):
             r = subprocess.run([*tun, way, "NOPE", T, "x", lst], env=OLD_ENV, capture_output=True, text=True)
             self.assertEqual(r.returncode, GONE, r.stderr[-300:])
             self.assertIn(f"tunnel.py {way}: no NOPE", r.stderr)
-        r = subprocess.run([*tun, "push", "site-pueue", T, "x", os.path.join(T, "no-list")], env=OLD_ENV, capture_output=True, text=True)
+        r = subprocess.run([*tun, "push", "site-res", T, "x", os.path.join(T, "no-list")], env=OLD_ENV, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2, r.stderr[-300:])
         self.assertIn("no-list", r.stderr)
         src = os.path.join(T, "tsrc")

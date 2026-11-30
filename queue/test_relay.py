@@ -165,44 +165,44 @@ def pdict(d, **kw):
 
 # ---------------- 1. decisions ----------------
 def test_pueue_worker():
-    g1, g0, cw = M.workers("site-pueue")
-    assert (g1["id"], g0["id"], cw["id"], cw["kind"]) == ("site-pueue-gpu1", "site-pueue-gpu0", "site-pueue-cpu", "cpu"), (g1, g0, cw)
+    g1, g0, cw = M.workers("site-res")
+    assert (g1["id"], g0["id"], cw["id"], cw["kind"]) == ("site-res-gpu1", "site-res-gpu0", "site-res-cpu", "cpu"), (g1, g0, cw)
     lab = lambda w: proto.WORKER_LABEL + w["id"]  # noqa: E731
     ids = lambda subs: [w["id"] for w in subs]  # noqa: E731
     ready = dict(tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="claimed")])
     none = dict(tasks=[dict(key="a/x/1", state="claimed")])
     nocpu = f"no staged unclaimed CPU task over there for {cw['id']}"
-    assert relay.topup("site-pueue", dict(jobs=None, taskq=ready)) == ([], "cannot read pueue", {})
-    subs, why, _ = relay.topup("site-pueue", dict(jobs=[], taskq=ready))
+    assert relay.topup("site-res", dict(jobs=None, taskq=ready)) == ([], "cannot read pueue", {})
+    subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]] and why == nocpu, (subs, why)
-    subs, why, _ = relay.topup("site-pueue", dict(jobs=[[3, lab(g1), "Running", None]], taskq=ready))
+    subs, why, _ = relay.topup("site-res", dict(jobs=[[3, lab(g1), "Running", None]], taskq=ready))
     assert ids(subs) == [g0["id"]] and why == f"{g1['id']} is running; {nocpu}", (subs, why)
-    subs, why, _ = relay.topup("site-pueue", dict(jobs=[[3, lab(g1), "Done", "Killed"], [4, "other", "Running", None]], taskq=ready))
+    subs, why, _ = relay.topup("site-res", dict(jobs=[[3, lab(g1), "Done", "Killed"], [4, "other", "Running", None]], taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]], (subs, why)
     import events
     gone = [[3, lab(g1), "Done", "{'Failed': 1}"]]
     with patched(events, retries=lambda k, site, now=None: []):
-        subs, why, failed = relay.topup("site-pueue", dict(jobs=gone, taskq=ready))
+        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
     assert ids(subs) == [g1["id"], g0["id"]] and subs[0]["retry"] == "pueue task 3 failed ({'Failed': 1}); restart 1 of 3" and not failed, (subs, why, failed)
     with patched(events, retries=lambda k, site, now=None: [time.time() - 60] if k == proto.RETRY_WORKER + g1["id"] else []):
-        subs, why, failed = relay.topup("site-pueue", dict(jobs=gone, taskq=ready))
+        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
     assert ids(subs) == [g0["id"]] and why.startswith(f"previous {g1['id']} (pueue task 3) failed ({{'Failed': 1}}); started again from") and not failed, (subs, why)
     with patched(events, retries=lambda k, site, now=None: [time.time() - 3 * 86400 + 60] * 3):
-        subs, why, failed = relay.topup("site-pueue", dict(jobs=gone, taskq=ready))
-    fid = f"site:site-pueue:worker:{g1['id']}"
+        subs, why, failed = relay.topup("site-res", dict(jobs=gone, taskq=ready))
+    fid = f"site:site-res:worker:{g1['id']}"
     assert ids(subs) == [g0["id"]] and list(failed) == [fid] and failed[fid]["data"] == dict(worker=g1["id"], start=False, retries=3) \
-        and "after 3 automatic restarts" in failed[fid]["msg"] and f"taskq retry worker site-pueue/{g1['name']}" in failed[fid]["msg"], failed
-    ok("pueue executor (site-pueue): each worker in the machine table is judged separately; start one only when none is alive; a failed one is"
+        and "after 3 automatic restarts" in failed[fid]["msg"] and f"taskq retry worker site-res/{g1['name']}" in failed[fid]["msg"], failed
+    ok("pueue executor (site-res): each worker in the machine table is judged separately; start one only when none is alive; a failed one is"
        " started again after the RETRY worker wait (carrying why), and once those restarts are used up it is an alert pointing at taskq retry worker")
     gpu_none = "; ".join(f"no staged unclaimed task over there for {w['id']}" for w in (g1, g0))
-    assert relay.topup("site-pueue", dict(jobs=[], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
-    assert relay.topup("site-pueue", dict(jobs=[[3, lab(g1), "Done", "Success"]], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
+    assert relay.topup("site-res", dict(jobs=[], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
+    assert relay.topup("site-res", dict(jobs=[[3, lab(g1), "Done", "Success"]], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
     ok("pueue executor: no worker is started without such a staged task (an idle exit is not a failure), and one starts when work appears")
     cpu = dict(tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu")), dict(key="a/x/1", state="claimed")])
-    subs, why, _ = relay.topup("site-pueue", dict(jobs=[], taskq=cpu))
+    subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=cpu))
     assert ids(subs) == [cw["id"]] and why == gpu_none, (subs, why)
     with patched(events, retries=lambda k, site, now=None: [time.time()] * 3):
-        subs, why, _ = relay.topup("site-pueue", dict(jobs=[[5, lab(cw), "Done", "{'Failed': 1}"]], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
+        subs, why, _ = relay.topup("site-res", dict(jobs=[[5, lab(cw), "Done", "{'Failed': 1}"]], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
     assert ids(subs) == [g1["id"], g0["id"]] and why == f"previous {cw['id']} (pueue task 5) failed ({{'Failed': 1}}), restarts used up", (subs, why)
     ok("pueue executor: a CPU worker only looks at pure CPU tasks")
 
@@ -706,7 +706,7 @@ def test_assign():
         assert out == {NAME: [("take", K2)], "site-slurm": []}, out
         out, _, _ = run([dict(cands[0], skipped_by=["site-slurm"])], both())
         assert out == {NAME: [("take", K2)], "site-slurm": []}, out
-        out, why, stuck = run([dict(cands[0], skipped_by=["site-pueue", "site-slurm", NAME])], both())
+        out, why, stuck = run([dict(cands[0], skipped_by=["site-res", "site-slurm", NAME])], both())
         assert out == {NAME: [], "site-slurm": []} and list(stuck) == [f"tqblocked:{K2}"], (out, stuck)
         ok("several machines can take it: follow the step's place preference (absent = machine table order); skip one without room; prefer the machine that already has the inputs; "
            "never go to one that skipped it (skipped_by); if all possible ones skipped it → alert tqblocked and assign nothing")
@@ -874,7 +874,7 @@ def test_fresh_site():
     """First time on a new machine: reachable but no bundle in the root (status fails) → deploy first, then read status; when
     deploying fails, treat it as unreachable this pass. With an old bundle, a failed switch (push error, timeout or build
     error) also counts as unreachable: only beat."""
-    W = "site-pueue"
+    W = "site-res"
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"tasks": []}}}
     # cur: remote code/current when status cannot be read ("" = none; "b0" = old bundle cannot run the new status script; "b1" = already new; None = unreachable)
     for fail, old, cur in ((None, False, ""), ("rt", False, ""), ("rt", True, ""), ("timeout", True, ""), ("build", True, ""),
@@ -942,7 +942,7 @@ def test_paused():
                     finish=lambda s, n, c, more, why, dry: (seen.append(("finish", n)), ([], {}))[1]):
         relay.run_all(s, dry=True)
         assert NAME not in seen and ("assign", sorted(n for n in M.executors() if n != NAME)) in seen, seen
-        assert ("finish", NAME) not in seen and ("finish", "site-pueue") in seen, seen
+        assert ("finish", NAME) not in seen and ("finish", "site-res") in seen, seen
     ok("paused executors (taskq pause): no read, assignment or job submission")
 
 
@@ -963,12 +963,12 @@ def test_held_by():
 
 def test_tilde_root():
     """A root written as ~/...: leave the leading ~ for the remote side to expand and quote the rest."""
-    with mpatch(NAME, root="~/st/t 123"), mpatch("site-pueue", root="~/pq"):
+    with mpatch(NAME, root="~/st/t 123"), mpatch("site-res", root="~/pq"):
         p = RM.prefix(NAME)
         assert p == f"cd ~/'st/t 123'/code/current && TASKQ_ROOT=~/'st/t 123' TASKQ_MACHINE={NAME}", p
         c = relay.EX.get("slurm").submit_cmd(NAME, "long", "1:00:00", "gpu")
         assert c.startswith("R=~/'st/t 123'; ") and '"~' not in c and '--chdir="$R"' in c, c
-        w = relay.EX.get("pueue").worker_cmd("site-pueue", M.workers("site-pueue")[0])
+        w = relay.EX.get("pueue").worker_cmd("site-res", M.workers("site-res")[0])
         assert "R=~/pq;" in w and '"~' not in w, w
         assert RM.root(NAME) == "~/st/t 123"
     ok("root ~/...: the ~ is unquoted in commands (expanded remotely), including job submission and worker start commands")
@@ -976,13 +976,13 @@ def test_tilde_root():
 
 def test_adapters_in_relay():
     """All scheduler reads and writes go through sites/pueue.py and slurm.py."""
-    g1 = M.workers("site-pueue")[0]
+    g1 = M.workers("site-res")[0]
     lab = lambda w: proto.WORKER_LABEL + w["id"]  # noqa: E731
     raw = json.dumps(dict(tasks={"3": dict(group=g1["group"], label=lab(g1), status=dict(Done=dict(result="Success"))),
                                  "4": dict(group="other", label="x", status="Running")}))
-    rs = relay.parse_sched("site-pueue", dict(sched_raw=raw, taskq={}))
+    rs = relay.parse_sched("site-res", dict(sched_raw=raw, taskq={}))
     assert rs["squeue"] is None and [j[0] for j in rs["jobs"]] == [3] and rs["jobs"][0][3] == "Success", rs
-    assert relay.parse_sched("site-pueue", dict(sched_raw=None))["jobs"] is None
+    assert relay.parse_sched("site-res", dict(sched_raw=None))["jobs"] is None
     rs = relay.parse_sched(NAME, dict(sched_raw="101|w|RUNNING|1:00|long|n1\n"))
     assert rs["jobs"] is None and rs["squeue"] == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
     seen = []
@@ -995,13 +995,13 @@ def test_adapters_in_relay():
         assert not stuck and len(seen) == 1 and "--qos=normal --time=08:00:00" in seen[0][1] and "cpu_worker.sbatch" in seen[0][1] \
             and "CPU worker" in msgs[0], (seen, msgs)
         seen.clear()
-        cw = M.workers("site-pueue")[2]
-        msgs, stuck = relay.submit("site-pueue", [g1, cw])
+        cw = M.workers("site-res")[2]
+        msgs, stuck = relay.submit("site-res", [g1, cw])
         assert not stuck and len(seen) == 2 and f" add -g {g1['group']} -l {lab(g1)} -- " in seen[0][1] \
             and f" add -g {cw['group']} -l {lab(cw)} -- " in seen[1][1], seen
     with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (1, "boom", "")):
-        _, stuck = relay.submit("site-pueue", [g1, cw])
-        assert list(stuck) == [f"site:site-pueue:worker:{g1['id']}", f"site:site-pueue:worker:{cw['id']}"], stuck
+        _, stuck = relay.submit("site-res", [g1, cw])
+        assert list(stuck) == [f"site:site-res:worker:{g1['id']}", f"site:site-res:worker:{cw['id']}"], stuck
         _, stuck = relay.submit(NAME, [("long", "1:00:00", 1, "gpu")])
         assert list(stuck) == [f"topup:{NAME}:long"], stuck
         _, stuck = relay.submit("site-slurm", [("normal", "08:00:00", 1, "cpu")])

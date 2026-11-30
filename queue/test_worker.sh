@@ -175,14 +175,14 @@ reset
 table << EOF
 t/a base
 EOF
-python3 "$HERE/taskq.py" take --worker site-pueue-gpu1 --assign t/a > /dev/null
+python3 "$HERE/taskq.py" take --worker site-res-gpu1 --assign t/a > /dev/null
 python3 - "$TASKQ_DIR" << 'EOF'
 import json, os, sys, time
 p = os.path.join(sys.argv[1], "claims", os.listdir(os.path.join(sys.argv[1], "claims"))[0], "info")
 i = json.load(open(p)); i["beat"] = time.time() - 1800; json.dump(i, open(p, "w"))
 EOF
 SLURM_JOB_ID=900112 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4.out" 2>&1
-check "assigned to site-pueue-gpu1 (does not expire after 30 minutes without a heartbeat): a Slurm job does not claim it" '[[ ! -s $T/train.log ]] && grep -q "no claimable tasks" $T/w4.out'
+check "assigned to site-res-gpu1 (does not expire after 30 minutes without a heartbeat): a Slurm job does not claim it" '[[ ! -s $T/train.log ]] && grep -q "no claimable tasks" $T/w4.out'
 fi
 
 # 5. queue errors (task list unreadable) for a while with nothing running: end the job

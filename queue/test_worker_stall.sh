@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/testdata/fixture.sh"
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
-export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-pueue WORKER_ID=site-pueue-gpu1   # this machine is a pueue executor, worker on GPU 1
+export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res WORKER_ID=site-res-gpu1   # this machine is a pueue executor, worker on GPU 1
 source "$HERE/testdata/worker_harness.sh"
 reset
 table << EOT

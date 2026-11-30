@@ -51,10 +51,10 @@ def q(key, state, assigned=None):
     return dict(key=key, state=state, assigned=assigned, nice=0, note="", worker=None, host=None)
 
 
-queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-pueue"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-pueue"),
-                                  q(SEND, "claimed", "site-pueue"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
+queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
+                                  q(SEND, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
                                   q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done")])
-relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
@@ -101,7 +101,7 @@ ok("problems with one cause: one item under Needs you, with how many more and th
    [a["text"] for a in _og["attention"] if a["id"].startswith("tqroom")] == ["k0: no room (+4 more with the same cause)"]
    and any("tqroom:k0 and 4 more (tqroom:k1, tqroom:k2, tqroom:k3, ...)" in x for x in _gl))
 Mx = {m["name"]: m for m in o["machines"]}
-ok("pueue machine: free slots = worker slots - running", Mx["site-pueue"]["slots"] == 3 and Mx["site-pueue"]["count"][TS.RUNNING] == 1)
+ok("pueue machine: free slots = worker slots - running", Mx["site-res"]["slots"] == 3 and Mx["site-res"]["count"][TS.RUNNING] == 1)
 ok("Slurm machine: jobs running / queued from squeue, no slots", Mx["site-slurm"]["jobs"] == (1, 1) and Mx["site-slurm"]["slots"] is None)
 ok("due in the next 24 hours: only running tasks with a future estimate", [t["key"] for t in o["soon"]] == [RUN])
 ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",

@@ -207,7 +207,7 @@ ok("each key made, replaced and revoked is in the event log, with the device as 
    [(x["key"], x["msg"]) for x in rows] == [("mac", "device key made: mac (read)"), ("mac", "device key replaced: mac (read)"),
                                               ("box2", "device key made: box2 (operate)"), ("box2", "device key revoked: box2")]
    and all(x["data"].get("by") for x in rows), ev.stdout + ev.stderr)
-r = tq("device", "list", TASKQ_MACHINE="site-pueue")
+r = tq("device", "list", TASKQ_MACHINE="site-res")
 ok("on another machine than the hub: refused, naming the hub", r.returncode == P.EXIT["no_queue"] and "runs on the hub (hub)" in r.stderr, r.stderr)
 
 shutil.rmtree(T, ignore_errors=True)

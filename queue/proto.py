@@ -21,6 +21,7 @@ ROOT = dict(
     blobs="blobs",               # data files, stored by sha256
     data="data",                 # views of each task (TASKQ_DATA)
     state="state",               # relay bookkeeping
+    jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
     pins="state/pins",           # blobs pinned by tasks being transferred or whose view is not ready (relay.py stage writes, relay_store.py gc keeps)
     envs_ok="state/envs",        # marker that an env is built <env>.ok (sites/envs.py)
     hashes="state/hashes.db",    # sha256 cache of data files on the store (by path, size, mtime; site_ops.hashes)
@@ -35,8 +36,11 @@ ROOT = dict(
 # where the scheduler core sits inside a bundle (relative to the bundle root): queued Slurm jobs and worker commands find the launcher there
 BUNDLE_CORE = "scripts/taskq"
 BUNDLE_DOCS = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".ipynb", ".html", ".tex", ".bib", ".docx", ".pptx", ".xlsx")  # left out of the bundle by design: taskq check does not look for code naming them
-IO_GROUP = "taskq"  # the core's own group on pueue machines, the hub and the store (transfers, fetches, archives, unbounded concurrency), sites/mtab.groups creates it
-WORKER_LABEL = "worker:"  # label prefix for worker tasks on pueue executors: worker:<id> (sites/pueue.py)
+JOBS = "jobs"  # the hub's jobs dir in its state dir (transfers, fetches, archives, env builds; queue/jobs.py)
+JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc")  # one job's files in a jobs dir: <id><suffix>
+JOB_NEXT = ".next"  # a jobs dir's id counter
+JOB_LOCK = ".lock"  # a jobs dir's lock (ids, one running job per name)
+JOB_STATES = ("running", "done", "failed", "stopped", "lost")  # queue/jobs.py get
 MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/logs/workers")  # created when relay.py first makes the root
 
 # ---------------- on-disk format version (taskq self migrate, queue/migrate.py) ----------------
@@ -207,7 +211,7 @@ AGENT_STALE = 2 * 60         # a machine whose agent has not called for this lon
 AGENT_CATCHUP = 10 * 60      # clock entries missed while the agent was down still run, once each, when due this recently (sync/agent.py keeps a copy)
 HUB_STEP = 60                # hub run's own step (taskq site setup when needed, its clock, the file server, hub-run.json) runs this often
 HUB_LATE = 3 * HUB_STEP      # taskq hub run --check (the container's health check) fails when the last step is older than this
-PUEUE_DONE_KEEP = 24 * 3600  # taskq pueue-status and taskq site status list finished pueue tasks this recent
+JOB_KEEP = 24 * 3600         # an ended job is pruned this long after it ended, unless it is the newest of its name and failed
 EVENTS_BACK = 24 * 3600      # taskq events without --since, -n or --key reaches back this far
 STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is tried again after this long
 HUB_WATCH = 5                # hub run reads the hub's own pueue (IO jobs ending) this often
@@ -235,7 +239,7 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "HU
            "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "DEVICE_SKEW",
            "RUN_WAIT", "RUN_IDLE", "RUN_GRACE", "RUN_RETRY", "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "API_OPS_BACK",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
-           "SAY_AGAIN", "PUEUE_DONE_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "RUN_MOST", "RUN_KEEP", "RUN_TREES")
+           "SAY_AGAIN", "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "RUN_MOST", "RUN_KEEP", "RUN_TREES")
 COUNTS = ("WATCH_STALL", "FLOOD_MAX", "DRAIN_FAILS", "RUN_MOST", "RUN_TREES")  # in TIMINGS but counts, not seconds
 
 

@@ -188,7 +188,7 @@ settle(lp)
 
 # ---- 3 ----
 import agent_box  # noqa: E402
-box = agent_box.mailbox(agent_box.tunnel().srv_dir(), "site-pueue", "info.json")
+box = agent_box.mailbox(agent_box.tunnel().srv_dir(), "site-res", "info.json")
 os.makedirs(os.path.dirname(box), exist_ok=True)
 
 
@@ -199,16 +199,16 @@ def info(watch, pid=11, host="gpu1", mtime=None):
     os.utime(box, (t, t))
 
 
-HS.put_watches({"site-pueue": dict(agent=True, run=False, entries=[["queue", 30, "q"], ["sched", 30, "s"]])})
+HS.put_watches({"site-res": dict(agent=True, run=False, entries=[["queue", 30, "q"], ["sched", 30, "s"]])})
 lp.watch = HS.watches()
-lp.agent_names = ["site-pueue"]
+lp.agent_names = ["site-res"]
 now = time.time()
 info({"queue": ["a", now], "sched": ["b", now]})
 lp.read_agents(now)
 lp.dirty.clear()
 info({"queue": ["a2", now + 1], "sched": ["b", now + 1]}, mtime=now + 1)
 lp.read_agents(now + 1)
-ok("a changed watch hash: a reason for that machine", "watch on site-pueue" in lp.dirty, lp.dirty)
+ok("a changed watch hash: a reason for that machine", "watch on site-res" in lp.dirty, lp.dirty)
 lp.dirty.clear()
 info({}, pid=11, mtime=now + 2)
 lp.read_agents(now + 2)
@@ -216,32 +216,32 @@ ok("an empty watch (the agent restarted, no run yet): no reason", not lp.dirty, 
 info({"queue": ["a2", now + 3], "sched": ["b", now + 3]}, pid=12, host="gpu1", mtime=now + 3)
 lp.read_agents(now + 3)
 ok("a new agent process: a reconnect reason; its first runs match what was known, no watch reason",
-   "new agent process on site-pueue" in lp.dirty and "watch on site-pueue" not in lp.dirty, lp.dirty)
+   "new agent process on site-res" in lp.dirty and "watch on site-res" not in lp.dirty, lp.dirty)
 lp.dirty.clear()
 info({"queue": ["a2", now + 4], "sched": ["b", now + 4]}, pid=11, host="gpu1", mtime=now + 4)
 lp.read_agents(now + 4)
 ok("back to the earlier process shortly after: two agents take turns, raised (agent alert, both named) and no reconnect reason",
-   "agent:site-pueue" in lp.alerts and "pid 11" in lp.alerts["agent:site-pueue"] and "pid 12" in lp.alerts["agent:site-pueue"]
-   and "new agent process on site-pueue" not in lp.dirty, (lp.alerts, lp.dirty))
+   "agent:site-res" in lp.alerts and "pid 11" in lp.alerts["agent:site-res"] and "pid 12" in lp.alerts["agent:site-res"]
+   and "new agent process on site-res" not in lp.dirty, (lp.alerts, lp.dirty))
 lp.dirty.clear()
 lp.alerts.clear()
 lp.read_agents(now + 4 + P.AGENT_REVIVE + 1)
-ok("silent past AGENT_REVIVE: one reason", any(r.startswith("agent on site-pueue silent") for r in lp.dirty), lp.dirty)
+ok("silent past AGENT_REVIVE: one reason", any(r.startswith("agent on site-res silent") for r in lp.dirty), lp.dirty)
 lp.dirty.clear()
 lp.read_agents(now + 4 + P.AGENT_REVIVE + 2)
 ok("still silent, same threshold: no new reason", not lp.dirty, lp.dirty)
 lp.read_agents(now + 4 + P.AGENT_DOWN + 1)
-ok("silent past AGENT_DOWN: one more reason", any(r.startswith("agent on site-pueue silent") for r in lp.dirty), lp.dirty)
+ok("silent past AGENT_DOWN: one more reason", any(r.startswith("agent on site-res silent") for r in lp.dirty), lp.dirty)
 lp.dirty.clear()
 t = now + 4 + P.AGENT_DOWN + 2
 info({"queue": ["a2", t - 200], "sched": ["b", t]}, pid=11, host="gpu1", mtime=t)
 lp.read_agents(t)
 ok("calling again: a reason; its queue watch ran last WATCH_STALL runs ago: raised as stopped",
-   "agent on site-pueue calls again" in lp.dirty and "health:watch:site-pueue" in lp.alerts and "queue" in lp.alerts["health:watch:site-pueue"],
+   "agent on site-res calls again" in lp.dirty and "health:watch:site-res" in lp.alerts and "queue" in lp.alerts["health:watch:site-res"],
    (lp.dirty, lp.alerts))
 info({"queue": ["a2", t + 1], "sched": ["b", t + 1]}, pid=11, host="gpu1", mtime=t + 1)
 lp.read_agents(t + 1)
-ok("its watch reports again: the alert is cleared", "health:watch:site-pueue" not in lp.alerts, lp.alerts)
+ok("its watch reports again: the alert is cleared", "health:watch:site-res" not in lp.alerts, lp.alerts)
 lp.agent_names, lp.agents = [], {}
 lp.dirty.clear()
 

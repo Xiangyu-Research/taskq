@@ -134,13 +134,13 @@ def pueue_home(tag):
     return dict(dir=d, cfg=cfgf, wrap=wrap)
 
 
-# A short dir in the system temp dir (removed at the end): pueued's socket (path length is limited); the site-pueue
+# A short dir in the system temp dir (removed at the end): pueued's socket (path length is limited); the site-res
 # executor's root is really T/r, used through a symlink here (so a root reached through a symlink is tested too)
 SHORT = tempfile.mkdtemp(prefix="e2e_", dir="/tmp")
 os.makedirs(os.path.join(T, "r"))
 RLINK = os.path.join(SHORT, "r")
 os.symlink(os.path.join(T, "r"), RLINK)
-NAME = "site-pueue"
+NAME = "site-res"
 PQS = None
 SITE = None
 PQH = None
@@ -162,7 +162,7 @@ if LAYOUT == "slurm":
     SD = HD
 elif LAYOUT == "together":
     PQS = pueue_home("site")
-    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-pueue-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-res-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
                 pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=5, budget=(0, 0))
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub's root, data dir (the hub is also the store)
     PQH = pueue_home("hub")
@@ -176,7 +176,7 @@ elif LAYOUT == "together":
     SD = HD  # the store's data dir
 else:
     PQS = pueue_home("site")
-    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-pueue-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-res-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
                 pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=2, budget=(0, 0))
     SR, SD = os.path.join(T, "sr"), os.path.join(T, "sd")  # the store's root, data dir
     MACHINES = {
@@ -538,7 +538,7 @@ def step_stage():
     n0 = len(LOG)
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
-    step("with .ok: all 5 are claimed for site-pueue, sent over and added to the remote queue",
+    step("with .ok: all 5 are claimed for site-res, sent over and added to the remote queue",
          all(t["state"] == "claimed" and t["worker"] == NAME for t in bt.values())
          and sorted(t["state"] for t in rs["taskq"]["tasks"]) == ["free"] * 5,
          lambda: ([(t["key"], t["state"]) for t in rs["taskq"]["tasks"]], LOG[n0:][-20:]))
@@ -1525,7 +1525,7 @@ def main_store():
     want = ("export", "push", "pull", "done", "rm", "collect", "probe")
     step("store operations (export, push, pull, done, rm, collect, probe) all run on the store", all(by.get(o) == {"store"} for o in want), by)
     step("the hub runs no site_ops operation itself (it has no root)", not any(m == HUB for m, _ in ops()), by)
-    step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "site-pueue:" in x for x in LOG[n0:]), LOG[n0:][-30:])
+    step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "site-res:" in x for x in LOG[n0:]), LOG[n0:][-30:])
     for out in ("e2e/r/s1", "e2e/mid", "e2e/use"):
         seq = pulled(out)
         done = {"e2e/r/s1": "DONE", "e2e/mid": "keep.txt", "e2e/use": "use.txt"}[out]

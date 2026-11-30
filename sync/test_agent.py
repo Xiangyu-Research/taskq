@@ -28,16 +28,16 @@ os.chmod(T, 0o700)
 HOME = os.path.join(T, "home")
 os.makedirs(HOME)
 SRV = os.path.join(T, "tunnel_srv")
-MB = os.path.join(SRV, "agent", "site-pueue")
+MB = os.path.join(SRV, "agent", "site-res")
 XSSH = os.path.join(HERE, "xssh")
-HOST = "fake-pueue-host"
+HOST = "fake-res-host"
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:  # drop ssh options, then the host; run the rest in HOME (marks that the real ssh was used)
     f.write('#!/bin/bash\nwhile [[ $1 == -* ]]; do [[ $1 == -o ]] && shift; shift; done\nshift\ntouch "$HOME/used_ssh"\n'
             'cd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
-with open(os.path.join(T, "sitecustomize.py"), "w") as f:  # site-pueue goes through its agent in child processes
-    f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\nmachines.MACHINES['site-pueue']['agent'] = True\n")
+with open(os.path.join(T, "sitecustomize.py"), "w") as f:  # site-res goes through its agent in child processes
+    f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\nmachines.MACHINES['site-res']['agent'] = True\n")
 PORT = fixture.free_port(32000, 32700)
 CODE = os.path.join(T, "agent.py")  # the agent.py the hub serves (a copy: the update test changes it)
 shutil.copy(os.path.join(HERE, "agent.py"), CODE)
@@ -55,7 +55,7 @@ def pid_of(path):
 
 
 def cleanup():  # stop the agent and the server this test started (only these pids), remove the temp dir
-    for p in (os.path.join(HOME, ".local/state/taskq/agent-site-pueue.lock"), os.path.join(SRV, "serve.pid")):
+    for p in (os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"), os.path.join(SRV, "serve.pid")):
         pid = pid_of(p)
         if pid:
             try:
@@ -93,7 +93,7 @@ def bx(expr):
 
 
 def wait_info(cond, timeout=15):
-    """The hub's info.json for site-pueue once cond(info) holds, None if it does not within timeout."""
+    """The hub's info.json for site-res once cond(info) holds, None if it does not within timeout."""
     end = time.time() + timeout
     while time.time() < end:
         try:
@@ -115,9 +115,9 @@ def signed(method, path, body=b"", key=None, ts=None, nonce=None):
     key = key or open(os.path.join(MB, "key")).read().strip()
     ts = str(int(time.time())) if ts is None else ts
     nonce = nonce or os.urandom(16).hex()
-    full = "/agent/site-pueue" + path
+    full = "/agent/site-res" + path
     h = {"User-Agent": A.UA, "X-Agent-Ts": ts, "X-Agent-Nonce": nonce,
-         "X-Agent-Sig": A.sign(key, "req", "site-pueue", ts, nonce, method, full, A.sha256(body))}
+         "X-Agent-Sig": A.sign(key, "req", "site-res", ts, nonce, method, full, A.sha256(body))}
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}{full}", data=body if method == "POST" else None, headers=h, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
@@ -355,14 +355,14 @@ def watch_tests():
 def main():
     clock_tests()
     watch_tests()
-    # before install: no agent, so site-pueue (agent=True) has no mailbox -> 255 at once, without falling back to ssh
+    # before install: no agent, so site-res (agent=True) has no mailbox -> 255 at once, without falling back to ssh
     r = box("status")
     ok("status before install lists the enabled machine as not installed", "not installed" in r.stdout, r.stdout + r.stderr)
 
-    r = box("install", "site-pueue", "--no-cron")
+    r = box("install", "site-res", "--no-cron")
     ok("install starts the agent and sees it call", r.returncode == 0 and "calling the hub" in r.stdout, r.stdout + r.stderr)
     ok("install puts the agent and its private config in HOME", os.path.isfile(os.path.join(HOME, ".local/share/taskq/agent.py")) and
-       os.stat(os.path.join(HOME, ".config/taskq/agent-site-pueue.json")).st_mode & 0o077 == 0)
+       os.stat(os.path.join(HOME, ".config/taskq/agent-site-res.json")).st_mode & 0o077 == 0)
     os.unlink(os.path.join(HOME, "used_ssh"))  # install itself uses ssh (the bootstrap); nothing after it may
 
     r = x(HOST, "echo out; echo err >&2; exit 7")
@@ -407,7 +407,7 @@ def main():
     mark = os.path.join(T, "forged")
     for ext in (".alive", ".in", ".eof"):
         open(os.path.join(MB, "run", cid + ext), "w").close()
-    spec = dict(id=cid, cmd=f"touch {mark}", ts=str(int(time.time())), sig=A.sign("0" * 64, "cmd", "site-pueue", cid, "0", "x"))
+    spec = dict(id=cid, cmd=f"touch {mark}", ts=str(int(time.time())), sig=A.sign("0" * 64, "cmd", "site-res", cid, "0", "x"))
     json.dump(spec, open(os.path.join(MB, "inbox", cid + ".json"), "w"))
     time.sleep(3)
     ok("a command without the hub's signature is refused", not os.path.exists(mark))
@@ -432,29 +432,29 @@ def main():
     ok("timed-out caller -> remote command stopped", r.returncode in (124, 255) and not remote_procs(3172), r.returncode)
 
     # the watch through the running agent: agent_box sets it (agent.py watch through xssh) and reads what info.json carries
-    wf = os.path.join(HOME, ".local/state/taskq/agent-site-pueue.watch.json")
+    wf = os.path.join(HOME, ".local/state/taskq/agent-site-res.watch.json")
     i = wait_info(lambda i: "watch" in i)
     ok("before any watch: info.json has an empty watch and no watch_set", i and i["watch"] == {} and i["watch_set"] is None, i)
     open(os.path.join(HOME, "wval"), "w").write("one")
     entries = [["w1", 5, "cat wval"]]
-    r = bx(f"B.set_watch('site-pueue', {entries!r})")
+    r = bx(f"B.set_watch('site-res', {entries!r})")
     want = bx(f"B.watch_digest({entries!r})")
     ok("set_watch: agent.py watch runs there through its agent → (True, message)", r[0] is True and os.path.isfile(wf)
        and want == A.sha256(open(wf, "rb").read()), r)
     i = wait_info(lambda i: i.get("watch_set") == want and i.get("watch", {}).get("w1", [None])[0] == A.sha256(b"0\none"))
     ok("info.json on the hub carries watch_set (= watch_digest of the entries) and each entry's sha", i is not None, wait_info(bool, 1))
-    st = bx("B.watch_state('site-pueue')")
-    pid0 = pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-pueue.lock"))
+    st = bx("B.watch_state('site-res')")
+    pid0 = pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"))
     ok("watch_state: watch, watch_set, pid and host from info.json, and its mtime", isinstance(st, dict) and st["watch_set"] == want
        and st["watch"]["w1"][0] == A.sha256(b"0\none") and st["pid"] == pid0 and st["host"] and time.time() - st["mtime"] < 10, st)
     open(os.path.join(HOME, "wval"), "w").write("two")
     ok("a changed output reaches info.json within every and a few seconds",
        wait_info(lambda i: i.get("watch", {}).get("w1", [None])[0] == A.sha256(b"0\ntwo")) is not None, wait_info(bool, 1))
-    r = bx("B.set_watch('site-pueue', [['w1', 1, 'cat wval']])")
+    r = bx("B.set_watch('site-res', [['w1', 1, 'cat wval']])")
     ok("set_watch: entries agent.py refuses → (False, its message), the watch kept", r[0] is False and "at least" in r[1]
        and json.load(open(wf)) == entries, r)
     ok("watch_state: None for a machine whose agent never reported", bx("B.watch_state('site-slurm')") is None)
-    r = bx("B.set_watch('site-pueue', [['slow', 60, 'sleep 3173']])")
+    r = bx("B.set_watch('site-res', [['slow', 60, 'sleep 3173']])")
     end = time.time() + 15
     while not remote_procs(3173) and time.time() < end:
         time.sleep(0.2)
@@ -475,10 +475,10 @@ def main():
             break
         time.sleep(0.5)
     ok("agent updates itself to the hub's agent.py while a watch command runs", info.get("sha") == want, info)
-    ok("updated agent kept its lock (same pid after exec)", pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-pueue.lock")) == pid0)
+    ok("updated agent kept its lock (same pid after exec)", pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-res.lock")) == pid0)
     ok("the update stopped the running watch command (none outlives the agent that started it)",
        not set(old) & {ln.split()[0] for ln in remote_procs(3173)}, (old, remote_procs(3173)))
-    r = bx("B.set_watch('site-pueue', [])")
+    r = bx("B.set_watch('site-res', [])")
     end = time.time() + 10
     while remote_procs(3173) and time.time() < end:
         time.sleep(0.2)
@@ -492,14 +492,14 @@ def main():
     ok("status --json: up, enabled, installed", rows and rows[0]["up"] and rows[0]["enabled"] and rows[0]["installed"], r.stdout)
 
     # agent stopped: once its heartbeat is stale, xssh fails at once with 255 (like ssh that cannot connect)
-    subprocess.run([sys.executable, os.path.join(HOME, ".local/share/taskq/agent.py"), "stop", "site-pueue"], env=ENV, timeout=30)
+    subprocess.run([sys.executable, os.path.join(HOME, ".local/share/taskq/agent.py"), "stop", "site-res"], env=ENV, timeout=30)
     os.utime(os.path.join(MB, "seen"), (time.time() - 100, time.time() - 100))
     t0 = time.time()
     r = x(HOST, "echo should-not-run", timeout=120)
     ok("agent down -> 255 quickly", r.returncode == 255 and "not seen" in r.stderr and time.time() - t0 < 30,
        (r.returncode, r.stderr, time.time() - t0))
     ok("-O check fails while the agent is down", x("-O", "check", HOST).returncode == 255)
-    r = box("start", "site-pueue")
+    r = box("start", "site-res")
     t0 = time.time()
     r = x(HOST, "echo back")
     ok("start brings it back", r.stdout == "back\n", repr(r))
@@ -525,7 +525,7 @@ def main():
     os.chmod(rec, 0o755)
     for a in (["site-slurm", "true"], ["--machine", "site-slurm", "true"]):
         subprocess.run([XSSH, "-o", "BatchMode=yes", *a], env=dict(ENV, TASKQ_REAL_SSH=rec), timeout=60)
-    r = x("site-pueue", "echo by-name")
+    r = x("site-res", "echo by-name")
     seen = open(rcalls).read().splitlines() if os.path.exists(rcalls) else []
     ok("machines by name: one with agent=True through its agent, another to the real ssh at its ssh entry (options kept)",
        r.stdout == "by-name\n" and seen == ["-o BatchMode=yes fake-slurm-login true"] * 2, (repr(r), seen))
@@ -533,9 +533,9 @@ def main():
     # relay_remote.site_argv: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import relay_remote as RM
-    RM.M.MACHINES["boxy"] = dict(RM.M.MACHINES["site-pueue"], hostname=r"(?!)", ssh=None, agent=True)
+    RM.M.MACHINES["boxy"] = dict(RM.M.MACHINES["site-res"], hostname=r"(?!)", ssh=None, agent=True)
     was = os.environ.get("TASKQ_MACHINE")
-    os.environ["TASKQ_MACHINE"] = "site-pueue"
+    os.environ["TASKQ_MACHINE"] = "site-res"
     away = RM.site_argv("boxy", "true")
     os.environ["TASKQ_MACHINE"] = "boxy"
     here = RM.site_argv("boxy", "true")

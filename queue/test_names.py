@@ -184,7 +184,7 @@ def infer_setup():
     return S.resolve("command", dict(key=f"infer/{DS}/{TD}/frag_0", env="base",
                                      cmd=f"bash {INFER_SH} {{data}}/{model} 0", inputs_cmd="printf '%s\\n' " + " ".join(needs),
                                      out=f"preds/{DS}/{TD}/frag_0", done=["MANIFEST.json"], verify="toy_infer",
-                                     place=["site-pueue"]))
+                                     place=["site-res"]))
 
 
 def fake_pred(src, sp):
@@ -286,7 +286,7 @@ def path_setup():
            f"--ref2 {ext}x --in2 {ROOT}/proj/inputs/cohortA --out {{data}}/{out}")
     return S.resolve("command", dict(key="probe/thing_run1", cmd=cmd, env="base", out=out, done=[".done", "a.csv|b.csv"],
                                      inputs=["proj/inputs/cohortA", "proj/lists/cases.txt", "raw/Set/*/*-seg.dat", ext],
-                                     place=["site-pueue"], vars=dict(REF=ext),
+                                     place=["site-res"], vars=dict(REF=ext),
                                      fetch=dict(exclude=[], extra=["*.json"], also=["proj/analysis/thing/shared"])))
 
 
@@ -295,7 +295,7 @@ def test_path():
     ex = N.export(sp, ROOT)
     pa = ex["params"]
     a_ext = "abs/" + os.path.join(TMP, "boxonly", "ref.json").lstrip("/")
-    assert pa["place"] == ["site-pueue"] and pa["key"] == sp["key"] and pa["out"] == sp["out"], pa
+    assert pa["place"] == ["site-res"] and pa["key"] == sp["key"] and pa["out"] == sp["out"], pa
     assert pa["inputs"] == ["proj/inputs/cohortA", "proj/lists/cases.txt", "raw/Set/*/*-seg.dat", a_ext], pa["inputs"]
     assert f"--ref {{data}}/{a_ext} " in pa["cmd"] and f"--ref2 {os.path.join(TMP, 'boxonly', 'ref.json')}x" in pa["cmd"], pa["cmd"]
     assert f"--in2 {ROOT}/proj/inputs/cohortA" in pa["cmd"], "paths inside the data dir but not inputs are left alone"

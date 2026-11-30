@@ -125,94 +125,94 @@ def pick(tasks, sites, **kw):
     return got, res
 
 
-ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places("demo", {}) == ["site-pueue", "site-slurm", "site-slurm2"])
-ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-pueue", "site-slurm"])
-ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-pueue"])
-ok("places: then intersected with the spec's place", R.places("x", dict(step="infer", place=["site-pueue"])) == ["site-pueue"])
+ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places("demo", {}) == ["site-res", "site-slurm", "site-slurm2"])
+ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-res", "site-slurm"])
+ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-res"])
+ok("places: then intersected with the spec's place", R.places("x", dict(step="infer", place=["site-res"])) == ["site-res"])
 ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
-   R.places("x", dict(step="eval")) == R.places("x", dict(step="nosuch")) == ["site-pueue", "site-slurm", "site-slurm2"])
+   R.places("x", dict(step="eval")) == R.places("x", dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
-got, res = pick(four, [site("site-pueue", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
+got, res = pick(four, [site("site-res", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
 ok("two or three can take it: split by free slots (fill the preferred one first, then the next)",
-   got == {"c/0": "site-pueue", "c/1": "site-pueue", "c/2": "site-slurm", "c/3": "site-slurm2"} and res == dict(why={}, by_site={}, nowhere=[], noroom=[], errors={}))
-got, res = pick([ctq("c/0", order=0), ctq("c/1", order=1, out_gb="big"), ctq("c/2", order=2)], [site("site-pueue", dict(gpu=3))])
+   got == {"c/0": "site-res", "c/1": "site-res", "c/2": "site-slurm", "c/3": "site-slurm2"} and res == dict(why={}, by_site={}, nowhere=[], noroom=[], errors={}))
+got, res = pick([ctq("c/0", order=0), ctq("c/1", order=1, out_gb="big"), ctq("c/2", order=2)], [site("site-res", dict(gpu=3))])
 ok("one task's bad spec (out_gb='big') or a raising plugin: only that task is not sent (errors), the others are",
-   got == {"c/0": "site-pueue", "c/2": "site-pueue"} and list(res["errors"]) == ["c/1"] and "ValueError" in res["errors"]["c/1"])
-got, res = pick(four, [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
+   got == {"c/0": "site-res", "c/2": "site-res"} and list(res["errors"]) == ["c/1"] and "ValueError" in res["errors"]["c/1"])
+got, res = pick(four, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("not enough slots: the rest are not sent this pass, say why for each", len(got) == 2 and set(res["why"]) == {"c/2", "c/3"}
-   and "site-pueue: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and res["noroom"] == []
-   and res["by_site"]["c/2"] == [("site-pueue", "full"), ("site-slurm", "full")])
-got, res = pick([ctq("s/1", skipped_by=["site-pueue"])], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
+   and "site-res: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and res["noroom"] == []
+   and res["by_site"]["c/2"] == [("site-res", "full"), ("site-slurm", "full")])
+got, res = pick([ctq("s/1", skipped_by=["site-res"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
-got, res = pick([ctq("s/2", skipped_by=["site-pueue", "site-slurm", "site-slurm2"])], [site("site-pueue", dict(gpu=1))])
+got, res = pick([ctq("s/2", skipped_by=["site-res", "site-slurm", "site-slurm2"])], [site("site-res", dict(gpu=1))])
 ok("every candidate skipped it: not sent, recorded in nowhere (relay alerts)", got == {} and res["nowhere"] == ["s/2"])
-got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
+got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("its step's place allows one only and it skipped: also nowhere, do not go elsewhere", got == {} and res["nowhere"] == ["s/3"])
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]
-got, res = pick(ts, [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
-ok("half-done: only to the executor with progress, first within its nice", got == {"h/1": "site-slurm", "h/2": "site-pueue"})
-got, res = pick([ctq("h/3")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], held={"h/3": ["site-slurm"]})
+got, res = pick(ts, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
+ok("half-done: only to the executor with progress, first within its nice", got == {"h/1": "site-slurm", "h/2": "site-res"})
+got, res = pick([ctq("h/3")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=0))], held={"h/3": ["site-slurm"]})
 ok("half-done, that executor full: wait for it, do not start over elsewhere", got == {} and "site-slurm: full" in res["why"]["h/3"])
-got, res = pick([ctq("h/4")], [site("site-pueue", dict(gpu=1))], held={"h/4": ["site-slurm"]})
+got, res = pick([ctq("h/4")], [site("site-res", dict(gpu=1))], held={"h/4": ["site-slurm"]})
 ok("half-done, that executor unreachable this pass: not sent, name it", got == {} and "site-slurm" in res["why"]["h/4"])
-got, _ = pick([ctq("o/1")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], only={"o/1": dict(to="site-slurm", restart=False)})
+got, _ = pick([ctq("o/1")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], only={"o/1": dict(to="site-slurm", restart=False)})
 ok("only (taskq move): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
-got, res = pick([ctq("o/2")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
+got, res = pick([ctq("o/2")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
 ok("only, that executor full: waits for it", got == {} and "site-slurm: full" in res["why"]["o/2"])
-got, res = pick([ctq("o/3", step="p1")], [site("site-pueue", dict(gpu=1))], only={"o/3": dict(to="site-pueue", restart=False)})
-ok("only, an executor its step's place does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-pueue, which cannot take it"))
-got, _ = pick([ctq("o/4")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/4": ["site-slurm"]},
-              only={"o/4": dict(to="site-pueue", restart=True)})
-ok("only with restart: progress elsewhere does not tie it", got == {"o/4": "site-pueue"})
-got, res = pick([ctq("o/5")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/5": ["site-slurm"]},
-                only={"o/5": dict(to="site-pueue", restart=False)})
+got, res = pick([ctq("o/3", step="p1")], [site("site-res", dict(gpu=1))], only={"o/3": dict(to="site-res", restart=False)})
+ok("only, an executor its step's place does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-res, which cannot take it"))
+got, _ = pick([ctq("o/4")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/4": ["site-slurm"]},
+              only={"o/4": dict(to="site-res", restart=True)})
+ok("only with restart: progress elsewhere does not tie it", got == {"o/4": "site-res"})
+got, res = pick([ctq("o/5")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/5": ["site-slurm"]},
+                only={"o/5": dict(to="site-res", restart=False)})
 ok("only without restart, half-done elsewhere: not sent there", got == {})
-got, _ = pick([ctq("i/1", inputs=["in/a"])], [site("site-pueue", dict(gpu=1)), site("site-slurm2", dict(gpu=1), ready=["in/a"])],
+got, _ = pick([ctq("i/1", inputs=["in/a"])], [site("site-res", dict(gpu=1)), site("site-slurm2", dict(gpu=1), ready=["in/a"])],
               sizes={"in/a": 5.0})
 ok("inputs already there first (whatever the preference)", got == {"i/1": "site-slurm2"})
-got, res = pick([ctq("i/2", inputs=["in/b"])], [site("site-pueue", dict(gpu=1))], sizes={"in/b": None})
+got, res = pick([ctq("i/2", inputs=["in/b"])], [site("site-res", dict(gpu=1))], sizes={"in/b": None})
 ok("input not on the store: not sent, say which is missing", got == {} and "input not on the store: in/b" in res["why"]["i/2"])
 # space: after inputs + outputs (out_gb, default proto.OUT_GB) at least keep remains; executors on one disk share the budget
 disk = (("fake", "dev1"), 50.0)
 got, res = pick([ctq("g/1", inputs=["in/c"]), ctq("g/2", order=2, inputs=["in/d"])],
-                [site("site-pueue", dict(gpu=5), root=disk, keep=15), site("site-slurm", dict(gpu=5), root=disk, keep=15)],
+                [site("site-res", dict(gpu=5), root=disk, keep=15), site("site-slurm", dict(gpu=5), root=disk, keep=15)],
                 sizes={"in/c": 20.0, "in/d": 20.0})
 ok("space: the first fits (50-20-10>=15), the second on the same disk fits nowhere (recorded in noroom: relay reports tqroom; merely full is not recorded)",
-   got == {"g/1": "site-pueue"} and "no room" in res["why"]["g/2"]
+   got == {"g/1": "site-res"} and "no room" in res["why"]["g/2"]
    and "site-slurm: no room" in res["why"]["g/2"] and res["noroom"] == ["g/2"])
-got, _ = pick([ctq("g/3", inputs=["in/c"], out_gb=1)], [site("site-pueue", dict(gpu=1), root=(("a", 1), 30.0), keep=5)],
+got, _ = pick([ctq("g/3", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=5)],
               sizes={"in/c": 20.0})
-ok("space: the spec's out_gb is used when set", got == {"g/3": "site-pueue"})
+ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
 got, res = pick([ctq("g/4", inputs=["in/c"], out_gb=1)],
-                [site("site-pueue", dict(gpu=1), root=(("a", 1), 100.0), blob=(("a", 2), 10.0), keep=5)], sizes={"in/c": 20.0})
+                [site("site-res", dict(gpu=1), root=(("a", 1), 100.0), blob=(("a", 2), 10.0), keep=5)], sizes={"in/c": 20.0})
 ok("space: when blobs are on another disk, inputs are charged to blobs", got == {} and "no room" in res["why"]["g/4"])
-got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-pueue", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)],
+got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)],
                 sizes={"in/c": 20.0})
 ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
    got == {} and "no room" in res["why"]["g/5"] and res["noroom"] == [])
-w = site("site-pueue", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {})
+w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {})
 ok("space: fit returns a structured reason (kind noroom, the text unchanged for display)", w is not None and w.kind == "noroom"
    and str(w).startswith("no room (after "))
 idle = {"gpu": [dict(key="old/1", nice=100, out=10.0), dict(key="old/2", nice=100, out=10.0)]}
-sp_ = site("site-pueue", dict(gpu=0), idle=idle)
+sp_ = site("site-res", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
-ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per pass)", got == {"w/1": "site-pueue"}
+ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per pass)", got == {"w/1": "site-res"}
    and [(a["key"], b["key"]) for a, b in sp_.swaps] == [("old/1", "w/1")] and "full" in res["why"]["w/2"])
-got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-pueue", dict(gpu=0))])
-ok("nice < 0 does not take a slot", got == {"n/1": "site-pueue", "n/2": "site-pueue"})
-got, res = pick([ctq("e/1", env="stats")], [site("site-pueue", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
+got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-res", dict(gpu=0))])
+ok("nice < 0 does not take a slot", got == {"n/1": "site-res", "n/2": "site-res"})
+got, res = pick([ctq("e/1", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})
-got, _ = pick([ctq("k/c", device="cpu")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1, cpu=1))])
+got, _ = pick([ctq("k/c", device="cpu")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1, cpu=1))])
 ok("executor without this worker kind is not used", got == {"k/c": "site-slurm"})
-got, res = pick([ctq("b/1")], [site("site-pueue", dict(gpu=1), block=lambda k, sp: "bundle cannot read it"), site("site-slurm", dict(gpu=1))])
+got, res = pick([ctq("b/1")], [site("site-res", dict(gpu=1), block=lambda k, sp: "bundle cannot read it"), site("site-slurm", dict(gpu=1))])
 ok("blocked executor is not used", got == {"b/1": "site-slurm"})
-ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-pueue", dict(gpu=1))],
-                                     held={"o/1": ["site-pueue"]})[0]) == ["o/2"])
+ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-res", dict(gpu=1))],
+                                     held={"o/1": ["site-res"]})[0]) == ["o/2"])
 ok("data_sizes: bytes measured on the store -> GB; missing or no match -> None",
    R.data_sizes(["a", "b", "c", "a"], lambda ps: {"a": dict(n=2, size=3e9), "b": dict(n=0, size=0)}) == {"a": 3.0, "b": None, "c": None})
-held = R.holders({"site-pueue": {"h/c": {"ran": True}}, "site-slurm": {"h/b": {"resumable": True}, "h/d": {"ran": False}},
+held = R.holders({"site-res": {"h/c": {"ran": True}}, "site-slurm": {"h/b": {"resumable": True}, "h/d": {"ran": False}},
                   "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}, lambda n: n != "site-slurm2")
-ok("holders: only executors with progress that are usable now", held == {"h/c": ["site-pueue"], "h/b": ["site-slurm"]})
+ok("holders: only executors with progress that are usable now", held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 probe = R.SL.probe("site-slurm")
 ok("job-count probe uses the jobs kinds' qos and recognises the CPU worker by the script submitted",

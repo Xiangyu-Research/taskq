@@ -62,32 +62,32 @@ ok("in the queue, no pass recorded yet: not sent, where it can go, says nothing 
    rc == 0 and "not sent yet" in out and "can go to: " in out and "not recorded yet" in out, out)
 
 # ---- 2 ----
-HS.put_placement(dict(t=1.8e9, keys={k0: "site-pueue: full; site-slurm: full"}, by_site={k0: [["site-pueue", "full"], ["site-slurm", "full"]]},
-                      sites={"site-pueue": "full", "site-slurm": "full", "site-slurm2": "unreachable"}))
+HS.put_placement(dict(t=1.8e9, keys={k0: "site-res: full; site-slurm: full"}, by_site={k0: [["site-res", "full"], ["site-slurm", "full"]]},
+                      sites={"site-res": "full", "site-slurm": "full", "site-slurm2": "unreachable"}))
 rc, out = why(k0)
 ok("the last pass's reasons, one line per executor, and executors that got nothing that pass",
-   "site-pueue: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that pass: unreachable" in out, out)
+   "site-res: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that pass: unreachable" in out, out)
 ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
-ok("--json: word, placement and next", d["word"] == "not_sent" and d["placement"]["by_site"][0] == ["site-pueue", "full"]
+ok("--json: word, placement and next", d["word"] == "not_sent" and d["placement"]["by_site"][0] == ["site-res", "full"]
    and d["next"].startswith("taskq nice"), d)
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])
 rc, out = why(k1)
 ok("stopped: the stop and taskq resume", "stopped" in out and "testing" in out and f"next: taskq resume {k1}" in out, out)
-taskq.run(["take", "--worker", "site-pueue", "--assign", k2])
+taskq.run(["take", "--worker", "site-res", "--assign", k2])
 I.main(["move", k2, "--to", "site-slurm"])
 switches.put("drain", "site-slurm", "on", why_="maintenance")
 rc, out = why(k2)
 ok("claimed: who holds it; the move under way; the drain of a machine it can go to",
-   "claimed by site-pueue" in out and "under way: move" in out and "switch drain site-slurm" in out and "maintenance" in out, out)
+   "claimed by site-res" in out and "under way: move" in out and "switch drain site-slurm" in out and "maintenance" in out, out)
 ok("its events are listed", "recent events:" in out and "move" in out, out)
 
 # ---- 4 ----
 I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
-taskq.run(["release", "--worker", "site-pueue", k2])
+taskq.run(["release", "--worker", "site-res", k2])
 taskq.run(["rm", k2])
 switches.put("hold", "*/" + k2.rsplit("/", 1)[0].rsplit("/", 1)[-1] + "*", "on", why_="later")
 pat = next(r["target"] for r in switches.rows() if r["name"] == "hold")

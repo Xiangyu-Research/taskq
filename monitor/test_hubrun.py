@@ -49,7 +49,7 @@ def quiet(fn, *a):
 
 
 # ---- 1 ----
-os.environ["TASKQ_MACHINE"] = "site-pueue"
+os.environ["TASKQ_MACHINE"] = "site-res"
 rc, _, err = quiet(HR.main, [])
 os.environ["TASKQ_MACHINE"] = "hub"
 ok("off the hub: refused with no_queue", rc == P.EXIT["no_queue"] and "runs on the hub" in err, (rc, err))

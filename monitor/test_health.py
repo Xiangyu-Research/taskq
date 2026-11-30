@@ -32,7 +32,7 @@ def auto(name, on):
 NOW = datetime(2026, 10, 16, 12, 0)
 MET2 = "D116_gamma/V_save/2"
 MEN0 = "D111_beta/V_save_n470/0"
-PH = "site-pueue"  # the pueue executor in the test config (ssh fake-pueue-host, label pueue); hub is also the store
+PH = "site-res"  # the pueue executor in the test config (ssh fake-res-host, label pueue); hub is also the store
 fails = 0
 
 
@@ -73,7 +73,7 @@ PH_BUSY = {"groups": {}, "tasks": [dict(id=90, group="gpu1", status="Running", l
 
 
 def snap(**kw):
-    """Shape of gather(): pueue machine (site-pueue) probed and pueue readable; job status collected on the store (hub)."""
+    """Shape of gather(): pueue machine (site-res) probed and pueue readable; job status collected on the store (hub)."""
     s = dict(now=NOW, ok={PH: True},
              probe={PH: {"DISK": str(int(200e9)), "GPULOG": ts(NOW - timedelta(minutes=1)), "BOOT": "2026-10-01 08:00:00|"}},
              src={"hub": {"tasks": {}}},
@@ -319,9 +319,9 @@ NT.save_problems(_wdb, {}, None)
 s = snap()
 s["probe"][PH]["DISK"] = str(int(10e9))
 P = H.check(s)
-ok("site-pueue disk under 15 GB -> urgent", P[f"disk:{PH}"]["level"] == "urgent")
+ok("site-res disk under 15 GB -> urgent", P[f"disk:{PH}"]["level"] == "urgent")
 s["probe"][PH]["DISK"] = str(int(30e9))
-ok("site-pueue disk under 40 GB -> notice", H.check(s)[f"disk:{PH}"]["level"] == "normal")
+ok("site-res disk under 40 GB -> notice", H.check(s)[f"disk:{PH}"]["level"] == "normal")
 s["gpulog"] = {PH: dict(last=ts(NOW - timedelta(minutes=30)), at=int(NOW.timestamp()))}
 P = H.check(s)
 ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpulog:{PH}" in P)
@@ -399,7 +399,7 @@ out2 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(mi
 out3 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(hours=1))
 ok("a pushed problem that gets worse (disk normal -> urgent) is pushed again, once", len(out1) == 1 and len(out2) == 1
    and out2[0][0] == f"{H.NAME}: urgent" and out3 == [])
-EV = {"pueue:site-pueue:9:x": dict(msg="task failed", level="normal", kind="event", after=0)}
+EV = {"pueue:site-res:9:x": dict(msg="task failed", level="normal", kind="event", after=0)}
 ok("an event (happened once) that comes back after going away is pushed again", len(run(EV, d4 + timedelta(hours=2))) == 1
    and run({}, d4 + timedelta(hours=2, minutes=30)) == [] and len(run(EV, d4 + timedelta(hours=3))) == 1)
 ROOM = {f"tqroom:k{i}": dict(msg=f"k{i}: no room", level="normal", kind="state", after=0, data=dict(key=f"k{i}", places=["b", "a"]))
@@ -515,7 +515,7 @@ os.unlink(_hr)
 gathered.clear()
 got.clear()
 _obs, _rl = [], types.ModuleType("relay")
-_rl.observe = lambda s_: _obs.append(s_) or ["site-pueue: a task ended that no pass acted on (woke the hub)"]
+_rl.observe = lambda s_: _obs.append(s_) or ["site-res: a task ended that no pass acted on (woke the hub)"]
 sys.modules["relay"] = _rl
 rc = H.main(["--progress"])
 _db = NT.open_db(write=False)
@@ -709,7 +709,7 @@ try:
     _qs["out"] = json.dumps({"loc": {"groups": {}, "tasks": []}, PH: {"groups": {}, "tasks": []}})
     ev, still = H.revive(_down, {"loc": dict(t=1000, running=["cpu", "wait"]), PH: dict(t=2000, running=[])})
     loc_cmd = next(sc for sh_, sc in _ran if sh_ is None)
-    ph_cmd = next(sc for sh_, sc in _ran if sh_ == "fake-pueue-host")
+    ph_cmd = next(sc for sh_, sc in _ran if sh_ == "fake-res-host")
     ok("revive: a local machine (ssh=None) also runs on_boot.sh from its root's code/current with --since <last seen - 60> --resume <groups open then>",
        loc_cmd == f"TASKQ_MACHINE=loc bash /tmp/loc_root/code/current{BOOT_SH} --since 940 --resume cpu,wait" and H.M.code("loc") == "/tmp/loc_root/code/current")
     ok("revive: other machines run on_boot.sh from their bundle (no --resume without open groups; --gpu-log when gpu_log is set)",

@@ -182,7 +182,7 @@ here = on_hub("status", "--json")
 r = dev("status", cwd=proj, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_STATE=ST)
 ok("in a project on its own hub: the hub's own status, without a word about the login", r.returncode == here.returncode and "asking the hub" not in r.stderr
    and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
-r = dev("status", cwd=proj, TASKQ_MACHINE="site-pueue")
+r = dev("status", cwd=proj, TASKQ_MACHINE="site-res")
 ok("in a project on another machine: run by the hub, and said so on stderr", r.returncode == 0
    and f"{proj} is not a git checkout with an origin and a commit: the hub runs it in its own project" in r.stderr
    and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
@@ -235,7 +235,7 @@ ok("taskq hub get ops: who changed what, newest first, with its arguments, exit 
    and o[-2]["text"] == "taskq stop --why 'a test from a device' by device ops", o)
 ok("taskq show <key>: the changes among its events", "taskq nice --nice 7 by device ops" in dev("show", key).stdout)
 on_hub("nice", "--nice", str(nice0), key)
-r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-pueue", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.OP_SELF]
+r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-res", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.OP_SELF]
 ok("help for these commands in a project: this machine's own (no answer and no good login needed)",
    [x.returncode for x in r] == [0] * len(P.OP_SELF) and all(x.stdout.startswith(f"usage: taskq {a}") for x, a in zip(r, P.OP_SELF))
    and "--dry-run" in r[0].stdout, [(x.stdout[:300], x.stderr) for x in r])

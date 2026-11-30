@@ -81,10 +81,10 @@ def q(key, state, assigned=None, nice=0, note=""):
     return dict(key=key, state=state, assigned=assigned, nice=nice, note=note, worker=None, host=None)
 
 
-queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-pueue", 5, "assigned to site-pueue"), q(LATE, "claimed", "site-slurm"),
-                                  q(WAIT, "claimed", "site-pueue"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed"), q(FREE, "free", nice=9)])
+queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res", 5, "assigned to site-res"), q(LATE, "claimed", "site-slurm"),
+                                  q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
-relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
+relay = {"site-res": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=since)}),
@@ -109,7 +109,7 @@ ok("attention: a problem with since in seconds and the ids sharing its cause, an
    and "stale:site-slurm2" in A, s["attention"])
 ok("notices: name, text and since", s["notices"] == [dict(name="board", text="look at the board", since=HA.epoch("2026-10-15 08:00:00"))])
 M = {m["name"]: m for m in s["machines"]}
-pu, sl = M["site-pueue"], M["site-slurm"]
+pu, sl = M["site-res"], M["site-slurm"]
 ok("machines: every executor with the fields of API_MACHINE", all(tuple(m) == P.API_MACHINE for m in s["machines"]) and "site-slurm2" in M)
 ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, waiting=1) and sl["count"] == dict(overdue=1, sending=1), (pu, sl))
 ok("resident workers: slots; a scheduler: jobs running and queued, no slots; when relay last read it",
@@ -122,9 +122,9 @@ ok("held (tasks its queue refused): the task, why in words and since", [tuple(h)
    and sl["held"][0]["key"] == HELD and "bundle b2 cannot read the spec" in sl["held"][0]["why"] and sl["held"][0]["since"] == int(since), sl["held"])
 r = pu["running"][0]
 ok("a running task: the fields of API_TASK, word by name, progress, times in seconds, its nice, rank and note from the hub queue",
-   tuple(r) == P.API_TASK and r["key"] == RUN and r["word"] == "running" and r["where"] == "site-pueue" and r["frac"] == 0.5
+   tuple(r) == P.API_TASK and r["key"] == RUN and r["word"] == "running" and r["where"] == "site-res" and r["frac"] == 0.5
    and r["eta"] > s["now"] and r["since"] == int(since) and r["last"] == s["now"] and (r["epochs"], r["total"]) == (500, 1000)
-   and (r["nice"], r["rank"], r["note"]) == (5, 1, "assigned to site-pueue"), r)
+   and (r["nice"], r["rank"], r["note"]) == (5, 1, "assigned to site-res"), r)
 ok("overdue tasks are listed with the running ones of their machine", [t["word"] for t in sl["running"]] == ["overdue"])
 ok("soon: running tasks expected within the window", [t["key"] for t in s["soon"]] == [RUN] and tuple(s["soon"][0]) == P.API_TASK)
 st = s["steps"]
@@ -187,7 +187,7 @@ taskq.main(["stop", "--why", "a test", K[2]])
 taskq.main(["set-nice", "--nice", "62", "nope/x/0"])
 del os.environ["TASKQ_BY"]
 taskq.main(["resume", K[2]])
-taskq.main(["retry", "worker", "site-pueue/1"])
+taskq.main(["retry", "worker", "site-res/1"])
 rc, out, err = hub("ops")
 ops = json.loads(out)["ops"]
 ok("ops: one row per change, newest first, the fields of API_OP; a dry run is not one",
@@ -196,10 +196,10 @@ ok("ops: who (TASKQ_BY, else this account at this machine), the arguments as giv
    (ops[4]["by"], ops[4]["args"], ops[4]["rc"], ops[4]["keys"]) == ("device mac", ["--nice", "60", K[0], K[1]], 0, [K[0], K[1]])
    and (ops[3]["by"], ops[3]["keys"], ops[3]["args"]) == ("device mac", [K[2]], ["--why", "a test", K[2]])
    and (ops[2]["rc"], ops[2]["keys"]) == (P.EXIT["gone"], ["nope/x/0"]) and "@" in ops[1]["by"] and ops[1]["by"] != "device mac"
-   and (ops[0]["keys"], ops[0]["args"]) == ([], ["worker", "site-pueue/1"]), ops)
+   and (ops[0]["keys"], ops[0]["args"]) == ([], ["worker", "site-res/1"]), ops)
 ok("ops: the text the event log shows, naming who", ops[4]["text"] == "taskq nice --nice 60 by device mac"
    and ops[3]["text"] == "taskq stop --why 'a test' by device mac" and ops[2]["text"].endswith(f"(exit {P.EXIT['gone']})")
-   and ops[0]["text"].startswith("taskq retry worker site-pueue/1 by "), [o["text"] for o in ops])
+   and ops[0]["text"].startswith("taskq retry worker site-res/1 by "), [o["text"] for o in ops])
 W2 = W.gather(K[2])
 ok("OP_SELF: the commands that record their own changes (taskq.py OPS), so a run of one is not recorded twice",
    set(P.OP_SELF) == set(taskq.OPS.values()))
@@ -235,7 +235,7 @@ ok("without a document: usage on stderr, exit 2", rc == 2 and not out and "usage
 rc, out, err = hub("--help")
 ok("--help lists every document", rc == 0 and all(n in out for n in P.API_DOCS))
 _here = taskq.here
-taskq.here = lambda: "site-pueue"
+taskq.here = lambda: "site-res"
 try:
     rc, out, err = hub("summary")
 finally:

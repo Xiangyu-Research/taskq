@@ -114,7 +114,7 @@ class ProtoAlone(unittest.TestCase):
         now = 10_000.0
         self.assertTrue(proto.claim_alive(None, now - 60, now))
         self.assertFalse(proto.claim_alive(None, now - proto.HALF_CLAIM - 1, now))
-        self.assertTrue(proto.claim_alive({"assigned": "site-pueue", "beat": 0}, 0, now))
+        self.assertTrue(proto.claim_alive({"assigned": "site-res", "beat": 0}, 0, now))
         self.assertTrue(proto.claim_alive({"beat": now - 60}, 0, now))
         self.assertFalse(proto.claim_alive({"beat": now - proto.STALE_BEAT - 1}, 0, now))
         self.assertTrue(proto.claim_alive({"beat": 0}, 0, now, log_age=60))

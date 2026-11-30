@@ -36,7 +36,7 @@ def child():
     keep = RM.rsh
     RM.rsh = lambda name, cmd, **kw: got.append(cmd) or (0, "", "")
     try:
-        RM.rtq("site-pueue", "status --json")
+        RM.rtq("site-res", "status --json")
     finally:
         RM.rsh = keep
     remote["rtq"] = got[0]
@@ -65,16 +65,16 @@ def child():
     cur = f'"$R"/{proto.ROOT["current"]}'
     assert f"{cur}/{BC}/queue/worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[0], got
     assert f"{cur}/{BC}/queue/cpu_worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[1], got
-    remote["pueue worker"] = PQ.worker_cmd("site-pueue", M.workers("site-pueue")[0])
+    remote["pueue worker"] = PQ.worker_cmd("site-res", M.workers("site-res")[0])
     assert f"{BC}/queue/worker_start.sh" in remote["pueue worker"]
     for what, text in remote.items():
         assert ".." not in text, (what, text)
 
     hubq = []
     acts = [dict(op="stage", key="k/1", nice=0), dict(op="fetch", key="k/2"), dict(op="archive", key="k/3")]
-    relay.execute("site-pueue", acts, {}, run_add=lambda *a, **kw: hubq.append(a[4]) or 1)
+    relay.execute("site-res", acts, {}, run_add=lambda *a, **kw: hubq.append(a[4]) or 1)
     rp = cfg.local("queue", "relay.py")
-    assert len(hubq) == 3 and f"python3 {rp} stage site-pueue" in hubq[0] and f"python3 {rp} fetch site-pueue" in hubq[1] \
+    assert len(hubq) == 3 and f"python3 {rp} stage site-res" in hubq[0] and f"python3 {rp} fetch site-res" in hubq[1] \
         and f"python3 {rp} archive " in hubq[2], hubq
     assert os.path.isabs(rp) and os.path.isfile(rp) and ".." not in rp, rp
     got = []

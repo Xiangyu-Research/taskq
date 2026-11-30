@@ -2,7 +2,7 @@
 physical machine:
   hub          hub queue and store (home of results) (whichever machine runs the tests is this one); its root holds the bundle
                used to run store operations
-  site-pueue   pueue executor: GPU 1, GPU 0 (60 minutes of quiet after someone else used it), plus
+  site-res     resident executor: GPU 1, GPU 0 (60 minutes of quiet after someone else used it), plus
                one CPU worker
   site-slurm   Slurm executor (GPU and CPU jobs), also the archive backup
   site-slurm2  another Slurm account (GPU jobs only; same hostname as site-slurm, told apart by TASKQ_MACHINE)
@@ -28,11 +28,10 @@ MACHINES = {
                 envs={"base": ("conda", "base0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
                       "alt2": ("venv", FAKE + "/venv/alt2", "base"), "stats": ("conda", "stats0"),
                       "x1": ("venv", FAKE + "/venv/x1", "base"), "x2": ("conda", "x2")},
-                manual_groups={"gpu": (1, "0", {"TASK_WAIT_GPU": "600"})},
                 disk=("/data/others/DEMO_DATA", 100, None),
                 transfer=("https://transfer.example.org", "172.18.0.1:18090"),
                 quick="http://127.0.0.1:20999"),
-    "site-pueue": dict(label="pueue", hostname=r"gpu-host", ssh="fake-pueue-host", scheduler="pueue", root=WS1_ROOT,
+    "site-res": dict(label="res", hostname=r"gpu-host", ssh="fake-res-host", scheduler="resident", root=WS1_ROOT,
                        conda=(FAKE_CONDA, "w0"), envs={"base": ("conda", "w0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
                                                        "alt2": ("venv", FAKE + "/venv/alt2", "base")},
                        workers=[dict(gpu="1"),

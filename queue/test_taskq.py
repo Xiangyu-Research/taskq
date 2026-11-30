@@ -1122,23 +1122,23 @@ def tql(*args, stdin=None):
 
 
 tql("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("l/a"), cspec("l/b")]))
-rc, out = tql("next", "--worker", "site-pueue", "--envs", "stats", "--log-tag", "gpuhost-202611041200")
-rc2, out2 = tql("next", "--worker", "site-pueue", "--envs", "stats")
+rc, out = tql("next", "--worker", "site-res", "--envs", "stats", "--log-tag", "gpuhost-202611041200")
+rc2, out2 = tql("next", "--worker", "site-res", "--envs", "stats")
 ia = json.load(open(os.path.join(TQL, "claims", taskq.safe("l/a"), "info")))
 ib = json.load(open(os.path.join(TQL, "claims", taskq.safe("l/b"), "info")))
 check("next --log-tag: the claim record has an extra log field; without it the field is absent",
-      rc == 0 and rc2 == 0 and ia.get("log") == "gpuhost-202611041200" and ia["worker"] == "site-pueue" and "log" not in ib
+      rc == 0 and rc2 == 0 and ia.get("log") == "gpuhost-202611041200" and ia["worker"] == "site-res" and "log" not in ib
       and set(ia) <= set(proto.CLAIM_FIELDS) and set(ib) <= set(proto.CLAIM_FIELDS))
 lg = os.path.join(DATA, proto.TASK_LOGS)
 os.makedirs(lg, exist_ok=True)
 open(os.path.join(lg, f"{taskq.safe('l/a')}__gpuhost-202611041200_part1.log"), "w").write("x\n")
-open(os.path.join(lg, f"{taskq.safe('l/b')}__site-pueue_part1.log"), "w").write("x\n")
+open(os.path.join(lg, f"{taskq.safe('l/b')}__site-res_part1.log"), "w").write("x\n")
 old_t = time.time() - 4000
-os.utime(os.path.join(lg, f"{taskq.safe('l/b')}__site-pueue_part1.log"), (old_t, old_t))
+os.utime(os.path.join(lg, f"{taskq.safe('l/b')}__site-res_part1.log"), (old_t, old_t))
 check("seg_age: finds the part log by the job name in the claim record (log or worker); no such name -> None",
       taskq.S.seg_age(DATA, "l/a", "gpuhost-202611041200") < 60
-      and taskq.S.seg_age(DATA, "l/a", "site-pueue") is None
-      and 3900 < taskq.S.seg_age(DATA, "l/b", "site-pueue") < 4100
+      and taskq.S.seg_age(DATA, "l/a", "site-res") is None
+      and 3900 < taskq.S.seg_age(DATA, "l/b", "site-res") < 4100
       and taskq.S.seg_age(DATA, "l/b", None) is None)
 rc, out = tql("status", "--json")
 lines = out.splitlines()
@@ -1160,7 +1160,7 @@ def ref_alive(ci, made, now, age, stale, fresh, half):  # reference: whether a c
 
 
 now = time.time()
-grid = [(ci, made, age) for ci in (None, dict(assigned="site-pueue"), dict(beat=now - 10), dict(beat=now - 1199), dict(beat=now - 1201),
+grid = [(ci, made, age) for ci in (None, dict(assigned="site-res"), dict(beat=now - 10), dict(beat=now - 1199), dict(beat=now - 1201),
                                    dict(beat=now - 9000), dict(worker="w"))
         for made in (now - 10, now - 299, now - 301) for age in (None, 10, 899, 901)]
 check("proto.claim_alive matches the reference (default and changed thresholds)",

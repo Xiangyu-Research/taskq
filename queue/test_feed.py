@@ -28,7 +28,7 @@ def ct(key, state="free", assigned=None):
 
 
 # ---------------- assigned to a name that is not an executor (left after a rename or removal) ----------------
-q_ = dict(tasks=[ct("a/x/0", "claimed", assigned="pueue-host"), ct("a/x/1", "claimed", assigned="site-pueue"),
+q_ = dict(tasks=[ct("a/x/0", "claimed", assigned="pueue-host"), ct("a/x/1", "claimed", assigned="site-res"),
                  ct("a/x/2", "claimed", assigned="site-slurm"), ct("a/x/3", "done", assigned="old")])
 nb = F.nobody(q_)
 ok("assigned to pueue-host (not an executor) reports feed:nobody:pueue-host with the release command; relay executors and done tasks are not reported",
@@ -39,12 +39,12 @@ ok("hub queue unreadable: report nothing", F.nobody(None) == {})
 
 # ---------------- one entry point for sending tasks: feed.run_all hands off to relay.py ----------------
 rl, rcalls = types.ModuleType("relay"), []
-rl.run_all = lambda s, dry=False, times=None: (rcalls.append(dry), (["site-pueue claimed a/x/0"], {"site:site-pueue:x": "y"}))[1]
+rl.run_all = lambda s, dry=False, times=None: (rcalls.append(dry), (["site-res claimed a/x/0"], {"site:site-res:x": "y"}))[1]
 sys.modules["relay"] = rl
 hub = F.M.hub()
 ev, st = F.run_all(dict(taskq={hub: q_}, ok={}), dry=False)
 ok("hands off to relay.run_all, merges messages and problems, adds feed:nobody",
-   rcalls == [False] and ev == ["site-pueue claimed a/x/0"] and set(st) == {"site:site-pueue:x", "feed:nobody:pueue-host"})
+   rcalls == [False] and ev == ["site-res claimed a/x/0"] and set(st) == {"site:site-res:x", "feed:nobody:pueue-host"})
 ev, st = F.run_all(dict(taskq={}, ok={}), dry=True)
 ok("dry: asks relay as usual (with dry)", rcalls == [False, True])
 rl.run_all = lambda s, dry=False, times=None: 1 / 0

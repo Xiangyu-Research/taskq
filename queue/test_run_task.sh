@@ -245,25 +245,25 @@ mrun m9 CUDA_VISIBLE_DEVICES=0,1 GPU_LOG_DIR=$T/gl TASK_GPU_IDLE=60; rc=$?
 check "CUDA_VISIBLE_DEVICES=0,1: someone on GPU 1 in the records, not run" "(( rc == 1 )) && [[ ! -e $T/toy/m9/DONE ]] && mlog m9 | grep -q 'needs 60 minutes free'"
 
 # machine table task_vars: exported to tasks only on this machine (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
-# in the test machine table site-pueue has task_vars (WS_TASK_VARS); the cfg_tv copy also gives it task_unset=("DEMO_UNSET",)
+# in the test machine table site-res has task_vars (WS_TASK_VARS); the cfg_tv copy also gives it task_unset=("DEMO_UNSET",)
 mkdir -p "$T/cfg_tv"; cp -r "$TASKQ_CONFIG/." "$T/cfg_tv/"
 python3 - "$T/cfg_tv/machines.py" "$(dirname "$TASKQ_CONFIG")" << 'PY'
 import re, sys
 p, fx = sys.argv[1:]
 s = open(p).read()
 s = re.sub(r"^FAKE = .*$", "FAKE = " + repr(fx), s, count=1, flags=re.M)
-s += "MACHINES['site-pueue']['task_unset'] = ('DEMO_UNSET',)\n"
+s += "MACHINES['site-res']['task_unset'] = ('DEMO_UNSET',)\n"
 open(p, "w").write(s)
 PY
 is_machine() { [[ $(TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=$1 python3 "$HERE/../sites/mtab.py" whoami) == "$1" ]]; }
 VC='cmd=echo "${DEMO_FAST:-none}/${DEMO_FAST_LOADER:-none}" > $TASKQ_DATA/toy/v.vars; echo "${DEMO_UNSET:-none}" > $TASKQ_DATA/toy/v.unset; touch $TASKQ_DATA/toy/v/DONE'
 tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=$1 "${@:2}" $R command key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
-check "test machine table copy: TASKQ_MACHINE resolves to site-pueue / hub / site-slurm" "is_machine site-pueue && is_machine hub && is_machine site-slurm"
-tvrun site-pueue; rc=$?
-check "site-pueue (task_vars in the machine table): exported to the task" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 1/1 ]]"
-check "site-pueue (task_unset in the machine table): set in the worker env, removed from the task" "[[ \$(cat $T/toy/v.unset) == none ]]"
-tvrun site-pueue DEMO_FAST=0; rc=$?
-check "site-pueue: already set values kept, unset ones exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/1 ]]"
+check "test machine table copy: TASKQ_MACHINE resolves to site-res / hub / site-slurm" "is_machine site-res && is_machine hub && is_machine site-slurm"
+tvrun site-res; rc=$?
+check "site-res (task_vars in the machine table): exported to the task" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 1/1 ]]"
+check "site-res (task_unset in the machine table): set in the worker env, removed from the task" "[[ \$(cat $T/toy/v.unset) == none ]]"
+tvrun site-res DEMO_FAST=0; rc=$?
+check "site-res: already set values kept, unset ones exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/1 ]]"
 tvrun hub; rc=$?
 check "hub (no task_vars): not exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
 check "hub (no task_unset): passed to the task as usual" "[[ \$(cat $T/toy/v.unset) == job ]]"

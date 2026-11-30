@@ -69,13 +69,13 @@ import events as EV  # noqa: E402
 import common as C  # noqa: E402
 DB.connect(create=True).close()
 _t = lambda *x: time.mktime(x + (0, 0, -1))  # noqa: E731
-EV.add("relay", f"site-pueue claimed {KEY} (gpu1 group)", t=_t(2026, 11, 1, 9, 0, 0))  # rows without a key match on text
-EV.add("relay", f"site-pueue claimed {KEY}0 (not counted)", t=_t(2026, 11, 1, 9, 0, 1))
-EV.add("relay", f"site-pueue claimed {KEY}/x (not counted)", t=_t(2026, 11, 1, 9, 0, 2))
+EV.add("relay", f"site-res claimed {KEY} (gpu1 group)", t=_t(2026, 11, 1, 9, 0, 0))  # rows without a key match on text
+EV.add("relay", f"site-res claimed {KEY}0 (not counted)", t=_t(2026, 11, 1, 9, 0, 1))
+EV.add("relay", f"site-res claimed {KEY}/x (not counted)", t=_t(2026, 11, 1, 9, 0, 2))
 EV.add("advance", f"queued fetch: {KEY}", key=KEY, t=_t(2026, 10, 31, 8, 0, 0))
 EV.add("note", "looked at it", key=KEY, kind="fix", t=_t(2026, 11, 2, 9, 0, 0))
 EV.add("note", "other task", key=KEY + "/x")
-C.update_records(lambda _: [dict(machine="hub", id=5, label="fetch:a0", added=1762300000.0, step="fetch", key=KEY, src="site-pueue"),
+C.update_records(lambda _: [dict(machine="hub", id=5, label="fetch:a0", added=1762300000.0, step="fetch", key=KEY, src="site-res"),
                              dict(machine="hub", id=6, label="fetch:b0", added=1762300001.0, step="fetch", key="demo/b/0")])
 
 r = L.collect(KEY, D)
@@ -102,7 +102,7 @@ ok("event log rows about it (by key when recorded, else by text; a key followed 
    ev == [("advance", "2026-10-31 08:00:00"), ("relay", "2026-11-01 09:00:00"), ("note", "2026-11-02 09:00:00")], ev)
 ok("event fields", all(tuple(e) == proto.TASKLOG_EVENT for e in r["events"]))
 ok("event text as stored", r["events"][0]["text"] == f"queued fetch: {KEY}", r["events"][0])
-ok("task records only for this key, as stored", [x["id"] for x in r["records"]] == [5] and r["records"][0]["src"] == "site-pueue", r["records"])
+ok("task records only for this key, as stored", [x["id"] for x in r["records"]] == [5] and r["records"][0]["src"] == "site-res", r["records"])
 ok("top-level fields", tuple(r) == proto.TASKLOG_TOP, list(r))
 
 # command line: taskq log --data (--json, text), taskq show --log

@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Jobs: commands a machine runs detached from whoever started them, each with its own record in a jobs dir. They replace a
+process supervisor: the hub runs its transfers, fetches, archives and env builds as jobs in its state dir, and a resident
+executor runs each worker as a job in <root>/proto.ROOT["jobs"].
+
+A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, name, cmd, cwd, started and the caller's fields, written
+before it starts), N.pid (the wrapper's and the command's pid with their start times, from the wrapper), N.log (what the command
+prints), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
+under the dir's lock. A job is in one of proto.JOB_STATES: running, done (exit 0), failed, stopped (ended after a stop was asked) or
+lost (no exit code and neither process is there: the machine rebooted, or both were killed).
+
+At most one job of a name is running: start refuses another (Busy), so a worker is never started twice. The wrapper
+(jobs.py _run) runs the command with bash in a session of its own, waits for it and writes N.rc; stop signals the command's main
+process only (a worker stops its own trainings). Ended jobs older than proto.JOB_KEEP are pruned at each start, except the newest of
+a name when it failed: it stays until that name runs again or it is removed.
+
+    jobs.py start <dir> --name <name> [--set k=v ...] [--cwd <dir>] -- <command>   start; prints the id
+    jobs.py list <dir> [--json]                                                     every job, oldest first
+    jobs.py digest <dir>                                                            one line per job: id, name, state
+    jobs.py stop <dir> <id|name> [--signal TERM|INT|KILL]
+    jobs.py log <dir> <id> [-n <lines>]
+    jobs.py rm <dir> <id>                                                           an ended job
+"""
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import proto as P  # noqa: E402
+
+F = P.JOB_FILES
+STARTING = 30
+START_WAIT = 10
+SIGS = dict(TERM=signal.SIGTERM, INT=signal.SIGINT, KILL=signal.SIGKILL)
+
+
+class Busy(Exception):
+    pass
+
+
+def path(d, jid, what):
+    return os.path.join(d, f"{jid}{F[what]}")
+
+
+def read_json(p):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(p, o):
+    tmp = f"{p}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(o, f, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+def ticks(pid):
+    """Start time of process pid in clock ticks since boot (tells a reused pid apart), or None when it is not there."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return None if rest[0] == "Z" else int(rest[19])
+
+
+def alive(pt):
+    return bool(pt) and pt[1] is not None and ticks(pt[0]) == pt[1]
+
+
+class Lock:
+    def __init__(self, d):
+        self.p = os.path.join(d, P.JOB_LOCK)
+
+    def __enter__(self):
+        self.f = open(self.p, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def ids(d):
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    return sorted(int(n[:-len(F["meta"])]) for n in names if n.endswith(F["meta"]) and n[:-len(F["meta"])].isdigit())
+
+
+def get(d, jid, now=None):
+    """Job jid as a dict: its N.json fields plus state, rc, ended, pid (the command's), stop (when one was asked); None when gone."""
+    meta = read_json(path(d, jid, "meta"))
+    if not isinstance(meta, dict):
+        return None
+    rc, pids, stop = read_json(path(d, jid, "rc")), read_json(path(d, jid, "pid")) or {}, read_json(path(d, jid, "stop"))
+    j = dict(meta, rc=None, ended=None, pid=(pids.get("main") or [None])[0], stop=(stop or {}).get("t"))
+    if isinstance(rc, dict):
+        j.update(rc=rc.get("rc"), ended=rc.get("ended"))
+        j["state"] = "done" if j["rc"] == 0 and not stop else "stopped" if stop else "failed"
+    elif alive(pids.get("main")) or alive(pids.get("wrapper")):
+        j["state"] = "running"
+    elif not pids and (now or time.time()) - meta.get("started", 0) < STARTING:
+        j["state"] = "running"
+    else:
+        j["state"] = "lost"
+    return j
+
+
+def jobs(d, now=None):
+    """Every job in d, oldest first."""
+    return [j for j in (get(d, i, now) for i in ids(d)) if j]
+
+
+def running(d, name):
+    return [j for j in jobs(d) if j["name"] == name and j["state"] == "running"]
+
+
+def start(d, name, cmd, cwd=None, env=None, **meta):
+    """Start cmd (a bash command line) as job name → its id. Raises Busy when a job of that name is running, RuntimeError when
+    the wrapper could not start the command."""
+    os.makedirs(d, exist_ok=True)
+    with Lock(d):
+        busy = running(d, name)
+        if busy:
+            raise Busy(f"{name} is already running (job {busy[-1]['id']})")
+        nxt = os.path.join(d, P.JOB_NEXT)
+        try:
+            with open(nxt) as f:
+                jid = int(f.read().strip())
+        except (OSError, ValueError):
+            jid = 1
+        jid = max([jid] + [i + 1 for i in ids(d)])
+        with open(nxt + ".tmp", "w") as f:
+            f.write(f"{jid + 1}\n")
+        os.replace(nxt + ".tmp", nxt)
+        write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
+    subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid)], env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    t0 = time.time()
+    while time.time() - t0 < START_WAIT and not os.path.exists(path(d, jid, "pid")) and not os.path.exists(path(d, jid, "rc")):
+        time.sleep(0.02)
+    if not os.path.exists(path(d, jid, "pid")) and os.path.exists(path(d, jid, "rc")):
+        raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
+    prune(d)
+    return jid
+
+
+def run(d, jid):
+    """The wrapper: leave the caller (it returns at once, nobody has to reap this), run job jid's command, record both pids,
+    wait, write N.rc."""
+    if os.fork():
+        return 0
+    meta = read_json(path(d, jid, "meta"))
+    with open(path(d, jid, "log"), "ab") as log:
+        try:
+            p = subprocess.Popen(["bash", "-c", meta["cmd"]], cwd=meta.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            log.write(f"jobs: cannot start: {e}\n".encode())
+            log.close()
+            write_json(path(d, jid, "rc"), dict(rc=127, ended=time.time()))
+            os._exit(0)
+        write_json(path(d, jid, "pid"), dict(wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
+        rc = p.wait()
+    write_json(path(d, jid, "rc"), dict(rc=128 - rc if rc < 0 else rc, ended=time.time()))
+    os._exit(0)
+
+
+def find(d, which):
+    """A job by id (digits) or the newest running job of that name → its dict, or None."""
+    if str(which).isdigit():
+        return get(d, int(which))
+    live = running(d, which)
+    return live[-1] if live else None
+
+
+def stop(d, which, sig="TERM"):
+    """Ask job which (id or name) to stop: sig to its command's main process → the job, or None when nothing of that runs."""
+    j = find(d, which)
+    if not j or j["state"] != "running":
+        return None
+    write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal=sig))
+    pids = read_json(path(d, j["id"], "pid")) or {}
+    if alive(pids.get("main")):
+        try:
+            os.kill(pids["main"][0], SIGS[sig])
+        except ProcessLookupError:
+            pass
+    return j
+
+
+def remove(d, jid):
+    """Remove an ended job's files → True; a running one stays (False)."""
+    j = get(d, jid)
+    if not j or j["state"] == "running":
+        return False
+    for what in F:
+        try:
+            os.unlink(path(d, jid, what))
+        except FileNotFoundError:
+            pass
+    return True
+
+
+def prune(d, now=None):
+    """Remove jobs ended more than proto.JOB_KEEP ago, except the newest of a name when it failed."""
+    now = now or time.time()
+    js = jobs(d, now)
+    newest = {j["name"]: j["id"] for j in js}
+    for j in js:
+        if j["state"] == "running" or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
+            continue
+        if j["state"] == "failed" and newest[j["name"]] == j["id"]:
+            continue
+        remove(d, j["id"])
+
+
+def tail(d, jid, n=50):
+    try:
+        with open(path(d, jid, "log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200 * n))
+            return b"\n".join(f.read().split(b"\n")[-n - 1:]).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def digest(d):
+    """What changes only when a job starts, ends or is removed: one "id name state" line per job."""
+    return "".join(f"{j['id']} {j['name']} {j['state']}\n" for j in jobs(d))
+
+
+def main(argv):
+    if argv[:1] == ["_run"] and len(argv) == 3:
+        return run(argv[1], int(argv[2]))
+    ap = argparse.ArgumentParser(prog="jobs.py", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("dir")
+    s.add_argument("--name", required=True)
+    s.add_argument("--cwd")
+    s.add_argument("--set", action="append", default=[], metavar="K=V")
+    s = sub.add_parser("list")
+    s.add_argument("dir")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("digest")
+    s.add_argument("dir")
+    s = sub.add_parser("stop")
+    s.add_argument("dir")
+    s.add_argument("which")
+    s.add_argument("--signal", default="TERM", choices=sorted(SIGS))
+    s = sub.add_parser("log")
+    s.add_argument("dir")
+    s.add_argument("id", type=int)
+    s.add_argument("-n", type=int, default=50)
+    s = sub.add_parser("rm")
+    s.add_argument("dir")
+    s.add_argument("id", type=int)
+    cut = argv.index("--") if "--" in argv else len(argv)
+    a, cmd = ap.parse_args(argv[:cut]), argv[cut + 1:]
+    d = os.path.expanduser(a.dir)
+    if a.cmd == "start":
+        if not cmd:
+            ap.error("start needs a command after --")
+        try:
+            print(start(d, a.name, " ".join(cmd), cwd=a.cwd, **dict(kv.split("=", 1) for kv in a.set)))
+        except Busy as e:
+            print(f"jobs.py: {e}", file=sys.stderr)
+            return 3
+        except RuntimeError as e:
+            print(f"jobs.py: {e}", file=sys.stderr)
+            return 1
+    elif a.cmd == "list":
+        js = jobs(d)
+        if a.json:
+            print(json.dumps(js, ensure_ascii=False))
+        for j in js if not a.json else ():
+            when = time.strftime("%m-%d %H:%M", time.localtime(j["started"]))
+            print(f"{j['id']:>5}  {j['state']:<8} {'' if j['rc'] is None else j['rc']:>4}  {when}  {j['name']}")
+    elif a.cmd == "digest":
+        sys.stdout.write(digest(d))
+    elif a.cmd == "stop":
+        if not stop(d, a.which, a.signal):
+            print(f"jobs.py: nothing running for {a.which}", file=sys.stderr)
+            return 1
+    elif a.cmd == "log":
+        sys.stdout.write(tail(d, a.id, a.n))
+    elif a.cmd == "rm":
+        if not remove(d, a.id):
+            print(f"jobs.py: job {a.id} is running or gone", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

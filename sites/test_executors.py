@@ -74,17 +74,17 @@ def old_launch(name):
 def registry():
     assert list(EX.BUILTIN) == ["pueue", "slurm"] and set(EX.types()) == {"pueue", "slurm"}
     assert EX.get("pueue") is PQ and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
-    assert EX.of("site-pueue") is PQ and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
+    assert EX.of("site-res") is PQ and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
     assert [k for k in EX.INTERFACE for m in (PQ, SL) if not hasattr(m, k)] == [] and EX.resident() == ["pueue"]
-    old = M.MACHINES["site-pueue"]["scheduler"]
-    M.MACHINES["site-pueue"]["scheduler"] = "nope"
+    old = M.MACHINES["site-res"]["scheduler"]
+    M.MACHINES["site-res"]["scheduler"] = "nope"
     try:
-        EX.of("site-pueue")
+        EX.of("site-res")
         raise AssertionError("an unregistered type must not pass")
     except LookupError as e:
         assert "'nope'" in str(e) and "pueue, slurm" in str(e), e
     finally:
-        M.MACHINES["site-pueue"]["scheduler"] = old
+        M.MACHINES["site-res"]["scheduler"] = old
     ok("registry: built-in pueue and slurm, of(name) by the table's scheduler (None without one, LookupError for an unregistered one), "
        "both provide the whole interface")
 
@@ -96,17 +96,17 @@ def same_as_before():
         if M.is_exec(n):
             assert f"{{ {old_launch(n)} bash " in EV.runner(n)[0] and EV.runner(n)[1] == n, n
     ok("mtab workers and groups, and the env build launch, are what the core computed before for every test machine")
-    assert PQ.status_args("site-pueue") == dict(pueue=M.machine("site-pueue")["pueue"]) and SL.status_args("site-slurm") == {}
-    lab = proto.WORKER_LABEL + "site-pueue-gpu1"
+    assert PQ.status_args("site-res") == dict(pueue=M.machine("site-res")["pueue"]) and SL.status_args("site-slurm") == {}
+    lab = proto.WORKER_LABEL + "site-res-gpu1"
     raw = json.dumps(dict(tasks={"3": dict(group="gpu1", label=lab, status=dict(Done=dict(result="Success"))),
                                  "4": dict(group="other", label="x", status="Running")}))
-    assert PQ.parse_status("site-pueue", raw) == dict(jobs=PQ.parse(raw, [w["group"] for w in M.workers("site-pueue")])) \
-        and PQ.parse_status("site-pueue", raw)["jobs"] == [[3, lab, "Done", "Success"]]
+    assert PQ.parse_status("site-res", raw) == dict(jobs=PQ.parse(raw, [w["group"] for w in M.workers("site-res")])) \
+        and PQ.parse_status("site-res", raw)["jobs"] == [[3, lab, "Done", "Success"]]
     assert SL.parse_status("site-slurm", "101|w|RUNNING|1:00|long|n1\n") == dict(squeue=[["101", "w", "RUNNING", "1:00", "long", "n1"]])
     ok("status: pueue sends its pueue path and parses jobs of its worker groups; Slurm sends nothing more and parses squeue rows")
-    assert PQ.describe(M.workers("site-pueue")[0]) == "start site-pueue-gpu1"
+    assert PQ.describe(M.workers("site-res")[0]) == "start site-res-gpu1"
     assert SL.describe(("long", "1:00:00", 3, "gpu")) == "submit 3 worker to long" and SL.describe(("normal", "1", 1, "cpu")) == "submit 1 CPU worker to normal"
-    assert PQ.worker_cmd("site-pueue", M.workers("site-pueue")[0]).startswith(M.machine("site-pueue")["pueue"] + " add -g gpu1 ")
+    assert PQ.worker_cmd("site-res", M.workers("site-res")[0]).startswith(M.machine("site-res")["pueue"] + " add -g gpu1 ")
     assert SL.worker_cmd("site-slurm", M.workers("site-slurm")[0]) is None
     ok("plan descriptions, worker start commands")
     with_gpu = dict(M.MACHINES["site-slurm"], env_job="-p gpu-part --gres=gpu:1")
@@ -121,7 +121,7 @@ def same_as_before():
             assert str(e) == want, e
         finally:
             M.MACHINES["site-slurm"] = old
-    assert PQ.env_launch("site-pueue", M.machine("site-pueue"), 5) is None
+    assert PQ.env_launch("site-res", M.machine("site-res"), 5) is None
     ok("env build: a Slurm entry without env_job or asking for a GPU is the same EnvError as before; pueue uses the local form")
     assert PQ.check("x", dict(scheduler="pueue")) == ["a pueue executor needs workers"] and PQ.check("x", dict(workers=[{}])) == []
     assert SL.check("x", dict(workers=[{}], job_names="zz")) == [

@@ -93,7 +93,7 @@ rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir, "TASKQ_PROJECT": pdir
 ok("broken config: exit 1", rc == 1)
 ok("unknown field: names the machine and field, suggests taskq machines fields",
    "MACHINES['site-slurm']: unknown field group" in err
-   and "workers[0] of MACHINES['site-pueue']: unknown field slot" in err and "taskq machines fields" in err)
+   and "workers[0] of MACHINES['site-res']: unknown field slot" in err and "taskq machines fields" in err)
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
    and "job_names 'nosuch'" in err)
@@ -149,7 +149,7 @@ rc, err = machines_err(('ssh=None, roles=("hub", "store")', 'ssh="fake-hub", rol
 ok("hub ssh is not None: reported", rc == 1 and "hub (hub) must have ssh None" in err and "the check of this group failed" not in err)
 rc, err = machines_err((HUB, 'roles=("hub", "store"), repo="~/auto/demo",'), (TRANSFER, ""))
 ok("store without data, root; store without transfer when executors use a tunnel: all reported", rc == 1 and "store (hub) needs data" in err
-   and "store (hub) needs root" in err and "store (hub) needs transfer: site-pueue" in err and "the check of this group failed" not in err)
+   and "store (hub) needs root" in err and "store (hub) needs transfer: site-res" in err and "the check of this group failed" not in err)
 # hub and store separate: the store is on another machine (over ssh), the hub only coordinates
 ST = ('\n}\n', '\n    "st": dict(label="ST", hostname=r"st-host", ssh="fake-st", roles=("store",), root="~/st_root",'
       ' data="/data/st", transfer=("https://t.example.org", "10.0.0.1:18090")),\n}\n')
@@ -160,7 +160,7 @@ rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 
                        ('\n}\n', '\n    "loc": dict(label="L", hostname=r"xl", scheduler="pueue", root="/tmp/locx", workers=[dict(gpu="0")]),\n}\n'))
 ok("an executor with ssh=None and the store on another machine: the store must also be here", "loc share the hub's machine (ssh is None); store (st) on another machine" in err)
 ok("an executor with a locked env: hub needs root, and transfer when sent over a tunnel",
-   "hub (hub) needs root: site-pueue use locked envs" in err and "hub (hub) needs transfer: site-pueue" in err)
+   "hub (hub) needs root: site-res use locked envs" in err and "hub (hub) needs transfer: site-res" in err)
 rc, err = machines_err(('roles=("hub", "store"), repo="~/auto/demo",', 'agent=True, roles=("hub", "store"), repo="~/auto/demo",'))
 ok("the hub with agent=True: reported (taskq hub run runs its clock)", rc == 1 and "hub (hub) has agent=True" in err)
 # the file service's public address carries session tokens and files: https, plain http only to this machine
@@ -182,7 +182,7 @@ ok("ui_proxy items that are not plain IP addresses (a name, a leading zero, uppe
 rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="proxy.example.org",'))
 ok("ui_proxy as one string that is not an IP address: reported", rc == 1 and "hub: ui_proxy 'proxy.example.org' is not an IP address" in err)
 rc, err = machines_err(('gpu_log=True, budget=(100, 50),', 'gpu_log=True, budget=(100, 50), ui_proxy=("172.18.255.10",),'))
-ok("ui_proxy on an executor: reported", rc == 1 and "site-pueue has ui_proxy" in err and "hub has ui_proxy" not in err)
+ok("ui_proxy on an executor: reported", rc == 1 and "site-res has ui_proxy" in err and "hub has ui_proxy" not in err)
 rc, err = machines_err((TRANSFER, 'ui_proxy=("172.18.255.10",),'))
 ok("ui_proxy on a hub without transfer: reported", rc == 1 and "hub has ui_proxy" in err)
 rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 'ui_proxy=("172.18.255.10",),'), ST)
@@ -347,7 +347,7 @@ ok("step place: a name that is not an executor, executors none of which has a wo
    "step eval: place has ['nosuch'], not executors" in msgs and "step eval: none of its place ['site-slurm2'] has a cpu worker" in msgs)
 restore()
 evals = [st for e in exps for st in e["after"] if st["name"] == "eval"]
-evals[-1]["label"], evals[-1]["quiet"], evals[-1]["place"] = "other words", True, ["site-pueue"]
+evals[-1]["label"], evals[-1]["quiet"], evals[-1]["place"] = "other words", True, ["site-res"]
 msgs = problems("experiments")
 ok("steps with one name that differ in place, label or quiet: reported (they share them)",
    len(evals) > 1 and "steps named eval differ in place, label, quiet" in msgs and "label 'evaluation' and 'other words'" in msgs)

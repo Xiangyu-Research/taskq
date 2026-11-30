@@ -205,14 +205,14 @@ os.symlink("b1", os.path.join(BR, "code", "current"))
 TROOT = ("import sys; sys.path.insert(0, sys.argv[1]); import os, cfg; cfg.use_config(); "
          "print(os.path.expanduser(cfg.mtab().MACHINES[sys.argv[2]]['root']))")
 WS, HUBR = (subprocess.run([sys.executable, "-c", TROOT, HERE, n], capture_output=True, text=True,
-                           env=dict(MENV, TASKQ_CONFIG=fixture.CONFIG)).stdout.strip() for n in ("site-pueue", "hub"))
+                           env=dict(MENV, TASKQ_CONFIG=fixture.CONFIG)).stdout.strip() for n in ("site-res", "hub"))
 ok("machine_state: no root env, machine named (TASKQ_MACHINE) -> its table root's state/",
-   cfg_at(CORE, "gpu-log-dir", TASKQ_MACHINE="site-pueue") == f"{WS}/state/gpu_usage"
-   and cfg_at(CORE, "boot-log", TASKQ_MACHINE="site-pueue") == f"{WS}/state/logs/on_boot.log")
+   cfg_at(CORE, "gpu-log-dir", TASKQ_MACHINE="site-res") == f"{WS}/state/gpu_usage"
+   and cfg_at(CORE, "boot-log", TASKQ_MACHINE="site-res") == f"{WS}/state/logs/on_boot.log")
 ok("machine_state: a bundle in a dir without a root's machine file -> not taken for a root (the table root by hostname: the fixture hub matches whichever machine runs the tests)",
    cfg_at(os.path.join(BR, "code", "current", proto.BUNDLE_CORE), "gpu-log-dir") == f"{HUBR}/state/gpu_usage")
 with open(os.path.join(BR, proto.ROOT["machine"]), "w") as f:
-    f.write("site-pueue\n")
+    f.write("site-res\n")
 ok("machine_state: run from a root's bundle (through code/current or code/<bundle>), hostname matching no machine -> that root's state/",
    all(cfg_at(c, "gpu-log-dir") == f"{BR}/state/gpu_usage" and cfg_at(c, "boot-log") == f"{BR}/state/logs/on_boot.log"
        for c in (BCORE, os.path.join(BR, "code", "current", proto.BUNDLE_CORE))))
@@ -241,8 +241,8 @@ ok("cfg.py state: no state setting -> the core default", r.stdout == os.path.joi
 ccr = project("c_cron", 'cron = [["5 * * * *", "a"], ["@daily", "b"]]\ncode_dirs = ["x", "y"]\n')
 r, r2 = cfg_get(ccr, "get", "cron"), cfg_get(ccr, "get", "code_dirs", TASKQ_REPO=ccr)
 ok("cfg.py get: a list of lists one per line, a flat list still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
-cc = project("c_cron2", 'cron = [["5 * * * *", "a"], ["30 8-20/2 * * *", "b", "site-pueue"], ["@daily", "c", "hub"]]\n')
-r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-pueue"), cfg_get(cc, "cron", "site-slurm")
+cc = project("c_cron2", 'cron = [["5 * * * *", "a"], ["30 8-20/2 * * *", "b", "site-res"], ["@daily", "c", "hub"]]\n')
+r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-res"), cfg_get(cc, "cron", "site-slurm")
 ok("cfg.py cron: entries without a machine and those naming the hub run on the hub; one naming a machine runs only there; "
    "time<TAB>subcommand", r.stdout == "5 * * * *\ta\n@daily\tc\n" and r2.stdout == "30 8-20/2 * * *\tb\n" and r3.stdout == "")
 

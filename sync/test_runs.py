@@ -308,7 +308,7 @@ ok("taskq queue --clear (admin, the live project): run on the hub, where the swi
    off.returncode == there.returncode == 0 and "cleared" in there.stdout and again.returncode == 1 and "not set" in again.stdout, (off, there, again))
 
 # ---------------- in a checkout: its commit, behind, unpushed, dirty, another origin ----------------
-DC = dict(TASKQ_MACHINE="site-pueue")
+DC = dict(TASKQ_MACHINE="site-res")
 c2 = commit(proj, "notes.txt", "two\n")
 git(proj, "push", "-q", "origin", "main")
 login("rd")

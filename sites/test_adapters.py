@@ -100,7 +100,7 @@ def setup():
             json.dump({"default": {}, "gpu1": {}, "other": {}}, f)  # gpu1 exists already; other was made by hand
         env = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_MACHINE=me, TASKQ_REPO=CORE,
                    TASKQ_STATE=os.path.join(home, "state"),  # the boot log goes here, not under the table's root (not writable on a test machine)
-                   SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"),
+                   SETUP_CODE=M.code("site-res") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"),
                    **({"TASKQ_CONFIG": config} if config else {}), **({"TASKQ_PROJECT": project} if project else {}))
         r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=env, capture_output=True, text=True, timeout=120)
         log = open(os.path.join(home, "pueue.log")).read().splitlines() if os.path.exists(os.path.join(home, "pueue.log")) else []
@@ -111,15 +111,15 @@ def setup():
         with open(os.path.join(home, ".config", "taskq", f"agent-{me}.clock.json")) as f:
             return json.load(f)
 
-    r, log, cron = run("site-pueue")
+    r, log, cron = run("site-res")
     assert r.returncode == 0, r.stdout + r.stderr
     par = [x for x in log if x.startswith("parallel ")]
     assert par == ["parallel -g gpu1 1", "parallel -g gpu0 1", "parallel -g cpu 1", f"parallel -g {proto.IO_GROUP} 0"], log
     assert [x for x in log if x.startswith("group add")] == ["group add gpu0", "group add cpu", f"group add {proto.IO_GROUP}"], log
     assert not any("remove" in x for x in log), log
-    c = clock("site-pueue")
+    c = clock("site-res")
     assert len(c) == 1 and c[0][0] == "@reboot" and "--gpu-log" in c[0][1] and not cron.strip(), (c, cron)
-    assert c[0][1].startswith("TASKQ_MACHINE=site-pueue "), c
+    assert c[0][1].startswith("TASKQ_MACHINE=site-res "), c
     assert "no agent installed" in r.stderr, r.stderr
     ok("site setup (this machine): all worker groups plus the core group, existing ones only get their concurrency; other groups (other) "
        "are left alone; the boot step (with --gpu-log, naming its machine) goes into the agent clock, not crontab; says when no agent is installed")
@@ -143,33 +143,33 @@ def setup():
     ok("site setup (the hub, no scheduler): creates the core group and manual_groups; the boot step and the cron setting go into its "
        "clock (run by taskq hub run), no agent is started there; crontab loses the agent's lines, keeps others")
 
-    r, _, cron = run("site-pueue", crontab="MAILTO=x\n")
+    r, _, cron = run("site-res", crontab="MAILTO=x\n")
     lines = cron.splitlines()
     assert r.returncode == 0 and lines[0] == "MAILTO=x" and len(lines) == 2 and lines[1].startswith("* * * * * ") \
-        and f"{ag} ensure site-pueue" in lines[1] and lines[1].endswith("# taskq-agent site-pueue"), (r.stderr, lines)
+        and f"{ag} ensure site-res" in lines[1] and lines[1].endswith("# taskq-agent site-res"), (r.stderr, lines)
     ok("site setup (an executor with the agent installed, without agent in the table): crontab gets the agent's one line every minute, "
        "which runs its clock")
 
-    r, log, cron = run("hub", "site-pueue")
+    r, log, cron = run("hub", "site-res")
     assert r.returncode == 0, r.stdout + r.stderr
     a = open(os.path.join(home, "ssh.argv")).read().splitlines()
-    assert a[0] == "fake-pueue-host" and "TASKQ_MACHINE='site-pueue'" in a[1] \
-        and f"SETUP_GROUPS='gpu1:1 gpu0:1 cpu:1 {proto.IO_GROUP}:0 '" in a[1] and f"{M.code('site-pueue')}/{QR}/setup.sh" in a[1], a
+    assert a[0] == "fake-res-host" and "TASKQ_MACHINE='site-res'" in a[1] \
+        and f"SETUP_GROUPS='gpu1:1 gpu0:1 cpu:1 {proto.IO_GROUP}:0 '" in a[1] and f"{M.code('site-res')}/{QR}/setup.sh" in a[1], a
     assert [x for x in log if x.startswith("parallel ")][-1] == f"parallel -g {proto.IO_GROUP} 0" and not any("remove" in x for x in log), log
     ok("site setup <name>: ssh over and run setup.sh from that bundle with TASKQ_MACHINE and the groups the hub computed; groups are not removed there either")
     bundled = open(os.path.join(home, "bundle.argv")).read().split()
-    assert bundled == ["site-pueue"] and "site-pueue switched to code b2" in r.stdout, (bundled, r.stdout)
+    assert bundled == ["site-res"] and "site-res switched to code b2" in r.stdout, (bundled, r.stdout)
     open(os.path.join(home, "bundle.same"), "w").close()
-    r, _, _ = run("hub", "site-pueue")
+    r, _, _ = run("hub", "site-res")
     assert r.returncode == 0 and "unchanged" not in r.stdout and os.path.exists(os.path.join(home, "ssh.argv")), r.stdout + r.stderr
     os.remove(os.path.join(home, "bundle.same"))
     ok("site setup <name>: brings that machine's bundle up to date before running setup.sh there and says when it switched "
        "(so the clock and groups come from this core and the current settings)")
     open(os.path.join(home, "bundle.fail"), "w").close()
-    r, _, _ = run("hub", "site-pueue")
+    r, _, _ = run("hub", "site-res")
     os.remove(os.path.join(home, "bundle.fail"))
     assert r.returncode == 1 and not os.path.exists(os.path.join(home, "ssh.argv")) and "unreachable" in r.stderr \
-        and "site-pueue not set up" in r.stderr, r.stdout + r.stderr
+        and "site-res not set up" in r.stderr, r.stdout + r.stderr
     ok("site setup <name>: a bundle that cannot be brought up to date stops it there (nothing written from an old bundle) and says why")
 
     cc = os.path.join(home, "config2")
@@ -184,12 +184,12 @@ def setup():
         if n != ".taskq.toml":
             os.symlink(os.path.join(fixture.FIX, n), os.path.join(pd, n))
     with open(os.path.join(fixture.FIX, ".taskq.toml")) as f:
-        pt = re.sub(r"^cron = \[(.*)\]$", r'cron = [\1, ["0 * * * *", "reg", "site-pueue"]]', f.read(), count=1, flags=re.M)
+        pt = re.sub(r"^cron = \[(.*)\]$", r'cron = [\1, ["0 * * * *", "reg", "site-res"]]', f.read(), count=1, flags=re.M)
     with open(os.path.join(pd, ".taskq.toml"), "w") as f:
         f.write(pt)
-    r, _, _ = run("site-pueue", config=cc, project=pd)
+    r, _, _ = run("site-res", config=cc, project=pd)
     assert r.returncode == 0, r.stdout + r.stderr
-    c = clock("site-pueue")
+    c = clock("site-res")
     assert c[0][0] == "@reboot" and c[1:] == [["0 * * * *", f"bash {home}/auto/demo/bin/loop.sh reg"]], c
     r, _, _ = run("hub", config=cc, project=pd)
     assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == 1 + len(cfg.setting("cron")), clock("hub")
@@ -244,9 +244,9 @@ def digests():
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1", **env))
         return r.returncode, r.stdout
 
-    every, cmd = PQ.digest_cmd("site-pueue")
+    every, cmd = PQ.digest_cmd("site-res")
     assert every == proto.WATCH_EVERY and cmd.startswith("~/.local/bin/pueue status --json")
-    task = dict(id=0, group="gpu1", label="worker:site-pueue-gpu1", envs={"A": "1", "B": "2", "C": "3"},
+    task = dict(id=0, group="gpu1", label="worker:site-res-gpu1", envs={"A": "1", "B": "2", "C": "3"},
                 status={"Running": {"enqueued_at": "t0", "start": "t1"}})
     with open(os.path.join(home, "status.json"), "w") as f:
         json.dump(dict(tasks={"0": task}, groups={"gpu1": dict(status="Running", parallel_tasks=1)}), f)
@@ -279,27 +279,27 @@ def digests():
 
 
 def main():
-    ws = {w["name"]: w for w in M.workers("site-pueue")}
+    ws = {w["name"]: w for w in M.workers("site-res")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
     wl = f"worker:{w['id']}"
 
     # ---- machine table → workers, groups ----
-    assert list(ws) == ["gpu1", "gpu0", "cpu"] and [x["id"] for x in ws.values()] == ["site-pueue-gpu1", "site-pueue-gpu0", "site-pueue-cpu"]
+    assert list(ws) == ["gpu1", "gpu0", "cpu"] and [x["id"] for x in ws.values()] == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
     assert [x["group"] for x in ws.values()] == ["gpu1", "gpu0", "cpu"] and [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"]
     assert w0["idle"] == 60 and cw["cpus"] == 8
     ok("mtab.workers: one worker per workers entry on a pueue machine, named gpu<card> / cpu, id = <machine>-<name>, group of the same name (computed, not written by hand)")
-    lab = M.MACHINES["site-pueue"]["label"]
+    lab = M.MACHINES["site-res"]["label"]
     assert M.machine_of_jobtag(f"{w['id']}-20261107120001") == lab and M.machine_of_jobtag(cw["id"]) == lab
     ok("mtab.machine_of_jobtag: a resident worker's job name (worker id-time) and the worker id itself → that machine")
-    assert M.groups("site-pueue") == {"gpu1": (1, "1", {}), "gpu0": (1, "0", {}), "cpu": (1, None, {}), proto.IO_GROUP: (0, None, {})}
+    assert M.groups("site-res") == {"gpu1": (1, "1", {}), "gpu0": (1, "0", {}), "cpu": (1, None, {}), proto.IO_GROUP: (0, None, {})}
     assert M.groups("hub") == {proto.IO_GROUP: (0, None, {}), "gpu": (1, "0", {"TASK_WAIT_GPU": "600"})}
     assert M.groups("site-slurm") == {} and M.groups("site-slurm2") == {}
     ok("mtab.groups: all groups of a machine = one per worker, the core group on pueue machines / hub / store, manual_groups; Slurm machines have none")
     sl = M.workers("site-slurm")
     assert [(x["id"], x["kind"], x["group"]) for x in sl] == [("site-slurm-gpu", "gpu", None), ("site-slurm-cpu", "cpu", None)]
-    assert M.kinds("site-pueue") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu", "cpu") and M.kinds("site-slurm2") == ("gpu",) \
-        and M.kinds("hub") == () and M.workers("site-pueue", "cpu") == [cw]
-    assert M.executors() == ["site-pueue", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
+    assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu", "cpu") and M.kinds("site-slurm2") == ("gpu",) \
+        and M.kinds("hub") == () and M.workers("site-res", "cpu") == [cw]
+    assert M.executors() == ["site-res", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
     ok("mtab.kinds / executors: pueue reads workers, Slurm reads jobs; an executor has root and scheduler")
 
     # ---- pueue ----
@@ -314,29 +314,29 @@ def main():
     ok("pueue.workers: only the label worker:<id> counts")
 
     fake = Fake([("add -g", (0, "New task added (id 9).\n"))])
-    good, out = PQ.start_worker("site-pueue", fake, w)
+    good, out = PQ.start_worker("site-res", fake, w)
     assert good and out == "New task added (id 9)." and len(fake.calls) == 1
     argv = shlex.split(fake.calls[0])
     i = argv.index("--")
     assert len(argv) == i + 2, "only one argument after -- in pueue add"
     inner = shlex.split(argv[i + 1])[1:]
     assert shlex.split(argv[i + 1])[0] == "exec" and inner[:2] == ["bash", "-c"] and len(inner) == 3
-    assert f"WORKER_ID={w['id']}" in inner[2] and "CUDA_VISIBLE_DEVICES=1" in inner[2] and "TASKQ_MACHINE=site-pueue" in inner[2]
+    assert f"WORKER_ID={w['id']}" in inner[2] and "CUDA_VISIBLE_DEVICES=1" in inner[2] and "TASKQ_MACHINE=site-res" in inner[2]
     assert argv[argv.index("-g") + 1] == w["group"] and argv[argv.index("-l") + 1] == wl
     ok("pueue.start_worker: the whole bash -c as one argument; group, label, card and TASKQ_MACHINE come from mtab.workers")
-    assert PQ.start_worker("site-pueue", Fake([("add -g", (1, "boom"))]), w) == (False, "boom")
+    assert PQ.start_worker("site-res", Fake([("add -g", (1, "boom"))]), w) == (False, "boom")
     ok("pueue.start_worker: failure → (False, output)")
-    c0 = PQ.worker_cmd("site-pueue", w0)
+    c0 = PQ.worker_cmd("site-res", w0)
     assert "CUDA_VISIBLE_DEVICES=0" in c0 and w0["id"] in c0 and " TASK_GPU_IDLE=60" in c0 and "-g gpu0 " in c0
     ok("pueue: the card 0 worker carries its own rules (wait until idle if someone used it)")
     fake = Fake([("add -g", (0, "New task added (id 10).\n"))])
-    assert PQ.start_worker("site-pueue", fake, cw) == (True, "New task added (id 10).")
+    assert PQ.start_worker("site-res", fake, cw) == (True, "New task added (id 10).")
     argv = shlex.split(fake.calls[0])
     run = shlex.split(argv[argv.index("--") + 1])[3]
     assert argv[argv.index("-g") + 1] == cw["group"] and argv[argv.index("-l") + 1] == f"worker:{cw['id']}"
     assert f"WORKER_ID={cw['id']} WORKER_DEVICE=cpu CUDA_VISIBLE_DEVICES='';" in run, run
     assert "TASKQ_SLOTS" not in run and "TASKQ_CPUS" not in run  # the worker reads its slots and cpus from the table
-    assert run.endswith(f'exec bash "$REPO/{QR}/worker_start.sh"') and "WORKER_DEVICE=gpu" in PQ.worker_cmd("site-pueue", w)
+    assert run.endswith(f'exec bash "$REPO/{QR}/worker_start.sh"') and "WORKER_DEVICE=gpu" in PQ.worker_cmd("site-res", w)
     ok("pueue: a CPU worker in its own group, WORKER_DEVICE=cpu, no GPUs (no slots or cpus: the worker reads them from the table), entry point worker_start.sh")
     raw2 = pueue_json((3, w["group"], wl, "Running"), (4, cw["group"], f"worker:{cw['id']}", "Queued"), (5, "gpu0", "x", "Running"))
     jobs2 = PQ.parse(raw2, [w["group"], cw["group"]])
@@ -354,13 +354,13 @@ def main():
         old_machine = PQ.M.machine
         PQ.M.machine = lambda name: dict(old_machine(name), root=(shown or root) + "/")
         try:
-            argv = shlex.split(PQ.worker_cmd("site-pueue", w))
+            argv = shlex.split(PQ.worker_cmd("site-res", w))
         finally:
             PQ.M.machine = old_machine
         p = subprocess.Popen(["sh", "-c", argv[argv.index("--") + 1]], env=dict(PATH=os.environ["PATH"], HOME=home))  # how pueue runs it
         assert p.wait(timeout=30) == 0
         got = open(os.path.join(home, "argv")).read().splitlines()
-        assert got == [os.path.join(code, "worker_start.sh"), root, "site-pueue", w["id"], str(p.pid)], got
+        assert got == [os.path.join(code, "worker_start.sh"), root, "site-res", w["id"], str(p.pid)], got
     ok("pueue.worker_cmd: with a root that has spaces, a quote or starts with ~/ the worker still starts (all paths quoted), gets TASKQ_ROOT and TASKQ_MACHINE; "
        "sh execs all the way to worker_start.sh, so pueue waits for the worker to finish when stopping the task")
 

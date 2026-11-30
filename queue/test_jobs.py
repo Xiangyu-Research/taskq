@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Tests for queue/jobs.py: start, states (running, done, failed, stopped, lost), one running job per name, stop reaching only the
+command's main process, a job outliving its caller, pruning, the command line. Everything runs in a temporary dir."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import jobs as J  # noqa: E402
+import proto as P  # noqa: E402
+
+CLI = [sys.executable, os.path.join(HERE, "jobs.py")]
+
+
+def wait_state(d, jid, want, t=10):
+    t0 = time.time()
+    while time.time() - t0 < t:
+        j = J.get(d, jid)
+        if j and j["state"] == want:
+            return j
+        time.sleep(0.05)
+    raise AssertionError(f"job {jid} not {want}: {J.get(d, jid)}")
+
+
+class Jobs(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="test_jobs_")
+        self.pids = []
+
+    def tearDown(self):
+        for j in J.jobs(self.d):
+            pids = J.read_json(J.path(self.d, j["id"], "pid")) or {}
+            for k in ("main", "wrapper"):
+                if J.alive(pids.get(k)):
+                    try:
+                        os.killpg(pids[k][0], signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_done_failed_log_and_meta(self):
+        a = J.start(self.d, "fetch:k1", "echo out; echo err >&2", step="relay_fetch", key="k1")
+        b = J.start(self.d, "other", "exit 3")
+        self.assertEqual((a, b), (1, 2))
+        ja, jb = wait_state(self.d, a, "done"), wait_state(self.d, b, "failed")
+        self.assertEqual((ja["rc"], ja["step"], ja["key"], jb["rc"]), (0, "relay_fetch", "k1", 3))
+        self.assertIsNotNone(ja["ended"])
+        self.assertEqual(J.tail(self.d, a), "out\nerr\n")
+        self.assertEqual(sorted(os.listdir(self.d)), sorted([P.JOB_LOCK, P.JOB_NEXT] + [f"{i}{F}" for i in (1, 2) for F in (".json", ".pid", ".log", ".rc")]))
+
+    def test_one_running_per_name_and_stop(self):
+        a = J.start(self.d, "w1", "trap 'echo term; exit 0' TERM; sleep 30 & wait")
+        self.assertEqual(J.get(self.d, a)["state"], "running")
+        with self.assertRaises(J.Busy):
+            J.start(self.d, "w1", "true")
+        b = J.start(self.d, "w2", "sleep 30")
+        self.assertEqual(J.stop(self.d, "w1")["id"], a)
+        j = wait_state(self.d, a, "stopped")
+        self.assertEqual(j["rc"], 0)
+        self.assertIn("term", J.tail(self.d, a))
+        self.assertEqual(J.get(self.d, b)["state"], "running")
+        self.assertEqual(J.start(self.d, "w1", "true"), b + 1)
+        self.assertIsNone(J.stop(self.d, "nothing"))
+        J.stop(self.d, str(b), "KILL")
+        self.assertEqual(wait_state(self.d, b, "stopped")["rc"], 128 + signal.SIGKILL)
+
+    def test_stop_reaches_only_the_main_process(self):
+        flag = os.path.join(self.d, "child_alive")
+        a = J.start(self.d, "w", f"(trap '' TERM; sleep 2; touch {flag}) & trap 'exit 0' TERM; sleep 30 & wait")
+        time.sleep(0.3)
+        J.stop(self.d, "w")
+        wait_state(self.d, a, "stopped")
+        t0 = time.time()
+        while not os.path.exists(flag) and time.time() - t0 < 6:
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(flag))
+
+    def test_outlives_its_caller(self):
+        out = subprocess.run(CLI + ["start", self.d, "--name", "bg", "--set", "to=box", "--", "sleep 1; echo late"],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "1"))
+        self.assertEqual(J.get(self.d, 1)["to"], "box")
+        wait_state(self.d, 1, "done")
+        self.assertEqual(J.tail(self.d, 1), "late\n")
+
+    def test_lost(self):
+        a = J.start(self.d, "w", "sleep 30")
+        pids = J.read_json(J.path(self.d, a, "pid"))
+        os.kill(pids["wrapper"][0], signal.SIGKILL)
+        os.killpg(pids["main"][0], signal.SIGKILL)
+        j = wait_state(self.d, a, "lost")
+        self.assertIsNone(j["rc"])
+        self.assertEqual(J.start(self.d, "w", "true"), a + 1)
+
+    def test_main_alive_after_wrapper_died_still_running(self):
+        a = J.start(self.d, "w", "sleep 30")
+        os.kill(J.read_json(J.path(self.d, a, "pid"))["wrapper"][0], signal.SIGKILL)
+        time.sleep(0.2)
+        self.assertEqual(J.get(self.d, a)["state"], "running")
+        with self.assertRaises(J.Busy):
+            J.start(self.d, "w", "true")
+
+    def test_did_not_start(self):
+        with self.assertRaises(RuntimeError) as e:
+            J.start(self.d, "x", "true", cwd=os.path.join(self.d, "nowhere"))
+        self.assertIn("nowhere", str(e.exception))
+        self.assertEqual(J.get(self.d, 1)["state"], "failed")
+
+    def test_prune(self):
+        ids = [J.start(self.d, n, c) for n, c in (("a", "true"), ("a", "exit 1"), ("b", "exit 1"), ("c", "exit 1"), ("c", "true"))]
+        for i in ids:
+            t0 = time.time()
+            while J.get(self.d, i)["state"] == "running" and time.time() - t0 < 10:
+                time.sleep(0.05)
+        J.prune(self.d, now=time.time() + P.JOB_KEEP + 10)
+        self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[1], ids[2]])
+        self.assertTrue(J.remove(self.d, ids[1]))
+        self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
+        self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
+
+    def test_cli_list_digest_log_rm(self):
+        J.start(self.d, "a", "echo hi")
+        wait_state(self.d, 1, "done")
+        J.start(self.d, "b", "sleep 30")
+
+        def cli(*a):
+            return subprocess.run(CLI + list(a), capture_output=True, text=True, timeout=30)
+        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n2 b running\n")
+        js = json.loads(cli("list", self.d, "--json").stdout)
+        self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (2, "running")])
+        self.assertIn("running", cli("list", self.d).stdout)
+        self.assertEqual(cli("log", self.d, "1").stdout, "hi\n")
+        self.assertEqual(cli("rm", self.d, "2").returncode, 1)
+        self.assertEqual(cli("start", self.d, "--name", "b", "--", "true").returncode, 3)
+        self.assertEqual(cli("stop", self.d, "b").returncode, 0)
+        wait_state(self.d, 2, "stopped")
+        self.assertEqual(cli("rm", self.d, "2").returncode, 0)
+        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
