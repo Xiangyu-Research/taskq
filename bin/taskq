@@ -282,17 +282,14 @@ TREE = {
     "why": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step",
                py("why", prog="taskq why"), own_help=True),
     # scheduling
-    "switch": Group("day-to-day switches that override policy.py until cleared or ended (queue, drain, pause, auto, ready, hold, gpu_pad)", {
-        "list": Cmd("switches in force ([--json])", py("switches", "list", prog="taskq switch"), own_help=True),
-        "set": Cmd("set one (<name> <target> <value> [--for 4h | --until TIME] [--why TEXT])", py("switches", "set", prog="taskq switch"), own_help=True),
-        "clear": Cmd("remove one (<name> [<target>])", py("switches", "clear", prog="taskq switch"), own_help=True),
-    }),
-    "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself)",
+    "switches": Cmd("switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json])", py("switches", "switches"),
+                    own_help=True),
+    "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                  py("switches", "drain"), own_help=True),
-    "undrain": Cmd("end a drain", py("switches", "undrain"), own_help=True),
-    "pause": Cmd("no connections or sends to a machine (--for / --until, --why)", py("switches", "pause"), own_help=True),
-    "unpause": Cmd("end a pause", py("switches", "unpause"), own_help=True),
-    "queue": Cmd("the hub queue's master switch: on | off (off: nothing is assigned or sent; running tasks keep running)",
+    "pause": Cmd("no connections or sends to a machine (--for / --until, --why; --clear)", py("switches", "pause"), own_help=True),
+    "hold": Cmd("do not queue downstream steps matching a pattern (added to policy.py HOLD; --for / --until, --why; --clear)",
+                py("switches", "hold"), own_help=True),
+    "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) | --clear",
                  py("switches", "queue"), own_help=True),
     "tick": Cmd("one health check (really does it: push, queue downstream steps, send tasks; -n is taskq plan)",
                 lambda argv, prog: script(os.path.join("monitor", "health.py"), argv, prog), own_help=True),
@@ -365,6 +362,8 @@ TREE = {
                      py("gpu_usage", prog="taskq gpu usage"), own_help=True, project=False),
     }),
     "pad": Group("GPU pad inside a job", {
+        "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
+                   own_help=True),
         "room": Cmd("let the pad drop to floor and wait for it to say so ([--wait seconds]; does nothing without a pad)", py("consumers.gpu_pad", prog="taskq pad room"),
                     own_help=True, project=False),
     }),
@@ -428,7 +427,7 @@ TREE = {
 SECTIONS = [("queue", ["add", "set", "nice", "show", "why", "log", "status", "stop", "resume", "retry", "rm", "wait"]),
             ("one-step operations", ["move", "now", "after", "cancel", "intents"]),
             ("scheduling", ["tick", "plan", "boot", "problems", "notice", "events", "note", "progress", "notify"]),
-            ("switches", ["queue", "drain", "undrain", "pause", "unpause", "switch"]),
+            ("switches", ["switches", "queue", "drain", "pause", "hold"]),
             ("executors and experiments", ["site", "env", "smoke", "exp"]),
             ("dependencies", ["who", "dag"]),
             ("reading the hub from another machine", ["login", "logout", "device"]),
@@ -460,7 +459,7 @@ def unknown(name, choices, prog):
 
 
 READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
-             "switch list", "intents", "hub get", "device list"}
+             "switches", "intents", "hub get", "device list"}
 LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 
 

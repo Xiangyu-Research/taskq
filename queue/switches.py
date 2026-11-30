@@ -1,11 +1,11 @@
 """Day-to-day switches in the hub database (table switch): each overrides a policy.py default until it is cleared or expires.
 
-    taskq switch list [--json]
-    taskq switch set <name> <target> <value> [--for 4h | --until "YYYY-MM-DD HH:MM"] [--why TEXT]
-    taskq switch clear <name> [<target>]
-    taskq drain <machine>[/<worker>] [--soft] [--for | --until] [--why]        taskq undrain <machine>[/<worker>]
-    taskq pause <machine> [--for | --until] [--why]                             taskq unpause <machine>
-    taskq queue on | off [--for | --until] [--why]
+    taskq drain <machine>[/<worker>] [--soft] [--for 4h | --until "YYYY-MM-DD HH:MM"] [--why TEXT] | --clear
+    taskq pause <machine> [--for | --until] [--why] | --clear
+    taskq hold <step pattern> [--for | --until] [--why] | --clear
+    taskq queue off [--for | --until] [--why] | taskq queue --clear
+    taskq pad off <executor> [--for | --until] [--why] | --clear
+    taskq switches [--json]
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
 stops counting at once and the health check removes it with an event. Reading never raises: no hub database (an executor, a
@@ -25,6 +25,7 @@ import db as D  # noqa: E402
 import events  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
+VERB = dict(queue="queue off", drain="drain", pause="pause", hold="hold", gpu_pad="pad off")
 PUSHED = "switches_pushed"  # meta key prefix: what relay.push_switches last wrote on each executor
 _cache = [0.0, None]
 TTL = 2
@@ -76,7 +77,7 @@ def when(t):
 
 def why(r):
     """One line for messages: its reason (or the command that set it), and until when."""
-    return (r["why"] or f"taskq switch {r['name']}") + (f", until {when(r['until'])}" if r["until"] else "")
+    return (r["why"] or f"taskq {VERB.get(r['name'], r['name'])}") + (f", until {when(r['until'])}" if r["until"] else "")
 
 
 # ---------------- what callers ask ----------------
@@ -97,16 +98,6 @@ def machine_drained(machine, workers=(), now=None):
         return r
     rs = [get("drain", f"{machine}/{w}", now) for w in workers]
     return rs[0] if all(rs) else None
-
-
-def auto(part, default):
-    r = get("auto", part)
-    return default if r is None else r["value"] == "on"
-
-
-def ready(machine, default):
-    r = get("ready", machine)
-    return default if r is None else int(r["value"])
 
 
 def holds():
@@ -138,12 +129,7 @@ def check(name, target, value):
     if name not in proto.SWITCHES:
         raise ValueError(f"no switch {name!r} (switches: {', '.join(proto.SWITCHES)})")
     tdesc, values, _ = proto.SWITCHES[name]
-    if values == "int":
-        try:
-            value = str(int(value))
-        except (TypeError, ValueError):
-            raise ValueError(f"{name}: the value is a whole number, not {value!r}") from None
-    elif value not in values:
+    if value not in values:
         raise ValueError(f"{name}: the value is one of {', '.join(values)}, not {value!r}")
     if not tdesc and target:
         raise ValueError(f"{name} has no target")
@@ -161,8 +147,6 @@ def check(name, target, value):
             raise ValueError(f"{name} takes a whole machine, not {target!r}")
         if w and w not in [x["name"] for x in M.workers(m)]:
             raise ValueError(f"{m} has no worker {w!r} (workers: {', '.join(x['name'] for x in M.workers(m)) or 'none'})")
-    if name == "auto" and target not in proto.AUTO_SWITCHES:
-        raise ValueError(f"no automatic part {target!r} (parts: {', '.join(proto.AUTO_SWITCHES)})")
     return value
 
 
@@ -275,7 +259,7 @@ def show(rs, now=None):
 
 
 def push_now(name):
-    """After a drain or undrain: bring that machine's copy up to date now, as the next health check would → lines."""
+    """After a drain or GPU pad change: bring that machine's copy up to date now, as the next health check would → lines."""
     try:
         import relay
         msgs, stuck = relay.push_switches(name, None, False, now=True)
@@ -284,72 +268,64 @@ def push_now(name):
         return [f"could not reach {name} now ({type(e).__name__}: {e}); the next health check does it"]
 
 
+CMDS = dict(drain="drain", pause="pause", hold="hold", queue="queue", off="gpu_pad")
+TARGET = dict(drain="machine[/worker]", pause="machine", hold="step pattern (fnmatch, as in policy.py HOLD)", gpu_pad="executor")
+
+
+def parser(cmd):
+    if cmd == "switches":
+        p = argparse.ArgumentParser(prog="taskq switches", description="switches in force (drain, pause, hold, queue off, pad off), "
+                                    "with reason, end time and who set them")
+        p.add_argument("--json", action="store_true")
+        return p
+    name = CMDS[cmd]
+    p = argparse.ArgumentParser(prog="taskq pad off" if cmd == "off" else f"taskq {cmd}", description=proto.SWITCHES[name][2])
+    if name == "queue":
+        p.add_argument("state", nargs="?", choices=("off",))
+    else:
+        p.add_argument("target", help=TARGET[name])
+    if name == "drain":
+        p.add_argument("--soft", action="store_true", help="let running tasks finish; claim nothing new")
+    timing(p)
+    p.add_argument("--clear", action="store_true", help="remove it (back to the policy.py default)")
+    return p
+
+
 def main(argv):
-    ap = argparse.ArgumentParser(prog="taskq switch" if argv[:1] in (["list"], ["set"], ["clear"]) else "taskq",
-                                 description="day-to-day switches that override policy.py until they end")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("list", help="switches in force")
-    p.add_argument("--json", action="store_true")
-    p = sub.add_parser("set", help="set a switch: " + "; ".join(f"{k} <{v[0] or '-'}> {v[1] if v[1] == 'int' else '|'.join(v[1])}"
-                                                                   for k, v in proto.SWITCHES.items()))
-    p.add_argument("name", choices=list(proto.SWITCHES))
-    p.add_argument("target", help="what it applies to ('-' for none)")
-    p.add_argument("value")
-    timing(p)
-    p = sub.add_parser("clear", help="remove a switch (back to the policy.py default)")
-    p.add_argument("name", choices=list(proto.SWITCHES))
-    p.add_argument("target", nargs="?", default="")
-    for c, h in (("drain", proto.SWITCHES["drain"][2]), ("pause", proto.SWITCHES["pause"][2])):
-        p = sub.add_parser(c, help=h)
-        p.add_argument("target", help="machine" + ("[/worker]" if c == "drain" else ""))
-        if c == "drain":
-            p.add_argument("--soft", action="store_true", help="let running tasks finish; claim nothing new")
-        timing(p)
-        p = sub.add_parser("un" + c, help=f"end a {c}")
-        p.add_argument("target")
-    p = sub.add_parser("queue", help="the hub queue's master switch: on | off")
-    p.add_argument("state", choices=("on", "off"))
-    timing(p)
-    a = ap.parse_args(argv)
-    try:
-        if a.cmd == "list":
-            rs = rows()
-            if a.json:
-                print(proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
-            else:
-                print("\n".join(show(rs)))
-            return 0
-        if a.cmd == "clear":
-            r = drop(a.name, "" if a.target == "-" else a.target)
-            print(f"cleared {a.name} {a.target}".strip() if r else f"{a.name} {a.target}: not set".replace("  ", " "))
-            if r and a.name in ("drain", "gpu_pad"):
-                print("\n".join(push_now(a.target.partition("/")[0])))
-            return 0 if r else 1
-        if a.cmd in ("unpause", "undrain"):
-            r = drop(a.cmd[2:], a.target)
-            print(f"{a.cmd[2:]} {a.target} ended" if r else f"{a.target} is not {a.cmd[2:]}ed")
-            if r and a.cmd == "undrain":
-                print("\n".join(push_now(a.target.partition("/")[0])))
-            return 0 if r else 1
-        until = end_time(a)
-        if a.cmd == "queue":
-            if a.state == "on":
-                r = drop("queue", "", who=None)
-                print("the hub queue is on" + ("" if r else " (it was not off)"))
-                return 0
-            r = put("queue", "", "off", until, a.why)
-        elif a.cmd == "set":
-            r = put(a.name, "" if a.target == "-" else a.target, a.value, until, a.why)
-        elif a.cmd == "pause":
-            r = put("pause", a.target, "on", until, a.why)
+    cmd = argv[0] if argv and argv[0] in (*CMDS, "switches") else None
+    if cmd is None:
+        print(f"usage: switches.py {{{','.join([*CMDS, 'switches'])}}} ...", file=sys.stderr)
+        return 2
+    p = parser(cmd)
+    a = p.parse_args(argv[1:])
+    if cmd == "switches":
+        rs = rows()
+        if a.json:
+            print(proto.JSON_MARK + json.dumps(dict(version=proto.VERSION, switches=rs), ensure_ascii=False))
         else:
-            r = put("drain", a.target, "soft" if a.soft else "on", until, a.why)
+            print("\n".join(show(rs)))
+        return 0
+    name = CMDS[cmd]
+    target = getattr(a, "target", "")
+    if a.clear and (a.for_ or a.until or a.why or getattr(a, "soft", False) or getattr(a, "state", None)):
+        p.error("--clear takes nothing but what to clear")
+    if not a.clear and name == "queue" and a.state is None:
+        p.error("give off, or --clear")
+    try:
+        if a.clear:
+            r = drop(name, target)
+            print(f"{VERB[name]} {target} cleared".replace("  ", " ") if r else f"{VERB[name]} {target}: not set".replace("  ", " "))
+            if r and name in ("drain", "gpu_pad"):
+                print("\n".join(push_now(target.partition("/")[0])))
+            return 0 if r else 1
+        value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[name][1][0]
+        r = put(name, target, value, end_time(a), a.why)
         print(show([r])[0])
-        if r["name"] in ("drain", "gpu_pad"):
-            print("\n".join(push_now(r["target"].partition("/")[0])))
+        if name in ("drain", "gpu_pad"):
+            print("\n".join(push_now(target.partition("/")[0])))
         return 0
     except (ValueError, OSError) as e:
-        print(f"taskq {a.cmd}: {e}", file=sys.stderr)
+        print(f"{p.prog}: {e}", file=sys.stderr)
         return 2
 
 

@@ -170,21 +170,20 @@ State dir order: `TASKQ_STATE` > `TASKQ_ROOT` (processes on an executor: queue i
 ### Day-to-day switches
 
 `policy.py` and the machine table hold the defaults; a temporary change is a switch in the hub database (table `switch`,
-`queue/switches.py`), set with a command and ended by a command or by its own end time (`--for 4h`, `--until "YYYY-MM-DD HH:MM"`
-or `--until HH:MM`), never by editing config. Each set, clear and end is one event (source `switch`) with who and why; an ended
-switch stops counting at once and the next health check removes it. `proto.SWITCHES` lists them:
+`queue/switches.py`), set with its command and ended by the same command with `--clear` or by its own end time (`--for 4h`,
+`--until "YYYY-MM-DD HH:MM"` or `--until HH:MM`), never by editing config. Each set, clear and end is one event (source `switch`)
+with who and why; an ended switch stops counting at once and the next health check removes it. `taskq switches` lists those in
+force; `proto.SWITCHES` lists the kinds:
 
 | switch | target | what it does |
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (pueue: SIGTERM to the worker's group; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | as `policy.py` `PAUSE`: no connections or sends |
-| `auto` | part of `AUTO` | turn one automatic part on or off |
-| `ready` | executor | as `READY` |
-| `hold` | step pattern | added to `HOLD` |
-| `gpu_pad` | executor | `off`: the hub makes that machine's `R/queue/gpu_pad_DISABLED` (and removes it when the switch ends, only if the hub made it) |
+| `hold` (`taskq hold`) | step pattern | added to `HOLD` |
+| `gpu_pad` (`taskq pad off`) | executor | `off`: the hub makes that machine's `R/queue/gpu_pad_DISABLED` (and removes it when the switch ends, only if the hub made it) |
 
-Executors get their part each round (`relay.push_switches`, and at once after `taskq drain`/`undrain`): `R/state/overrides.json`
+Executors get their part each round (`relay.push_switches`, and at once after `taskq drain` or `taskq pad off`, set or cleared): `R/state/overrides.json`
 (`ROOT["overrides"]`: each drained worker id, or `*` for the whole machine, with its value, end time and reason) and the GPU pad
 file; a write that fails alerts `site:<machine>:switches` and is retried next round. The end time travels with the entry, so a drain
 ends on time even while the hub cannot reach the machine. `machines.py` worker `hours` stay the weekly timetable; a one-off stop is a
@@ -313,7 +312,7 @@ ignores the file.
 |---|---|
 | what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id for `taskq notice ack`, then due notices; `--all` also lists info problems and ones not yet due for a push) |
 | what happened | `taskq events` (`--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `relay`, `feed`, `advance` and `health` also write a plain text log (`OUTPUTS`'s `logs` dir, default `logs/` in the state dir: `relay.log` etc.; each machine's `on_boot.log` and GPU usage records are in its own state dir: its root's `state/` when it has one) |
-| a machine or worker gets nothing, the queue is off | `taskq switch list` (drains, pauses, queue off, with reason and end), `taskq events --source switch` |
+| a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
 | one task | `taskq why <key>` (everything on one page: state, claim, marks, failures and retry times, why the last round sent it nowhere — each real round stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, a suggested next command), `taskq show <key>` (spec, state, failure and skip records, the end of the last failed run's log), `taskq log <key>` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot each health round all use it |
 | what this round would do | `taskq plan` (read-only: the problems, downstream steps and sending of one health check) |
@@ -811,7 +810,7 @@ grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`),
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link; a pad started by an older bundle is still found at `proto.GPU_PAD_BASE`.
-Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq switch set gpu_pad <machine> off` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
+Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq pad off <machine>` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
 env vars.
 
 ### Envs

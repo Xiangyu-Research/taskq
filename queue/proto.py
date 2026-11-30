@@ -611,12 +611,10 @@ SWITCHES = dict(
            " elsewhere) and start none; soft: running tasks finish, nothing new is claimed; a drained machine is sent no new tasks and"
            " a drained Slurm executor submits no jobs"),
     pause=("machine", ("on",), "no connections or sends to that machine (as policy.py PAUSE)"),
-    auto=("part of policy.py AUTO", ("on", "off"), "turn one automatic part on or off (as policy.py AUTO)"),
-    ready=("executor", "int", "how many unclaimed tasks to keep ready there (as policy.py READY)"),
     hold=("step pattern", ("on",), "do not queue matching downstream steps (added to policy.py HOLD)"),
     gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (the hub makes and removes its gpu_pad_DISABLED file)"),
 )
-SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switch list --json rows
+SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
 PUEUE_SEEN = "pueue_seen.json"  # in the health check's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
 
@@ -930,12 +928,12 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 API_COMMANDS = {
     **{w: _cmd("read") for w in ("status", "problems", "why", "show", "log", "progress", "pueue-status", "site status", "site envs",
-                                 "notice list", "smoke status", "switch list", "hub get")},
+                                 "notice list", "smoke status", "switches", "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
     "wait": _cmd("read", follow="always"),
-    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "undrain",
-                                    "pause", "unpause", "switch set", "switch clear", "notice clear", "notice ack", "smoke retry", "smoke adopt")},
+    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "pause",
+                                    "hold", "pad off", "notice clear", "notice ack", "smoke retry", "smoke adopt")},
     "add": _cmd("operate", raises={"--spec-stdin": "admin"}, files=("--file",), stdin="--spec-stdin"),
     "note": _cmd("operate", stdin="text:0"),
     "notify": _cmd("operate", stdin="text:0"),

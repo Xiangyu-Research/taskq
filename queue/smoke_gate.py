@@ -39,8 +39,7 @@ TAG = "{smoke}"
 
 
 def on():
-    import switches
-    return switches.auto("smoke", bool(P.AUTO.get("smoke")))
+    return bool(P.AUTO.get("smoke"))
 
 
 class DefError(Exception):

@@ -588,7 +588,7 @@ def main(argv):
     p = sub.add_parser("cancel", help="remove an experiment's tasks from the hub queue (those in use: stop, remove once released)")
     p.add_argument("--exp", required=True)
     p.add_argument("--only", action="append", default=[], metavar="PARAM=VALUE[,VALUE...]")
-    p.add_argument("--hold", action="store_true", help="also hold their downstream steps (taskq switch hold)")
+    p.add_argument("--hold", action="store_true", help="also hold their downstream steps (taskq hold)")
     p.add_argument("-n", "--dry-run", action="store_true")
     p = sub.add_parser("intents", help="operations under way")
     p.add_argument("--all", action="store_true", help="also finished ones")

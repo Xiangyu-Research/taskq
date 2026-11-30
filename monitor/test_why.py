@@ -92,7 +92,7 @@ switches.put("hold", "*/" + k2.rsplit("/", 1)[0].rsplit("/", 1)[-1] + "*", "on",
 pat = next(r["target"] for r in switches.rows() if r["name"] == "hold")
 rc, out = why(k2)
 ok("not queued, matching a hold switch: held, and how to clear it",
-   rc == 0 and "not queued yet" in out and f"held by {pat}" in out and f"taskq switch clear hold {pat}" in out, out)
+   rc == 0 and "not queued yet" in out and f"held by {pat}" in out and f"taskq hold {pat} --clear" in out, out)
 
 print("all passed" if not fails else f"{fails} failed")
 sys.exit(1 if fails else 0)

@@ -890,11 +890,10 @@ def log(lines, name):
 
 
 def envs_switch(name):
-    """policy.py AUTO["envs"] (taskq switch auto envs on|off overrides whether) → (enabled, extra envs to prebuild for this
-    machine, each an env or (env, variant))."""
+    """policy.py AUTO["envs"] → (enabled, extra envs to prebuild for this machine, each an env or (env, variant))."""
     a = P.AUTO.get("envs")
     extra = list(a.get(name) or []) if isinstance(a, dict) else []
-    return switches.auto("envs", bool(a)), extra
+    return bool(a), extra
 
 
 def env_builds(s, name, rows, now, dry, stuck):
@@ -1075,7 +1074,7 @@ def sweep_orphans(ctxs):
 
 def push_switches(name, rs, dry, now=False, run=None):
     """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
-    taskq switch gpu_pad → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
+    taskq pad off → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
     that still run (they release their tasks and exit 0; a Slurm worker stops on reading the file). Writes only what differs
     from what was last written there (meta switches_pushed:<machine>). rs: this round's remote state (its pueue jobs), or None
     (now=True: taskq drain right after the change; a paused machine or a down ssh master is left to the next round).

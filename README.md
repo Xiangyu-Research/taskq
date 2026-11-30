@@ -116,18 +116,15 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq progress` | task progress over time ([--key K] [--since T] [--json]) |
 | `taskq notify` | push a message to a phone (ntfy) and record it in the event log |
 
-**Switches** (override `policy.py` until cleared or ended; each change is one event, see queue/README.md "Day-to-day switches")
+**Switches** (override `policy.py` until `--clear` or their end time; each change is one event, see queue/README.md "Day-to-day switches")
 
 | command | what it does |
 |---|---|
-| `taskq queue` | the hub queue's master switch: on \| off (off: nothing is assigned or sent; running tasks keep running) |
-| `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why) |
-| `taskq undrain` | end a drain |
-| `taskq pause` | no connections or sends to a machine (--for / --until, --why) |
-| `taskq unpause` | end a pause |
-| `taskq switch list` | switches in force ([--json]) |
-| `taskq switch set` | set one (<name> <target> <value> [--for 4h \| --until TIME] [--why TEXT]); names, targets and values in `proto.SWITCHES` |
-| `taskq switch clear` | remove one (<name> [<target>]) |
+| `taskq switches` | switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json]) |
+| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
+| `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
+| `taskq pause` | no connections or sends to a machine (--for / --until, --why; --clear) |
+| `taskq hold` | do not queue downstream steps matching a pattern (added to `policy.py` `HOLD`; --for / --until, --why; --clear) |
 
 **Executors and experiments**
 
@@ -177,6 +174,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq tunnel pull` | the other side -> this machine |
 | `taskq tunnel push-dirs` | this machine -> the other side, whole subdirs, verified afterwards |
 | `taskq gpu usage` | who used each GPU by hour, and each use by someone else ([dir] [--me account] [--days N] [--json]) |
+| `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
 | `taskq pueue-status` | each pueue machine's queue (read-only) |

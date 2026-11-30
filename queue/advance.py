@@ -2,8 +2,8 @@
 """Downstream steps (a step's after, group_after, FINAL) on the hub: each health check calls run.
 
 The order comes from flow/compile.py. Each round: queue instances whose dependencies are done; rerun a step when an input
-is newer than its done file; delete temp files once every user is done and fetched. HOLD (and taskq switch hold) is skipped;
-with policy.py AUTO["advance"] false (or taskq switch auto advance off) only what would be queued is written. An error in the experiment table holds back only the instances it
+is newer than its done file; delete temp files once every user is done and fetched. HOLD (and taskq hold) is skipped;
+with policy.py AUTO["advance"] false only what would be queued is written. An error in the experiment table holds back only the instances it
 concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this round would do (health.py -n).
 """
 import fnmatch
@@ -217,7 +217,7 @@ def run(s, dry=False, tq=None, store=None, say=None):
     tq = tq or taskq_add
     store = store or RM.store_op
     todo, stuck = plan(s)
-    live = switches.auto("advance", bool(P.AUTO.get("advance"))) and not dry
+    live = bool(P.AUTO.get("advance")) and not dry
     did, lines = [], []
     for t in todo:
         if t["op"] == "rerun":

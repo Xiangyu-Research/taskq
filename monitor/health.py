@@ -239,10 +239,10 @@ def pueue_seen(s, dry=False):
 
 
 def revive_agents(s, dry=False):
-    """Agents that stopped calling (switch AUTO["revive"]): start them again the way taskq site agent start does (real ssh, or
+    """Agents that stopped calling (policy.py AUTO["revive"]): start them again the way taskq site agent start does (real ssh, or
     here for the hub's own machine), only when that ssh can be opened safely (ssh_master: its master connection is up). Agents
     that never called (not installed) are left alone. -> (events, {machine: why it still fails})."""
-    if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
+    if not policy.AUTO.get("revive"):
         return [], {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import agent_box
@@ -280,11 +280,11 @@ def revive_agents(s, dry=False):
 
 
 def revive(s, seen, dry=False):
-    """pueued not responding and the machine reachable (switch AUTO["revive"]): run on_boot.sh --since (last time it was seen)
+    """pueued not responding and the machine reachable (policy.py AUTO["revive"]): run on_boot.sh --since (last time it was seen)
     --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
     uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo).
     -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this round."""
-    if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
+    if not policy.AUTO.get("revive"):
         return [], {}
     events, still = [], {}
     for name in M.pueue_hosts():
@@ -374,7 +374,7 @@ def check(s):
         add(alert_id("taskq", hub), f"{L(hub)} cannot read the hub queue ({hdb.where() if hdb else TQS + '/'}){(': ' + s['why']['taskq']) if s.get('why', {}).get('taskq') else ''}")
     elif ctq and not ctq.get("enabled"):
         sw = switches.queue_off() if hdb else None
-        off = (f"taskq queue off: {switches.why(sw)}; taskq queue on turns it back on" if sw else
+        off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
                "its queue switch in the hub database is off" if hdb else f"{TQS}/{proto.QUEUE['enabled']} missing")
         add(alert_id("tqoff", hub), f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
     # --- pueue ---

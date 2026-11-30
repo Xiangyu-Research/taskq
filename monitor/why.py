@@ -90,11 +90,11 @@ def suggest(o):
     if o["holds"] and not o["queued"]:
         h = o["holds"][0]
         return (f"remove {h['pattern']} from policy.py HOLD" if h["why"] == "policy.py HOLD"
-                else f"taskq switch clear hold {h['pattern']}") + " to let the downstream round queue it"
+                else f"taskq hold {h['pattern']} --clear") + " to let the downstream round queue it"
     if not o["queued"]:
         return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
     if any(s["name"] == "queue" for s in o["switches"]):
-        return "the hub queue is off: taskq queue on"
+        return "the hub queue is off: taskq queue --clear"
     if w == "stopped" or o.get("stopped"):
         return f"taskq resume {k}"
     if w in ("failed", "bad"):
