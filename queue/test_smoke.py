@@ -167,8 +167,7 @@ def test_fail_retry():
     assert T not in [a["key"] for a in more] and not kinds_of(more, "smoke_add"), more
     assert list(stuck) == [f"smoke:{NAME}:{m['kid']}"], stuck
     import plain
-    msg = plain.problem(list(stuck)[0], dict(msg=proto.alert_msg(list(stuck.values())[0]),
-                                              data=proto.alert_data(list(stuck.values())[0])))
+    msg = plain.problem(*list(stuck.items())[0])
     assert "toy" in msg and "V_fail" in msg, msg
     ok("smoke failed -> record failed (with the tail of that side's log), hold the real task, report smoke:<executor>:<kind id> (plain words name the kind)")
     m0 = M.MACHINES[NAME]["envs"]["base"]

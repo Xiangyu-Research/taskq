@@ -87,8 +87,6 @@ LITERALS = {
     "3 hours": r"\b3 hours\b",
     "pueue live statuses": r"""['"]Running['"],\s*['"]Queued['"],\s*['"]Stashed['"]""",
 }
-# places the migration has not reached yet: (file relative to CORE, name). Only shrinks
-KNOWN = set()
 
 
 class ProtoAlone(unittest.TestCase):
@@ -206,19 +204,9 @@ class NoCopies(unittest.TestCase):
             rel = os.path.relpath(p, CORE)
             for i, ln in code_lines(p):
                 for name, pat in LITERALS.items():
-                    if (rel, name) not in KNOWN and re.search(pat, ln):
+                    if re.search(pat, ln):
                         bad.append(f"{rel}:{i} {name}: {ln.strip()[:100]}")
         self.assertEqual(bad, [], "these names are defined only in proto.py")
-
-    def test_known_still_needed(self):
-        left = set()
-        for p in core_files():
-            rel = os.path.relpath(p, CORE)
-            for _, ln in code_lines(p):
-                for name, pat in LITERALS.items():
-                    if (rel, name) in KNOWN and re.search(pat, ln):
-                        left.add((rel, name))
-        self.assertEqual(KNOWN - left, set(), "remove fixed entries from KNOWN")
 
 
 if __name__ == "__main__":

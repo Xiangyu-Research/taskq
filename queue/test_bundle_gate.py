@@ -202,7 +202,7 @@ def test_plan(new, old):
     for rs in (RS(old), RS(new, [old])):
         acts, stuck = relay.plan(S0([mtask(K, TMPL)]), NAME, rs, {})
         assert ops(acts) == [("beat", K), ("hold", K)] and acts[-1]["bundle"] == old, acts
-        assert list(stuck) == [f"bundlegate:{NAME}:{K}"] and proto.alert_data(stuck[f"bundlegate:{NAME}:{K}"])["key"] == K, stuck
+        assert list(stuck) == [f"bundlegate:{NAME}:{K}"] and stuck[f"bundlegate:{NAME}:{K}"]["data"]["key"] == K, stuck
         lv = stuck[f"bundlegate:{NAME}:{K}"].get("level")
         assert lv == (None if rs["bundle"] == old else "info"), (rs, lv)
     ok("plan: current or a running Slurm worker's bundle cannot run it -> do not send, hold, report bundlegate:<name>:<key>, claim renewed;"

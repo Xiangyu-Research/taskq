@@ -465,11 +465,6 @@ def states(name, run=None):
     return out
 
 
-def oks_of(states_, name):
-    """name's states() → ready_envs' {env: hash} (only ok ones)."""
-    return {k: M.spec_hash(k, M.spec_variant(name, k)) for k, v in (states_ or {}).items() if v == ES["ok"]}
-
-
 # ---------------- automatic builds (the hub's health check calls this through relay.py) ----------------
 def wanted(name, extra=()):
     """{env: variant} to build on this machine (base envs first): the entries' "spec" envs plus extra (prebuild: env name

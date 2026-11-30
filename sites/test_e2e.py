@@ -403,7 +403,7 @@ def check(adv=False, src_ok=True):
     stuck.update(st)
     bad = [m for m in msgs if "failed" in m or "could not" in m]
     if bad or stuck:
-        raise AssertionError(f"check failed: {bad}; stuck: { {k: proto.alert_msg(v) for k, v in stuck.items()} }")
+        raise AssertionError(f"check failed: {bad}; stuck: {stuck}")
     return msgs, s
 
 

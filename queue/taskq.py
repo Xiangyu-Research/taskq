@@ -5,7 +5,6 @@ Worker calls: next / beat / release / missing. Queue edits: add / set / show / r
 Each task is a recipe plus params; the spec decides env, command, outputs and done.
 """
 import argparse
-import glob
 import json
 import os
 import shlex

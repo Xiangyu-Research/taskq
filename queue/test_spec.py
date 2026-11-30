@@ -495,7 +495,10 @@ class _Mod:
 
 def _field_err(mod):
     try:
-        E.check_fields("x/experiments.py", mod)
+        for st in mod.FINAL:
+            E.check_step(f"step {st.get('name')} in x/experiments.py FINAL", st)
+        for e in mod.EXPERIMENTS:
+            E.check_experiment("x/experiments.py", e)
     except S.SpecError as err:
         return str(err)
     return None

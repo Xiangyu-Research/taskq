@@ -159,7 +159,6 @@ ok("states: spec changed, check failed", st["base"] == "spec changed" and st["al
 st = E.states("tsite", run=fake(f"ENV|base|||{h} {now - 60}|0\nENV|alt|||{uh} {now - 7 * 3600}|0\nNOW|{now}\n"))
 ok("states: building, building for a long time", st["base"] == "building" and st["alt"] == "building (may have stopped)")
 ok("unreachable → None", E.states("tsite", run=lambda *a, **k: (255, "", "")) is None)
-ok("oks_of keeps only ok envs (hash by the variant used here)", E.oks_of({"base": "ok", "alt": "not built"}, "tsite") == {"base": M.spec_hash("base", "cu128")})
 
 M.MACHINES.clear()
 M.MACHINES.update(SAVE_M)
@@ -476,8 +475,7 @@ if "--real" in sys.argv:
     ok("real build: numpy imports after activation, from the new env", r.returncode == 0 and f"{d}/root/envs/tiny-" in r.stdout)
     ok("real build: state ok", E.states("treal") == {"sysbase": "not spec-built", "tiny": "ok"})
     open(f"{d}/specs/tiny.yml", "a").write("# changed\n")
-    ok("real build: after a spec change → spec changed, not ready", E.states("treal")["tiny"] == "spec changed"
-       and "tiny" not in M.ready_envs("treal", E.oks_of(E.states("treal"), "treal")))
+    ok("real build: after a spec change → spec changed", E.states("treal")["tiny"] == "spec changed")
     open(f"{d}/specs/tiny.check.py", "w").write("import sys\nsys.exit('fails on purpose')\n")
     rc, out = E.build("treal", "tiny")
     st = E.states("treal")["tiny"]

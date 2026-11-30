@@ -341,10 +341,6 @@ def set_record_id(rec, tid):
     update_records(f)
 
 
-def drop_records(pred):
-    update_records(lambda recs: [r for r in recs if not pred(r)])
-
-
 SKEW = 300  # clock skew between machines
 LOST = 3600  # how long to keep records of tasks whose add failed or that cannot be found
 

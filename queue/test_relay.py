@@ -1459,10 +1459,10 @@ def test_env_auto():
         st = {}
         relay.env_builds(s, NAME, {"base": dict(failed=f"{hb} {now - 60} nospace 5000000000 1000000000")}, now, False, st)
         a = st.get(f"site:{NAME}:env:base")
-        assert adds == [] and a and proto.alert_data(a)["state"] == "no space" and "5.0 GB" in proto.alert_msg(a), st
+        assert adds == [] and a and a["data"]["state"] == "no space" and "5.0 GB" in a["msg"], st
         st = {}
         relay.env_builds(s, NAME, {"base": dict(failed=f"{hb} {now - 60} rc 1", log="...\npip broke\n")}, now, False, st)
-        assert adds == [] and "pip broke" in proto.alert_msg(st[f"site:{NAME}:env:base"]), st
+        assert adds == [] and "pip broke" in st[f"site:{NAME}:env:base"]["msg"], st
         ok("no space or broken build: do not requeue, alert site:<machine>:env:<env> (with required/free space and the last log lines)")
         relay.P.AUTO["envs"] = False
         st = {}

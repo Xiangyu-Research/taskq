@@ -68,21 +68,20 @@ ok("unknown command -> 2", rc == 2)
 ok("main(argv) is directly callable", E.main(["list"]) == 0)
 
 # An experiment table adds its plugin dir to sys.path[0] with a same-named recipes.py there;
-# check_fields must use the core's copy (after stripping, core sits outside the repo and the first import came after the plugin,
+# experiments must keep the core's copy (after stripping, core sits outside the repo and the first import came after the plugin,
 # which broke every hub task).
 shadow = fixture.tmpdir()
 with open(os.path.join(shadow, "recipes.py"), "w", encoding="utf-8") as f:
     f.write("RECIPES = {'shadow': {}}\nHOOKS = {}\n")
 code = f"""
-import sys, types
+import sys
 sys.path.insert(0, {HERE!r})
 import experiments
 sys.path.insert(0, {shadow!r})
-experiments.check_fields('x', types.SimpleNamespace(EXPERIMENTS=[], FINAL=[]))
-print('ok')
+print('shadowed' if 'shadow' in experiments.R.RECIPES else 'ok')
 """
 r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ.copy())
-ok("after an experiment table inserts its plugin dir, check_fields still uses the core recipes", r.returncode == 0 and "ok" in r.stdout)
+ok("after an experiment table inserts its plugin dir, experiments still uses the core recipes", r.returncode == 0 and r.stdout.strip() == "ok")
 
 # Each table loads on its own: tables with errors (fixture.BAD_TABLES) next to the test table leave out only their bad entries
 ids, keys, t0 = [e["id"] for e in E.load()[0]], list(E.tasks()), next(t for t in E.tasks().values() if t["exp"] == "t0")

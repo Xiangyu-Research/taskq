@@ -81,9 +81,8 @@ QUEUE = dict(
 )
 CLAIM_INFO = "info"
 LOCK_OWNER = "owner"      # inside the queue lock dir (QUEUE["lock"]): one line host<TAB>pid<TAB>random token (taskq.py Lock)
-# fields of claims/<key>/info: claimed by a worker (executor queue) / assigned by the hub queue to an executor
+# fields of claims/<key>/info of a worker's claim (executor queue)
 CLAIM_FIELDS = ("worker", "host", "since", "beat", "token", "log")  # log: job name in the part log (next --log-tag; same as worker when absent)
-ASSIGN_FIELDS = ("worker", "host", "since", "beat", "assigned")
 
 # ---------------- state of processes on an executor (TASKQ_ROOT) inside the root (cfg.state; the rest is under state/) ----------------
 STATE_IN_ROOT = {"taskq": ROOT["queue"], "gpu_pad/DISABLED": ROOT["queue"] + "/" + QUEUE["gpu_pad_off"]}  # everything else -> state/
@@ -357,10 +356,7 @@ RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
 OVERVIEW_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "health", "code")
-OVERVIEW_QUEUE_TOP = ("enabled", "readable")               # hub queue enabled, readable
-OVERVIEW_SOURCE = ("name", "label", "kind", "time")        # where training state was collected; kind: machine (gather) / relay (what relay.py last read, hubstate.sites)
 OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "pueue")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]
-OVERVIEW_PUEUE = ("groups", "tasks", "error")              # each task: qs --json fields plus start_ts, end_ts (seconds), about (plain.label: [experiment, what, short] or null)
 OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "owner", "out", "checkpoint", "queue", "copy", "total", "progress",
                  "eta", "parts", "commits", "word", "where", "since")  # word, where, since (start on the executor, seconds; null unless running): taskstate.py (as taskq status shows it)
 OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "host")  # rank: position among unfinished tasks in the hub queue (1-based)
@@ -471,14 +467,6 @@ def alert(msg, after=0, level=None, **data):
     if level:
         v["level"] = level
     return v if len(v) > 1 else msg
-
-
-def alert_msg(v):
-    return v["msg"] if isinstance(v, dict) else v
-
-
-def alert_data(v):
-    return (v.get("data") or {}) if isinstance(v, dict) else {}
 
 
 # ---------------- env vars (TASKQ_*): who sets them, what they mean; kind = run (set in production) / tune (threshold, default in production) / test (tests only) ----------------
@@ -618,7 +606,6 @@ PUEUE_SEEN = "pueue_seen.json"  # in the health check's state dir: {pueue machin
 SMOKE_PREFIX = "_smoke/"   # smoke task key: _smoke/<executor>/<kind id>-<time>-<random> ({smoke} = <executor>-<kind id>-<time>-<random>)
 SMOKE_DIR = "smoke"        # in the hub queue: smoke/<executor>.json, whether each kind passed on that machine
 SMOKE = ("ok", "failed", "queued")  # recorded state
-SMOKE_SRC = ("smoke", "real", "adopted")  # recorded src: smoke task, real task done, taskq smoke adopt
 SMOKE_NICE = -1000         # smoke task nice (runs first)
 ALERTS["smoke"] = ("machine", "kind")  # smoke failed (kind = kind id)
 
@@ -722,22 +709,13 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unsk
 # ---------------- GPU usage summary (taskq gpu usage, monitor/gpu_usage.py) ----------------
 GPU_USAGE_TOP = ("version", "dir", "me", "days", "from", "to", "hours", "spans", "totals")  # hours: {weekday|weekend: [GPU_USAGE_HOUR]}
 GPU_USAGE_HOUR = ("gpu", "hour", "n", "other", "me", "idle")  # n: records at this hour; other, me, idle: how many had someone else, only me, idle
-GPU_USAGE_SPAN = ("gpu", "user", "start", "end", "hours", "max_mem_mib", "programs")  # each use by someone else
-GPU_USAGE_TOTAL = ("gpu", "user", "hours")
 
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
 DB_COMPACT = (0.5, 64 << 20)  # the hub tick compacts the database (VACUUM) when free pages are over this share and this many bytes
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one blob transfer (missing → ingest → push → view) at a time
-# live names in the hub's relay/ and health/ state dirs (each also with its .lock; relay/ also holds the stage locks)
-# Relay's bookkeeping, what it read from each executor and the task records are in the hub database (hubstate.py)
-RELAY_NAMES = ("bundles",)
 TICK = "tick"  # in the health check's state dir: tick.lock is held (flock) by the running round, one round at a time; text "pid start-time"
-HEALTH_NAMES = (PUEUE_SEEN, TICK)
-# names at the top level of the state dir (cfg.state)
-STATE_NAMES = ("taskq", "relay", "health", "last", "tunnel", "tunnel_srv", "tunnel_push.lock", "gpu_pad",
-               WHEELHOUSE, ETA, "envlock", DB, FORMAT_FILE, SNAPSHOTS, LOGS, GPU_LOG_SUB)
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
 EV_FAILED = "failed"  # event kind: a task failed on an executor without progress (relay released it so that machine does not take it again)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
@@ -753,14 +731,6 @@ EV_OP = "op"
 OP_DATA = ("by", "cmd", "args", "rc", "run")
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
-INTENT_KINDS = dict(
-    rm="stop it now, remove it once its executor has released it",
-    move="stop it now (when it is elsewhere), then send it only to the target executor",
-    now="nice NOW_NICE; once it waits on an executor NOW_WAIT without starting, stop one lower-priority task of the same kind there and "
-        "resume that one once this one runs",
-    after="run one taskq command once a task is running, done or failed, rechecking the experiment table first",
-)
-INTENT_STATES = ("active", "done", "failed", "expired", "dropped")
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
 INTENT_KEEP = 24 * 3600  # rm, move and now give up after this long (a stop they made is undone)
 AFTER_KEEP = 7 * 86400  # taskq after: default --within
@@ -1018,7 +988,6 @@ API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words"
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
 # (overdue:<key>) or an executor without news (stale:<machine>)
 API_ATTENTION = ("id", "text", "since", "more")
-API_NOTICE = ("name", "text", "since")  # due notices (taskq notice)
 # an executor. paused: why (null: not paused); read: when relay last read it (null: never); stale: not read within SITE_FRESH;
 # count: {word: tasks there} without zeros; slots: slots of resident workers inside their hours now (null: it has none),
 # later: slots outside their hours, windows: those hours as written; jobs: {running, queued} at its scheduler (null: it has

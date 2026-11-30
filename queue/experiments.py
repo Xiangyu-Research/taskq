@@ -76,15 +76,6 @@ def check_step(where, st):
         raise spec.SpecError(f"{where}: device is gpu or cpu")
 
 
-def check_fields(path, mod):
-    """Every experiment and step field in an experiment table module is known and required ones are present; otherwise SpecError
-    (the first problem)."""
-    for st in getattr(mod, "FINAL", []):
-        check_step(f"step {st.get('name')} in {path} FINAL", st)
-    for e in mod.EXPERIMENTS:
-        check_experiment(path, e)
-
-
 BAD_ENTRY = (spec.SpecError, KeyError, TypeError, ValueError, AttributeError)  # a malformed entry: left out and reported, the rest load
 
 

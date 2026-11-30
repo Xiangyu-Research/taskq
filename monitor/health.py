@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
-from proto import alert_id, alert_type  # noqa: E402
+from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
 from push import push  # noqa: E402  (falls back to the default channel file when policy.py cannot be read)
 

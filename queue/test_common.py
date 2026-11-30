@@ -69,19 +69,18 @@ recs = C.load_records()
 ok("a new record has no task id; set_record_id fills it in", [r["id"] for r in recs] == [30, None] and recs[1]["added"] == b["added"])
 C.new_record("hub", "eval:t3_f1", "eval", "k1", src=None)
 ok("fields with value None are not written", "src" not in C.load_records()[-1])
-C.drop_records(lambda r: r["machine"] == "pueue-host")
-ok("drop_records: delete by predicate", [r["machine"] for r in C.load_records()] == ["hub"])
 
 def boom(recs):
     recs.append(dict(machine="hub", id=9))
     raise RuntimeError("x")
 
 
+before = C.load_records()
 try:
     C.update_records(boom)
 except RuntimeError:
     pass
-ok("a writer that fails changes nothing (one transaction)", [r["machine"] for r in C.load_records()] == ["hub"])
+ok("a writer that fails changes nothing (one transaction)", C.load_records() == before and len(before) == 3)
 
 
 def many(n):
