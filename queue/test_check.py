@@ -94,6 +94,8 @@ ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['s
    and "job_names 'nosuch'" in err)
 ok("budget's second item is not below cap", "budget's second item 30 GB is not below cap 20 GB" in err)
 ok("at most one executor may have ssh=None (a root-only machine is not an executor)", "at most one executor may have ssh=None (same machine as the hub), now ['loc1', 'loc4']" in err)
+ok("machines other than the hub with neither ssh nor agent=True: reported (a root-only machine runs nothing)",
+   "loc1, loc4 have neither ssh nor agent=True" in err)
 ok("an executor's root cannot be inside the store's data dir", "root of MACHINES['loc1'] is inside the store's data dir" in err
    and "root of MACHINES['loc4']" not in err)
 ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) needs root" in err)
@@ -151,6 +153,8 @@ rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 
 ok("an executor with ssh=None and the store on another machine: the store must also be here", "loc share the hub's machine (ssh is None); store (st) on another machine" in err)
 ok("an executor with a locked env: hub needs root, and transfer when sent over a tunnel",
    "hub (hub) needs root: site-pueue use locked envs" in err and "hub (hub) needs transfer: site-pueue" in err)
+rc, err = machines_err(('roles=("hub", "store"), repo="~/auto/demo",', 'agent=True, roles=("hub", "store"), repo="~/auto/demo",'))
+ok("the hub with agent=True: reported (taskq hub run runs its clock)", rc == 1 and "hub (hub) has agent=True" in err)
 # the file service's public address carries session tokens and files: https, plain http only to this machine
 rc, err = machines_err((TRANSFER, 'transfer=("http://transfer.example.org", "172.18.0.1:18090"),'))
 ok("transfer address over plain http to another host: reported", rc == 1
@@ -212,7 +216,7 @@ rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/st2"
 ok_err("the executor's data dir is a link to the store's data dir: found after resolving links, reported",
        rc == 1 and OVER.format(f"{dd}/st2", f"{dd}/st2") in err, err)
 rc, err = machines_err(('data="/data/others/DEMO_DATA"', f'data="{dd}/loc/data"'),
-                       ('\n}\n', f'\n    "loc": dict(label="L", hostname=r"xl", scheduler="pueue", root="{dd}/loc", workers=[dict(gpu="0")]),\n}}\n'))
+                       ('\n}\n', f'\n    "loc": dict(label="L", hostname=r"xl", agent=True, scheduler="pueue", root="{dd}/loc", workers=[dict(gpu="0")]),\n}}\n'))
 ok_err("another executor on the store's machine (both ssh=None) whose data dir is the store's: reported",
        rc == 1 and "MACHINES['loc']: its " + OVER.format(f"{dd}/loc/data", f"{dd}/loc/data") in err, err)
 

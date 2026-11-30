@@ -239,9 +239,9 @@ def pueue_seen(s, dry=False):
 
 
 def revive_agents(s, dry=False):
-    """Agents that stopped calling (switch AUTO["revive"]): start them again the way taskq site agent start does (real ssh, or
-    here for the hub's own machine), only when that ssh can be opened safely (ssh_master: its master connection is up). Agents
-    that never called (not installed) are left alone. -> (events, {machine: why it still fails})."""
+    """Agents that stopped calling (switch AUTO["revive"]): start them again the way taskq site agent start does (real ssh),
+    only when that ssh can be opened safely (agent_box.no_bootstrap). Agents that never called (not installed) are left alone.
+    -> (events, {machine: why it still fails})."""
     if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
         return [], {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
@@ -250,13 +250,9 @@ def revive_agents(s, dry=False):
     for name, a in (s.get("agents") or {}).items():
         if a is None or a <= AGENT_REVIVE or M.paused(name):
             continue
-        m = M.machine(name)
-        if not m.get("ssh") and name != M.whoami():
-            still[name] = "not started again automatically: it has no ssh; its crontab line on that machine starts it every minute"
-            continue
-        if m.get("ssh_master") and m.get("ssh") and subprocess.run(
-                [os.environ.get("TASKQ_REAL_SSH", "ssh"), "-O", "check", m["ssh"]], capture_output=True, timeout=30).returncode:
-            still[name] = "not started again automatically: its ssh master connection is down"
+        why = agent_box.no_bootstrap(name)
+        if why:
+            still[name] = f"not started again automatically: {why}"
             continue
         if dry:
             events.append(f"{L(name)} agent has not called for {int(a // 60)} minutes: it will be started again over ssh")

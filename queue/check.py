@@ -219,6 +219,13 @@ def check_machines(r):
     locked = [n for n in M.executors() if any(M.is_spec(ev) for ev in (M.MACHINES[n].get("envs") or {}).values())]
     if hub and M.MACHINES[hub].get("ssh") is not None:
         r.bad(g, f"hub ({hub}) has ssh None: the hub is the machine that runs the scheduler")
+    if hub and M.MACHINES[hub].get("agent"):
+        r.bad(g, f"hub ({hub}) has agent=True: taskq hub run runs the hub's own clock and services; agents are for other machines")
+    unreached = [n for n, m in M.MACHINES.items() if n != hub and m.get("ssh") is None and not m.get("agent")
+                 and (m.get("scheduler") or m.get("roles"))]
+    if unreached:
+        r.bad(g, f"{', '.join(unreached)} have neither ssh nor agent=True: nothing runs commands there (a machine without ssh shares "
+                 f"the hub's files, not its processes)")
     if st:
         sm = M.MACHINES[st]
         for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles, the hashes cache and temp files go")):

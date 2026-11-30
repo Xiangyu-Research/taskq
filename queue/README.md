@@ -30,10 +30,10 @@ each part runs, where files live, and how to add things.
   when the hub sees it finished, it fetches the results to the store. Executors do not talk to each other.
 - One machine can hold several roles. A machine with `ssh=None` shares the hub's files: its paths are reached directly and
   transfers copy locally. Where the hub runs a command on a machine (`python3 sites/mtab.py via <machine>` prints it): here when it
-  is this machine; through its agent with `agent=True`; over ssh when it has one; otherwise here, when this machine has `ssh=None`
-  too (the hub's own machine, no agent). A hub in a container names itself as its own entry with `ssh=None`, and the machine
-  around it, when that runs work, as an executor with `ssh=None` and `agent=True`: files shared through the container's mounts,
-  commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
+  is this machine; through its agent with `agent=True`; over ssh when it has one; nowhere else (`taskq check` reports a machine
+  other than the hub with neither). The hub (`taskq hub run`, in a container or as a bare host's service) names itself as its own
+  entry with `ssh=None`, and another machine on the same host that runs work as an executor with `ssh=None` and `agent=True`: files
+  shared (through the container's mounts), commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
   store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
   store and the executor's copy, the only one, would be deleted.
 - Executors run bundles built by the hub (`queue/relay_bundle.py`: the core files executors need go into `scripts/taskq/` inside the
@@ -659,9 +659,9 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   both 0600). Every agent request is signed (timestamp within 5 minutes, nonce never reused); commands, stdin and agent code from
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
   cannot inject commands.
-- Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, or runs here for the hub's own
-  machine; a machine with neither ssh nor the hub's processes, such as the one around a hub container, keeps the agent it has:
-  install refuses there) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
+- Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, so a machine without ssh keeps
+  the agent it has: install refuses there; for a machine with `ssh_master` it refuses while that persistent connection is down,
+  since opening another would sign in again) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
   runs) and starts it. Then set `agent=True` for that machine in the machine table. The agent updates itself: when the
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Watch: `taskq site agent status` (last call, host, python, version); the health check reports `agent:<machine>` when an agent
@@ -675,14 +675,14 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
   with `taskq site setup`.
-- A hub without an agent (its own entry, as a hub in a container): `taskq hub run` (`monitor/hubrun.py`) runs its clock instead,
-  in the foreground, as the container's main process (`deploy/hub/`). Once a minute it runs `taskq site setup` when needed (the
+- The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock, in the foreground, as the main process of its
+  container (`deploy/hub/`) or of a service on a bare host. Once a minute it runs `taskq site setup` when needed (the
   first step, after one that failed, the pueue daemon gone), steps the clock (`@reboot` once per start of its pueue daemon, since
   that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check). When `taskq self update`
   brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
-  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. It refuses
-  a hub with `agent=True`, whose agent runs the clock.
+  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. `taskq check`
+  reports a hub with `agent=True`.
 
 #### Hub API: the web console and other machines
 

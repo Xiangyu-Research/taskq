@@ -181,7 +181,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pueue-status` | each pueue machine's queue (read-only) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
-| `taskq hub run` | on a hub without an agent (the main process of its container, deploy/hub/): keep its pueue daemon, clock and file server running, in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
+| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its pueue daemon, clock and file server running, in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq db migrate` | create the database or run pending migrations (hub only) |
 | `taskq db path` | where it is |
 | `taskq db version` | on-disk and code schema version |

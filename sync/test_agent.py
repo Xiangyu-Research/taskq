@@ -313,6 +313,18 @@ def main():
     r = x(HOST, "echo back")
     ok("start brings it back", r.stdout == "back\n", repr(r))
 
+    # start and install over the real ssh for an ssh_master machine: refused while its persistent connection is down
+    calls, down = os.path.join(T, "ssh_calls"), os.path.join(T, "ssh_master_down")
+    with open(down, "w") as f:
+        f.write(f'#!/bin/bash\necho "$*" >> {calls}\n[[ $1 != -O ]]\n')
+    os.chmod(down, 0o755)
+    r = [subprocess.run([sys.executable, os.path.join(HERE, "agent_box.py"), *a, "site-slurm"], capture_output=True, text=True,
+                        env=dict(ENV, TASKQ_REAL_SSH=down), timeout=60) for a in (["start"], ["install", "--no-cron"])]
+    seen = open(calls).read().splitlines() if os.path.exists(calls) else []
+    ok("start and install with the ssh_master connection down: refused, no ssh opened (only -O check), no mailbox made",
+       all(x.returncode == 2 and "persistent ssh connection" in x.stderr for x in r) and seen == ["-O check fake-slurm-login"] * 2
+       and not os.path.exists(os.path.join(SRV, "agent", "site-slurm")), ([(x.returncode, x.stderr) for x in r], seen))
+
     # machines without agent=True still go through the real ssh
     r = x("fake-slurm-login", "echo via-ssh")
     ok("a machine without agent=True uses the real ssh", r.stdout == "via-ssh\n" and os.path.exists(os.path.join(HOME, "used_ssh")), repr(r))
@@ -320,15 +332,16 @@ def main():
     # relay_remote.site_argv: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import relay_remote as RM
-    RM.M.MACHINES["hub"]["agent"] = True
+    RM.M.MACHINES["boxy"] = dict(RM.M.MACHINES["site-pueue"], hostname=r"(?!)", ssh=None, agent=True)
     was = os.environ.get("TASKQ_MACHINE")
     os.environ["TASKQ_MACHINE"] = "site-pueue"
-    away = RM.site_argv("hub", "true")
-    os.environ["TASKQ_MACHINE"] = "hub"
-    here = RM.site_argv("hub", "true")
+    away = RM.site_argv("boxy", "true")
+    os.environ["TASKQ_MACHINE"] = "boxy"
+    here = RM.site_argv("boxy", "true")
     os.environ.pop("TASKQ_MACHINE") if was is None else os.environ.update(TASKQ_MACHINE=was)
+    del RM.M.MACHINES["boxy"]
     ok("site_argv: ssh=None with agent=True -> xssh --machine from elsewhere, runs here on itself",
-       away[:3] == [RM.C.XSSH, "--machine", "hub"] and here[0] == "env" and here[-1] == "cd ~ && true", (away, here))
+       away[:3] == [RM.C.XSSH, "--machine", "boxy"] and here[0] == "env" and here[-1] == "cd ~ && true", (away, here))
 
     # store operations run from the hub machine's bundle (TASKQ_ROOT set) use the same file server dir as the hub's commands
     probe = "import sys; sys.path.insert(0, sys.argv[1]); import tunnel; print(tunnel.srv_dir(), tunnel.lock_path())"

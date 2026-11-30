@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""taskq hub run: keep the hub's own services running, in the foreground. The main process of the hub's container (deploy/hub/):
-on a hub that no agent runs, nothing else runs its clock.
+"""taskq hub run: keep the hub's own services running, in the foreground. The main process of the hub's container (deploy/hub/)
+or of a service on a bare host: nothing else runs the hub's clock.
 
     taskq hub run            run until SIGTERM or SIGINT
     taskq hub run --check    exit 0 when a hub run is up here and its last step is recent (the container's health check)
@@ -16,8 +16,8 @@ Once a minute, one step:
           the daemon and the file server keep running
 and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
 Stop (SIGTERM, SIGINT): pueue shutdown (the boot step of the next start puts back what it interrupted), the file server stopped
-by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, an agent runs
-its clock (agent in the machine table), or the project it runs with is not the hub's repo in the machine table.
+by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
+it runs with is not the hub's repo in the machine table.
 """
 import argparse
 import fcntl
@@ -204,10 +204,6 @@ def run():
     if me is None or me != hub:
         print(f"taskq hub run: runs on the hub ({hub}); this is {me}", file=sys.stderr)
         return P.EXIT["no_queue"]
-    if M.machine(me).get("agent"):
-        print(f"taskq hub run: {me}'s agent runs its clock (agent in the machine table); hub run is for a hub without one",
-              file=sys.stderr)
-        return 1
     repo = M.machine(me).get("repo")
     if repo and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
         print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "

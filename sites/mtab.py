@@ -127,10 +127,9 @@ class Unreachable(LookupError):
 
 
 def via(name):
-    """How this machine runs a command on machine name: ("here", None) when name is this machine, or when both share the hub's
-    machine (ssh None) and name has no agent; ("agent", name) through its resident agent (agent=True, sync/agent_box.py), such
-    as a machine that shares the hub's files but not its processes (the hub in a container); ("ssh", host) over ssh. No way
-    there raises Unreachable."""
+    """How this machine runs a command on machine name: ("here", None) when name is this machine; ("agent", name) through its
+    resident agent (agent=True, sync/agent_box.py), as for a machine without ssh, which shares the hub's files but not its
+    processes; ("ssh", host) over ssh. No way there raises Unreachable."""
     m = MACHINES[name]
     me = whoami()
     if name == me:
@@ -139,9 +138,7 @@ def via(name):
         return "agent", name
     if m.get("ssh"):
         return "ssh", m["ssh"]
-    if me is not None and MACHINES[me].get("ssh") is None:
-        return "here", None
-    raise Unreachable(f"{name} is on the hub's machine without an agent and this is {me or 'a machine not in the table'}: no way to run commands there from here")
+    raise Unreachable(f"{name} has neither ssh nor an agent: nothing runs commands there from {me or 'a machine not in the table'}")
 
 
 # ---------------- workers ----------------

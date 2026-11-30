@@ -210,13 +210,12 @@ qs_call = next(c[1] for c in calls if c[0] == "sh" and c[1][0] != "git")
 ok("gather(remote=False): only probe local machines with a pueue group (hub), qs asks only it (no other machines); the local store is still collected",
    [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and qs_call[1:] == ["--json", "hub"]
    and set(g["pueue"]) == {"hub"} and set(g["taskq"]) == {"hub"} and g["src"] == {"hub": COLLECTED})
-H.M.MACHINES["loc"] = dict(label="loc", hostname=r"\A\Z", ssh=None, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
+H.M.MACHINES["loc"] = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
 calls.clear()
 g = H.gather(remote=False)
 qs_call = next(c[1] for c in calls if c[0] == "sh" and c[1][0] != "git")
-ok("gather(remote=False): a local pueue executor (ssh=None) is probed too; qs asks the hub and it",
-   sorted(c[1] for c in calls if c[0] == "run_on") == ["hub", "loc"] and sorted(qs_call[2:]) == ["hub", "loc"]
-   and set(g["ok"]) == set(g["pueue"]) == {"hub", "loc"})
+ok("gather(remote=False): a pueue executor on the hub's machine (ssh=None) is not probed: its agent is reached over the network",
+   [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and qs_call[1:] == ["--json", "hub"] and set(g["pueue"]) == {"hub"})
 del H.M.MACHINES["loc"]
 H.sh, H.run_on, H.RM.store_op = saved[:3]
 
@@ -676,8 +675,8 @@ ok(f"policy.py with a syntax error: health still starts, exits non-zero and push
    rc5 != 0 and len(p5) == 1 and "policy.py" in p5[0] and "SyntaxError" in p5[0] and "/t0?" in p5[0])
 
 # ---------------- pueued gone: automatic recovery ----------------
-LOC = dict(label="loc", hostname=r"\A\Z", ssh=None, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
-H.M.MACHINES["loc"] = LOC  # a local pueue executor (ssh=None)
+LOC = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
+H.M.MACHINES["loc"] = LOC  # a pueue executor on the hub's machine (ssh=None, through its agent)
 _seen_s = snap(pueue={"loc": {"groups": {"cpu": "Running", H.proto.IO_GROUP: "Paused", "wait": "Running"}, "tasks": []},
                       PH: {"error": "Error: connection refused"}})
 _sp = os.path.join(H.HDIR, H.proto.PUEUE_SEEN)
@@ -751,8 +750,10 @@ def _fab_start(name):
     return _fab_state["rc"]
 
 
-_fab.start, _fab.ages = _fab_start, lambda: dict(_fab_state["ages"])
 _real_ab = sys.modules.get("agent_box")
+sys.path.insert(0, os.path.join(H.CORE, "sync"))
+import agent_box as _ab  # noqa: E402
+_fab.start, _fab.ages, _fab.no_bootstrap = _fab_start, lambda: dict(_fab_state["ages"]), _ab.no_bootstrap
 sys.modules["agent_box"] = _fab
 _fake_ssh = os.path.join(fixture.tmpdir(), "ssh")
 with open(_fake_ssh, "w") as f:
@@ -773,7 +774,7 @@ try:
     ok("revive_agents: a silent agent is started again and logged (health/revive); a recent one and one never installed are left alone; "
        "ssh_master with its master down is not touched and says why",
        _fab_state["started"] == [PH] and len(ev) == 1 and "started again automatically" in ev[0]
-       and _ev_added[-1][2] == dict(kind="revive", site=PH) and "master connection is down" in still.get("site-slurm", ""))
+       and _ev_added[-1][2] == dict(kind="revive", site=PH) and "persistent ssh connection" in still.get("site-slurm", ""))
     open(_fake_ssh + ".up", "w").close()
     _fab_state.update(started=[], ages={}, rc=1)
     ev, still = H.revive_agents(dict(agents={"site-slurm": 3600.0}))

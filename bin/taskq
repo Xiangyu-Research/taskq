@@ -411,7 +411,7 @@ TREE = {
     "hub": Group("the hub: its API (documents to read; fields are add-only) and its own services", {
         "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
                    py("hubapi", prog="taskq hub get"), own_help=True),
-        "run": Cmd("on a hub without an agent (its container's main process): keep its pueue daemon, clock and file server running, in "
+        "run": Cmd("on the hub (its container's or service's main process): keep its pueue daemon, clock and file server running, in "
                    "the foreground until stopped (--check: whether one is up here)", py("hubrun", prog="taskq hub run"), own_help=True),
     }, hidden=True),
     "internal": Group("steps the scheduler queues itself", {

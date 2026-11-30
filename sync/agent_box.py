@@ -498,23 +498,32 @@ sys.exit(1 if r2 else 0)
 
 
 class NoBootstrap(Exception):
-    """That machine has no ssh and is reached only through its agent: its agent cannot be put there or started from here."""
+    """The real ssh cannot put that machine's agent there or start it now (no_bootstrap says why)."""
+
+
+def no_bootstrap(name):
+    """Why the real ssh cannot put that machine's agent there or start it now, None when it can: the machine has no ssh (it shares
+    the hub's files but not its processes), or has ssh_master and that persistent connection is down (opening another would
+    sign in again, and repeated sign-ins can lock the account)."""
+    ent = tunnel().machines().machine(name)
+    if not ent.get("ssh"):
+        return (f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started from here; "
+                f"on {name} its crontab line starts it every minute (agent.py ensure {name})")
+    if ent.get("ssh_master") and subprocess.run([os.environ.get("TASKQ_REAL_SSH", "ssh"), "-O", "check", ent["ssh"]],
+                                                capture_output=True, timeout=30).returncode:
+        return (f"its persistent ssh connection ({ent['ssh']}) is down, and opening another would sign in again (repeated sign-ins "
+                f"can lock the account): open it on this machine first, then try again")
+    return None
 
 
 def on(name, script, inp, timeout=120):
-    """Run a bash line on that machine to put its agent there or start it (bootstrap only): over the real ssh; here when it is
-    this machine, or shares the hub's machine and has no agent yet. A machine without ssh reached only through its agent (one
-    that shares the hub's files but not its processes) → NoBootstrap."""
-    M = tunnel().machines()
-    ent, me = M.machine(name), M.whoami()
-    if ent.get("ssh"):
-        ssh = os.environ.get("TASKQ_REAL_SSH", "ssh")
-        cmd = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", ent["ssh"], f"bash -c {shlex.quote(script)}"]
-    elif name == me or (not ent.get("agent") and me is not None and M.MACHINES[me].get("ssh") is None):
-        cmd = ["bash", "-c", script]
-    else:
-        raise NoBootstrap(f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started "
-                          f"from here; on {name} its crontab line starts it every minute (agent.py ensure {name})")
+    """Run a bash line on that machine over the real ssh to put its agent there or start it (bootstrap only); NoBootstrap when
+    no_bootstrap says it cannot."""
+    why = no_bootstrap(name)
+    if why:
+        raise NoBootstrap(why)
+    cmd = [os.environ.get("TASKQ_REAL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+           tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
@@ -524,17 +533,17 @@ def install(name, cron=True):
     if name not in M.MACHINES:
         print(f"{name}: not in the machine table", file=sys.stderr)
         return 2
-    ent = M.machine(name)
     me = M.machine(M.whoami() or "")
     if not me.get("transfer"):
         print("run on the hub (the machine with the file server, transfer in the machine table)", file=sys.stderr)
         return 2
+    why = no_bootstrap(name)
+    if why:
+        print(f"{name}: {why}", file=sys.stderr)
+        return 2
     d, _ = server()
     key = make_key(d, name)
-    url, bind = me["transfer"]
-    if not ent.get("ssh"):  # the hub's own machine: straight to the server, not around through the public address
-        url = "http://" + bind
-    url = os.environ.get("TASKQ_AGENT_URL", url)
+    url = os.environ.get("TASKQ_AGENT_URL", me["transfer"][0])
     t0 = time.time()
     script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
     try:
@@ -557,8 +566,6 @@ def install(name, cron=True):
 
 
 def start(name):
-    T = tunnel()
-    M = T.machines()
     try:
         r = on(name, f"exec \"$(command -v python3)\" ~/.local/share/taskq/agent.py ensure {shlex.quote(name)}", "")
     except NoBootstrap as e:
