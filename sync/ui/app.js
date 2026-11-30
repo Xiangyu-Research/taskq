@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v1/", SPEAKS = 1, EVERY = 60000, PAGE = 200;
+  const API = "api/v2/", SPEAKS = 2, EVERY = 60000, PAGE = 200;
   const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", waiting: "idle", not_sent: "idle",
     not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
   const $ = id => document.getElementById(id);

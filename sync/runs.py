@@ -8,7 +8,7 @@ written once it ends), stop (when a stop was asked and which signal went last), 
 
 The file service starts `runs.py _wrap <dir>` in a session of its own; the wrapper starts taskq --project <dir> <argv> in a
 process group of its own, waits for it, writes rc (tmp file and rename) and, for a command of scope operate or admin that does
-not record itself (proto.API_ACTIONS do), one proto.EV_OP event. So a run goes on and ends with its exit code even when the
+not record itself (proto.OP_SELF), one proto.EV_OP event. So a run goes on and ends with its exit code even when the
 file service restarts meanwhile; a run without rc whose wrapper is gone is lost. A stop signals the command's process group
 only. tick() (from the file service's loop) carries stops on, stops follow-style runs their device no longer reads, and
 removes runs proto.RUN_KEEP after they ended and checkouts of commits beyond the proto.RUN_TREES most recently used.
@@ -58,6 +58,16 @@ def read_json(p):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def live_project(live=None):
+    """The hub's live project as its health round records it (live: that file, default proto.LIVE) -> (its dir, its origin);
+    raises Refused (failed) when there is none."""
+    o = read_json(live or os.path.expanduser(P.LIVE))
+    repo = o.get("repo") if isinstance(o, dict) else None
+    if not repo or not os.path.isfile(os.path.join(repo, project.NAME)):
+        raise Refused("failed", "the hub has no live project yet (its health check records it)")
+    return repo, o.get("origin")
 
 
 def write_json(p, o):
@@ -125,7 +135,7 @@ class Runs:
         self.root = os.path.join(d, P.RUN_DIR)
         self.trees = os.path.join(d, P.RUN_TREES_DIR)
         self.log = log or (lambda msg: None)
-        self.live_file = live or os.path.expanduser(P.LIVE)
+        self.live_file = live
         self.lock = threading.RLock()
         self.tree_lock = threading.Lock()
         self.kids = {}  # id -> Popen of the wrapper this file service started (reaped here)
@@ -181,11 +191,7 @@ class Runs:
 
     # ---- the hub's project ----
     def live(self):
-        o = read_json(self.live_file)
-        repo = o.get("repo") if isinstance(o, dict) else None
-        if not repo or not os.path.isfile(os.path.join(repo, project.NAME)):
-            raise Refused("failed", "the hub has no live project yet (its health check records it)")
-        return repo, o.get("origin")
+        return live_project(self.live_file)
 
     def git(self, cwd, *args, timeout=30):
         env = {k: v for k, v in os.environ.items() if k not in project.REBASE and not k.startswith("GIT_")}
@@ -505,7 +511,7 @@ def wrap(rd):
         rc = p.wait()
         rc = 128 - rc if rc < 0 else rc
     write_json(os.path.join(rd, "rc"), dict(rc=rc, ended=time.time()))
-    if meta["scope"] != "read" and meta["words"] not in P.API_ACTIONS:
+    if meta["scope"] != "read" and meta["words"] not in P.OP_SELF:
         record(meta, rc)
     return 0
 

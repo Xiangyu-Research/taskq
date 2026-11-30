@@ -197,7 +197,7 @@ ORPHAN_KEEP = 24 * 3600      # an orphan blob on the store is removed once its l
 ORPHAN_GC_TIMEOUT = 1500     # the orphan sweep walks the store's whole data and blob dirs (cold metadata: 10+ minutes); under a health round's 30 minutes
 MISSING_TIMEOUT = (600, 0.05)  # site_ops missing before staging: seconds, plus this many per file (one stat each, slow on cold metadata)
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this round when its storage hangs this long
-LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each health round writes it; read-only commands run elsewhere read that project (bin/taskq)
+LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each health round writes it; the file service makes documents and runs commands there (sync/runs.py)
 NIGHT = (22, 8)              # 22:00-08:00 (hub time): only urgent problems are pushed
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
 TICK_SLOW = 25 * 60          # a health check round longer than this is reported (the hub's clock starts one every 30 minutes)
@@ -278,7 +278,8 @@ EXIT = dict(
     stage_later=75,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
     old_bundle=66,
-    # taskq hub get and hub do (monitor/hubapi.py, hubact.py): API_ERRORS bad_request and not_allowed, not_found, forbidden
+    # taskq hub get (monitor/hubapi.py), and a command the hub refused for a signed-in machine (sync/hubclient.py): API_ERRORS
+    # bad_request and not_allowed, not_found, forbidden
     api_bad=2, api_none=4, api_forbidden=3,
     # common.run: timeout, failed to start
     timeout=124,
@@ -542,7 +543,7 @@ ENV["TASKQ_ADMITTED"] = ("run", "1 = the consumer checked the GPU before claimin
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_LOGIN"] = ("run", "this machine's login to a hub instead of LOGIN (sync/hubclient.py)")
-ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in what it changes (EV_OP events, switches); taskq hub do sets it to the API caller; default <user>@<host>")
+ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in what it changes (EV_OP events, switches); a run on the hub sets it to the device; default <user>@<host>")
 ENV["TASKQ_RUN"] = ("run", "the run (RUN_ID) a command runs in on the hub for a signed-in machine (sync/runs.py sets it): recorded in its EV_OP events; a command in a run never goes to a hub itself")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan / tick -n): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
@@ -750,12 +751,13 @@ EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one round (queue/intents.py) was made or changed state
 EV_DEVICE = "device"  # event kind: a device key was made, replaced or revoked (taskq device; key: the device)
-# event kind: a command of API_ACTIONS changed the hub queue, typed on the hub or asked over the hub API; one event per key given
-# (none: one without a key), not for a dry run. Also one, without a key, for each run (RUN_ID) of another command of scope
+# event kind: a command of OP_SELF changed the hub queue, typed on the hub or run for a signed-in machine; one event per key
+# given (none: one without a key), not for a dry run. Also one, without a key, for each run (RUN_ID) of another command of scope
 # operate or admin (API_COMMANDS) once it has ended. data: OP_DATA
 EV_OP = "op"
-# by: who (TASKQ_BY, else <user>@<host>); cmd: the action, or a run's command words; args: the command's arguments; rc: its exit
-# code; run: the run it ran in (TASKQ_RUN; absent: typed on the hub, or run by taskq hub do)
+OP_SELF = ("nice", "stop", "resume", "retry")  # commands that record their own EV_OP events (queue/taskq.py OPS)
+# by: who (TASKQ_BY, else <user>@<host>); cmd: the command words; args: the command's arguments; rc: its exit code; run: the run
+# it ran in (TASKQ_RUN; absent: typed on the hub)
 OP_DATA = ("by", "cmd", "args", "rc", "run")
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
@@ -785,13 +787,10 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # The hub answers reads with documents: named, versioned JSON objects of hub state. One command makes them (taskq hub get,
 # monitor/hubapi.py); the file service passes them on over HTTP to callers it knows (sync/web.py); the console page (sync/ui/)
 # is one such reader. A document depends only on its name and parameters, never on who asks, and is read from what the hub
-# has on disk (as of the last health round); making one connects to no machine.
-# It takes changes as actions: each one is a taskq command run on the hub for the caller (taskq hub do, monitor/hubact.py), its
-# answer what that command printed and its exit code, recorded with who asked (EV_OP). Callers whose scope covers it only.
-API_VERSION = 1               # in the path and in every document; fields are add-only, bump only when one changes or goes
-# under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document;
-# POST <mount><API_PATH><action> with a JSON object of its parameters as the body (application/json) -> API_DONE
-API_PATH = "api/v1/"
+# has on disk (as of the last health round); making one connects to no machine. Changes go through runs (below).
+API_VERSION = 2               # in the path and in every document; fields are add-only, bump only when one changes or goes
+# under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document
+API_PATH = f"api/v{API_VERSION}/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
 API_TIMEOUT = 60              # seconds one document may take (it is not made then)
 API_WAIT = 10                 # seconds a request waits for a new answer when the document kept may stand in (sync/web.py Documents)
@@ -799,14 +798,14 @@ API_STALE = 900               # the oldest a document kept may be to stand in; A
 API_BUILDS = 4                # documents made at once; further requests wait
 API_KEPT = 64                 # answers kept; past that, the oldest one that is not fresh makes way
 API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
-API_NAME = r"[a-z][a-z0-9_]*"  # a document's, an action's or a parameter's name
+API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
 API_HELLO = ("api", "caller")  # api: API_VERSION; caller: API_CALLER
 API_CALLER = ("kind", "name", "scope")  # kind: a key of API_CALLERS; scope: a key of API_SCOPES, what the caller may do
 API_CALLERS = dict(person="someone the front proxy signed in (the UI_PREFIX mount); name: who, as the proxy names them",
                    device="a machine holding a device key (the DEVICE_PREFIX mount); name: the device's name (taskq device)")
 # what a caller may do; each covers the ones before it. A person reads; a device has the scope its key was made with
 API_SCOPES = dict(read="read the documents, run the commands of scope read (API_COMMANDS)",
-                  operate="also run the actions (API_ACTIONS) and the commands of scope operate: those that change the hub queue",
+                  operate="also run the commands of scope operate: those that change the hub queue",
                   admin="also run the commands of scope admin: those that run the hub itself")
 
 
@@ -816,19 +815,19 @@ def covers(scope, need):
     return scope in order and need in order and order.index(scope) >= order.index(need)
 
 
-# A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get and taskq hub do print the same object
-# and exit with EXIT api_bad (bad_request, not_allowed), api_forbidden (forbidden) or api_none (not_found); unauthorized,
-# failed, busy and timeout come from the file service only. Never 502 or 504: Cloudflare in front of the hub puts its own page,
+# A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
+# EXIT api_bad (bad_request) or api_none (not_found); unauthorized, forbidden, not_allowed, failed, busy and timeout come from
+# the file service only. Never 502 or 504: Cloudflare in front of the hub puts its own page,
 # unsigned, in place of those
 API_ERROR = ("version", "error")
 API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request
                   unauthorized=401,  # DEVICE_PREFIX: no device credentials, or ones that do not hold (unsigned; WWW-Authenticate: DEVICE_AUTH)
-                  forbidden=403,    # the caller's scope does not cover the action
-                  not_found=404,    # no such document or action, or nothing under that parameter
-                  not_allowed=405,  # a method the path does not take: a document is read (GET, HEAD), an action is run (POST)
-                  failed=500,       # the document could not be made, or the action not run
-                  busy=503,         # an action not started: the one before it was still running after API_DO_WAIT (nothing ran)
-                  timeout=503)      # not made within API_TIMEOUT, not done within API_DO_TIMEOUT (the action may have run)
+                  forbidden=403,    # the caller's scope does not cover the command (runs)
+                  not_found=404,    # no such document, command or run, or nothing under that parameter
+                  not_allowed=405,  # a method the path does not take: a document is read (GET, HEAD), a run is started or stopped (POST)
+                  failed=500,       # the document could not be made, or the command not started
+                  busy=503,         # a run not started: RUN_MOST were running (nothing ran)
+                  timeout=503)      # not made within API_TIMEOUT
 # document -> (parameters it needs, parameters it takes, what it is). In every document: times are whole seconds since the
 # epoch (null: none); a task's word is a key of TASK_WORDS; a machine is its name in the machine table
 API_DOCS = dict(
@@ -836,38 +835,11 @@ API_DOCS = dict(
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq why prints; API_TASK_PAGE)"),
-    ops=((), ("since",), "who changed what: the actions run on the hub queue since then (whole seconds since the epoch; default "
-                         "API_OPS_BACK ago), newest first, at most API_OPS_MOST (API_OPS)"),
+    ops=((), ("since",), "who changed what: the commands that changed the hub queue since then (whole seconds since the epoch; "
+                         "default API_OPS_BACK ago), newest first, at most API_OPS_MOST (API_OPS)"),
 )
-API_INDEX = ("version", "documents", "actions")  # documents: [API_DOC]; actions: [API_ACTION]
+API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
-API_ACTION = ("name", "needs", "takes", "scope", "text")
-# action -> (parameters it needs, parameters it takes, the scope it needs, what it does). The command run is taskq <action>,
-# its arguments made from the parameters (API_ARGS); what it changes is recorded as EV_OP with the caller as by. Never kept
-# or repeated: a request whose answer was lost may have been done (the document ops lists what ran)
-API_ACTIONS = dict(
-    nice=(("keys", "nice"), ("dry_run",), "operate", "change tasks' nice; a task sent to an executor changes there too (taskq nice)"),
-    stop=(("keys",), ("why",), "operate", "stop tasks: not claimed again, a running one stops (taskq stop)"),
-    resume=(("keys",), (), "operate", "undo taskq stop (taskq resume)"),
-    retry=((), ("keys", "exp", "all_failed", "site"), "operate", "run failed or skipped tasks again now (taskq retry)"),
-)
-# an action's parameter -> (JSON type: text, int, bool or [text]; its option in taskq <action>, then aliases (none: the
-# command's positional arguments, after --); what it is). A bool is the bare option when true; text has no line breaks
-API_ARGS = dict(
-    keys=("[text]", (), "task keys"),
-    nice=("int", ("--nice",), "the nice to set"),
-    dry_run=("bool", ("-n", "--dry-run"), "only show what would change"),
-    why=("text", ("--why",), "why, kept with the stop"),
-    exp=("text", ("--exp",), "every task of this experiment"),
-    all_failed=("bool", ("--all-failed",), "every task with failures, a failure tail or a failure skip"),
-    site=("text", ("--site", "--worker"), "only that executor's skips and claim"),
-)
-API_BODY = 65536              # most bytes in an action's body
-# actions run one at a time: the file service waits at most API_DO_WAIT for the one before, then API_DO_TIMEOUT for this one,
-# together within the 100 s Cloudflare waits for a reply (taskq hub do stops taskq <action> at API_DO_TIMEOUT)
-API_DO_WAIT = 20
-API_DO_TIMEOUT = 60           # seconds one action may take (it may reach executors)
-API_DONE = ("version", "action", "rc", "out", "err")  # rc: the exit code of taskq <action> on the hub; out, err: the lines it printed there
 # Runs: a command typed on a signed-in machine, run by the hub (sync/runs.py there, sync/hubclient.py on the machine). Under
 # DEVICE_PREFIX + API_PATH, for devices only, every answer signed (DEVICE_SIG), refusals API_ERROR:
 #   POST runs                 start one; the body is RUN_START (JSON, at most RUN_BODY bytes) -> API_RUN at once. Refused:
@@ -885,7 +857,7 @@ API_DONE = ("version", "action", "rc", "out", "err")  # rc: the exit code of tas
 # for a command of scope operate or admin (bad_request); a read-only one runs in the live project instead, and its project
 # says so (pushed false). A run's record is kept RUN_KEEP after it ends; a follow-style one is stopped once its device has not
 # read it for RUN_IDLE
-API_RUNS = "runs"  # never a document's or an action's name
+API_RUNS = "runs"  # never a document's name
 RUN_ID = r"[0-9a-f]{16}"
 # argv: [text] the command words, then their arguments (no global options); stdin: text or null; files: {"<i>": RUN_FILE}, the
 # content of the file argv[i] names, i the value of a file option (every one needs it); project: {origin, commit} (RUN_PROJECT)
@@ -944,7 +916,6 @@ API_COMMANDS = {
     **{w: _cmd("admin", "live") for w in ("queue", "tick", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
                                           "db migrate", "db path", "db version", "device add", "device list", "device rm", "self migrate",
                                           "internal stage", "internal fetch", "internal archive")},
-    "hub do": _cmd("admin", "live", stdin="always"),
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
@@ -990,7 +961,9 @@ def command_files(argv, n, opts):
 
 
 def command_scope(c, rest):
-    """The scope a command line needs: its API_COMMAND's, or more for an option of raises."""
+    """The scope a command line needs: its API_COMMAND's, or more for an option of raises; read for its help."""
+    if _given(rest, ("-h", "--help")):
+        return "read"
     need = [c["scope"], *(c["raises"][o] for o in _given(rest, c["raises"]))]
     return max(need, key=list(API_SCOPES).index)
 
@@ -1042,10 +1015,10 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # --json (its own times are text); page: the text taskq why prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
 API_OPS = ("version", "now", "since", "ops")  # ops: [API_OP]
-# one action, or one run of scope operate or admin, on the hub (its EV_OP events): t: when; by, action, args, rc, run: OP_DATA
-# (action: its cmd; run: null when not run in one); keys: the tasks it named (none for retry --exp, --all-failed or worker, and
-# for runs of other commands); text: the line taskq events shows
-API_OP = ("t", "by", "action", "args", "rc", "keys", "text", "run")
+# one command that changed the hub queue (its EV_OP events): t: when; by, cmd, args, rc, run: OP_DATA (run: null when not run in
+# one); keys: the tasks it named (none for retry --exp, --all-failed or worker, and for runs of other commands); text: the line
+# taskq events shows
+API_OP = ("t", "by", "cmd", "args", "rc", "keys", "text", "run")
 API_OPS_BACK = 7 * 86400
 API_OPS_MOST = 500
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents

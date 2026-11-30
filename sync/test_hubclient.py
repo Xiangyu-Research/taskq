@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for sync/hubclient.py and its routing in bin/taskq: a machine signed in to a hub (taskq login, logout) asks the hub's
-file service (the real one, on 127.0.0.1, making documents with taskq hub get in the fixture project) and prints what the hub
-prints; the four typed actions a key of scope operate has the hub run (as runs: sync/test_runs.py), and who did what; when it
-does not ask; what it says when the answer cannot be used (stand-in servers). Run on the hub."""
+"""Tests for sync/hubclient.py and its routing in bin/taskq: a machine signed in to a hub (taskq login, logout) has the hub's
+file service (the real one, on 127.0.0.1, in the fixture project) run its commands (runs: sync/test_runs.py) and prints what
+the hub prints; what a key of scope operate changes, and who did what; when it does not ask; what it says when the answer
+cannot be used (stand-in servers). Run on the hub."""
 import atexit
 import email.utils
 import getpass
@@ -135,13 +135,14 @@ ok("taskq why <key>: the hub's page", there.returncode == here.returncode == 0 a
 here, there = on_hub("why", key, "--json"), dev("why", key, "--json")
 ok("taskq why <key> --json: the same object", there.returncode == 0 and json.loads(there.stdout.split(P.JSON_MARK, 1)[-1])["why"]
    == json.loads(here.stdout.split(P.JSON_MARK, 1)[-1])["why"] and there.stdout.startswith(P.JSON_MARK), (here.stdout[:500], there.stdout[:500]))
-r = dev("why", "no/such/key")
-ok("taskq why for a key the hub does not know: said, exit gone", r.returncode == P.EXIT["gone"] and "neither in the hub queue nor in the experiment table" in r.stderr, r.stderr)
+here, there = on_hub("why", "no/such/key"), dev("why", "no/such/key")
+ok("taskq why for a key the hub does not know: what the hub says, its exit code", there.returncode == here.returncode != 0
+   and there.stderr == here.stderr and there.stdout == here.stdout, (here.returncode, here.stderr, there.returncode, there.stderr))
 r = dev("hub", "get", "index")
 o = json.loads(r.stdout)
 ok("taskq hub get: the hub's document as it sent it, on one line", r.returncode == 0 and tuple(o) == P.API_INDEX and r.stdout.count("\n") == 1
    and [d["name"] for d in o["documents"]] == list(P.API_DOCS), r.stdout[:500])
-ok("taskq hub get with parameters, the hub's refusals with its exit codes, and the client's own for a command line it cannot send",
+ok("taskq hub get with parameters, and the hub's refusals with its exit codes",
    [(x.returncode, json.loads(x.stdout)["error"]["kind"]) for x in (dev("hub", "get", "nosuch"), dev("hub", "get", "task"), dev("hub", "get", "task", "key"),
                                                                      dev("hub", "get", "task", "key=a", "key=b"), dev("hub", "get", "Bad!"))]
    == [(P.EXIT["api_none"], "not_found"), (P.EXIT["api_bad"], "bad_request")] + [(P.EXIT["api_bad"], "bad_request")] * 2 + [(P.EXIT["api_none"], "not_found")]
@@ -151,15 +152,17 @@ ok("taskq hub get without a document: the usage on stderr, exit bad_request, as 
    and there.stdout == "" and there.stderr.startswith("usage: taskq hub get <document>"), (here.stderr, there.stderr))
 with open(os.path.join(T, "broken"), "w") as f:
     f.write("{}")
-r = [dev(*a, TASKQ_LOGIN=os.path.join(T, "broken")) for a in (["why", "--help"], ["problems", "-h"], ["hub", "get", "--help"], ["status", "--help"])]
-ok("help for these commands with no project here: what this machine can ask the hub (it needs neither an answer nor a good login)",
-   [x.returncode for x in r] == [0] * 4 and r[0].stdout.startswith("usage: taskq why") and r[1].stdout.startswith("usage: taskq problems")
-   and "documents:" in r[2].stdout and all(f"  {n} " in r[2].stdout for n in P.API_DOCS) and "On a machine signed in to a hub" in r[3].stdout,
-   [(x.stdout[:200], x.stderr) for x in r])
+r = [dev(*a) for a in (["why", "--help"], ["problems", "-h"], ["hub", "get", "--help"])]
+ok("help for a command with no project here: the hub's, as it prints it there",
+   [x.returncode for x in r] == [0] * 3 and r[0].stdout.startswith("usage: taskq why") and r[1].stdout.startswith("usage: taskq problems")
+   and "documents:" in r[2].stdout and all(f"  {n} " in r[2].stdout for n in P.API_DOCS), [(x.stdout[:200], x.stderr) for x in r])
+r = dev("status", "--help", TASKQ_LOGIN=os.path.join(T, "broken"))
+ok("help bin/taskq holds itself: this machine's own (it needs neither the hub nor a good login)",
+   r.returncode == 0 and "On a machine signed in to a hub" in r.stdout, (r.stdout[:200], r.stderr))
 
 # ---------------- when it does not ask ----------------
 r = [(on_hub(*a), dev(*a)) for a in (["problems", "--all"], ["problems", "--json"], ["events", "-n", "3"])]
-ok("forms the documents do not hold: run by the hub (sync/test_runs.py), the same output and exit code",
+ok("other forms: run by the hub too, the same output and exit code",
    all(x.returncode == y.returncode == 0 and x.stdout == y.stdout for x, y in r), [(x.stdout[:200], y.stdout[:200], y.stderr) for x, y in r])
 r = [dev("--here", "status"), dev("status", TASKQ_ROOT=away)]
 ok("--here, or inside a task on its executor's queue (TASKQ_ROOT): this machine's own",
@@ -174,10 +177,11 @@ r = dev("status", cwd=proj, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_STATE=
 ok("in a project on its own hub: the hub's own status, without a word about the login", r.returncode == here.returncode and "asking the hub" not in r.stderr
    and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
 r = dev("status", cwd=proj, TASKQ_MACHINE="site-pueue")
-ok("in a project on another machine: the hub asked, and said so on stderr", r.returncode == 0 and f"asking the hub this machine is signed in to instead of {proj}" in r.stderr
+ok("in a project on another machine: run by the hub, and said so on stderr", r.returncode == 0
+   and f"{proj} is not a git checkout with an origin and a commit: the hub runs it in its own project" in r.stderr
    and r.stdout.splitlines()[1:] == on_hub("status").stdout.splitlines()[1:], (r.stdout, r.stderr))
 
-# ---------------- actions ----------------
+# ---------------- changes ----------------
 def task_of(k, ask=None):
     return next(t for t in json.loads((ask or on_hub)("hub", "get", "tasks").stdout)["tasks"] if t["key"] == k)
 
@@ -191,7 +195,7 @@ on_hub("add", "--nice", "50", "--exp", "arch_m")
 key = next(t["key"] for t in json.loads(on_hub("hub", "get", "tasks").stdout)["tasks"] if t["nice"] == 50)
 nice0 = 50
 r = dev("nice", "--nice", "7", key)
-ok("a key of scope read: an action refused, exit forbidden, with what to do on the hub and here", r.returncode == P.EXIT["api_forbidden"]
+ok("a key of scope read: a change refused, exit forbidden, with what to do on the hub and here", r.returncode == P.EXIT["api_forbidden"]
    and "taskq device add mac --replace --scope operate" in r.stderr and f"taskq login {URL}" in r.stderr and r.stdout == "", r.stderr)
 opk = keys.add("ops", "operate", "test@here")
 r = dev("login", URL, input=devices.key_text("ops", opk["secret"]) + "\n")
@@ -211,23 +215,23 @@ ok("taskq stop, resume and retry: run by the hub, printing what they print there
    [x.returncode for x in r] == [x.returncode for x in here] == [0] * 3 and [x.stdout for x in r] == [x.stdout for x in here],
    [(x.stdout, x.stderr, y.stdout) for x, y in zip(r, here)])
 here, there = on_hub("nice", "--nice", "7", "-n", "no/such/key"), dev("nice", "--nice", "7", "no/such/key")
-ok("an action that fails on the hub: its message on stderr, its exit code", there.returncode == here.returncode != 0 and there.stderr == here.stderr
+ok("a change that fails on the hub: its message on stderr, its exit code", there.returncode == here.returncode != 0 and there.stderr == here.stderr
    and there.stdout == here.stdout, (here.returncode, here.stderr, there.returncode, there.stderr))
 r = dev("nice", key)
-ok("a command line the action does not take: the usage, exit bad_request, nothing sent", r.returncode == 2 and "usage: taskq nice" in r.stderr
+ok("a command line the command does not take: the usage, exit bad_request, nothing changed", r.returncode == 2 and "usage: taskq nice" in r.stderr
    and "--nice" in r.stderr, r.stderr)
 o = ops(t0)
 ok("taskq hub get ops: who changed what, newest first, with its arguments, exit code and keys (here: the hub's own commands too)",
-   [(x["action"], x["by"], x["keys"]) for x in o] == [("nice", "device ops", ["no/such/key"]), ("retry", f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}", [key]),
+   [(x["cmd"], x["by"], x["keys"]) for x in o] == [("nice", "device ops", ["no/such/key"]), ("retry", f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}", [key]),
                                                       ("resume", o[1]["by"], [key]), ("stop", o[1]["by"], [key]), ("retry", "device ops", [key]),
                                                       ("resume", "device ops", [key]), ("stop", "device ops", [key]), ("nice", "device ops", [key])]
    and o[0]["rc"] != 0 and all(x["rc"] == 0 for x in o[1:]) and o[-1]["args"][:2] == ["--nice", "7"] and o[-1]["text"] == "taskq nice --nice 7 by device ops"
    and o[-2]["text"] == "taskq stop --why 'a test from a device' by device ops", o)
-ok("taskq why <key>: the actions among its events", "taskq nice --nice 7 by device ops" in dev("why", key).stdout)
+ok("taskq why <key>: the changes among its events", "taskq nice --nice 7 by device ops" in dev("why", key).stdout)
 on_hub("nice", "--nice", str(nice0), key)
-r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-pueue", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.API_ACTIONS]
-ok("help for the actions: this machine's own, in a project (no answer and no good login needed)",
-   [x.returncode for x in r] == [0] * len(P.API_ACTIONS) and all(x.stdout.startswith(f"usage: taskq {a}") for x, a in zip(r, P.API_ACTIONS))
+r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-pueue", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.OP_SELF]
+ok("help for these commands in a project: this machine's own (no answer and no good login needed)",
+   [x.returncode for x in r] == [0] * len(P.OP_SELF) and all(x.stdout.startswith(f"usage: taskq {a}") for x, a in zip(r, P.OP_SELF))
    and "--dry-run" in r[0].stdout, [(x.stdout[:300], x.stderr) for x in r])
 r = dev("login", URL, input=devices.key_text("mac", mac["secret"]) + "\n")
 keys.remove("ops")
@@ -252,16 +256,17 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send_response({"redirect": 302, "unsigned_401": 401, "proxy": 504}.get(m, 200))
+        status = {"redirect": 302, "unsigned_401": 401, "proxy": 504, "other_api": 404}.get(m, 200)
+        self.send_response(status)
         if m == "redirect":
             self.send_header("Location", "https://auth.example.org/?rd=x")
-        sig = {"signed": nonce, "old": "0" * 32, "html": nonce, "aged": nonce, "young": nonce}.get(m)
-        if m in ("aged", "young"):
-            self.send_header("Age", "75" if m == "aged" else str(P.API_CACHE - 1))
-        if m in ("html", "proxy"):
-            body = b"<html>sign in</html>" if m == "html" else PROXY_PAGE
+        sig = {"signed": nonce, "old": "0" * 32, "other_api": nonce}.get(m)
+        if m == "proxy":
+            body = PROXY_PAGE
+        if m == "other_api":
+            body = b'{"version":1,"error":{"kind":"not_found","text":"nothing at /device/api/v9/"}}'
         if sig:
-            self.send_header(P.DEVICE_SIG, devices.reply_sig(mac["secret"], "mac", sig, 200, body))
+            self.send_header(P.DEVICE_SIG, devices.reply_sig(mac["secret"], "mac", sig, status, body))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -270,6 +275,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if MODE["now"] == "drop":
             self.close_connection = True
+            return
+        if MODE["now"] == "html":
+            body = b"<html>sign in</html>"
+            nonce = devices.CRED_RE.fullmatch(self.headers.get("Authorization") or "").group(3)
+            self.send_response(200)
+            self.send_header(P.DEVICE_SIG, devices.reply_sig(mac["secret"], "mac", nonce, 200, body))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if MODE["now"] == "proxy":
             self.send_response(504)
@@ -292,15 +306,12 @@ FLOGIN = os.path.join(T, "fake_login.json")
 with open(os.open(FLOGIN, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
     json.dump(dict(url=FURL, device="mac", secret=mac["secret"], t=1), f)
 said = {}
-for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew", "proxy", "aged", "young"):
+for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew", "proxy", "other_api"):
     MODE["now"] = m
-    said[m] = (dev("problems", TASKQ_LOGIN=FLOGIN) if m in ("html",) else dev("hub", "get", "summary", TASKQ_LOGIN=FLOGIN) if m in ("aged", "young")
-               else dev("login", TASKQ_LOGIN=FLOGIN))
-ok("a document the hub kept from before (Age API_CACHE or more, while it makes a new one): used, and said how old, on stderr",
-   said["aged"].returncode == 0 and json.loads(said["aged"].stdout)["api"] == 1
-   and "the hub is slow to make a new summary; this one is from 75 s ago" in said["aged"].stderr
-   and said["young"].returncode == 0 and "slow" not in said["young"].stderr, (said["aged"].stderr, said["young"].stderr))
+    said[m] = dev("problems", TASKQ_LOGIN=FLOGIN) if m == "html" else dev("login", TASKQ_LOGIN=FLOGIN)
 ok("a stand-in that signs for the request is taken (this test's own check)", said["signed"].returncode == 0, said["signed"].stderr)
+ok("a hub that knows no such API version: update both", said["other_api"].returncode == 1
+   and "speaks another version of the hub API than this machine" in said["other_api"].stderr, said["other_api"].stderr)
 ok("an answer without the hub's signature for this request is not used: none, or one made for another request",
    all(said[m].returncode == 1 and "is not signed by the hub for this request" in said[m].stderr for m in ("unsigned", "old")), [said[m].stderr for m in ("unsigned", "old")])
 ok("a signed answer that is not a JSON object: said", said["html"].returncode == 1 and "is not a JSON object" in said["html"].stderr, said["html"].stderr)
@@ -316,8 +327,9 @@ ok("a proxy's own error page in place of the hub's answer: says so, and that the
 for m in ("older", "drop", "proxy"):
     MODE["now"] = m
     said[m] = dev("stop", key, TASKQ_LOGIN=FLOGIN)
-ok("a run refused unsigned with 405: the hub's taskq is older and runs no commands for other machines", said["older"].returncode == 1
-   and "runs no commands for other machines: its taskq is older than this one" in said["older"].stderr, said["older"].stderr)
+ok("a run refused unsigned with 405: the hub speaks another version of the hub API, update both", said["older"].returncode == 1
+   and "speaks another version of the hub API than this machine" in said["older"].stderr and "taskq self update there, then here" in said["older"].stderr,
+   said["older"].stderr)
 ok("a run whose start is not answered: it may have run all the same, and where to look", said["drop"].returncode == 1
    and "the hub may have run it all the same (taskq hub get ops lists what ran)" in said["drop"].stderr, said["drop"].stderr)
 ok("a start answered by a proxy's error page: it may have run all the same", said["proxy"].returncode == 1

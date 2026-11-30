@@ -203,13 +203,14 @@ ok("every command of taskq is classified once: run by the hub (API_COMMANDS) or 
 ok("the table names no command taskq does not have", not (set(P.API_COMMANDS) | set(P.API_HERE)) - set(ALL) - {c.split()[0] for c in ALL},
    (set(P.API_COMMANDS) | set(P.API_HERE)) - set(ALL) - {c.split()[0] for c in ALL})
 ok("taskq after schedules only commands of scope operate (it is of scope operate)", all(P.API_COMMANDS[c][0] == "operate" for c in P.AFTER_CMDS + ("after",)))
-ok("runs is neither a document nor an action", P.API_RUNS not in P.API_DOCS and P.API_RUNS not in P.API_ACTIONS)
+ok("runs is not a document", P.API_RUNS not in P.API_DOCS)
 ok("the scopes: read < operate < admin", list(P.API_SCOPES) == ["read", "operate", "admin"] and P.covers("admin", "operate") and not P.covers("operate", "admin"))
 c = dict(zip(P.API_COMMAND, P.API_COMMANDS["add"]))
-ok("add --spec-stdin needs admin; intents --drop operate; status read",
+ok("add --spec-stdin needs admin; intents --drop operate; status read; help read",
    P.command_scope(c, ["--spec-stdin"]) == "admin" and P.command_scope(c, ["--exp", "x"]) == "operate"
    and P.command_scope(dict(zip(P.API_COMMAND, P.API_COMMANDS["intents"])), ["--drop", "k"]) == "operate"
-   and P.command_scope(dict(zip(P.API_COMMAND, P.API_COMMANDS["status"])), []) == "read")
+   and P.command_scope(dict(zip(P.API_COMMAND, P.API_COMMANDS["status"])), []) == "read"
+   and P.command_scope(c, ["--spec-stdin", "--help"]) == "read" and P.command_scope(c, ["--", "--help"]) == "operate")
 
 # ---------------- text at character boundaries ----------------
 fn = os.path.join(T, "utf8")
@@ -283,11 +284,11 @@ r = dev("nice", "--nice", "7", key)
 nice = next(t["nice"] for t in json.loads(on_hub("hub", "get", "tasks").stdout)["tasks"] if t["key"] == key)
 o = ops(t0)
 ok("taskq nice: run by the hub, the queue changed, its event names the device and the run", r.returncode == 0 and nice == 7
-   and o and o[0]["action"] == "nice" and o[0]["by"] == "device op" and re.fullmatch(P.RUN_ID, o[0]["run"] or "") and o[0]["keys"] == [key], (r.stderr, o))
+   and o and o[0]["cmd"] == "nice" and o[0]["by"] == "device op" and re.fullmatch(P.RUN_ID, o[0]["run"] or "") and o[0]["keys"] == [key], (r.stderr, o))
 r = dev("note", "--key", key, input="a note from the device\n")
 o = ops(t0)
 ok("taskq note with its text on stdin: sent, run, recorded once by the wrapper with the run", r.returncode == 0
-   and "a note from the device" in on_hub("events", "--key", key).stdout and o[0]["action"] == "note" and o[0]["by"] == "device op"
+   and "a note from the device" in on_hub("events", "--key", key).stdout and o[0]["cmd"] == "note" and o[0]["by"] == "device op"
    and re.fullmatch(P.RUN_ID, o[0]["run"] or "") and o[0]["rc"] == 0 and sum(x["run"] == o[0]["run"] for x in o) == 1, (r.stderr, o[:2]))
 r = dev("notice", "set", "testnote", input="read from stdin\n")
 ok("taskq notice set with its text on stdin", r.returncode == 0 and "read from stdin" in on_hub("notice", "list").stdout, (r.stderr, on_hub("notice", "list").stdout))
@@ -298,7 +299,7 @@ r = dev("add", "--file", sheet)
 added = [t for t in json.loads(on_hub("hub", "get", "tasks").stdout)["tasks"] if t["key"] == "guest/dev/toy"]
 o = ops(t0)
 ok("taskq add --file: the file's content sent and given to the command on the hub as a file of its own; recorded with the run",
-   r.returncode == 0 and len(added) == 1 and added[0]["nice"] == 61 and o[0]["action"] == "add" and o[0]["args"] == ["--file", sheet], (r.stdout, r.stderr, added, o[:1]))
+   r.returncode == 0 and len(added) == 1 and added[0]["nice"] == 61 and o[0]["cmd"] == "add" and o[0]["args"] == ["--file", sheet], (r.stdout, r.stderr, added, o[:1]))
 r = dev("add", "--file", os.path.join(away, "no-such.json"))
 ok("taskq add --file with a file not there: said here, nothing sent", r.returncode == P.EXIT["api_bad"] and "cannot read" in r.stderr, r.stderr)
 r = dev("add", "--spec-stdin", "--exp", "arch_m", input="{}")
@@ -359,7 +360,7 @@ ok("--here, or inside a task on an executor's queue (TASKQ_ROOT): this machine's
 r = dev("status", "--json", TASKQ_TASK="a/b/0")
 ok("inside a task without TASKQ_ROOT (how a task asks for the hub queue): forwarded", r.returncode == 0 and "{" in r.stdout, r.stderr)
 r = dev("nice", "--help")
-ok("help stays where it is typed", r.returncode in (0, 2) and "needs scope" not in r.stderr, r.stderr)
+ok("help outside a project: the hub's, needing only scope read", r.returncode == 0 and "usage" in r.stdout, (r.stdout, r.stderr))
 
 # ---------------- on the hub: the runs themselves (in this process) ----------------
 os.environ.update(HOME=home, TASKQ_STATE=ST, TASKQ_MACHINE="hub", TASKQ_QSTORE="db")

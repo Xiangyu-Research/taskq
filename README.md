@@ -49,9 +49,8 @@ plugins = ["plugins"]    # plugins dir (recipes.py, relay_plugins.py, consumers.
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
 `.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each health round on the hub writes `~/.config/taskq/live.json`
-(the repo it runs and its git origin): read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run
-in another checkout with the same origin, or outside any project, read that repo instead and say so on stderr; `--here`, `--project`
-and `TASKQ_PROJECT` turn this off, and commands that change something never switch. Read-only commands and `taskq plan` never migrate
+(the repo it runs and its git origin): the hub's file service makes documents and runs commands for signed-in machines in that
+repo (queue/README.md "Runs"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
 the hub database: when it is older than the code running them (a checkout ahead of the installed taskq), they read a migrated private
 copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real round of the installed code.
 
@@ -182,7 +181,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pueue-status` | each pueue machine's queue (read-only) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
-| `taskq hub do` | on the hub: run one action of the hub API for a caller, its parameters a JSON object on stdin, and print the outcome as a line of JSON: what the file service runs for a device of scope operate (<action> [--by WHO] [--scope SCOPE]) |
 | `taskq hub run` | on a hub without an agent (the main process of its container, deploy/hub/): keep its pueue daemon, clock and file server running, in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq db migrate` | create the database or run pending migrations (hub only) |
 | `taskq db path` | where it is |
@@ -255,7 +253,7 @@ and `bin/taskq` mean the full suite):
 | `queue/common.py` | `test_common.py` |
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
-| `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_races.py`, `test_worker.sh`, `test_hubact.py` |
+| `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py` |
 | `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_stall.sh`, `test_worker_stop.sh` |
 | `queue/run_task.sh`, `queue/inputs.py` | `test_run_task.sh`, `test_inputs.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
@@ -293,7 +291,6 @@ and `bin/taskq` mean the full suite):
 | `monitor/overview.py` | `test_overview.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
-| `monitor/hubact.py` | `test_hubact.py`, `test_web.py`, `test_hubclient.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py` |
 | `monitor/gpu_usage.py`, `monitor/gpu_log.sh` | `test_gpu_usage.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |

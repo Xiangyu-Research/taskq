@@ -386,48 +386,6 @@ class Project(unittest.TestCase):
         self.assertEqual(taskq("db", "migrate", env=env).returncode, 0)
         self.assertEqual(v(), D.VERSION, "taskq db migrate (not read-only) migrates it")
 
-    def test_live_project(self):
-        """Read-only commands run in another checkout of the hub's project, or outside any project, read the project the
-        hub's health check runs (proto.LIVE); --here, --project, TASKQ_PROJECT and commands that change things do not."""
-        from proto import LIVE
-        roots = {}
-        for name, url in (("live", "https://github.com/x/y.git"), ("dev", "git@github.com:X/y"), ("other", "https://github.com/x/z.git")):
-            roots[name] = d = os.path.join(T, "lv", name)
-            os.makedirs(d)
-            shutil.copy(os.path.join(PROJ, ".taskq.toml"), d)
-            subprocess.run(["git", "init", "-q", d], check=True)
-            subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
-        live = os.path.expanduser(LIVE.replace("~", HOME, 1))
-        os.makedirs(os.path.dirname(live), exist_ok=True)
-        empty = os.path.join(T, "lv", "empty")
-        os.makedirs(empty)
-        try:
-            with open(live, "w") as f:
-                json.dump(dict(repo=roots["live"], origin="github.com/x/y", t=0), f)
-            want = taskq("status", "--json", cwd=roots["live"]).stdout
-            r = taskq("status", "--json", cwd=roots["dev"])
-            self.assertEqual((r.returncode, r.stdout), (0, want))
-            self.assertIn(f"using the hub's live project {roots['live']} instead of {roots['dev']}", r.stderr)
-            r = taskq("status", "--json", cwd=empty)
-            self.assertEqual((r.returncode, r.stdout), (0, want), "outside any project")
-            self.assertIn("using the hub's live project", r.stderr)
-            self.assertIn("using the hub's live project", taskq("intents", cwd=roots["dev"]).stderr, "listing intents reads only")
-            self.assertNotIn("live project", taskq("intents", "--drop", "1", cwd=roots["dev"]).stderr, "--drop changes things")
-            for args, cwd, env in ((("--here", "status", "--json"), roots["dev"], None), (("status", "--json"), roots["other"], None),
-                                   (("status", "--json"), roots["live"], None), (("--project", roots["dev"], "status", "--json"), empty, None),
-                                   (("status", "--json"), empty, dict(ENV, TASKQ_PROJECT=roots["dev"])), (("stop", "nope"), roots["dev"], None)):
-                self.assertNotIn("live project", taskq(*args, cwd=cwd, env=env).stderr, args)
-            self.assertNotIn("live project", taskq("site", "status", "--help", cwd=roots["dev"]).stderr)
-            r = taskq("hub", "do", "--help", cwd=empty)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("using the hub's live project", r.stderr, "help outside a project: the live project's")
-            r = taskq("nice", "--help", cwd=empty)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--dry-run", r.stdout)
-        finally:
-            os.remove(live)
-        self.assertIn("no project found", taskq("status", cwd=empty).stderr)
-
     def test_status_help_fields(self):
         """taskq status --help lists the --json fields (proto.STATUS_DOC)."""
         from proto import STATUS_DOC

@@ -2,7 +2,7 @@
 """Tests for hubapi.py (taskq hub get) with the fixture config; no machine contacted.
   1. the document table: every document has a maker, index lists them;
   2. summary and tasks from a fake hub queue, relay record and problems: the fields of proto's tables, times in seconds, words by name;
-  3. the command on a temp hub database: one line of JSON, task = taskq why, ops = the actions run; refusals print an error
+  3. the command on a temp hub database: one line of JSON, task = taskq why, ops = the changes made; refusals print an error
      object and exit 2 / 4.
     python3 monitor/test_hubapi.py
 """
@@ -66,14 +66,8 @@ ix = HA.get("index")
 ok("index: the fields of API_INDEX, one API_DOC per document with the parameters it needs",
    tuple(ix) == P.API_INDEX and [tuple(d) for d in ix["documents"]] == [P.API_DOC] * len(P.API_DOCS)
    and {d["name"]: d["needs"] for d in ix["documents"]}["task"] == ["key"], ix)
-ok("index: one API_ACTION per action with the parameters it needs and takes and the scope it needs",
-   [tuple(a) for a in ix["actions"]] == [P.API_ACTION] * len(P.API_ACTIONS) and [a["name"] for a in ix["actions"]] == list(P.API_ACTIONS)
-   and {a["name"]: (a["needs"], a["scope"]) for a in ix["actions"]}["nice"] == (["keys", "nice"], "operate") and json.loads(json.dumps(ix)) == ix)
-ok("no name is both a document and an action; every action parameter is described", not set(P.API_DOCS) & set(P.API_ACTIONS)
-   and all(k in P.API_ARGS for needs, takes, _, _ in P.API_ACTIONS.values() for k in needs + takes)
-   and all(scope in P.API_SCOPES for _, _, scope, _ in P.API_ACTIONS.values()))
 ok("every error kind taskq hub get can print has an exit code and an HTTP status", set(HA.CODES) <= set(P.API_ERRORS)
-   and HA.CODES == dict(bad_request=2, not_allowed=2, not_found=4))
+   and HA.CODES == dict(bad_request=2, not_found=4))
 ok("epoch: datetime, seconds and the core's time text become whole seconds; nothing readable becomes null",
    HA.epoch(NOW) == int(NOW.timestamp()) and HA.epoch(12.7) == 12 and HA.epoch(ts(NOW)) == int(NOW.timestamp())
    and HA.epoch("2026-10-16 12:00") == int(NOW.timestamp()) and HA.epoch(None) is None and HA.epoch("soon") is None)
@@ -185,7 +179,7 @@ rc, out, err = hub("index")
 ok("taskq hub get index", rc == 0 and tuple(json.loads(out)) == P.API_INDEX)
 rc, out, err = hub("ops")
 o = json.loads(out)
-ok("taskq hub get ops before any action: none, since API_OPS_BACK ago", rc == 0 and tuple(o) == P.API_OPS and o["ops"] == []
+ok("taskq hub get ops before any change: none, since API_OPS_BACK ago", rc == 0 and tuple(o) == P.API_OPS and o["ops"] == []
    and o["now"] - o["since"] == P.API_OPS_BACK, (rc, out, err))
 os.environ["TASKQ_BY"] = "device mac"
 taskq.main(["set-nice", "--nice", "60", K[0], K[1]])
@@ -197,8 +191,8 @@ taskq.main(["resume", K[2]])
 taskq.main(["retry", "worker", "site-pueue/1"])
 rc, out, err = hub("ops")
 ops = json.loads(out)["ops"]
-ok("ops: one row per action, newest first, the fields of API_OP; a dry run is not one",
-   rc == 0 and [o["action"] for o in ops] == ["retry", "resume", "nice", "stop", "nice"] and all(tuple(o) == P.API_OP for o in ops), (rc, out, err))
+ok("ops: one row per change, newest first, the fields of API_OP; a dry run is not one",
+   rc == 0 and [o["cmd"] for o in ops] == ["retry", "resume", "nice", "stop", "nice"] and all(tuple(o) == P.API_OP for o in ops), (rc, out, err))
 ok("ops: who (TASKQ_BY, else this account at this machine), the arguments as given, the exit code, the keys it named",
    (ops[4]["by"], ops[4]["args"], ops[4]["rc"], ops[4]["keys"]) == ("device mac", ["--nice", "60", K[0], K[1]], 0, [K[0], K[1]])
    and (ops[3]["by"], ops[3]["keys"], ops[3]["args"]) == ("device mac", [K[2]], ["--why", "a test", K[2]])
@@ -208,7 +202,9 @@ ok("ops: the text the event log shows, naming who", ops[4]["text"] == "taskq nic
    and ops[3]["text"] == "taskq stop --why 'a test' by device mac" and ops[2]["text"].endswith(f"(exit {P.EXIT['gone']})")
    and ops[0]["text"].startswith("taskq retry worker site-pueue/1 by "), [o["text"] for o in ops])
 W2 = W.gather(K[2])
-ok("taskq why shows an action on the task among its events", any("by device mac" in str(e) for e in json.loads(json.dumps(W2)).get("events") or []), W2.get("events"))
+ok("OP_SELF: the commands that record their own changes (taskq.py OPS), so a run of one is not recorded twice",
+   set(P.OP_SELF) == set(taskq.OPS.values()))
+ok("taskq why shows a change to the task among its events", any("by device mac" in str(e) for e in json.loads(json.dumps(W2)).get("events") or []), W2.get("events"))
 rc, out, err = hub("ops", f"since={int(datetime.now().timestamp()) + 60}")
 ok("ops since a time: only those after it", rc == 0 and json.loads(out)["ops"] == [], out)
 
@@ -230,8 +226,7 @@ for what, args, want in (("no such document", ("nope",), (4, "not_found")),
                          ("a parameter given twice", ("task", f"key={K[0]}", f"key={K[1]}"), (2, "bad_request")),
                          ("an argument that is not parameter=value", ("task", K[0]), (2, "bad_request")),
                          ("a parameter name that is no name", ("task", f"--key={K[0]}"), (2, "bad_request")),
-                         ("since that is not whole seconds", ("ops", "since=yesterday"), (2, "bad_request")),
-                         ("an action: run, not read", ("nice",), (2, "not_allowed"))):
+                         ("since that is not whole seconds", ("ops", "since=yesterday"), (2, "bad_request"))):
     rc, kind, text = refused(*args)
     ok(f"refused, {what}: exit {want[0]} and an error object of kind {want[1]}", (rc, kind) == want, text)
 rc, out, err = hub("task", "key=模型/x/0")

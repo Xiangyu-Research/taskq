@@ -616,7 +616,7 @@ def web_front():
 
 
 def mark_live():
-    """Record this round's project as the hub's live one (proto.LIVE), for read-only commands run in other checkouts."""
+    """Record this round's project as the hub's live one (proto.LIVE): the file service's documents and runs use it."""
     import project
     root = os.environ.get("TASKQ_REPO")
     if not root or not os.path.isfile(os.path.join(root, project.NAME)):
