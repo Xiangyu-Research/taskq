@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for archive_task.sh: the store (data dir TASKQ_DATA) and backup machine are temp dirs, fake ssh runs locally, the
-# machine table has no tunnel, nothing goes online.
+# store has no file service (so no tunnel), nothing goes online.
 #   bash queue/test_archive_task.sh
 set -u
 command -v rsync > /dev/null || { echo "SKIP:no rsync on PATH (archive_task.sh copies and verifies with it)"; exit 77; }
@@ -20,8 +20,8 @@ p = f"{t}/config/machines.py"
 s = open(p).read()
 inj = f"""
 import socket
-MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r})
-MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r}, tunnel=())
+MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r}, transfer=None)
+MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r})
 """
 open(p, "w").write(s + inj)
 EOF
@@ -38,7 +38,7 @@ cat > "$T/bin/rsync" << EOF
 mode=\$(cat "$T/fail" 2> /dev/null)
 dry=0
 for a in "\$@"; do [[ \$a == --dry-run || \$a =~ ^-[a-zA-Z]*n[a-zA-Z]*\$ ]] && dry=1; done
-if [[ -n \$mode && \${@: -1} == t-backup:* && \$dry == 0 ]]; then
+if [[ -n \$mode && \${@: -1} == site-slurm:* && \$dry == 0 ]]; then
     [[ \$mode == silent ]] && exit 0
     echo "fake rsync: transfer broke halfway" >&2; exit 12
 fi

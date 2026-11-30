@@ -215,17 +215,28 @@ def check_machines(r):
         st, hub = M.store(), M.hub()
     except LookupError:
         st = hub = None
-    tunneled = [n for n in M.executors() if M.MACHINES[n].get("tunnel")]
+    remote = [n for n in M.executors() if M.MACHINES[n].get("ssh") and n != st]
     locked = [n for n in M.executors() if any(M.is_spec(ev) for ev in (M.MACHINES[n].get("envs") or {}).values())]
     if hub and M.MACHINES[hub].get("ssh") is not None:
-        r.bad(g, f"hub ({hub}) has ssh None: the hub is the machine that runs the scheduler")
+        r.bad(g, f"hub ({hub}) must have ssh None: the hub is the machine that runs the scheduler")
+    if hub and M.MACHINES[hub].get("agent"):
+        r.bad(g, f"hub ({hub}) has agent=True: taskq hub run runs the hub's own clock and services; agents are for other machines")
+    unreached = [n for n, m in M.MACHINES.items() if n != hub and m.get("ssh") is None and not m.get("agent")
+                 and (m.get("scheduler") or m.get("roles"))]
+    if unreached:
+        r.bad(g, f"{', '.join(unreached)} have neither ssh nor agent=True: nothing runs commands there (a machine without ssh shares "
+                 f"the hub's files, not its processes)")
+    clash = [n for n in M.MACHINES if any(m.get("ssh") == n for k, m in M.MACHINES.items() if k != n)]
+    if clash:
+        r.bad(g, f"{', '.join(clash)}: also another machine's ssh name; xssh takes a machine name first, so rename one of them")
     if st:
         sm = M.MACHINES[st]
         for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles, the hashes cache and temp files go")):
             if not sm.get(k):
                 r.bad(g, f"store ({st}) needs {k}: {why}")
-        if tunneled and not sm.get("transfer"):
-            r.bad(g, f"store ({st}) needs transfer: {', '.join(tunneled)} transfer files through the tunnel and the file service runs on the store")
+        if remote and not sm.get("transfer"):
+            r.bad(g, f"store ({st}) needs transfer: {', '.join(remote)} exchange files with the store through the tunnel, whose file service "
+                     f"runs on the store")
         agents = [n for n in M.MACHINES if M.MACHINES[n].get("agent")]
         if agents and (not sm.get("transfer") or st != hub):
             r.bad(g, f"{', '.join(agents)} have agent=True: their agents call the file service on the store, and the hub and the "
@@ -248,7 +259,7 @@ def check_machines(r):
             r.bad(g, f"{', '.join(local)} share the hub's machine (ssh is None); store ({st}) on another machine cannot reach it, so the store must also be here")
     if hub and locked:
         hm = M.MACHINES[hub]
-        for k in ("root", "transfer") if any(M.MACHINES[n].get("tunnel") for n in locked) else ("root",):
+        for k in ("root", "transfer") if any(M.MACHINES[n].get("ssh") and n != hub for n in locked) else ("root",):
             if not hm.get(k):
                 r.bad(g, f"hub ({hub}) needs {k}: {', '.join(locked)} use locked envs, bundles are in the hub's wheelhouse and sent by the hub")
     for n, m in M.MACHINES.items():

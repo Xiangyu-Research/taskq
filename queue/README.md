@@ -30,10 +30,10 @@ each part runs, where files live, and how to add things.
   when the hub sees it finished, it fetches the results to the store. Executors do not talk to each other.
 - One machine can hold several roles. A machine with `ssh=None` shares the hub's files: its paths are reached directly and
   transfers copy locally. Where the hub runs a command on a machine (`python3 sites/mtab.py via <machine>` prints it): here when it
-  is this machine; through its agent with `agent=True`; over ssh when it has one; otherwise here, when this machine has `ssh=None`
-  too (the hub's own machine, no agent). A hub in a container names itself as its own entry with `ssh=None`, and the machine
-  around it, when that runs work, as an executor with `ssh=None` and `agent=True`: files shared through the container's mounts,
-  commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
+  is this machine; through its agent with `agent=True`; over ssh when it has one; nowhere else (`taskq check` reports a machine
+  other than the hub with neither). The hub (`taskq hub run`, in a container or as a bare host's service) names itself as its own
+  entry with `ssh=None`, and another machine on the same host that runs work as an executor with `ssh=None` and `agent=True`: files
+  shared (through the container's mounts), commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
   store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
   store and the executor's copy, the only one, would be deleted.
 - Executors run bundles built by the hub (`queue/relay_bundle.py`: the core files executors need go into `scripts/taskq/` inside the
@@ -79,7 +79,7 @@ side to expand.
 | `pueue` | `str` | `'~/.local/bin/pueue'` | pueue location |
 | `disk` | `disk?` | `None` | (dir to check, alert below this many GB free, urgent below this many GB or None) |
 | `gpu_log` | `bool` | `False` | start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them) |
-| `tunnel` | `tunnel` | `()` | file transfer direction between this machine and the store: push (store -> here), pull (here -> store) |
+| `tunnel` | `tunnel` | `()` | not read: files go through the tunnel both ways whenever the store has a file service (transfer) |
 | `quick_tunnel` | `bool` | `False` | transfer files over the store's temporary tunnel (its quick) instead of its fixed address |
 | `transfer_job` | `str?` | `None` | slurm: srun args for large transfers on a compute node |
 | `env_job` | `str?` | `None` | slurm: srun args for building envs on a compute node; None = use transfer_job |
@@ -133,7 +133,7 @@ Each worker of a pueue executor (each entry in `workers`):
 <!-- /fields -->
 
 - `AUTO`: `advance` (queue the next step after training), `envs` (build envs automatically; may also be `{machine: [extra prebuilt envs...]}`),
-  `revive` (restore pueued when it stops responding), `smoke` (smoke gate). A disabled part only records "what it would do" and changes nothing.
+  `revive` (restore pueued on a machine other than the hub when it stops responding), `smoke` (smoke gate). A disabled part only records "what it would do" and changes nothing.
 - `PAUSE`: paused machines are not contacted and get no tasks; they resume automatically at the deadline (hub local time), `None` means
   paused until the entry is removed. When the backup machine is paused, results that need archiving are released directly.
 - `HOLD`: matching step instances are not queued (`advance` skips them).
@@ -518,7 +518,7 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`;
      `taskq nice` on the hub does the `rnice` part at once for the keys it changes (`relay_remote.push_nice`: reads that queue, then
      `set-nice` there for keys queued or running there; a running task keeps running, only its stored nice changes; keys not sent yet,
-     done, failed or bad are left as is; paused or ssh master down: not contacted, the round follows later); `-n` prints both sides only.
+     done, failed or bad are left as is; not reachable now: not contacted, the round follows later); `-n` prints both sides only.
      `rnice` reads the hub queue's nice again just before sending (`relay.hub_nice`): a round can run for minutes, and a value
      `taskq nice` set meanwhile is not set back to the one the round read;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
@@ -626,11 +626,12 @@ Bulk files between the store and executors go through `sync/tunnel.py`: the stor
 `transfer` address, and all connections are initiated by the executor. An executor with `quick_tunnel` gets instead the address of
 the store's standing temporary tunnel: a cloudflared quick tunnel to the file service's listen address, run beside the store with
 `--metrics <quick>`; each transfer reads its current address from that metrics server (`/ready`, `/quicktunnel`), since it changes
-when the tunnel restarts, and the health check reports `quick:<store>` while it is not ready. The machine table's `tunnel`
-says which direction this machine uses: `push` (store -> here, the other side downloads; on Slurm it may run on the `transfer_job` node),
-`pull` (here -> store, chunked upload). Transfers on the same machine (such as a store that is also an executor, or an executor with
+when the tunnel restarts, and the health check reports `quick:<store>` while it is not ready. Sending to a machine with ssh is a
+push (the other side downloads; on Slurm it may run on the `transfer_job` node), fetching from it a pull (the other side uploads in
+chunks); `taskq check` asks for the store's `transfer` when any executor has ssh. Transfers on the same machine (such as a store that is also an executor, or an executor with
 `ssh=None`) copy directly, hardlinking blobs, write to `.tunnelpart` and rename. `taskq tunnel rsync` is an rsync stand-in: transfer
-through the tunnel first, then run rsync unchanged.
+through the tunnel first, then run rsync unchanged (the remote side named by machine or ssh name; a machine name needs
+`RSYNC_RSH=xssh` for the rsync itself).
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid
 or sticky bits. One file server process on the listen address serves all sessions and exits when idle; before using it, a transfer
@@ -641,15 +642,20 @@ is stopped and replaced.
 #### Agents
 
 Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
-polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in. For a machine with `agent=True` in the machine table
-it goes to that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh unchanged.
-Only the store can use agents (they call its file service); elsewhere xssh to a machine without ssh exits 255.
+polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
+(`xssh <machine> <command>`, `rsync -e xssh <machine>:<path>`; `--machine <machine>` and plain ssh names work too; `taskq check`
+reports a machine name that is also another machine's ssh name). For a machine with `agent=True` in the machine table it goes to
+that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh at the machine's `ssh`.
+Only the store can use agents (they call its file service); elsewhere xssh goes to the machine's `ssh`, and to a machine without
+ssh exits 255.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs (so
 `rsync -e xssh` works), and reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops
 the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and
 `-O check` answers for an ssh master the same way.
+The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
+has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_master`: opening another could fail its sign-in).
 
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in
   `sync/agent_box.py`). The file server stays up while any machine has a mailbox, a front proxy is recorded or a device has
@@ -658,9 +664,9 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   both 0600). Every agent request is signed (timestamp within 5 minutes, nonce never reused); commands, stdin and agent code from
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
   cannot inject commands.
-- Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, or runs here for the hub's own
-  machine; a machine with neither ssh nor the hub's processes, such as the one around a hub container, keeps the agent it has:
-  install refuses there) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
+- Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, so a machine without ssh keeps
+  the agent it has: install refuses there; for a machine with `ssh_master` it refuses while that persistent connection is down,
+  since opening another would sign in again) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
   runs) and starts it. Then set `agent=True` for that machine in the machine table. The agent updates itself: when the
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Watch: `taskq site agent status` (last call, host, python, version); the health check reports `agent:<machine>` when an agent
@@ -674,42 +680,38 @@ the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at o
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
   with `taskq site setup`.
-- A hub without an agent (its own entry, as a hub in a container): `taskq hub run` (`monitor/hubrun.py`) runs its clock instead,
-  in the foreground, as the container's main process (`deploy/hub/`). Once a minute it runs `taskq site setup` when needed (the
+- The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock, in the foreground, as the main process of its
+  container (`deploy/hub/`) or of a service on a bare host. Once a minute it runs `taskq site setup` when needed (the
   first step, after one that failed, the pueue daemon gone), steps the clock (`@reboot` once per start of its pueue daemon, since
   that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check). When `taskq self update`
   brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
-  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. It refuses
-  a hub with `agent=True`, whose agent runs the clock.
+  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. The health
+  round only reports these two (`pueued:<hub>`, `agent:<hub>`, after a few minutes) and starts neither. `taskq check` reports a
+  hub with `agent=True`.
 
 #### Hub API: the web console and other machines
 
 The hub's queue can be read in a browser at `<public address>/ui/`, and read and changed from other machines signed in to the hub
-(`taskq login`) with the usual commands. Six layers, each usable on its own:
+(`taskq login`) with the usual commands. Five layers, each usable on its own:
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last health round left on disk (it connects to no machine). `index` lists the
   documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
-  exits 2 (`bad_request`, or `not_allowed` for an action's name) or 4 (`not_found`). `ops [since=<seconds since the epoch>]`
-  is who changed what: the actions and the runs of scope operate and admin below, newest first, with the run's id when it came
-  from one (default: the last 7 days, at most 500).
-- **Actions** (`monitor/hubact.py`): `taskq hub do <action> [--by WHO] [--scope SCOPE]` runs one change to the hub queue on the
-  hub: `nice`, `stop`, `resume`, `retry` (`proto.API_ACTIONS`). Its parameters, a JSON object on stdin (`proto.API_ARGS`), are
-  checked and become the arguments of `taskq <action>` (task keys after `--`), run for WHO and stopped after 60 seconds; it
-  prints `API_DONE`, the command's exit code and the lines it printed, as one line of JSON. A request that cannot be run prints
-  the refusal object and exits 2, 3 (`forbidden`: SCOPE does not cover the action) or 4. Each run of these four commands on the
-  hub, typed there or asked over the API, is recorded unless it is a dry run: one event per key given (kind `op`; data: who,
-  the command, its arguments, its exit code, the run when it ran in one), naming the caller (`TASKQ_BY`, which `hub do` and a
-  run set to `device <name>` over the API; else `<user>@<host>`). `taskq show` shows them among the task's events.
+  exits 2 (`bad_request`) or 4 (`not_found`). `ops [since=<seconds since the epoch>]` is who changed what: the commands of
+  scope operate and admin, typed on the hub or run for a signed-in machine (Runs, below), newest first, with the run's id when
+  it came from one (default: the last 7 days, at most 500). `nice`, `stop`, `resume` and `retry` record themselves unless it is
+  a dry run: one event per key given (kind `op`; data: who, the command, its arguments, its exit code, the run when it ran in
+  one), naming the caller (`TASKQ_BY`, which a run sets to `device <name>`; else `<user>@<host>`); `taskq show` shows them among
+  the task's events.
 - **Runs** (`sync/runs.py`, on the file service): every taskq command is either one the hub has (`proto.API_COMMANDS`) or one
   that runs where it is typed (`API_HERE`: `exp`, `worker`, `spec`, `check`, `login`, `self`, help and the like). Each command
   the hub has needs a scope: `read` to read, `operate` to change the hub queue (`add`, `set`, `nice`, `stop`, `rm`, `move`,
-  `note`, `drain` and the like), `admin` to run the hub itself (`tick`, `queue`, `plan`, `site ...`, `db ...`, `device ...`,
-  `hub do`); some options need more (`intents --drop` operate, `add --spec-stdin` admin, since a resolved spec can run any
-  command). `POST /device/api/v1/runs` with `{argv, stdin, files, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
+  `note`, `drain` and the like), `admin` to run the hub itself (`tick`, `queue`, `plan`, `site ...`, `db ...`, `device ...`);
+  some options need more (`intents --drop` operate, `add --spec-stdin` admin, since a resolved spec can run any
+  command). `POST /device/api/v2/runs` with `{argv, stdin, files, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
   answers its state at once (`API_RUN`); `GET runs/<id>?out=<byte>&err=<byte>&wait=<seconds>` is what it printed from those
   offsets on (cut at character boundaries, at most 256 KiB of each; `more` when more is there already), waiting up to 20 seconds
   for something new or its end; `POST runs/<id>/stop` asks it to stop. Only the device that started a run sees it. The file
@@ -726,28 +728,22 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   it first` for a command of scope operate or admin; a read-only one runs in the live project, its state saying so (`pushed`
   false). Commands that run the hub itself (scope admin, but `plan`) and requests without a commit run in the live project.
 - **Gateway** (`sync/web.py`, on the file service): the same documents under two mounts, `/ui/` for people and `/device/` for
-  machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
-  `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
-  live project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
+  machines. `GET <mount>api/v2/` says the API version and who is asking (kind, name, scope);
+  `GET <mount>api/v2/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
+  live project (`~/.config/taskq/live.json`, so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
   once, each within 60 seconds. When a new one does not come within 10 seconds (a cold or busy disk), the request gets the
   document kept from before instead, when it is at most 15 minutes old and was made since the last change to the queue, while
   the new one is still made for the next request (`API_WAIT`, `API_STALE`); a refusal never stands in, and a failure is not kept.
-  `Age` says how many seconds ago an answer began to be made, and a signed-in machine says on stderr when it got such an older
-  document. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers 503, never 502 or
-  504, for which Cloudflare puts its own page, unsigned, in place of the hub's. Under `/device/`,
-  `POST /device/api/v1/<action>` with the parameters as a JSON body (at most 64 KiB, with `Content-Length`) runs that action
-  through `taskq hub do` for a device whose scope covers it. Actions run one at a time: a request waits at most 20 seconds for
-  the one before, then the action at most 60, so the answer comes within the 100 seconds Cloudflare waits for one
-  (`API_DO_WAIT`, `API_DO_TIMEOUT`). An action is never kept or run twice, and once one has run the kept documents neither
-  serve nor stand in, as after a run of scope operate or admin has ended. The runs above are under `/device/` too. Any other method is
-  refused with 405 and `Allow`. People run no actions yet: the console would first need a guard against other sites posting
-  with the person's sign-in.
+  `Age` says how many seconds ago an answer began to be made. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers 503, never 502 or
+  504, for which Cloudflare puts its own page, unsigned, in place of the hub's. Once a run of scope operate or admin has ended,
+  the kept documents neither serve nor stand in. The runs above are under `/device/` only. Any other method is refused with 405
+  and `Allow`. People start no runs: the console would first need a guard against other sites posting with the person's sign-in.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
   when it should finish, what is due in the next 24 hours, progress by step), a table of every task to filter and sort, and one
   page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all`, `<machine>` or `<words>`) and `taskq problems` print, drawn
-  from the documents alone. The hub and a signed-in machine both use it, so they print the same.
+  from the documents alone, so the console and the commands show the same.
 
 Who gets in, people (`/ui/`):
 
@@ -760,8 +756,8 @@ Who gets in, people (`/ui/`):
   the state dir, which the file service reads again whenever it changes; without `ui_proxy` the record goes and the console with
   it. When the record cannot be written the health check reports `web:<hub>`.
 - Executor bundles carry neither the console nor the device files. A file server started from a bundle copy (a store operation
-  found none running) serves transfers and agents only; the hub's next health round sees its lower level and restarts it with
-  the console.
+  found none running) serves transfers and agents only; the next step of `taskq hub run` sees its lower level and restarts it
+  with the console.
 
 Who gets in, machines (`/device/`):
 
@@ -769,9 +765,9 @@ Who gets in, machines (`/device/`):
   `taskq login` line to run there; `taskq device list` shows each device, who made its key and its last request;
   `taskq device rm <name>` revokes. Keys are kept in `tunnel_srv/devices/` in the state dir (0600), which the file service reads
   at every request, so a new or revoked key counts at once; each change is an event (kind `device`). A key has a scope
-  (`proto.API_SCOPES`): `read` reads the documents and runs the commands of scope read, `operate` also the actions and the
-  commands of scope operate, `admin` every command the hub has (`taskq device add <name> --scope operate`; with `--replace` for
-  a device that has a key, which then needs `taskq login` again).
+  (`proto.API_SCOPES`): `read` reads the documents and runs the commands of scope read, `operate` also the commands of scope
+  operate, `admin` every command the hub has (`taskq device add <name> --scope operate`; with `--replace` for
+  a device that has a key, which then needs `taskq login` again). A command's `--help` needs only `read`.
 - Every request is signed with the key: method, path and query, the body's digest, the time (within 5 minutes of the hub's) and
   a nonce used once (`proto.DEVICE_AUTH`). Anything else under `/device/` gets 401 with `WWW-Authenticate: taskq-v1`; why a
   signed request was refused goes to `serve.log`, once a minute per reason. Every answer, refusals included, carries the hub's
@@ -788,17 +784,16 @@ On the signed-in machine (`sync/hubclient.py`):
 - Signed in, every command the hub has (Runs, above) typed here is run by the hub, except with `--here`, with `TASKQ_ROOT` set (a
   task on its executor's own queue; a task's command that drops it, as a project's helper asking for the hub queue does, goes to
   the hub), inside a run, or in a project on its own hub. The machine sends the command line, its stdin when the command reads
-  it (`note`, `notify` and `notice set` without text, `add --spec-stdin`, `hub do`), the content of each file a file option names
+  it (`note`, `notify` and `notice set` without text, `add --spec-stdin`), the content of each file a file option names
   (`add --file`) and, inside a checkout of the hub's project (found here, or named with `--project` or `TASKQ_PROJECT`), its
   HEAD: changes not committed in the config dir or the experiment table are not used, and a line on stderr says so, as
   another does when the checkout is behind origin/main, or when its HEAD is not pushed and a read-only command ran in the hub's
   own project instead (one that changes something is refused until it is pushed). It prints what the command prints there as it comes
   and exits with its exit code there. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting (exit 130). While
   the hub cannot be reached it keeps trying for 2 minutes. A command the key's scope does not cover exits 3, naming the scope
-  needed and how to get it. Help (`-h`) is this machine's own.
-- `taskq status` (without `--json`, `--queue` or `--internal`), `taskq problems` (without `--all` or `--json`) and
-  `taskq hub get` are drawn from the hub's documents instead, faster and the same text; in a project on another machine a line on
-  stderr says the hub answered. When no usable answer comes (the hub cannot be reached, it refuses the key, an answer without its
+  needed and how to get it. Help (`-h`) is this machine's own in a project, the hub's outside one.
+- When the hub and this machine speak different versions of the hub API (`API_VERSION`), the command says so: update the hub
+  (`taskq self update` there), then this machine. When no usable answer comes (the hub cannot be reached, it refuses the key, an answer without its
   signature, a proxy's error page in its place) the command says what to do and exits 1. A run whose start is not answered may
   have run all the same: `taskq hub get ops` lists what ran of scope operate and admin, and who asked.
 

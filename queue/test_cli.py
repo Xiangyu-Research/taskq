@@ -117,9 +117,6 @@ class Help(unittest.TestCase):
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
         for args in (("push", "--help"), ("rsync", "--help"), ("--help",)):
             self.assertEqual(old("sync/tunnel.py", *args).returncode, 0, args)
-        for h in ("--help", "-h"):
-            r = subprocess.run(["bash", os.path.join(CORE, "sync", "tunnel_push.sh"), h], env=OLD_ENV, capture_output=True, text=True)
-            self.assertEqual((r.returncode, bool(r.stdout.strip())), (0, True), h)
         self.assertEqual(tree(T), before)
 
 
@@ -173,13 +170,11 @@ class Routing(unittest.TestCase):
         self.assertEqual(taskq("dag", "--who", "nowhere/x", "--check").returncode, 2)
         self.assertEqual(taskq("who", "nowhere/x").returncode, 2)
 
-    def test_pueue_status_and_push_dirs_usage(self):
-        """The two new entry points route to the old scripts: bad usage exits 2, not in the machine table 4, connects to nothing."""
+    def test_pueue_status_usage(self):
+        """pueue-status routes to the old script: bad usage exits 2, not in the machine table 4, connects to nothing."""
         self.assertEqual(taskq("pueue-status", "no-such-machine").returncode, GONE)
         self.assertEqual(old("queue/qs", "no-such-machine").returncode, GONE)
         self.assertEqual(taskq("pueue-status", "site-slurm").returncode, 2, "machine exists but is not a pueue machine: usage error")
-        self.assertEqual(taskq("tunnel", "push-dirs", "site-pueue", T).returncode, 2)
-        self.assertEqual(taskq("tunnel", "push-dirs", "no-such-machine", T, "x", "y").returncode, GONE)
 
     def test_unknown_site_name(self):
         """A name that is not an executor (such as a display label): exit code 4 (internal stage is frozen, still 2), lists what exists, connects to nothing."""
@@ -309,9 +304,14 @@ class Errors(unittest.TestCase):
         self.assertFalse(os.path.exists(mark), "no args: rsync is not run")
         lst = os.path.join(T, "list.txt")
         open(lst, "w").close()
+        tun = [sys.executable, os.path.join(CORE, "sync", "tunnel.py")]
         for way in ("push", "pull"):
-            self.check(("tunnel", way, "NOPE", T, "x", lst), GONE, f"taskq tunnel {way}", "NOPE")
-        self.check(("tunnel", "push", "site-pueue", T, "x", os.path.join(T, "no-list")), 2, "no-list")
+            r = subprocess.run([*tun, way, "NOPE", T, "x", lst], env=OLD_ENV, capture_output=True, text=True)
+            self.assertEqual(r.returncode, GONE, r.stderr[-300:])
+            self.assertIn(f"tunnel.py {way}: no NOPE", r.stderr)
+        r = subprocess.run([*tun, "push", "site-pueue", T, "x", os.path.join(T, "no-list")], env=OLD_ENV, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr[-300:])
+        self.assertIn("no-list", r.stderr)
         src = os.path.join(T, "tsrc")
         os.makedirs(src, exist_ok=True)
         with open(os.path.join(src, "a.txt"), "w") as f:
@@ -319,13 +319,12 @@ class Errors(unittest.TestCase):
         one = os.path.join(T, "one.txt")
         with open(one, "w") as f:
             f.write("a.txt\n")
-        r = taskq("tunnel", "push", "hub", src, "tdst", one, env=env)
+        r = subprocess.run([*tun, "push", "hub", src, "tdst", one], env=dict(OLD_ENV, PATH=env["PATH"]), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
         with open(os.path.join(HOME, "tdst", "a.txt")) as f:
             self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
         self.assertFalse(os.path.exists(mark), "a local copy does not run rsync")
-        self.check(("tunnel", "push-dirs"), 2, "taskq tunnel push-dirs")
-        self.check(("tunnel", "push-dirs", "NOPE", T, "x", "y"), GONE, "taskq tunnel push-dirs", "NOPE")
+        self.check(("tunnel", "push"), 2)
 
     def test_pueue_add(self):
         for args in ((), ("gpu",), ("gpu", "--")):
@@ -400,48 +399,6 @@ class Project(unittest.TestCase):
         self.assertIn("uses a migrated copy", r.stderr)
         r = taskq("notice", "set", "older", "a notice", env=env)
         self.assertEqual(v(), D.VERSION, "a command that changes something migrates it: " + r.stderr[-800:])
-
-    def test_live_project(self):
-        """Read-only commands run in another checkout of the hub's project, or outside any project, read the project the
-        hub's health check runs (proto.LIVE); --here, --project, TASKQ_PROJECT and commands that change things do not."""
-        from proto import LIVE
-        roots = {}
-        for name, url in (("live", "https://github.com/x/y.git"), ("dev", "git@github.com:X/y"), ("other", "https://github.com/x/z.git")):
-            roots[name] = d = os.path.join(T, "lv", name)
-            os.makedirs(d)
-            shutil.copy(os.path.join(PROJ, ".taskq.toml"), d)
-            subprocess.run(["git", "init", "-q", d], check=True)
-            subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
-        live = os.path.expanduser(LIVE.replace("~", HOME, 1))
-        os.makedirs(os.path.dirname(live), exist_ok=True)
-        empty = os.path.join(T, "lv", "empty")
-        os.makedirs(empty)
-        try:
-            with open(live, "w") as f:
-                json.dump(dict(repo=roots["live"], origin="github.com/x/y", t=0), f)
-            want = taskq("status", "--json", cwd=roots["live"]).stdout
-            r = taskq("status", "--json", cwd=roots["dev"])
-            self.assertEqual((r.returncode, r.stdout), (0, want))
-            self.assertIn(f"using the hub's live project {roots['live']} instead of {roots['dev']}", r.stderr)
-            r = taskq("status", "--json", cwd=empty)
-            self.assertEqual((r.returncode, r.stdout), (0, want), "outside any project")
-            self.assertIn("using the hub's live project", r.stderr)
-            self.assertIn("using the hub's live project", taskq("intents", cwd=roots["dev"]).stderr, "listing intents reads only")
-            self.assertNotIn("live project", taskq("intents", "--drop", "1", cwd=roots["dev"]).stderr, "--drop changes things")
-            for args, cwd, env in ((("--here", "status", "--json"), roots["dev"], None), (("status", "--json"), roots["other"], None),
-                                   (("status", "--json"), roots["live"], None), (("--project", roots["dev"], "status", "--json"), empty, None),
-                                   (("status", "--json"), empty, dict(ENV, TASKQ_PROJECT=roots["dev"])), (("stop", "nope"), roots["dev"], None)):
-                self.assertNotIn("live project", taskq(*args, cwd=cwd, env=env).stderr, args)
-            self.assertNotIn("live project", taskq("site", "status", "--help", cwd=roots["dev"]).stderr)
-            r = taskq("hub", "do", "--help", cwd=empty)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("using the hub's live project", r.stderr, "help outside a project: the live project's")
-            r = taskq("nice", "--help", cwd=empty)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--dry-run", r.stdout)
-        finally:
-            os.remove(live)
-        self.assertIn("no project found", taskq("status", cwd=empty).stderr)
 
     def test_status_help_fields(self):
         """taskq status --help lists the --json fields (proto.STATUS_DOC)."""

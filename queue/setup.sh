@@ -6,12 +6,11 @@
 #                              machine without a root runs from its repo clone instead), so what is written there comes from this core
 #                              and the project's current settings, and a new machine gets a bundle at all; then compute groups and
 #                              gpu_log from the machine table, go there the way mtab.py via says (its agent, or ssh) and run
-#                              setup.sh from that bundle (telling it TASKQ_MACHINE); a machine via says is here (this one, or the
-#                              hub's machine without an agent) runs here
+#                              setup.sh from that bundle (telling it TASKQ_MACHINE); this machine runs here
 # Create all groups for the whole machine and set their concurrency; leave other groups (not in the table, created by hand) alone.
-# Timed commands go into this machine's clock (sync/agent.py clock), not crontab; its agent runs them, or on the hub without an
-# agent taskq hub run. crontab keeps only the agent's own line (written by taskq site agent install, refreshed here when the agent
-# is installed; on the hub without an agent removed, and that agent stopped). Lines earlier versions wrote are removed.
+# Timed commands go into this machine's clock (sync/agent.py clock), not crontab; its agent runs them, or on the hub taskq hub run.
+# crontab keeps only the agent's own line (written by taskq site agent install, refreshed here when the agent is installed; none on
+# the hub). Lines earlier versions wrote are removed.
 #   every pueue machine: @reboot on_boot.sh (start pueued, put tasks interrupted by the reboot back; add --gpu-log with gpu_log),
 #                        run from the bundle, a repo clone or an installed taskq (taskq boot)
 #   OUTPUTS["cron"] entries for this machine (cfg.py cron): clone OUTPUTS["origin"] into this machine's repo, each entry calls OUTPUTS["entry"] there
@@ -86,22 +85,19 @@ if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone on
 fi
 printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t", 1) for l in sys.stdin if l.strip()]))' \
     | python3 "$CORE/sync/agent.py" clock "$me"
-# crontab: the agent's own line, refreshed when installed.
-# The hub without an agent in the table runs its clock under taskq hub run: its agent's line goes and a running agent stops
-AG=${TASKQ_AGENT_HOME:-$HOME}/.local/share/taskq/agent.py hubrun=
-[[ -z $($M get . agent) && " $($M names hub) " == *" $me "* ]] && hubrun=1
+# crontab: the agent's own line, refreshed when installed; the hub runs its clock under taskq hub run, without an agent
+AG=${TASKQ_AGENT_HOME:-$HOME}/.local/share/taskq/agent.py hub=
+[[ " $($M names hub) " == *" $me "* ]] && hub=1
 if command -v crontab > /dev/null; then
     cur=$(crontab -l 2> /dev/null || true)
-    new=$(printf '%s\n' "$cur" | { if [[ -n $hubrun ]]; then grep -v -- "# taskq-agent $me\$"; else cat; fi; } || true)
+    new=$(printf '%s\n' "$cur" | { if [[ -n $hub ]]; then grep -v -- "# taskq-agent $me\$"; else cat; fi; } || true)
     [[ $new == "$cur" ]] || printf '%s\n' "$new" | crontab -
-    if [[ -z $hubrun && -f $AG ]]; then
+    if [[ -z $hub && -f $AG ]]; then
         python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)" "$AG"
         python3 "$AG" ensure "$me" || echo "$me: the agent did not start" >&2
     fi
 fi
-if [[ -n $hubrun ]]; then
-    [[ -f $AG ]] && python3 "$AG" stop "$me"
-    echo "$me: the hub without an agent, its clock runs under taskq hub run"
+if [[ -n $hub ]]; then echo "$me: the hub, its clock runs under taskq hub run"
 elif [[ ! -f $AG ]]; then echo "$me: no agent installed, its clock does not run until taskq site agent install $me (on the hub)" >&2; fi
 echo "$me clock:"; printf '  %s\n' "${clock[@]}"
 $P status

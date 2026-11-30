@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """What taskq status (with --all or <words>) and taskq problems print, made from the hub API's documents
-(proto.API_SUMMARY, API_TASKS) and nothing else: the hub (monitor/summary.py, monitor/notice.py) and a machine that reads the
-hub over the network (sync/hubclient.py) print the same. Times are shown in this machine's time zone; machine labels and
+(proto.API_SUMMARY, API_TASKS) and nothing else (monitor/summary.py, monitor/notice.py). Times are shown in this machine's time zone; machine labels and
 the words for where a task is come from the document.
 """
 import os
@@ -145,12 +144,6 @@ def doc_list():
     """The documents of the hub API (proto.API_DOCS), one line each, as taskq hub get --help lists them."""
     w = max(map(len, P.API_DOCS)) + 2
     return [f"  {n:{w}}{' '.join(f'{k}=<value>' for k in needs)}{' ' if needs else ''}{text}" for n, (needs, takes, text) in P.API_DOCS.items()]
-
-
-def action_list():
-    """The actions of the hub API (proto.API_ACTIONS), one line each with the scope they need, as taskq hub do --help lists them."""
-    w = max(map(len, P.API_ACTIONS)) + 2
-    return [f"  {n:{w}}{text} [{scope}; {', '.join([*needs, *(f'[{k}]' for k in takes)])}]" for n, (needs, takes, scope, text) in P.API_ACTIONS.items()]
 
 
 def problems(doc):

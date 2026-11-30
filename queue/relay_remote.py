@@ -22,8 +22,6 @@ import common as C  # noqa: E402
 import remote as R  # noqa: E402
 import slurm as SL  # noqa: E402
 
-JOB_WAIT = 600  # max wait to get scheduled when running in a CPU job (machines.py transfer_job)
-
 
 class NoSlot(RuntimeError):
     """The CPU job could not be scheduled this time."""
@@ -71,12 +69,23 @@ def ssh_argv():
     return shlex.split(os.environ.get("RELAY_SSH", C.XSSH)) + C.SSH[1:]  # RELAY_SSH is for tests only
 
 
-def master_down(m):
-    """True when machine entry m uses an ssh master connection (ssh_master) and it is down: do not open another connection
-    (repeated auth failures on a relay site get it locked)."""
+def unreachable(name):
+    """Why not to contact that machine now, None to go ahead: paused (taskq pause); its agent has not called lately (agent=True);
+    its persistent ssh connection is down (ssh_master: opening another could fail its sign-in, and repeated failures lock the
+    account). Other ways there count as reachable: a failed connection shows where it is used."""
+    m = conf(name)
+    if M.paused(name):
+        return "paused"
+    if name == M.whoami():
+        return None
+    if m.get("agent"):
+        argv, why = [C.XSSH, "--machine", name, "-O", "check"], "its agent has not called lately"
+    elif m.get("ssh_master") and m.get("ssh"):
+        argv, why = ssh_argv()[:1] + ["-O", "check", m["ssh"]], "its persistent ssh connection is down"
+    else:
+        return None
     import subprocess
-    return bool(m.get("ssh_master") and m.get("ssh")) and subprocess.run(
-        ssh_argv()[:1] + ["-O", "check", m["ssh"]], capture_output=True, timeout=30).returncode != 0
+    return why if subprocess.run(argv, capture_output=True, timeout=30).returncode else None
 
 
 def site_argv(name, cmd, timeout=300):
@@ -124,13 +133,13 @@ def push_nice(name, keys, nice, dry=False):
     """taskq nice on the hub, for keys assigned to executor name: change their nice in its queue now, as the health check's rnice
     would on its next round (only that field, only those keys) → lines to print. Left as is there: keys not sent yet (staging
     sends the hub's nice), done, failed or bad ones (rnice skips them too); a running one keeps running, only its stored nice
-    changes. Paused, ssh master down or queue unreadable: nothing is sent (no new connection), the health check follows later.
+    changes. Not reachable (unreachable) or queue unreadable: nothing is sent (no new connection), the health check follows later.
     dry: only the lines, with "would set"."""
-    m = conf(name)
-    L = m["label"]
+    L = conf(name)["label"]
     later = "the health check sets it there once it can read that queue"
-    if M.paused(name) or master_down(m):
-        return [f"{L}: not contacted (paused, or its ssh master connection is down); {later}"]
+    why = unreachable(name)
+    if why:
+        return [f"{L}: not contacted ({why}); {later}"]
     r = rtq(name, "status --json --internal")
     q = S.json_in(r[1]) if r and r[0] == 0 else None
     if not isinstance(q, dict):
@@ -159,10 +168,11 @@ def push_nice(name, keys, nice, dry=False):
 
 def push_forget(name, keys):
     """taskq retry on the hub, for keys assigned to executor name: clear their failures in its queue now (taskq.py forget there), so
-    a failed one is claimed again and resumes from its progress → lines to print. Paused or ssh master down: nothing is sent."""
+    a failed one is claimed again and resumes from its progress → lines to print. Not reachable (unreachable): nothing is sent."""
     L = conf(name)["label"]
-    if M.paused(name) or master_down(conf(name)):
-        return [f"{L}: not contacted (paused, or its ssh master connection is down); run taskq retry again once it is reachable"]
+    why = unreachable(name)
+    if why:
+        return [f"{L}: not contacted ({why}); run taskq retry again once it is reachable"]
     r = rtq(name, "forget -- " + " ".join(shlex.quote(k) for k in keys))
     if not r or r[0]:
         return [f"could not clear failures on {L} for {', '.join(keys)}: {err_tail((r or [0, 'ssh unreachable'])[1], 150)}"]
@@ -171,11 +181,12 @@ def push_forget(name, keys):
 
 def push_stop(name, keys, why):
     """taskq rm, move or now on the hub, for keys assigned to executor name: stop them in its queue now (taskq.py stop there), as the
-    health check's rstop would on its next round → lines to print. Paused or ssh master down: nothing is sent."""
+    health check's rstop would on its next round → lines to print. Not reachable (unreachable): nothing is sent."""
     L = conf(name)["label"]
     later = "the health check stops it there on its next round"
-    if M.paused(name) or master_down(conf(name)):
-        return [f"{L}: not contacted (paused, or its ssh master connection is down); {later}"]
+    why = unreachable(name)
+    if why:
+        return [f"{L}: not contacted ({why}); {later}"]
     r = rtq(name, f"stop --why {shlex.quote(why)} -- " + " ".join(shlex.quote(k) for k in keys))
     if not r or r[0]:
         return [f"could not stop {', '.join(keys)} on {L} now ({err_tail((r or [0, 'ssh unreachable'])[1], 150)}); {later}"]
@@ -239,8 +250,8 @@ def op(name, what, data=None, timeout=600, job=None, say=None, script="site_ops.
     guard += f" || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard, bundle)} {py(name)} {sh} {what}"
     if job:
-        cmd = f"srun -I{JOB_WAIT} {job} -J {SL.jobname(m.get('job_names'))} bash -c {shlex.quote(cmd)}"
-        timeout += JOB_WAIT
+        cmd = f"srun -I{proto.JOB_WAIT} {job} -J {SL.jobname(m.get('job_names'))} bash -c {shlex.quote(cmd)}"
+        timeout += proto.JOB_WAIT
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:

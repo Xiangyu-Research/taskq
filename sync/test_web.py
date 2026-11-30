@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices (documents
-and actions), and the console page, on the file service. Run on the hub."""
+"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices (documents;
+runs: sync/test_runs.py), and the console page, on the file service. Run on the hub."""
 import atexit
 import gzip
 import http.client
@@ -74,9 +74,16 @@ ok("parameters: refused with the reason: a field without =, a name that is not o
 # ---------------- answers: made by a command, kept for a while ----------------
 FAKE = os.path.join(T, "fake.py")
 RUNS = os.path.join(T, "runs")
+LP, LIVEF = os.path.join(T, "liveproj"), os.path.join(T, "live.json")
+os.makedirs(LP)
+open(os.path.join(LP, web.project.NAME), "w").close()
+with open(LIVEF, "w") as f:
+    json.dump(dict(repo=LP, origin=None, t=0), f)
 with open(FAKE, "w") as f:
     f.write('''import json, os, sys, time
-name, p = sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:])
+a = sys.argv[1:]
+assert a[0] == "--project" and a[2:4] == ["hub", "get"], a
+name, p = a[4], dict(x.split("=", 1) for x in a[5:])
 def mark(c):
     with open(%r, "a") as f:
         f.write(c)
@@ -91,7 +98,7 @@ if name == "flaky" and os.environ.get("FAKE_FAIL"):
 elif name in ("echo", "slow", "big", "flaky"):
     print("a line before the document")
     sys.stdout.flush()
-    sys.stdout.buffer.write(json.dumps(dict(version=1, argv=sys.argv[1:], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
+    sys.stdout.buffer.write(json.dumps(dict(version=1, argv=a[4:], live=a[1], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
                                             pad="x" * (5000 if name == "big" else 0)), ensure_ascii=False).encode() + b"\\n")
 elif name == "gone":
     err("not_found", "no such thing")
@@ -116,47 +123,6 @@ mark("e")
 sys.exit(code)
 ''' % (RUNS, web.project.REBASE))
 CMD = [sys.executable, FAKE]
-ACTF = os.path.join(T, "act.py")
-ACTS = os.path.join(T, "acts")
-with open(ACTF, "w") as f:
-    f.write('''import json, os, sys, time
-name, by, scope = sys.argv[1], sys.argv[sys.argv.index("--by") + 1], sys.argv[sys.argv.index("--scope") + 1]
-body = sys.stdin.buffer.read()
-def mark(c):
-    with open(%r, "a") as f:
-        f.write(c)
-def err(kind, text, code):
-    print(json.dumps(dict(version=1, error=dict(kind=kind, text=text))))
-    mark("e")
-    sys.exit(code)
-mark("s")
-if name == "slow":
-    time.sleep(json.loads(body)["t"])
-if scope != "operate":
-    err("forbidden", f"{name} needs the scope operate; this caller has {scope}", 3)
-if name == "summary":
-    err("not_allowed", "summary is a document: read it (GET)", 2)
-if name == "crash":
-    sys.stderr.write("Traceback (most recent call last):\\nValueError: boom\\n")
-    mark("e")
-    sys.exit(1)
-seen = dict(argv=sys.argv[1:], body=body.decode(), cwd=os.getcwd(), env=[k for k in %r + ("TASKQ_DRY", "TASKQ_BY") if k in os.environ])
-print(json.dumps(dict(version=1, action=name, rc=0, out=[json.dumps(seen)], err=["a line on stderr"])))
-mark("e")
-''' % (ACTS, web.project.REBASE))
-ACT = [sys.executable, ACTF]
-
-
-def acts():
-    try:
-        with open(ACTS) as f:
-            s = f.read()
-        os.unlink(ACTS)
-        return s
-    except OSError:
-        return ""
-
-
 def runs(reset=True):
     try:
         with open(RUNS) as f:
@@ -180,13 +146,16 @@ D = os.path.join(T, "srv")
 os.mkdir(D, 0o700)
 logs = []
 os.environ["TASKQ_PROJECT"] = "/somewhere/else"
-docs = web.Documents(D, CMD, logs.append)
+nolive = web.Documents(D, CMD, logs.append, os.path.join(T, "nolive.json")).get("echo", [])[0]
+ok("no live project recorded yet: failed, saying so, and nothing made", kind(nolive) == (500, "failed")
+   and "no live project yet" in body(nolive)["error"]["text"] and runs() == "", body(nolive))
+docs = web.Documents(D, CMD, logs.append, LIVEF)
 a, age = docs.get("echo", [("key", "a/b/1"), ("n", "中")])
-ok("a document: the command's last output line as it is, made in the file service's dir with the document and its parameters "
-   "as arguments and without this process's project variables (the command finds the hub's live project itself); its age: "
-   "seconds since its making began",
-   a.status == 200 and a.raw == a.raw.strip() and body(a)["argv"] == ["echo", "key=a/b/1", "n=中"] and os.path.samefile(body(a)["cwd"], D)
-   and body(a)["project"] == [] and a.gz is None and 0 < age < 10, (a, age))
+ok("a document: the command's last output line as it is, made in the file service's dir by taskq hub get in the hub's live "
+   "project (proto.LIVE) with the document and its parameters as arguments and without this process's project variables; its "
+   "age: seconds since its making began",
+   a.status == 200 and a.raw == a.raw.strip() and body(a)["argv"] == ["echo", "key=a/b/1", "n=中"] and body(a)["live"] == LP
+   and os.path.samefile(body(a)["cwd"], D) and body(a)["project"] == [] and a.gz is None and 0 < age < 10, (a, age))
 del os.environ["TASKQ_PROJECT"]
 ok("kept: the same document and parameters again within API_CACHE come from memory, in whatever order the parameters are given",
    docs.get("echo", [("n", "中"), ("key", "a/b/1")])[0] is a and runs() == "se")
@@ -223,14 +192,14 @@ ts = [threading.Thread(target=lambda: got.append(docs.get("slow", [("t", "0.5")]
 [x.join() for x in ts]
 ok("requests for a document being made wait for it: made once, the same answer for all", runs() == "se" and len(got) == 6 and all(x is got[0] for x in got))
 web.P.API_BUILDS = 1
-one = web.Documents(D, CMD)
+one = web.Documents(D, CMD, live=LIVEF)
 ts = [threading.Thread(target=one.get, args=("slow", [("t", "0.2"), ("i", str(i))])) for i in range(3)]
 [x.start() for x in ts]
 [x.join() for x in ts]
 web.P.API_BUILDS = 4
 ok("at most API_BUILDS documents are made at once; the others wait their turn", runs() == "sesese")
 web.P.API_KEPT = 2
-few = web.Documents(D, CMD)
+few = web.Documents(D, CMD, live=LIVEF)
 k1, k2, k3 = (few.get("echo", [("i", str(i))])[0] for i in range(3))
 ok("at most API_KEPT answers are kept: with every place fresh, a further document is made each time it is asked for",
    len(few.slots) == 2 and few.get("echo", [("i", "0")])[0] is k1 and few.get("echo", [("i", "1")])[0] is k2 and runs() == "sesese"
@@ -260,7 +229,7 @@ def timed(d, name, params):
 
 
 web.P.API_WAIT = 0.3
-st = web.Documents(D, CMD)
+st = web.Documents(D, CMD, live=LIVEF)
 K, KK = [("i", "s")], ("echo", (("i", "s"),))
 first = st.get("echo", K)[0]
 st.slots[KK].made -= P.API_CACHE
@@ -363,7 +332,7 @@ def err(r):
 U, API = P.UI_PREFIX, P.UI_PREFIX + P.API_PATH
 USER = {P.UI_USER_HEADER: "alice"}
 glog = []
-gw = web.Gateway(D, CMD, glog.append, ACT)
+gw = web.Gateway(D, CMD, glog.append, LIVEF)
 port = serve(D, gw)
 NONE = ask(port, "/nothing/here")
 ok("no record yet: nothing under the mount, signed-in header or not, and a browser at the root is not sent on",
@@ -397,13 +366,12 @@ ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encodi
    and int(h["Content-Length"]) == len(z) < len(plain[1]))
 s, b_, h = ask(port, API + "big", "HEAD", **USER)
 ok("HEAD: what GET answers, without the body", (s, b_, h["Content-Length"]) == (200, b"", str(len(plain[1]))) and ask(port, U, "HEAD", **USER)[:2] == (200, b""))
-acts()
 r = [ask(port, p, m, **USER) for p in (API + "echo", API + "nice", API, U, U + "app.js") for m in ("POST", "PUT")]
-ok("another method on a route: not_allowed, naming the methods it takes; people run no actions (POST is not taken on a name)",
-   [err(x) for x in r] == [(405, "not_allowed")] * 10 and all(x[2]["Allow"] == "GET, HEAD" for x in r) and acts() == "")
+ok("another method on a route: not_allowed, naming the methods it takes (POST is not taken on a name)",
+   [err(x) for x in r] == [(405, "not_allowed")] * 10 and all(x[2]["Allow"] == "GET, HEAD" for x in r))
 ok("only the routes exist: any other path under the mount is the file service's plain 404, whatever the method",
    [ask(port, p, **USER) for p in (U + "nope", U + "index.html", U + "app.js/", U + "../serve.key", U + "%2e%2e/serve.key", U + "/", U + "./", "/%75i/", "/UI/",
-                                   U + "api", U + "api/", API.rstrip("/"), U + "api/v2/echo", API + "Echo", API + "echo/", API + "echo/x", API + "%65cho")] == [NONE] * 17
+                                   U + "api", U + "api/", API.rstrip("/"), U + f"api/v{P.API_VERSION - 1}/echo", API + "Echo", API + "echo/", API + "echo/x", API + "%65cho")] == [NONE] * 17
    and [ask(port, U + "nope", m, **USER) for m in ("POST", "PUT", "HEAD")] == [NONE] * 3)
 ok("nobody signed in (no header, or an empty one): the same plain 404 on every route and for every method",
    [ask(port, U + n) for n in ("", "app.js", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 4 and ask(port, U.rstrip("/")) == NONE
@@ -472,9 +440,8 @@ ok("refusals for a device are signed too: a query that cannot be taken, the comm
                                           dask(DV), dask(DAPI + "Echo"))]
    == [(400, "bad_request", True), (404, "not_found", True)] + [(404, "not_found", True)] * 4)
 r = [ask(port, p, m, **USER) for p, m in ((DAPI, "POST"), (DV + "nope", "POST"), (DAPI, "PUT"), (DV + "nope", "PUT"), (DAPI + "echo", "PUT"))]
-ok("another method: 405 naming the methods the path takes (POST only on a name: a document's or an action's), before credentials "
-   "are looked at (its body is left unread), unsigned",
-   [err(x) for x in r] == [(405, "not_allowed")] * 5 and [x[2]["Allow"] for x in r] == ["GET, HEAD"] * 4 + ["GET, HEAD, POST"]
+ok("another method: 405 naming the methods the path takes, before credentials are looked at (its body is left unread), unsigned",
+   [err(x) for x in r] == [(405, "not_allowed")] * 5 and [x[2]["Allow"] for x in r] == ["GET, HEAD"] * 5
    and not any(P.DEVICE_SIG in x[2] for x in r), r)
 auth, _ = devices.credential("mac", mac["secret"], "GET", DAPI)
 first, again = ask(port, DAPI, Authorization=auth), ask(port, DAPI, Authorization=auth)
@@ -502,38 +469,10 @@ ok("a key revoked: refused at once", dask(DAPI)[0] == 401)
 ok("device credentials count for nothing under the people's mount", ask(port, API, Authorization=devices.credential("x", "y" * 43, "GET", API)[0]) == NONE)
 mac = keys.add("mac", "read", "test@here")
 
-# ---------------- devices: actions ----------------
+# ---------------- devices: a run's body ----------------
 op = keys.add("op", "operate", "test@here")
-acts()
-os.environ.update(TASKQ_PROJECT="/somewhere/else", TASKQ_DRY="1", TASKQ_BY="someone else")
-s, b_, h, good = dask(DAPI + "nice", rec=op, method="POST", body='{"keys":["a/b/1"],"nice":5}'.encode(), **{"Content-Type": "application/json"})
-for k in ("TASKQ_PROJECT", "TASKQ_DRY", "TASKQ_BY"):
-    del os.environ[k]
-o = json.loads(b_) if s == 200 else {}
-seen = json.loads(o["out"][0]) if o else {}
-ok("an action for a device of scope operate: run by the command in the file service's dir for the caller (by: device <name>, its "
-   "scope), the body on its stdin, without project variables, TASKQ_DRY or TASKQ_BY; its answer as it printed it, signed",
-   s == 200 and good and seen["argv"] == ["nice", "--by", "device op", "--scope", "operate"] and seen["body"] == '{"keys":["a/b/1"],"nice":5}'
-   and os.path.samefile(seen["cwd"], D) and seen["env"] == [] and o["err"] == ["a line on stderr"] and "Allow" not in h and acts() == "se", (s, b_))
-ok("the same action again is run again: never kept", dask(DAPI + "nice", rec=op, method="POST", body=b"{}")[0] == 200 and acts() == "se")
-r = [dask(DAPI + n, rec=rec, method="POST", body=b"{}") for n, rec in (("nice", mac), ("summary", op), ("crash", op))]
-ok("the command's refusals and failures for an action, signed: forbidden for a key of scope read, not_allowed (with Allow) for a "
-   "document, failed for a crash with its last error line",
-   [(x[0], err(x[:3])[1], x[3]) for x in r] == [(403, "forbidden", True), (405, "not_allowed", True), (500, "failed", True)]
-   and r[1][2]["Allow"] == "GET, HEAD" and "ValueError: boom" in json.loads(r[2][1])["error"]["text"] and acts() == "sesese", r)
-runs()
-r = [dask(DAPI + "echo?k=2", rec=op)[0] for _ in range(2)]
-seen = runs()
-dask(DAPI + "nice", rec=op, method="POST", body=b"{}")
-acts()
-ok("a document made before an action does not serve after it: the queue may have changed",
-   r == [200, 200] and seen == "se" and dask(DAPI + "echo?k=2", rec=op)[0] == 200 and runs() == "se", (r, seen))
-x = dask(DAPI + "nice?keys=a", rec=op, method="POST", body=b"{}")
-ok("an action with a query: bad_request, signed; nothing run", (x[0], err(x[:3])[1], x[3]) == (400, "bad_request", True) and acts() == "", x)
-x = dask(DAPI + "nice", rec=op, method="POST", body=b'{"nice":6}', signed=b'{"nice":5}')
-ok("the credentials cover the body: another body than the one signed is refused; nothing run", x[0] == 401 and acts() == "", x)
-x = dask(DAPI + "Nice", rec=op, method="POST", body=b"{}")
-ok("an action name that is not one: not_found, signed; nothing run", (x[0], err(x[:3])[1], x[3]) == (404, "not_found", True) and acts() == "")
+ok("a run that changed the queue: the documents kept so far neither serve nor stand in (Runs calls Documents.forget)",
+   gw.runs.changed == gw.docs.forget)
 
 
 def raw(head, body=b"", wait=10):
@@ -558,41 +497,20 @@ def raw(head, body=b"", wait=10):
         c.close()
 
 
-auth, _ = devices.credential("op", op["secret"], "POST", DAPI + "nice", b"{}")
-head = f"POST {DAPI}nice HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n"
+auth, _ = devices.credential("op", op["secret"], "POST", DAPI + P.API_RUNS, b"{}")
+head = f"POST {DAPI}{P.API_RUNS} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n"
 web.BODY_WAIT = 0.5
 t0 = time.time()
-r = [raw(head + f"Content-Length: {P.API_BODY + 1}\r\n\r\n", b"{" * 10), raw(head + "Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"),
+r = [raw(head + f"Content-Length: {P.RUN_BODY + 1}\r\n\r\n", b"{" * 10), raw(head + "Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"),
      raw(head + "\r\n"), raw(head + "Content-Length: 10\r\n\r\n", b"{}"), raw(head + "Content-Length: x\r\n\r\n", b"{}")]
 web.BODY_WAIT = 30
 ok("a body that is too long, chunked, without Content-Length, not all sent within BODY_WAIT, or of a length that is not one: "
-   "bad_request, unsigned, the connection closed; nothing run",
-   r == [(400, True, True)] * 5 and acts() == "" and time.time() - t0 < 5, r)
+   "bad_request, unsigned, the connection closed",
+   r == [(400, True, True)] * 5 and time.time() - t0 < 5, r)
 r = raw(head + "Content-Length: 2\r\n\r\n", b"{}")
-ok("a body sent as it should be, over a connection kept open: run, and the connection stays open", r == (200, False, False) and acts() == "se", r)
+ok("a body sent as it should be, over a connection kept open: read and answered for the device (here: refused, signed), and the "
+   "connection stays open", r == (400, False, False), r)
 
-got = []
-ts = [threading.Thread(target=lambda: got.append(dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":0.5}'))) for _ in range(2)]
-[x.start() for x in ts]
-[x.join() for x in ts]
-ok("actions run one at a time: the second waits for the first", [x[0] for x in got] == [200, 200] and acts() == "sese", [x[:2] for x in got])
-web.P.API_DO_WAIT = 0.2
-got = []
-ts = [threading.Thread(target=lambda: got.append(dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":1}'))) for _ in range(2)]
-ts[0].start()
-time.sleep(0.3)
-ts[1].start()
-[x.join() for x in ts]
-web.P.API_DO_WAIT = 20
-ok("an action waiting more than API_DO_WAIT for the one before: busy, signed, not run",
-   sorted((x[0], err(x[:3])[1], x[3]) for x in got) == [(200, None, True), (503, "busy", True)] and acts() == "se"
-   and "try again" in json.loads(next(x[1] for x in got if x[0] == 503))["error"]["text"], [x[:2] for x in got])
-web.P.API_DO_TIMEOUT, web.DO_SLACK = 0.3, 0
-x = dask(DAPI + "slow", rec=op, method="POST", body=b'{"t":3}')
-web.P.API_DO_TIMEOUT, web.DO_SLACK = 60, 10
-ok("an action not done in time: timeout, signed, saying it may have changed something, and a line in the log",
-   (x[0], err(x[:3])[1], x[3]) == (503, "timeout", True) and "may have changed something" in json.loads(x[1])["error"]["text"]
-   and any("slow for device op not done within" in y for y in glog), x)
 keys.remove("op")
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------

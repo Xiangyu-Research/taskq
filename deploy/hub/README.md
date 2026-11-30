@@ -39,18 +39,6 @@ Another machine-table machine on the same host (`ssh=None`, such as the host as 
 files but not its processes. Its root must lie inside `HUB_DATA`, where both see the same paths, so transfers between them stay
 local copies.
 
-## Moving a hub that ran on the host
-
-1. Stop the host's hub: its clock (`echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <machine>`) and its file server
-   (the PID in `~/.local/state/taskq/tunnel_srv/serve.pid`); a hub pueue task still running finishes first.
-2. Move the hub's state out of the way on the host and copy it into the home volume: `~/.local/state/taskq` and
-   `~/.config/taskq` without the host agent's `agent-<machine>.*` files, which stay. Nothing of the hub's may stay behind on the
-   host: a hub database left there is still read by commands typed on the host with `--here`.
-3. `docker compose up -d --build`, then in the container `taskq site setup <machine>` for the host as an executor (its agent's
-   clock now runs only its own timed commands).
-4. Sign the host in like any other machine: `taskq device add <machine> --scope <scope>` in the container, `taskq login <url>` on
-   the host.
-
 `taskq env lock` needs conda, which the image does not have: run it on the host with `TASKQ_STATE` set to the volume's
 `home/.local/state/taskq`, so the packages it fetches land in the hub's wheelhouse.
 

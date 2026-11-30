@@ -339,7 +339,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     """Build env on that machine → (exit code, the last lines of output). dry: return the command and script only. v:
     variant (default from the table entry). With a lock: check the space first (not enough → no build, write .failed,
     exit 1), and an executor first gets the packages into its blobs (pinned until the build ends; no CPU job slot →
-    EXIT["stage_later"]). A machine with an ssh master that is down → EnvError (no fresh connection). run(machine, command,
+    EXIT["stage_later"]). A machine not reachable now (relay_remote.unreachable) → EnvError (no fresh connection). run(machine, command,
     timeout, input=) → (rc, out, err) runs the build there (default common.run_on)."""
     import relay_remote as RM
     m = M.machine(name)
@@ -355,8 +355,9 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     if dry:
         pre = f"first put {len(files)} packages into {store}\n" if lk and relay else ""
         return 0, pre + f"run on {where}: {cmd}\n" + script
-    if RM.master_down(m):
-        raise EnvError(f"the ssh master to {name} is down, not building this time")
+    why = RM.unreachable(name)
+    if why:
+        raise EnvError(f"{name} is not reachable now ({why}), not building this time")
     import common as C
     run = run or C.run_on
     h = vhash(env, v)
@@ -435,12 +436,12 @@ def classify(rows, want, now):
 
 
 def read_rows(name, envs_, run=None):
-    """→ (the remote marker files, the time over there); unreachable (or the ssh master down) → None. run: as build takes it."""
+    """→ (the remote marker files, the time over there); unreachable (relay_remote.unreachable) → None. run: as build takes it."""
     m = M.machine(name)
     if not envs_:
         return {}, time.time()
     import relay_remote as RM
-    if run is None and RM.master_down(m):
+    if run is None and RM.unreachable(name):
         return None
     import common as C
     run = run or C.run_on

@@ -262,8 +262,7 @@ TREE = {
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last health check;\n"
                   "monitor/summary.py). --all: every task grouped by state; <words>: tasks whose key has every word.\n"
                   "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
-                  "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine); the forms without --json and --queue\n"
-                  "are drawn from the hub's documents.\n"
+                  "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine).\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
@@ -347,14 +346,6 @@ TREE = {
     "tunnel": Group("transfer large files through the tunnel", {
         "rsync": Cmd("rsync stand-in: transfer through the tunnel first, then run rsync unchanged", py("tunnel", "rsync", prog="taskq tunnel"),
                      "<rsync args> <source> <target>", help_in=rsync_help),
-        "push": Cmd("this machine -> the other side", py("tunnel", "push", prog="taskq tunnel"), "<machine> <local source dir> <target dir there> <list>",
-                    "the list has one path per line, relative to the source dir"),
-        "pull": Cmd("the other side -> this machine", py("tunnel", "pull", prog="taskq tunnel"), "<machine> <source dir there> <local target dir> <list>",
-                    "the list has one \"relative path<TAB>bytes\" per line"),
-        "push-dirs": Cmd("this machine -> the other side, whole subdirs, verify after transfer", sh("sync/tunnel_push.sh"),
-                         "<machine> <local source dir> <target dir there (relative to home)> <subdir>...",
-                         "transfers through tunnel push; before it starts, puts an unfinished marker in each subdir there; at the end both sides md5 every file and compare, and only then removes the markers.\n"
-                         "files already there with the same size and mtime are skipped; an interrupted run continues. Takes tens of minutes; run it in the background or tmux"),
     }),
     "pad": Group("GPU pad inside a job", {
         "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
@@ -399,13 +390,10 @@ TREE = {
         "list": Cmd("the devices, who made each key and when each last asked something ([--json])", py("devices", "list", prog="taskq device"), own_help=True),
         "rm": Cmd("revoke keys: their requests are refused from now on (<name>...)", py("devices", "rm", prog="taskq device"), own_help=True),
     }),
-    "hub": Group("the hub: its API (documents to read, actions to run; fields are add-only) and its own services", {
+    "hub": Group("the hub: its API (documents to read; fields are add-only) and its own services", {
         "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
                    py("hubapi", prog="taskq hub get"), own_help=True),
-        "do": Cmd("run one action of the hub API (a change to the hub queue) as the file service runs it for a caller (<action> [--by WHO] "
-                  "[--scope SCOPE], parameters as a JSON object on stdin; prints what the command printed and its exit code as a line of JSON)",
-                  py("hubact", prog="taskq hub do"), own_help=True),
-        "run": Cmd("on a hub without an agent (its container's main process): keep its pueue daemon, clock and file server running, in "
+        "run": Cmd("on the hub (its container's or service's main process): keep its pueue daemon, clock and file server running, in "
                    "the foreground until stopped (--check: whether one is up here)", py("hubrun", prog="taskq hub run"), own_help=True),
     }, hidden=True),
     "internal": Group("steps the scheduler queues itself", {
@@ -435,9 +423,8 @@ def top_help():
         lines.append("")
     hidden = [n for n, c in TREE.items() if c.hidden]
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
-              "  --here          read this checkout; without it, read-only commands run in another checkout of the hub's project",
-              "                  (or outside any project) read the project the hub's health check runs; on a machine signed in to a hub",
-              "                  (taskq login), the hub runs its commands instead (queue/README.md \"Runs\")", "  --version       version", "  -h, --help      this page", "",
+              "  --here          run here, in this checkout; without it, on a machine signed in to a hub (taskq login), the hub runs",
+              "                  its commands instead (queue/README.md \"Runs\")", "  --version       version", "  -h, --help      this page", "",
               f"help for one command: taskq <command> --help. Low-level commands ({', '.join(hidden)}): taskq <name> --help"]
     return "\n".join(lines)
 
@@ -451,7 +438,6 @@ def unknown(name, choices, prog):
 
 READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "pueue-status", "site status", "smoke status",
              "switches", "intents", "hub get", "device list"}
-LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 
 
 def raised(cmd, argv):
@@ -485,41 +471,16 @@ def forward(cmd, argv, here, root):
     return hc
 
 
-def live_root(found):
-    """The hub's live project (proto.LIVE, written by each health round) for a read-only command: when it names a project
-    and none was found here, or the one found is another checkout of the same git origin -> its root; else None."""
-    import json
-    import project
-    import proto
-    try:
-        with open(os.path.expanduser(proto.LIVE)) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return None
-    root = d.get("repo") if isinstance(d, dict) else None
-    if not root or not os.path.isfile(os.path.join(root, project.NAME)):
-        return None
-    if found and (os.path.realpath(found) == os.path.realpath(root) or not d.get("origin") or project.origin(found) != d["origin"]):
-        return None
-    return root
-
-
-def use_project(explicit, live=False):
-    """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout).
-    live (a READ_ONLY or LIVE command without --here, or help asked for outside a project): the hub's live project instead,
-    when live_root gives one."""
+def use_project(explicit):
+    """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout)."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import project
     root = project.find(explicit)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     if given and not os.path.isfile(os.path.join(root, project.NAME)):
         raise ValueError(f"{root} has no {project.NAME}")
-    live = live_root(root) if live and not given else None
-    if live:
-        say(f"using the hub's live project {live}" + (f" instead of {root} (--here: this checkout)" if root else ""))
-        os.environ["TASKQ_PROJECT"] = root = live
     if root:
-        project.export(root, force=bool(explicit or live))
+        project.export(root, force=bool(explicit))
     return root
 
 
@@ -558,7 +519,6 @@ def main(argv):
     reads = (name in READ_ONLY or f"{name} {rest[0] if rest else ''}" in READ_ONLY) and not raised(name, rest)
     if reads:
         os.environ["TASKQ_DRY"] = "1"
-    read_only = reads and not here and not set(rest) & set(HELP)
     if name == "help":  # taskq help [command...] = taskq [command...] --help
         return main([*rest, "--help"]) if rest else main(["--help"])
     node = TREE.get(name)
@@ -579,19 +539,13 @@ def main(argv):
         return node.fn(rest, prog)
     try:
         asking = bool(set(rest) & set(HELP))
-        root = use_project(explicit, read_only or (prog[len("taskq "):] in LIVE and not here and not asking))
-        if root is None and asking and not here:  # help outside a project: the hub's live project's, on the hub
-            root = use_project(explicit, True)
+        root = use_project(explicit)
     except ValueError as e:
         say(str(e))
         return USAGE
     cmd = prog[len("taskq "):]
     hc = forward(cmd, rest, here, root)
-    if hc and hc.answers(cmd, rest) and (not asking or root is None):  # the forms the hub's documents hold; their help needs no project
-        if root:
-            say(f"asking the hub this machine is signed in to instead of {root} (--here: this checkout)")
-        return run(lambda: hc.answer(cmd, rest), prog, rest)
-    if hc and not asking:
+    if hc and (not asking or root is None):  # help outside a project: the hub's project's
         return run(lambda: hc.forward(cmd, rest, root), prog, rest)
     if not has_config():
         say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")

@@ -139,8 +139,8 @@ def setup():
     assert c[0][0] == "@reboot" and "--gpu-log" not in c[0][1] and c[1:] == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"]
                                                                             for t, sub in cfg.outputs("cron")], c
     assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
-    ok("site setup (hub without an agent, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] "
-       "go into its clock (run by taskq hub run); crontab loses the agent's lines, keeps others")
+    ok("site setup (the hub, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] go into its "
+       "clock (run by taskq hub run), no agent is started there; crontab loses the agent's lines, keeps others")
 
     r, _, cron = run("site-pueue", crontab="MAILTO=x\n")
     lines = cron.splitlines()

@@ -288,7 +288,7 @@ pr = E.problems("lsite", {"tiny": "default"}, {"tiny": "not built"}, {})
 ok("report: the wheelhouse is missing packages", len(pr) == 1 and "wheelhouse" in pr[0][1])
 os.rename(f"{LD}/moved", f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}")
 
-# build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; ssh master down means no connection
+# build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; not reachable means no connection
 calls = []
 
 
@@ -303,7 +303,7 @@ class Pin:
         calls.append(("unpin",))
 
 
-SAVE_RT, SAVE_MD = (RT.pinned, RT.ensure_blobs), RM.master_down
+SAVE_RT, SAVE_UR = (RT.pinned, RT.ensure_blobs), RM.unreachable
 RT.pinned = Pin
 RT.ensure_blobs = lambda name, files, say=print, **kw: calls.append(("blobs", files, kw.get("src"))) or {h: f"/r/l/blobs/{h[:2]}/{h}" for h in files}
 free = [10 ** 12]
@@ -319,7 +319,7 @@ def run_cmd(name, cmd, timeout, input=None):
     return 0, "built", ""
 
 
-RM.master_down = lambda m: False
+RM.unreachable = lambda name: None
 rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
 ok("executor: check space (site_ops env_mark, by cap) → pin → put into blobs → run → unpin",
    rc == 0 and [c[0] for c in calls] == ["mark", "pin", "blobs", "run", "unpin"]
@@ -343,13 +343,13 @@ rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: No
 ok("executor: no CPU job slot → stage_later, .building removed, no run", rc == proto.EXIT["stage_later"]
    and [c[:2] for c in calls] == [("mark", "reserve"), ("pin", "env.tiny"), ("unpin",), ("mark", "clear")], calls)
 calls.clear()
-RM.master_down = lambda m: True
+RM.unreachable = lambda name: "its persistent ssh connection is down"
 try:
     E.build("lsite", "tiny", run=run_cmd, run_op=run_op)
-    ok("ssh master down → error, no connection", False)
+    ok("not reachable now (persistent ssh connection down) → error, no connection", False)
 except E.EnvError:
-    ok("ssh master down → error, no connection", calls == [])
-RM.master_down = SAVE_MD
+    ok("not reachable now (persistent ssh connection down) → error, no connection", calls == [])
+RM.unreachable = SAVE_UR
 RT.pinned, RT.ensure_blobs = SAVE_RT
 M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", conda=None, envs={"tiny": "spec"})
 try:
@@ -360,8 +360,8 @@ except E.EnvError:
 del M.MACHINES["lremote"]
 del M.MACHINES["lsite"]
 
-# A real build on this machine as executor (offline): the venv builds on an existing Python, pip packages go from the
-# hub's wheelhouse into this machine's blobs (same machine as the hub: hard links). The site_ops operations (env_mark,
+# A real build on this machine as executor (offline; the test runs as that machine, TASKQ_MACHINE): the venv builds on an
+# existing Python, pip packages go from the hub's wheelhouse into this machine's blobs (same machine as the hub: hard links). The site_ops operations (env_mark,
 # pin, missing, ingest, push on the hub) run in this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes
 # (the local entry exists only in this process's machine table, not in the config the child reads)
 import site_ops as SO  # noqa: E402
@@ -398,6 +398,8 @@ E.base_activation = lambda name, base: f'export PATH={pyd}:"$PATH"'
 open(f"{LD}/specs/tiny.check.py", "w").write("import tinypkg, sys\nprint('tinypkg', tinypkg.VERSION, sys.prefix)\n")
 M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="pueue", root=f"{LD}/root", conda=None,
                           envs={"sysbase": ("conda", "unused"), "tiny": "spec"}, workers=[dict(cpus=2)])
+SAVE_ME = os.environ.get("TASKQ_MACHINE")
+os.environ["TASKQ_MACHINE"] = "toff"
 PX = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "PIP_INDEX_URL")}
 os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
                   HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple")
@@ -446,6 +448,10 @@ for k, v in PX.items():
         os.environ[k] = v
 del M.MACHINES["toff"]
 M.SPECS, E.base_activation = SAVE_SPECS, SAVE_BA
+if SAVE_ME is None:
+    os.environ.pop("TASKQ_MACHINE", None)
+else:
+    os.environ["TASKQ_MACHINE"] = SAVE_ME
 if SAVE_ST is None:
     os.environ.pop("TASKQ_STATE", None)
 else:

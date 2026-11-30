@@ -1584,7 +1584,7 @@ def main_store():
     want = ("export", "push", "pull", "done", "rm", "collect", "probe")
     step("store operations (export, push, pull, done, rm, collect, probe) all run on the store", all(by.get(o) == {"store"} for o in want), by)
     step("the hub runs no site_ops operation itself (it has no root)", not any(m == HUB for m, _ in ops()), by)
-    step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "fake-pueue-host" in x for x in LOG[n0:]), LOG[n0:][-30:])
+    step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "site-pueue:" in x for x in LOG[n0:]), LOG[n0:][-30:])
     for out in ("e2e/r/s1", "e2e/mid", "e2e/use"):
         seq = pulled(out)
         done = {"e2e/r/s1": "DONE", "e2e/mid": "keep.txt", "e2e/use": "use.txt"}[out]

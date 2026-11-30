@@ -8,9 +8,10 @@ Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to 
     inbox/<id>.json     a command waiting for the agent {id, cmd, ts, sig}; the agent's next poll moves it to run/
     run/<id>.json       claimed; run/<id>.in (+ .eof once the caller's stdin closed), .out, .err, .rc, .alive (touched by the
                         caller while it waits), .cancel
-xssh takes ssh's arguments: for a machine with agent=True in the machine table (matched by its ssh name, or --machine <name>)
-it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh (rsync -e works);
-for anything else it runs the real ssh. An agent not seen for STALE seconds is unreachable: exit 255 at once, like ssh.
+xssh takes ssh's arguments, the host being a machine name, --machine <name>, or an ssh name: for a machine with agent=True in
+the machine table it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh
+(rsync -e works); a machine named otherwise goes to the real ssh with its ssh entry; anything else runs the real ssh as given.
+An agent not seen for STALE seconds is unreachable: exit 255 at once, like ssh.
 """
 import json
 import os
@@ -26,13 +27,13 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import agent as A  # noqa: E402
+import proto as P  # noqa: E402
 
 STALE = float(os.environ.get("TASKQ_AGENT_STALE", 120))  # agent heartbeat older than this: unreachable
 GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older than this: it gave up (killed), stop the command
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
-DOWN = 30 * 60  # health check: agent not seen for this long -> agent:<machine> problem
-SKEW = 300  # request timestamps further off are refused
 NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ID_RE = re.compile(r"[0-9a-f]{24}")
 CODE = os.environ.get("TASKQ_AGENT_CODE") or os.path.join(HERE, "agent.py")  # the variable: tests only
@@ -118,7 +119,7 @@ class Box:
             if nonce in self.nonces:
                 return False
             if len(self.nonces) > 10000 or not hasattr(self, "pruned") or now - self.pruned > 60:
-                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * SKEW}
+                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * P.DEVICE_SKEW}
                 self.pruned = now
             self.nonces[nonce] = now
             return True
@@ -137,7 +138,7 @@ class Box:
         key = read_key(self.d, m)
         ts, nonce, sig = (h.headers.get(x, "") for x in ("X-Agent-Ts", "X-Agent-Nonce", "X-Agent-Sig"))
         now = time.time()
-        if not key or not ts.isdigit() or abs(now - int(ts)) > SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
+        if not key or not ts.isdigit() or abs(now - int(ts)) > P.DEVICE_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
                 not A.hmac.compare_digest(sig, A.sign(key, "req", m, ts, nonce, method, h.path, A.sha256(body))) or \
                 not self.fresh_nonce(nonce, now):
             return send(h, 403)
@@ -322,20 +323,27 @@ def xssh_main(argv):
     opts, host, words = p
     try:
         M, ag = agent_machines()
-        name = opts.get("machine")
+        name = opts.get("machine") or (host if host in M.MACHINES else None)
+        mailbox_here = M.whoami() == M.store()  # agents call the file service on the store: only there can their mailbox be used
         if name is None:
             bare = host.split("@", 1)[-1]
             name = next((n for n, m in ag.items() if m.get("ssh") in (host, bare)), None)
-        if name is None or name not in ag:
-            if host is None:
-                sys.stderr.write(f"xssh: {opts.get('machine')} has no agent (agent=True in the machine table)\n")
+            if name is None or not mailbox_here:
+                real_ssh(argv)
+        elif name not in M.MACHINES:
+            sys.stderr.write(f"xssh: no {name} in the machine table\n")
+            return 255
+        elif name not in ag or not mailbox_here:
+            to = M.machine(name).get("ssh")
+            if not to:
+                if host is not None:
+                    real_ssh(argv)
+                sys.stderr.write(f"xssh: {name} has no ssh and is reached through its agent, which only the store ({M.store()}) can use\n"
+                                 if name in ag else f"xssh: {name} has neither ssh nor an agent (agent=True in the machine table)\n")
                 return 255
-            real_ssh(argv)
-        if M.whoami() != M.store():  # agents call the file service on the store: only there can their mailbox be used
-            if host is None:
-                sys.stderr.write(f"xssh: {name} is reached through its agent, which only the store ({M.store()}) can use\n")
-                return 255
-            real_ssh(argv)
+            pre = argv[:len(argv) - len(words) - (host is not None)]
+            k = pre.index("--machine") if "--machine" in pre else len(pre)
+            real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
         d, _ = server()
     except Exception as e:  # noqa: BLE001  no config, not the hub: ssh as before
         if host is None:
@@ -498,23 +506,32 @@ sys.exit(1 if r2 else 0)
 
 
 class NoBootstrap(Exception):
-    """That machine has no ssh and is reached only through its agent: its agent cannot be put there or started from here."""
+    """The real ssh cannot put that machine's agent there or start it now (no_bootstrap says why)."""
+
+
+def no_bootstrap(name):
+    """Why the real ssh cannot put that machine's agent there or start it now, None when it can: the machine has no ssh (it shares
+    the hub's files but not its processes), or has ssh_master and that persistent connection is down (opening another would
+    sign in again, and repeated sign-ins can lock the account)."""
+    ent = tunnel().machines().machine(name)
+    if not ent.get("ssh"):
+        return (f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started from here; "
+                f"on {name} its crontab line starts it every minute (agent.py ensure {name})")
+    if ent.get("ssh_master") and subprocess.run([os.environ.get("TASKQ_REAL_SSH", "ssh"), "-O", "check", ent["ssh"]],
+                                                capture_output=True, timeout=30).returncode:
+        return (f"its persistent ssh connection ({ent['ssh']}) is down, and opening another would sign in again (repeated sign-ins "
+                f"can lock the account): open it on this machine first, then try again")
+    return None
 
 
 def on(name, script, inp, timeout=120):
-    """Run a bash line on that machine to put its agent there or start it (bootstrap only): over the real ssh; here when it is
-    this machine, or shares the hub's machine and has no agent yet. A machine without ssh reached only through its agent (one
-    that shares the hub's files but not its processes) → NoBootstrap."""
-    M = tunnel().machines()
-    ent, me = M.machine(name), M.whoami()
-    if ent.get("ssh"):
-        ssh = os.environ.get("TASKQ_REAL_SSH", "ssh")
-        cmd = [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", ent["ssh"], f"bash -c {shlex.quote(script)}"]
-    elif name == me or (not ent.get("agent") and me is not None and M.MACHINES[me].get("ssh") is None):
-        cmd = ["bash", "-c", script]
-    else:
-        raise NoBootstrap(f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started "
-                          f"from here; on {name} its crontab line starts it every minute (agent.py ensure {name})")
+    """Run a bash line on that machine over the real ssh to put its agent there or start it (bootstrap only); NoBootstrap when
+    no_bootstrap says it cannot."""
+    why = no_bootstrap(name)
+    if why:
+        raise NoBootstrap(why)
+    cmd = [os.environ.get("TASKQ_REAL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+           tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
@@ -524,17 +541,17 @@ def install(name, cron=True):
     if name not in M.MACHINES:
         print(f"{name}: not in the machine table", file=sys.stderr)
         return 2
-    ent = M.machine(name)
     me = M.machine(M.whoami() or "")
     if not me.get("transfer"):
         print("run on the hub (the machine with the file server, transfer in the machine table)", file=sys.stderr)
         return 2
+    why = no_bootstrap(name)
+    if why:
+        print(f"{name}: {why}", file=sys.stderr)
+        return 2
     d, _ = server()
     key = make_key(d, name)
-    url, bind = me["transfer"]
-    if not ent.get("ssh"):  # the hub's own machine: straight to the server, not around through the public address
-        url = "http://" + bind
-    url = os.environ.get("TASKQ_AGENT_URL", url)
+    url = os.environ.get("TASKQ_AGENT_URL", me["transfer"][0])
     t0 = time.time()
     script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
     try:
@@ -557,8 +574,6 @@ def install(name, cron=True):
 
 
 def start(name):
-    T = tunnel()
-    M = T.machines()
     try:
         r = on(name, f"exec \"$(command -v python3)\" ~/.local/share/taskq/agent.py ensure {shlex.quote(name)}", "")
     except NoBootstrap as e:

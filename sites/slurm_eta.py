@@ -68,7 +68,7 @@ def save_json(d, name, obj):
 
 def reachable(name):
     import relay_remote as RR
-    return not RR.master_down(M.machine(name))
+    return not RR.unreachable(name)
 
 
 def rsh(name, cmd):
@@ -564,7 +564,7 @@ def main(argv=None):
             return 0
         via = next((n for n in c["sites"] if reachable(n)), None)
         if not via:
-            print(f"taskq site eta: {part}: no machine reachable ({', '.join(c['sites'])}; ssh master down)", file=sys.stderr)
+            print(f"taskq site eta: {part}: no machine reachable ({', '.join(c['sites'])}: paused, or the agent or persistent ssh connection down)", file=sys.stderr)
             rc = 1
             continue
         preds = predictions(d)

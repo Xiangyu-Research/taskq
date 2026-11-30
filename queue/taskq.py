@@ -1435,7 +1435,7 @@ def main(argv):
     return rc
 
 
-OPS = {"set-nice": "nice", "stop": "stop", "resume": "resume", "retry": "retry"}  # the commands of proto.API_ACTIONS, by their name here
+OPS = {"set-nice": "nice", "stop": "stop", "resume": "resume", "retry": "retry"}  # the commands of proto.OP_SELF, by their name here
 
 
 def record_op(name, a, args, rc):
