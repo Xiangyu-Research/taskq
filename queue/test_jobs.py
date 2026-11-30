@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for queue/jobs.py: start, states (running, done, failed, stopped, lost), one running job per name, stop reaching only the
-command's main process, a job outliving its caller, pruning, the command line. Everything runs in a temporary dir."""
+command's main process, a job outliving its caller, pruning, the wake file a job leaves when it ends, the command line. Everything runs in a temporary dir."""
 import json
 import os
 import shutil
@@ -125,14 +125,26 @@ class Jobs(unittest.TestCase):
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
         self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
 
-    def test_cli_list_digest_log_rm(self):
+    def test_wake_when_it_ends(self):
+        w = os.path.join(self.d, "wake")
+        i = J.start(self.d, "w", "sleep 0.3", wake=w)
+        self.assertFalse(os.path.isdir(w) and os.listdir(w))
+        wait_state(self.d, i, "done")
+        t0 = time.time()
+        while not (os.path.isdir(w) and os.listdir(w)) and time.time() - t0 < 5:
+            time.sleep(0.05)
+        self.assertEqual([n.rsplit(".", 1)[0] for n in os.listdir(w)], [f"job.{i}"])
+        j = J.start(self.d, "x", "true")
+        wait_state(self.d, j, "done")
+        self.assertEqual(len(os.listdir(w)), 1)
+
+    def test_cli_list_log_rm(self):
         J.start(self.d, "a", "echo hi")
         wait_state(self.d, 1, "done")
         J.start(self.d, "b", "sleep 30")
 
         def cli(*a):
             return subprocess.run(CLI + list(a), capture_output=True, text=True, timeout=30)
-        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n2 b running\n")
         js = json.loads(cli("list", self.d, "--json").stdout)
         self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (2, "running")])
         self.assertIn("running", cli("list", self.d).stdout)
@@ -145,7 +157,8 @@ class Jobs(unittest.TestCase):
         self.assertEqual(cli("start", self.d, "--name", "c", "--cwd", os.path.join(self.d, "no-such-dir"), "--", "true").returncode,
                          P.EXIT["job_failed"])
         self.assertEqual(cli("rm", self.d, "2").returncode, 0)
-        self.assertEqual(cli("digest", self.d).stdout, "1 a done\n3 c failed\n")
+        js = json.loads(cli("list", self.d, "--json").stdout)
+        self.assertEqual([(j["id"], j["state"]) for j in js], [(1, "done"), (3, "failed")])
 
 
 if __name__ == "__main__":

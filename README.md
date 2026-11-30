@@ -5,10 +5,10 @@ joined through a machine table that claim tasks from the queue, train, and relea
 sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed, and executor
 disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
 
-On the hub, `taskq hub run` runs a scheduling pass whenever something changes: check every machine, push problems, queue downstream
-steps, send tasks to executors, top up workers, and fetch results. A command that changes the queue wakes it, each executor's agent
-reports when that machine's queue or jobs change, and each pass records when it next needs to look again (a retry wait, the end of a
-switch or of the quiet hours). One pass runs at a time; a slow pass is reported and one that hangs is
+On the hub, `taskq hub run` runs a scheduling pass every `PASS_EVERY` and when woken: check every machine, push problems, queue
+downstream steps, send tasks to executors, top up workers, and fetch results. A command that changes the queue wakes it, as does a
+hub job (a transfer, a fetch) ending; everything else (a task ending on an executor, a retry wait or a switch ending) is found by
+the next pass. One pass runs at a time; a slow pass is reported and one that hangs is
 killed, a broken config or a crashing pass is pushed, and with `TASKQ_HEARTBEAT` set on the hub it fetches that URL while its passes
 succeed, so an outside service notices when they stop. How the hub loop works and its timings are in [`queue/README.md`](queue/README.md)
 ("The hub loop", "Timings"). The scheduler knows no specific model or training code: how a kind of task runs,
@@ -132,7 +132,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq site resend` | replace the specs of sent tasks there with the hub's current recipe and params |
 | `taskq site env` | build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state) |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
-| `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--record` for a periodic job, `--backtest`, `--replay`) |
+| `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--backtest`, `--replay`) |
 | `taskq site setup` | agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
 | `taskq env lock` | resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere) |
 | `taskq exp list` | list experiments |
@@ -156,8 +156,8 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them) |
-| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass whenever something changes, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
-| `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--full`: a reconcile, as at its start; `--wait`: until it has run, then print how it ended) |
+| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass when woken and every `PASS_EVERY`, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
+| `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, then print how it ended) |
 | `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
 | `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |
@@ -185,9 +185,8 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq internal stage` | transfer data and add to the executor queue (exit 75 when no slot) |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
-| `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--full`, `--progress`: observe only, `--housekeep`: daily upkeep) |
+| `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--progress`: observe only, `--housekeep`: daily upkeep) |
 | `taskq internal sweep` | the store's orphan sweep (queued by the daily upkeep) |
-| `taskq internal digest` | one line per state of this machine's queue (the agent's watch reports a hash of it) |
 
 <!-- /commands -->
 

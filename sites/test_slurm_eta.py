@@ -135,7 +135,7 @@ with contextlib.redirect_stdout(io.StringIO()) as out:
 ok("--backtest reruns the kept snapshots", rc == 0 and "1 snapshots" in out.getvalue())
 E.reachable = lambda name: False
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-    rc = E.main(["--record"])
+    rc = E.main([])
 ok("no machine reachable: exit 1 with the reason", rc == 1 and "no machine reachable" in err.getvalue())
 
 shutil.rmtree(TMP, ignore_errors=True)

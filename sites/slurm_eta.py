@@ -6,7 +6,6 @@ first compares the last prediction with what happened; --backtest reruns the cur
 Executors sharing a partition and a hostname pattern are one cluster: read once, through the first one reachable.
 
   taskq site eta [machine...]   read, predict, keep, compare
-  taskq site eta --record       read, predict, keep; print nothing (for a periodic job that builds the history)
   taskq site eta --backtest     rerun the current method on every kept snapshot against the actual starts
   taskq site eta --replay F     rerun one kept snapshot (raw/*.txt.gz), keep nothing
 """
@@ -527,7 +526,6 @@ def report(d, part, snap, pending, timeline, sites, users, gone=None, prev=None)
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="taskq site eta", description="When each Slurm executor gets its next GPU (simulated)")
     ap.add_argument("machines", nargs="*", help="only these Slurm executors (default: all with a GPU partition)")
-    ap.add_argument("--record", action="store_true", help="read, predict and keep; print nothing")
     ap.add_argument("--backtest", action="store_true", help="rerun the current method on every kept snapshot")
     ap.add_argument("--replay", metavar="FILE", help="rerun one kept snapshot (raw/*.txt.gz); keeps nothing")
     a = ap.parse_args(argv)
@@ -576,8 +574,7 @@ def main(argv=None):
         ourjobs = set(load_json(d, "ours", [])) | {j["id"] for j in snap["jobs"] if j["user"] in ourusers}
         save_json(d, "ours", sorted(ourjobs))
         gone = record(d, raw, snap, pending)
-        if not a.record:
-            report(d, part, snap, pending, timeline, c["sites"], users, gone=gone, prev=(load_json(d, "starts", {}), preds, ourjobs))
+        report(d, part, snap, pending, timeline, c["sites"], users, gone=gone, prev=(load_json(d, "starts", {}), preds, ourjobs))
     return rc
 
 

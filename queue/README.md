@@ -163,7 +163,7 @@ ignores the file.
 | one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last pass sent it nowhere — each real pass stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, its hub jobs), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot of each pass all use it |
 | what a pass would do now | `taskq plan` (read-only: the problems, downstream steps and sending of one pass) |
-| what the hub loop is doing | `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, the next due time, failures; `last_pass`; `timers`); `taskq events --source health` (what passes pushed and revived, the daily upkeep) |
+| what the hub loop is doing | `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, when the next periodic pass starts, failures; `last_pass`; `timers`); `taskq events --source health` (what passes pushed and revived, the daily upkeep) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
 | the hub's transfers, fetches, archives, env builds | `taskq jobs` (running, failed and lost ones, and those ended in the last hour; `--all`: every job kept), `taskq jobs log <id>` (its output) |
 | one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs), `taskq jobs <machine>` (a resident executor's workers), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
@@ -185,58 +185,48 @@ job is reported by its owner (a transfer, fetch or archive by that step, a resid
 ### The hub loop
 
 `taskq hub run` (`monitor/hubrun.py`, see "Agents" for its services) runs the hub loop (`monitor/hubloop.py`): it starts a scheduling
-pass (`taskq internal pass`, `monitor/health.py`, a child process in its own process group) whenever something changed, one at a time,
-and starts with a full pass. Nothing else starts a pass: `taskq plan` prints what one would do now and changes nothing, and `taskq hub
-poke` asks for one now (`--full`: a reconcile pass, as at the start of `taskq hub run`; `--wait`: wait until it has run, then print how
-it ended). A pass holds the pass lock (`proto.PASS`, in the health state dir), as does `taskq self migrate --apply`; a pass that finds
-it taken exits 76 and the loop tries again.
+pass (`taskq internal pass`, `monitor/health.py`, a child process in its own process group) for a wake file and every `PASS_EVERY`,
+one at a time, and one at its start. Nothing else starts a pass: `taskq plan` prints what one would do now and changes nothing, and
+`taskq hub poke` asks for one now (`--wait`: wait until it has run, then print how it ended). A pass holds the pass lock
+(`proto.PASS`, in the health state dir), as does `taskq self migrate --apply`; a pass that finds it taken exits 76 and the loop tries
+again.
 
-What makes a pass (each a reason, logged and given to the pass as `--why`):
+Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `--why`):
 
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
-  `TASKQ_PASS`), run on the hub, writes a wake file in `<state>/wake/` when it ends (`hubstate.poke`); so does `taskq hub poke`.
-  These are never held back. A wake of kind `git` (a command waiting for the hub's clone, "Commands on the hub") makes no pass: it
-  makes the git step due now.
-- **watch**: each executor's agent runs a short watch list and reports a hash of each command's output (see "Agents"): the queue
-  digest (`taskq internal digest`: each task's state and worker, the time of each failure record, the master switch and pause, the bundle in use,
-  whether free space is below the first `budget` item, the boot id) every `WATCH_EVERY`, and the scheduler digest from its executor
-  type's `digest_cmd` (resident: its jobs, `jobs.py digest`, every `WATCH_EVERY`; Slurm: its jobs by kind and state after sourcing `~/.bashrc`,
-  every `WATCH_SCHED_EVERY`).
-  A changed hash, or a new agent process, wakes the hub. Each pass records what each executor watches in `<state>/watch.json`
-  (`relay.put_watches`) and gives an agent the current list when the one it reports differs; for an executor without an agent,
-  `taskq hub run` runs the same commands itself over ssh (not while the machine is paused).
-- **hub jobs**: the loop checks the hub's jobs dir at every step, so a transfer, fetch, archive or env build starting or ending on the
-  hub starts a pass.
-- **due times**: a pass records when something it put off becomes due (`hubstate.later`): a retry wait (a failed task's, a resident worker's restart, a failed transfer's), a stage
-  that found no slot (again `STAGE_RETRY` after it ended), a switch or an intent's deadline ending, an executor that could not be
-  read (read again with a backoff; reported once unreadable for `SITE_FRESH` while it holds claimed tasks), a fetched task the hub queue does not show as done yet (`FETCH_LATE`), the end of the quiet hours.
-  The earliest is the meta row `pass_due`, and the loop starts a pass when it comes.
-- **silence**: an agent silent for `AGENT_REVIVE` wakes the hub, and the pass starts it again (`AUTO["revive"]`); silent for
-  `AGENT_DOWN` it is reported (`agent:<machine>`). A watch entry that has not reported for `WATCH_STALL` of its intervals is reported
-  (`health:watch`) and that machine read.
-- **progress**: while tasks run, every `PROGRESS_EVERY` a read-only `--progress` pass reads the executors that run them and records
-  progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing; when it finds a change no pass
-  acted on, it asks for a pass.
+  `TASKQ_PASS`), run on the hub, writes one when it ends (`hubstate.poke`); so does `taskq hub poke`.
+- **hub jobs**: a hub job started by a pass (a transfer, fetch, archive or the store's orphan sweep: `refill.add`) writes one when it
+  ends (`jobs.py`).
+- A wake of kind `git` (a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git step due now.
 
-Bursts and failures: reasons gather for `DEBOUNCE` after the first, and a pass starts at least `PASS_GAP` after the last one ended;
-what arrives during a pass makes the next one. A machine whose watch wakes the hub more than `FLOOD_MAX` times an hour counts only
-with a backoff that grows up to `FLOOD_BACKOFF` (`health:flood`). A pass that fails is tried again after `CRASH_BACKOFF`, doubling
-each time; one longer than `PASS_SLOW` is reported (`health:slow`), and one still running after `PASS_MAX` is killed and reported.
+Everything else is found by the next pass, at most `PASS_EVERY` later: what changed on an executor (each pass reads them), a
+retry wait ending (a failed task's, a resident worker's restart, a failed transfer's), a stage that found no slot (again
+`STAGE_RETRY` after it ended), a switch or an intent's deadline ending, an executor that could not be read (reported once
+unreadable for `SITE_FRESH` while it holds claimed tasks), a fetched task the hub queue does not show as done yet (`FETCH_LATE`),
+the end of the quiet hours. Each pass also checks how long ago each agent called: silent for `AGENT_REVIVE`, the pass starts it
+again (`AUTO["revive"]`); silent for `AGENT_DOWN`, it is reported (`agent:<machine>`). Two agents of one machine taking turns (a
+shared home on several login nodes, where the agent's lock does not hold) are seen by the file server, which keeps the last few
+processes that called in the agent's `info.json`, and reported under the same problem.
+
+Bursts and failures: wakes gather for `DEBOUNCE` after the first, and a pass starts at least `PASS_GAP` after the last one ended;
+what arrives during a pass makes the next one. A pass that fails is tried again after `CRASH_BACKOFF`, doubling each time (sooner
+for `taskq hub poke`); one longer than `PASS_SLOW` is reported (`health:slow`), and one still running after `PASS_MAX` is killed and
+reported.
 
 The loop's own timers (last runs in `<state>/hub-run.json`, carried across restarts):
 
+- **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
+  progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
 - **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; when
   the origin of the hub's project clone moved, fetch, reset the clone hard to `origin/main` and start `taskq hub run` again in place.
   Checks that keep failing are reported after `GIT_ALERT` (`health:git`).
-- **eta**, every `ETA_EVERY`, only with Slurm executors: `taskq site eta --record` (the queue snapshot `taskq site eta` simulates from).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass compacts the hub database, prunes old bundles on the hub and queues the
   store's orphan sweep (`taskq internal sweep`) as a hub IO job.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
-- **progress**, above.
 
-What the loop notices but only a pass can report (a stopped watch, a flood, failing git checks, two agents for one machine) goes into
-`hub-run.json` (`loop.alerts`), and the next pass raises it as a problem. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those
-hours only urgent problems are pushed, the rest once they end, and their end is a due time.
+What the loop notices but only a pass can report (failing git checks) goes into `hub-run.json` (`loop.alerts`), and the next pass
+raises it as a problem. Pushes follow `.taskq.toml`'s `quiet_hours` (hub time): in those hours only urgent problems are pushed, the
+rest by the first pass after they end.
 
 ### Timings
 
@@ -246,23 +236,18 @@ table). This file and `../README.md` refer to them by name.
 <!-- timings -->
 | constant | value | what |
 |---|---|---|
-| `DEBOUNCE` | 3 s | hub run starts a pass this long after the first change it has not handled (a burst of commands makes one pass) |
+| `DEBOUNCE` | 3 s | hub run starts a pass this long after the first wake it has not handled (a burst of commands makes one pass) |
 | `PASS_GAP` | 20 s | hub run starts a pass at least this long after the last one ended |
+| `PASS_EVERY` | 5 min | hub run starts a pass this long after the last one started, whether or not anything woke it |
 | `PASS_SLOW` | 10 min | a pass longer than this is reported: events waited behind it |
 | `PASS_MAX` | 30 min | hub run kills a pass still running after this long |
 | `CRASH_BACKOFF` | 1 min, 30 min | a pass that failed is tried again after the first wait, doubled each time up to the second |
-| `WATCH_EVERY` | 30 s | an executor's agent runs the queue digest (taskq internal digest) this often (agent watch) |
-| `WATCH_SCHED_EVERY` | 2 min | an executor's agent runs the scheduler digest (the executor adapter's digest_cmd) this often on a Slurm executor |
-| `WATCH_STALL` | 3 | a watch entry that has not ended for this many of its intervals is reported, and that machine read |
-| `FLOOD_MAX` | 20 | a machine whose watch wakes the hub more often than this in an hour is followed with a backoff instead |
-| `FLOOD_BACKOFF` | 10 min | the longest wait of that backoff |
 | `AGENT_REVIVE` | 5 min | an agent silent this long is restarted by the next pass |
 | `AGENT_DOWN` | 30 min | an agent silent this long is reported |
 | `STAGE_RETRY` | 10 min | a stage that found no slot (exit stage_later) is tried again after this long |
 | `PROGRESS_EVERY` | 30 min | while tasks run, a progress pass (observation only) runs this often |
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
-| `ETA_EVERY` | 30 min | with Slurm executors, the queue snapshot for taskq site eta is recorded this often |
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
@@ -449,7 +434,6 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `refill.resident_plan`, `refill.slurm_plan`) and their problems; start them |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
-| `digest_cmd(name)` | the watch (`relay.watch_spec`) | how often and with which command the machine's agent (or `taskq hub run`) reads its scheduler's state, one bash command run in a clean environment (it sources `~/.bashrc` itself when it needs it): stdout a stable digest, no times or progress; or None |
 
 #### Workers in Slurm jobs
 
@@ -651,17 +635,9 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Status: `taskq site agent status` (last call, host, python, version); an agent that has not called for `AGENT_REVIVE` is started
   again over ssh by the next pass (`AUTO["revive"]`, when that ssh can be opened safely), and one silent for `AGENT_DOWN` is reported
-  (`agent:<machine>`; `taskq site agent start <machine>` starts it over ssh when cron cannot). The agent's own log is
+  (`agent:<machine>`; `taskq site agent start <machine>` starts it over ssh when cron cannot), as are two agents of one machine
+  taking turns ("The hub loop"). The agent's own log is
   `~/.local/state/taskq/agent-<machine>.log` on that machine.
-- Watch: the hub gives each agent a short list of commands to watch (`agent.py watch <machine>`, set through the agent itself; on the
-  machine in `agent-<machine>.watch.json` next to its log), each with an id and an interval (see "The hub loop" for what is watched).
-  The agent runs each command on its own schedule under `nice`, in bash from the home dir with its clean environment (system
-  `PATH`; a command that needs `~/.bashrc`, such as the Slurm digest, sources it itself).
-  A run never overlaps the previous run of the same entry, and a run that takes too long is killed and counts as exit code 124. The
-  agent hashes each run's exit code and standard output and reports the hash and the run's end time, together with a hash of the
-  watch list itself, on the requests it already makes to the hub; when a hash changes it reports at once instead of waiting for its
-  next regular call. The agent does not interpret the commands: the hub compares hashes to learn that something on that machine
-  changed. Removing an entry drops its state and stops its run, and watch commands never delay the agent's self-update.
 - Clock: the agent also runs the machine's timed commands, so crontab holds only the agent's own line. `taskq site setup` writes
   them into `~/.config/taskq/agent-<machine>.clock.json`: on a machine with `gpu_log`, the GPU usage log at `@reboot`
   (`monitor/gpu_log.sh`), and each `cron` entry of `.taskq.toml` for that machine (`python3 queue/cfg.py cron <machine>`:
@@ -822,8 +798,7 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | `envs/` | envs built on this machine |
 
 Hub state dir: `relay/` (bundles and stage locks), `health/` (the pass lock `proto.PASS`), `jobs/` (the hub's jobs), `hub-run.json` (`taskq
-hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `watch.json` (what each
-executor's watch runs), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
+hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
 what relay last read on each executor, relay's placement record per staged task and
 each distinct set of staged input links once; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
 `snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc.

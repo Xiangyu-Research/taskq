@@ -230,11 +230,6 @@ def machine_names():
     ok("machine_name.key: a key stays, a label (any case) gives the key; an unknown or ambiguous label comes back as typed")
 
 
-FAKE_SQUEUE = """#!/bin/bash
-[[ -n ${FAKE_FAIL:-} ]] && { echo down >&2; exit 1; }
-echo "$*" > "$HOME/squeue.argv"
-cat "$HOME/squeue.txt"
-"""
 # a worker_start.sh in a fake bundle: records what it got, then runs until SIGTERM and exits 0 as a drained worker does
 FAKE_WORKER = """trap 'echo stopped >> "$HOME/$WORKER_ID.log"; exit 0' TERM
 printf "%s\\n" "$0" "$TASKQ_ROOT" "$TASKQ_MACHINE" "$WORKER_ID" "$WORKER_DEVICE" "${CUDA_VISIBLE_DEVICES-unset}" "${TASKQ_CONFIG-unset}" "$$" > "$HOME/$WORKER_ID.env"
@@ -269,7 +264,7 @@ class AtRoot:
 
 def resident():
     """A resident worker for real: started as a job through worker_cmd, run by bash as the other side does, with a fake
-    worker_start.sh; read back with read_status / parse_status; stopped with stop_worker; lost; started twice; the digest."""
+    worker_start.sh; read back with read_status / parse_status; stopped with stop_worker; lost; started twice."""
     ws = {w["name"]: w for w in M.workers("site-res")}
     w, cw = ws["gpu1"], ws["cpu"]
     home = fixture.tmpdir()
@@ -309,10 +304,6 @@ def resident():
                "TASKQ_MACHINE, its card and kind, without the hub's own variables; exec all the way, so the job's main process is the "
                "worker itself; read_status / parse_status give the job, running")
 
-            every, dig = RS.digest_cmd("site-res")
-            d1, d2 = run(dig), run(dig)
-            assert every == proto.WATCH_EVERY and d1 == d2 == (0, f"1 {w['id']} running\n"), (d1, d2)
-
             good, out = RS.start_worker("site-res", run, w)
             assert good and "already running" in out and len(status()) == 1, (good, out, status())
             ok("resident.start_worker: a worker already running counts as started, and no second job is made")
@@ -328,10 +319,8 @@ def resident():
             assert j["state"] == "stopped" and j["rc"] == 0 and j["stop"], j
             assert open(os.path.join(home, f"{w['id']}.log")).read() == "stopped\n"
             assert RS.stop_worker("site-res", run, w) == (True, f"jobs.py: nothing running for {w['id']}")
-            d3 = run(dig)
-            assert d3[0] == 0 and d3 != d1 and f"1 {w['id']} stopped\n" in d3[1], d3
             ok("resident.stop_worker: SIGTERM reaches the worker, which exits 0, and its job is stopped; stopping one that has ended "
-               "is ok too; the digest changes when a job ends and stays the same while nothing changes")
+               "is ok too")
 
             pids = json.load(open(J.path(jd, 2, "pid")))
             for k in ("wrapper", "main"):
@@ -365,39 +354,6 @@ def resident():
             if j["state"] == "running":
                 J.stop(os.path.join(real, proto.ROOT["jobs"]), j["id"], "KILL")
     ok("resident.worker_cmd: a root with spaces and a quote, or with a leading ~/ (expanded over there), still starts the worker with that root")
-
-
-def digests():
-    """digest_cmd: the squeue counts the agent's watch hashes stay the same while nothing changes and change with a job; run for
-    real in bash with a fake squeue (the resident one runs in resident())."""
-    home = fixture.tmpdir()
-    os.makedirs(os.path.join(home, "sbin"))
-    with open(os.path.join(home, ".bashrc"), "w") as f:
-        f.write('export PATH="$HOME/sbin:$PATH"\n')
-    with open(os.path.join(home, "sbin", "squeue"), "w") as f:
-        f.write(FAKE_SQUEUE)
-    os.chmod(os.path.join(home, "sbin", "squeue"), 0o755)
-
-    def run(cmd, **env):
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1", **env))
-        return r.returncode, r.stdout
-
-    every, cmd = SL.digest_cmd("site-slurm")
-    assert every == proto.WATCH_SCHED_EVERY and cmd.count("squeue ") == 1 and "%o" in cmd
-    cur = f"/home/u1/q/code/current/{QR}"
-    with open(os.path.join(home, "squeue.txt"), "w") as f:
-        f.write(f"RUNNING|{cur}/worker.sbatch\nPENDING|{cur}/worker.sbatch\nRUNNING|/home/u1/q/code/b1/{QR}/worker.sbatch\n"
-                f"RUNNING|{cur}/cpu_worker.sbatch\nRUNNING|bash -c sleep|9\nPENDING|{cur}/worker.sbatch.bak\n")
-    rc, out = run(cmd)
-    assert rc == 0 and out == "J cpu RUNNING 1\nJ gpu PENDING 1\nJ gpu RUNNING 2\nJ other PENDING 1\nJ other RUNNING 1\n", out
-    assert open(os.path.join(home, "squeue.argv")).read().split()[:3] == ["-h", "-u", "u1"]
-    assert run(cmd, FAKE_FAIL="1")[0] == 1
-    ok("slurm.digest_cmd: every WATCH_SCHED_EVERY, one squeue -h -u $USER found through ~/.bashrc: sorted J <kind> <state> <count>, kind "
-       "from the submitted script (FILES), other jobs as other; squeue failing exits 1, not read as no jobs")
-    for name in M.MACHINES:
-        mod = EX.of(name)
-        assert mod is None or mod.digest_cmd(name) is None or isinstance(mod.digest_cmd(name)[1], str)
-    ok("digest_cmd: every executor in the table gives (every, command) or None")
 
 
 def main():
@@ -436,7 +392,6 @@ def main():
 
     setup()
     machine_names()
-    digests()
 
     # ---- slurm ----
     old = M.MACHINES["site-slurm2"]["jobs"]

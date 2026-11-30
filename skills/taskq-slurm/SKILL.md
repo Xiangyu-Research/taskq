@@ -32,7 +32,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 
 ## When the next GPU comes
 
-`taskq site eta` reads, through one ssh call per cluster, every user's jobs in the GPU partition, their priority parts (`sprio`), the partition, the per-user QOS limits and the age and backfill settings, then simulates the queue forward. Each run keeps the raw snapshot, the predictions and the starts and ends it saw in the state dir, and compares the predictions made 1-48 hours before each start with the actual start. On the hub, `taskq hub run` records a snapshot every `ETA_EVERY` (`taskq site eta --record`), which builds that history.
+`taskq site eta` reads, through one ssh call per cluster, every user's jobs in the GPU partition, their priority parts (`sprio`), the partition, the per-user QOS limits and the age and backfill settings, then simulates the queue forward. Each run keeps the raw snapshot, the predictions and the starts and ends it saw in the state dir, and compares the predictions made 1-48 hours before each start with the actual start. That history grows with each run.
 
 ### Use
 

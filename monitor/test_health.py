@@ -456,7 +456,6 @@ ok("feed.py import failed: feed:error reported, the pass still finishes", "feed:
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
 import time  # noqa: E402
-import hubstate as HSt  # noqa: E402
 gathered, pushed = [], []
 H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
@@ -484,16 +483,13 @@ H.main(["-n"])
 ok("taskq plan (dry run) does not need the pass lock", gathered == [False])
 fcntl.flock(_lk, fcntl.LOCK_UN)
 _lk.close()
-H.gather = lambda observe=False: gathered.append(observe) or HSt.later(time.time() + 3600, "retry of a/b/0") or snap()
 H.main([])
-H.gather = lambda observe=False: gathered.append(observe) or snap()
 _db = NT.open_db(write=False)
-_due = NT.D.get_meta(_db, "pass_due")
-ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts, the next due time and how many tasks run",
+ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts and how many tasks run",
    len(gathered) == 2 and isinstance(NT.D.get_meta(_db, "pass_took"), int)
    and {"gather", "advance", "feed", "push"} <= set(NT.D.get_meta(_db, "pass_steps") or {})
    and open(os.path.join(H.HDIR, H.proto.PASS + ".lock")).read().split()[0] == str(os.getpid())
-   and _due and _due[1] == "retry of a/b/0" and NT.D.get_meta(_db, "pass_running") == 0)
+   and NT.D.get_meta(_db, "pass_running") == 0)
 _wdb = NT.open_db()
 with NT.D.tx(_wdb):
     NT.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
@@ -680,6 +676,9 @@ try:
     _fp = H.check(snap(agents_err=_why)).get("agent:hub") or {}
     ok("file server not answering: the problem names taskq hub run and waits a few minutes", "taskq hub run starts it again" in _fp.get("msg", "")
        and _fp.get("after") == 5)
+    _tp = H.check(snap(agent_turns={PH: "gpu1 pid 11, gpu2 pid 12"})).get(f"agent:{PH}") or {}
+    ok("two agents of one machine taking turns (the file server's info.json): the agent problem names both", "Two agents" in _tp.get("msg", "")
+       and "gpu1 pid 11, gpu2 pid 12" in _tp["msg"])
 finally:
     _TU.LOCK = _lock0
     os.environ.pop("TUNNEL_BIND") if _bind0 is None else os.environ.update(TUNNEL_BIND=_bind0)
