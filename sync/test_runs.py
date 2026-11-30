@@ -309,13 +309,15 @@ r = dev("add", "--file", os.path.join(away, "no-such.json"))
 ok("taskq add --file with a file not there: said here, nothing sent", r.returncode == P.EXIT["api_bad"] and "cannot read" in r.stderr, r.stderr)
 r = dev("add", "--spec-stdin", "--exp", "arch_m", input="{}")
 ok("taskq add --spec-stdin needs scope admin", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin with --spec-stdin" in r.stderr, r.stderr)
-r = dev("db", "version")
+r = dev("queue", "--clear")
 ok("a command of scope admin with a key of scope operate: refused", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin" in r.stderr, r.stderr)
 
 # ---------------- a key of scope admin: live commands ----------------
 login("ad")
-here, there = on_hub("db", "version"), dev("db", "version")
-ok("taskq db version (admin, the live project): as on the hub", there.returncode == here.returncode == 0 and there.stdout == here.stdout, (here, there))
+off = on_hub("queue", "off")
+there, again = dev("queue", "--clear"), dev("queue", "--clear")
+ok("taskq queue --clear (admin, the live project): run on the hub, where the switch was set",
+   off.returncode == there.returncode == 0 and "cleared" in there.stdout and again.returncode == 1 and "not set" in again.stdout, (off, there, again))
 
 # ---------------- in a checkout: its commit, behind, unpushed, dirty, another origin ----------------
 DC = dict(TASKQ_MACHINE="site-pueue")

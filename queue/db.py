@@ -1,7 +1,7 @@
 """Hub database (proto.DB under the state dir): event log, health problems, notices, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, task records, relay's placement records).
 
-Only exists on the hub. Only create=True calls (a real tick, `taskq db migrate`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
+Only exists on the hub. Only create=True calls (a real tick, `taskq self migrate --apply`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
 """
 import atexit
 import json
@@ -236,29 +236,3 @@ def compact(db):
 def set_meta(db, k, v):
     db.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v, ensure_ascii=False)))
 
-
-def main(argv):
-    import argparse
-    ap = argparse.ArgumentParser(prog="taskq db", description="hub database")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("migrate", help="create the database or apply pending migrations (hub only)")
-    sub.add_parser("path", help="where it is")
-    sub.add_parser("version", help="schema version on disk and in this code")
-    a = ap.parse_args(argv)
-    if a.cmd == "path":
-        print(path())
-        return 0
-    if a.cmd == "version":
-        db = connect(ro=True)
-        print(f"on disk {db.execute('PRAGMA user_version').fetchone()[0] if db else 'none'}, code {VERSION}")
-        return 0
-    if on_netfs(os.path.dirname(path())):
-        print(f"taskq db: {path()} is on a network filesystem ({fstype(os.path.dirname(path()))}), not creating it", file=sys.stderr)
-        return 1
-    connect(create=True).close()
-    print(f"{path()}: version {VERSION}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

@@ -17,7 +17,7 @@ says so); elsewhere the hub's own project. Ctrl-C asks the hub to stop the comma
 These read-only forms are answered from the hub's documents instead, drawn as on the hub (monitor/views.py), so they print
 what they print there, faster:
 
-    taskq status [--all | <machine> | <words>...]
+    taskq status [--all | <words>...]
     taskq problems
     taskq hub get <document> [<parameter>=<value> ...]
 

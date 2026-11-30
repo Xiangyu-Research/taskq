@@ -239,7 +239,7 @@ Names usable in templates: recipe params, `each` values, `names`, and `{data}` (
 in as is (in a command the shell splits it at spaces and reads any shell syntax in it); `{name:q}` puts it in shell-quoted, as one word
 whatever it holds (use it for values that may hold spaces, quotes, `;`, `$` and the like). Instance ids: a per-task step
 is `<step>/<experiment id>_<short>`, an experiment-level one is `<step>/<experiment id>`, and a `FINAL` one is `<step>`. `taskq exp steps`
-lists expanded steps, `taskq dag` shows the order, and `taskq who <file>` tells whose output a file is.
+lists expanded steps, `taskq dag` shows the order, and `taskq dag --who <file>` tells whose output a file is.
 
 ### Recipes
 
@@ -317,7 +317,7 @@ ignores the file.
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot each health round all use it |
 | what this round would do | `taskq plan` (read-only: the problems, downstream steps and sending of one health check) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend`, `env`, `envs` and `taskq smoke` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`), `taskq site envs <machine>` (envs); what relay last read there is a `site` row in the hub database |
+| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend`, `env` and `taskq smoke` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs, then its pueue groups), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
 | the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `pueue log` on a pueue executor |
 | training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
 | whether config is right | `taskq check` (`--quick` does not contact the store) |
@@ -873,10 +873,11 @@ refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks alre
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
-records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs and
-what the hub's steps would change; it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps
-(anything wrong: nothing changes), holds the health check's round lock, copies the hub queue, database and stamp to
-`<state dir>/snapshots/<time>-format<N>/` (the newest `proto.SNAPSHOT_KEEP` stay), migrates each root that is behind from the new
+records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,
+what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, older, current, or newer than this code, which
+stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
+nothing changes), holds the health check's round lock, copies the hub queue, database and stamp to `<state dir>/snapshots/<time>-format<N>/`
+(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database or brings its schema to this code's, migrates each root that is behind from the new
 bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
 it does nothing; a root that was unreachable is migrated on a later run. A step that changes only the hub's own storage (format 3: the
 hub queue moves from `taskq/` into `taskq.db`) keeps every claim, copies the records one to one and compares the hub queue's status

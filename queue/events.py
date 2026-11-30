@@ -274,7 +274,7 @@ def cmd_note(argv):
         return 2
     db = D.connect()
     if db is None or not D.has(db, "log"):
-        print(f"taskq note: no database at {D.path()} (run on the hub; `taskq db migrate` creates it)", file=sys.stderr)
+        print(f"taskq note: no database at {D.path()} (run on the hub; `taskq self migrate --apply` creates it)", file=sys.stderr)
         return 1
     n = db.total_changes
     _insert(db, [_row(a.source, text, kind=a.kind, key=a.key, site=site_key(a.site), t=t, uid=a.uid, data=data)])

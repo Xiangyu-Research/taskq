@@ -1,4 +1,4 @@
-"""Read-only commands: taskq who <path>, taskq dag [target] [--dot|--check|--json]. They answer from instances compiled from the experiment table."""
+"""Read-only command taskq dag [target] [--dot|--check|--json|--who FILE]. It answers from instances compiled from the experiment table."""
 import argparse
 import json
 import os
@@ -15,18 +15,14 @@ def graph():
     return Graph(build())
 
 
-def who(argv):
+def who(a):
     import cfg
     M = cfg.mtab()
-    ap = argparse.ArgumentParser(prog="taskq who", description="whose output this file (or dir) is (from declared outputs, longest prefix)")
-    ap.add_argument("path", help="path relative to the data dir, or an absolute path on the store (starting with the data dir)")
-    ap.add_argument("--json", action="store_true", help="print JSON only on stdout")
-    a = ap.parse_args(argv)
-    p = a.path
+    p = a.who
     if os.path.isabs(p) or p.startswith("~"):
         root = M.data().rstrip("/")
         if not (p == root or p.startswith(root + "/")):
-            print(f"taskq who: {p} is not under the data dir {root} of the store ({M.store()})", file=sys.stderr)
+            print(f"taskq dag --who: {p} is not under the data dir {root} of the store ({M.store()})", file=sys.stderr)
             return NOT_FOUND
         p = os.path.normpath(p[len(root) + 1:] or ".")
     g = graph()
@@ -51,8 +47,15 @@ def dag(argv):
     ap.add_argument("target", nargs="?", help="instance id, step name or experiment id")
     ap.add_argument("--dot", action="store_true", help="print Graphviz (dot -Tsvg)")
     ap.add_argument("--check", action="store_true", help="check overlapping outputs, inputs inside own outputs, cycles; exit 1 on problems")
-    ap.add_argument("--json", action="store_true", help="all instances (id, step, experiment, deps, outputs, inputs, raw inputs); with --check, the problem list")
+    ap.add_argument("--json", action="store_true", help="all instances (id, step, experiment, deps, outputs, inputs, raw inputs); with --check, the problem list; "
+                    "with --who, its answer")
+    ap.add_argument("--who", metavar="FILE", help="whose output this file (or dir) is (declared outputs, longest prefix): a path relative to the "
+                    "data dir, or an absolute path on the store")
     a = ap.parse_args(argv)
+    if a.who:
+        if a.target or a.dot or a.check:
+            ap.error("--who goes alone (with --json at most)")
+        return who(a)
     g = graph()
     probs = g.flow.errors
     if a.check:
@@ -74,14 +77,10 @@ def dag(argv):
     return 0
 
 
-CMDS = dict(who=who, dag=dag)
-
-
 def main(argv):
-    cmd, rest = (argv[0], argv[1:]) if argv else ("", [])
-    if cmd in CMDS:
-        return CMDS[cmd](rest)
-    print("usage: taskq who|dag ...", file=sys.stderr)
+    if argv[:1] == ["dag"]:
+        return dag(argv[1:])
+    print("usage: taskq dag ...", file=sys.stderr)
     return 2
 
 

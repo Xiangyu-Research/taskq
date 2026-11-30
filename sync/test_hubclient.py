@@ -116,7 +116,7 @@ ok("taskq login: the hub and device, and that the hub still takes the key", r.re
    and "the hub takes the key (scope read)" in r.stdout, (r.stdout, r.stderr))
 
 # ---------------- what the hub prints ----------------
-for args in (["status"], ["status", "--all"], ["status", "pueue"]):
+for args in (["status"], ["status", "--all"]):
     here, there = on_hub(*args), dev(*args)
     ok(f"taskq {' '.join(args)}: the same as on the hub (but the clock in the first line), the same exit code",
        there.returncode == here.returncode and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:] and there.stdout.count("\n") > 3

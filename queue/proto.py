@@ -920,7 +920,7 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 
 API_COMMANDS = {
-    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status", "site envs",
+    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status",
                                  "smoke status", "switches", "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
@@ -933,14 +933,14 @@ API_COMMANDS = {
     "notice set": _cmd("operate", stdin="text:1:--push"),
     "plan": _cmd("admin"),
     **{w: _cmd("admin", "live") for w in ("queue", "tick", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
-                                          "db migrate", "db path", "db version", "device add", "device list", "device rm", "self migrate",
+                                          "device add", "device list", "device rm", "self migrate",
                                           "internal stage", "internal fetch", "internal archive")},
     "hub do": _cmd("admin", "live", stdin="always"),
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
 API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "pueue-add", "path", "machines", "self update",
-            "self version", "self test", "who", "dag", "login", "logout", "boot", "env lock", "hub run")
+            "self version", "self test", "dag", "login", "logout", "boot", "env lock", "hub run")
 API_BARE = ("site setup",)
 
 

@@ -7,8 +7,8 @@
                                       builds entries still listed as conda / venv in the machine table (prebuild). The
                                       variant comes from the table entry, default when the entry is not "spec"
                                       (-n / --dry-run: print the commands and script only)
-    taskq site envs <machine>         read only: each env's state (ok / spec changed / not built / check failed /
-                                      no space / building)
+    taskq site env <machine> -n       each env's state there (ok / spec changed / not built / check failed / no space /
+                                      building); builds nothing
 """
 import os
 import sys
@@ -22,14 +22,15 @@ def main(argv):
     import argparse
     ap = argparse.ArgumentParser(description="executor envs (runs on the hub)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("env", help="build <config dir>/specs/<env>.yml on that machine's CPU, run its check and write <env>.ok")
+    p = sub.add_parser("env", help="build an env on that machine and run its check; -n without an env: each env's state")
     p.add_argument("machine")
-    p.add_argument("env")
+    p.add_argument("env", nargs="?", help="<config dir>/specs/<env>.yml or a conda / venv entry of the machine table; without it, -n lists "
+                   "each env's state")
     p.add_argument("--variant", help="variant (default from the table entry, or default when the entry is not \"spec\")")
-    p.add_argument("-n", "--dry-run", action="store_true", help="print the commands and script only")
-    p = sub.add_parser("envs", help="read only: each env's state (ok / spec changed / not built / check failed / no space / building)")
-    p.add_argument("machine")
+    p.add_argument("-n", "--dry-run", action="store_true", help="print the commands and script only (without an env: each env's state)")
     a = ap.parse_args(argv)
+    if not a.env and not a.dry_run:
+        p.error("name the env to build (or -n to list each env's state)")
     a.machine = machine_name.key(a.machine)
     from proto import EXIT
     say = lambda msg: print(f"{ap.prog} {a.cmd}: {msg}", file=sys.stderr)  # noqa: E731
@@ -38,7 +39,7 @@ def main(argv):
     except KeyError:
         say(f"no {a.machine} in the machine table")
         return EXIT["gone"]
-    if a.cmd == "env":
+    if a.env:
         if a.env not in (m.get("envs") or {}) and E.M.spec_hash(a.env) is None:
             say(f"{a.machine}'s envs has no {a.env} and there is no spec for it (have: {', '.join(m.get('envs') or {}) or 'none'})")
             return EXIT["gone"]

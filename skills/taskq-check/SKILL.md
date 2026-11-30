@@ -17,8 +17,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 2. Everything at once: `taskq tick -n`. It uses the same checks as the scheduled health round, prints each problem (`[level/kind] id + text`) and what this round would do, pushes nothing and changes no file. `taskq plan` shows only the "what it would do" part.
 3. Details, only as needed:
    - All tasks with state, machine, progress and expected finish: `taskq status --all`. The hub queue: `taskq status`.
-   - One executor's queue, disk, bundle and jobs: `taskq site status <machine>`. Use a name from `taskq machines names` or the label shown in event text.
-   - pueue tasks, including those finished in the last 24 hours: `taskq pueue-status`.
+   - One executor's queue, disk, bundle and jobs, then that machine's pueue tasks including those finished in the last 24 hours: `taskq site status <machine>`. Use a name from `taskq machines names` or the label shown in event text.
    - What the scheduler did recently: `taskq events --since <time>`, filtered with `--source relay|feed|advance|health|notify|note`.
    - Problems and how long they have lasted: `taskq problems --all` (`--json` for every field), `taskq events --source health --since 1d`. Problems with the same cause (such as one disk short for many tasks) are one line in the push and one item in `taskq status`, "+N more with the same cause"; `taskq problems --json` gives each one's `cause` and `members`.
    - One task: `taskq show <key>` first (state, claim, marks, failures and retry times, why the last round sent it nowhere, switches, intents, events, the end of the last failed run's log, a suggested next command), then `taskq show <key> --spec` (spec, failure and skip records), `taskq show <key> --log` (each training part, events, hub task records), `taskq progress --key <key>` as needed.

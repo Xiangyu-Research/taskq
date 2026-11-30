@@ -14,16 +14,18 @@ dry) in each root (ctx: root; queue, an executor's queue dir or None; busy, the 
 dir and, on the store, the store's). Each only says what it would change when dry, finds nothing to do on state already
 rewritten, and raises Stop when it cannot be done.
 
-Without --apply (or with --list) it only lists: each place's format (roots read over ssh), the steps each still needs and
-what the hub's steps would change. Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
+Without --apply (or with --list) it only lists: each place's format (roots read over ssh), the steps each still needs, what
+the hub's steps would change and the hub database's schema (db.VERSION; none yet, older, current, or newer than this code,
+which stops --apply). Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
 for writing. With --apply:
   1. hold the health check's round lock (no round runs meanwhile; the hub's clock should be stopped anyway);
   2. snapshot the hub queue dir, the hub database and the stamp into <state dir>/snapshots/<time>-format<N>/ (the newest
      proto.SNAPSHOT_KEEP stay);
-  3. each root behind: push the new bundle beside the one in use and run `migrate.py root` from it there (relay_remote.op):
+  3. create the hub database or bring its schema to this code's (db.connect(create=True); a real tick does the same);
+  4. each root behind: push the new bundle beside the one in use and run `migrate.py root` from it there (relay_remote.op):
      an executor switches to it with its unclaimed tasks set aside for a moment (hold_and_switch; claimed tasks keep running
      under their workers), runs the root steps under the queue lock and records each format reached;
-  4. the hub steps, each followed by the hub's stamp.
+  5. the hub steps, each followed by the hub's stamp.
 Every root is read and the hub steps are checked before anything changes: a root that cannot be reached, or a hub step that
 cannot be done, stops the run with nothing changed. A run stopped later leaves each place at the last format it reached; run
 it again to continue. Run again after a full run, it does nothing.
@@ -442,6 +444,25 @@ def main(argv):
             except Stop as e:
                 problems.append(f"hub step {s.to}: {e}")
                 say(f"    cannot be done: {e}")
+    import db as D
+    dbp, db_todo = D.path(), False
+    if D.on_netfs(os.path.dirname(dbp)):
+        problems.append(f"hub database {dbp}: on a network filesystem ({D.fstype(os.path.dirname(dbp))}), where it is not used")
+        say(problems[-1])
+    else:
+        db_v = None
+        if os.path.exists(dbp):
+            c = sqlite3.connect(dbp)  # an ordinary connection (query only): a read-only one would leave the -wal / -shm files behind
+            c.execute("PRAGMA query_only=ON")
+            db_v = c.execute("PRAGMA user_version").fetchone()[0]
+            c.close()
+        if db_v is not None and db_v > D.VERSION:
+            problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
+            say(problems[-1])
+        else:
+            db_todo = db_v is None or db_v < D.VERSION
+            say(f"hub database {dbp}: " + ("none yet" if db_v is None else f"schema {db_v}")
+                + (f", --apply brings it to schema {D.VERSION}" if db_todo else ", nothing to do"))
     todo = []
     for n in roots:
         v, label = read_root(n), RM.conf(n)["label"]
@@ -469,11 +490,14 @@ def main(argv):
             return 0
         if problems:
             raise Stop("; ".join(problems) + " - nothing changed")
-        if not hub_steps and not todo:
+        if not hub_steps and not todo and not db_todo:
             say(f"everything is in format {proto.FORMAT} already; nothing to do")
             return 0
         lock = round_lock()  # noqa: F841  held until this process ends
         snapshot(home, hub_v, say)
+        if db_todo:
+            D.connect(create=True).close()
+            say(f"hub database {dbp}: schema {D.VERSION}")
         if todo:
             import relay as RL
             try:
