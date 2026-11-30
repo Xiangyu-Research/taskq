@@ -118,7 +118,7 @@ STALL_LINE = "STALLED"         # a part log line starting with it = stopped by t
 # ---------------- GPU usage records (monitor/gpu_log.sh writes; run_task.sh's TASK_GPU_IDLE and the pass read) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
-GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs; on_boot.sh checks the lock
+GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs, so a second start exits
 # ---------------- pushes to the phone (monitor/push.py; the hub's deployment sets TASKQ_PUSH_URL, TASKQ_PUSH_DETAIL) ----------------
 PUSH_URL = "https://ntfy.sh"
 PUSH_TOPIC = "~/.config/taskq/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
@@ -438,7 +438,7 @@ RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
 OVERVIEW_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "health", "code")
-OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers)
+OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers), null when the machine was not read
 OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "owner", "out", "checkpoint", "queue", "copy", "total", "progress",
                  "eta", "parts", "commits", "word", "where", "since")  # word, where, since (start on the executor, seconds; null unless running): taskstate.py (as taskq status shows it)
 OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "host")  # rank: position among unfinished tasks in the hub queue (1-based)
@@ -747,9 +747,9 @@ LOG_ENDED = r"^" + LOG_TS + r" " + LOG_ENDED_RE + r"$"
 LOG_NOT_STARTED = r"^" + LOG_TS + r" " + LOG_NOT_STARTED_RE + r"$"
 LOG_GPU_BUSY = r"^" + LOG_TS + r" " + LOG_GPU_BUSY_RE + r"$"
 LOG_STALLED = r"^" + STALL_LINE + r" " + LOG_TS + r":? ?(.*)$"
-TASKLOG_TOP = ("version", "key", "data", "attempts", "events", "records")
+TASKLOG_TOP = ("version", "key", "data", "attempts", "events", "jobs")
 TASKLOG_ATTEMPT = ("file", "path", "job", "machine", "host", "part", "env", "code", "start", "end", "last", "state", "exit", "note")
-TASKLOG_EVENT = ("log", "time", "text")  # records: this key's entry in the hub's task records (hubstate.records), as is
+TASKLOG_EVENT = ("log", "time", "text")  # jobs: this key's hub jobs (queue/jobs.py dicts)
 TASKLOG_STATES = dict(
     done="done",
     not_done="command exited normally but training did not finish",
