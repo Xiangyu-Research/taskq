@@ -275,7 +275,7 @@ def test_stage(new):
     def export(what, data, **kw):  # the gate runs before data is touched: only params are needed
         asked.append(what)
         return dict(params=data["spec"]["params"], files=[], views=[], outs=[], texts={}, cleanup=[])
-    with patched(BG, current=lambda name: (new, [bad])), patched(RT.RM, store_op=export):
+    with patched(BG, current=lambda name: (new, [bad])), patched(RT.RM, store_op=export), patched(RT, unwanted=lambda *a: False):
         assert RT.stage(NAME, k, nice=5, say=said.append) is None and asked == ["export"], asked
         h = BG.held(ST.load_state(), NAME)[k]
         assert h["bundle"] == bad and "exited 3" in h["err"] and "not sending yet" in said[-1], (h, said)
