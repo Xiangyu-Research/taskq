@@ -97,19 +97,16 @@ OUTPUT_FIELDS = {
 # ---------------- experiment table (each module in OUTPUTS["experiments"]: EXPERIMENTS, FINAL) ----------------
 EXP_FIELDS = {
     "id": ("str", REQUIRED, "unique short name (instance id, taskq add --exp)"),
-    "exp": ("str", "", "experiment number (ledger)"),
-    "label": ("str", "", "one-line description"),
-    "model": ("str", "", "model name (ledger grouping)"),
-    "hours": ("num?", None, "hours each task counts as (ledger total progress)"),
     "recipe": ("str", REQUIRED, "training recipe (recipes.py); PLACE places training tasks by it"),
-    "params": ("dict", {}, "recipe params"),
-    "fields": ("dict", {}, "extra spec fields to set (e.g. metrics, vars, inputs)"),
+    "params": ("dict", {}, "recipe params; a name of a recipe field that is not a recipe param sets that field on every task (e.g. "
+                           "metrics, vars, inputs)"),
     "each": ("dict", {}, "{param: [values...]}: expand into one task per combination; absent = one task"),
     "after": ("steps", (), "steps after each task is done (STEP_FIELDS), done in order"),
     "group_after": ("steps", (), "experiment-wide steps (STEP_FIELDS); order follows inputs and outputs"),
     "names": ("dict", {}, "extra names available in step templates (analysis scripts also read name-of)"),
     "nice": ("int", 0, "nice when taskq add --exp has no --nice"),
-    "design": ("str", "", "neutral note on what was done (for the facts file)"),
+    "meta": ("dict", {}, "the project's own entries (e.g. exp, label, model, hours, design for its ledger): the loaded entry and exp "
+                         "list --json carry them as top-level keys; exp is {exp} in step templates"),
 }
 
 STEP_FIELDS = {
@@ -119,8 +116,8 @@ STEP_FIELDS = {
     "done": ("strs", REQUIRED, "done markers: files under the first output, every item required; 'a|b' needs one; may use {param}"),
     "inputs": ("strs", (), "inputs (relative to the data dir, wildcards allowed); an input inside another step's output runs after it, "
                            "across experiments too; in experiment-wide steps {param} (of each) expands over every value"),
-    "inputs_cmd": ("str?", None, "command that prints inputs too (one path per line relative to the data dir; used by the relay plugin)"),
-    "relay": ("str", "path", "which plugin prepares inputs and checks results when sending to an executor (sites/names.py)"),
+    "inputs_cmd": ("str?", None, "command that prints inputs too (one path per line relative to the data dir), run on the store to list what to send"),
+    "verify": ("str?", None, "recipes.py VERIFY function that checks fetched results on the store (None = the done markers only)"),
     "env": ("strs", REQUIRED, "env name (one or several; may use {param} like cmd)"),
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu (CPU only)"),
     "res": ("dict", {}, "resources (recipes.py res)"),
@@ -150,13 +147,16 @@ RECIPE_FIELDS = {
     "res": ("dict", {}, "resources: gpus, cpus, mem, gpu_mem, wait_gpu (minutes), local_inputs (1 = copy to node-local disk after start)"),
     "info": ("str?", None, "training settings reader (ledger params column)"),
     "metrics": ("dict", {}, "ledger validation metrics: {column: (JSON file under out, key path)}"),
-    "checkpoint": ("str?", None, "file under out whose checksum the ledger records"),
     "inputs": ("strs", [], "inputs that must exist on the executor (relative to the data dir, wildcards allowed): transferred before sending, checked again before start; an experiment step's inputs are these"),
     "inputs_cmd": ("str?", None, "command that prints inputs too (one path per line relative to the data dir), to list on the store what to transfer"),
     "fetch": ("dict", {"exclude": [], "extra": []}, "fetch to the store: exclude (not fetched), extra (next to out, fetched too, e.g. *.json), "
                                                     "also (other dirs to fetch, relative to the data dir)"),
     "archive": ("bool", False, "back up to the backup machine after fetching, and verify"),
-    "relay": ("str", "path", "plugin used to list inputs and check results: path = inputs are those in inputs (sites/names.py); others = relay_plugins.py"),
+    "verify": ("str?", None, "recipes.py VERIFY function that checks fetched results on the store (None = the done markers only)"),
+    "pick": ("str?", None, "recipes.py PICK function listing the files of the input dirs to send (relative to the data dir); those "
+                           "dirs stay views; None = every file"),
+    "trained": ("strs", [], "a part log line containing one of these = at least one round finished (lines starting with run_task.sh's "
+                            "DONE_LINE count too)"),
     "machines": ("strs?", None, "only run on these executors (intersected with PLACE); None = any"),
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
     "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): PLACE and HOLD use it"),

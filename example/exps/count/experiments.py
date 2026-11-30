@@ -7,8 +7,8 @@ SUMMARY = dict(name="summary", env="base", device="cpu",
 
 
 def _x(id, label, n, seeds, nice):
-    return dict(id=id, exp=id.upper(), label=label, model="count", hours=0.1, recipe="count",
-                params=dict(name=id, n=str(n)), each=dict(seed=[str(s) for s in seeds]), after=[SUMMARY], nice=nice)
+    return dict(id=id, recipe="count", params=dict(name=id, n=str(n)), each=dict(seed=[str(s) for s in seeds]), after=[SUMMARY],
+                nice=nice, meta=dict(exp=id.upper(), label=label, model="count", hours=0.1))
 
 
 EXPERIMENTS = [

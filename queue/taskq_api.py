@@ -1,8 +1,8 @@
-"""The core interface for plugins: recipes and relay plugins import only this module, never other core modules (recipes,
-relay_plugins, spec, ...). Which names a plugin file exports is described at the top of cfg.py.
+"""The core interface for plugins: recipes.py and its verify and pick functions import only this module, never other core modules
+(recipes, spec, ...). Which names a plugin file exports is described at the top of cfg.py.
 
   REQUIRED              write it as a recipe param default = the task must give it
-  RelayError            relay plugins raise it when preparing inputs or checking results fails
+  RelayError            verify and pick functions raise it when checking results or listing inputs fails
   walk(p)               files under dir p (relative to p, following symlinks), sorted
   expand(root, rel)     one input under the data dir -> (files, view dir or None)
   sha256(p)             sha256 of a file

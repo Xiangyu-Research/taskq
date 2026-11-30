@@ -4,16 +4,17 @@ from here; analysis scripts look up the owning experiment's declarations by mode
 
 Fields are in queue/schema.py: EXP_FIELDS for experiments and STEP_FIELDS for steps (in after, group_after, FINAL); checked on
 load, unknown fields and missing required ones are errors. Each table loads on its own: an entry with an error is left out and
-listed in errors(), the rest load (flow/compile.py, advance and check report them). Names usable in a step template: a per-task step gets the task's params
-+ exp, id (task_names); an experiment-wide step gets the params all tasks share + exp, id + each param <param>_list (values
-space-separated), <param>_list_q (quoted) + the experiment's names (group_names); FINAL gets data only. {data} is left for the
-executor to expand to its data dir. A table module may also hold FINAL (steps belonging to no experiment)."""
+listed in errors(), the rest load (flow/compile.py, advance and check report them). On load an entry's meta entries become
+top-level keys, and its params split into recipe params (queued with each task) and fields: params named after a recipe field
+(other than key), read from the current table whenever a task resolves. Names usable in a step template: a per-task step gets the
+task's params + exp, id (task_names); an experiment-wide step gets the params all tasks share + exp, id + each param <param>_list
+(values space-separated) + the experiment's names (group_names); FINAL gets data only. {data} is left for the executor to expand
+to its data dir. A table module may also hold FINAL (steps belonging to no experiment)."""
 import glob
 import importlib.util
 import itertools
 import json
 import os
-import shlex
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +75,26 @@ def check_step(where, st):
     _check_fields(where, st, schema.STEP_FIELDS)
     if st.get("device", "gpu") not in ("gpu", "cpu"):
         raise spec.SpecError(f"{where}: device is gpu or cpu")
+    if st.get("verify") and st["verify"] not in R.VERIFY:
+        raise spec.SpecError(f"{where}: verify {st['verify']} is not in recipes.py VERIFY (have: {', '.join(R.VERIFY) or 'none'})")
+
+
+LOADED = ("fields", "rq")  # keys load adds to an entry
+FIXED = ("key",)  # recipe fields an entry's params set that stay in each task's queued params (the queued key must not change)
+
+
+def entry(rq, e):
+    """A checked experiment -> the loaded entry: defaults filled, meta entries as top-level keys, params split into recipe params
+    and fields (the recipe fields they set, except FIXED), steps filled, rq added."""
+    e = schema.defaults(schema.EXP_FIELDS, e)
+    meta = e.pop("meta")
+    clash = sorted(set(meta) & (set(schema.EXP_FIELDS) | set(LOADED)))
+    if clash:
+        raise spec.SpecError(f"experiment {e['id']}: meta {', '.join(clash)} would replace a field of the entry")
+    own = (R.RECIPES.get(e["recipe"]) or {}).get("params") or {}
+    fields = {k: v for k, v in e["params"].items() if k in schema.RECIPE_FIELDS and k not in own and k not in FIXED}
+    return dict(e, **meta, params={k: v for k, v in e["params"].items() if k not in fields}, fields=fields, rq=rq,
+                after=[step(x) for x in e["after"]], group_after=[step(x) for x in e["group_after"]])
 
 
 BAD_ENTRY = (spec.SpecError, KeyError, TypeError, ValueError, AttributeError)  # a malformed entry: left out and reported, the rest load
@@ -101,8 +122,7 @@ def load():
         for e in got:
             try:
                 check_experiment(rel, e)
-                e = schema.defaults(schema.EXP_FIELDS, e)
-                exps.append(dict(e, rq=rq, after=[step(x) for x in e["after"]], group_after=[step(x) for x in e["group_after"]]))
+                exps.append(entry(rq, e))
             except BAD_ENTRY as err:
                 errs.append(f"{_msg(err)} (experiment left out)")
         for st in fin:
@@ -167,8 +187,8 @@ def experiment(eid):
 
 
 def resolve_task(recipe, params, exp=None):
-    """A queued task (recipe, params, owning experiment) -> spec. When it belongs to an experiment, the experiment's fields (e.g.
-    metrics) are added. Its experiment missing while the tables have errors -> SpecError (it may be an experiment left out, whose
+    """A queued task (recipe, params, owning experiment) -> spec. When it belongs to an experiment, the fields its params set (e.g.
+    metrics) are added from the current table. Its experiment missing while the tables have errors -> SpecError (it may be an experiment left out, whose
     fields would change the spec): this task is not resolved, the others are."""
     e = experiment(exp) if exp else None
     if exp and e is None and errors():
@@ -234,14 +254,11 @@ def tasks():
 
 def group_names(e):
     """Template names for experiment-wide steps (group_after): the params all tasks share + exp, id + each param <param>_list
-    (values space-separated), <param>_list_q (quoted) + the experiment's names."""
+    (values space-separated; {<param>_list:q} quotes them) + the experiment's names."""
     ts = expand(e)
     common = {k: v for k, v in ts[0]["spec"]["names"].items() if all(t["spec"]["names"].get(k) == v for t in ts)}
-    lists = {}
-    for k, vs in (e.get("each") or {}).items():
-        lists[f"{k}_list"] = " ".join(vs)
-        lists[f"{k}_list_q"] = shlex.quote(" ".join(vs))
-    return dict(common, exp=e["exp"], id=e["id"], **lists, **(e.get("names") or {}))
+    lists = {f"{k}_list": " ".join(vs) for k, vs in (e.get("each") or {}).items()}
+    return dict(common, exp=e.get("exp", ""), id=e["id"], **lists, **(e.get("names") or {}))
 
 
 def task_names(t):
@@ -254,13 +271,25 @@ class NotFound(spec.SpecError):
     """Not in the experiment table (command-line exit code proto.EXIT["gone"])."""
 
 
+def _model_part(t):
+    """A task's out parent without the leading dirs its recipe's out template fixes (results/{model}/run_{seed} -> the {model} part)."""
+    tpl = os.path.normpath(R.RECIPES.get(t["recipe"], {}).get("out") or ".").split(os.sep)
+    fixed = list(itertools.takewhile(lambda c: "{" not in c, tpl))
+    par = os.path.dirname(os.path.normpath(t["spec"]["out"])).split(os.sep)
+    par = par[len(fixed):] if par[:len(fixed)] == fixed else par
+    return [c for c in par if c not in ("", ".")]
+
+
 def _task_of(model_dir):
-    """Model dir (wherever it sits) -> the first task in the experiment tables that trained it (the recipe plugin's model_of hook
-    supplies the model param); not in the tables -> None."""
-    if "model_of" not in R.HOOKS:
-        raise spec.SpecError("the recipes plugin has no model_of hook (recipes.py HOOKS), cannot look up the experiment table by model dir")
-    m = R.HOOKS["model_of"](model_dir)
-    return next((t for t in tasks().values() if t["spec"].get("names", {}).get("model") == m), None)
+    """Model dir (wherever it sits) -> the task in the experiment tables that trained it: model_dir ends with the task's _model_part
+    (the longest such part, then the first in table order); not in the tables -> None."""
+    want = os.path.normpath(model_dir).split(os.sep)
+    best = (0, None)
+    for t in tasks().values():
+        part = _model_part(t)
+        if len(part) > best[0] and want[-len(part):] == part:
+            best = (len(part), t)
+    return best[1]
 
 
 def env_of(model_dir):

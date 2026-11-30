@@ -45,4 +45,3 @@ def toy_debug(fd):
 
 PROGRESS = {"toy_log": toy_log}
 INFO = {"toy_debug": toy_debug}
-TRAINED = [EPOCH_DONE]

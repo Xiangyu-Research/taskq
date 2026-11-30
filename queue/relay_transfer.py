@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
-import relay_plugins as RN  # noqa: E402
+from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 
@@ -29,7 +29,7 @@ PIN_EVERY = 3600  # rewrite the pin this often while staging (remote cleanup onl
 MOVE_TIMEOUT = 3 * 86400  # max run time for one stage, fetch or archive (the tunnel stops after STALL seconds without progress)
 
 
-class Gone(RN.RelayError):
+class Gone(RelayError):
     """Neither the experiment table nor the hub queue has this key."""
 
 
@@ -143,7 +143,7 @@ def _ensure_blobs(name, files, say, src, what, n):
         src = src or M.store()
         bad = RM.op(src, "push", dict(to=name, files={h: files[h][2] for h in miss}), timeout=MOVE_TIMEOUT, say=say)
         if bad:
-            raise RN.RelayError(f"{len(bad)} files were not transferred or do not match (will retry)")
+            raise RelayError(f"{len(bad)} files were not transferred or do not match (will retry)")
     return {h: f"{RM.root(name)}/{proto.blob(h)}" for h in files}
 
 
@@ -184,7 +184,7 @@ def check_overlap(name, key, paths):
     states = RM.op(name, "states", None)
     busy = [r for r in hit if states.get(r) not in (None, "done")]
     if busy:
-        raise RN.RelayError(f"inputs for {key} overlap outputs of unfinished {', '.join(busy)} on {RM.conf(name)['label']}, not staging")
+        raise RelayError(f"inputs for {key} overlap outputs of unfinished {', '.join(busy)} on {RM.conf(name)['label']}, not staging")
 
 
 def layout(ex):
@@ -252,7 +252,7 @@ def resend(name, say=print):
             ex = RM.store_op("export", dict(spec=real))
         except Gone:
             rec, params = k["recipe"], k["params"]
-        except (RN.RelayError, RuntimeError, S.SpecError) as e:
+        except (RelayError, RuntimeError, S.SpecError) as e:
             say(f"{key} not updated: {e}")
             continue
         else:
@@ -296,21 +296,21 @@ def fetch(name, key, say=print):
             raise
         real = S.resolve(k["recipe"], k["params"])
     if not k:
-        raise RN.RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
+        raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)
     try:
         res = RM.op(name, "list", dict(out=real["out"], done=o["done"], exclude=o["exclude"], extra=o["extra"],
                                        outs=k.get("outs") or o["outs"], key=key, links=ST.links_of(k)))
     except RuntimeError as e:
-        raise RN.RelayError(f"could not list outputs of {key}: {e}") from None
+        raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"]:
-        raise RN.RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
+        raise RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
     if res["bad"]:
-        raise RN.RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
+        raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     try:
         r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
-        raise RN.RelayError(f"could not fetch {key} to the store: {e}") from None
+        raise RelayError(f"could not fetch {key} to the store: {e}") from None
     say(f"{key} fetched {r['files']} files and {r['links']} links")
 
 

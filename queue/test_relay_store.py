@@ -429,7 +429,7 @@ def pull_listing(tmp):
     src = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""), "data")
     D = os.path.join(tmp, "pull_store")
     os.makedirs(D)
-    sp = S.resolve("command", dict(key="probe/pull1", cmd="true", env="base", out="proj/a/run1", done=["DONE"], relay="path",
+    sp = S.resolve("command", dict(key="probe/pull1", cmd="true", env="base", out="proj/a/run1", done=["DONE"],
                                    fetch=dict(exclude=[], extra=["*.json"], also=[])))
 
     def put(rel):

@@ -26,7 +26,7 @@ import fixture  # noqa: E402
 fixture.use()
 STATE_DIR = fixture.tmpdir(prefix="test_relay_state_")
 os.environ["TASKQ_STATE"] = STATE_DIR  # local state (queue, records, ...) in a temp dir
-import test_relay_plugins as TN  # noqa: E402  (creates temp dir TN.TMP; TN.ROOT is the store data dir)
+import test_names as TN  # noqa: E402  (creates temp dir TN.TMP; TN.ROOT is the store data dir)
 
 T = TN.TMP
 HROOT = os.path.join(T, "hub_root")  # store (hub) root: store operations run the bundle here
@@ -222,9 +222,9 @@ def test_slurm_topup_ready():
        "a machine not in SLURM submits nothing")
 
 
-def mtask(key, state="claimed", worker=NAME, nice=5, since=1000.0, relay_="toy", order=1, inputs=None, **kw):
+def mtask(key, state="claimed", worker=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
     return dict(dict(key=key, state=state, worker=worker, nice=nice, order=order, since=since, note="",
-                     spec=dict(env="base", inputs=inputs or [f"prepared/{key.split('/')[0]}"], relay=relay_, device="gpu", machines=None),
+                     spec=dict(env="base", inputs=inputs or [f"prepared/{key.split('/')[0]}"], device="gpu", machines=None),
                      skipped_by=[]), **kw)
 
 
@@ -606,8 +606,7 @@ def test_assign():
     its remote state (site_for), and input sizes are measured on the store."""
     K, K2, K3, K5, K0 = "D1_x/tr/0", "D2_y/tr/0", "D3_z/tr/0", "D5_d/tr/0", "D6_e/tr/0"
     st, st2 = keymap(K), keymap(K, K5)
-    cands = [mtask(K2, "free", None, nice=3, order=2), mtask(K3, "free", None, nice=4, order=3),
-             mtask("D4_c/tr/0", "free", None, relay_=None, order=4)]
+    cands = [mtask(K2, "free", None, nice=3, order=2), mtask(K3, "free", None, nice=4, order=3)]
     probed = []
 
     def probe(what, data, **kw):
@@ -626,11 +625,11 @@ def test_assign():
         bad = dict(cands[0], spec=dict(cands[0]["spec"], out_gb="big"))
         out, why, stuck = run([mtask(K), bad, cands[1]], {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K3)]} and "ValueError" in stuck.get(proto.alert_id("relaytask", K2), {}).get("msg", ""), (out, stuck)
-        real_info = relay.refill.info
-        with patched(relay.refill, info=lambda mtq, k: 1 / 0 if k == K2 else real_info(mtq, k)):
+        real_progress = relay.refill.progress
+        with patched(relay.refill, progress=lambda s, k: 1 / 0 if k == K2 else real_progress(s, k)):
             out, why, stuck = run([mtask(K)] + cands[:2], {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K3)]} and "ZeroDivisionError" in stuck.get(proto.alert_id("relaytask", K2), {}).get("msg", ""), (out, stuck)
-        ok("assignment: one task's bad spec (out_gb='big') or a raising plugin only keeps that task back (alert relaytask:<key>); the others are assigned")
+        ok("assignment: one task's bad spec (out_gb='big') or one raising while it is read only keeps that task back (alert relaytask:<key>); the others are assigned")
         berr = S0([mtask(K)] + cands)
         berr["pueue"] = {M.hub(): {"error": "pueue not responding"}}
         out, why, _ = run(None, {NAME: (RS(rtask(K, "claimed", "1")), st)}, s=berr)
@@ -1303,7 +1302,7 @@ def test_e2e():
     try:
         RT.fetch(NAME, sp["key"], say=lambda m: None)
         raise AssertionError("a file that was not fetched should fail")
-    except RT.RN.RelayError as e:  # a failed store pull is also RelayError; the site_ops line survives (tunnel progress may follow it)
+    except RT.RelayError as e:  # a failed store pull is also RelayError; the site_ops line survives (tunnel progress may follow it)
         assert "pull: " in str(e) and ("not fetched" in str(e) or "do not match" in str(e)), e
     finally:
         del os.environ["TUNNEL_TEST_BADMD5"]
@@ -1388,7 +1387,7 @@ def test_e2e_path(pre):
     try:
         RT.fetch(NAME, sp["key"], say=lambda m: None)
         raise AssertionError("missing .done should report not done")
-    except relay.RN.RelayError as e:
+    except relay.RelayError as e:
         assert "not done" in str(e), e
     assert not os.path.exists(os.path.join(TN.ROOT, sp["out"]))
     os.symlink("/etc/hostname", os.path.join(D, sp["out"], "outside"))
@@ -1396,7 +1395,7 @@ def test_e2e_path(pre):
     try:
         RT.fetch(NAME, sp["key"], say=lambda m: None)
         raise AssertionError("a link outside the data dir should fail")
-    except relay.RN.RelayError as e:
+    except relay.RelayError as e:
         assert "pointing elsewhere" in str(e) and "outside" in str(e), e
     assert not os.path.exists(os.path.join(TN.ROOT, sp["out"]))
     os.remove(os.path.join(D, sp["out"], "outside"))
@@ -1420,7 +1419,7 @@ def test_e2e_path(pre):
         try:
             ST.safe_rel(bad)
             raise AssertionError(bad)
-        except relay.RN.RelayError:
+        except relay.RelayError:
             pass
     ok("paths to remove or build stay inside the data dir and are at least two levels deep")
 
@@ -1658,14 +1657,14 @@ def test_err_tail():
         try:
             RT.fetch(NAME, "k", say=lambda m: None)
             raise AssertionError("a failed store pull should raise RelayError")
-        except RT.RN.RelayError as e:
+        except RT.RelayError as e:
             assert "to the store" in str(e) and "site_ops failed" in str(e), e
     with patched(RT, lookup=lambda k: dict(key=k, out="out/k", done=[], recipe="toy", params={})), \
             patched(ST, keys_of=lambda st, n: {"k": dict(outs=["out/k"])}), patched(RM, op=op_fail):
         try:
             RT.fetch(NAME, "k", say=lambda m: None)
             raise AssertionError("failing to list remote outputs should raise RelayError")
-        except RT.RN.RelayError as e:
+        except RT.RelayError as e:
             assert "could not list outputs of k" in str(e), e
     ok("fetch: failing to list remotely or pull on the store raises RelayError (like not done or no record), so callers handle one error")
 
@@ -1759,13 +1758,13 @@ def test_view_no_overwrite():
 
 
 def test_export_plugin_error():
-    """A plugin raises another error during export on the store (cannot read a file): report one line (plugin, function,
-    error) without a traceback."""
+    """A recipe's pick raises during export on the store (cannot read a file): report one line (pick name, error) without a
+    traceback."""
     R, D = fixture.tmpdir(dir=T, prefix="ex_"), fixture.tmpdir(dir=T, prefix="exd_")
     rc, res, err = run_op("export", R, dict(spec=S.resolve("toy", dict(ds="D404_none", frag="0")), data=D))
     assert rc != 0 and res is None and "Traceback" not in err and len(err.strip().splitlines()) == 1, (rc, err)
-    assert "plugin toy export_toy failed: FileNotFoundError" in err and "dataset.json" in err, err
-    ok("export when a plugin cannot read a file: one line (plugin, function, error), no traceback")
+    assert "pick toy failed: FileNotFoundError" in err and "dataset.json" in err, err
+    ok("export when a pick cannot read a file: one line (pick name, error), no traceback")
 
 
 def test_list():

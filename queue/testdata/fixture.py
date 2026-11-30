@@ -3,7 +3,7 @@
 
     sys.path.insert(0, os.path.join(HERE, "testdata")); import fixture; fixture.use()
 
-Call use() before importing modules that read config (machines, policy, recipes, relay_plugins, spec, experiments...): it sets
+Call use() before importing modules that read config (machines, policy, recipes, spec, experiments...): it sets
 TASKQ_CONFIG and TASKQ_PLUGINS here (overriding existing values) and puts noremote/ before the real ssh on PATH (ssh and scp fail
 at once, so a test that forgets its fake ssh still cannot reach a real machine; a test's own fake ssh earlier on PATH works as
 usual); child processes inherit it. It also turns off the on-disk format stamp check (TASKQ_FORMAT_ANY=1, unless already set:

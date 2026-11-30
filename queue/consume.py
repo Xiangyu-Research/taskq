@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Task queue consumer (worker): claim tasks from the queue, start run_task.sh, collect exit codes, heartbeat, stop and release.
-Differences between executors (Slurm, resident pueue, GPU pad, several per GPU, waiting for a free GPU) live in the plugins under queue/consumers/ and in the user's consumers.py; see the consumer section in queue/README.md.
+Differences between executors (Slurm, resident pueue, GPU pad, several per GPU, waiting for a free GPU) live in the plugins under queue/consumers/; see the consumer section in queue/README.md.
 
     python3 consume.py              (worker_start.sh → here)
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
@@ -128,15 +128,12 @@ def load(path, name):
 
 
 def plugin_list():
-    """→ [(name, plugin)]: the core consumers/ in BUILTIN order, then the user's CONSUMERS."""
-    out = [(n, load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)) for n in BUILTIN]
-    ns = {"CONSUMERS": {}}
-    cfg.extend(ns, "consumers")
-    return out + list(ns["CONSUMERS"].items())
+    """→ [(name, plugin)]: the core consumers/ in BUILTIN order."""
+    return [(n, load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)) for n in BUILTIN]
 
 
 def hook(p, name):
-    return p.get(name) if isinstance(p, dict) else getattr(p, name, None)
+    return getattr(p, name, None)
 
 
 class Run:
@@ -979,8 +976,6 @@ class Worker:
 def selftest():
     for n in BUILTIN:
         load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)
-    ns = {"CONSUMERS": {}}
-    cfg.extend(ns, "consumers")
     for s in ("run_task.sh", "worker_start.sh"):
         subprocess.run(["bash", "-n", os.path.join(HERE, s)], check=True)
     for s in ("taskq.py", "spec.py"):

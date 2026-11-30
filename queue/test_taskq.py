@@ -690,7 +690,8 @@ check("add --recipe command: a command task with its params", rc == 0 and len(tf
 sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
 check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
       and sf["res"] == dict(gpus=1, cpus=8, mem="32G") and sf["resume"] == ["ckpt_*.pt"])
-check("add --recipe command: without relay given, inputs use the default path (not added to params)", sf["relay"] == "path" and "relay" not in tf[0]["params"])
+check("add --recipe command: without verify or pick given, inputs go whole and only done markers are checked (not added to params)",
+      sf["verify"] is None and sf["pick"] is None and "verify" not in tf[0]["params"])
 for k in ("b", "c"):
     addc(dict(sheet, key=f"guest/alice/{k}", out=f"guest/alice/{k}"), nice="7")
 rc, _, err = addc(dict(sheet, key="guest/alice/d", res=dict(gpu=1)))

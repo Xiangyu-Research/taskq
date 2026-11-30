@@ -577,10 +577,9 @@ def plain_log(path):
 
 
 # How progress and training settings are read: generic ones here; model-specific ones in readers/<name>.py under each
-# TASKQ_PLUGINS dir (PROGRESS, INFO, TRAINED tables, stdlib only), merged on load.
+# TASKQ_PLUGINS dir (PROGRESS, INFO tables, stdlib only), merged on load.
 PROGRESS = {"progress_json": plain_log, None: plain_log}  # progress_json: the log supplies the time, progress is read separately
 INFO = {None: lambda fd: {}}
-TRAINED = []  # one of these in a part log = at least one epoch done (each reader's TRAINED; lines starting with run_task.sh's DONE_LINE count too)
 
 
 def reader_sources():
@@ -602,7 +601,7 @@ def reader_sources():
 
 
 def load_readers(sources):
-    """Merge each reader's PROGRESS, INFO and TRAINED (duplicate names are an error, not an override)."""
+    """Merge each reader's PROGRESS and INFO (duplicate names are an error, not an override)."""
     import types
     for name, src in sources.items():
         m = types.ModuleType(f"spec_reader_{name}")
@@ -612,7 +611,6 @@ def load_readers(sources):
             if dup:
                 raise SpecError(f"readers/{name}.py has duplicate names {', '.join(map(str, dup))}")
             table.update(own)
-        TRAINED.extend(x for x in getattr(m, "TRAINED", []) if x not in TRAINED)
 
 
 load_readers(reader_sources())
@@ -669,7 +667,7 @@ def collect(specs, root, wait=None):
             return None
 
     seen, pts = progress_cache(root), {}
-    jobs = [(s["key"], lambda s=s: one_task(s, root, seen, pts)) for s in specs] + [("@seglogs", lambda: seg_logs(root))]
+    jobs = [(s["key"], lambda s=s: one_task(s, root, seen, pts)) for s in specs] + [("@seglogs", lambda: seg_logs(root, specs))]
     if wait is None:
         res = {k: run(k, fn) for k, fn in jobs}
     else:
@@ -751,22 +749,23 @@ def progress_cache(root, seen=None, now=None):
 SEGLOG_FLUSH = 100  # seg_logs saves its cache after this many logs read, so a scan cut short by collect's wait still makes progress
 
 
-def seg_logs(root):
-    """Part logs for collect: [{name, first, trained}]. A log is read again only when it is new, shrank, or changed while not yet
-    trained (a trained log stays trained and its first line does not change); what was read is kept in SEGLOG_CACHE."""
+def seg_logs(root, specs=()):
+    """Part logs for collect: [{name, first, trained}]. trained: a line starts with run_task.sh's DONE_LINE or holds one of the
+    trained marks of its task (among specs; a log of another task keeps what was read before, or counts DONE_LINE only). A log is
+    read again only when it is new, shrank, changed while not yet trained, or was read with other marks (a trained log stays
+    trained and its first line does not change); what was read is kept in SEGLOG_CACHE."""
     path = os.path.join(root, P.SEGLOG_CACHE)
-    marks = sorted(TRAINED) + [P.DONE_LINE]
+    own = sorted(((P.safe(s["key"]) + P.SAFE, sorted(s.get("trained") or [])) for s in specs), key=lambda x: -len(x[0]))
     try:
         with open(path) as f:
-            c = json.load(f)
-        old = c["logs"] if c.get("marks") == marks else {}
+            old = json.load(f)["logs"]
     except Exception:  # noqa: BLE001
         old = {}
     new, out, n = {}, [], 0
 
     def save():
         try:
-            _C.write_json(path, {"marks": marks, "logs": dict(old, **new)}, indent=None)
+            _C.write_json(path, {"logs": dict(old, **new)}, indent=None)
         except OSError:
             pass
 
@@ -784,21 +783,23 @@ def seg_logs(root):
         except OSError:
             continue
         sz, mt = st.st_size, st.st_mtime_ns
+        marks = next((m for pre, m in own if name.startswith(pre)), None)
         e = old.get(name)
-        if e and (sz, mt) == (e[0], e[1]) or e and e[3] and sz >= e[0]:
-            first, trained = e[2], e[3]
+        e = e if isinstance(e, list) and len(e) == 5 else None
+        if e and (e[3] and sz >= e[0] or (sz, mt) == (e[0], e[1]) and marks in (None, e[4])):
+            first, trained, marks = e[2], e[3], e[4]
         else:
-            first, trained = "", False
+            first, trained, marks = "", False, marks or []
             try:
                 with open(p, errors="replace") as f:
                     first = f.readline().strip()
-                    trained = any(line.startswith(P.DONE_LINE) or any(x in line for x in TRAINED) for line in f)  # at least one epoch
+                    trained = any(line.startswith(P.DONE_LINE) or any(x in line for x in marks) for line in f)
             except Exception:  # noqa: BLE001
                 pass
             n += 1
             if n % SEGLOG_FLUSH == 0:
                 save()
-        new[name] = [sz, mt, first, trained]
+        new[name] = [sz, mt, first, trained, marks]
         out.append(dict(name=name, first=first, trained=trained))
     if n or set(old) != set(new):
         old = {}

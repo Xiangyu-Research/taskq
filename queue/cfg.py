@@ -1,5 +1,5 @@
 """Where config, plugins and state live: TASKQ_CONFIG (the dir holding machines.py and policy.py), TASKQ_PLUGINS (dirs holding
-recipes, relay plugins and progress readers, several separated by :), TASKQ_STATE (this machine's state dir), TASKQ_ROOT (processes on
+recipes and progress readers, several separated by :), TASKQ_STATE (this machine's state dir), TASKQ_ROOT (processes on
 an executor: that machine's root). See "Switches and config" in queue/README.md.
 
     import cfg; cfg.use_config()     add the config dir to sys.path, then import policy; machine table via cfg.mtab() (sites/mtab.py)
@@ -16,15 +16,12 @@ Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below
 (helpers, imports) do not enter the core; a plugin exporting none is an error. A plugin imports only taskq_api (taskq_api.py) from
 the core, never other core modules.
   recipes.py         RECIPES  {recipe name: recipe} (fields at the top of recipes.py)
-                     HOOKS    {hook name: function} (optional; hooks are listed in recipes.py's HOOKS)
-  relay_plugins.py   PLUGINS  {plugin name: (export, check)} (see the top of relay_plugins.py)
-                     ACCEPTS  {plugin name: function(params) -> can it be sent} (optional)
-                     VIEW_ROOTS  [dirs to build views from] (optional)
-  consumers.py       CONSUMERS  {plugin name: consumer plugin} (hooks in consume.py, "Consumers" in queue/README.md)
+                     VERIFY   {name: function(spec, src, root)} checks fetched results (a recipe's or step's verify; optional)
+                     PICK     {name: function(spec, root) -> [files]} which files of the input dirs to send (a recipe's pick; optional)
   labels.py          STEPS  {step name: plain name} (pushes, progress report wording, monitor/plain.py)
                      QUIET  [steps not listed in the progress report] (optional)
                      PLAN_TITLES  function() -> {analysis number: title} (optional; a pueue label <number> or <number>_... becomes "analysis <number> <title>")
-  readers/*.py       PROGRESS, INFO, TRAINED (read by spec.py; stdlib only, sent to other machines over ssh)
+  readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, sent to other machines over ssh)
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
 """
 import importlib.util
@@ -286,11 +283,8 @@ def plugin_dirs():
 
 
 KINDS = {
-    "recipes": ("RECIPES", "HOOKS"),
-    "relay_plugins": ("PLUGINS", "ACCEPTS", "VIEW_ROOTS"),
-    "consumers": ("CONSUMERS",),
+    "recipes": ("RECIPES", "VERIFY", "PICK"),
     "labels": ("STEPS", "QUIET", "PLAN_TITLES"),
-    "executors": ("EXECUTORS",),
 }
 
 

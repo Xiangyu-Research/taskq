@@ -162,7 +162,7 @@ def _spec_arg(text):
 
 def spec_relay(argv, which):
     ap = argparse.ArgumentParser(prog=f"taskq spec {which}",
-                                 description="relay plugin " + ("export (read-only)" if which == "export" else "import check, places files in --dst") + " (one JSON line)")
+                                 description=("what sending this task needs (read-only)" if which == "export" else "check fetched results, place them in --dst") + " (one JSON line)")
     ap.add_argument("--spec", required=True, help="resolved spec (JSON; - = stdin)")
     ap.add_argument("--root", required=True, help="hub data dir")
     if which == "import":
@@ -179,7 +179,7 @@ def spec_relay(argv, which):
     try:
         if which == "export":
             ex = N.export(sp, a.root)
-            _line(dict(version=proto.VERSION, plugin=N.plugin_of(sp), params=ex["params"], files=[list(f) for f in ex["files"]],
+            _line(dict(version=proto.VERSION, params=ex["params"], files=[list(f) for f in ex["files"]],
                        texts=ex["texts"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], logs=S.outputs(sp)["logs"]))
         else:
             _line(dict(version=proto.VERSION, written=N.import_(sp, a.src, a.dst, a.root)))

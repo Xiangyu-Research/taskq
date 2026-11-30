@@ -62,7 +62,7 @@ def queue_params(i):
     left for the executor to expand."""
     st = i.step
     p = dict(key=i.id, step=st["name"], cmd=st["cmd"], env=st["env"] if len(st["env"]) > 1 else st["env"][0],
-             out=i.outputs[0], done=list(st["done"]), inputs=list(i.inputs), relay=st["relay"], device=st["device"],
+             out=i.outputs[0], done=list(st["done"]), inputs=list(i.inputs), device=st["device"],
              fetch=dict(exclude=[], extra=[], also=i.outputs[1:]))
     if st.get("res"):
         p["res"] = dict(st["res"])
@@ -70,6 +70,8 @@ def queue_params(i):
         p["out_gb"] = st["out_gb"]
     if st.get("inputs_cmd"):
         p["inputs_cmd"] = st["inputs_cmd"]
+    if st.get("verify"):
+        p["verify"] = st["verify"]
     return p
 
 

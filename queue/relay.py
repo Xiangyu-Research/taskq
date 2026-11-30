@@ -47,7 +47,7 @@ import taskq  # noqa: E402
 import refill  # noqa: E402
 import remote as R  # noqa: E402
 import executors as EX  # noqa: E402
-import relay_plugins as RN  # noqa: E402
+from taskq_api import RelayError  # noqa: E402
 import relay_bundle as RB  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
@@ -55,24 +55,10 @@ import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
-import names as N  # noqa: E402
 import envs as EV  # noqa: E402
 
 LIVE = proto.PUEUE_LIVE
 NOSLOT_RC = proto.EXIT["stage_later"]  # relay.py stage could not get a CPU job this time (or the checkpoint source is still claimed): retry next check without alerting
-
-
-def relayable(i):
-    """refill.info result → whether it can be claimed for this executor: the recipe resolves (using the local recipes.py; the
-    hub queue's code may be older) and the plugin accepts the task (accepts in sites/names.py, e.g. a plugin that refuses
-    tasks reading files in the repo)."""
-    sp = i["spec"]
-    rec, params = i["recipe"] or sp.get("recipe"), i["params"] or sp.get("params") or {}
-    try:
-        relay = N.plugin_of(S.resolve(rec, params))
-    except S.SpecError:
-        relay = N.plugin_of(sp)
-    return N.accepts(relay, params)
 
 
 # ---------------- remote state ----------------
@@ -335,7 +321,7 @@ def plan(s, name, rs, st, now=None):
                     acts.append(dict(op="drop", key=key, rkey=key))
                 try:
                     want = ft is not None and bool(RT.lookup(key).get("archive"))
-                except (RN.RelayError, S.SpecError):
+                except (RelayError, S.SpecError):
                     want = False
                 archived = at is not None and at["status"] == "Success"
                 if want and not archived:
@@ -556,7 +542,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         if t["state"] != proto.S_FREE or t.get("bad") or not t.get("spec"):
             continue
         try:
-            if relayable(refill.info(mtq, t["key"])) and not refill.progress(s, t["key"]):
+            if not refill.progress(s, t["key"]):
                 tasks.append(t)
         except Exception as e:  # noqa: BLE001
             bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
@@ -1070,7 +1056,7 @@ def main(argv):
     if a.cmd == "archive":
         try:
             RT.archive(a.key)
-        except (RN.RelayError, S.SpecError, RuntimeError) as e:
+        except (RelayError, S.SpecError, RuntimeError) as e:
             print(f"{ap.prog} archive {a.key}: {e}", file=sys.stderr)
             return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
         return 0
@@ -1089,7 +1075,7 @@ def main(argv):
                 RT.fetch(a.name, a.key)
             elif RT.stage(a.name, a.key, a.nice, add=not a.no_add) is None:
                 return NOSLOT_RC
-        except (RN.RelayError, S.SpecError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        except (RelayError, S.SpecError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             if a.cmd == "stage":
                 print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)
                 return 1

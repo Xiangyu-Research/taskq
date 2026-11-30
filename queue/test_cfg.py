@@ -344,19 +344,15 @@ e = merged_fn(plugdir("j", """
 """))
 ok("extend: a function given as something else -> error", isinstance(e, ValueError) and "FN" in str(e) and "function" in str(e))
 # names exported by each plugin kind: cfg.KINDS matches the core modules and test plugins
-ok("KINDS: recipes exports RECIPES, HOOKS; relay_plugins exports PLUGINS, ACCEPTS, VIEW_ROOTS; consumers exports CONSUMERS; "
-   "labels exports STEPS, QUIET, PLAN_TITLES; executors exports EXECUTORS",
-   cfg.KINDS == {"recipes": ("RECIPES", "HOOKS"), "relay_plugins": ("PLUGINS", "ACCEPTS", "VIEW_ROOTS"),
-                 "consumers": ("CONSUMERS",), "labels": ("STEPS", "QUIET", "PLAN_TITLES"),
-                 "executors": ("EXECUTORS",)})
+ok("KINDS: recipes exports RECIPES, VERIFY, PICK; labels exports STEPS, QUIET, PLAN_TITLES",
+   cfg.KINDS == {"recipes": ("RECIPES", "VERIFY", "PICK"), "labels": ("STEPS", "QUIET", "PLAN_TITLES")})
 setenv(TASKQ_PLUGINS=fixture.PLUGINS)
-r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import recipes, relay_plugins; "
-                    "print(sorted(recipes.RECIPES), sorted(recipes.HOOKS), sorted(relay_plugins.PLUGINS), "
-                    "hasattr(recipes, 'model_of'), hasattr(relay_plugins, 'infer_inputs'), "
-                    "relay_plugins.RelayError is __import__('taskq_api').RelayError)", HERE],
+r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import recipes; "
+                    "print(sorted(recipes.RECIPES), sorted(recipes.VERIFY), sorted(recipes.PICK), "
+                    "hasattr(recipes, 'check_toy'), hasattr(recipes, 'listed_inputs'))", HERE],
                    capture_output=True, text=True, env=dict(os.environ))
-ok("test plugins: recipes, hooks and relay plugins merge; plugin functions do not enter the core modules; RelayError is taskq_api's",
-   r.stdout.split() == ["['command',", "'toy']", "['model_of']", "['toy',", "'toy_infer']", "False", "False", "True"])
+ok("test plugins: recipes and their verify and pick functions merge; plugin functions do not enter the core module",
+   r.stdout.split() == ["['command',", "'toy']", "['toy',", "'toy_infer']", "['toy']", "False", "False"])
 
 # project lookup (project.py): --project (passed to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the current dir; cfg's repo root: TASKQ_REPO > embedded > found project > CORE
 import project  # noqa: E402
