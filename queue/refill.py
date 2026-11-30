@@ -22,7 +22,6 @@ import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
 import remote as R  # noqa: E402
 import spec as S  # noqa: E402
-import hubstate as HS  # noqa: E402
 
 class Why:
     """Why an executor did not take a task: kind for decisions, text for display (as it reads in messages)."""
@@ -232,9 +231,11 @@ def data_sizes(paths, probe):
 # ---------------- hub jobs ----------------
 def add(step, key, cmd, to, label):
     """Start cmd on the hub as the job f"{step}:{key}" in cfg.state(proto.JOBS) (queue/jobs.py; at most one runs per step and
-    key) → its id. to: the machine it is for; label: what it does, in words. jobs.Busy when that one runs already."""
+    key) → its id; its end wakes taskq hub run (a file in its wake dir). to: the machine it is for; label: what it does, in
+    words. jobs.Busy when that one runs already."""
     import jobs
-    return jobs.start(cfg.state(proto.JOBS), f"{step}:{key}", cmd, cwd=cfg.REPO, step=step, key=key, to=to, label=label)
+    return jobs.start(cfg.state(proto.JOBS), f"{step}:{key}", cmd, cwd=cfg.REPO, step=step, key=key, to=to, label=label,
+                      wake=cfg.state(proto.WAKE))
 
 
 # ---------------- Slurm top-up ----------------
@@ -321,7 +322,6 @@ def resident_plan(name, rs):
                 continue
             at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
             if now < at:
-                HS.later(at, f"restart {w['id']}")
                 why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
             retry = f"{last_run}; restart {len(done) + 1} of {tries}"

@@ -365,8 +365,6 @@ def run(dry=False, kinds=None):
             if state is None and rd.now > (it["deadline"] or rd.now + 1):
                 undo(it, rd)
                 state, note = "expired", f"gave up after {(rd.now - it['t']) / 3600:.0f} h: {it['note']}"
-            elif state is None and it["deadline"]:
-                HS.later(it["deadline"] + 1, f"taskq {it['kind']} {it['key']} gives up")
         except Exception as e:  # noqa: BLE001  one intent's error stays with it
             state, note = None, None
             stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this pass ({type(e).__name__}: {e})"[:300]

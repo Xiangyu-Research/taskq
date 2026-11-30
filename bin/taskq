@@ -301,7 +301,7 @@ TREE = {
                    py("envs_cli", "env", prog="taskq site"), own_help=True),
         "agent": Cmd("resident agent on that machine: install | start | status (sync/agent_box.py)", py("agent_box", prog="taskq site agent"),
                      own_help=True),
-        "eta": Cmd("Slurm executors: when each gets its next GPU (simulated from a snapshot of the whole partition; --record, --backtest, --replay)",
+        "eta": Cmd("Slurm executors: when each gets its next GPU (simulated from a snapshot of the whole partition; --backtest, --replay)",
                    py("slurm_eta", prog="taskq site eta"), own_help=True),
         "setup": Cmd("write a machine's clock (gpu_log boot entry, cron entries) and its agent's crontab line (no name: this machine)", sh("queue/setup.sh"), "[name]",
                      "on this machine, or from the hub over ssh for another one; safe to run again"),
@@ -369,7 +369,7 @@ TREE = {
                    py("hubapi", prog="taskq hub get"), own_help=True),
         "run": Cmd("on the hub (its container's or service's main process): keep its clock and file server running and "
                    "schedule, in the foreground until stopped (--check: whether one is up here)", py("hubrun", prog="taskq hub run"), own_help=True),
-        "poke": Cmd("ask taskq hub run for a scheduling pass now (--full: a reconcile; --wait: until it has run)",
+        "poke": Cmd("ask taskq hub run for a scheduling pass now (--wait: until it has run)",
                     py("hubloop", prog="taskq hub poke"), own_help=True),
     }, hidden=True),
     "internal": Group("steps the scheduler runs itself", {
@@ -379,8 +379,6 @@ TREE = {
         "pass": Cmd("one scheduling pass (taskq hub run starts these; --progress, --housekeep)",
                     lambda argv, prog: script(os.path.join("monitor", "health.py"), argv, prog), own_help=True),
         "sweep": Cmd("the store's orphan sweep (started by the daily upkeep)", py("relay", "sweep", prog="taskq internal"), own_help=True),
-        "digest": Cmd("one line per state of this machine's queue (the agent's watch reports a hash of it)", py("taskq", "digest", prog="taskq internal"),
-                      own_help=True),
     }, hidden=True),
 }
 
@@ -432,7 +430,7 @@ def poke(cmd, argv, kind):
         if mtab.whoami() != mtab.hub():
             return
         load("hubstate").poke("cmd", cmd)
-    except Exception as e:  # noqa: BLE001  the command itself is done; the hub's next event finds the change
+    except Exception as e:  # noqa: BLE001  the command itself is done; the hub's next periodic pass finds the change
         say(f"taskq hub run not told about this change: {e}")
 
 

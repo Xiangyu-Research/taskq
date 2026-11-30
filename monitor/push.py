@@ -7,10 +7,9 @@ Channel name: in the file proto.PUSH_TOPIC (not in the repo). Server: TASKQ_PUSH
 https only, except on this machine). Access token: in the file proto.PUSH_TOKEN, sent as Authorization: Bearer when the file
 exists (a protected topic: only token holders read or post). TASKQ_PUSH_DETAIL=0: the message says only how many lines there are,
 never task names, paths or errors. Title prefix: the name setting in .taskq.toml (default taskq). Its quiet_hours setting:
-quiet() and quiet_end(), which the pass and the hub loop follow (in those hours only urgent problems are pushed).
+quiet(), which the pass and the hub loop follow (in those hours only urgent problems are pushed).
 """
 import argparse
-from datetime import timedelta
 import json
 import os
 import sys
@@ -44,12 +43,6 @@ def quiet(now):
         return False
     a, b = q
     return (now.hour >= a or now.hour < b) if a > b else a <= now.hour < b
-
-
-def quiet_end(now):
-    """When the quiet hours around now end (datetime)."""
-    t = now.replace(hour=quiet_hours()[1], minute=0, second=0, microsecond=0)
-    return t if t > now else t + timedelta(days=1)
 
 
 def topic_file():

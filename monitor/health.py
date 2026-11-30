@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """One scheduling pass: read every machine (gather() is read-only), act (downstream steps, operations under way, relay), push new
-problems to the phone (ntfy) once each and store them in the hub database. taskq hub run (monitor/hubloop.py) starts a pass whenever
-something changed, one at a time.
+problems to the phone (ntfy) once each and store them in the hub database. taskq hub run (monitor/hubloop.py) starts a pass when
+woken and every PASS_EVERY, one at a time.
 
-    taskq internal pass --why WHY [--full | --progress | --housekeep]   one pass, as taskq hub run starts it
-    taskq plan                                                          only print what a pass would do now; push nothing, change no file
-    taskq hub poke [--full] [--wait]                                    ask taskq hub run for a pass now
+    taskq internal pass --why WHY [--progress | --housekeep]   one pass, as taskq hub run starts it
+    taskq plan                                                 only print what a pass would do now; push nothing, change no file
+    taskq hub poke [--wait]                                    ask taskq hub run for a pass now
 """
 import argparse
 import json
@@ -23,8 +23,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-import hubstate as HS  # noqa: E402
-from push import push, quiet, quiet_end  # noqa: E402  (falls back to the defaults when the project file cannot be read)
+from push import push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 NT = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
@@ -188,14 +187,11 @@ def gather(remote=True, observe=False):
             s["collect"][st] = str(e)[-300:]
     db = NT.open_db(write=False)
     s["notices"] = {n: dict(text=v["text"], push=v["push"]) for n, v in NT.notices(db).items()} if db else {}
-    for v in NT.notices(db, due_only=False).values() if db else ():
-        if v["at"] and v["at"] > time.strftime(NT.TF):
-            HS.later(time.mktime(time.strptime(v["at"], NT.TF)), "a notice is due")
-    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; and whether the file server answers (only taskq
-        # hub run starts it): the agents call it, and the web console (sync/web.py) is on it
+    if remote:  # resident agents (sync/agent_box.py): when each last called the hub, whose agents take turns; and whether the file
+        # server answers (only taskq hub run starts it): the agents call it, and the web console (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
-        s["agents"] = agent_box.ages()
+        s["agents"], s["agent_turns"] = agent_box.ages(), agent_box.turns()
         if s["agents"] or M.machine(M.hub()).get("ui_proxy"):
             s["agents_err"] = server_down()
     if remote and M.whoami() == st and M.machine(st).get("quick") and any(M.machine(n).get("quick_tunnel") for n in M.MACHINES):
@@ -297,6 +293,9 @@ def check(s):
         if (a is None or a > proto.AGENT_DOWN) and not M.paused(name):
             add(alert_id("agent", name), f"The agent on {L(name)} has not called the hub {'yet' if a is None else f'for {int(a // 60)} minutes'} "
                 f"(taskq site agent status {name}; start it again: taskq site agent start {name})", data=dict(seen=a))
+    for name, ps in (s.get("agent_turns") or {}).items():
+        if not M.paused(name):
+            add(alert_id("agent", name), f"Two agents on {L(name)} take turns calling the hub ({ps}): stop one (taskq site agent status {name})")
     if s.get("agents_err"):
         add(alert_id("agent", M.hub()), f"The hub's file server (the agents call it; the hub API and web console are on it) is not answering: "
             f"{s['agents_err']} (taskq hub run starts it again; check taskq hub run --check on the hub)", after=5)
@@ -371,7 +370,7 @@ def update(P, now, db, dry=False):
     """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
     message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
     without any of them ends it (a state problem back within PROBLEM_KEEP is still not pushed again). In quiet hours only urgent
-    ones are pushed; the rest go with a pass when they end. Both waits are recorded as due times (hubstate.later)."""
+    ones are pushed; the rest go with a pass when they end."""
     old = NT.problems(db)[0] if db else {}
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
@@ -384,8 +383,6 @@ def update(P, now, db, dry=False):
         p["notified"] = o.get("notified", False) and RANK.get(p["level"], 1) <= RANK.get(o.get("level"), 1)  # worse than when pushed: push again
         first = datetime.strptime(p["first"], "%Y-%m-%d %H:%M")
         p["active"] = (now - first).total_seconds() / 60 >= p["after"]
-        if not p["active"]:
-            HS.later((first + timedelta(minutes=p["after"])).timestamp(), f"problem {pid}")
         p["cause"] = proto.alert_cause(pid, p.get("data"))
         p["push"] = proto.alert_push(pid, p.get("data")) and p["level"] != "info"
         if p["active"] and p["push"]:
@@ -404,7 +401,6 @@ def update(P, now, db, dry=False):
         if not fresh:
             continue
         if quiet(now) and not any(cur[k]["level"] == "urgent" for k in fresh):
-            HS.later(quiet_end(now).timestamp(), "quiet hours end")
             continue
         lvl = max(RANK.get(cur[k]["level"], 1) for k in ids)
         prev = causes.get(c)
@@ -492,7 +488,6 @@ def main(argv=None):
                                  "(taskq hub run starts these; taskq plan is the dry run)")
     ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--full", action="store_true", help="reconcile: the same pass, logged as a full one (start of taskq hub run, taskq hub poke --full)")
     g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use, changes not acted on; act on nothing, push nothing")
     g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles, queue the store's orphan sweep")
     g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
@@ -611,15 +606,15 @@ def housekeep(db):
 
 def progress(a, db):
     """The progress pass (observation only, while tasks run): progress and ETA rows, GPU use and GPU usage logs, executors that
-    run tasks read again; a change found there that no pass acted on wakes the hub (relay.observe). Acts on nothing, pushes nothing."""
+    run tasks read again (relay.observe). Acts on nothing, pushes nothing."""
     import relay
     s = gather(observe=True)
-    msgs = relay.observe(s)
+    read = relay.observe(s)
     if db is not None and NT.D.writable(db):
         progress_snapshot(s, db)
         with NT.D.tx(db):
             NT.D.set_meta(db, "gpulog", s.get("gpulog") or {})
-    print("\n".join(msgs) or "no change missed")
+    print(f"read {', '.join(read)}" if read else "no executor running tasks could be read")
     return 0
 
 
@@ -631,7 +626,6 @@ def one_pass(a):
         t = time.time()
         steps[name] = round(t - lap0[0], 1)
         lap0[0] = t
-    HS.new_pass()
     lock = None if a.dry_run else pass_lock()  # held until this returns: passes never overlap (taskq hub run, self migrate)
     if not a.dry_run and lock is None:
         return proto.EXIT["pass_busy"]
@@ -743,7 +737,6 @@ def one_pass(a):
             with NT.D.tx(db):
                 NT.D.set_meta(db, "pass_took", round(time.time() - t0))
                 NT.D.set_meta(db, "pass_steps", steps)
-                NT.D.set_meta(db, "pass_due", HS.due())
                 NT.D.set_meta(db, "pass_running", running(s))
                 NT.D.set_meta(db, "crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
@@ -755,11 +748,9 @@ def one_pass(a):
         for pid, p in sorted(P.items()):
             wait = f" / reported after {p['after']} min" if p["after"] else ""
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
-        due = HS.due()
         parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
-                 ("send tasks, top up workers (feed -> relay)", events or ["nothing"]),
-                 ("next pass due", [f"{datetime.fromtimestamp(due[0]):%m-%d %H:%M}: {due[1]}" if due else "only when something changes"])]
+                 ("send tasks, top up workers (feed -> relay)", events or ["nothing"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))
     return 0
 

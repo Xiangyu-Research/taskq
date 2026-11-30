@@ -83,11 +83,6 @@ def worker_cmd(name, w):
     return jobs_cmd(name, "start", "--name", shlex.quote(w["id"]), "--", shlex.quote(run))
 
 
-def digest_cmd(name):
-    """One line per job (id, name, state): changes only when a worker starts or ends."""
-    return proto.WATCH_EVERY, jobs_cmd(name, "digest")
-
-
 def start_worker(name, run, w):
     """Start worker w → (ok, output: its job id or why not); one already running counts as started. run: fn(command) → (exit
     code, output)."""

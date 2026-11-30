@@ -23,7 +23,6 @@ sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import db as D  # noqa: E402
 import events  # noqa: E402
-import hubstate as HS  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
 VERB = dict(queue="queue off", drain="drain", pause="pause", hold="hold", gpu_pad="pad off")
@@ -199,14 +198,12 @@ def drop(name, target="", reason="cleared", who=None, now=None):
 
 
 def prune(now=None):
-    """Remove switches whose time is up, each with an event (a pass); the next end is recorded as a due time → messages."""
+    """Remove switches whose time is up, each with an event (a pass) → messages."""
     now = time.time() if now is None else now
     out = []
     for r in all_rows():
         if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now):
             out.append(f"switch {r['name']} {r['target']} {r['value']} ended (set until {when(r['until'])})".replace("  ", " "))
-        elif r["until"]:
-            HS.later(r["until"], f"switch {r['name']} {r['target']} ends")
     return out
 
 

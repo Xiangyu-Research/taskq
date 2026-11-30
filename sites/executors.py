@@ -18,9 +18,6 @@ Every type provides the names in INTERFACE (run: fn(command) -> (exit code, outp
   env_launch(name, m, minutes) -> command prefix that runs an env build on a CPU there, or None for the local form (nice, no
                                GPUs, minutes limit); a bad entry raises ValueError (envs.runner)
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
-  digest_cmd(name)             -> (every seconds, one bash command whose stdout is a stable digest of that machine's scheduler
-                               state: no times or progress) the agent's watch runs there in a clean environment (the
-                               command sources ~/.bashrc itself when it needs it), or None
 A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches).
 """
 import importlib
@@ -35,7 +32,7 @@ import cfg  # noqa: E402
 
 BUILTIN = {"resident": "resident", "slurm": "slurm"}  # type -> module in sites/, imported when first used
 INTERFACE = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start",
-             "env_launch", "worker_cmd", "digest_cmd")
+             "env_launch", "worker_cmd")
 TYPES = dict(BUILTIN)
 
 

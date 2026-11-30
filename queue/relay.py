@@ -245,26 +245,18 @@ def failed(j):
 def again(s, step, key, since=0, code=0, now=None):
     """The newest run of this step failed and the failures since the code last changed (code: state bundle_since; a new bundle
     may fix what failed) have not used up proto.XFER_WAITS -> True: the wait after the newest has passed, queue it again; None:
-    wait (neither queue nor report; the due time goes to hubstate.later); False: no automatic retry."""
+    wait (neither queue nor report); False: no automatic retry."""
     js = io_jobs(s, step, key, since)
     n = sum(map(failed, io_jobs(s, step, key, max(since, code))))
     if not js or not failed(js[-1]) or js[-1]["state"] == "stopped" or n > len(proto.XFER_WAITS):
         return False
     due = js[-1]["ended"] + proto.XFER_WAITS[max(n, 1) - 1]
-    if (now or time.time()) >= due:
-        return True
-    HS.later(due, f"{step} {key}")
-    return None
+    return True if (now or time.time()) >= due else None
 
 
-def stage_retry(sg, key, now):
-    """A stage that found no slot is tried again STAGE_RETRY after it ended: whether that time has come (else it is recorded as
-    a due time)."""
-    t = sg["ended"] + proto.STAGE_RETRY
-    if now >= t:
-        return True
-    HS.later(t, f"stage {key}")
-    return False
+def stage_retry(sg, now):
+    """A stage that found no slot is tried again STAGE_RETRY after it ended: whether that time has come."""
+    return now >= sg["ended"] + proto.STAGE_RETRY
 
 
 def job_failed(j, doing, key, kept, machine, step):
@@ -290,9 +282,6 @@ def plan(s, name, rs, st, now=None):
     if rs is None:
         acts = [dict(op="beat", key=t["key"]) for t in mine if t["state"] != "done"]
         last = (st.get("last_ok") or {}).get(name, 0)
-        if acts:  # read it again with a backoff; the alert comes once SITE_FRESH has passed
-            due = now + (min(max(300, now - last), 2400) if last else 300)
-            HS.later(min(due, last + proto.SITE_FRESH + 1) if now - last <= proto.SITE_FRESH else due, f"read {name}")
         if acts and now - last > proto.SITE_FRESH:
             stuck[alert_id("site", name, "down")] = alert(
                 f"cannot read {L}'s status{f' for {(now - last) / 3600:.0f} h' if last else ''} (ssh down, or its storage hangs);"
@@ -317,9 +306,7 @@ def plan(s, name, rs, st, now=None):
 
     def late(key, ft):
         """Fetched, but the hub queue still does not show it as done after a while: report it."""
-        if now - ft["ended"] <= proto.FETCH_LATE:
-            HS.later(ft["ended"] + proto.FETCH_LATE + 1, f"fetched {key}")
-        else:
+        if now - ft["ended"] > proto.FETCH_LATE:
             stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched and archived successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", job=ft["id"])
     for t in mine:
@@ -387,7 +374,7 @@ def plan(s, name, rs, st, now=None):
                     acts[-1:] = ([dict(op="drop", key=key, rkey=key, gone=True)] if key in keys else []) + [dict(
                         op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
                 elif sg is None or sg["state"] == "done" or noslot(sg) or retry:
-                    if not noslot(sg) or stage_retry(sg, key, now):
+                    if not noslot(sg) or stage_retry(sg, now):
                         acts.append(dict(op="stage", key=key, nice=t["nice"]))
                     if noslot(sg) and now - since > proto.NOSLOT_ALERT:
                         stuck[alert_id("site", name, "stage")] = alert(
@@ -409,7 +396,7 @@ def plan(s, name, rs, st, now=None):
                 sg = io_job(s, "relay_stage", key, a.get("input_since") or since)
                 retry = again(s, "relay_stage", key, a.get("input_since") or since, code, now)
                 if sg is None or sg["state"] == "done" or noslot(sg) or retry:
-                    if not noslot(sg) or stage_retry(sg, key, now):
+                    if not noslot(sg) or stage_retry(sg, now):
                         acts.append(dict(op="restage", key=key))
                 elif failed(sg) and retry is False:
                     stuck[alert_id("relaystage", key)] = job_failed(sg, f"restaging missing inputs for {key} to {L}", key, "claim kept", name, "restage")
@@ -421,9 +408,7 @@ def plan(s, name, rs, st, now=None):
                 due = taskq.retry_due(ft, done)
                 if due is not None and now >= due:
                     acts.append(dict(op="forget", key=key, rkey=a["key"], why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
-                elif due is not None:
-                    HS.later(due, f"retry {key}")
-                else:
+                elif due is None:
                     stuck[alert_id("site", name, "fail", key)] = alert(
                         f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
                         + (f" Last log line: {why}." if why else "")
@@ -825,11 +810,6 @@ def run_all(s, dry=False, times=None):
         t = time.time()
         times[part] = round(t - t0[0], 1)
         t0[0] = t
-    if not dry:
-        try:
-            put_watches()
-        except Exception as e:  # noqa: BLE001
-            stuck[alert_id("relay", "watch")] = f"recording the executors' watch failed: {type(e).__name__}: {e}"[:300]
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
     for name in M.executors():
@@ -865,24 +845,19 @@ def run_all(s, dry=False, times=None):
 
 def observe(s):
     """A progress pass: read each executor that runs tasks of the hub queue and record what it shows (write_status: progress
-    and ETA rows read it); when its plan holds anything but beats, a change was missed: wake the hub for a pass (hubstate.poke).
-    -> messages."""
+    and ETA rows read it) -> the labels of the executors read."""
     mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
     busy = {t.get("worker") for t in mtq.get("tasks", []) if t.get("state") == proto.S_CLAIMED}
-    msgs = []
+    read = []
     for name in M.executors():
         if name not in busy or M.paused(name):
             continue
         rs = remote_status(name)
         if rs is None:
             continue
-        st = ST.load_state()
-        write_status(name, rs, st)
-        acts = [a for a in plan(s, name, rs, st)[0] if a["op"] != "beat"]
-        if acts:
-            HS.poke("missed", name)
-            msgs.append(f"{RM.conf(name)['label']}: a change was not acted on ({', '.join(sorted({a['op'] for a in acts}))}); asked for a pass")
-    return msgs
+        write_status(name, rs, ST.load_state())
+        read.append(RM.conf(name)["label"])
+    return read
 
 
 def sweep():
@@ -897,38 +872,6 @@ def sweep():
     log(msgs, name)
     print("\n".join(msgs) or "nothing to remove")
     return 0
-
-
-def watch_spec(name):
-    """What machine name's agent watches → [[id, every, command], ...]: its queue digest (taskq.py digest; D lines for the
-    root against the cleaning threshold and for the disk alert) and its scheduler's digest (executors digest_cmd)."""
-    m = RM.conf(name)
-    disks = [f"{RM.root(name)}:{m['budget'][0]}"] + ([f"{m['disk'][0]}:{m['disk'][1]}"] if m.get("disk") else [])
-    q = f"{RM.prefix(name)} {RM.py(name)} {cfg.bundle_rel('queue', 'taskq.py')} digest" + "".join(f" --disk {shlex.quote(d)}" for d in disks)
-    out, ex = [["queue", proto.WATCH_EVERY, q]], EX.of(name)
-    if ex is not None:
-        out.append(["sched", *ex.digest_cmd(name)])
-    return out
-
-
-def put_watches():
-    """Record what each executor's watch runs (hubstate.put_watches) for taskq hub run: it runs the commands itself for a machine
-    without an agent (not while paused) and checks that each agent's runs keep coming."""
-    w = {}
-    for name in M.executors():
-        ag = bool(RM.conf(name).get("agent"))
-        w[name] = dict(agent=ag, run=not ag and not M.paused(name), entries=watch_spec(name))
-    HS.put_watches(w)
-
-
-def sync_watch(name):
-    """Give name's agent the current watch list when the one it reports differs → notes."""
-    import agent_box
-    w, spec = agent_box.watch_state(name), watch_spec(name)
-    if w is None or w["watch_set"] == agent_box.watch_digest(spec):
-        return []
-    ok, msg = agent_box.set_watch(name, spec)
-    return [] if ok else [f"{RM.conf(name)['label']}: setting its watch failed: {msg}"]
 
 
 def prepare(s, name, dry):
@@ -958,8 +901,6 @@ def prepare(s, name, dry):
             rs = None  # same: on timeout or build failure the remote side still has the old bundle
     if ph is not None and rs is ph:  # no deploy (same bundle) or still unreadable after deploying
         rs = None
-    if rs is not None and not dry and RM.conf(name).get("agent"):
-        notes += sync_watch(name)
     if rs is not None and not dry:
         ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))))
         write_status(name, rs, ST.load_state())

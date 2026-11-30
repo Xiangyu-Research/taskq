@@ -9,7 +9,6 @@ xssh) is sync/agent_box.py; the protocol is in the README ("Agents").
     agent.py cron <machine> <python> [<agent.py>]  the one crontab line that keeps the agent running (marked "# taskq-agent
                                      <machine>"; replaces older lines with that mark); <agent.py> defaults to this file
     agent.py clock <machine>         set this machine's clock from stdin: JSON [[when, shell command], ...]
-    agent.py watch <machine>         set this machine's watch from stdin: JSON [[id, every (seconds), shell command], ...]
     agent.py stop <machine>          stop the running agent
     agent.py selftest                exit 0 (an update is checked with it before it replaces this file)
 
@@ -19,12 +18,6 @@ when is a crontab time ("5,35 * * * *", local time) or "@reboot" (once per boot:
 machine booted; the very first start, with no record of an earlier boot, runs nothing). Minutes missed while the agent was down
 are made up for at most CATCHUP seconds back, each command once. Commands run in bash with the agent's clean environment
 in their own session, are not waited for, and their output goes to agent-<machine>.clock.log next to the agent log.
-
-Watch: the hub also gives the agent commands to watch (agent-<machine>.watch.json next to the agent log). Each runs every
-`every` seconds (at least WATCH_MIN), in bash under nice from HOME with the agent's clean environment (an entry that needs
-~/.bashrc sources it itself), never two runs of one entry at once, killed after 4 x every (at most WATCH_MAX; exit code 124 then). The agent reports, in X-Agent-Info, each entry's
-sha256 of exit code and stdout with the time its run ended (watch) and the sha256 of the watch file (watch_set); a changed sha
-is reported at once. It does not know what the commands mean. Removing an entry drops its state and stops its run.
 
 Config: ~/.config/taskq/agent-<machine>.json {machine, url, key} (0600, written by taskq site agent install); TASKQ_AGENT_HOME
 overrides ~ (tests). Every request is signed with the machine's key (sign()); commands and code from the hub carry the hub's
@@ -38,7 +31,6 @@ import http.client
 import json
 import os
 import pwd
-import re
 import select
 import signal
 import socket
@@ -58,9 +50,6 @@ MARK = "# taskq-agent"
 CATCHUP = 600  # seconds: after a gap (agent down, machine asleep), clock entries due within this long still run, once each
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
-NAME_RE = r"[A-Za-z0-9_.-]{1,64}"
-WATCH_MIN = 5
-WATCH_MAX = 300
 
 
 def sign(key, *parts):
@@ -97,10 +86,6 @@ def clock_state_path(m):
 
 def clock_log_path(m):
     return os.path.join(home(), ".local", "state", "taskq", "agent-%s.clock.log" % m)
-
-
-def watch_path(m):
-    return os.path.join(home(), ".local", "state", "taskq", "agent-%s.watch.json" % m)
 
 
 def code_sha():
@@ -271,21 +256,17 @@ class Agent:
         self.running, self.seen, self.lock = {}, {}, threading.Lock()
         self.sha, self.host = code_sha(), socket.gethostname()
         self.env = clean_env()
-        self.wake = threading.Event()
-        self.watch = Watch(self.m, self.wake.set)
 
     def forget(self, cid):
         with self.lock:
             self.running.pop(cid, None)
 
     def info(self):
-        return json.dumps(dict(sha=self.sha, host=self.host, pid=os.getpid(), py=sys.version.split()[0], running=len(self.running),
-                               watch=self.watch.report(), watch_set=watch_set(self.m)))
+        return json.dumps(dict(sha=self.sha, host=self.host, pid=os.getpid(), py=sys.version.split()[0], running=len(self.running)))
 
     def alive_loop(self):
         while True:
-            self.wake.wait(ALIVE_EVERY)
-            self.wake.clear()
+            time.sleep(ALIVE_EVERY)
             with self.lock:
                 ids = list(self.running)
             try:
@@ -336,14 +317,12 @@ class Agent:
             return False
         os.replace(tmp, me)
         log("updated to %s, restarting" % want[:12])
-        self.watch.stop(wait=True)
         sys.stdout.flush()
         os.execv(sys.executable, [sys.executable, me, "run", self.m])
 
     def loop(self):
         threading.Thread(target=self.alive_loop, daemon=True).start()
         threading.Thread(target=clock_loop, args=(self.m,), daemon=True).start()
-        threading.Thread(target=self.watch.loop, daemon=True).start()
         pause, refused = 1, None
         log("agent %s up (pid %d, sha %s, hub %s)" % (self.m, os.getpid(), self.sha[:12], self.url))
         while True:
@@ -502,146 +481,6 @@ def clock_loop(m):
         time.sleep(60 - time.time() % 60 + 1)
 
 
-# ---------------- watch ----------------
-def watch_entry(e, least):
-    """Is e a watch entry [id, every, command] with 0 < every, least <= every?"""
-    return (isinstance(e, list) and len(e) == 3 and isinstance(e[0], str) and re.fullmatch(NAME_RE, e[0]) is not None
-            and isinstance(e[1], (int, float)) and not isinstance(e[1], bool) and 0 < e[1] < float("inf") and e[1] >= least
-            and isinstance(e[2], str) and e[2].strip() != "")
-
-
-def set_watch(m, entries):
-    """Check and store this machine's watch entries [[id, every, command], ...]; the file holds json.dumps(entries)."""
-    if not isinstance(entries, list):
-        raise ValueError("watch entries are a list")
-    for e in entries:
-        if not watch_entry(e, WATCH_MIN):
-            raise ValueError("a watch entry is [id (%s), every (seconds, at least %d), command]: %r" % (NAME_RE, WATCH_MIN, e))
-    ids = [e[0] for e in entries]
-    if len(set(ids)) != len(ids):
-        raise ValueError("watch ids repeat: %r" % ids)
-    write_json(watch_path(m), entries)
-
-
-def watch_set(m):
-    """sha256 of this machine's watch file, None when there is none."""
-    try:
-        with open(watch_path(m), "rb") as f:
-            return sha256(f.read())
-    except OSError:
-        return None
-
-
-def kill_group(p):
-    if p is not None and p.poll() is None:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-
-class Watch:
-    """The watch entries of this machine (watch_path) and what their last runs printed. changed() is called when a sha changes."""
-
-    def __init__(self, m, changed):
-        self.m, self.changed, self.lock = m, changed, threading.Lock()
-        self.mtime, self.entries, self.state, self.due, self.busy, self.stopped = None, {}, {}, {}, {}, False
-
-    def report(self):
-        with self.lock:
-            return {i: list(v) for i, v in self.state.items()}
-
-    def reload(self):
-        try:
-            mt = os.stat(watch_path(self.m)).st_mtime_ns
-        except OSError:
-            mt = None
-        if mt == self.mtime:
-            return
-        self.mtime = mt
-        got = read_json(watch_path(self.m), []) if mt is not None else []
-        new = {e[0]: e for e in (got if isinstance(got, list) else []) if watch_entry(e, 0)}
-        with self.lock:
-            for i, e in self.entries.items():
-                if new.get(i) != e:
-                    self.due.pop(i, None)
-                    if i not in new:
-                        self.state.pop(i, None)
-                    rec = self.busy.pop(i, None)
-                    if rec:
-                        kill_group(rec[1])
-            self.entries = new
-
-    def step(self, now):
-        """Reload the file when it changed and start the entries that are due → seconds until the next one is."""
-        if self.stopped:
-            return 1
-        self.reload()
-        with self.lock:
-            todo = [[e, None] for i, e in self.entries.items() if i not in self.busy and now >= self.due.get(i, 0)]
-            for rec in todo:
-                self.due[rec[0][0]] = now + rec[0][1]
-                self.busy[rec[0][0]] = rec
-            nxt = [self.due[i] - now for i in self.entries if i not in self.busy]
-        for rec in todo:
-            threading.Thread(target=self.run, args=(rec,), daemon=True).start()
-        return min(nxt) if nxt else 1
-
-    def run(self, rec):
-        i, every, cmd = rec[0]
-        try:
-            p = subprocess.Popen(["nice", "-n", "19", "bash", "-c", "cd ~ && " + cmd], cwd=home(), env=clean_env(), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        except OSError as e:
-            p, rc, out, err = None, 127, b"", str(e).encode()
-        if p is not None:
-            with self.lock:
-                rec[1] = p
-                gone = self.busy.get(i) is not rec
-            if gone:
-                kill_group(p)
-            try:
-                out, err = p.communicate(timeout=min(4 * every, WATCH_MAX))
-                rc = p.returncode
-            except subprocess.TimeoutExpired:
-                kill_group(p)
-                out, err = p.communicate()
-                rc = 124
-            rc = 128 - rc if rc < 0 else rc
-        sha, t = sha256(("%d\n" % rc).encode() + out), time.time()
-        with self.lock:
-            if self.busy.get(i) is not rec:
-                return
-            del self.busy[i]
-            new = self.state.get(i, [None])[0] != sha
-            self.state[i] = [sha, t]
-        if new:
-            tail = err.decode("utf-8", "replace").strip()[-300:]
-            if rc:
-                log("watch %s: exit %d%s" % (i, rc, ": " + tail if tail else ""))
-            self.changed()
-
-    def stop(self, wait=False):
-        """Kill every running watch command and start no more (the agent restarts or exits): none outlives its timeout."""
-        self.stopped = True
-        for rec in list(self.busy.values()):
-            kill_group(rec[1])
-            if wait and rec[1] is not None:
-                try:
-                    rec[1].wait(5)
-                except subprocess.TimeoutExpired:
-                    pass
-
-    def loop(self):
-        while True:
-            try:
-                nxt = self.step(time.time())
-            except Exception as e:  # noqa: BLE001  the watch keeps going whatever one step does
-                log("watch: step failed: %s" % e)
-                nxt = 1
-            time.sleep(min(max(nxt, 0.05), 1))
-
-
 def ssh_env(env=None):
     """The environment of a command as bash started by sshd runs it: ~/.bashrc first (it may set PATH), then the command."""
     env = dict(env or clean_env())
@@ -739,18 +578,16 @@ def main(argv):
         fd = hold_lock(argv[1])
         if fd is None:
             return 0  # another agent for this machine already runs here
-        ag = Agent(argv[1])
-        signal.signal(signal.SIGTERM, lambda *a: (ag.watch.stop(), os._exit(0)))
-        ag.loop()
+        Agent(argv[1]).loop()
     if len(argv) == 2 and argv[0] == "ensure":
         return ensure(argv[1])
     if len(argv) == 2 and argv[0] == "stop":
         return stop(argv[1])
     if len(argv) in (3, 4) and argv[0] == "cron":
         return cron(*argv[1:])
-    if len(argv) == 2 and argv[0] in ("clock", "watch"):
+    if len(argv) == 2 and argv[0] == "clock":
         try:
-            (set_clock if argv[0] == "clock" else set_watch)(argv[1], json.load(sys.stdin))
+            set_clock(argv[1], json.load(sys.stdin))
         except ValueError as e:
             sys.stderr.write("agent.py %s: %s\n" % (argv[0], e))
             return 2

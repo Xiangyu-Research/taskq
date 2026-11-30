@@ -7,7 +7,9 @@ A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, name, 
 before it starts), N.pid (the wrapper's and the command's pid with their start times, from the wrapper), N.log (what the command
 prints), N.stop (a stop was asked: when and which signal), N.rc (exit code and end time, renamed in last). Ids come from a counter
 under the dir's lock. A job is in one of proto.JOB_STATES: running, done (exit 0), failed, stopped (ended after a stop was asked) or
-lost (no exit code and neither process is there: the machine rebooted, or both were killed).
+lost (no exit code and neither process is there: the machine rebooted, or both were killed). A job started with wake (a dir:
+the hub's wake dir, refill.add) leaves an empty file job.<id>.<nonce> there once N.rc is written, which makes taskq hub run start
+a pass.
 
 At most one job of a name is running: start refuses another (Busy), so a worker is never started twice. The wrapper
 (jobs.py _run) runs the command with bash in a session of its own, waits for it and writes N.rc; stop signals the command's main
@@ -16,7 +18,6 @@ a name when it failed: it stays until that name runs again or it is removed.
 
     jobs.py start <dir> --name <name> [--set k=v ...] [--cwd <dir>] -- <command>   start; prints the id
     jobs.py list <dir> [--json]                                                     every job, oldest first
-    jobs.py digest <dir>                                                            one line per job: id, name, state
     jobs.py stop <dir> <id|name> [--signal TERM|INT|KILL]
     jobs.py log <dir> <id> [-n <lines>]
     jobs.py rm <dir> <id>                                                           an ended job
@@ -25,6 +26,7 @@ import argparse
 import fcntl
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -126,8 +128,8 @@ def running(d, name):
 
 
 def start(d, name, cmd, cwd=None, env=None, **meta):
-    """Start cmd (a bash command line) as job name → its id. Raises Busy when a job of that name is running, RuntimeError when
-    the wrapper could not start the command."""
+    """Start cmd (a bash command line) as job name → its id; meta goes into N.json (wake: see above). Raises Busy when a job of
+    that name is running, RuntimeError when the wrapper could not start the command."""
     os.makedirs(d, exist_ok=True)
     with Lock(d):
         busy = running(d, name)
@@ -169,11 +171,23 @@ def run(d, jid):
             log.write(f"jobs: cannot start: {e}\n".encode())
             log.close()
             write_json(path(d, jid, "rc"), dict(rc=127, ended=time.time()))
+            ended(meta, jid)
             os._exit(0)
         write_json(path(d, jid, "pid"), dict(wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
         rc = p.wait()
     write_json(path(d, jid, "rc"), dict(rc=128 - rc if rc < 0 else rc, ended=time.time()))
+    ended(meta, jid)
     os._exit(0)
+
+
+def ended(meta, jid):
+    if meta.get("wake"):
+        try:
+            os.makedirs(meta["wake"], exist_ok=True)
+            with open(os.path.join(meta["wake"], f"job.{jid}.{secrets.token_hex(4)}"), "w"):
+                pass
+        except OSError:
+            pass
 
 
 def find(d, which):
@@ -235,11 +249,6 @@ def tail(d, jid, n=50):
         return ""
 
 
-def digest(d):
-    """What changes only when a job starts, ends or is removed: one "id name state" line per job."""
-    return "".join(f"{j['id']} {j['name']} {j['state']}\n" for j in jobs(d))
-
-
 def main(argv):
     if argv[:1] == ["_run"] and len(argv) == 3:
         return run(argv[1], int(argv[2]))
@@ -253,8 +262,6 @@ def main(argv):
     s = sub.add_parser("list")
     s.add_argument("dir")
     s.add_argument("--json", action="store_true")
-    s = sub.add_parser("digest")
-    s.add_argument("dir")
     s = sub.add_parser("stop")
     s.add_argument("dir")
     s.add_argument("which")
@@ -287,8 +294,6 @@ def main(argv):
         for j in js if not a.json else ():
             when = time.strftime("%m-%d %H:%M", time.localtime(j["started"]))
             print(f"{j['id']:>5}  {j['state']:<8} {'' if j['rc'] is None else j['rc']:>4}  {when}  {j['name']}")
-    elif a.cmd == "digest":
-        sys.stdout.write(digest(d))
     elif a.cmd == "stop":
         if not stop(d, a.which, a.signal):
             print(f"jobs.py: nothing running for {a.which}", file=sys.stderr)

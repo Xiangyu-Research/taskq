@@ -49,7 +49,7 @@ MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/log
 # this code run only where the stamp says exactly FORMAT (common.format_problem); taskq self migrate runs the numbered steps
 # up to FORMAT and writes the stamps. No stamp is format 0 (state from before stamps). A format change bumps FORMAT and adds
 # its step to migrate.STEPS in the same commit; code of older bundles does not read the stamp.
-FORMAT = 5
+FORMAT = 6
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
@@ -124,7 +124,7 @@ PUSH_URL = "https://ntfy.sh"
 PUSH_TOPIC = "~/.config/taskq/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
 PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
 # ---------------- boot ----------------
-BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (the digest's K line; sync/agent.py keeps a copy, it runs alone)
+BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
@@ -199,8 +199,6 @@ JOB_WAIT = 600               # srun -I: most a command run in a CPU job (machine
 HOME_DIR = "~/.local/share/taskq"  # where install.sh clones taskq unless TASKQ_HOME says otherwise; bin/taskq forwards to the hub's container only from there
 LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents there (sync/web.py)
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
-WATCH_EVERY = 30             # an executor's agent runs the queue digest (taskq internal digest) this often (agent watch)
-WATCH_SCHED_EVERY = 120      # an executor's agent runs the scheduler digest (the executor adapter's digest_cmd) this often on a Slurm executor
 PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waited behind it
 PASS_MAX = 30 * 60           # hub run kills a pass still running after this long
 AGENT_REVIVE = 5 * 60        # an agent silent this long is restarted by the next pass
@@ -216,13 +214,10 @@ STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is 
 DEBOUNCE = 3                 # hub run starts a pass this long after the first change it has not handled (a burst of commands makes one pass)
 PASS_GAP = 20                # hub run starts a pass at least this long after the last one ended
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
-FLOOD_MAX = 20               # a machine whose watch wakes the hub more often than this in an hour is followed with a backoff instead
-FLOOD_BACKOFF = 10 * 60      # the longest wait of that backoff
-WATCH_STALL = 3              # a watch entry that has not ended for this many of its intervals is reported, and that machine read
+PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last one started, whether or not anything woke it
 PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
 GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
-ETA_EVERY = 30 * 60          # with Slurm executors, the queue snapshot for taskq site eta is recorded this often
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
@@ -230,14 +225,13 @@ PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this
 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
-TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "WATCH_EVERY", "WATCH_SCHED_EVERY",
-           "WATCH_STALL", "FLOOD_MAX", "FLOOD_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN", "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY",
-           "GIT_ALERT", "ETA_EVERY", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS", "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP",
-           "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
+TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
+           "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW")
-COUNTS = ("WATCH_STALL", "FLOOD_MAX", "DRAIN_FAILS")  # in TIMINGS but counts, not seconds
+COUNTS = ("DRAIN_FAILS",)  # in TIMINGS but counts, not seconds
 
 
 def span(sec):
@@ -474,12 +468,12 @@ ALERTS = dict(
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
     relayadd=("machine", "op", "key"),
     relaytask=("key",),
-    health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail; flood: a
-    # machine's changes wake the hub too often; watch: a machine's watch stopped reporting; sweep: the store's orphan sweep, a hub job,
-    # failed or was stopped)
+    health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail;
+    # sweep: the store's orphan sweep, a hub job, failed or was stopped)
     revive=("sub",),  # restarting agents that stopped calling (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
-    agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call is not answering (sync/agent_box.py)
+    agent=("machine",),  # a machine's resident agent has not called the hub, two agents of one machine take turns calling it, or the file
+    # service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     quick=("machine",),  # the store's standing temporary tunnel (quick) is not ready while an executor transfers over it
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
@@ -778,7 +772,6 @@ STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: o
 PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
-WATCH = "watch"  # in the state dir: watch.json, what each executor's watch runs (relay.put_watches, every pass; taskq hub run reads it)
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
 EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)

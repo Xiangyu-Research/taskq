@@ -4,7 +4,9 @@ taskq site agent install|start|status.
 
 Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to the file server's sessions)
     key                 the machine's secret (0600); the agent holds a copy in ~/.config/taskq/agent-<machine>.json
-    seen, info.json     when the agent last called, and what it reported (host, pid, agent sha, python, commands running)
+    seen, info.json     when the agent last called, and what it reported (host, pid, agent sha, python, commands running);
+                        info.json also keeps the last PAIRS [pid, host, time of its last call] of the processes that called,
+                        one entry per run of calls from one process (turns)
     inbox/<id>.json     a command waiting for the agent {id, cmd, ts, sig}; the agent's next poll moves it to run/
     run/<id>.json       claimed; run/<id>.in (+ .eof once the caller's stdin closed), .out, .err, .rc, .alive (touched by the
                         caller while it waits), .cancel
@@ -34,6 +36,7 @@ import proto as P  # noqa: E402
 STALE = float(os.environ.get("TASKQ_AGENT_STALE", P.AGENT_STALE))
 GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older than this: it gave up (killed), stop the command
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
+PAIRS = 4
 NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ID_RE = re.compile(r"[0-9a-f]{24}")
 CODE = os.environ.get("TASKQ_AGENT_CODE") or os.path.join(HERE, "agent.py")  # the variable: tests only
@@ -87,6 +90,15 @@ def write_atomic(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
+def read_info(d, m):
+    try:
+        with open(mailbox(d, m, "info.json")) as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
 def resident(d):
     """The file server stays up while any machine has a mailbox (an agent may call at any time)."""
     try:
@@ -104,7 +116,7 @@ def code_bytes():
 
 class Box:
     def __init__(self, d):
-        self.d, self.nonces, self.lock = d, {}, threading.Lock()
+        self.d, self.nonces, self.lock, self.info_lock = d, {}, threading.Lock(), threading.Lock()
         self.code = (None, None, None)  # (mtime, bytes, sha)
 
     def agent_code(self):
@@ -146,8 +158,7 @@ class Box:
         touch(mb("seen"))
         if h.headers.get("X-Agent-Info"):
             try:
-                info = json.loads(h.headers["X-Agent-Info"])
-                write_atomic(mb("info.json"), json.dumps(info).encode())
+                self.note(m, json.loads(h.headers["X-Agent-Info"]), now)
             except ValueError:
                 pass
         op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
@@ -213,6 +224,19 @@ class Box:
             write_atomic(mb("run", cid + ".rc"), q["rc"].encode())
             return send(h, 200)
         return send(h, 404)
+
+    def note(self, m, info, now):
+        """info.json: what the agent reported, with pairs."""
+        if not isinstance(info, dict):
+            return
+        with self.info_lock:
+            pairs = read_info(self.d, m).get("pairs") or []
+            me = [info.get("pid"), info.get("host")]
+            if pairs and pairs[-1][:2] == me:
+                pairs[-1][2] = now
+            else:
+                pairs = (pairs + [me + [now]])[-PAIRS:]
+            write_atomic(mailbox(self.d, m, "info.json"), json.dumps(dict(info, pairs=pairs)).encode())
 
     def cancelled(self, m, cid):
         run = mailbox(self.d, m, "run", cid)
@@ -593,33 +617,22 @@ def ages():
     return {n: age(mailbox(d, n, "seen")) for n in ag}
 
 
-def watch_state(m):
-    """What machine m's agent last reported about its watch (info.json, rewritten on each of its calls) → dict(watch={id: [sha,
-    end time]}, watch_set, pid, host, mtime of info.json), None when there is no report. Starts no file server."""
+def turns(now=None):
+    """Machines with agent=True whose agents take turns calling the hub (a shared home on several login nodes, where the agent's
+    lock does not hold): the process that called last also called before another one did, within AGENT_DOWN -> {machine: the
+    processes seen within AGENT_DOWN, in words}. For the pass."""
+    now = time.time() if now is None else now
     try:
-        p = mailbox(tunnel().srv_dir(), m, "info.json")
-        mtime = os.stat(p).st_mtime
-        with open(p) as f:
-            info = json.load(f)
-    except Exception:  # noqa: BLE001  no config, no report yet, a half-read file: nothing known
-        return None
-    if not isinstance(info, dict):
-        return None
-    return dict(watch=info.get("watch") or {}, watch_set=info.get("watch_set"), pid=info.get("pid"), host=info.get("host"), mtime=mtime)
-
-
-def watch_digest(entries):
-    """The watch_set machine m's agent reports once it holds entries (agent.py watch stores json.dumps of them)."""
-    return A.sha256(json.dumps(entries).encode())
-
-
-def set_watch(m, entries, timeout=120):
-    """Give machine m's agent these watch entries [[id, every, command], ...]: agent.py watch there (through its agent, xssh),
-    the JSON on stdin → (ok, message)."""
-    import common as C
-    rc, out, err = C.run_on(m, f"python3 ~/.local/share/taskq/agent.py watch {shlex.quote(m)}", timeout, input=json.dumps(entries))
-    msg = (out + err).strip()
-    return rc == 0, msg or (f"{m}: watch set ({len(entries)} entries)" if rc == 0 else f"{m}: agent.py watch failed (exit {rc})")
+        _, ag = agent_machines()
+        d = tunnel().srv_dir()
+    except Exception:  # noqa: BLE001
+        return {}
+    out = {}
+    for n in ag:
+        pairs = read_info(d, n).get("pairs") or []
+        if any(p[:2] == pairs[-1][:2] and now - p[2] < P.AGENT_DOWN for p in pairs[:-1]):
+            out[n] = ", ".join(sorted({f"{h} pid {p}" for p, h, t in pairs if now - t < P.AGENT_DOWN}))
+    return out
 
 
 def status(names, as_json=False):
@@ -632,12 +645,7 @@ def status(names, as_json=False):
     want = A.sha256(code_bytes())
     rows = []
     for n in names or sorted(set(ag) | (boxed & set(M.MACHINES))):
-        info = {}
-        try:
-            with open(mailbox(d, n, "info.json")) as f:
-                info = json.load(f)
-        except (OSError, ValueError):
-            pass
+        info = read_info(d, n)
         a = age(mailbox(d, n, "seen"))
         rows.append(dict(machine=n, enabled=n in ag, installed=read_key(d, n) is not None, seen=None if a is None else round(a),
                          up=a is not None and a < STALE, host=info.get("host"), pid=info.get("pid"), python=info.get("py"),
