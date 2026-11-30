@@ -111,8 +111,8 @@ class Help(unittest.TestCase):
 
     def test_old_scripts_help_does_not_act(self):
         before = tree(T)
-        for script in ("queue/advance.py", "queue/feed.py", "monitor/health.py", "sites/envs_cli.py",
-                       "queue/qs", "queue/relay.py", "queue/taskq.py"):
+        for script in ("queue/advance.py", "queue/feed.py", "monitor/health.py", "sites/envs_cli.py", "queue/relay.py",
+                       "queue/taskq.py"):
             r = old(script, "--help")
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
         for args in (("push", "--help"), ("rsync", "--help"), ("--help",)):
@@ -189,12 +189,6 @@ class Routing(unittest.TestCase):
         self.assertEqual(taskq("dag", "--who", "nowhere/x").returncode, GONE)
         self.assertEqual(taskq("dag", "--who", "nowhere/x", "--check").returncode, 2)
         self.assertEqual(taskq("who", "nowhere/x").returncode, 2)
-
-    def test_pueue_status_usage(self):
-        """pueue-status routes to the old script: bad usage exits 2, not in the machine table 4, connects to nothing."""
-        self.assertEqual(taskq("pueue-status", "no-such-machine").returncode, GONE)
-        self.assertEqual(old("queue/qs", "no-such-machine").returncode, GONE)
-        self.assertEqual(taskq("pueue-status", "site-slurm").returncode, 2, "machine exists but is not a pueue machine: usage error")
 
     def test_unknown_site_name(self):
         """A name that is not an executor (such as a display label): exit code 4 (internal stage is frozen, still 2), lists what exists, connects to nothing."""
@@ -275,13 +269,11 @@ class Errors(unittest.TestCase):
         self.check(("exp", "tasks", "--exp", "NOPE"), GONE, "NOPE")
 
     def test_machines(self):
-        for args in (("activate",), ("q-env",), ("get", "hub"), ("whoami", "x")):
+        for args in (("activate",), ("get", "hub"), ("whoami", "x")):
             self.check(("machines", *args), 2, f"taskq machines {args[0]}")
-        for args in (("get", "NOPE", "data"), ("groups", "NOPE"), ("activate", "base", "NOPE")):
+        for args in (("get", "NOPE", "data"), ("activate", "base", "NOPE")):
             self.check(("machines", *args), GONE, f"taskq machines {args[0]}", "NOPE")
         self.check(("machines", "activate", "nosuchenv"), GONE, "nosuchenv")
-        r = self.check(("machines", "q-env", "NOPE"), 2, "no group NOPE")
-        self.assertNotIn("q-env:", r.stderr, "q-env prints the message itself; queue/q adds its own name")
         self.check(("machines", "get", "hub", "nofield"), 1, "nofield")
         self.check(("machines", "bogus"), 2, "taskq machines bogus")
         self.assertEqual(taskq("machines", "get", "site-slurm", "root").stdout.strip(), "~/q")
@@ -309,7 +301,27 @@ class Errors(unittest.TestCase):
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
         env = dict(ENV, TASKQ_DIR=TQ, TASKQ_DATA=DATA)
         self.check(("internal", "fetch", "site-res", "no/such/key"), GONE, "no/such/key", env=env)
-        self.check(("boot", "--bogus"), 2, "taskq boot")
+
+    def test_jobs(self):
+        """taskq jobs / taskq jobs log on the hub read its jobs dir; a machine without jobs, a missing id and bad usage are refused."""
+        import time
+        import jobs
+        from proto import JOBS
+        sd = os.path.join(T, "jobs_state")
+        d = os.path.join(sd, JOBS)
+        jid = jobs.start(d, "relay_fetch:D1/V/0", "echo fetched; exit 3", step="relay_fetch", key="D1/V/0", to="site-res", label="fetch")
+        t0 = time.time()
+        while jobs.get(d, jid)["state"] == "running" and time.time() - t0 < 10:
+            time.sleep(0.05)
+        env = dict(ENV, TASKQ_STATE=sd)
+        r = taskq("jobs", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertRegex(r.stdout, rf"^\s*{jid}  failed 3 .* min  relay_fetch:D1/V/0  \(fetch\)$")
+        r = taskq("jobs", "log", str(jid), env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, "fetched\n"), r.stderr[-300:])
+        self.check(("jobs", "log", "999"), EXIT["job_none"], "no job 999", env=env)
+        self.check(("jobs", "site-slurm"), GONE, "site-slurm has no jobs", env=env)
+        self.check(("jobs", "log"), 2, "taskq jobs", env=env)
 
     def test_tunnel(self):
         fake = os.path.join(T, "fakebin")
@@ -344,36 +356,6 @@ class Errors(unittest.TestCase):
             self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
         self.assertFalse(os.path.exists(mark), "a local copy does not run rsync")
         self.check(("tunnel", "push"), 2)
-
-    def test_pueue_add(self):
-        for args in ((), ("gpu",), ("gpu", "--")):
-            self.check(("pueue-add", *args), 2, "taskq pueue-add")
-        self.check(("pueue-add", "nosuch", "--", "true"), 2, "taskq pueue-add", "nosuch")
-        self.check(("pueue-add", "gpu", "--label", "x", "true"), 2, "taskq pueue-add")  # no -- before the command
-
-    def test_pueue_add_bash(self):
-        """pueue runs a task's command with sh -c (dash on Debian / Ubuntu): pueue-add writes the command to a script file and
-        queues bash <file>, so source, [[ ]], arrays and quotes in it work."""
-        home = os.path.join(T, "qhome")
-        os.makedirs(os.path.join(home, "auto", "demo"), exist_ok=True)
-        shutil.copy(os.path.join(PROJ, ".taskq.toml"), os.path.join(home, "auto", "demo"))
-        os.makedirs(os.path.join(home, ".local", "bin"), exist_ok=True)
-        out = os.path.join(T, "q_out")
-        fake = os.path.join(home, ".local", "bin", "pueue")
-        with open(fake, "w") as f:  # like pueue add: the words after -- joined with spaces, run with sh -c
-            f.write(f'#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nsh -c "$*" > {out} 2>&1\n')
-        os.chmod(fake, 0o755)
-        cmd = "f=$(mktemp); echo 'V=7' > $f; source $f; rm $f; a=(x \"$V\"); [[ ${a[1]} == 7 ]] && echo \"it's ${a[1]}\""
-        r = taskq("pueue-add", "gpu", "--label", "x", "--", cmd, env=dict(ENV, HOME=home, XDG_STATE_HOME=os.path.join(home, ".local", "state")))
-        self.assertEqual(r.returncode, 0, r.stderr[-300:])
-        with open(out) as f:
-            self.assertEqual(f.read(), "it's 7\n")
-        d = os.path.join(home, ".local", "state", "taskq", "pueue-add")
-        files = os.listdir(d)
-        self.assertEqual(len(files), 1)
-        with open(os.path.join(d, files[0])) as f:
-            self.assertEqual(f.read(), f"#!/bin/bash\n{cmd}\n")
-
 
 class Project(unittest.TestCase):
     def test_flag_and_env(self):

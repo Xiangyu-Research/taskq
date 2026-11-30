@@ -93,7 +93,7 @@ rc, out = tq("next", "--worker", "104", "--envs", ALL)
 check("expired heartbeat and no log update: claimed again", rc == 0 and out.startswith("D103_y/"))
 check("the new claim records the new worker", json.load(open(p))["worker"] == "104")
 
-# next's third line is the token for this claim; after a worker with the same name restarts (a pueue-host pueue worker name does not change), releasing or beating with the old round's token does not touch the new claim
+# next's third line is the token for this claim; after a worker with the same name restarts (a resident worker's name does not change), releasing or beating with the old round's token does not touch the new claim
 lines = out.splitlines()
 check("next's third line is the token, same as in the claim record", len(lines) == 3 and lines[2] == json.load(open(p))["token"])
 K103 = "D103_y/V_save/0"
@@ -217,59 +217,59 @@ check(f"set-nice: absent key exits {taskq.GONE}", rc == taskq.GONE)
 
 UM = "D101_alpha/V_m/0"
 SWK = "D101_alpha/V_s/0"
-rc, out = tq2("take", "--worker", "pueue-host", "--assign", UM)
+rc, out = tq2("take", "--worker", "res-host", "--assign", UM)
 ci = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
-check("take --assign: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM) and ci["worker"] == "pueue-host" and ci["assigned"] == "pueue-host")
+check("take --assign: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM) and ci["worker"] == "res-host" and ci["assigned"] == "res-host")
 rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
-check("assigned to pueue-host: Slurm jobs do not claim it", rc == 10)
+check("assigned to res-host: Slurm jobs do not claim it", rc == 10)
 ci["beat"] = time.time() - 3 * 86400
 json.dump(ci, open(os.path.join(TQ2, "claims", taskq.safe(UM), "info"), "w"))
 rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("assigned tasks do not expire: heartbeat 3 days ago still counts as claimed", rc == 10)
-rc, out = tq2("take", "--worker", "pueue-host", "--assign", UM)
+rc, out = tq2("take", "--worker", "res-host", "--assign", UM)
 ci2 = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
 check("take on one already assigned to it: continues, claim time unchanged", rc == 0 and ci2["since"] == ci["since"] and time.time() - ci2["beat"] < 10)
 rc, out = tq2("take", "--worker", "other", "--assign", UM)
 check("take on one assigned to someone else: cannot assign (exit code 10)", rc == 10)
-rc, _ = tq2("take", "--worker", "pueue-host", UM)
+rc, _ = tq2("take", "--worker", "res-host", UM)
 check("take without --assign: argument error", rc == 2)
-rc, _ = tq2("take", "--worker", "other", "--assign", "--from", "pueue-host", UM)
+rc, _ = tq2("take", "--worker", "other", "--assign", "--from", "res-host", UM)
 check("take has no --from (an assigned task cannot be reassigned in the queue): argument error", rc == 2)
 rc, out = tq2("set", UM, "env=alt")
-check("set on a task assigned to an executor: says how to send the new spec there", rc == 0 and "taskq site resend pueue-host" in out)
+check("set on a task assigned to an executor: says how to send the new spec there", rc == 0 and "taskq site resend res-host" in out)
 old_tq, taskq.TQ = taskq.TQ, TQ2
 try:
     check("unwanted: assigned to this executor and not stopped -> None; asked for another executor -> says who holds it",
-          taskq.unwanted(UM, "pueue-host") is None and taskq.unwanted(UM, "other") == "claimed by pueue-host")
+          taskq.unwanted(UM, "res-host") is None and taskq.unwanted(UM, "other") == "claimed by res-host")
     tq2("stop", "--why", "test", UM)
-    check("unwanted: stopped in the queue -> says so, even while the claim is kept", (taskq.unwanted(UM, "pueue-host") or "").startswith("stopped ("))
+    check("unwanted: stopped in the queue -> says so, even while the claim is kept", (taskq.unwanted(UM, "res-host") or "").startswith("stopped ("))
     tq2("resume", UM)
     check("unwanted: stop undone -> None again; a task nobody claims -> no longer claimed",
-          taskq.unwanted(UM, "pueue-host") is None and taskq.unwanted(SWK, "pueue-host") == "no longer claimed")
+          taskq.unwanted(UM, "res-host") is None and taskq.unwanted(SWK, "res-host") == "no longer claimed")
 finally:
     taskq.TQ = old_tq
 tq2("set", UM, "env=")
-tq2("release", "--worker", "pueue-host", UM)
+tq2("release", "--worker", "res-host", UM)
 rc, out = tq2("next", "--worker", "501", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("after release a Slurm job can claim it again", rc == 0 and out.startswith(UM))
-rc, out = tq2("take", "--worker", "pueue-host", "--assign", "D116_gamma/V_save/9")
+rc, out = tq2("take", "--worker", "res-host", "--assign", "D116_gamma/V_save/9")
 check("take on a key not in the queue: exit code 10", rc == 10)
 d = part("D116_gamma", "V_save", "4")
 open(os.path.join(d, "final.ckpt"), "w").close()
 os.makedirs(os.path.join(d, "check"), exist_ok=True)
 open(os.path.join(d, "check", "summary.json"), "w").write("{}")
-rc, out = tq2("take", "--worker", "pueue-host", "--assign", "D116_gamma/V_save/4")
+rc, out = tq2("take", "--worker", "res-host", "--assign", "D116_gamma/V_save/4")
 check("take on a done task: cannot claim", rc == 10 and "done" in out)
 rc, out = tq2("next", "--worker", "502", "--envs", ALL)
 check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
 s2 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row = next(t for t in s2["tasks"] if t["key"] == UM)
-rc, _ = tq2("release", "--worker", "pueue-host", SWK, "--skip", "training job 5 Failed (1)")
+rc, _ = tq2("release", "--worker", "res-host", SWK, "--skip", "training job 5 Failed (1)")
 s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row3 = next(t for t in s3["tasks"] if t["key"] == SWK)
 check("release --skip: recorded in skips/, not a failure; status --json has skipped_by and the 24-hour count",
-      rc == 0 and row3["skipped_by"] == ["pueue-host"] and row3["failures"] == 0
-      and s3["recent_skips"] == {"pueue-host": 1} and not os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(SWK))))
+      rc == 0 and row3["skipped_by"] == ["res-host"] and row3["failures"] == 0
+      and s3["recent_skips"] == {"res-host": 1} and not os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(SWK))))
 check("status --json has worker, host, beat", row["worker"] == "501" and "host" in row and row["beat"])
 
 # the way workers call it (the arguments consume.py passes) does not change: a running worker calls the repo's taskq.py every time
@@ -282,7 +282,7 @@ check("worker: release exits 0 and deletes the record", rc == 0 and not os.path.
 rc, _ = tq2("release", "--worker", "501", UM, "--failed", "exit code 1")
 check("worker: release --failed records a failure", rc == 0 and os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("next", "--worker", "504", "--envs", ALL, "--exclude", UM)
-check("a task skipped by pueue-host (skips/) is still claimed by Slurm jobs", rc == 0 and out.startswith(SWK))
+check("a task skipped by res-host (skips/) is still claimed by Slurm jobs", rc == 0 and out.startswith(SWK))
 tq2("release", "--worker", "other-host", SWK, "--skip", "does not fit")
 
 
@@ -297,7 +297,7 @@ rc1, _ = tq2("unskip", "--worker", "other-host", SWK)
 sk1 = skipped_by(SWK)
 rc2, _ = tq2("unskip", SWK)
 check("unskip --worker: removes only that machine's skip record; without --worker: removes all and deletes the record file",
-      sorted(sk0) == ["other-host", "pueue-host"] and rc1 == 0 and sk1 == ["pueue-host"] and rc2 == 0 and skipped_by(SWK) == []
+      sorted(sk0) == ["other-host", "res-host"] and rc1 == 0 and sk1 == ["res-host"] and rc2 == 0 and skipped_by(SWK) == []
       and not os.path.exists(os.path.join(TQ2, "skips", taskq.safe(SWK))))
 TQ1, taskq.TQ = taskq.TQ, TQ2
 tq2("release", "--worker", "site-a", SWK, "--skip", "A: does not fit")
@@ -358,7 +358,7 @@ check("add on the hub (the machine with the hub queue): creates the hub queue lo
 NOWHERE = os.path.join(T, "no_queue_here")
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "add", "--nice", "100", "--recipe", "toy",
                     "ds=D113_delta", "variant=V_save", "frag=0"],
-                   env=dict(os.environ, TASKQ_DIR=NOWHERE, TASKQ_MACHINE="pueue-host"), capture_output=True, text=True)
+                   env=dict(os.environ, TASKQ_DIR=NOWHERE, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
 check("not on the hub and no local queue: add exits 2, says (on stderr) that it runs on the hub, creates no dir", r.returncode == 2 and "runs on the hub (hub)" in r.stderr
       and not os.path.exists(NOWHERE))
 J = '{"tasks": [], "enabled": true}'
@@ -440,7 +440,7 @@ check("a task that cannot be resolved shows bad and does not affect others", rc 
 # place restricts which machines may claim it (inference only on Slurm)
 tq3("add", "--nice", "-100", "--recipe", "command", "key=toy/m", "cmd=true", "env=base", "out=toy/m", 'done=["DONE"]', 'place=["slurm-login"]')
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "710", "--envs", "base"],
-                   env=dict(ENV3, TASKQ_MACHINE="pueue-host"), capture_output=True, text=True)
+                   env=dict(ENV3, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
 check("next: not claimed when place does not list this machine", r.returncode == 10)
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "711", "--envs", "base"],
                    env=dict(ENV3, TASKQ_MACHINE="slurm-login"), capture_output=True, text=True)
@@ -509,7 +509,7 @@ def tq4(*args, root=D4):
 
 rc, out, err = tq4("next", "--worker", "800", "--envs", ALL, root=os.path.join(T, "nosuch"))
 check("next: does not claim when the data dir cannot be read (exit code 12, says why)", rc == 12 and "cannot read" in err)
-rc, out, err = tq4("take", "--worker", "pueue-host", "--assign", ks4[2], root=os.path.join(T, "nosuch"))
+rc, out, err = tq4("take", "--worker", "res-host", "--assign", ks4[2], root=os.path.join(T, "nosuch"))
 check("take: does not claim when the data dir cannot be read", rc == 10 and "cannot read" in out and not os.path.exists(os.path.join(TQ4, "claims", taskq.safe(ks4[2]))))
 rc, out, err = tq4("next", "--worker", "801", "--envs", ALL)
 check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and out.startswith(ks4[2]))
@@ -531,7 +531,7 @@ def tq5(*args):
 
 rc, out = tq5("next", "--worker", "900", "--envs", ALL)
 check("half claim: one just made (within 5 minutes) counts as being claimed, not taken", rc == 10)
-rc, out = tq5("take", "--worker", "pueue-host", "--assign", k5)
+rc, out = tq5("take", "--worker", "res-host", "--assign", k5)
 check("half claim: take does not take a fresh one either", rc == 10)
 os.utime(half, (time.time() - 600,) * 2)
 rc, out = tq5("status")
@@ -542,9 +542,9 @@ check("half claim: claimed as usual after expiry, info written in full", rc == 0
 shutil.rmtree(half)
 os.makedirs(half)
 os.utime(half, (time.time() - 600,) * 2)
-rc, out = tq5("take", "--worker", "pueue-host", "--assign", k5)
+rc, out = tq5("take", "--worker", "res-host", "--assign", k5)
 ci5 = json.load(open(os.path.join(half, "info")))
-check("half claim: take can also take an expired one", rc == 0 and ci5["worker"] == "pueue-host" and ci5["assigned"] == "pueue-host")
+check("half claim: take can also take an expired one", rc == 0 and ci5["worker"] == "res-host" and ci5["assigned"] == "res-host")
 check("writing info leaves no temp file", os.listdir(half) == ["info"])
 
 # ---------------- remove (delete steps queued on a stopped Slurm machine and do them elsewhere) ----------------
@@ -627,7 +627,7 @@ check("take --assign: assigned tasks do not expire (heartbeat 30 days ago still 
       and s7[kt7]["assigned"] == "slurm-login")
 rc, out = tq7("take", "--worker", "slurm-login", "--assign", kt7)
 check("take --assign: assigning one already its own succeeds again", rc == 0)
-rc, out = tq7("take", "--worker", "pueue-host", "--assign", kt7)
+rc, out = tq7("take", "--worker", "res-host", "--assign", kt7)
 check("take --assign: cannot assign one assigned to someone else", rc == 10)
 rc, out = tq7("next", "--worker", "960", "--envs", ALL)
 check("workers do not claim tasks assigned in the hub queue", rc == 10)
@@ -1107,7 +1107,7 @@ rc, out = tqx("add", "--nice", "0", "--spec-stdin", "--update-only", stdin=json.
 tx = {t["key"]: t for t in taskq.read_tasks(os.path.join(TQX, "tasks.jsonl"))}
 check("--update-only: a running task with only a command change (out, done unchanged) is replaced", rc == 0 and tx["x/b"]["spec"]["cmd"] == "python3 -c 8")
 
-# ---------------- next --log-tag (pueue-host's part log name is not the worker name), status --json, proto.claim_alive ----------------
+# ---------------- next --log-tag (res-host's part log name is not the worker name), status --json, proto.claim_alive ----------------
 import proto  # noqa: E402
 import qstore  # noqa: E402
 TQL = os.path.join(T, "taskq_l")

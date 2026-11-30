@@ -129,12 +129,6 @@ def probe_script(m, observe=False, jobs=None):
     return "\n".join(lines) + "\n"
 
 
-def sh(cmd, inp=None, timeout=120):
-    """Run a command (list) locally -> (exit code, stdout; stderr when it failed without output)."""
-    rc, out, err = C.run(cmd, timeout=timeout, input=inp)
-    return rc, out if rc == 0 or out else err
-
-
 def run_on(name, script, timeout=120):
     """A bash script (stdin) on that machine, the way mtab.via says (common.run_on) -> (exit code, stdout; stderr when it
     failed without output)."""

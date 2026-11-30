@@ -5,7 +5,7 @@
 """
 import json
 import os
-import re
+import time
 import sys
 from datetime import datetime, timedelta
 
@@ -15,11 +15,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
 import fixture  # noqa: E402
 fixture.use()
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
-os.environ["TASKQ_STATE"] = fixture.tmpdir()  # health's own state (pueue_seen, ...) does not land in HOME either
+os.environ["TASKQ_STATE"] = fixture.tmpdir()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "queue"))
 import health as H  # noqa: E402
 import cfg  # noqa: E402
 import switches as SW  # noqa: E402
+import jobs as JB  # noqa: E402
 
 
 def pause(machine, on=True):
@@ -32,13 +33,13 @@ def auto(name, on):
 NOW = datetime(2026, 10, 16, 12, 0)
 MET2 = "D116_gamma/V_save/2"
 MEN0 = "D111_beta/V_save_n470/0"
-PH = "site-res"  # the pueue executor in the test config (ssh fake-res-host, label pueue); hub is also the store
+PH = "site-res"  # the resident executor in the test config (ssh fake-res-host, label res); hub is also the store
 fails = 0
 
 
-def ok(what, cond):
+def ok(what, cond, extra=""):
     global fails
-    print(("PASS:" if cond else "FAIL:") + what)
+    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
     fails += 0 if cond else 1
 
 
@@ -46,38 +47,24 @@ def ts(dt):
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def pt(dt):  # pueue time format
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.000000000+08:00")
-
-
 def prog(final=False, epochs=100, end=NOW):
     return dict(final=final, runs=[dict(start=ts(end - timedelta(hours=5)), end=ts(end), epochs_done=epochs, tl=[])], metrics={}, debug={})
 
 
-def fields(status):
-    """result and code qs splits out of status (e.g. "Failed (143)" -> Failed, 143)."""
-    m = re.fullmatch(r"(\w+)(?: \((-?\d+)\))?", status)
-    done = m[1] not in H.proto.PUEUE_LIVE
-    return dict(result=m[1] if done else None, code=int(m[2]) if m[2] else 0 if m[1] == "Success" else None)
-
-
-def task(i, group, status, cmd, label="", start=NOW - timedelta(hours=3), end=None):
-    return dict(id=i, group=group, status=status, **fields(status), label=label, deps=[], start=pt(start) if start else None,
-                end=pt(end) if end else None, command=cmd)
-
-
-PH_BUSY = {"groups": {}, "tasks": [dict(id=90, group="gpu1", status="Running", label="busy_a", deps=[], start=None, end=None,
-                                         command="bash a"),
-                                    dict(id=91, group="gpu1", status="Queued", label="busy_b", deps=[], start=None, end=None,
-                                         command="bash b")]}
+def wait_end(d, jid):
+    end = datetime.now() + timedelta(seconds=10)
+    while JB.get(d, jid)["state"] == "running" and datetime.now() < end:
+        time.sleep(0.05)
+    return JB.get(d, jid)
 
 
 def snap(**kw):
-    """Shape of gather(): pueue machine (site-res) probed and pueue readable; job status collected on the store (hub)."""
-    s = dict(now=NOW, ok={PH: True},
-             probe={PH: {"DISK": str(int(200e9)), "GPULOG": ts(NOW - timedelta(minutes=1)), "BOOT": "2026-10-01 08:00:00|"}},
+    """Shape of gather(): the resident executor (site-res) and the hub probed; job status collected on the store (hub)."""
+    s = dict(now=NOW, ok={PH: True, "hub": True},
+             probe={PH: {"DISK": str(int(200e9)), "GPULOG": ts(NOW - timedelta(minutes=1)), "BOOT": "2026-10-01 08:00:00"},
+                    "hub": {"BOOT": "2026-10-01 07:00:00"}},
              src={"hub": {"tasks": {}}},
-             pueue={PH: PH_BUSY})
+             jobs={"hub": [], PH: []})
     s.update(kw)
     return s
 
@@ -89,35 +76,30 @@ def ids(s):
 # ---------------- check ----------------
 ok("everything fine: no problems", ids(snap()) == set())
 
-s = snap(pueue={PH: {"groups": {}, "tasks": [
-    task(1, "gpu1", "Failed (1)", "bash x", "infer_a", end=NOW - timedelta(hours=1)),
-    task(2, "cpu", "DependencyFailed", "python y", "oof_a", end=NOW - timedelta(hours=1)),
-    task(3, "gpu1", "Failed (1)", "bash z", "old", end=NOW - timedelta(hours=30)),
-    task(4, "cpu", "Failed (143)", "bash w", "stopped", end=NOW - timedelta(hours=1)),
-    task(5, "cpu", "Killed", "bash v", "killed", end=NOW - timedelta(hours=1)),
-    task(6, "gpu1", "Failed (137)", "bash u", "oom", end=NOW - timedelta(hours=1)),
-    task(8, "gpu0", "Killed", "bash t", "worker:w1", end=NOW - timedelta(hours=1)),
-    task(9, "gpu0", "Failed (1)", "bash s", "worker:w2", end=NOW - timedelta(hours=1)),
-    task(10, "cpu", "Failed (1)", "bash r", "relay_fetch:k1", end=NOW - timedelta(hours=1)),
-    task(11, "cpu", "Failed (1)", "bash q", "env_build:x:nn", end=NOW - timedelta(hours=1))]}})
-P = H.check(s)
-ok("a failed transfer, fetch or env build is not reported again as a pueue failure (relay.py reports it)",
-   not any(p.startswith((f"pueue:{PH}:10:", f"pueue:{PH}:11:")) for p in P))
-ok("a pueue failure's cause is its machine and step", H.proto.alert_cause(next(p for p in P if p.startswith(f"pueue:{PH}:1:")),
-                                                                         P[next(p for p in P if p.startswith(f"pueue:{PH}:1:"))]["data"]) == f"pueue:{PH}:infer_a")
-ok("failed tasks and dependency failures are both reported", any(p.startswith(f"pueue:{PH}:1:") for p in P) and any(p.startswith(f"pueue:{PH}:2:") for p in P))
-_P3 = H.check(snap(pueue={PH: {"groups": {}, "tasks": [task(31, "other", "Failed (1)", "x", "someone_else", end=NOW - timedelta(hours=1))]}}))
-ok("failures in a pueue group the machine table does not give this machine are not reported", not any(p.startswith(f"pueue:{PH}:31:") for p in _P3))
-ok("failures older than 24 hours are not reported", not any(p.startswith(f"pueue:{PH}:3:") for p in P))
-_rr = [dict(machine=PH, id=i, label="relay_fetch:k", step="relay_fetch", key="k", added=0.0) for i in (21, 22)]
-_P2 = H.check(snap(records=_rr, pueue={PH: {"groups": {}, "tasks": [
-    task(21, "wait", "Failed (1)", "x", "relay_fetch:k", end=NOW - timedelta(hours=1)),
-    task(22, "wait", "Running", "x", "relay_fetch:k")]}}))
-ok("an old failed task whose step and key were queued again later is not reported", not any(p.startswith(f"pueue:{PH}:21:") for p in _P2))
-ok("stopped by hand (143, pueue kill) is logged but not pushed", [p["level"] for k, p in P.items() if k.startswith((f"pueue:{PH}:4:", f"pueue:{PH}:5:"))] == ["info"] * 2)
-ok("a job killed by a signal (137, usually out of memory) is still reported", [p["level"] for k, p in P.items() if k.startswith(f"pueue:{PH}:6:")] == ["normal"])
-ok("a worker stopped by the scheduler (hours end, card yield) is not reported; a worker error is", not any(p.startswith(f"pueue:{PH}:8:") for p in P)
-   and any(p.startswith(f"pueue:{PH}:9:") for p in P))
+ok("the hub's jobs not readable here (None): no problem", ids(snap(jobs={"hub": None, PH: None})) == set())
+
+SD, SID = fixture.tmpdir(), H.alert_id("health", "sweep", H.M.store())
+
+
+def sweep(cmd):
+    return JB.start(SD, f"relay_sweep:{H.M.store()}", cmd, step="relay_sweep", key=H.M.store(), to=H.M.store(),
+                    label="the store's orphan sweep")
+
+
+j1 = wait_end(SD, sweep("exit 3"))["id"]
+P = H.check(snap(jobs={"hub": JB.jobs(SD)}))
+ok("the newest orphan sweep (a hub job) failed -> reported with its job and exit code, how to read its output; pushed",
+   P.get(SID, {}).get("data") == dict(job=j1, rc=3) and f"taskq jobs log {j1}" in P[SID]["msg"] and "exit 3" in P[SID]["msg"]
+   and H.proto.alert_push(SID, P[SID]["data"]), P.get(SID))
+j2 = sweep("sleep 30")
+ok("a sweep running again: the older failure is not reported", SID not in H.check(snap(jobs={"hub": JB.jobs(SD)})))
+JB.stop(SD, j2)
+wait_end(SD, j2)
+P = H.check(snap(jobs={"hub": JB.jobs(SD)}))
+ok("the newest sweep stopped -> reported as stopped by hand", P.get(SID, {}).get("data", {}).get("job") == j2 and "stopped by hand" in P[SID]["msg"],
+   P.get(SID))
+wait_end(SD, sweep("true"))
+ok("the newest sweep succeeded -> nothing reported", SID not in H.check(snap(jobs={"hub": JB.jobs(SD)})))
 
 s = snap(src={"hub": {"tasks": {}, "errors": {MEN0: "OSError: [Errno 5] Input/output error"}}})
 ok("reading task status on the store failed (collect errors) -> reported separately, not as unreadable", "readerr:hub" in ids(s) and "unread:hub" not in ids(s))
@@ -158,21 +140,18 @@ ok("the probe script: the GPU lines and GPU usage logs only when observing (a pr
    H.GPU_PROBE in H.probe_script(H.M.machine("hub"), observe=True) and H.GPU_PROBE not in H.probe_script(H.M.machine("hub"))
    and "GPULOG" not in H.probe_script(H.M.machine("hub"), observe=True) and "GPULOG" in H.probe_script(H.M.machine(PH), observe=True)
    and "GPULOG" not in H.probe_script(H.M.machine(PH)))
-calls = []
-saved = (H.sh, H.run_on, H.RM.store_op, H.taskq.local_status)
+calls, scripts = [], {}
+saved = (H.run_on, H.RM.store_op, H.taskq.local_status)
 H.taskq.local_status = lambda: dict(enabled=True, tasks=[])  # hub queue
-
-
-def fake_sh(cmd, inp=None, timeout=120):
-    calls.append(("sh", cmd))
-    if cmd[0] == "git":
-        return 0, "abc\n"
-    return 0, json.dumps({n: {"groups": {}, "tasks": []} for n in (cmd[2:] or H.M.pueue_hosts())})
+RES_JOBS = [dict(id=4, name="gpu1", cmd="w", cwd="/", started=1.0, state="running", rc=None, ended=None, pid=42, stop=None)]
+RES_LINE = ["JOBS|" + json.dumps(RES_JOBS)]
 
 
 def fake_run_on(name, script, timeout=120):
     calls.append(("run_on", H.M.MACHINES[name]["label"]))
-    return 0, "BOOT|2026-10-01 08:00:00|\nDISK|123\nGPU|0, GPU-a, 37, 1200\nAPP|GPU-a| 42| 1100|python x|y\n"
+    scripts[name] = script
+    jl = RES_LINE if "JOBS|" in script else []
+    return 0, "\n".join(["BOOT|2026-10-01 08:00:00", "DISK|123", "GPU|0, GPU-a, 37, 1200", "APP|GPU-a| 42| 1100|python x|y"] + jl) + "\n"
 
 
 COLLECTED = {"tasks": {MEN0: prog()}, "seglogs": []}
@@ -183,16 +162,33 @@ def fake_store_op(what, data, timeout=600, say=None):
     return COLLECTED
 
 
-H.sh, H.run_on, H.RM.store_op = fake_sh, fake_run_on, fake_store_op
+HJ = H.cfg.state(H.proto.JOBS)
+hj = wait_end(HJ, JB.start(HJ, f"relay_fetch:{MEN0}", "true", step="relay_fetch", key=MEN0, to=PH, label="fetch"))["id"]
+H.run_on, H.RM.store_op = fake_run_on, fake_store_op
 g = H.gather()
 ok("gather: GPU and APP lines go to gpus, not probe; a | inside the command line is kept",
-   g["probe"][PH] == {"BOOT": "2026-10-01 08:00:00|", "DISK": "123"}
+   g["probe"][PH] == {"BOOT": "2026-10-01 08:00:00", "DISK": "123"}
    and g["gpus"][PH] == [dict(gpu="0", uuid="GPU-a", util="37", mem="1200", apps=[dict(pid="42", mem="1100", args="python x|y")])])
-ok("gather: only machines with a pueue group are probed and asked for pueue (pueue executor, hub; other machines are not connected)",
-   set(H.M.pueue_hosts()) >= {"hub", PH} and set(g["ok"]) == set(g["pueue"]) == set(H.M.pueue_hosts())
-   and {c[1] for c in calls if c[0] == "run_on"} == {H.M.MACHINES[n]["label"] for n in H.M.pueue_hosts()})
+ok("gather: the probed machines (resident executor, hub and store) are probed; other machines are not connected",
+   set(H.M.probed()) == {"hub", PH} and set(g["ok"]) == {"hub", PH}
+   and sorted(c[1] for c in calls if c[0] == "run_on") == sorted(H.M.MACHINES[n]["label"] for n in ("hub", PH)))
+ok("gather: s['jobs'] holds the hub's jobs read from its jobs dir and the resident executor's worker jobs from its probe's JOBS line",
+   set(g["jobs"]) == {"hub", PH} and [(j["id"], j["name"], j["state"]) for j in g["jobs"]["hub"]] == [(hj, f"relay_fetch:{MEN0}", "done")]
+   and g["jobs"][PH] == RES_JOBS, g["jobs"])
+ok("gather: only a resident executor's probe asks for its worker jobs (jobs.py list --json on its jobs dir)",
+   "JOBS|" not in scripts["hub"] and H.EX.of(PH).jobs_cmd(PH, "list", "--json") in scripts[PH]
+   and f"{H.M.machine(PH)['root']}/{H.proto.ROOT['jobs']}" in scripts[PH], scripts)
+RES_LINE[:] = ["JOBS|"]
+_rh, H.runs_here = H.runs_here, lambda n: False
+try:
+    g = H.gather()
+finally:
+    H.runs_here = _rh
+    RES_LINE[:] = ["JOBS|" + json.dumps(RES_JOBS)]
+ok("gather: a JOBS line that does not read -> that executor's jobs None; the hub's jobs where the hub's files are not -> None",
+   g["jobs"] == {"hub": None, PH: None} and g["ok"][PH] is True, g["jobs"])
 ok("gather: job status is collected on the store (site_ops collect), filed under the store's name",
-   [c for c in calls if c[0] == "store_op"] == [("store_op", "collect", ["specs", "wait"])] and g["src"] == {"hub": COLLECTED})
+   {repr(c) for c in calls if c[0] == "store_op"} == {repr(("store_op", "collect", ["specs", "wait"]))} and g["src"] == {"hub": COLLECTED})
 
 
 def broken_store_op(what, data, timeout=600, say=None):
@@ -209,24 +205,22 @@ calls.clear()
 pause(PH)
 g = H.gather()
 P_off = H.check(dict(g, now=NOW))
-ok("gather: a paused machine is not connected (not probed), counts as unreachable, but down is not reported",
+ok("gather: a paused machine is not connected (not probed), counts as unreachable, but down is not reported; its jobs are not listed",
    not [c for c in calls if c[0] == "run_on" and c[1] == H.M.MACHINES[PH]["label"]] and g["ok"][PH] is False
-   and "paused: maintenance" in g["why"][PH] and f"down:{PH}" not in P_off)
+   and "paused: maintenance" in g["why"][PH] and f"down:{PH}" not in P_off and PH not in g["jobs"])
 pause(PH, False)
 calls.clear()
 g = H.gather(remote=False)
-qs_call = next(c[1] for c in calls if c[0] == "sh" and c[1][0] != "git")
-ok("gather(remote=False): only probe local machines with a pueue group (hub), qs asks only it (no other machines); the local store is still collected",
-   [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and qs_call[1:] == ["--json", "hub"]
-   and set(g["pueue"]) == {"hub"} and set(g["taskq"]) == {"hub"} and g["src"] == {"hub": COLLECTED})
-H.M.MACHINES["loc"] = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
+ok("gather(remote=False): only machines whose commands run here are probed (hub); the hub's jobs are read; the local store is still collected",
+   [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and set(g["jobs"]) == {"hub"} and len(g["jobs"]["hub"]) == 1
+   and set(g["taskq"]) == {"hub"} and g["src"] == {"hub": COLLECTED})
+H.M.MACHINES["loc"] = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="resident", root="/tmp/loc_root", workers=[dict(cpus=2)])
 calls.clear()
 g = H.gather(remote=False)
-qs_call = next(c[1] for c in calls if c[0] == "sh" and c[1][0] != "git")
-ok("gather(remote=False): a pueue executor on the hub's machine (ssh=None) is not probed: its agent is reached over the network",
-   [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and qs_call[1:] == ["--json", "hub"] and set(g["pueue"]) == {"hub"})
+ok("gather(remote=False): a resident executor on the hub's machine (ssh=None) is not probed: its agent is reached over the network",
+   "loc" in H.M.probed() and [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and set(g["jobs"]) == {"hub"})
 del H.M.MACHINES["loc"]
-H.sh, H.run_on, H.RM.store_op = saved[:3]
+H.run_on, H.RM.store_op = saved[:2]
 
 # Really run collect on the store: code/current under the store root (~/demo_root in the temp HOME) is a hand-built bundle
 # (fixture.store_bundle) and python3 is the one running the test; the store's data dir is temporary, a task just finished,
@@ -239,17 +233,17 @@ open(os.path.join(_data, _seg), "w").write("job h_1 @ hub, task=k, part 1, env b
 _env, _mdata, _rpy = os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py
 os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py = _home, _data, lambda name: os.path.join(_py, "python3")
 try:
-    H.sh, H.run_on = fake_sh, fake_run_on
+    H.run_on = fake_run_on
     g = H.gather()
 finally:
     os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py = _env, _mdata, _rpy
-    H.sh, H.run_on = saved[:2]
+    H.run_on = saved[0]
 ok("gather really runs collect on the store: a task whose outputs are still on the executor has no progress, its part log on the store is seen",
    g["ok"].get("hub") is not False and MEN0 not in (g["src"].get("hub") or {}).get("tasks", {"x": 1})
    and [x["name"] for x in g["src"]["hub"]["seglogs"]] == [os.path.basename(_seg)])
 if g["ok"].get("hub") is False:
     print(g["why"]["hub"])
-H.taskq.local_status = saved[3]
+H.taskq.local_status = saved[2]
 
 # ---------------- notices and problems: the hub database (monitor/notice.py) ----------------
 import notice as NT  # noqa: E402
@@ -287,13 +281,13 @@ ok("notice set --at --push: kept with its time and push, not reported before the
    and NT.notices(_db, due_only=False)["later"]["push"] is True and "All notices (2)" in _pa.stdout and "later (set " in _pa.stdout
    and ", pushed): do it later" in _pa.stdout and [x["name"] for x in _pd["notices"]] == ["board"])
 tqn("clear", "later")
-saved = H.sh, H.run_on, H.RM.store_op
-H.sh, H.run_on, H.RM.store_op = fake_sh, fake_run_on, fake_store_op
+saved = H.run_on, H.RM.store_op
+H.run_on, H.RM.store_op = fake_run_on, fake_store_op
 g = H.gather(remote=False)
 ok("gather: notices -> s['notices']", g["notices"] == {"board": dict(text="board has new results waiting for confirmation", push=False)})
 tqn("clear", "board")
 ok("gather: gone once cleared", H.gather(remote=False)["notices"] == {})
-H.sh, H.run_on, H.RM.store_op = saved
+H.run_on, H.RM.store_op = saved
 
 _wdb = NT.open_db()
 NT.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 13:00")
@@ -328,10 +322,15 @@ ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpu
 
 s = snap(notices={"board": dict(text="board has new results, confirm before publishing", push=False),
                   "ring": dict(text="look now", push=True)})
-s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2)) + "|2026-10-16 10:01:00 boot: put back 3 4"
+s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2))
+s["probe"]["hub"]["BOOT"] = ts(NOW - timedelta(hours=3))
 P = H.check(s)
-ok("rebooted -> reported (with the tasks put back)", [p["msg"] for k, p in P.items() if k.startswith("boot:")] == ["pueue rebooted at 10-16 10:00: boot: put back 3 4"])
-s["probe"][PH]["BOOT"] = "2026-10-01 08:00:00|"
+ok("rebooted -> an event per machine with its boot time; a resident executor's says its workers start again when there is work",
+   sorted((k, p["msg"], p["kind"]) for k, p in P.items() if k.startswith("boot:")) == [
+       (f"boot:hub:{ts(NOW - timedelta(hours=3))}", "hub rebooted at 10-16 09:00", "event"),
+       (f"boot:{PH}:{ts(NOW - timedelta(hours=2))}", "res rebooted at 10-16 10:00; its workers start again when there is work for them", "event")]
+   and P[f"boot:{PH}:{ts(NOW - timedelta(hours=2))}"]["data"] == dict(time=ts(NOW - timedelta(hours=2))))
+s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = "2026-10-01 08:00:00"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])
 ok("active notices -> one notice:<name> each, with the notice text",
    P.get("notice:board", {}).get("msg") == "board has new results, confirm before publishing" and P["notice:board"]["data"] == dict(name="board")
@@ -339,12 +338,11 @@ ok("active notices -> one notice:<name> each, with the notice text",
 
 
 # ---------------- fifth machine: only add an entry to the table (missing fields use defaults) ----------------
-H.M.MACHINES["fake"] = dict(label="fake", hostname=r"fake-host", ssh="fake", scheduler="pueue", root="~/q", conda=("~/c", "e"),
+H.M.MACHINES["fake"] = dict(label="fake", hostname=r"fake-host", ssh="fake", scheduler="resident", root="~/q", conda=("~/c", "e"),
                             workers=[dict(gpu="0")], disk=("/data", 50, 10))
-s = snap(pueue={PH: {"groups": {}, "tasks": []}, "fake": {"groups": {}, "tasks": []}},
-         src={"hub": {"tasks": {}}, "fake": {"tasks": {}}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(minutes=5))}}})
+s = snap(src={"hub": {"tasks": {}}, "fake": {"tasks": {}}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(minutes=5))}}})
 s["ok"]["fake"] = True
-s["probe"]["fake"] = {"DISK": str(int(5e9)), "BOOT": "2026-10-01 08:00:00|"}
+s["probe"]["fake"] = {"DISK": str(int(5e9)), "BOOT": "2026-10-01 08:00:00"}
 P = H.check(s)
 ok("fifth machine: disk checked per table fields; no gpu_log means no GPU records checked", P["disk:fake"]["level"] == "urgent" and "gpulog:fake" not in P)
 s["ok"]["fake"] = False
@@ -363,8 +361,8 @@ def run(P, now):
     return list(sent)
 
 
-A = {f"disk:{PH}": dict(msg="pueue disk", level="normal", kind="state", after=0, data=dict(path="/data", free_gb=12.0))}
-U = {f"pueued:{PH}": dict(msg="not responding", level="urgent", kind="state", after=0)}
+A = {f"disk:{PH}": dict(msg="res disk", level="normal", kind="state", after=0, data=dict(path="/data", free_gb=12.0))}
+U = {"db:hub": dict(msg="cannot write the hub database", level="urgent", kind="state", after=0)}
 day1 = datetime(2026, 10, 16, 12, 0)
 out = run(A, day1)
 ok("a new daytime problem: one push in plain words", len(out) == 1 and out[0][0] == f"{H.NAME}: needs attention" and "disk fills" in out[0][1])
@@ -372,9 +370,9 @@ ok("the same problem is not pushed twice", run(A, day1 + timedelta(minutes=30)) 
 ok("no push after recovery", run({}, day1 + timedelta(hours=1)) == [])
 ok("a normal problem at night is not pushed", run(A, datetime(2026, 10, 16, 23, 0)) == [])
 out = run({**A, **U}, datetime(2026, 10, 17, 1, 0))
-ok("an urgent problem at night is pushed at once", len(out) == 1 and out[0][0] == f"{H.NAME}: urgent" and "not responding" in out[0][1])
+ok("an urgent problem at night is pushed at once", len(out) == 1 and out[0][0] == f"{H.NAME}: urgent" and "cannot write" in out[0][1])
 out = run({**A, **U}, datetime(2026, 10, 17, 8, 5))
-ok("the first morning check pushes what was held at night", len(out) == 1 and "disk fills" in out[0][1] and "not responding" not in out[0][1])
+ok("the first morning check pushes what was held at night", len(out) == 1 and "disk fills" in out[0][1] and "cannot write" not in out[0][1])
 ok("no push after it was pushed", run(A, datetime(2026, 10, 17, 8, 35)) == [])
 D = {"down:site-slurm": dict(msg="Slurm unreachable", level="normal", kind="state", after=60)}
 ok("a problem that must last a while is not pushed when it first appears", run({**A, **D}, datetime(2026, 10, 17, 9, 0)) == [])
@@ -399,7 +397,7 @@ out2 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(mi
 out3 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(hours=1))
 ok("a pushed problem that gets worse (disk normal -> urgent) is pushed again, once", len(out1) == 1 and len(out2) == 1
    and out2[0][0] == f"{H.NAME}: urgent" and out3 == [])
-EV = {"pueue:site-res:9:x": dict(msg="task failed", level="normal", kind="event", after=0)}
+EV = {f"boot:{PH}:2026-10-19 13:00:00": dict(msg="res rebooted", level="normal", kind="event", after=0)}
 ok("an event (happened once) that comes back after going away is pushed again", len(run(EV, d4 + timedelta(hours=2))) == 1
    and run({}, d4 + timedelta(hours=2, minutes=30)) == [] and len(run(EV, d4 + timedelta(hours=3))) == 1)
 ROOM = {f"tqroom:k{i}": dict(msg=f"k{i}: no room", level="normal", kind="state", after=0, data=dict(key=f"k{i}", places=["b", "a"]))
@@ -542,16 +540,12 @@ ok("plain: task key -> experiment name + short name (e.g. f0)", PL.key_name(_k) 
 ok("plain: a per-task step label -> (experiment name, step, short name); an experiment-level one -> short name None",
    PL.label(f"eval:{EX.label(_e, _t)}") == (_n, PL.step_name("eval"), EX.short(_t)) and PL.label(f"eval:{_e['id']}") == (_n, PL.step_name("eval"), None))
 ok("plain: an unrecognized label -> Other", PL.label("eval:nope_f1") == ("Other", "eval:nope_f1", None))
-ok("plain: a push phrase carries the short name", PL.task(f"infer:{EX.label(_e, _t)}") == f"{_n} {EX.short(_t)} {PL.step_name('infer')}")
 
 # plain wording from structured data: the push text of each problem kind
 _ki = "infer/" + _k
-_inf = task(1, "gpu0", "Failed (1)", "bash x", f"infer:{EX.label(_e, _t)}", end=NOW - timedelta(hours=1))
-s = snap(pueue={PH: {"groups": {}, "tasks": [_inf, task(2, "cpu", "Failed (1)", "bash y", "", end=NOW - timedelta(hours=1))]}},
-         src={"hub": {"tasks": {}, "stuck": ["a/b/0", "c/d/1"]}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(hours=2))}}},
+s = snap(src={"hub": {"tasks": {}, "stuck": ["a/b/0", "c/d/1"]}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(hours=2))}}},
          notices={"board": dict(text="board has new results, confirm before publishing (3 files).", push=False)})
 s["probe"][PH]["DISK"] = str(int(10e9))
-s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2)) + "|2026-10-16 10:01:00 boot: put back 3 4"
 P = H.check(s)
 _rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed (oom) after 3 automatic retries...", data=dict(state="failed", progress=True, failures=1,
                                                                                                  why="CUDA out of memory", cls="oom", retries=3)),
@@ -561,14 +555,11 @@ _rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed (oom) after 3 automatic ret
        f"site:{PH}:orphan:{MEN0}": dict(msg="...not claimed there...", data=dict(unknown=False)),
        f"tqblocked:{_ki}": dict(msg="...all skipped...", data=dict(key=_ki))}  # reported by relay
 P.update({k: H.from_step(v) for k, v in _rl.items()})
-_f, _l1, _pe = PL.key_name(MEN0), H.M.machine(PH)["label"], sorted(k for k in P if k.startswith(f"pueue:{PH}:"))
+_f, _l1 = PL.key_name(MEN0), H.M.machine(PH)["label"]
 _lh = H.M.machine("hub")["label"]
 want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue",
-        _pe[0]: f"{_l1} {PL.task(f'infer:{EX.label(_e, _t)}')} failed and stopped",
-        _pe[1]: f"{_l1} one-off task #2 failed and stopped",
         f"tqblocked:{_ki}": f"{PL.key_name(_ki)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own",
         f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and archiving fail",
-        f"boot:{PH}:" + ts(NOW - timedelta(hours=2)): f"{_l1} rebooted at 10-16 10:00; interrupted tasks were put back in the queue, check that they resumed",
         "notice:board": "board has new results, confirm before publishing (3 files).",
         f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} (CUDA out of memory) after 3 automatic retries; fix the cause, then retry or move it",
         f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
@@ -596,12 +587,10 @@ ok("plain: step names come from core STEPS, else the table step's label, else th
 ok("plain: core QUIET plus table steps with quiet are not listed (-> None)",
    PL.QUIET == ["train", "archive"] and PL.quiet("infer") and not PL.quiet("eval") and PL.label(f"infer:{_e['id']}") is None)
 ok("plain: a final experiment-table step (no second half) -> All experiments; other no-second-half labels -> Other",
-   PL.label("compare_all") == ("All experiments", PL.step_name("compare_all"), None) and PL.label("nope") == ("Other", "nope", None)
-   and PL.task("compare_all") == f"{PL.step_name('compare_all')} (all experiments)")
+   PL.label("compare_all") == ("All experiments", PL.step_name("compare_all"), None) and PL.label("nope") == ("Other", "nope", None))
 ok("plain: analysis titles come from plugin PLAN_TITLES: <id> or <id>_... only",
    PL.label("sens:X1") == ("Analysis", f"X1 {PL.plan_items()['X1']}", None) and PL.label("sens:X12_b") == ("Analysis", f"X12 {PL.plan_items()['X12']}", None)
-   and PL.label("sens:X1b") == ("Other", "sens:X1b", None) and PL.label("sens:X3_a") == ("Other", "sens:X3_a", None)
-   and PL.task("sens:X1_a") == f"Analysis X1 {PL.plan_items()['X1']}")
+   and PL.label("sens:X1b") == ("Other", "sens:X1b", None) and PL.label("sens:X3_a") == ("Other", "sens:X3_a", None))
 _t0, _as = EX.experiment("t0"), EX.experiment("arch_s")
 ok("plain: experiment names omit the most common model, other models are kept", PL.usual_model() == "base"
    and PL.exp_name(_t0) == f"{_t0['exp']} {_t0['label']}" and PL.exp_name(_as) == f"{_as['exp']} {_as['label']} s")
@@ -677,76 +666,6 @@ rc5, p5 = _health(os.environ["TASKQ_PLUGINS"], 12, config=_bcfg)
 ok(f"machines.py with a syntax error: health still starts, exits non-zero and pushes why (to the default channel file) ({p5} {_health.err[-600:]})",
    rc5 != 0 and len(p5) == 1 and "machines.py" in p5[0] and "SyntaxError" in p5[0] and "/t0?" in p5[0])
 
-# ---------------- pueued gone: automatic recovery ----------------
-LOC = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
-H.M.MACHINES["loc"] = LOC  # a pueue executor on the hub's machine (ssh=None, through its agent)
-_seen_s = snap(pueue={"loc": {"groups": {"cpu": "Running", H.proto.IO_GROUP: "Paused", "wait": "Running"}, "tasks": []},
-                      PH: {"error": "Error: connection refused"}})
-_sp = os.path.join(H.HDIR, H.proto.PUEUE_SEEN)
-if os.path.exists(_sp):
-    os.remove(_sp)
-H.C.write_json(_sp, {PH: dict(t=111, running=["gpu1"])})
-_seen = H.pueue_seen(_seen_s, dry=True)
-ok("pueue_seen: records time and running groups of machines where pueued answered; a silent machine keeps its last record; dry does not write",
-   _seen["loc"] == dict(t=int(NOW.timestamp()), running=["cpu", "wait"]) and _seen[PH]["t"] == 111
-   and json.load(open(_sp)) == {PH: dict(t=111, running=["gpu1"])})
-H.pueue_seen(_seen_s)
-ok("pueue_seen: writes when not dry", json.load(open(_sp))["loc"]["running"] == ["cpu", "wait"])
-_ran, _qs = [], {"out": ""}
-_ro, _sh = H.run_on, H.sh
-H.run_on = lambda name, script, timeout=120: (_ran.append((H.M.MACHINES[name]["ssh"], script)), (0, "2026-11-06 08:17:00 pueued restarted: put back 3 4\n"))[1]
-H.sh = lambda cmd, inp=None, timeout=120: (0, _qs["out"])
-_ev_added = []
-import events as _EV  # noqa: E402
-_EV_add = _EV.add
-_EV.add = lambda source, msg, db=None, **kw: _ev_added.append((source, msg, kw))
-BOOT_SH = "/" + cfg.bundle_rel("queue", "on_boot.sh")
-try:
-    _down = snap(pueue={"loc": {"error": "Error: no socket"}, PH: {"error": "Error: no socket"}}, ok={PH: True, "loc": True})
-    auto("revive", False)
-    ok("revive: switch off does nothing", H.revive(_down, {}) == ([], {}) and not _ran)
-    auto("revive", True)
-    _qs["out"] = json.dumps({"loc": {"groups": {}, "tasks": []}, PH: {"groups": {}, "tasks": []}})
-    ev, still = H.revive(_down, {"loc": dict(t=1000, running=["cpu", "wait"]), PH: dict(t=2000, running=[])})
-    loc_cmd = next(sc for sh_, sc in _ran if sh_ is None)
-    ph_cmd = next(sc for sh_, sc in _ran if sh_ == "fake-res-host")
-    ok("revive: a local machine (ssh=None) also runs on_boot.sh from its root's code/current with --since <last seen - 60> --resume <groups open then>",
-       loc_cmd == f"TASKQ_MACHINE=loc bash /tmp/loc_root/code/current{BOOT_SH} --since 940 --resume cpu,wait" and H.M.code("loc") == "/tmp/loc_root/code/current")
-    ok("revive: other machines run on_boot.sh from their bundle (no --resume without open groups; --gpu-log when gpu_log is set)",
-       ph_cmd == f"TASKQ_MACHINE={PH} bash {H.M.code(PH)}{BOOT_SH} --since 1940 --gpu-log")
-    ok("revive: recovered -> log an event (health/revive), no reason left", len(ev) == 2 and all("recovered automatically" in e and "put back 3 4" in e for e in ev)
-       and still == {} and {x[2].get("site") for x in _ev_added} == {"loc", PH} and _ev_added[0][2]["kind"] == "revive")
-    _ran.clear()
-    ev, still = H.revive(_down, {}, dry=True)
-    ok("revive: dry only says what it would do, runs nothing", not _ran and len(ev) == 2 and all("will be recovered automatically" in e for e in ev))
-    _one = snap(pueue={"loc": {"error": "x"}, PH: {"groups": {}, "tasks": []}}, ok={PH: True, "loc": True})
-    ev, still = H.revive(_one, {})
-    ok("revive: no previous record -> only start it (--since now, no --resume); machines where pueued answers are left alone",
-       len(_ran) == 1 and _ran[0][0] is None and f"--since {int(NOW.timestamp())}" in _ran[0][1] and "--resume" not in _ran[0][1])
-    _qs["out"] = json.dumps({"loc": {"error": "still down"}})
-    _ran.clear()
-    ev, still = H.revive(_one, {})
-    ok("revive: still not responding after recovery -> return the reason (pueued reported as usual)", ev == [] and "automatic recovery failed" in still.get("loc", ""))
-    _ran.clear()
-    H.revive(dict(_down, ok={"loc": True, PH: False}), {})
-    ok("revive: unreachable machines are left alone", [x[0] for x in _ran] == [None])
-    _ran.clear()
-    pause(PH)
-    H.revive(_down, {})
-    ok("revive: paused machines are left alone", [x[0] for x in _ran] == [None])
-    _ran.clear()
-    pause(PH, False)
-    _hd = snap(pueue={"hub": {"error": "Error: no socket"}}, ok={"hub": True})
-    H.revive(_hd, {})
-    _hp = H.check(_hd).get("pueued:hub") or {}
-    ok("revive: the hub's own pueued is left to taskq hub run, only reported (after a few minutes: hub run starts it within one)",
-       "hub" in H.M.pueue_hosts() and not _ran and "taskq hub run starts it again" in _hp.get("msg", "") and _hp.get("after") == 5)
-finally:
-    H.run_on, H.sh, _EV.add = _ro, _sh, _EV_add
-    auto("revive", True)
-    pause(PH, False)
-    del H.M.MACHINES["loc"]
-
 # the hub's file server: only probed (taskq hub run keeps it running), never started by the pass
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync"))
 import tunnel as _TU  # noqa: E402
@@ -784,12 +703,13 @@ import agent_box as _ab  # noqa: E402
 _fab.start, _fab.ages, _fab.no_bootstrap = _fab_start, lambda: dict(_fab_state["ages"]), _ab.no_bootstrap
 sys.modules["agent_box"] = _fab
 _fake_ssh = os.path.join(fixture.tmpdir(), "ssh")
+import events as _EV  # noqa: E402
+_EV_add, _ev_added = _EV.add, []
 with open(_fake_ssh, "w") as f:
     f.write('#!/bin/bash\n[[ $1 == -O && -f "$0.up" ]]\n')
 os.chmod(_fake_ssh, 0o755)
 _env_ssh = os.environ.get("TASKQ_REAL_SSH")
 os.environ["TASKQ_REAL_SSH"] = _fake_ssh
-_ev_added.clear()
 _EV.add = lambda source, msg, db=None, **kw: _ev_added.append((source, msg, kw))
 try:
     _sa = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
