@@ -105,7 +105,7 @@ force; `proto.SWITCHES` lists the kinds:
 | `hold` (`taskq hold`) | step pattern | matching step instances (wildcards over instance names, e.g. `infer/*`) are not queued (`advance` skips them) |
 | `gpu_pad` (`taskq pad off`) | executor | `off`: that machine's Slurm jobs start no GPU pad, and a running pad releases its memory and exits |
 
-Executors get their part in each pass (`relay.push_switches`, and at once after `taskq drain` or `taskq pad off`, set or cleared): `R/state/overrides.json`
+Executors get their part in each pass (`relay.push_switches`; `taskq drain` and `taskq pad off` wake the hub, so the pass they start brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, and under `gpu_pad` the GPU pad switch, each
 with its value, end time and reason); a write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time
 travels with the entry, so a drain or a GPU pad switch ends on time even while the hub cannot reach the machine.

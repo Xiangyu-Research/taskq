@@ -260,16 +260,6 @@ def show(rs, now=None):
     return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}" for r in rs]
 
 
-def push_now(name):
-    """After a drain or GPU pad change: bring that machine's copy up to date now, as the next pass would → lines."""
-    try:
-        import relay
-        msgs, stuck = relay.push_switches(name, None, False, now=True)
-        return msgs + list(stuck.values())
-    except Exception as e:  # noqa: BLE001
-        return [f"could not reach {name} now ({type(e).__name__}: {e}); the next pass does it"]
-
-
 CMDS = dict(drain="drain", pause="pause", hold="hold", queue="queue", off="gpu_pad")
 TARGET = dict(drain="machine[/worker]", pause="machine", hold="step pattern (fnmatch)", gpu_pad="executor")
 
@@ -318,13 +308,13 @@ def main(argv):
             r = drop(name, target)
             print(f"{VERB[name]} {target} cleared".replace("  ", " ") if r else f"{VERB[name]} {target}: not set".replace("  ", " "))
             if r and name in ("drain", "gpu_pad"):
-                print("\n".join(push_now(target.partition("/")[0])))
+                print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
             return 0 if r else 1
         value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[name][1][0]
         r = put(name, target, value, end_time(a), a.why)
         print(show([r])[0])
         if name in ("drain", "gpu_pad"):
-            print("\n".join(push_now(target.partition("/")[0])))
+            print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
         return 0
     except (ValueError, OSError) as e:
         print(f"{p.prog}: {e}", file=sys.stderr)

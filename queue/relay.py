@@ -1000,7 +1000,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     and gpu_pad.py), and stop the resident workers a drain "on" covers that still run (SIGTERM: they release their tasks and
     exit 0; a Slurm worker stops on reading the file). Writes only what differs from what was last written there (meta
     switches_pushed:<machine>). rs: this pass's remote state (its worker jobs), or None
-    (now=True: taskq drain right after the change; a machine not reachable now, relay_remote.unreachable, is left to the next pass).
+    (now=True: right after this pass drained it; a machine not reachable now, relay_remote.unreachable, is left to the next pass).
     → (lines, {problem id: alert}); dry: the lines only."""
     m = RM.conf(name)
     L = m["label"]

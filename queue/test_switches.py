@@ -6,7 +6,7 @@
   3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.resident_plan skips a drained worker,
      relay.push_switches writes the executor's copy once, stops running hard-drained resident workers, puts the GPU pad switch
      into the same copy; consumers/drain.py and gpu_pad.py read that copy (admit, tick, expiry);
-  4. the command line: drain / pause / hold / queue / pad off, each with --clear, and switches.
+  4. the command line: drain / pause / hold / queue / pad off, each with --clear (no executor contacted: the next pass pushes), and switches.
     python3 queue/test_switches.py"""
 import io
 import json
@@ -220,12 +220,13 @@ ok("gpu_pad: unreadable copy → on", G.pad_off(ov) is None)
 os.environ.pop("TASKQ_ROOT")
 SW.drop("drain", "site-res/gpu0")
 
-# 4. command line (the immediate push replaced: no ssh in tests)
+# 4. command line (an executor is never contacted: the hub's next pass pushes the change)
 pushed = []
 relay.push_switches = lambda name, rs, dry, now=False, run=None: (pushed.append(name) or [f"pushed {name}"], {})
 rc, out = cli("drain", "site-res/gpu1", "--for", "2h", "--why", "card swap")
 r = SW.get("drain", "site-res/gpu1")
-ok("drain: set with an end about 2h away, pushed now", rc == 0 and r and abs(r["until"] - time.time() - 7200) < 60 and pushed == ["site-res"], out)
+ok("drain: set with an end about 2h away, left to the next pass", rc == 0 and r and abs(r["until"] - time.time() - 7200) < 60 and not pushed
+   and "the hub pushes this to site-res at its next pass" in out, out)
 rc, out = cli("switches", "--json")
 j = json.loads(out.split(proto.JSON_MARK, 1)[1])
 ok("switches --json: the switch, with the fields", rc == 0 and [x["target"] for x in j["switches"]] == ["site-res/gpu1"]
@@ -233,7 +234,8 @@ ok("switches --json: the switch, with the fields", rc == 0 and [x["target"] for 
 rc, out = cli("switches")
 ok("switches: one line per switch, with its reason", rc == 0 and "site-res/gpu1" in out and "card swap" in out, out)
 rc, out = cli("drain", "site-res/gpu1", "--clear")
-ok("drain --clear: removed and pushed", rc == 0 and SW.get("drain", "site-res/gpu1") is None and pushed == ["site-res"] * 2, out)
+ok("drain --clear: removed, left to the next pass", rc == 0 and SW.get("drain", "site-res/gpu1") is None and not pushed
+   and "the hub pushes this to site-res at its next pass" in out, out)
 rc, out = cli("drain", "site-res/gpu1", "--clear")
 ok("drain --clear what is not drained: exit 1", rc == 1, out)
 try:
@@ -262,13 +264,13 @@ rc, out = cli("hold", "lprob/*", "--for", "30m", "--why", "checking")
 ok("hold: listed for advance", rc == 0 and SW.holds() == ["lprob/*"], out)
 rc, out = cli("hold", "lprob/*", "--clear")
 ok("hold --clear", rc == 0 and SW.holds() == [], out)
-pushed.clear()
 rc, out = cli("off", "site-slurm", "--why", "cluster quiet")
-ok("pad off: set and pushed now", rc == 0 and SW.get("gpu_pad", "site-slurm") and pushed == ["site-slurm"], out)
+ok("pad off: set, left to the next pass", rc == 0 and SW.get("gpu_pad", "site-slurm") and not pushed
+   and "the hub pushes this to site-slurm at its next pass" in out, out)
 rc, out = cli("off", "hub")
 ok("pad off on a machine that is not an executor: exit 2", rc == 2 and "not an executor" in out, out)
 rc, out = cli("off", "site-slurm", "--clear")
-ok("pad off --clear: removed and pushed", rc == 0 and not SW.get("gpu_pad", "site-slurm") and pushed == ["site-slurm"] * 2, out)
+ok("pad off --clear: removed, left to the next pass", rc == 0 and not SW.get("gpu_pad", "site-slurm") and not pushed, out)
 ok("every change wrote one event", all(x["msg"] for x in evs()) and len([x for x in evs() if x["kind"] == "set"]) >= 10)
 
 print(f"\n{'all passed' if not fails else f'{fails} failed'}")
