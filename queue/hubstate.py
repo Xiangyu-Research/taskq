@@ -2,7 +2,6 @@
 
     sites      what relay last read from each executor (relay.write_status, one row per executor); taskq status, taskq
                status --all --json, bundle pruning and refill read it
-    records    the core's own pueue tasks (common.update_records: refill.add writes, health syncs with pueue)
     relay      relay's placement records per executor and task, input link sets and the rest of relay's bookkeeping
                (relay_store.update_state; relay and relay_transfer change it through there)
 
@@ -21,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 
-TABLES = ("site", "record", "placed", "linkset", "relay")  # db.SCHEMA 4
+TABLES = ("site", "placed", "linkset", "relay")  # db.SCHEMA 4
 _TX = threading.local()  # the connection of the update_relay running in this thread (put_links writes through it)
 _DUE = []
 
@@ -140,34 +139,6 @@ def placement():
         return {}
     try:
         return D.get_meta(db, "placement") or {}
-    finally:
-        db.close()
-
-
-# ---------------- records ----------------
-def _records(db):
-    return [json.loads(b) for (b,) in db.execute("SELECT body FROM record ORDER BY seq")]
-
-
-def records():
-    db = _read()
-    if db is None:
-        return []
-    try:
-        return _records(db)
-    finally:
-        db.close()
-
-
-def update_records(fn):
-    """fn(records) -> new list, read-modify-write in one transaction -> the new list."""
-    db = _write()
-    try:
-        with D.tx(db):
-            recs = fn(_records(db))
-            db.execute("DELETE FROM record")
-            db.executemany("INSERT INTO record(seq, body) VALUES(?, ?)", [(i, _dump(r)) for i, r in enumerate(recs)])
-        return recs
     finally:
         db.close()
 

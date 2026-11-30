@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One task's history: each training part (run_task.sh's part logs), event log rows about it, and hub task records.
+"""One task's history: each training part (run_task.sh's part logs), event log rows about it, and its hub jobs.
 
     taskq show <key> --log [--data DIR] [--json]
     taskq log <key> --data DIR [--json]     the same for one data dir (a fixed form scripts read)
@@ -12,7 +12,8 @@ to read.
 Data dir: --data, else cfg.data_dir(). On the hub, parts trained on executors appear only after the fetch (the fetch brings
 this task's part logs); for parts still on an executor see taskq status --all --json's parts, or taskq log <key> --data
 <root>/data there.
-The event log (hub database) and task records (hubstate.records) exist only on the hub; elsewhere they are empty.
+The event log (hub database) and the hub's jobs (stage, fetch, archive; queue/jobs.py) exist only on the hub; elsewhere they
+are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
 """
 import argparse
@@ -134,17 +135,15 @@ def events(key):
         db.close()
 
 
-def records(key):
-    try:
-        import common
-        return [r for r in common.load_records() if r.get("key") == key]
-    except Exception:  # noqa: BLE001
-        return []
+def hub_jobs(key):
+    """The hub's jobs for this key (queue/jobs.py dicts), oldest first."""
+    import jobs
+    return [j for j in jobs.jobs(cfg.state(proto.JOBS)) if j.get("key") == key]
 
 
 def collect(key, data, now=None):
     return dict(version=proto.VERSION, key=key, data=data, attempts=attempts(key, data, now) if data else [],
-                events=events(key), records=records(key))
+                events=events(key), jobs=hub_jobs(key))
 
 
 def show(r):
@@ -162,12 +161,12 @@ def show(r):
         print(f"\n{len(r['events'])} event log rows about it:")
         for e in r["events"]:
             print(f"  {e['time'] or '':19}  {e['log']:8} {e['text']}")
-    if r["records"]:
-        print(f"\n{len(r['records'])} hub task records:")
-        for x in r["records"]:
-            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(x["added"])) if isinstance(x.get("added"), (int, float)) else ""
-            rest = {k: v for k, v in x.items() if k not in ("key", "added", "machine", "step", "label")}
-            print(f"  {when}  {x.get('machine')}  {x.get('step')}  {x.get('label')}  {json.dumps(rest, ensure_ascii=False)}")
+    if r["jobs"]:
+        print(f"\n{len(r['jobs'])} hub jobs (output: taskq jobs log <id>):")
+        for j in r["jobs"]:
+            rc = "" if j["rc"] in (None, 0) else f" {j['rc']}"
+            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(j['started']))}  job {j['id']}  {j['state']}{rc}  {j['name']}"
+                  + (f"  ({j['label']})" if j.get("label") else ""))
 
 
 def run(key, data=None, as_json=False, prog="taskq log"):
@@ -184,7 +183,7 @@ def run(key, data=None, as_json=False, prog="taskq log"):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="One task's training parts, event log rows about it, and hub task records, for one data dir "
+    ap = argparse.ArgumentParser(description="One task's training parts, event log rows about it, and its hub jobs, for one data dir "
                                  "(taskq show <key> --log: the same, by default for this machine's data dir)")
     ap.add_argument("key")
     ap.add_argument("--data", required=True, help="data dir")

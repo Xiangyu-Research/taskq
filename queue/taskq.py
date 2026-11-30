@@ -784,7 +784,8 @@ def cmd_forget(a):
 
 def cmd_retry(a):
     """Let failed or skipped tasks run again: remove their skip lines (--worker: only that executor's) and failure record here, and
-    on the hub also clear the failure record in the queue of the executor each one is assigned to (relay_remote.push_forget)."""
+    on the hub also remove the key's failed hub jobs (stage, fetch, archive: the next pass starts them again) and clear the failure
+    record in the queue of the executor each one is assigned to (relay_remote.push_forget)."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
     tasks = read_tasks()
@@ -809,9 +810,14 @@ def cmd_retry(a):
     if here() != queue_host():
         return 0
     import events
+    import jobs
     import relay_remote as RM
     for k in keys:
         events.add("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k, site=a.worker)
+    d = cfg.state(proto.JOBS)
+    for j in jobs.jobs(d):
+        if j.get("key") in keys and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"]):
+            print(f"{j['key']}: removed failed hub job {j['id']} ({j['name']}); the next pass starts it again")
     for s, ks in sorted(sites.items()):
         if cfg.mtab().is_exec(s):
             for ln in RM.push_forget(s, ks):
@@ -820,8 +826,8 @@ def cmd_retry(a):
 
 
 def _retry_workers(targets):
-    """taskq retry worker <machine>/<worker>: its failed pueue worker is started again at the next pass, with the automatic
-    restarts counted from now."""
+    """taskq retry worker <machine>/<worker>: its failed worker is started again at the next pass that has work for it, with the
+    automatic restarts counted from now."""
     if off_hub("retry"):
         return 2
     if not targets:

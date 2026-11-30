@@ -148,9 +148,6 @@ def hub4(ctx, say, dry):
                 elif isinstance(b.get("params"), dict) and params4(b["params"]) != b["params"] and not dry:
                     db.execute("UPDATE placed SET body=? WHERE site=? AND key=?",
                                (json.dumps(dict(b, params=params4(b["params"])), ensure_ascii=False), site, key))
-            for seq, body in db.execute("SELECT seq, body FROM record").fetchall():
-                if str(json.loads(body).get("key") or "").startswith(smoke):
-                    drop("record", "seq", seq)
             for table in ("progress", "stored"):
                 for (key,) in db.execute(f"SELECT DISTINCT key FROM {table}").fetchall():
                     if key.startswith(smoke):
@@ -190,7 +187,7 @@ def hub4(ctx, say, dry):
         for d in {os.path.dirname(f) for f in files if os.path.dirname(f)}:
             with contextlib.suppress(OSError):
                 os.rmdir(os.path.join(home, d))
-    say(f"hub queue: {n['smoke']} smoke task(s) removed with their claims, marks, placement records and job records; params of "
+    say(f"hub queue: {n['smoke']} smoke task(s) removed with their claims, marks and placement records; params of "
         f"{n['params']} task(s) rewritten (relay -> verify, machines -> place)")
     say(f"hub queue: {n['skips']} skip line(s) '{OLD_SKIP_FAILED}...' and {n['failures']} failure line(s) removed (failures are "
         f"recorded once per task now); {n['intents']} now/after intent(s), {n['now_stops']} stop(s) made by taskq now removed")
@@ -450,8 +447,8 @@ def main(argv):
         if db_v is not None and db_v > D.VERSION:
             problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
             say(problems[-1])
-        elif db_v and db_v not in (D.UPGRADE[0], D.VERSION):
-            problems.append(f"hub database {dbp}: schema {db_v}, this taskq brings only schema {D.UPGRADE[0]} to {D.VERSION} "
+        elif db_v and db_v < D.UPGRADE[0]:
+            problems.append(f"hub database {dbp}: schema {db_v}, this taskq brings schema {D.UPGRADE[0]} and newer to {D.VERSION} "
                             "(run self migrate of an older taskq first)")
             say(problems[-1])
         else:

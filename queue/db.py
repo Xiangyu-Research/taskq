@@ -1,5 +1,5 @@
 """Hub database (proto.DB under the state dir): event log, health problems, notices, progress snapshots, results on the
-store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, task records, relay's placement records).
+store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, relay's placement records).
 
 Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
 """
@@ -30,7 +30,6 @@ CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress R
 CREATE INDEX progress_t ON progress(t);
 CREATE TABLE stored(key TEXT PRIMARY KEY, t REAL NOT NULL);
 CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE record(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
 CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
 CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -46,11 +45,12 @@ CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args T
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 8
+VERSION = 9
 UPGRADE = (7, """
 DROP TABLE IF EXISTS smoke;
 DROP TABLE IF EXISTS ack;
-""")
+DROP TABLE IF EXISTS record;
+""")  # the oldest schema migrate brings to VERSION, and how: statements that hold from any schema between the two
 
 
 def path():
@@ -144,17 +144,17 @@ def connect(create=False, ro=False, p=None):
 
 
 def migrate(db, v):
-    """Fresh database -> SCHEMA; schema UPGRADE[0] -> UPGRADE[1]; any other older schema -> RuntimeError (nothing changed)."""
+    """Fresh database -> SCHEMA; schema UPGRADE[0] or newer -> UPGRADE[1]; an older schema -> RuntimeError (nothing changed)."""
     with tx(db):
         cur = db.execute("PRAGMA user_version").fetchone()[0]
         if cur == VERSION:
             return
         if cur == 0 and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
             script = SCHEMA
-        elif cur == UPGRADE[0]:
+        elif cur >= UPGRADE[0]:
             script = UPGRADE[1]
         else:
-            raise RuntimeError(f"hub database at schema {cur}: this taskq brings only schema {UPGRADE[0]} to {VERSION} "
+            raise RuntimeError(f"hub database at schema {cur}: this taskq brings schema {UPGRADE[0]} and newer to {VERSION} "
                                "(run taskq self migrate of an older taskq first)")
         for stmt in script.split(";"):
             if stmt.strip():

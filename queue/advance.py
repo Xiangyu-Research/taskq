@@ -41,14 +41,8 @@ def done_items(inst):
 
 
 def fetching(s):
-    """Keys of tasks whose results are being fetched into the store (relay_fetch running in the hub pueue): not done until fetched."""
-    hub = M.hub()
-    out = set()
-    for t in (s.get("pueue", {}).get(hub) or {}).get("tasks") or []:
-        r = C.identify(hub, t, s.get("records") or [])
-        if r and r["step"] == "relay_fetch" and t["status"] in proto.PUEUE_LIVE:
-            out.add(r["key"])
-    return out
+    """Keys of tasks whose results are being fetched into the store (a relay_fetch hub job running): not done until fetched."""
+    return {j["key"] for j in (s.get("jobs") or {}).get(M.hub()) or [] if j.get("step") == "relay_fetch" and j["state"] == "running"}
 
 
 def done_files(i):

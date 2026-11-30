@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The only entry point for sending tasks: each scheduling pass on the hub (monitor/health.py) calls update_code
-first (the store's bundle) and run_all later, which hands off to queue/relay.py to handle the executors in the machine table (pueue and Slurm executors; details go to
+first (the store's bundle) and run_all later, which hands off to queue/relay.py to handle the executors in the machine table (resident and Slurm executors; details go to
 the event log, source relay). It also checks tasks in the hub queue assigned to a name that is not
 an executor (left over after a machine was renamed or removed) and reports feed:nobody. taskq plan shows what a pass would send now (health.py -n).
 """
