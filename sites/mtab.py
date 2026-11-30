@@ -147,7 +147,7 @@ def via(name):
 # ---------------- workers ----------------
 
 def workers(name, kind=None):
-    """This machine's workers (ordered): [dict(name, id, kind, group, gpu, cpus, slots, hours, idle, wait)], as its executor
+    """This machine's workers (ordered): [dict(name, id, kind, group, gpu, cpus, slots, idle, wait)], as its executor
     type gives them (sites/executors.py; pueue: one per workers entry with a pueue group of the same name; slurm: one per
     jobs entry); not an executor → []."""
     import executors as X
@@ -191,47 +191,6 @@ def groups(name):
         out[proto.IO_GROUP] = (0, None, {})
     out.update(m["manual_groups"] or {})
     return out
-
-
-def tz_of(name):
-    """This machine's time zone from the machine table (tz), or None for the local one."""
-    t = machine(name).get("tz")
-    if not t:
-        return None
-    from zoneinfo import ZoneInfo
-    return ZoneInfo(t)
-
-
-def now_at(name, t=None):
-    """Local time at this machine (by tz), with timezone. t: seconds (None = now)."""
-    import time
-    t = time.time() if t is None else t
-    tz = tz_of(name)
-    return dt.datetime.fromtimestamp(t, tz) if tz else dt.datetime.fromtimestamp(t).astimezone()
-
-
-def in_hours(hours, now):
-    """Is now (an aware datetime) inside hours → (inside, this window "start–end" or ""). Empty hours = all day.
-    Each window is (start, end, first day, last day): end not later than start crosses midnight (start == end is a
-    full 24 hours); dates are the day the window starts, None = no limit."""
-    if not hours:
-        return True, ""
-    for start, end, first, last in hours:
-        for d in (now.date(), now.date() - dt.timedelta(days=1)):
-            h, mi = map(int, start.split(":"))
-            s = now.replace(year=d.year, month=d.month, day=d.day, hour=h, minute=mi, second=0, microsecond=0)
-            h, mi = map(int, end.split(":"))
-            ed = d + dt.timedelta(days=1) if end <= start else d
-            e = now.replace(year=ed.year, month=ed.month, day=ed.day, hour=h, minute=mi, second=0, microsecond=0)
-            ds = d.isoformat()
-            if s <= now < e and (first is None or ds >= first) and (last is None or ds <= last):
-                return True, f"{start}–{end}"
-    return False, " / ".join(f"{a}–{b}" for a, b, _, _ in hours)
-
-
-def working(name, w, t=None):
-    """Is this worker inside its hours window right now."""
-    return in_hours(w.get("hours") or (), now_at(name, t))[0]
 
 
 # ---------------- pause ----------------

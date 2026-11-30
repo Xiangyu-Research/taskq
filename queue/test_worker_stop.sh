@@ -22,7 +22,7 @@ SLURM_JOB_ID=900201 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_st
 check "two tasks fail shortly after start: the job claims no third" '[[ $(grep -c "^fail" $T/train.log) == 2 ]] && ! grep -q "start .* t/c" $T/train.log && grep -q "failed shortly after starting" $T/w2e1.out'
 reset
 SLURM_JOB_ID=900202 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_EARLY_FAIL=0 timeout 60 bash "$HERE/worker_start.sh" > "$T/w2e2.out" 2>&1
-check "failures after running a while: recorded on the task, job keeps claiming" '[[ $(grep -c "^fail" $T/train.log) == 2 ]] && grep -q "end .* t/c" $T/train.log && [[ -f $TASKQ_DIR/failures/t__a && -f $TASKQ_DIR/failures/t__b ]]'
+check "failures after running a while: recorded on the task, job keeps claiming" '[[ $(grep -c "^fail" $T/train.log) == 2 ]] && grep -q "end .* t/c" $T/train.log && [[ -f $TASKQ_DIR/failtail/t__a && -f $TASKQ_DIR/failtail/t__b ]]'
 reset
 SLURM_JOB_ID=900203 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_FAIL_WINDOW=0 timeout 60 bash "$HERE/worker_start.sh" > "$T/w2e3.out" 2>&1
 check "two failures shortly after start but outside the window: job keeps claiming" '[[ $(grep -c "^fail" $T/train.log) == 2 ]] && grep -q "end .* t/c" $T/train.log && ! grep -q "failed shortly after starting" $T/w2e3.out'
@@ -66,7 +66,7 @@ t0=$(date +%s)
 python3 "$HERE/taskq.py" stop --why test t/a > "$T/stop.out"
 waitfor 40 '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
 dt=$(( $(date +%s) - t0 ))
-check "stop: stopped and released within $dt seconds (≤ 30), no failure" '(( dt <= 30 )) && grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/claims/t__a && ! -e $TASKQ_DIR/failures/t__a ]] && grep -q "stops and releases within 30 seconds" $T/stop.out'
+check "stop: stopped and released within $dt seconds (≤ 30), no failure" '(( dt <= 30 )) && grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/claims/t__a && ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "stops and releases within 30 seconds" $T/stop.out'
 python3 "$HERE/taskq.py" status > "$T/st.out"
 check "status shows stopped" 'grep -q "t/a .*stopped stopped (" $T/st.out'
 t0=$(date +%s)
@@ -108,7 +108,7 @@ wpid=$!
 waitfor 30 'grep -q "^start .* t/e" $T/train.log 2> /dev/null && [[ -e $T/chain.ready ]]'
 python3 "$HERE/taskq.py" stop t/e > /dev/null
 waitfor 40 '[[ ! -e $TASKQ_DIR/claims/t__e ]]'
-check "stop: training and child get the stop together, no done file, released, no failure" '[[ ! -e $TASKQ_DATA/runs/t/e/DONE && ! -e $TASKQ_DIR/claims/t__e && ! -e $TASKQ_DIR/failures/t__e ]] && grep -q "^term t/e" $T/train.log && ! grep -q "^end .* t/e" $T/train.log'
+check "stop: training and child get the stop together, no done file, released, no failure" '[[ ! -e $TASKQ_DATA/runs/t/e/DONE && ! -e $TASKQ_DIR/claims/t__e && ! -e $TASKQ_DIR/failtail/t__e ]] && grep -q "^term t/e" $T/train.log && ! grep -q "^end .* t/e" $T/train.log'
 kill -TERM $wpid; wait $wpid 2> /dev/null
 fi
 
@@ -163,12 +163,12 @@ t/u base
 EOF
 touch "$T/unreadable"
 FAKE_DONE5=$T/unreadable SLURM_JOB_ID=900209 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$T/core/queue/worker_start.sh" > "$T/w5.out" 2>&1
-check "exit code 5: release, no failure, this job does not reclaim at once" '[[ $(grep -c "t/u: disk unreadable, cannot tell whether training finished; releasing" $T/w5.out) == 1 && -z $(ls $TASKQ_DIR/claims) && ! -e $TASKQ_DIR/failures/t__u ]] && ! grep -q t/u $T/train.log'
+check "exit code 5: release, no failure, this job does not reclaim at once" '[[ $(grep -c "t/u: disk unreadable, cannot tell whether training finished; releasing" $T/w5.out) == 1 && -z $(ls $TASKQ_DIR/claims) && ! -e $TASKQ_DIR/failtail/t__u ]] && ! grep -q t/u $T/train.log'
 rm -f "$T/unreadable"
 reset
 touch "$T/badspec"
 FAKE_SHELL2=$T/badspec SLURM_JOB_ID=900210 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$T/core/queue/worker_start.sh" > "$T/w2r.out" 2>&1
-check "exit code 2: the failure reason carries the part-log reason" 'grep -q "exit code 2: not started: bad task spec: spec.py: unknown {nosuch}" $TASKQ_DIR/failures/t__u'
+check "exit code 2: the failure reason carries the part-log reason" 'grep -q "exit code 2: not started: bad task spec: spec.py: unknown {nosuch}" $TASKQ_DIR/failtail/t__u'
 rm -f "$T/badspec"
 fi
 
@@ -183,7 +183,7 @@ wpid=$!
 waitfor 30 'grep -q ^start $T/train.log 2> /dev/null'
 kill -TERM "$(pgrep -P "$(pgrep -P $wpid)" -f run_task.sh)"
 wait $wpid
-check "run_task.sh alone gets SIGTERM from outside: training stops, released as a failure, this job does not claim it again" 'grep -q "^term t/a" $T/train.log && [[ -z $(ls $TASKQ_DIR/claims) ]] && grep -q "killed by SIGTERM (exit code 143), not stopped by the worker" $TASKQ_DIR/failures/t__a && grep -q "t/a was killed by SIGTERM (run_task.sh exit code 143), not stopped by this worker" $T/w6a.out && [[ $(grep -c ^start $T/train.log) == 1 ]]'
+check "run_task.sh alone gets SIGTERM from outside: training stops, released as a failure, this job does not claim it again" 'grep -q "^term t/a" $T/train.log && [[ -z $(ls $TASKQ_DIR/claims) ]] && grep -q "killed by SIGTERM (exit code 143), not stopped by the worker" $TASKQ_DIR/failtail/t__a && grep -q "t/a was killed by SIGTERM (run_task.sh exit code 143), not stopped by this worker" $T/w6a.out && [[ $(grep -c ^start $T/train.log) == 1 ]]'
 reset
 FAKE_IGNORE=t/a SLURM_JOB_ID=900212 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_MAX=60 timeout 60 bash "$HERE/worker_start.sh" > "$T/w6b.out" 2>&1 &
 wpid=$!
@@ -197,12 +197,12 @@ pkill -KILL -f "$T/fake_train.sh t/a"
 waitfor 20 '[[ -z $(ls $TASKQ_DIR/claims) ]]'
 kill -TERM "$(pgrep -P $wpid)"
 wait $wpid
-check "run_task.sh killed with SIGKILL while training runs: stop it, keep the claim; release once training stops, as a failure" '[[ $held == 1 && -z $(ls $TASKQ_DIR/claims) ]] && grep -q "run_task.sh killed by SIGKILL while training ran, not stopped by the worker" $TASKQ_DIR/failures/t__a && grep -q "finally stopped; releasing and recording a failure" $T/w6b.out'
+check "run_task.sh killed with SIGKILL while training runs: stop it, keep the claim; release once training stops, as a failure" '[[ $held == 1 && -z $(ls $TASKQ_DIR/claims) ]] && grep -q "run_task.sh killed by SIGKILL while training ran, not stopped by the worker" $TASKQ_DIR/failtail/t__a && grep -q "finally stopped; releasing and recording a failure" $T/w6b.out'
 fi
 
 # 7. the training itself is killed from outside (an out-of-memory killer's SIGTERM or SIGKILL, an admin): run_task.sh passes the exit
-#    code through (143 / 137) and, since this worker sent no stop, it is released as a failure, so a task killed every time reaches the
-#    failure limit instead of being retried forever (stops the worker sends itself are not failures: cases 3, 3b, 3c, 3d and the stall tests)
+#    code through (143 / 137) and, since this worker sent no stop, it is released as a failure, so the hub's retry waits apply to a task
+#    killed every time instead of retrying it forever (stops the worker sends itself are not failures: cases 3, 3b, 3c, 3d and the stall tests)
 if want 7; then
 for s in TERM KILL; do
     reset
@@ -215,7 +215,7 @@ EOF
     kill -$s "$(pgrep -xf "bash $T/fake_train.sh t/k")"
     wait $wpid; rc=$?
     code=$(( 128 + $(kill -l $s) ))
-    check "training killed by SIG$s from outside: exit code $code, released as a failure, the worker goes on" '[[ $rc == 0 && -z $(ls $TASKQ_DIR/claims) ]] && grep -q "killed by SIG$s (exit code $code), not stopped by the worker" $TASKQ_DIR/failures/t__k && grep -q "t/k was killed by SIG$s (run_task.sh exit code $code), not stopped by this worker" $T/w7$s.out && [[ $(grep -c ^start $T/train.log) == 1 ]]'
+    check "training killed by SIG$s from outside: exit code $code, released as a failure, the worker goes on" '[[ $rc == 0 && -z $(ls $TASKQ_DIR/claims) ]] && grep -q "killed by SIG$s (exit code $code), not stopped by the worker" $TASKQ_DIR/failtail/t__k && grep -q "t/k was killed by SIG$s (run_task.sh exit code $code), not stopped by this worker" $T/w7$s.out && [[ $(grep -c ^start $T/train.log) == 1 ]]'
 done
 fi
 

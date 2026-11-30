@@ -6,7 +6,6 @@ machine table) lives in a temp dir; ssh is a local bash -c and pueue is a privat
 touched.
 
     python3 sites/test_e2e.py (E2E_LAYOUT=together|store|slurm runs one layout; E2E_TMP dir; E2E_KEEP=1 keeps it)"""
-import datetime as dt
 import glob
 import hashlib
 import json
@@ -90,7 +89,6 @@ CONF = os.path.join(T, "config")
 HS = os.path.join(T, "hs")  # the hub's state dir (policy's OUTPUTS["state"]): hub queue, relay records, bundles
 for d in (BIN, ORDER, HOOK, os.path.join(CONF, "specs"), os.path.join(HS, "taskq"), os.path.join(T, "tmp_hub")):
     os.makedirs(d)
-open(os.path.join(HS, "taskq", proto.QUEUE["enabled"]), "w").close()
 # fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like relay_remote.site_argv for ssh=None); each machine gets its own temp dir
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nhost=$1; shift\n'
@@ -117,10 +115,6 @@ if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1
 PORT = fixture.free_port(20000, 26000)  # not from bind(0): see fixture.free_port
 TRANSFER = (f"http://127.0.0.1:{PORT}", f"127.0.0.1:{PORT}")
 ENVS = {"sys": ("conda", "base"), "toy": "spec"}
-
-
-def hm(hours):
-    return (dt.datetime.now() + dt.timedelta(hours=hours)).strftime("%H:%M")
 
 
 def pueue_home(tag):
@@ -175,7 +169,7 @@ elif LAYOUT == "together":
     PQH = pueue_home("hub")
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
-                    scheduler="pueue", pueue=PQH["wrap"], workers=[dict(gpu="1"), dict(gpu="0", hours=[(hm(-2), hm(2), None, None)])],
+                    scheduler="pueue", pueue=PQH["wrap"], workers=[dict(gpu="1"), dict(gpu="0")],
                     transfer=TRANSFER, budget=(0, 0)),
         NAME: SITE,
     }
@@ -214,7 +208,6 @@ os.environ.update(
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
     TASKQ_HEAD_CMD="echo same", RUN_TASK_POLL="1",
-    TASKQ_TEST_NOW=os.path.join(T, "now"),  # the "now" the worker on an hours window sees (real time when the file is absent)
     E2E_ORDER=ORDER, PYTHONPATH=HOOK)
 for v in ("TASKQ_DIR", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE", "TASKQ_STATE", "TUNNEL_LOCK", "TUNNEL_URL", "TUNNEL_BIND"):
     os.environ.pop(v, None)
@@ -762,56 +755,6 @@ def step_local():
          keys(HUB))
 
 
-K6 = "guest/e2e/t6"
-
-
-def step_two_workers():
-    """One machine with two workers: card 0 on an hours window, releases when it ends; card 1 finishes from the checkpoint."""
-    wait(lambda: all(j[2] == "Done" for j in jobs(PQH)), 60, "the workers on the hub go idle and exit", every=1)
-    pq(PQH, "pause", "-g", "gpu1")  # let only the card 0 worker claim first
-    wb(os.path.join(T, "sheets/job6.json"), json.dumps([sheet(
-        K6, ["guest/e2e/code", "guest/e2e/d1"],
-        "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d1 --out {data}/guest/e2e/r/t6 --pause 600",
-        "guest/e2e/r/t6", [HUB])], ensure_ascii=False))
-    add_sheets(f"{T}/sheets/job6.json")
-    w0 = f"{proto.WORKER_LABEL}{HUB}-gpu0"
-    first = max([j[0] for j in jobs(PQH)], default=-1)
-
-    def running0():
-        return any(j[1] == w0 and j[2] == "Running" and j[0] > first for j in jobs(PQH))
-    wait(running0, 60, "the hub's card 0 worker starts", every=1, act=check)
-    o6 = os.path.join(HR, "data/guest/e2e/r/t6")
-    wait(lambda: os.path.exists(os.path.join(o6, "ckpt_02.json")), 120, "t6 finishes round 2 on card 0", every=0.2)
-    rq = {t["key"]: t for t in relay.remote_status(HUB)["taskq"]["tasks"]}
-    step("t6 is claimed by the card 0 worker", (rq.get(K6) or {}).get("worker") == f"{HUB}-gpu0", rq.get(K6))
-    # the window ends: the worker sees TASKQ_TEST_NOW (3 hours later); the hub's table also gets a window that already ended (no more card 0 worker)
-    wb(os.environ["TASKQ_TEST_NOW"], str(time.time() + 3 * 3600))
-    M.MACHINES[HUB]["workers"][1]["hours"] = [(hm(-3), hm(-2), None, None)]
-    jid = max(j[0] for j in jobs(PQH) if j[1] == w0)
-
-    def job(i):
-        return next(j for j in jobs(PQH) if j[0] == i)
-    wait(lambda: job(jid)[2] == "Done", 90, "the card 0 worker exits after its window ends", every=1)
-    jd = job(jid)
-    log0 = pq(PQH, "log", "--full", str(jid))[1]
-    rq = {t["key"]: t for t in relay.remote_status(HUB)["taskq"]["tasks"]}
-    step("window end: the card 0 worker stops training, releases, exits normally (Success), t6 is unclaimed in the remote queue, keeps the round-2 checkpoint and has no DONE",
-         "hours window ended" in log0 and jd[3] == "Success" and rq.get(K6) and not rq[K6].get("worker")
-         and os.path.exists(os.path.join(o6, "ckpt_02.json")) and not os.path.exists(os.path.join(o6, "DONE")),
-         lambda: (jd, rq.get(K6), log0[-1500:]))
-    pq(PQH, "start", "-g", "gpu1")
-    wait(lambda: hub_tasks()[K6]["state"] == "done", 300, "the card 1 worker finishes t6 from the checkpoint and fetches it back", every=2, act=check)
-    res = json.load(open(os.path.join(HD, "guest/e2e/r/t6/result.json")))
-    step("t6: the card 1 worker carries on from the round-2 checkpoint, right result", res["start"] == 2 and res["total"] == 3 * sum(text_of(1).encode()), res)
-    segs = sorted(f for f in os.listdir(os.path.join(HD, proto.TASK_LOGS)) if f.startswith(proto.safe(K6) + proto.SAFE))
-    # each part starts with "job <job>_<part> @ host, task=<key>, ..."; two parts started in the same minute share a job name and file
-    heads = [ln for f in segs for ln in open(os.path.join(HD, proto.TASK_LOGS, f), errors="replace").read().splitlines()
-             if ln.startswith("job ") and f"task={K6}," in ln]
-    step("both parts from t6's two workers are in the fetched part log", len(heads) >= 2, (segs, heads))
-    later = [j for j in jobs(PQH) if j[1] == w0 and j[0] > jid]
-    step("no card 0 worker was started after the window ended", not later, later)
-
-
 def main_together():
     bid = setup_common()
     setup_together()
@@ -823,7 +766,6 @@ def main_together():
     step_gc()
     step_stop_in_transfer()
     step_local()
-    step_two_workers()
 
 
 # ======================================================================================================
@@ -1422,7 +1364,7 @@ def step_slurm_timeout():
     age_logs(K)  # a fresh part log counts as busy for FRESH_LOG; the test does not wait that long
     rq = remote_tasks().get(K) or {}
     log = slurm_output(j["id"])
-    fail = os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failures"], proto.safe(K))
+    fail = os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(K))
     step("time limit: the job says so, training stopped, the claim is released, the checkpoint stays, no failure record",
          "got stop signal (likely the time limit)" in log and not os.path.exists(os.path.join(SR, "data/guest/e2e/r/sl4/DONE"))
          and not rq.get("worker") and rq.get("state") == proto.S_FREE
@@ -1462,7 +1404,7 @@ def step_slurm_node_fail(K):
     slurm_node_fail(j["id"])
     rq = remote_tasks().get(K) or {}
     step("node failure: nobody released the claim", rq.get("worker") == str(j["id"]) and rq.get("state") == proto.S_CLAIMED, rq)
-    fail = os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failures"], proto.safe(K))
+    fail = os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(K))
     step("node failure: no failure record (the worker never reported one; the claim only expires)",
          not os.path.exists(fail), os.listdir(os.path.dirname(fail)) if os.path.isdir(os.path.dirname(fail)) else [])
     age_claim(K)
@@ -1495,7 +1437,7 @@ def step_slurm_scancel():
     step("scancel a running job follows the time-limit path: released, checkpoint kept, no failure",
          not rq.get("worker") and rq.get("state") == proto.S_FREE
          and os.path.exists(os.path.join(SR, "data/guest/e2e/r/sl7/ckpt_02.json"))
-         and not os.path.exists(os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failures"], proto.safe(K))), rq)
+         and not os.path.exists(os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(K))), rq)
 
 
 def main_slurm():

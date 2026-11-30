@@ -36,7 +36,7 @@ def old_workers(name):
     if m.get("scheduler") == "slurm":
         for k, o in (m["jobs"] or {}).items():
             out.append(dict(name=k, id=f"{name}-{k}", kind=k, group=None, gpu=None, cpus=o.get("cpus"),
-                            slots=o.get("slots") or 1, hours=(), idle=None, wait=None))
+                            slots=o.get("slots") or 1, idle=None, wait=None))
     elif m.get("scheduler") == "pueue":
         ws = m["workers"] or ()
         ncpu = sum(1 for w in ws if w.get("gpu") is None)
@@ -171,7 +171,7 @@ def check(name, m):
 
 
 def workers(name, m):
-    return [dict(name=f"w{i}", id=f"{name}-w{i}", kind="cpu", group=None, gpu=None, cpus=1, slots=1, hours=(), idle=None, wait=None)
+    return [dict(name=f"w{i}", id=f"{name}-w{i}", kind="cpu", group=None, gpu=None, cpus=1, slots=1, idle=None, wait=None)
             for i, _ in enumerate(m["workers"] or ())]
 
 

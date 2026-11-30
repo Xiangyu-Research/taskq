@@ -37,7 +37,6 @@ export WORKER_TEST_GPU="50 10 20000 81920"   # 50% utilisation over the last 10 
 export TASKQ_GPU_PAD_BASE=$T/nopad TMPDIR=$T/tmp   # keep the GPU pad and local copies out of /tmp job paths
 export TASKQ_GPU_PAD=0   # worker_start.sh starts no real GPU pad (the handshake is simulated by fake files under TASKQ_GPU_PAD_BASE)
 mkdir -p "$TASKQ_DIR" "$TASKQ_DATA" "$TMPDIR"
-touch "$TASKQ_DIR/ENABLED"
 cat > "$T/fake_train.sh" << 'EOT'
 #!/bin/bash
 # fake training: argument is the task name; record start, end and env, sleep ${FAKE_SECS:-1} seconds, then write the done file
@@ -105,4 +104,4 @@ open(p, "a").write(json.dumps(t) + "\n")
 EOT
     done
 }
-reset() { : > "$T/train.log"; rm -f "$T/chain.ready"; rm -rf "$TASKQ_DATA/runs" "$TASKQ_DIR/claims" "$TASKQ_DIR/failures" "$TASKQ_DIR/released" "$TASKQ_DIR/stopped"; }
+reset() { : > "$T/train.log"; rm -f "$T/chain.ready"; rm -rf "$TASKQ_DATA/runs" "$TASKQ_DIR/claims" "$TASKQ_DIR/failtail" "$TASKQ_DIR/released" "$TASKQ_DIR/stopped"; }

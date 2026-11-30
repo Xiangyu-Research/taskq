@@ -206,12 +206,12 @@ def problem(pid, p):
                 return f"The {key.upper()} worker on {site} failed and stopped; no one runs {key.upper()} tasks there, check the log and restart it"
             if sub == "worker":
                 return f"A worker on {site} failed and stopped; its GPUs will idle, check the log and restart it"
-            if sub == "fail" and not key:
-                return f"{site} failed too many jobs in the last {proto.hours(proto.PAUSE_WINDOW)}; claiming new tasks is paused"
+            if sub == "drained":
+                return f"{site} was drained automatically after several different tasks failed there; check it, then taskq drain {part[1]} --clear"
+            if sub == "fail" and d.get("state") == proto.S_FAILED:
+                return (f"{key_name(key)} failed on {site}" + (f" ({d['why'][:120]})" if d.get("why") else "")
+                        + (f" after {d['retries']} automatic retries" if d.get("retries") else "") + "; fix the cause, then retry or move it")
             if sub == "fail" and "progress" in d:
-                if d["progress"]:
-                    return (f"{key_name(key)} failed on {site} with progress" + (f" ({d['why'][:120]})" if d.get("why") else "")
-                            + "; decide whether to resume or drop it")
                 return f"No training started for {key_name(key)} on {site}"
             if sub == "orphan" and "unknown" in d:
                 if d["unknown"]:

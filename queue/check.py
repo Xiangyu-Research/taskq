@@ -72,14 +72,6 @@ def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def _hhmm(x):
-    return isinstance(x, str) and re.fullmatch(r"\d\d:\d\d", x)
-
-
-def _day(x):
-    return x is None or isinstance(x, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", x)
-
-
 def _regex(v):
     try:
         re.compile(v)
@@ -161,8 +153,6 @@ TYPES = {  # type name -> (check, how to write it)
              and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
              "{gpu|cpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
     "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
-    "hours": (lambda v: _tup(v) and all(_tup(p, 4) and _hhmm(p[0]) and _hhmm(p[1]) and _day(p[2]) and _day(p[3]) for p in v),
-              "[(\"HH:MM\", \"HH:MM\", first day \"YYYY-MM-DD\" or None, last day or None)]"),
     "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
     "auto": (lambda v: isinstance(v, dict), "a dict"),
     "pause": (lambda v: isinstance(v, dict) and all(_tup(x, 2) and (x[0] is None or _when(x[0])) and isinstance(x[1], str) for x in v.values()),

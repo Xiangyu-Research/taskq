@@ -112,8 +112,8 @@ M = {m["name"]: m for m in s["machines"]}
 pu, sl = M["site-pueue"], M["site-slurm"]
 ok("machines: every executor with the fields of API_MACHINE", all(tuple(m) == P.API_MACHINE for m in s["machines"]) and "site-slurm2" in M)
 ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, waiting=1) and sl["count"] == dict(overdue=1, sending=1), (pu, sl))
-ok("resident workers: slots, none later; a scheduler: jobs running and queued, no slots; when relay last read it",
-   pu["slots"] == 3 and pu["later"] == 0 and pu["windows"] is None and pu["jobs"] is None and sl["slots"] is None
+ok("resident workers: slots; a scheduler: jobs running and queued, no slots; when relay last read it",
+   pu["slots"] == 3 and pu["jobs"] is None and sl["slots"] is None
    and sl["jobs"] == dict(running=1, queued=1) and pu["read"] == int(NOW.timestamp()) - 600 and pu["stale"] is False, (pu, sl))
 ok("a machine not read for long is stale; one never read has no read time and is stale too",
    M["site-slurm2"]["read"] == int(NOW.timestamp()) - 5 * 3600 and M["site-slurm2"]["stale"] is True

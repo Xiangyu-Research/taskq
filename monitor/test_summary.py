@@ -103,8 +103,7 @@ ok("problems with one cause: one item under Needs you, with how many more and th
    [a["text"] for a in _og["attention"] if a["id"].startswith("tqroom")] == ["k0: no room (+4 more with the same cause)"]
    and any("tqroom:k0 and 4 more (tqroom:k1, tqroom:k2, tqroom:k3, ...)" in x for x in _gl))
 Mx = {m["name"]: m for m in o["machines"]}
-ok("pueue machine: free slots = worker slots - running", Mx["site-pueue"]["slots"] == 3 and Mx["site-pueue"]["count"][TS.RUNNING] == 1
-   and Mx["site-pueue"]["later"] == 0)
+ok("pueue machine: free slots = worker slots - running", Mx["site-pueue"]["slots"] == 3 and Mx["site-pueue"]["count"][TS.RUNNING] == 1)
 ok("Slurm machine: jobs running / queued from squeue, no slots", Mx["site-slurm"]["jobs"] == (1, 1) and Mx["site-slurm"]["slots"] is None)
 ok("due in the next 24 hours: only running tasks with a future estimate", [t["key"] for t in o["soon"]] == [RUN])
 ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",
@@ -117,22 +116,11 @@ ok("summary text: head counts what needs you, machines, due list, progress, note
    and "Machines" in txt and "Due in the next 24 hours (1)" in txt and "Progress (done / all)" in txt
    and "Notes (1): board   (taskq problems)" in txt and "taskq status --all" in txt, txt)
 ok("machine heads: free slots on pueue, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
-   "free 2/3" in txt and "more slot" not in txt and "jobs 1 running, 1 queued" in txt
+   "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and "1 running, 1 overdue, 1 failed" in x
                                                              for x in txt.splitlines()), txt)
-_workers = SU.M.workers
-SU.M.workers = lambda n, kind=None: [dict(w, hours=[("21:00", "09:00", None, None)]) if w.get("gpu") == "0" else w for w in _workers(n, kind)]
-try:
-    day, night = SU.build(d, NOW), SU.build(d, NOW.replace(hour=22))
-    day_txt, night_txt = V.summary(HA.summary(NOW, d)), V.summary(HA.summary(NOW.replace(hour=22), d))
-finally:
-    SU.M.workers = _workers
-dm = {m["name"]: m for m in day["machines"]}["site-pueue"]
-ok("a worker outside its hours is not a free slot now; the head names how many come later and when",
-   (dm["slots"], dm["later"]) == (2, 1) and "free 1/2, 1 more slot 21:00–09:00" in day_txt
-   and {m["name"]: m for m in night["machines"]}["site-pueue"]["slots"] == 3 and "more slot" not in night_txt)
 TD = HA.tasks(NOW, d)
 lst = V.listing(TD, TD["tasks"], "every task")
 ok("listing: grouped by state in screen order, overdue first, with each task's machine",

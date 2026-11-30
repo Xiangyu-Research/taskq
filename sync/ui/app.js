@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v2/", SPEAKS = 2, EVERY = 60000, PAGE = 200;
+  const API = "api/v3/", SPEAKS = 3, EVERY = 60000, PAGE = 200;
   const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", waiting: "idle", not_sent: "idle",
     not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
   const $ = id => document.getElementById(id);
@@ -148,7 +148,6 @@
       const n = w => m.count[w] || 0, run = n("running") + n("overdue"), wait = n("waiting") + n("sending");
       const facts = [["Running", run]];
       if (m.slots != null) facts.push(["Free", `${Math.max(0, m.slots - run)} of ${m.slots}`]);
-      if (m.later) facts.push(["Later", `${plural(m.later, "more slot")} ${m.windows || ""}`]);
       if (m.jobs) facts.push(["Jobs", `${m.jobs.running} running, ${m.jobs.queued} queued`]);
       if (wait) facts.push(["Waiting", [wait, n("sending") ? `, ${n("sending")} being sent` : ""].join("")]);
       if (n("back")) facts.push(["Coming back", n("back")]);

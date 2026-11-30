@@ -104,7 +104,6 @@ os.makedirs(os.path.join(T, "c_none"))
 setenv(TASKQ_CONFIG=os.path.join(T, "c_none"), TASKQ_STATE=None)  # config dir without policy.py: the default state dir
 ok("TASKQ_STATE unset: taskq -> ~/.local/state/taskq/taskq", cfg.state("taskq") == os.path.join(HOME, ".local/state/taskq/taskq"))
 ok("TASKQ_STATE unset: a path under taskq", cfg.state("taskq", "claims", "k") == os.path.join(HOME, ".local/state/taskq/taskq/claims/k"))
-ok("TASKQ_STATE unset: gpu_pad/DISABLED", cfg.state("gpu_pad/DISABLED") == os.path.join(HOME, ".local/state/taskq/gpu_pad/DISABLED"))
 ok("TASKQ_STATE unset: other names under ~/.local/state/taskq/", cfg.state("tasks.json") == os.path.join(HOME, ".local/state/taskq/tasks.json"))
 ok("TASKQ_STATE unset: taskqx is not under taskq", cfg.state("taskqx") == os.path.join(HOME, ".local/state/taskq/taskqx"))
 ok("expand=False keeps ~ (for building remote commands)", cfg.state("taskq", expand=False) == "~/.local/state/taskq/taskq")
@@ -112,15 +111,14 @@ setenv(TASKQ_STATE="")
 ok("TASKQ_STATE empty -> same as unset", cfg.state("taskq") == os.path.join(HOME, ".local/state/taskq/taskq"))
 setenv(TASKQ_STATE=os.path.join(T, "st") + "/")
 ok("TASKQ_STATE set: everything under it (trailing / dropped)",
-   cfg.state("taskq") == os.path.join(T, "st/taskq") and cfg.state("gpu_pad/DISABLED") == os.path.join(T, "st/gpu_pad/DISABLED"))
+   cfg.state("taskq") == os.path.join(T, "st/taskq") and cfg.state("tasks.json") == os.path.join(T, "st/tasks.json"))
 ok("TASKQ_STATE set: no name -> itself, trailing /", cfg.state() == os.path.join(T, "st") + "/")
 setenv(TASKQ_STATE="~/stx")
 ok("TASKQ_STATE ~: expanded with expand, kept without",
    cfg.state("taskq") == os.path.join(HOME, "stx/taskq") and cfg.state("taskq", expand=False) == "~/stx/taskq")
 setenv(TASKQ_STATE=None, TASKQ_ROOT="~/rt/")
-ok("TASKQ_ROOT set (processes on an executor): taskq -> the root's queue, gpu_pad/DISABLED -> the switch under queue",
-   cfg.state("taskq", "claims") == os.path.join(HOME, "rt/queue/claims")
-   and cfg.state("gpu_pad/DISABLED") == os.path.join(HOME, "rt/queue/gpu_pad_DISABLED"))
+ok("TASKQ_ROOT set (processes on an executor): taskq -> the root's queue",
+   cfg.state("taskq", "claims") == os.path.join(HOME, "rt/queue/claims"))
 ok("TASKQ_ROOT set: other names under the root's state/, taskqx is not under taskq",
    cfg.state("tasks.json") == os.path.join(HOME, "rt/state/tasks.json") and cfg.state("taskqx") == os.path.join(HOME, "rt/state/taskqx"))
 setenv(TASKQ_STATE=os.path.join(T, "st"))

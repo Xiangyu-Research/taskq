@@ -266,7 +266,7 @@ TREE = {
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
-    "retry": Cmd("run failed or skipped tasks again now: clears skips, failures and the failure tail here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker)", py("taskq", "retry"), own_help=True),
+    "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker)", py("taskq", "retry"), own_help=True),
     "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only, --hold: hold their downstream steps); one in use is stopped "
               "now and removed once its executor releases it (-n: only show)", py("intents", "rm"), own_help=True),
     "move": Cmd("send a task to one executor (--to; stops it where it is first; --restart: start over though half-done elsewhere)",

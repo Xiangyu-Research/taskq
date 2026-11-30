@@ -106,7 +106,6 @@ def script(where):
 # ---- 1. same commands, same status ----
 FQ, DB = ("files", os.path.join(T, "q1")), ("db", os.path.join(T, "q1.db"))
 kf, rf = script(FQ)
-open(os.path.join(FQ[1], proto.QUEUE["enabled"]), "w").close()  # a new queue dir is off until ENABLED is made, a new database queue on
 kd, rd = script(DB)
 sf, sd = norm(status(FQ)), norm(status(DB))
 ok("the same edits on a queue dir and on the database: same exit codes", rf == rd, f"{rf} vs {rd}")
@@ -114,14 +113,14 @@ ok("... and the same status --json (times aside)", sf == sd and len(sf["tasks"])
    [(k, f, sf["tasks"].get(k, {}).get(f), sd["tasks"].get(k, {}).get(f)) for k in set(sf["tasks"]) | set(sd["tasks"])
     for f in set(sf["tasks"].get(k, {})) | set(sd["tasks"].get(k, {})) if sf["tasks"].get(k, {}).get(f) != sd["tasks"].get(k, {}).get(f)]
    + [(f, sf[f], sd[f]) for f in sf if f != "tasks" and sf[f] != sd.get(f)])
-ok("... which really holds each kind of record (stopped, failure with its tail, skip undone by unskip, claim)",
-   sf["tasks"][kf[0]]["state"] == "stopped" and sf["tasks"][kf[1]]["failures"] == 1
-   and sf["tasks"][kf[1]]["fail_tail"] and sf["tasks"][kf[1]]["worker"] == "siteA" and sf["tasks"][kf[2]]["worker"] == "siteC",
+ok("... which really holds each kind of record (stopped, failure with its tail that a later take does not claim, skip undone by unskip, claim)",
+   sf["tasks"][kf[0]]["state"] == "stopped" and sf["tasks"][kf[1]]["state"] == "failed" and sf["tasks"][kf[1]]["failures"] == 1
+   and sf["tasks"][kf[1]]["fail_tail"] and not sf["tasks"][kf[1]]["worker"] and sf["tasks"][kf[2]]["worker"] == "siteC",
    json.dumps(sf, default=str)[:800])
 c = sqlite3.connect(DB[1])
 kinds = {k for (k,) in c.execute("SELECT DISTINCT kind FROM mark")} | {k for (k,) in c.execute("SELECT DISTINCT kind FROM line")}
 c.close()
-ok("the database keeps them as rows of the queue tables", {"stopped", "released", "failtail", "failures"} <= kinds, kinds)
+ok("the database keeps them as rows of the queue tables", {"stopped", "released", "failtail"} <= kinds and "failures" not in kinds, kinds)
 
 # ---- 2. half-made claim ----
 H = ("files", os.path.join(T, "q2"))
@@ -129,7 +128,6 @@ HD = ("db", os.path.join(T, "q2.db"))
 for w in (H, HD):
     tq(w, *toy(0))
 key = status(H)["tasks"][0]["key"]
-open(os.path.join(H[1], proto.QUEUE["enabled"]), "w").close()
 old = time.time() - 3600
 os.makedirs(os.path.join(H[1], proto.QUEUE["claims"], proto.safe(key)))
 os.utime(os.path.join(H[1], proto.QUEUE["claims"], proto.safe(key)), (old, old))

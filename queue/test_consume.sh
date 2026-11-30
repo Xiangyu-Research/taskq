@@ -1,6 +1,6 @@
 #!/bin/bash
-# Simulated tests for consume.py (the consumer) and its plugins: taking over running tasks on a bundle switch, hours window, waiting for a free GPU, Slurm, user plugins, failing hooks, the spec kept off command lines
-#   bash queue/test_consume.sh        WORKER_TEST_ONLY="h win" runs only these cases
+# Simulated tests for consume.py (the consumer) and its plugins: taking over running tasks on a bundle switch, waiting for a free GPU, Slurm, user plugins, failing hooks, the spec kept off command lines
+#   bash queue/test_consume.sh        WORKER_TEST_ONLY="h idle" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CORE=$(cd "$HERE/.." && pwd)
@@ -35,7 +35,7 @@ ln -sfn b "$T/code/current"
 waitfor 30 'grep -q "taking over t/f" $T/wh.out'
 check "switch: both running tasks handed to the new process" 'grep -q "switching to new code b and continuing (2 running handed to the new code)" $T/wh.out && grep -q "taking over t/h" $T/wh.out && [[ $(nclaims) == 2 ]] && kill -0 $wpid'
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "switch: done and failed exit codes received in the new process, then released" '[[ $rc == 0 ]] && sed -n "/new bundle start/,\$p" $T/wh.out | grep -q "done t/h" && sed -n "/new bundle start/,\$p" $T/wh.out | grep -q "t/f training failed (run_task.sh exit code 1)" && [[ $(nclaims) == 0 && -e $TASKQ_DIR/failures/t__f ]]'
+check "switch: done and failed exit codes received in the new process, then released" '[[ $rc == 0 ]] && sed -n "/new bundle start/,\$p" $T/wh.out | grep -q "done t/h" && sed -n "/new bundle start/,\$p" $T/wh.out | grep -q "t/f training failed (run_task.sh exit code 1)" && [[ $(nclaims) == 0 && -e $TASKQ_DIR/failtail/t__f ]]'
 check "switch: the new process records the new bundle as code" 'grep -q ", code b$" $T/wh.out'
 fi
 
@@ -57,19 +57,18 @@ waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "selftest fails: one line, stay on the old bundle and keep claiming and training" '[[ $rc == 0 ]] && grep -q "new bundle b failed its selftest (.*broken); staying on a" $T/whs.out && grep -q "done t/s2" $T/whs.out && ! grep -q "new bundle start" $T/whs.out'
 fi
 
-# retry. after a failed release the same worker claims it again after FAIL_RETRY; after the second failure the queue marks it
-#   failed and nobody claims it (a single resident worker used to skip a task forever after one failure caused by someone
-#   else holding the GPU)
+# retry. after a failed release nobody claims the task, this worker included: its failure record waits for the hub, which runs it
+#   again (taskq forget) after a wait or hands it to you
 if want retry; then
 reset
 table << EOF
 t/r base
 EOF
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=6 TASKQ_EARLY_FAIL=0 TASKQ_FAIL_RETRY=2 FAKE_FAIL=t/r \
+(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=3 TASKQ_EARLY_FAIL=0 FAKE_FAIL=t/r \
   exec bash "$HERE/worker_start.sh") > "$T/wr.out" 2>&1 &
 wpid=$!
 waitfor 60 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "retry: claimed again after a while, not after the second failure" '[[ $rc == 0 && $(grep -c "^fail t/r$" $FAKE_LOG) == 2 && $(nclaims) == 0 ]] && grep -q "t/r: this job claims it again in 0 minutes" $T/wr.out'
+check "retry: one failure, then not claimed again while its failure record is there" '[[ $rc == 0 && $(grep -c "^fail t/r$" $FAKE_LOG) == 1 && $(nclaims) == 0 && -f $TASKQ_DIR/failtail/t__r ]]'
 fi
 
 # hi. bundle switch while idle: the idle start goes to the new process, which exits once idle for IDLE_EXIT in total instead
@@ -89,40 +88,6 @@ t1=$(date +%s)
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 t2=$(date +%s)
 check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next check starts it again" && (( t2 - t1 < 11 && t2 - t0 < 22 ))'
-fi
-
-# win. hours window (worker hours in the machine table): no claims outside, exit; claims inside; when it ends, stop what is running, release and exit 0
-if want win; then
-reset
-table << EOF
-t/w base
-EOF
-mkdir -p "$T/wcfg"; cp -r "$TASKQ_CONFIG/." "$T/wcfg/"
-# machines.py finds the fake conda by its own location: read it from the original place, then change the worker on site-pueue GPU 0 to the night shift
-printf 'import importlib.util as _u
-_s = _u.spec_from_file_location("_fx_machines", %s)
-_m = _u.module_from_spec(_s)
-_s.loader.exec_module(_m)
-globals().update({k: v for k, v in vars(_m).items() if not k.startswith("__")})
-MACHINES["site-pueue"]["workers"][1]["hours"] = [("21:00", "09:00", None, None)]
-' \
-  "'$TASKQ_CONFIG/machines.py'" > "$T/wcfg/machines.py"
-at() { python3 -c 'import datetime as dt, sys; d = dt.date.today()
-print(dt.datetime.combine(d, dt.time(*map(int, sys.argv[1].split(":")))).timestamp() + 86400 * int(sys.argv[2]))' "$@"; }  # local time (site-pueue has no tz)
-at 12:00 0 > "$T/now"
-(TASKQ_CONFIG=$T/wcfg TASKQ_TEST_NOW=$T/now WORKER_ID=site-pueue-gpu0 TASKQ_IDLE_POLL=1 exec bash "$HERE/worker_start.sh") > "$T/win0.out" 2>&1
-rc=$?
-check "started outside the hours (site-pueue-gpu0 hours): no claims, exit 0" '[[ $rc == 0 ]] && grep -q "outside the hours (21:00–09:00); exiting" $T/win0.out && [[ ! -s $T/train.log ]]'
-at 22:00 0 > "$T/now"
-(TASKQ_CONFIG=$T/wcfg TASKQ_TEST_NOW=$T/now WORKER_ID=site-pueue-gpu0 TASKQ_IDLE_POLL=1 FAKE_SECS=60 \
-  exec bash "$HERE/worker_start.sh") > "$T/win.out" 2>&1 &
-wpid=$!
-waitfor 30 'grep -q "^start .* t/w" $T/train.log'
-at 09:01 1 > "$T/now"
-waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "hours end: stop what is running, release, exit 0" '[[ $rc == 0 ]] && grep -q "hours window ended (21:00–09:00); stopping training and releasing tasks" $T/win.out && grep -q "^term t/w" $T/train.log && [[ $(nclaims) == 0 ]] && ! grep -q "^end .* t/w" $T/train.log'
-(TASKQ_CONFIG=$T/wcfg TASKQ_TEST_NOW=$T/now WORKER_ID=site-pueue-gpu1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/win1.out" 2>&1
-check "worker on the same machine without hours (site-pueue-gpu1): claims and trains outside the window" 'grep -q "done t/w" $T/win1.out && ! grep -q "hours" $T/win1.out'
 fi
 
 # idle. waiting for a free GPU (gpu_idle): no claims while someone else just used it or is on it (do not exit), claim once free; run_task.sh does not wait again when TASKQ_ADMITTED=1
@@ -264,10 +229,10 @@ waitfor 30 'grep -q "^start .* t/x" $T/train.log'
 touch "$T/sabotage"
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "unexpected error in the main loop: training stopped, claim released (no failure), on_exit ran, exit 1" \
-  '[[ $rc == 1 && $(nclaims) == 0 && ! -e $TASKQ_DIR/failures/t__x && -s $T/exited ]] && grep -q "^term t/x" $T/train.log && grep -q "worker error (TypeError: .*); stopping training and releasing tasks" $T/wk2.out'
+  '[[ $rc == 1 && $(nclaims) == 0 && ! -e $TASKQ_DIR/failtail/t__x && -s $T/exited ]] && grep -q "^term t/x" $T/train.log && grep -q "worker error (TypeError: .*); stopping training and releasing tasks" $T/wk2.out'
 fi
 
-# unit. plugin decisions (no worker started): when gpu_share claims a second, gpu_pad making room, resident's slots, unreadable hours: no new claims and running tasks keep going
+# unit. plugin decisions (no worker started): when gpu_share claims a second, gpu_pad making room, resident's slots
 if want unit; then
 TASKQ_CONFIG=$(slots_cfg 3 16) python3 - "$HERE" "$T" << 'EOT' > "$T/unit.out" 2>&1
 import importlib.util, os, sys, time, types
@@ -303,17 +268,6 @@ assert (w.ncpu, w.slots) == (16, 3) and not said, (vars(w), said)
 w.W, w.ncpu = "site-pueue-gpu9", 64; res.setup(w)
 assert (w.ncpu, w.slots) == (64, 1) and said and said[0].startswith("!! no such worker of machine site-pueue"), (vars(w), said)
 os.environ.pop("TASKQ_SLOTS"); os.environ.pop("TASKQ_CPUS"); said.clear()
-win = load("window")
-def broken(w):
-    raise ImportError("broken")
-win._me = broken; said.clear(); stops = []
-w = types.SimpleNamespace(say=said.append, runs={1: 1}, zomb={}, shutdown=lambda *a: stops.append(a))
-assert win.active(w) is True and "not claiming until it can be read" in said[0], said
-assert win.admit(w) == "cannot read the machine table", win.admit(w)
-win.tick(w); assert not stops, stops
-w.site, w.wconf = "site-pueue", {"hours": [("9am", "21:00", None, None)]}
-assert win.admit(w) and win.admit(w).startswith("cannot read the hours"), win.admit(w)
-win.tick(w); assert not stops, stops
 import consume
 w = consume.Worker.__new__(consume.Worker)
 def boom(*a):
@@ -366,7 +320,7 @@ assert real._smi("0", Q) is None
 os.environ["PATH"] = path
 print("ok")
 EOT
-check "plugins: gpu_share decisions, gpu_pad making room, resident CPUs and slots, unreadable machine table or hours" 'grep -qx ok $T/unit.out || { cat $T/unit.out; false; }'
+check "plugins: gpu_share decisions, gpu_pad making room, resident CPUs and slots" 'grep -qx ok $T/unit.out || { cat $T/unit.out; false; }'
 fi
 
 # secret. a spec with a token in vars: the worker hands it to run_task.sh and spec.py on stdin (a 0600 file already unlinked), so

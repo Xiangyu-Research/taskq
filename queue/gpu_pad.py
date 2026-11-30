@@ -2,8 +2,10 @@
 """GPU pad: reserve GPU memory for this Slurm GPU job so other jobs see the GPU as occupied; it does not train.
 
     python3 gpu_pad.py --floor-mib N --target-mib N --high-mib N
+    python3 gpu_pad.py off      exit 0 while the hub has switched the GPU pad off here (taskq pad off), else 1
 """
 import argparse
+import json
 import os
 import signal
 import socket
@@ -36,7 +38,20 @@ def pad_env(name, default=None):
 
 
 def default_switch():
-    return tcfg.state("gpu_pad", "DISABLED") if tcfg else os.path.expanduser("~/.local/state/taskq/gpu_pad/DISABLED")
+    """The executor root's overrides file (proto.ROOT["overrides"]); not on an executor (no TASKQ_ROOT) → none."""
+    r = os.environ.get("TASKQ_ROOT")
+    return os.path.join(os.path.expanduser(r), proto.ROOT["overrides"]) if r else ""
+
+
+def pad_off(path, now=None):
+    """The hub's GPU pad switch in force in the overrides file at path ({value, until, why}), else None; an entry past its
+    until no longer counts."""
+    try:
+        with open(path) as f:
+            e = json.load(f).get("gpu_pad")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return e if isinstance(e, dict) and (not e.get("until") or e["until"] > (time.time() if now is None else now)) else None
 
 
 def env_int(name, default):
@@ -201,7 +216,7 @@ class Pad:
         self.stopped = True
 
     def switch_on(self):
-        return os.path.exists(self.c.switch)
+        return pad_off(self.c.switch)
 
     def parent_gone(self):
         for pid in (self.c.parent_pid, self.c.supervisor_pid):
@@ -316,8 +331,9 @@ class Pad:
         return None if used is None else used - freed
 
     def step(self):
-        if self.switch_on():
-            self.log("DISABLED switch present; releasing and exiting")
+        off = self.switch_on()
+        if off:
+            self.log(f"switched off by the hub (taskq pad off{': ' + off['why'] if off.get('why') else ''}); releasing and exiting")
             return False
         if self.parent_gone():
             self.log("parent or supervisor exited; releasing and exiting")
@@ -369,7 +385,7 @@ def parse_args(argv=None):
     p.add_argument("--release-hysteresis-mib", type=int, default=env_int("HYSTERESIS_MIB", 2048))
     p.add_argument("--min-train-mib", type=int, default=env_int("MIN_TRAIN_MIB", 2000))
     p.add_argument("--base", default=default_base())
-    p.add_argument("--switch", default=pad_env("SWITCH", default_switch()))
+    p.add_argument("--switch", default=pad_env("SWITCH", default_switch()), help="overrides file with the hub's GPU pad switch (default: the executor root's)")
     p.add_argument("--parent-pid", type=int, default=None)
     p.add_argument("--supervisor-pid", type=int, default=None)
     p.add_argument("--dry-run", action="store_true")
@@ -386,6 +402,9 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["off"]:
+        return 0 if pad_off(pad_env("SWITCH", default_switch())) else 1
     a = parse_args(argv)
     if a.dry_run:
         log("dry-run: read GPU memory only, do not allocate")

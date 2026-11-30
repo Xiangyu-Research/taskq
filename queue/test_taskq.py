@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests for taskq.py: fake queues and fake training results in temp dirs; connects to no machine.  python3 queue/test_taskq.py"""
 import argparse
-import glob
 import json
 import os
 import shutil
@@ -130,46 +129,20 @@ check("another worker's beat does not change the record", json.load(open(p2))["w
 rc, _ = tq("release", "--worker", "999", key2)
 check("another worker cannot release", os.path.exists(p2))
 rc, _ = tq("release", "--worker", "100", key2, "--failed", "exit code 1")
-check("release deletes the claim and records one failure", not os.path.exists(p2) and taskq.failures(key2) == 1)
+check("release --failed deletes the claim and writes the failure record", not os.path.exists(p2) and taskq.failed(key2)
+      and json.load(open(os.path.join(TQ, "failtail", taskq.safe(key2))))["why"] == "exit code 1")
 tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1")
-tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1")
-rc, _ = tq("next", "--worker", "110", "--envs", ALL)
-check("3 failures in 3 hours: the whole queue stops claiming (exit code 12)", rc == 12)
-for fp in glob.glob(os.path.join(TQ, "failures", "*")):  # move the failure records to 4 hours ago
-    old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 4 * 3600))
-    lines = open(fp).readlines()
-    open(fp, "w").write("".join(old + ln[19:] for ln in lines))
 for f in os.listdir(part("D121_x", "V_save", "2")):
     os.utime(os.path.join(part("D121_x", "V_save", "2"), f), (time.time() - 3600,) * 2)
+rc, out = tq("next", "--worker", "110", "--envs", ALL)
+check("failed tasks are not claimed and failures do not stop the queue", rc == 10)
+rc, out = tq("forget", key2)
+check("forget: removes the failure record", rc == 0 and "removed the failure record" in out and not taskq.failed(key2))
 rc, out = tq("next", "--worker", "106", "--envs", ALL)
-check("1 failure can still be claimed, 2 failures cannot", rc == 0 and out.startswith(key2))
+check("without its failure record it is claimed again", rc == 0 and out.startswith(key2))
 tq("release", "--worker", "106", key2)
 rc, out = tq("next", "--worker", "106", "--envs", ALL, "--exclude", key2)
 check("a task this job failed on (--exclude) is not claimed again", rc == 10)
-
-# failures count only on the bundle in use: after switching bundles the old bundle's failures no longer count (pausing and the 2-failure limit follow this); the record notes the bundle that ran it
-TQC, RC = os.path.join(T, "taskq_code"), os.path.join(T, "root_code")
-os.makedirs(os.path.join(TQC, "failures"))
-os.makedirs(os.path.join(RC, "code", "B", "scripts", "taskq", "queue"))
-os.symlink("B", os.path.join(RC, "code", "current"))
-now_c = time.strftime("%F %T")
-open(os.path.join(TQC, "failures", "k__a"), "w").write(f"{now_c}\tjob 1\tx\tA\n{now_c}\tjob 2\tx\tA\n")
-open(os.path.join(TQC, "failures", "k__b"), "w").write(f"{now_c}\tjob 3\tx\tB\n{now_c}\tjob 4\tx\t\n")
-keep = taskq.TQ, taskq.HERE, os.environ.get("TASKQ_ROOT")
-taskq.TQ = TQC
-check("not in an executor root: all failures count", taskq.recent_failures() == 4 and taskq.failures("k/a") == 2)
-os.environ["TASKQ_ROOT"] = RC
-check("B is in use: old bundle A's failures do not count, B's and ones not run from a bundle do",
-      taskq.code_now() == "B" and taskq.recent_failures() == 2 and taskq.failures("k/a") == 0 and taskq.failures("k/b") == 2)
-taskq.HERE = os.path.join(RC, "code", "B", "scripts", "taskq", "queue")
-check("the bundle this process runs: from the file being under code/<bundle>", taskq.code_mine() == "B")
-taskq.HERE = HERE
-check("not running in a bundle: the bundle field is empty", taskq.code_mine() == "")
-taskq.TQ, taskq.HERE = keep[0], keep[1]
-if keep[2] is None:
-    del os.environ["TASKQ_ROOT"]
-else:
-    os.environ["TASKQ_ROOT"] = keep[2]
 
 # the log did not move after the release: claim again at once; the log moved after the release: someone outside the queue is training
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y")
@@ -188,7 +161,7 @@ check("log moved after the release (someone outside the queue is training): not 
 
 # an earlier part just stopped (fresh log, unclaimed) and there is a claimable one behind it: wait for it within the patience window
 open(os.path.join(part("D121_x", "V_save", "1"), "train_log_x.txt"), "w").write("x")  # part 1 just stopped
-os.remove(os.path.join(TQ, "failures", taskq.safe("D103_y/V_save/0")))  # leave one claimable behind it
+tq("forget", "D103_y/V_save/0")  # leave one claimable behind it
 rc, out = tq("next", "--worker", "130", "--envs", ALL, "--free-slots", "1", "--patience-until", str(time.time() + 600))
 check("1 free slot and 1 just stopped ahead: wait (exit code 11)", rc == 11)
 rc, out = tq("next", "--worker", "130", "--envs", ALL, "--free-slots", "3", "--patience-until", str(time.time() + 600))
@@ -296,7 +269,7 @@ s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.p
 row3 = next(t for t in s3["tasks"] if t["key"] == SWK)
 check("release --skip: recorded in skips/, not a failure; status --json has skipped_by and the 24-hour count",
       rc == 0 and row3["skipped_by"] == ["pueue-host"] and row3["failures"] == 0
-      and s3["recent_skips"] == {"pueue-host": 1} and not os.path.exists(os.path.join(TQ2, "failures", taskq.safe(SWK))))
+      and s3["recent_skips"] == {"pueue-host": 1} and not os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(SWK))))
 check("status --json has worker, host, beat", row["worker"] == "501" and "host" in row and row["beat"])
 
 # the way workers call it (the arguments consume.py passes) does not change: a running worker calls the repo's taskq.py every time
@@ -307,7 +280,7 @@ check("worker: beat exits 0", rc == 0)
 rc, _ = tq2("release", "--worker", "502", "D101_alpha/V_s/0")
 check("worker: release exits 0 and deletes the record", rc == 0 and not os.path.exists(os.path.join(TQ2, "claims", taskq.safe("D101_alpha/V_s/0"))))
 rc, _ = tq2("release", "--worker", "501", UM, "--failed", "exit code 1")
-check("worker: release --failed records a failure", rc == 0 and len(open(os.path.join(TQ2, "failures", taskq.safe(UM))).readlines()) == 1)
+check("worker: release --failed records a failure", rc == 0 and os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("next", "--worker", "504", "--envs", ALL, "--exclude", UM)
 check("a task skipped by pueue-host (skips/) is still claimed by Slurm jobs", rc == 0 and out.startswith(SWK))
 tq2("release", "--worker", "other-host", SWK, "--skip", "does not fit")
@@ -326,26 +299,19 @@ rc2, _ = tq2("unskip", SWK)
 check("unskip --worker: removes only that machine's skip record; without --worker: removes all and deletes the record file",
       sorted(sk0) == ["other-host", "pueue-host"] and rc1 == 0 and sk1 == ["pueue-host"] and rc2 == 0 and skipped_by(SWK) == []
       and not os.path.exists(os.path.join(TQ2, "skips", taskq.safe(SWK))))
-t0, TQ1, taskq.TQ = time.time(), taskq.TQ, TQ2
-tq2("release", "--worker", "site-a", SWK, "--skip", taskq.proto.FAIL_SKIP + "A: boom")
+TQ1, taskq.TQ = taskq.TQ, TQ2
+tq2("release", "--worker", "site-a", SWK, "--skip", "A: does not fit")
 tq2("release", "--worker", "site-b", SWK, "--skip", "does not fit")
-sk, at = taskq.skip_state(SWK, t0)
-sk2, at2 = taskq.skip_state(SWK, t0 + taskq.proto.RETRY["skip"][0] + 5)
-check("a failure skip (proto.FAIL_SKIP) holds that executor off for the first RETRY skip wait, then expires; other skips stay",
-      sk == {"site-a", "site-b"} and set(at) == {"site-a"} and t0 + 3500 < at["site-a"] < t0 + 3700 and sk2 == {"site-b"} and at2 == {})
-for _ in range(taskq.proto.RETRY["skip"][3] - 1):
-    tq2("release", "--worker", "site-a", SWK, "--skip", taskq.proto.FAIL_SKIP + "A: boom")
-sk3, at3 = taskq.skip_state(SWK, t0 + 10 ** 6)
-check("after RETRY skip tries in a row the failure skip no longer expires (until taskq retry)", sk3 == {"site-a", "site-b"} and at3 == {})
 row = next(t for t in taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2,
                                                       capture_output=True, text=True).stdout)["tasks"] if t["key"] == SWK)
-check("status --json: skipped_by and retry_at fields", row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {})
+check("status --json: skipped_by (skips stay until taskq retry); retry_at empty for a task that did not fail on an executor",
+      row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {} and taskq.skipped(SWK) == {"site-a", "site-b"})
 rc, out = tq2("retry", "--site", "site-a", SWK)
-check("retry --site: removes that executor's skips only", rc == 0 and "4 skip(s)" in out and taskq.skip_state(SWK)[0] == {"site-b"})
-nf = len(open(os.path.join(TQ2, "failures", taskq.safe(UM))).readlines())
+check("retry --site: removes that executor's skips only", rc == 0 and "1 skip(s)" in out and taskq.skipped(SWK) == {"site-b"})
+had = os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM)))
 rc, out = tq2("forget", UM)
-check("forget: clears the failures (and failure tail) of a task in this queue so it is claimed again",
-      nf == 1 and rc == 0 and "1 failure(s)" in out and not os.path.exists(os.path.join(TQ2, "failures", taskq.safe(UM))))
+check("forget: clears the failure record of a task in this queue so it is claimed again",
+      had and rc == 0 and "the failure record" in out and not os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM))))
 rc, out = tq2("retry")
 check("retry with nothing to select: exit code gone", rc == taskq.GONE)
 tq2("retry", SWK)
@@ -530,10 +496,9 @@ TQ4, D4 = os.path.join(T, "taskq4"), os.path.join(T, "data4")
 os.makedirs(D4)
 ks4 = ["D121_x/V_save/0", "D121_x/V_save/1", "D121_x/V_save/2"]
 write_jsonl(os.path.join(TQ4, "tasks.jsonl"), [(i, 0, k) for i, k in enumerate(ks4)])
-os.makedirs(os.path.join(TQ4, "failures"))
+os.makedirs(os.path.join(TQ4, "failtail"))
 for k in ks4[:2]:
-    with open(os.path.join(TQ4, "failures", taskq.safe(k)), "w") as f:
-        f.write(f"{time.strftime('%F %T')}\tjob 1\tx\t\n" * 2)
+    write_json(os.path.join(TQ4, "failtail", taskq.safe(k)), dict(time=time.strftime('%F %T'), job="1", log="", lines=[], why="x"))
 
 
 def tq4(*args, root=D4):
@@ -547,7 +512,7 @@ check("next: does not claim when the data dir cannot be read (exit code 12, says
 rc, out, err = tq4("take", "--worker", "pueue-host", "--assign", ks4[2], root=os.path.join(T, "nosuch"))
 check("take: does not claim when the data dir cannot be read", rc == 10 and "cannot read" in out and not os.path.exists(os.path.join(TQ4, "claims", taskq.safe(ks4[2]))))
 rc, out, err = tq4("next", "--worker", "801", "--envs", ALL)
-check("4 recent failures: paused", rc == 12)
+check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and out.startswith(ks4[2]))
 
 # ---------------- claim made only the dir, info was never written (the claiming process was killed) ----------------
 TQ5, D5 = os.path.join(T, "taskq5"), os.path.join(T, "data5")
@@ -677,7 +642,6 @@ tq7("resume", kt7)
 # missing inputs: a worker records missing -> input, not claimed, not a failure; input-ok clears it (executor queue, after relay.py re-sends)
 EQ = os.path.join(T, "exec7")
 os.makedirs(EQ)
-open(os.path.join(EQ, "ENABLED"), "w").close()
 with open(os.path.join(EQ, "tasks.jsonl"), "w") as f:
     f.write(json.dumps(r7[0]) + "\n")
 
@@ -884,11 +848,11 @@ for _ in range(3):
     tqr("release", "--worker", "W", "--token", tok1, kr, "--failed", "old round failed")
     tqr("release", "--worker", "W", "--token", tok1, kr, "--skip", "old round did not fit")
 check("old token: release --failed / --skip record no failure or skip, the claim stays", os.path.exists(pr) and json.load(open(pr))["token"] == tok2
-      and not os.path.exists(os.path.join(TQR, "failures", taskq.safe(kr))) and not os.path.exists(os.path.join(TQR, "skips", taskq.safe(kr)))
+      and not os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))) and not os.path.exists(os.path.join(TQR, "skips", taskq.safe(kr)))
       and not os.path.exists(os.path.join(TQR, "released", taskq.safe(kr))) and strl()[kr][0] == "claimed")
 rc, _ = tqr("release", "--worker", "W", "--token", tok2, kr, "--failed", "this round failed")
 check("this round's token: release --failed records once and releases", rc == 0 and not os.path.exists(pr)
-      and len(open(os.path.join(TQR, "failures", taskq.safe(kr))).readlines()) == 1)
+      and os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))))
 
 # a missing-input marker but someone holds it (re-claimed after the marker) -> claimed, not input (input tasks can be removed and restaged)
 tq_orig, taskq.TQ = taskq.TQ, TQR
@@ -903,6 +867,7 @@ try:
     check("missing-input marker + someone holds it -> claimed", st_i[0] == "claimed")
     # just released: facts were read a while before state() looks at them (a long queue); the log is from before the release
     taskq.write_tasks([dict(cmdtask(1, "r/rel"))])
+    taskq.ST().drop("failtail", "r/rel")
     t_r = taskq.read_tasks()[0]
     taskq._mark_released("r/rel", "W", "back")
     rel = taskq.released_at("r/rel")
@@ -979,7 +944,7 @@ try:
         rc_c, _ = taskq._claim(argparse.Namespace(exclude=[], free_slots=1, patience_until=0, worker="W9", log_tag=None), lambda t: None)
     finally:
         taskq.facts = real_facts
-    check("worker next reads the facts before taking the queue lock (claims are still checked under it; this queue is paused by earlier failures)",
+    check("worker next reads the facts before taking the queue lock (claims are still checked under it)",
           held_at_facts == [None] and rc_c in (taskq.NOTHING, taskq.PAUSED))
 finally:
     taskq.TQ = tq_orig
@@ -1087,10 +1052,10 @@ rc, out = tqx("remove", "x/a")
 check("remove: done files complete but a worker still holds it (still writing results) -> not removed", rc == taskq.REFUSED and sx()["x/a"]["state"] == "done")
 shutil.rmtree(xp("claims", "x/a"))  # claim expired, claimed elsewhere and released
 rc, out = tqx("release", "--worker", "w1", "--token", tok, "x/a", "--failed", "late failure")
-check("late release --failed (the claim is gone): records no failure, says so", rc == 0 and not os.path.exists(xp("failures", "x/a")) and "not recording failure" in out)
+check("late release --failed (the claim is gone): records no failure, says so", rc == 0 and not os.path.exists(xp("failtail", "x/a")) and "not recording failure" in out)
 
 now_s = time.strftime("%F %T")
-for sub, line in (("failures", f"{now_s}\tjob 1\tx\t\n"), ("inputs", f"{time.time()}\tW\tx\n"), ("released", f"{time.time()} W\n"),
+for sub, line in (("failtail", json.dumps(dict(time=now_s, job="1", lines=[], why="x"))), ("inputs", f"{time.time()}\tW\tx\n"), ("released", f"{time.time()} W\n"),
                   ("skips", f"{now_s}\tw\tdoes not fit\n")):
     os.makedirs(os.path.join(TQX, sub), exist_ok=True)
     open(xp(sub, "x/b"), "w").write(line)
@@ -1098,15 +1063,16 @@ tqx("stop", "x/b")
 os.makedirs(xp("claims", "x/b"))
 write_json(os.path.join(xp("claims", "x/b"), "info"), dict(worker="old", host="h", since=time.time() - 7200, beat=time.time() - 7200), indent=None)
 rc, out = tqx("remove", "x/b")
-left = [sub for sub in ("failures", "stopped", "inputs", "released", "skips", "claims") if os.path.exists(xp(sub, "x/b"))]
+left = [sub for sub in ("failtail", "stopped", "inputs", "released", "skips", "claims") if os.path.exists(xp(sub, "x/b"))]
 tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(xb))
-check("remove: deletes failures, stop, missing-input, release, skip records and the stale claim; adding it back is a new task (free)", rc == 0 and not left
+check("remove: deletes the failure, stop, missing-input, release, skip records and the stale claim; adding it back is a new task (free)", rc == 0 and not left
       and sx()["x/b"]["state"] == "free" and sx()["x/b"]["failures"] == 0)
 tqx("add", "--nice", "0", "--recipe", "command", "key=x/c", "cmd=true", "env=stats", "out=x/x/c", "done=DONE")
-for sub in ("failures", "skips"):
-    open(xp(sub, "x/c"), "w").write(f"{now_s}\tw\tx\n")
+os.makedirs(os.path.dirname(xp("failtail", "x/c")), exist_ok=True)
+open(xp("failtail", "x/c"), "w").write(json.dumps(dict(time=now_s, job="1", lines=[], why="x")))
+open(xp("skips", "x/c"), "w").write(f"{now_s}\tw\tx\n")
 rc, out = tqx("remove", "x/c")
-check("remove: a hub queue record (no spec) deletes the failure record, skips stay", rc == 0 and not os.path.exists(xp("failures", "x/c"))
+check("remove: a hub queue record (no spec) deletes the failure record, skips stay", rc == 0 and not os.path.exists(xp("failtail", "x/c"))
       and os.path.exists(xp("skips", "x/c")))
 
 rc, out = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(dict(cspec("x/d"), done=5)))
@@ -1256,12 +1222,11 @@ LOGS = os.path.join(DATA, "logs/tasks")
 os.makedirs(LOGS, exist_ok=True)
 for k in ("s/half", "s/bad"):
     open(os.path.join(LOGS, k.replace("/", "__") + "__host-1107_part1.log"), "w").close()
-os.makedirs(os.path.join(TQP, "failures"), exist_ok=True)
-with open(os.path.join(TQP, "failures", "s__bad"), "w") as f:
-    f.write("2026-11-07 10:00:00\tjob p0\texit code 1\t\n")
+os.makedirs(os.path.join(TQP, "failtail"), exist_ok=True)
+write_json(os.path.join(TQP, "failtail", "s__bad"), dict(time="2026-11-07 10:00:00", job="p0", lines=[], why="exit code 1"))
 got = [tqp("next", "--worker", f"s{i}", "--envs", "stats")[1].split("\n")[0] for i in range(4)]
-check("next: steps without resume that ran and were released are claimed first within their nice; failed ones and ones with only a sub-key log follow add order",
-      got == ["s/half", "s/new", "s/bad", "s/half/sub"])
+check("next: steps without resume that ran and were released are claimed first within their nice; ones with only a sub-key log follow add order; failed ones are not claimed",
+      got[:3] == ["s/half", "s/new", "s/half/sub"] and "s/bad" not in got)
 
 # a redone task: logs from before it was added do not count as half-done; ones written after it was added do. Release records the reason; a missing-input release is not moved up
 def slog(k, age=0):
@@ -1377,7 +1342,8 @@ check("release --failed: failtail holds the end of the claim's part log (log tag
       and max(map(len, ft["lines"])) <= proto.FAIL_TAIL_WIDTH and "epoch 3:  55%|#####  |" in ft["lines"] and "step 79" in ft["lines"]
       and "step 0" not in ft["lines"] and sum(len(x) + 1 for x in ft["lines"]) <= proto.FAIL_TAIL_BYTES)
 check("the reason is the last line that is not the runner's own", taskq.tail_reason(ft) == "RuntimeError: CUDA out of memory")
-check("release --failed with no part log: failtail holds the failure reason", rc2 == 0 and json.load(open(xp("failtail", "x/t2")))["lines"] == ["exit 2 before the log"])
+check("release --failed with no part log: failtail holds the failure reason, no lines", rc2 == 0
+      and json.load(open(xp("failtail", "x/t2")))["why"] == "exit 2 before the log" and json.load(open(xp("failtail", "x/t2")))["lines"] == [])
 st = sx()
 rc, txt = tqx("status")
 rc2, shown = tqx("show", "x/t1")

@@ -19,7 +19,6 @@ MACHINE_FIELDS = {
     "ssh": ("str?", None, "ssh name the hub connects to; None = the machine the hub runs on"),
     "agent": ("bool", False, "the hub reaches this machine through its resident agent (taskq site agent install) instead of ssh"),
     "ssh_master": ("bool", False, "ssh only over a persistent connection (ControlMaster); do not connect while it is down"),
-    "tz": ("str?", None, "this machine's time zone (IANA name, e.g. Asia/Kuala_Lumpur); worker hours use it; None = local time zone"),
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
     "pueue": ("str", "~/.local/bin/pueue", "pueue location"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
@@ -57,7 +56,6 @@ WORKER_FIELDS = {
     "gpu": ("str?", None, "which GPU (CUDA_VISIBLE_DEVICES); None = a CPU-only worker"),
     "cpus": ("int?", None, "most cores to use; None = all"),
     "slots": ("int", 1, "how many run at once"),
-    "hours": ("hours", (), "claim and run only in these hours: [(start HH:MM, end HH:MM, first day or None, last day or None)]; empty = all day"),
     "idle": ("int?", None, "minutes the GPU must be idle after someone else used it before starting"),
     "wait": ("int?", None, "most minutes to wait while the GPU is busy"),
 }

@@ -109,7 +109,7 @@ def claim_times(rs):
 
 def deploy(name, bid, path, claims=None, switch=True):
     """Push the bundle and switch current (atomic mv -T; switch=False: only unpack it under code/, self migrate switches it);
-    the first time, create dirs, enable the queue and stamp the root with this code's on-disk format (proto.ROOT format: a new
+    the first time, create dirs and the queue and stamp the root with this code's on-disk format (proto.ROOT format: a new
     root is in it; an existing one is stamped by taskq self migrate); record the machine name in the root (proto.ROOT machine).
     Only unpack after receiving everything and matching sha256 (tar does not complain when ssh drops between two files); push
     one at a time per machine (flock), each with its own temp dir. Prune old bundles (claims: claim times of tasks still claimed
@@ -124,10 +124,10 @@ def deploy(name, bid, path, claims=None, switch=True):
     tar = subprocess.run(["tar", "-C", path, "-cf", "-", "."], capture_output=True, check=True).stdout
     sha = hashlib.sha256(tar).hexdigest()
     cur = os.path.relpath(ROOT["current"], ROOT["code"])  # name under code/
-    tq, en = f"$R/{ROOT['queue']}/{proto.QUEUE['tasks']}", f"$R/{ROOT['queue']}/{proto.QUEUE['enabled']}"
+    tq = f"$R/{ROOT['queue']}/{proto.QUEUE['tasks']}"
     mf, fm = f"$R/{ROOT['machine']}", f"$R/{ROOT['format']}"
     cmd = (f"set -e; R={r}; mkdir -p {' '.join('$R/' + d for d in proto.MKDIRS)}; "
-           f"[ -e {tq} ] || {{ : > {tq}; touch {en}; echo {proto.FORMAT} > {fm}.tmp.$$; mv -f {fm}.tmp.$$ {fm}; }}; echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd $R/{ROOT['code']}; "
+           f"[ -e {tq} ] || {{ : > {tq}; echo {proto.FORMAT} > {fm}.tmp.$$; mv -f {fm}.tmp.$$ {fm}; }}; echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd $R/{ROOT['code']}; "
            f"exec 9> $R/{ROOT['deploy_lock']}; flock -w 300 9; "
            "find . -maxdepth 1 -name '*.tmp.*' -mtime +0 -exec rm -rf {} + || true; "  # left by earlier interrupted deploys (nobody else pushes under the lock)
            f"t={b}.tmp.$$; rm -rf $t $t.tar; cat > $t.tar; "
@@ -245,20 +245,26 @@ def io_task(s, step, key, since=0):
     return (io_tasks(s, step, key, since) or [None])[-1]
 
 
-def again(s, step, key, since=0, code=0):
-    """The newest run of this step failed (not stopped by hand) and fewer than proto.XFER_TRIES have failed since the code last
-    changed (code: state bundle_since; a new bundle may fix what failed) -> True: queue it again, do not report."""
+def again(s, step, key, since=0, code=0, now=None):
+    """The newest run of this step failed (not stopped by hand) and the failures since the code last changed (code: state
+    bundle_since; a new bundle may fix what failed) have not used up proto.XFER_WAITS -> True: the wait after the newest has
+    passed, queue it again; None: wait (neither queue nor report); False: no automatic retry."""
     def failed(t):
         return (t["status"] not in LIVE and t["status"] != "Success" and t.get("code") != NOSLOT_RC
                 and not (t.get("result") == "Killed" or t.get("code") == 143))
     ts = io_tasks(s, step, key, since)
-    return bool(ts) and failed(ts[-1]) and sum(map(failed, io_tasks(s, step, key, max(since, code)))) < proto.XFER_TRIES
+    n = sum(map(failed, io_tasks(s, step, key, max(since, code))))
+    if not ts or not failed(ts[-1]) or n > len(proto.XFER_WAITS):
+        return False
+    end = C.pueue_time(ts[-1].get("end"))
+    return end is None or (now or time.time()) >= end + proto.XFER_WAITS[n - 1] or None
 
 
 def plan(s, name, rs, st, now=None):
     """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state().
-    An action is dict(op=beat|release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|archive|hold|unhold|failtail, key, ...); rkey: the key
-    in the remote queue; failtail copies the end of the log of a failure over there into the hub queue (taskq show)."""
+    An action is dict(op=beat|release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|archive|hold|unhold|failtail|drain, key, ...); rkey:
+    the key in the remote queue; failtail copies a failure record over there into the hub queue (taskq show) and logs it; drain (key:
+    the machine) drains it automatically (auto_drain)."""
     now = now or time.time()
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     L, keys = RM.conf(name)["label"], ST.keys_of(st, name)
@@ -285,11 +291,12 @@ def plan(s, name, rs, st, now=None):
         """A task finished over there whose results the store does not have: queue its fetch, wait while it runs, report a failed
         one (kept: what stays as it is meanwhile) → the fetch task once it has succeeded, else None."""
         ft = io_task(s, "relay_fetch", key, since)
-        if ft is None or again(s, "relay_fetch", key, since, code):
+        retry = again(s, "relay_fetch", key, since, code, now)
+        if ft is None or retry:
             acts.append(dict(op="fetch", key=key))
         elif ft["status"] == "Success":
             return ft
-        elif ft["status"] not in LIVE:
+        elif ft["status"] not in LIVE and retry is False:
             stuck[alert_id("relayfetch", key)] = alert(f"fetching {key} from {L} failed on {M.hub()} task {ft['id']} ({ft['status']}); {kept}."
                                                        f" See pueue log {ft['id']}, then pueue remove {ft['id']} to retry next check",
                                                        machine=name, step="fetch", task=ft["id"], status=ft["status"])
@@ -362,16 +369,17 @@ def plan(s, name, rs, st, now=None):
                 sg = io_task(s, "relay_stage", key, since)
                 noslot = sg is not None and sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC
                 rf = refused.get(key)
+                retry = again(s, "relay_stage", key, since, code, now)
                 if rf and rf.get("bundle") == rs.get("bundle"):
                     acts[-1:] = ([dict(op="drop", key=key, rkey=key, gone=True)] if key in keys else []) + [dict(
                         op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
-                elif sg is None or sg["status"] == "Success" or noslot or again(s, "relay_stage", key, since, code):
+                elif sg is None or sg["status"] == "Success" or noslot or retry:
                     acts.append(dict(op="stage", key=key, nice=t["nice"]))
                     if noslot and now - since > proto.NOSLOT_ALERT:
                         stuck[alert_id("site", name, "stage")] = alert(
                             f"{key} for {L} has not been staged for {(now - since) / 3600:.0f} h (no CPU job slot, or the checkpoint source is still claimed)"
                             f" ({M.hub()} task {sg['id']}, retried every check)", key=key, hours=round((now - since) / 3600, 1), task=sg["id"])
-                elif sg["status"] not in LIVE:
+                elif sg["status"] not in LIVE and retry is False:
                     stuck[alert_id("relaystage", key)] = alert(f"staging {key} to {L} failed on {M.hub()} task {sg['id']} ({sg['status']}); claim kept."
                                                                f" See pueue log {sg['id']}, then pueue remove {sg['id']} to retry next check",
                                                                machine=name, step="stage", task=sg["id"], status=sg["status"])
@@ -387,35 +395,26 @@ def plan(s, name, rs, st, now=None):
                 acts.append(dict(op="rresume", key=key, rkey=a["key"]))
             elif ast == "input":  # remote side found missing inputs before starting (taskq.py missing): restage only the missing ones, rebuild views, then clear the marker
                 sg = io_task(s, "relay_stage", key, a.get("input_since") or since)
-                if (sg is None or sg["status"] == "Success" or (sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC)
-                        or again(s, "relay_stage", key, a.get("input_since") or since, code)):
+                retry = again(s, "relay_stage", key, a.get("input_since") or since, code, now)
+                if sg is None or sg["status"] == "Success" or (sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC) or retry:
                     acts.append(dict(op="restage", key=key))
-                elif sg["status"] not in LIVE:
+                elif sg["status"] not in LIVE and retry is False:
                     stuck[alert_id("relaystage", key)] = alert(f"restaging missing inputs for {key} to {L} failed on {M.hub()} task {sg['id']} ({sg['status']}); claim kept."
                                                                f" See pueue log {sg['id']}, then pueue remove {sg['id']} to retry next check",
                                                                machine=name, step="restage", task=sg["id"], status=sg["status"])
             elif ast == "failed":
                 ft = a.get("fail_tail") or {}
-                why, cls = taskq.tail_reason(ft), proto.fail_class(ft.get("lines"))
-                if refill.site_progress(view.get(key)):
-                    tries, done = proto.RETRY["progress"][3], events.retries(key, name, now)
-                    try:
-                        at = time.mktime(time.strptime(ft.get("time") or "", "%Y-%m-%d %H:%M:%S"))
-                    except ValueError:
-                        at = None
-                    at = max([at] + done[-1:]) + proto.retry_wait("progress", len(done) + 1) if at else None
-                    if len(done) < tries and at and now >= at:
-                        acts.append(dict(op="forget", key=key, rkey=a["key"], why=f"failed on {L} ({cls}) with progress; retry {len(done) + 1} of {tries}"))
-                    elif len(done) >= tries or not at:
-                        stuck[alert_id("site", name, "fail", key)] = alert(
-                            f"{key} ({a['key']}) failed on {L} with progress ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
-                            + (f" Last log line: {why}." if why else "")
-                            + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to give up: taskq.py release --worker {name} -- {key}",
-                            state="failed", progress=True, failures=a.get("failures"), why=why or None, cls=cls, retries=len(done))
-                else:
-                    acts[-1] = dict(op="release", key=key, skip=f"{proto.FAIL_SKIP}{L}" + (f": {why}" if why else ""), failed=True, reason=why, cls=cls,
-                                    why=f"failed on {L} with no progress ({cls}); released, {L} takes it again only after a wait (taskq show {key})")
-                    acts.append(dict(op="drop", key=key, rkey=a["key"]))
+                why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now)
+                due = taskq.retry_due(ft, done)
+                if due is not None and now >= due:
+                    acts.append(dict(op="forget", key=key, rkey=a["key"], why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
+                elif due is None:
+                    stuck[alert_id("site", name, "fail", key)] = alert(
+                        f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
+                        + (f" Last log line: {why}." if why else "")
+                        + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to run it elsewhere: taskq move {key} --to <executor>",
+                        state="failed", progress=bool(refill.site_progress(view.get(key))), failures=a.get("failures"), why=why or None, cls=cls,
+                        retries=len(done))
             elif ast == proto.S_BAD:
                 acts[-1] = dict(op="release", key=key, why=f"the {L} queue cannot read its spec ({a.get('note')}); handed back to be sent again")
                 acts.append(dict(op="drop", key=key, rkey=a["key"]))
@@ -461,10 +460,25 @@ def plan(s, name, rs, st, now=None):
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real not in mk and real not in rt and k.get("dropped"):
             acts.append(dict(op="drop", key=real, rkey=real, gone=True))
-    if rs["taskq"].get("paused"):
-        stuck[alert_id("site", name, "fail")] = alert(f"the {L} task queue failed {rs['taskq'].get('recent_failures')} times in {proto.hours(proto.PAUSE_WINDOW)}; claiming is paused",
-                                                      paused=True, failures=rs["taskq"].get("recent_failures"))
+    bad = auto_drain(name, now, {x["key"] for x in acts if x["op"] == "failtail"})
+    if bad:
+        acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
+                                                   + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
+    d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else switches.get("drain", name, now) or {}
+    if d.get("by") == proto.DRAIN_BY:
+        stuck[alert_id("site", name, "drained")] = alert(f"{L} was drained automatically ({d['why']}): running tasks finish, nothing new goes"
+                                                         f" there. Check the machine (disk, GPU, env); once fixed: taskq drain {name} --clear",
+                                                         machine=name, why=d["why"])
     return acts, stuck
+
+
+def auto_drain(name, now, new=()):
+    """Different tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this round)
+    -> sorted keys once they reach proto.DRAIN_FAILS and name is not drained already, else []."""
+    if switches.get("drain", name, now):
+        return []
+    keys = set(new) | events.failed_keys(name, now - proto.DRAIN_WINDOW)
+    return sorted(keys) if len(keys) >= proto.DRAIN_FAILS else []
 
 
 def site_for(name, rs, st, mtq):
@@ -472,8 +486,6 @@ def site_for(name, rs, st, mtq):
     Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count READY per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
     staged) and add back what they have already written (out_used)."""
-    if not any(M.working(name, w) for w in M.workers(name)):
-        return None, "no worker is inside its hours window (machines.py hours)"
     c, kinds, keys = RM.conf(name), M.kinds(name), ST.keys_of(st, name)
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
     spec = {t["key"]: t.get("spec") or {} for t in rs["taskq"]["tasks"]}
@@ -536,7 +548,7 @@ def assign(s, ctxs, stuck=None, placed=None):
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     if not mtq or not mtq.get("enabled") or mtq.get("paused"):
         off = switches.queue_off()
-        return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or paused" for n in ctxs}
+        return {}, {n: f"hub queue is off ({switches.why(off)})" if off else "hub queue is off or refusing claims (on-disk format)" for n in ctxs}
     if "error" in (s.get("pueue", {}).get(M.hub()) or {"error": 1}):  # staging is queued in hub pueue; running tasks are invisible
         return {}, {n: f"cannot read pueue on {M.hub()}" for n in ctxs}
     tasks, bad = [], {}  # bad {key: error}: one task's bad spec or plugin error stays with that task, the others are assigned
@@ -661,12 +673,23 @@ def execute(name, acts, s, run_add=None, stuck=None):
             elif a["op"] == "release":
                 r = master(f"release --worker {name}" + (f" --skip {shlex.quote(a['skip'])}" if a.get("skip") else "") + f" -- {shlex.quote(k)}")
                 msgs.append(f"{L} released {k}: {a['why']}" if r and r[0] == 0 else f"{L} failed to release {k}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
-                if r and r[0] == 0 and a.get("failed"):  # counted as a failure (taskq status: last 24 hours)
-                    events.add("relay", f"{k} failed on {L} ({a.get('cls') or 'error'})" + (f": {a['reason']}" if a.get("reason") else ""), kind=proto.EV_FAILED,
-                               key=k, site=name, data=dict(why=a.get("reason"), cls=a.get("cls")))
             elif a["op"] == "failtail":
                 if not taskq.write_fail_tail(k, a["tail"]):
-                    msgs.append(f"could not record the end of {k}'s log from {L} in the hub queue")
+                    msgs.append(f"could not record {k}'s failure on {L} in the hub queue")
+                    continue
+                why, cls = taskq.tail_reason(a["tail"]), proto.fail_class(a["tail"])
+                events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
+                           data=dict(why=why or None, cls=cls))
+            elif a["op"] == "drain":
+                try:
+                    switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)
+                except (OSError, ValueError) as e:
+                    msgs.append(f"could not drain {L}: {e}")
+                    continue
+                msgs.append(f"drained {L} (soft): {a['why']}")
+                sw, sst = push_switches(name, None, False, now=True)
+                msgs += sw
+                stuck.update(sst)
             elif a["op"] == "take":
                 r = master(f"take --worker {name} --assign -- {shlex.quote(k)}")
                 if r is None or r[0]:
@@ -720,10 +743,11 @@ def execute(name, acts, s, run_add=None, stuck=None):
             elif a["op"] == "forget":
                 r = RM.rtq(name, f"forget -- {shlex.quote(a['rkey'])}")
                 if r and r[0] == 0:
-                    msgs.append(f"cleared the failures of {k} on {L} so it resumes there ({a['why']})")
+                    taskq.ST().drop("failtail", k)
+                    msgs.append(f"cleared the failure record of {k} on {L} so it runs again there ({a['why']})")
                     events.add("relay", f"{k} retried on {L}: {a['why']}", kind=proto.EV_RETRY, key=k, site=name)
                 else:
-                    msgs.append(f"could not clear the failures of {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
+                    msgs.append(f"could not clear the failure record of {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
             elif a["op"] in ("rstop", "rresume"):
                 r = RM.rtq(name, ("stop --why stopped-from-hub-queue -- " if a["op"] == "rstop" else "resume -- ") + shlex.quote(a["rkey"]))
                 what = "stopped" if a["op"] == "rstop" else "resumed"
@@ -955,26 +979,24 @@ def sweep_orphans(ctxs):
 
 
 def push_switches(name, rs, dry, now=False, run=None):
-    """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
-    taskq pad off → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
-    that still run (they release their tasks and exit 0; a Slurm worker stops on reading the file). Writes only what differs
-    from what was last written there (meta switches_pushed:<machine>). rs: this round's remote state (its pueue jobs), or None
+    """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py
+    and gpu_pad.py), and SIGTERM the pueue workers a drain "on" covers that still run (they release their tasks and exit 0; a
+    Slurm worker stops on reading the file). Writes only what differs from what was last written there (meta
+    switches_pushed:<machine>). rs: this round's remote state (its pueue jobs), or None
     (now=True: taskq drain right after the change; a machine not reachable now, relay_remote.unreachable, is left to the next round).
     → (lines, {problem id: alert}); dry: the lines only."""
     m = RM.conf(name)
     L = m["label"]
     ws = M.workers(name)
     doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws})
-    pad = switches.gpu_pad_off(name)
-    was = switches.pushed(name) or {}
+    was = (switches.pushed(name) or {}).get("doc", {})
     jobs = (rs or {}).get("jobs")
     kill = [w for w in ws if (switches.drained(name, w["name"]) or {}).get("value") == "on" and m.get("scheduler") == "pueue"
             and (jobs is None or any(j[2] != "Done" for j in EX.of(name).tasks_of(w, jobs)))]
-    write = doc != was.get("doc", {}) or pad != bool(was.get("pad"))
+    write = doc != was
     if not write and not kill:
         return [], {}
-    what = (["switches" if doc else "no switches"] if doc != was.get("doc", {}) else []) \
-        + ([f"GPU pad {'off' if pad else 'back on'}"] if pad != bool(was.get("pad")) else []) + [f"stop {w['id']}" for w in kill]
+    what = (["switches" if doc else "no switches"] if write else []) + [f"stop {w['id']}" for w in kill]
     if dry:
         return [f"{L}: would push {', '.join(what)}"], {}
     why = now and RM.unreachable(name)
@@ -984,15 +1006,12 @@ def push_switches(name, rs, dry, now=False, run=None):
     msgs, stuck, aid = [], {}, alert_id("site", name, "switches")
     if write:
         r, f = R.q(RM.root(name)), proto.ROOT["overrides"]
-        pf = f"{r}/{proto.ROOT['queue']}/{proto.QUEUE['gpu_pad_off']}"
-        cmd = (f"mkdir -p {r}/{os.path.dirname(f)} && cat > {r}/{f}.tmp && mv {r}/{f}.tmp {r}/{f}"
-               + (f" && touch {pf}" if pad else f" && rm -f {pf}" if was.get("pad") else ""))
-        res = run(cmd, json.dumps(doc, ensure_ascii=False))
+        res = run(f"mkdir -p {r}/{os.path.dirname(f)} && cat > {r}/{f}.tmp && mv {r}/{f}.tmp {r}/{f}", json.dumps(doc, ensure_ascii=False))
         if res[0] != 0:
             stuck[aid] = alert(f"cannot write the switches on {L} ({RM.err_tail(res[1] + res[2], 150)}); a drain or GPU pad change"
                                " there waits until it can", after=60)
             return [], stuck
-        switches.mark_pushed(name, dict(doc=doc, pad=pad))
+        switches.mark_pushed(name, dict(doc=doc))
         msgs.append(f"{L}: pushed {', '.join(x for x in what if not x.startswith('stop '))}")
     for w in kill:
         ok, out = EX.of(name).stop_worker(name, lambda c: (lambda r: (r[0], r[1] + r[2]))(run(c)), w)

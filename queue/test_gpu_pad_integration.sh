@@ -18,7 +18,7 @@ cleanup() {
     rm -rf "${T:?}"
 }
 mkdir -p "$T/pad"
-cp "$HERE/gpu_pad.py" "$HERE/proto.py" "$T/pad/"
+cp "$HERE/gpu_pad.py" "$HERE/proto.py" "$HERE/common.py" "$T/pad/"
 cat > "$T/pad/fake_train.py" << 'EOF'
 import sys, time, torch
 x = torch.zeros(int(sys.argv[1]) * 1024 * 1024, dtype=torch.uint8, device=0)
@@ -79,6 +79,7 @@ export TASKQ_DATA=$T/bt
 export CUDA_VISIBLE_DEVICES=0
 export SLURM_JOB_ID=999001
 export TASKQ_GPU_PAD_SWITCH=$T/switch
+OFF='{"gpu_pad": {"value": "off", "until": null, "why": "integration test"}}'
 export TASKQ_GPU_PAD_BASE=$T/padsig
 export TASKQ_GPU_PAD_FLOOR_MIB=5000
 export TASKQ_GPU_PAD_TARGET_MIB=8000
@@ -127,14 +128,14 @@ U=$(used)
 check "training ended: does not release, memory stays at or above floor (now ${U}MiB)" test "$U" -ge 5000 -a "$U" -le 8300
 
 start_train; sleep 4
-touch "$T/switch"
+echo "$OFF" > "$T/switch"
 sleep 3
 stop_train
 U=$(used)
 aborted
-check "DISABLED releases and returns the cache (now ${U}MiB, at start ${BASE}MiB)" test "$U" -le $(( BASE + 300 ))
+check "switched off: releases and returns the cache (now ${U}MiB, at start ${BASE}MiB)" test "$U" -le $(( BASE + 300 ))
 wait_for 15 pad_gone
-check "pad exits after DISABLED" pad_gone
+check "pad exits once switched off" pad_gone
 kill "$SUP" 2> /dev/null; SUP=
 
 rm -f "$T/switch"
@@ -145,11 +146,11 @@ sleep 2
 check "TASKQ_GPU_PAD=0 does not start" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999002.log"
 unset TASKQ_GPU_PAD TASKQ_GPU_PAD_STARTED
 
-touch "$T/switch"
+echo "$OFF" > "$T/switch"
 export SLURM_JOB_ID=999003
 source "$HERE/gpu_pad_start.sh"
 sleep 2
-check "DISABLED switch takes effect before startup" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999003.log"
+check "switched off before startup: does not start" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999003.log"
 rm -f "$T/switch"
 unset TASKQ_GPU_PAD_STARTED
 

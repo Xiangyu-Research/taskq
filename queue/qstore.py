@@ -4,8 +4,8 @@
   DbStore:   the hub database's queue tables (db.py schema 5): the hub queue.
 
 Both keep the same records under the same names (proto.safe(key)): a record file there is a row here, its text the row's
-body, so a record reads the same whichever store holds it. The hub queue's master switch is the file ENABLED there and a
-"queue" row in the switch table here (off when its value is "off").
+body, so a record reads the same whichever store holds it. Only the hub queue has a master switch: the "queue" row in the switch
+table (off when its value is "off"); a file queue is always on.
 """
 import contextlib
 import glob
@@ -21,7 +21,7 @@ from common import atomic_write, write_json
 Q = proto.QUEUE
 safe = proto.safe
 ONE = ("stopped", "inputs", "released", "failtail")  # one record per task (mark rows)
-MANY = ("failures", "skips")                          # lines added per task (line rows)
+MANY = ("skips",)                                     # lines added per task (line rows)
 COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
 
 
@@ -178,7 +178,7 @@ class FileStore:
         self.claim_drop(key)
 
     def enabled(self):
-        return os.path.exists(self.path(Q["enabled"]))
+        return True
 
 
 class DbStore:

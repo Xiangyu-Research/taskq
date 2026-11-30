@@ -4,10 +4,10 @@ types through a plugin executors.py exporting EXECUTORS = {type: module or names
 The core reaches a type only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
 
 Every type provides the names in INTERFACE (run: fn(command) -> (exit code, output), run on that machine; m: its table entry):
-  RESIDENT                     True when its workers are resident, one per workers entry of the table (slots, hours windows);
+  RESIDENT                     True when its workers are resident, one per workers entry of the table (slots);
                                only such types may write workers
   check(name, m)               -> [problem]: what this type needs in the entry as written (taskq check)
-  workers(name, m)             -> [dict(name, id, kind, group, gpu, cpus, slots, hours, idle, wait)] (mtab.workers; m with defaults)
+  workers(name, m)             -> [dict(name, id, kind, group, gpu, cpus, slots, idle, wait)] (mtab.workers; m with defaults)
   groups(name, ws)             -> {pueue group: (parallel, gpu, {env})} it runs on that machine, given its workers (mtab.groups)
   status_args(name)            -> {arg: value} the hub adds to site_ops status's args
   read_status(A)               -> raw scheduler output or None; runs on the executor inside site_ops status (A: its args)

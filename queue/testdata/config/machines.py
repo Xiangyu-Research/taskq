@@ -2,7 +2,7 @@
 physical machine:
   hub          hub queue and store (home of results) (whichever machine runs the tests is this one); its root holds the bundle
                used to run store operations
-  site-pueue   pueue executor: GPU 1 all day, GPU 0 in an hours window (60 minutes of quiet after someone else used it), plus
+  site-pueue   pueue executor: GPU 1, GPU 0 (60 minutes of quiet after someone else used it), plus
                one CPU worker
   site-slurm   Slurm executor (GPU and CPU jobs), also the archive backup
   site-slurm2  another Slurm account (GPU jobs only; same hostname as site-slurm, told apart by TASKQ_MACHINE)
@@ -36,7 +36,7 @@ MACHINES = {
                        conda=(FAKE_CONDA, "w0"), envs={"base": ("conda", "w0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
                                                        "alt2": ("venv", FAKE + "/venv/alt2", "base")},
                        workers=[dict(gpu="1"),
-                                dict(gpu="0", hours=[("09:00", "09:00", None, None)], idle=60),  # all day, start = end: independent of the current time
+                                dict(gpu="0", idle=60),
                                 dict(cpus=8)],
                        disk=("/mnt/disk1", 40, 15), gpu_log=True, tunnel=("push", "pull"), budget=(100, 50),
                        task_vars=WS_TASK_VARS),

@@ -322,42 +322,9 @@ def claim_info(key):
     return ST().claim(key)
 
 
-def code_now():
-    """Name of the bundle in use here (code/current under the root); "" when not in an executor root (no TASKQ_ROOT or code/current)."""
-    r = os.environ.get("TASKQ_ROOT")
-    c = os.path.join(os.path.expanduser(r), proto.ROOT["current"]) if r else ""
-    return os.path.basename(os.path.realpath(c)) if c and os.path.islink(c) else ""
-
-
-def code_mine():
-    """Name of the bundle this process runs from (this file is under code/<bundle> in the root); "" when not in a bundle."""
-    r = os.environ.get("TASKQ_ROOT")
-    if not r:
-        return ""
-    code = os.path.realpath(os.path.dirname(os.path.join(os.path.expanduser(r), proto.ROOT["current"])))
-    me = os.path.realpath(HERE)
-    return os.path.relpath(me, code).split(os.sep)[0] if me.startswith(code + os.sep) else ""
-
-
-def fail_lines(key=None):
-    """Countable failures in failures/ -> [(timestamp, job, reason)]: on the bundle in use, and ones not run from a bundle (empty bundle field);
-    when the bundle in use here is unknown (not in an executor root), all count. key=None: all tasks."""
-    now, out = code_now(), []
-    for ln in ST().lines("failures", key):
-        x = ln.split("\t")
-        if len(x) != 4:
-            continue
-        if now and x[3] and x[3] != now:
-            continue
-        try:
-            out.append((time.mktime(time.strptime(x[0], "%Y-%m-%d %H:%M:%S")), x[1], x[2]))
-        except ValueError:
-            pass
-    return out
-
-
-def failures(key):
-    return len(fail_lines(key))
+def failed(key):
+    """Has key a failure record here (failtail/<key>)?"""
+    return ST().get("failtail", key) is not None
 
 
 def read_tail(path):
@@ -396,44 +363,46 @@ def fail_tail(key):
 
 
 def tail_reason(tail, width=200):
-    """The line of a failure tail that most likely says why: the last one that is not the runner's own end, stall or done line."""
+    """The line of a failure tail that most likely says why: the last one that is not the runner's own end, stall or done line;
+    none: the reason release --failed gave."""
     import re
     skip = [re.compile(proto.LOG_ENDED), re.compile(proto.LOG_STALLED), re.compile(r"^" + proto.LOG_TS + r"(?:\.\d+)?:? ?$")]
     for ln in reversed((tail or {}).get("lines") or []):
         if ln.strip() and not ln.startswith(proto.DONE_LINE) and not any(r.match(ln) for r in skip):
             return " ".join(ln.split())[:width]
-    return ""
+    return " ".join(((tail or {}).get("why") or "").split())[:width]
 
 
-def skip_state(key, now=None):
-    """Which executors do not take key now -> (set of workers, {worker: when its failure skip expires}). A skip for any other reason
-    always counts; failure skips (proto.FAIL_SKIP, written by the relay) count while that executor's run of failures (each within
-    RETRY_KEEP of the next) has used up RETRY skip, or until the last one plus its wait."""
-    now = time.time() if now is None else now
-    out, at, fails = set(), {}, {}
-    for ts, w, why in skips(key):
-        if why.startswith(proto.FAIL_SKIP):
-            fails.setdefault(w, []).append(ts)
-        else:
-            out.add(w)
-    for w, tss in fails.items():
-        if w in out:
-            continue
-        tss.sort()
-        n = 1
-        while n < len(tss) and tss[-n] - tss[-n - 1] <= proto.RETRY_KEEP:
-            n += 1
-        until = tss[-1] + proto.retry_wait("skip", n)
-        if n >= proto.RETRY["skip"][3]:
-            out.add(w)
-        elif now < until:
-            out.add(w)
-            at[w] = until
-    return out, at
+def retry_due(tail, done):
+    """When the hub runs a failed task again on its executor (proto.RETRY_CLASSES, RETRY_WAITS) -> epoch seconds; None: it needs
+    you (a class that is not retried, or the waits are used up). tail: its failure record; done: times of its automatic retries."""
+    if proto.fail_class(tail) not in proto.RETRY_CLASSES or len(done) >= len(proto.RETRY_WAITS):
+        return None
+    try:
+        at = time.mktime(time.strptime(tail.get("time") or "", "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return None
+    return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
+
+
+def retry_at(key, tail):
+    """{executor: when the hub runs key again there} for a failure record the relay copied from that executor, when it is retried
+    automatically; otherwise {}."""
+    m = (tail or {}).get("machine")
+    if not m:
+        return {}
+    import events
+    due = retry_due(tail, events.retries(key, m))
+    return {m: due} if due else {}
+
+
+def skipped(key):
+    """Executors that released key as unable to run it (skips/) -> set of names."""
+    return {w for _, w, _ in skips(key)}
 
 
 def skips(key=None):
-    """Records in skips/ -> [(timestamp, worker, reason)]: a task this machine cannot run (usually does not fit); only this machine stops claiming it, and it is not a failure (does not affect MAX_FAIL or pausing). key=None: all tasks."""
+    """Records in skips/ -> [(timestamp, worker, reason)]: a task this machine cannot run (usually does not fit); only this machine stops claiming it, and it is not a failure. key=None: all tasks."""
     out = []
     for ln in ST().lines("skips", key):
         f = ln.split("\t")
@@ -478,10 +447,15 @@ def _mark_released(key, worker, why):
     ST().put("released", key, f"{time.time()} {worker} {proto.RELEASE_WHY[why]}\n")
 
 
-def recent_failures(window=proto.PAUSE_WINDOW):
-    """Number of countable failures in the whole queue in the last window seconds (fail_lines)."""
-    cut = time.time() - window
-    return sum(t >= cut for t, _, _ in fail_lines())
+def recent_failures(window=proto.DRAIN_WINDOW):
+    """Tasks whose failure record was written in the last window seconds."""
+    cut, n = time.time() - window, 0
+    for name in ST().names("failtail"):
+        try:
+            n += time.mktime(time.strptime(json.loads(ST().get("failtail", name) or "")["time"], "%Y-%m-%d %H:%M:%S")) >= cut
+        except (ValueError, KeyError, TypeError):
+            pass
+    return n
 
 
 def state(t, f):
@@ -507,8 +481,9 @@ def state(t, f):
         if rel is None or f["at"] - age > rel + 5:  # the log moved on after the release (or was never released): someone outside the queue is training
             # (at and age come from the same measurement: time.time() here would drift by however long reading the facts took)
             return "busy", f"part log updated {age / 60:.0f} minutes ago"
-    if failures(t["key"]) >= proto.MAX_FAIL:
-        return "failed", f"failed {failures(t['key'])} times"
+    if failed(t["key"]):
+        ft = fail_tail(t["key"]) or {}
+        return "failed", f"failed {ft.get('time') or ''}".rstrip() + (f" on {ft['machine']}" if ft.get("machine") else f", job {ft.get('job')}" if ft.get("job") else "")
     return "free", ""
 
 
@@ -548,8 +523,6 @@ def _claim(a, pick):
         return PAUSED, None
     with Lock():
         tasks = read_tasks()  # a task added meanwhile has no facts yet: claimed next time
-        if recent_failures() >= proto.PAUSE_N:
-            return PAUSED, None
         for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"])):
             if t["key"] in a.exclude:
                 continue
@@ -589,7 +562,7 @@ def has_progress(t, f):
     rel = released_info(t["key"])
     if rel and rel[2] in (proto.RELEASE_WHY["missing"], proto.RELEASE_WHY["skip"]):
         return False
-    return failures(t["key"]) == 0 and f["ran"]
+    return not failed(t["key"]) and f["ran"]
 
 
 def run_args(t):
@@ -706,24 +679,24 @@ def _release(a, key):
         return
     if a.skip:
         ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
-    if a.failed:
-        ST().add_line("failures", key, proto.FAIL_LINE_FMT % (time.strftime('%F %T'), a.worker, ' '.join(a.failed.split()), code_mine()))
-        if owns(ci, a):
-            _record_tail(key, ci, a)
     if owns(ci, a):
+        if a.failed:
+            _record_tail(key, ci, a)
+        else:
+            ST().drop("failtail", key)
         _mark_released(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
         ST().claim_drop(key)
 
 
 def _record_tail(key, ci, a):
-    """failtail/<key> for a failed run: the end of the part log of this claim (its log tag, else the worker); no log -> the reason."""
+    """failtail/<key> for a failed run: release's reason and the end of the part log of this claim (its log tag, else the worker)."""
     log = f"{safe(key)}{proto.SAFE}{ci.get('log') or ci['worker']}_{proto.LOG_PART}1.log"
     try:
         data = cfg.data_dir()
     except Exception:  # noqa: BLE001  no data dir here: the failure is still recorded
         data = ""
     lines = read_tail(os.path.join(data, proto.TASK_LOGS, log)) if data else []
-    write_fail_tail(key, dict(time=time.strftime('%F %T'), job=str(a.worker), log=log, lines=lines or [' '.join(a.failed.split())]))
+    write_fail_tail(key, dict(time=time.strftime('%F %T'), job=str(a.worker), log=log, lines=lines, why=' '.join(a.failed.split())))
 
 
 def cmd_missing(a):
@@ -762,33 +735,30 @@ def cmd_unskip(a):
 
 
 def _clear_failures(k):
-    """Remove key's failure lines and failure tail -> what was removed, in words."""
-    n = ST().keep_lines("failures", k, lambda ln: False)
-    out = [f"{n[0]} failure(s)"] if n and n[0] else []
-    return out + (["the failure tail"] if ST().drop("failtail", k) else [])
+    """Remove key's failure record -> what was removed, in words."""
+    return ["the failure record"] if ST().drop("failtail", k) else []
 
 
 def cmd_forget(a):
-    """Clear the failures of keys in this queue (failures and failtail), so a task that failed here is claimed again and resumes
-    from its progress (the hub's taskq retry and automatic retries call it on the executor)."""
+    """Clear the failure record of keys in this queue, so a task that failed here is claimed again and resumes from its progress
+    (the hub's taskq retry and automatic retries call it on the executor)."""
     with Lock():
         for k in a.keys:
             got = _clear_failures(k)
-            print(f"{k}: removed {', '.join(got)}" if got else f"{k}: no failures recorded")
+            print(f"{k}: removed {', '.join(got)}" if got else f"{k}: no failure recorded")
     return 0
 
 
 def cmd_retry(a):
-    """Let failed or skipped tasks run again: remove their skip lines (--worker: only that executor's), failures and failure tail
-    here, and on the hub also clear the failures in the queue of the executor each one is assigned to (relay_remote.push_forget)."""
+    """Let failed or skipped tasks run again: remove their skip lines (--worker: only that executor's) and failure record here, and
+    on the hub also clear the failure record in the queue of the executor each one is assigned to (relay_remote.push_forget)."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
     tasks = read_tasks()
     keys = list(a.keys) + [t["key"] for t in tasks if a.exp and t.get("exp") == a.exp]
     if a.all_failed:
         tails = ST().names("failtail")
-        keys += [t["key"] for t in tasks if safe(t["key"]) in tails or ST().lines("failures", t["key"])
-                 or any(why.startswith(proto.FAIL_SKIP) for _, _, why in skips(t["key"]))]
+        keys += [t["key"] for t in tasks if safe(t["key"]) in tails]
     keys = list(dict.fromkeys(keys))
     if not keys:
         print("nothing to retry (give keys, --exp or --all-failed)", file=sys.stderr)
@@ -1086,11 +1056,11 @@ def cmd_set_nice(a):
     return 0 if have >= set(a.keys) else GONE
 
 
-RECORDS = ("failures", "stopped", "inputs", "released", "failtail")  # records removed together with the task (executor queues also remove skips/)
+RECORDS = ("stopped", "inputs", "released", "failtail")  # records removed together with the task (executor queues also remove skips/)
 
 
 def cmd_remove(a):
-    """Remove tasks nobody is working on (for example, move steps queued on a stopped executor back to the hub). Not removed when a live claim exists (any state) or the part log just changed. Removal also deletes failures, stop, missing-input and release records and the stale claim (the same key added later is a new task); skips/ are removed only in an executor queue (records with a spec), and kept in the hub queue (a machine that cannot run it may still be able to later).
+    """Remove tasks nobody is working on (for example, move steps queued on a stopped executor back to the hub). Not removed when a live claim exists (any state) or the part log just changed. Removal also deletes the failure record, stop, missing-input and release records and the stale claim (the same key added later is a new task); skips/ are removed only in an executor queue (records with a spec), and kept in the hub queue (a machine that cannot run it may still be able to later).
     Result files are left alone. Exit code 0 removed (keys already absent are skipped); REFUSED not removed; GONE none of them were in the queue (nothing removed).
     The tasks' files are read before the lock (they may be on the store); claims and records are checked under it."""
     by = {t["key"]: t for t in read_tasks()}
@@ -1185,16 +1155,16 @@ def cmd_show(a):
     if s:
         for k in ("env", "cmd", "out", "done", "inputs"):
             print(f"  {k:6} {s[k]}")
-    for ts, w, why in sorted(fail_lines(t["key"]))[-5:]:
-        print(f"  failed {time.strftime('%F %T', time.localtime(ts))} {w}: {why}")
     for ts, w, why in sorted(skips(t["key"]))[-5:]:
         print(f"  skipped {time.strftime('%F %T', time.localtime(ts))} by {w}: {why}")
-    for w, at in sorted(skip_state(t["key"])[1].items()):
-        print(f"  {w} may take it again from {time.strftime('%F %T', time.localtime(at))} (automatic retry; taskq retry {t['key']} for now)")
     ft = fail_tail(t["key"])
     if ft:
         on = f" on {ft['machine']}" if ft.get("machine") else ""
-        print(f"  last failure {ft.get('time')}{on}, job {ft.get('job')}, {proto.TASK_LOGS}/{ft.get('log')}, its last {len(ft['lines'])} lines:")
+        print(f"  failed {ft.get('time')}{on}, job {ft.get('job')}: {ft.get('why') or '?'}")
+        for w, at in sorted(retry_at(t["key"], ft).items()):
+            print(f"  runs again on {w} from {time.strftime('%F %T', time.localtime(at))} (automatic retry; taskq retry {t['key']} for now)")
+        if ft["lines"]:
+            print(f"  {proto.TASK_LOGS}/{ft.get('log')}, its last {len(ft['lines'])} lines:")
         for ln in ft["lines"]:
             print(f"    | {ln}")
     return 0
@@ -1218,17 +1188,16 @@ def local_status(full=None):
             out.append(dict(t, spec=s, state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                             assigned=ci.get("assigned"), beat=ci.get("beat")))
             continue
-        sk, at = skip_state(t["key"])
+        ft = fail_tail(t["key"]) if safe(t["key"]) in tails else None
         out.append(dict(t, spec=s, state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                         assigned=ci.get("assigned"), input_since=(input_info(t["key"]) or (None,))[0],
                         beat=ci.get("beat"), log_age=f["log_age"] if f else None,
                         task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker"))) if f and ci else None),
-                        out_age=f["out_age"] if f and st == "claimed" else None, failures=failures(t["key"]),
-                        skipped_by=sorted(sk), progress=has_progress(t, f),
-                        fail_tail=fail_tail(t["key"]) if safe(t["key"]) in tails else None, retry_at=at))
-    nf = recent_failures()
+                        out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
+                        skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
+                        fail_tail=ft, retry_at=retry_at(t["key"], ft)))
     day = [w for ts, w, _ in skips() if ts >= time.time() - 86400]
-    return dict(enabled=ST().enabled(), tasks=out, recent_failures=nf, paused=nf >= proto.PAUSE_N,
+    return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),
                 recent_skips={w: day.count(w) for w in set(day)})
 
 
@@ -1297,8 +1266,8 @@ def queue_text(s):
     """A queue's status (local_status(), or an executor's read over ssh) as text, the one format of taskq status --queue and
     taskq site status: the head, one line per task not done (nice, key, env, state, note), counts per state."""
     tasks = s["tasks"]
-    out = [f"master switch: {'on' if s.get('enabled') else 'off'}; {len(tasks)} tasks"
-           + (f"; {s.get('recent_failures')} failures in the last {proto.hours(proto.PAUSE_WINDOW)}, claiming paused" if s.get("paused") else "")]
+    out = [f"{len(tasks)} tasks" + ("" if s.get("enabled") else "; the queue is off (taskq queue --clear)")
+           + ("; claiming refused (on-disk format)" if s.get("paused") else "")]
     n = {}
     for t in tasks:
         n[t["state"]] = n.get(t["state"], 0) + 1
@@ -1353,10 +1322,10 @@ def main(argv):
     p.add_argument("keys", nargs="+")
     p = sub.add_parser("forget")
     p.add_argument("keys", nargs="+")
-    p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips, failures and failure tail here and on the executor holding them")
+    p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips and failure record here and on the executor holding them")
     p.add_argument("--worker", "--site", dest="worker", metavar="EXECUTOR", help="only that executor's skips and claim")
     p.add_argument("--exp", help="every task of this experiment")
-    p.add_argument("--all-failed", action="store_true", help="every task with failures, a failure tail or a failure skip")
+    p.add_argument("--all-failed", action="store_true", help="every task with a failure record")
     p.add_argument("keys", nargs="*")
     p = sub.add_parser("take")
     p.add_argument("--worker", required=True)

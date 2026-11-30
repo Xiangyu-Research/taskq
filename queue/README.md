@@ -74,7 +74,6 @@ side to expand.
 | `ssh` | `str?` | `None` | ssh name the hub connects to; None = the machine the hub runs on |
 | `agent` | `bool` | `False` | the hub reaches this machine through its resident agent (taskq site agent install) instead of ssh |
 | `ssh_master` | `bool` | `False` | ssh only over a persistent connection (ControlMaster); do not connect while it is down |
-| `tz` | `str?` | `None` | this machine's time zone (IANA name, e.g. Asia/Kuala_Lumpur); worker hours use it; None = local time zone |
 | `conda` | `pair` | `None` | (conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install) |
 | `pueue` | `str` | `'~/.local/bin/pueue'` | pueue location |
 | `disk` | `disk?` | `None` | (dir to check, alert below this many GB free, urgent below this many GB or None) |
@@ -113,7 +112,6 @@ Each worker of a pueue executor (each entry in `workers`):
 | `gpu` | `str?` | `None` | which GPU (CUDA_VISIBLE_DEVICES); None = a CPU-only worker |
 | `cpus` | `int?` | `None` | most cores to use; None = all |
 | `slots` | `int` | `1` | how many run at once |
-| `hours` | `hours` | `()` | claim and run only in these hours: [(start HH:MM, end HH:MM, first day or None, last day or None)]; empty = all day |
 | `idle` | `int?` | `None` | minutes the GPU must be idle after someone else used it before starting |
 | `wait` | `int?` | `None` | most minutes to wait while the GPU is busy |
 <!-- /fields -->
@@ -181,13 +179,12 @@ force; `proto.SWITCHES` lists the kinds:
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (pueue: SIGTERM to the worker's group; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | as `policy.py` `PAUSE`: no connections or sends |
 | `hold` (`taskq hold`) | step pattern | added to `HOLD` |
-| `gpu_pad` (`taskq pad off`) | executor | `off`: the hub makes that machine's `R/queue/gpu_pad_DISABLED` (and removes it when the switch ends, only if the hub made it) |
+| `gpu_pad` (`taskq pad off`) | executor | `off`: that machine's Slurm jobs start no GPU pad, and a running pad releases its memory and exits |
 
 Executors get their part each round (`relay.push_switches`, and at once after `taskq drain` or `taskq pad off`, set or cleared): `R/state/overrides.json`
-(`ROOT["overrides"]`: each drained worker id, or `*` for the whole machine, with its value, end time and reason) and the GPU pad
-file; a write that fails alerts `site:<machine>:switches` and is retried next round. The end time travels with the entry, so a drain
-ends on time even while the hub cannot reach the machine. `machines.py` worker `hours` stay the weekly timetable; a one-off stop is a
-drain.
+(`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, and under `gpu_pad` the GPU pad switch, each
+with its value, end time and reason); a write that fails alerts `site:<machine>:switches` and is retried next round. The end time
+travels with the entry, so a drain or a GPU pad switch ends on time even while the hub cannot reach the machine.
 
 ### Experiment table
 
@@ -330,19 +327,21 @@ The hub queue and each executor queue are the same kind of queue (`queue/taskq.p
 arrival `order`, key, recipe, params), `claims/<key>/` is a claim (heartbeat every 5 minutes, stale after 20 minutes without one), and
 there are records for failures, skips, missing inputs, releases and stops. Task states are in `proto.STATES`. The hub keeps the same
 records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `line`, `switch`, `intent`), each
-edit one transaction; executor queues stay files. The hub queue has no `ENABLED` file: its master switch is the `queue` row of `switch`.
+edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
+queue is always on (to stop a machine, `taskq drain`).
 
-A failure keeps the end of its own log: `release --failed` also writes `failtail/<key>`, the last 50 lines of the run's part log (each
-cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage return), and the hub's check copies
+A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAIL_TAIL_FIELDS`) with the reason given and the last 50
+lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
+return). While it is there the task is failed and nobody claims it; the worker keeps no other count of failures. The hub's check copies
 it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it, and
 `--spec` with the failure and skip records; `taskq status --queue` and `taskq site status` add its last meaningful line (`; last failure: ...`) to
-the task's line, and the hub's release, event and alert for the failure name it too.
+the task's line, and the hub's event and alert for the failure name it too.
 
-`taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`), failures and failure
-tail in the hub queue, clears the failures in the queue of the executor holding the task (`relay_remote.push_forget`), and logs an
-`EV_RETRY_CLEAR` event from which automatic retries count again. `taskq retry worker <machine>/<worker>` does the same for a pueue
-worker whose restarts are used up: a worker whose pueue task failed is started again by the next round after the `RETRY["worker"]` wait
-(at once, then 30 min, 1 h), three times, then reported.
+`taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`) and the failure record
+in the hub queue and in the queue of the executor holding the task (`relay_remote.push_forget`), and logs an `EV_RETRY_CLEAR` event
+from which automatic retries count again. `taskq retry worker <machine>/<worker>` does the same for a pueue worker whose restarts are
+used up: a worker whose pueue task failed is started again by the next round after each wait in `proto.WORKER_WAITS` (at once, then
+30 min, 1 h), then reported.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
@@ -352,7 +351,7 @@ on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to execut
 commands, and a local executor's calls drop `TASKQ_TASK` with the other hub-only variables.
 
 Claim order: lower nice first; within a nice, half-done tasks first (has a checkpoint, or this machine has part logs and no failure record);
-then arrival order. The whole queue pauses claiming after 3 failures in 3 hours. A `taskq stop`ped task is not claimed again; a worker
+then arrival order. A `taskq stop`ped task is not claimed again; a worker
 of the same queue running it stops and releases it within 30 seconds, while for a task the hub sent to an executor the stop reaches
 the executor at the hub's next check (every 30 minutes); `taskq resume` undoes it. After the release the entry stays in the
 executor's queue as `stopped` (its results kept) and does not disappear: check that a stop has finished by the "released" line in
@@ -384,9 +383,9 @@ on stdin (from a file only its account can read, already unlinked), `run_task.sh
 `archive_task.sh` gets the spec the same way, and the worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
-for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal or hours window, stall
+for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal, stall
 handling, a claim taken over) release the task without a failure; a task whose training or `run_task.sh` dies of a signal the worker
-did not send (an out-of-memory killer, an admin) is released as a failure, so one killed every time reaches the failure limit.
+did not send (an out-of-memory killer, an admin) is released as a failure, which the hub retries as `killed` (see "Failures").
 
 #### Env vars of workers and tasks
 
@@ -444,7 +443,6 @@ of what has stopped, runs `on_exit` and exits 1.
 | `resident` | resident worker in a pueue group: worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, the hub starts it again next round) |
 | `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs; an entry past its end time no longer counts |
-| `window` | the machine table worker's `hours`: do not claim outside the window; at the end of the window stop and release current tasks and exit |
 | `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there and the usage records show no one else in the last `idle` minutes; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free (`run_task.sh` waits the same way when started by hand) |
 | `gpu_share` | a second task on one GPU: after the first has trained for a while, claim another when average utilisation is low and half the memory is still free |
 
@@ -459,7 +457,7 @@ missing part of the interface. Each type provides (full signatures in the `sites
 
 | name | used by | what |
 |---|---|---|
-| `RESIDENT` | `taskq check`, `taskq status` | workers are resident, one per `workers` entry (slots, hours windows); only such types may write `workers` |
+| `RESIDENT` | `taskq check`, `taskq status` | workers are resident, one per `workers` entry (slots); only such types may write `workers` |
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
 | `workers(name, m)`, `groups(name, ws)` | `mtab.workers`, `mtab.groups` | worker list; the pueue groups it runs on the machine |
 | `status_args(name)`, `read_status(A)`, `parse_status(name, raw)` | `relay.remote_status`, `site_ops status` | extra status args; the raw read on the executor (inside the bundle); the hub's parse into the remote status (`jobs`, `squeue`) |
@@ -494,12 +492,8 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
    - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
      backup machine; release only after success);
-   - failed there: no progress -> `release --skip "failed on <machine>: ..."` (`proto.FAIL_SKIP`): that machine takes it again only after
-     the `RETRY["skip"]` wait (1 h, 3 h, 9 h), and after the fourth failure in a row (each within `RETRY_KEEP` of the next) not until
-     `taskq retry`; with progress -> keep the claim and, after the `RETRY["progress"]` wait from the failure, `forget` there (`taskq.py
-     forget`: clears its failures and failure tail, so a worker there claims it again and resumes), at most three times (`proto.EV_RETRY`
-     events count them), then report it with the failure class (`proto.FAIL_CLASSES` on the failure tail: oom, missing, killed, error);
-     a failure tail there that the hub queue does not have yet -> `failtail` (copied into the hub queue for `taskq show`);
+   - failed there: keep the claim and follow the retry policy (see "Failures" below): `forget` there once its wait has passed, or report
+     it; a failure record there that the hub queue does not have yet -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`;
      `taskq nice` on the hub does the `rnice` part at once for the keys it changes (`relay_remote.push_nice`: reads that queue, then
      `set-nice` there for keys queued or running there; a running task keeps running, only its stored nice changes; keys not sent yet,
@@ -515,8 +509,8 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    - in that queue but no longer assigned to this machine in the hub queue (released, assigned elsewhere, removed): running -> reported;
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again at the next
-     check, reported only after `XFER_TRIES` (`relay.py`) failures within one claim since the bundle last changed (a new bundle gets
-     fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by the health check. Blob work
+     check after each wait in `proto.XFER_WAITS` (from the failed run's end), and reported once those are used up, counting failures
+     within one claim since the bundle last changed (a new bundle gets fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by the health check. Blob work
      for one executor (`missing` -> `ingest` -> `push` -> `view`) runs one transfer at a time (a lock per executor on the hub), so
      stagings sharing files do not send the same blob twice.
 3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
@@ -528,11 +522,28 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains; with `blob_cap`
    the blobs disk is counted separately), plugin accepts, and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
-4. **Do** (`finish`): carry it out, then top up workers: on a pueue machine start a worker when it is in its hours, none is alive, the
+4. **Do** (`finish`): carry it out, then top up workers: on a pueue machine start a worker when none is alive, the
    previous one did not fail, and there is a ready unclaimed task of that kind there; on a Slurm machine submit jobs by the rules above.
    How many to start is computed only here; adapters in `sites/` only read state and follow instructions.
 
-Alert when a machine is unreachable for more than 2 hours; send no tasks while all workers are outside their hours. Tasks assigned to a
+#### Failures
+
+One policy, at the hub (`relay.plan`), by the class of the failure record (`proto.fail_class`: the first of `proto.FAIL_CLASSES` whose
+pattern its log lines or reason match; none: `error`):
+
+| class | what the hub does |
+| --- | --- |
+| `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `proto.RETRY_WAITS` (30 min, 1.5 h, 4.5 h, measured from the failure or the last retry), runs `taskq.py forget` there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
+| `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`) |
+
+`proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
+count from zero again. When `proto.DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
+since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
+nothing new goes there, and a pushed problem stands until `taskq drain <machine> --clear`. Inside one job, the worker's own guards
+stay: a task that stalls is released and not claimed again by that job (stalling again within a week records a failure), and a job
+whose tasks fail shortly after start stops claiming.
+
+Alert when a machine is unreachable for more than 2 hours. Tasks assigned to a
 name that is not an executor are reported by `feed.py`.
 
 #### Bundle gate
@@ -694,7 +705,7 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   the hub has needs a scope: `read` to read, `operate` to change the hub queue (`add`, `set`, `nice`, `stop`, `rm`, `move`,
   `note`, `drain` and the like), `admin` to run the hub itself (`tick`, `queue`, `plan`, `site ...`, `db ...`, `device ...`);
   some options need more (`intents --drop` operate, `add --spec-stdin` admin, since a resolved spec can run any
-  command). `POST /device/api/v2/runs` with `{argv, stdin, files, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
+  command). `POST /device/api/v3/runs` with `{argv, stdin, files, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
   answers its state at once (`API_RUN`); `GET runs/<id>?out=<byte>&err=<byte>&wait=<seconds>` is what it printed from those
   offsets on (cut at character boundaries, at most 256 KiB of each; `more` when more is there already), waiting up to 20 seconds
   for something new or its end; `POST runs/<id>/stop` asks it to stop. Only the device that started a run sees it. The file
@@ -711,8 +722,8 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   it first` for a command of scope operate or admin; a read-only one runs in the live project, its state saying so (`pushed`
   false). Commands that run the hub itself (scope admin, but `plan`) and requests without a commit run in the live project.
 - **Gateway** (`sync/web.py`, on the file service): the same documents under two mounts, `/ui/` for people and `/device/` for
-  machines. `GET <mount>api/v2/` says the API version and who is asking (kind, name, scope);
-  `GET <mount>api/v2/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
+  machines. `GET <mount>api/v3/` says the API version and who is asking (kind, name, scope);
+  `GET <mount>api/v3/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
   live project (`~/.config/taskq/live.json`, so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
   once, each within 60 seconds. When a new one does not come within 10 seconds (a cold or busy disk), the request gets the
   document kept from before instead, when it is at most 15 minutes old and was made since the last change to the queue, while
@@ -787,8 +798,9 @@ grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`),
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
-Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq pad off <machine>` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
-env vars.
+Switched off while the executor root's `R/state/overrides.json` has a `gpu_pad` entry in force (`taskq pad off <machine>`, see "Day-to-day switches"):
+`gpu_pad_start.sh` starts no pad (`gpu_pad.py off`) and does not restart one that exits, and a running pad releases its memory and exits.
+Thresholds can also be given through `TASKQ_GPU_PAD_*` env vars.
 
 ### Envs
 
@@ -848,10 +860,10 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | path | contents |
 |---|---|
 | `code/<bundle>/`, `code/current` | bundles; `current` points at the one in use |
-| `queue/` | this machine's task queue (`ENABLED` is the master switch: without it queued workers exit at start) |
+| `queue/` | this machine's task queue |
 | `blobs/<first two>/<sha256>` | data files (may be symlinks to another disk) |
 | `data/` | data dir: task views and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what the health check last read from each part log; only new or changed logs are read again), `logs/workers/` |
-| `state/` | `pins/`, `envs/` (env `.ok`), `hashes.db`, `view.lock`, `deploy.lock`, `format` (on-disk format stamp) |
+| `state/` | `pins/`, `envs/` (env `.ok`), `hashes.db`, `view.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
 | `tmp/` | half-transferred files |
 | `envs/` | envs built on this machine |
 

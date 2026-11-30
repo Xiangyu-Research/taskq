@@ -128,7 +128,8 @@ def env_for(core, q, data, **kw):
     """Environment for running core's scripts on queue q with data dir data, core's own test config."""
     td = os.path.join(core, "queue", "testdata")
     e = dict(os.environ, TASKQ_CONFIG=os.path.join(td, "config"), TASKQ_PLUGINS=os.path.join(td, "plugins"), TASKQ_DIR=q,
-             TASKQ_DATA=data, TASKQ_MACHINE=MACHINE, COMPAT_RUN_TASK=RUN_TASK, PYTHONDONTWRITEBYTECODE="1")
+             TASKQ_DATA=data, TASKQ_MACHINE=MACHINE, TASKQ_LOGIN=os.path.join(T, "nologin"), COMPAT_RUN_TASK=RUN_TASK,
+             PYTHONDONTWRITEBYTECODE="1")
     e.update(kw)
     return e
 
@@ -263,10 +264,10 @@ ok(f"worker missing: not our claim -> exit {MISSING_NOT_OURS}; ours -> exit 0, i
 for _ in range(2):
     k, t = claim_one()
     worker("release", "--worker", "pw", "--token", t, "--failed", "boom", "--", k)
-r = worker("next", "--worker", "pw", "--envs", "base", "--device", "cpu")
+r = worker("next", "--worker", "pw", "--envs", "base", "--device", "cpu", TASKQ_DATA=os.path.join(T, "nosuch"))
 top, _ = status(CORE, QP, DP)
-ok(f"worker next after three failures in the queue: exit {WORKER_RC['paused']} (paused)",
-   r.returncode == WORKER_RC["paused"] and top["paused"] is True)
+ok(f"worker next when the data dir cannot be read: exit {WORKER_RC['paused']} (paused); failures alone pause nothing",
+   r.returncode == WORKER_RC["paused"] and top["paused"] is False and top["recent_failures"] == 3)
 
 # taskq status --json / taskq spec collect --json: pinned fields present
 r = run([sys.executable, BIN, "status", "--json"], ENVP, cwd=PROJ)

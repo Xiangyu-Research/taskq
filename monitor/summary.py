@@ -65,26 +65,10 @@ def held_why(h, now):
     return f"its bundle {h.get('bundle')} cannot read the spec ({h.get('err')}); waits for its next bundle{since}"
 
 
-def slot_plan(n, now):
-    """Machine with resident workers (pueue) -> (slots of workers inside their hours now, slots outside them, their windows as written, in that machine's
-    time zone when it differs from here)."""
-    t = now.timestamp()
-    on = off = 0
-    wins = []
-    for w in M.workers(n):
-        if M.working(n, w, t):
-            on += w.get("slots") or 1
-        else:
-            off += w.get("slots") or 1
-            wins.append(M.in_hours(w["hours"], M.now_at(n, t))[1])
-    tz = M.now_at(n, t).utcoffset() != datetime.fromtimestamp(t).astimezone().utcoffset()
-    return on, off, " / ".join(dict.fromkeys(wins)) + (f" ({label(n)} time)" if wins and tz else "")
-
-
 def build(d, now):
     """read_local() -> dict(now, checked, queue_ok, attention, notices, machines, tasks, steps, soon, done, failed). attention:
-    [dict(id, text, since, more)]; notices: names; machines: [dict(name, label, paused, read, age, stale, count, slots, later,
-    windows, jobs, held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
+    [dict(id, text, since, more)]; notices: names; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
+    held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     qt = {t["key"]: t for t in (q or {}).get("tasks") or []}
     relay = d["relay"]
@@ -115,11 +99,11 @@ def build(d, now):
                                       text=f"{k} on {label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
         mine = [t for t in tasks.values() if t["where"] == n]
         count = {w: sum(t["word"] == w for t in mine) for w in ORDER}
-        slots, later, wins = slot_plan(n, now) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else (None, 0, "")
+        slots = sum(w.get("slots") or 1 for w in M.workers(n)) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else None
         jobs = [j[2] for j in r.get("squeue") or []]
         machines.append(dict(name=n, label=label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
                              stale=not r or age >= proto.SITE_FRESH,
-                             count=count, slots=slots, later=later, windows=wins,
+                             count=count, slots=slots,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Task queue consumer (worker): claim tasks from the queue, start run_task.sh, collect exit codes, heartbeat, stop and release.
-Differences between executors (Slurm, resident pueue, GPU pad, several per GPU, waiting for a free GPU, hours window) live in the plugins under queue/consumers/ and in the user's consumers.py; see the consumer section in queue/README.md.
+Differences between executors (Slurm, resident pueue, GPU pad, several per GPU, waiting for a free GPU) live in the plugins under queue/consumers/ and in the user's consumers.py; see the consumer section in queue/README.md.
 
     python3 consume.py              (worker_start.sh → here)
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
@@ -29,7 +29,7 @@ X = proto.EXIT
 PY = sys.executable or "python3"
 TASKQ = os.path.join(HERE, "taskq.py")
 RUN_TASK = os.path.join(HERE, "run_task.sh")
-BUILTIN = ("slurm", "resident", "gpu_pad", "drain", "window", "gpu_idle", "gpu_share")
+BUILTIN = ("slurm", "resident", "gpu_pad", "drain", "gpu_idle", "gpu_share")
 HOOKS = ("active", "setup", "admit", "env", "before_start", "tick", "idle", "on_exit")
 # what the worker does instead when a hook raises (Worker.guard; idle and get_end say it where they are called)
 HOOK_FALLBACK = dict(active="using the plugin anyway, so its admit still decides", setup="keeping the plugin, its settings may be incomplete",
@@ -185,7 +185,6 @@ class Worker:
         self.MAX_OWN_FAIL = 2
         self.EARLY_FAIL = num("TASKQ_EARLY_FAIL", 600)
         self.FAIL_WINDOW = num("TASKQ_FAIL_WINDOW", 3600)
-        self.FAIL_RETRY = num("TASKQ_FAIL_RETRY", proto.FAIL_RETRY)
         self.STALL_MAX = num("TASKQ_STALL_MAX", 1800)
         self.STALL_FAILS = 2
         self.GIVEUP = num("TASKQ_GIVEUP", 180)
@@ -387,10 +386,6 @@ class Worker:
         if key not in self.excl:
             self.excl.append(key)
 
-    def retry_later(self, key):
-        self.later[key] = time.time() + self.FAIL_RETRY
-        say(f"{key}: this job claims it again in {self.FAIL_RETRY // 60} minutes")
-
     def own_fails(self):
         now = time.time()
         self.fail_at = [t for t in self.fail_at if now - t < self.FAIL_WINDOW]
@@ -398,7 +393,6 @@ class Worker:
 
     def fail(self, key, why, ran):
         self.tq("release", key, "--failed", why)
-        self.retry_later(key)
         if ran >= self.EARLY_FAIL:
             return
         self.fail_at.append(time.time())
@@ -427,7 +421,7 @@ class Worker:
             self.fail(key, f"stalled ({n} times this week)", ran)
         else:
             self.tq("release", key)
-            self.retry_later(key)
+            self.exclude(key)
 
     def quiet_since(self, r):
         """Seconds since the task's log or output dir last changed; unreadable → None."""
