@@ -79,7 +79,7 @@ side to expand.
 | `pueue` | `str` | `'~/.local/bin/pueue'` | pueue location |
 | `disk` | `disk?` | `None` | (dir to check, alert below this many GB free, urgent below this many GB or None) |
 | `gpu_log` | `bool` | `False` | record GPU use at boot (taskq gpu usage) |
-| `tunnel` | `tunnel` | `()` | file transfer direction between this machine and the store: push (store -> here), pull (here -> store) |
+| `tunnel` | `tunnel` | `()` | not read: files go through the tunnel both ways whenever the store has a file service (transfer) |
 | `quick_tunnel` | `bool` | `False` | transfer files over the store's temporary tunnel (its quick) instead of its fixed address |
 | `transfer_job` | `str?` | `None` | slurm: srun args for large transfers on a compute node |
 | `env_job` | `str?` | `None` | slurm: srun args for building envs on a compute node; None = use transfer_job |
@@ -627,9 +627,9 @@ Bulk files between the store and executors go through `sync/tunnel.py`: the stor
 `transfer` address, and all connections are initiated by the executor. An executor with `quick_tunnel` gets instead the address of
 the store's standing temporary tunnel: a cloudflared quick tunnel to the file service's listen address, run beside the store with
 `--metrics <quick>`; each transfer reads its current address from that metrics server (`/ready`, `/quicktunnel`), since it changes
-when the tunnel restarts, and the health check reports `quick:<store>` while it is not ready. The machine table's `tunnel`
-says which direction this machine uses: `push` (store -> here, the other side downloads; on Slurm it may run on the `transfer_job` node),
-`pull` (here -> store, chunked upload). Transfers on the same machine (such as a store that is also an executor, or an executor with
+when the tunnel restarts, and the health check reports `quick:<store>` while it is not ready. Sending to a machine with ssh is a
+push (the other side downloads; on Slurm it may run on the `transfer_job` node), fetching from it a pull (the other side uploads in
+chunks); `taskq check` asks for the store's `transfer` when any executor has ssh. Transfers on the same machine (such as a store that is also an executor, or an executor with
 `ssh=None`) copy directly, hardlinking blobs, write to `.tunnelpart` and rename. `taskq tunnel rsync` is an rsync stand-in: transfer
 through the tunnel first, then run rsync unchanged (the remote side named by machine or ssh name; a machine name needs
 `RSYNC_RSH=xssh` for the rsync itself).

@@ -52,7 +52,7 @@ HOST, HOST2 = "plainhost", "plainhost2"  # machines with no root (like a backup 
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:
     f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
             f"for h in ({HOST!r}, {HOST2!r}):\n"
-            "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h, transfer_job='-p x', tunnel=('push', 'pull'))\n")
+            "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h, transfer_job='-p x')\n")
 PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_port
 ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, RSYNC_RSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
@@ -247,8 +247,13 @@ else:
 
     r = run("rsync", "-rltR", bsrc + "/./final.ckpt", "plainhost:st/arch3/")
     ok("with -R: plain rsync", r.returncode == 0 and "tunnel transfer" not in r.stdout and os.path.isfile(os.path.join(HOME, "st/arch3/final.ckpt")))
-    r = run("rsync", "-rlt", "fake-pueue-host:x/", os.path.join(T, "pueue-host/"))
-    ok("machine without a tunnel (pueue-host): plain rsync", "tunnel transfer" not in r.stdout)
+    make(os.path.join(HOME, "nx"), {"f.bin": 10})
+    r = run("rsync", "-rlt", "--stats", "elsewhere:nx/", os.path.join(T, "nx/"))
+    ok("a host not in the machine table: plain rsync", r.returncode == 0 and "tunnel transfer" not in r.stdout
+       and os.path.isfile(os.path.join(T, "nx/f.bin")))
+    r = run("rsync", "-rlt", "--stats", "--partial", f"{HOST2}:nx/", os.path.join(T, "nx2/"))
+    ok("a machine without the tunnel field goes through the tunnel too (the field is not read)", r.returncode == 0
+       and "tunnel transfer" in r.stdout and "Literal data: 0 bytes" in r.stdout and os.path.isfile(os.path.join(T, "nx2/f.bin")))
 
 
 wd, fbin = os.path.join(T, "wd"), os.path.join(T, "fbin")

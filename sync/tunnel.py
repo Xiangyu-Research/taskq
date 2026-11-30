@@ -1085,7 +1085,7 @@ def wrap(args):
     host = (rs or rd).group(1)
     name = host if host in M.MACHINES else next((n for n, m in M.MACHINES.items() if m.get("ssh") in (host, host.split("@", 1)[-1])), None)
     way = "pull" if rs else "push"
-    if name is None or local(name) or way not in (entry(name).get("tunnel") or ()):
+    if name is None or local(name):
         plain(args)
     r = subprocess.run(["rsync"] + opts + ["-n", "--out-format=%i\t%l\t%n", src, dst], capture_output=True, text=True)
     if r.returncode:

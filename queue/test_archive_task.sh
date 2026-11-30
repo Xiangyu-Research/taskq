@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for archive_task.sh: the store (data dir TASKQ_DATA) and backup machine are temp dirs, fake ssh runs locally, the
-# machine table has no tunnel, nothing goes online.
+# store has no file service (so no tunnel), nothing goes online.
 #   bash queue/test_archive_task.sh
 set -u
 command -v rsync > /dev/null || { echo "SKIP:no rsync on PATH (archive_task.sh copies and verifies with it)"; exit 77; }
@@ -20,8 +20,8 @@ p = f"{t}/config/machines.py"
 s = open(p).read()
 inj = f"""
 import socket
-MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r})
-MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r}, tunnel=())
+MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r}, transfer=None)
+MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r})
 """
 open(p, "w").write(s + inj)
 EOF
