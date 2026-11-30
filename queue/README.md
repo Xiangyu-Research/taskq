@@ -133,7 +133,7 @@ Each worker of a pueue executor (each entry in `workers`):
 <!-- /fields -->
 
 - `AUTO`: `advance` (queue the next step after training), `envs` (build envs automatically; may also be `{machine: [extra prebuilt envs...]}`),
-  `revive` (restore pueued when it stops responding), `smoke` (smoke gate). A disabled part only records "what it would do" and changes nothing.
+  `revive` (restore pueued on a machine other than the hub when it stops responding), `smoke` (smoke gate). A disabled part only records "what it would do" and changes nothing.
 - `PAUSE`: paused machines are not contacted and get no tasks; they resume automatically at the deadline (hub local time), `None` means
   paused until the entry is removed. When the backup machine is paused, results that need archiving are released directly.
 - `HOLD`: matching step instances are not queued (`advance` skips them).
@@ -687,8 +687,9 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check). When `taskq self update`
   brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
-  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. `taskq check`
-  reports a hub with `agent=True`.
+  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. The health
+  round only reports these two (`pueued:<hub>`, `agent:<hub>`, after a few minutes) and starts neither. `taskq check` reports a
+  hub with `agent=True`.
 
 #### Hub API: the web console and other machines
 
@@ -756,8 +757,8 @@ Who gets in, people (`/ui/`):
   the state dir, which the file service reads again whenever it changes; without `ui_proxy` the record goes and the console with
   it. When the record cannot be written the health check reports `web:<hub>`.
 - Executor bundles carry neither the console nor the device files. A file server started from a bundle copy (a store operation
-  found none running) serves transfers and agents only; the hub's next health round sees its lower level and restarts it with
-  the console.
+  found none running) serves transfers and agents only; the next step of `taskq hub run` sees its lower level and restarts it
+  with the console.
 
 Who gets in, machines (`/device/`):
 

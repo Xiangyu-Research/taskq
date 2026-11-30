@@ -110,7 +110,7 @@ def backups():
 
 def pueue_hosts():
     """Machines with pueue groups (groups non-empty): pueue executors, the hub, the store, and machines with manual_groups.
-    pueued runs on these (installed by setup.sh); health checks probe them, read pueue and restart pueued."""
+    pueued runs on these (installed by setup.sh); health checks probe them, read pueue and restart pueued (the hub's: taskq hub run)."""
     return [n for n in MACHINES if groups(n)]
 
 

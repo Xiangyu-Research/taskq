@@ -731,11 +731,36 @@ try:
     H.policy.PAUSE = {PH: (None, "maintenance")}
     H.revive(_down, {})
     ok("revive: paused machines are left alone", [x[0] for x in _ran] == [None])
+    _ran.clear()
+    H.policy.PAUSE = {}
+    _hd = snap(pueue={"hub": {"error": "Error: no socket"}}, ok={"hub": True})
+    H.revive(_hd, {})
+    _hp = H.check(_hd).get("pueued:hub") or {}
+    ok("revive: the hub's own pueued is left to taskq hub run, only reported (after a few minutes: hub run starts it within one)",
+       "hub" in H.M.pueue_hosts() and not _ran and "taskq hub run starts it again" in _hp.get("msg", "") and _hp.get("after") == 5)
 finally:
     H.run_on, H.sh, _EV.add = _ro, _sh, _EV_add
     H.policy.AUTO.pop("revive", None)
     H.policy.PAUSE = {}
     del H.M.MACHINES["loc"]
+
+# the hub's file server: only probed (taskq hub run keeps it running), never started by the round
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync"))
+import tunnel as _TU  # noqa: E402
+_lock0, _bind0 = _TU.LOCK, os.environ.get("TUNNEL_BIND")
+_TU.LOCK = os.path.join(fixture.tmpdir(), "lock")
+_fport = fixture.free_port(33000, 33500)
+os.environ["TUNNEL_BIND"] = f"127.0.0.1:{_fport}"
+try:
+    _why = H.server_down()
+    ok("file server not running: reported, nothing started", _why == f"nothing answers on 127.0.0.1:{_fport}"
+       and not os.path.exists(os.path.join(_TU.srv_dir(), "serve.pid")))
+    _fp = H.check(snap(agents_err=_why)).get("agent:hub") or {}
+    ok("file server not answering: the problem names taskq hub run and waits a few minutes", "taskq hub run starts it again" in _fp.get("msg", "")
+       and _fp.get("after") == 5)
+finally:
+    _TU.LOCK = _lock0
+    os.environ.pop("TUNNEL_BIND") if _bind0 is None else os.environ.update(TUNNEL_BIND=_bind0)
 
 # revive_agents: an agent that stopped calling is started again over the real ssh, only when that is safe
 import types  # noqa: E402

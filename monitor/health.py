@@ -197,21 +197,18 @@ def gather(remote=True):
             s["collect"][st] = str(e)[-300:]
     db = NT.open_db(write=False)
     s["notices"] = {n: v["text"] for n, v in NT.notices(db).items()} if db else {}
-    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; also starts the file server again when it is
-        # down: the agents call it, and the hub API for people and devices (sync/web.py) is on it
+    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; and whether the file server answers (taskq hub
+        # run keeps it running): the agents call it, and the hub API for people and devices (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
         import devices
         s["agents"] = agent_box.ages()
         try:
             keys = devices.Registry(agent_box.server(start=False)[0]).names()
-        except Exception:  # noqa: BLE001  no private server dir: ensuring the server below says why
+        except Exception:  # noqa: BLE001  no private server dir: the probe below says why
             keys = []
         if s["agents"] or M.machine(M.hub()).get("ui_proxy") or keys:
-            try:
-                agent_box.server()
-            except Exception as e:  # noqa: BLE001
-                s["agents_err"] = str(e)
+            s["agents_err"] = server_down()
     if remote and M.whoami() == st and M.machine(st).get("quick") and any(M.machine(n).get("quick_tunnel") for n in M.MACHINES):
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import tunnel
@@ -220,6 +217,20 @@ def gather(remote=True):
         except RuntimeError as e:
             s["quick_err"] = str(e)
     return s
+
+
+def server_down():
+    """Why the hub's file server does not answer as ours (None: it does). Only reported: taskq hub run starts it again."""
+    sys.path.insert(0, os.path.join(CORE, "sync"))
+    import tunnel
+    try:
+        d = tunnel.srv_dir()
+        bind = os.environ.get("TUNNEL_BIND") or tunnel.here()["transfer"][1]
+        who = tunnel.probe(bind, d, tunnel.server_key(d))
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+    return {"ours": None, "none": f"nothing answers on {bind}", "older": f"an older version or a stuck server of ours is on {bind}",
+            "other": f"{bind} is taken by a process that is not this account's file server"}[who]
 
 
 def pueue_seen(s, dry=False):
@@ -278,14 +289,15 @@ def revive_agents(s, dry=False):
 def revive(s, seen, dry=False):
     """pueued not responding and the machine reachable (switch AUTO["revive"]): run on_boot.sh --since (last time it was seen)
     --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
-    uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo).
+    uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo). The hub's own daemon is left to taskq
+    hub run, which starts it again.
     -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this round."""
     if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
         return [], {}
     events, still = [], {}
     for name in M.pueue_hosts():
         d = (s.get("pueue") or {}).get(name)
-        if M.paused(name) or not s["ok"].get(name) or not (isinstance(d, dict) and "error" in d):
+        if name == M.hub() or M.paused(name) or not s["ok"].get(name) or not (isinstance(d, dict) and "error" in d):
             continue
         m, last, core = M.machine(name), seen.get(name) or {}, M.core(name)
         if core is None:
@@ -353,7 +365,8 @@ def check(s):
             add(alert_id("agent", name), f"The agent on {L(name)} has not called the hub {'yet' if a is None else f'for {int(a // 60)} minutes'} "
                 f"(taskq site agent status {name}; start it again: taskq site agent start {name})", data=dict(seen=a))
     if s.get("agents_err"):
-        add(alert_id("agent", M.hub()), f"The hub's file server (the agents call it; the hub API and web console are on it) cannot start: {s['agents_err']}")
+        add(alert_id("agent", M.hub()), f"The hub's file server (the agents call it; the hub API and web console are on it) is not answering: "
+            f"{s['agents_err']} (taskq hub run starts it again; check taskq hub run --check on the hub)", after=5)
     if s.get("quick_err"):
         add(alert_id("quick", M.store()), f"{L(M.store())}: transfers for {', '.join(L(n) for n in M.MACHINES if M.machine(n).get('quick_tunnel'))} "
             f"go over its temporary tunnel, which is not ready: {s['quick_err']}", after=30)
@@ -379,7 +392,9 @@ def check(s):
             continue
         d = s["pueue"].get(name) or {"error": "no result"}
         if "error" in d:
-            add(alert_id("pueued", name), f"pueue on {L(name)} is not responding: {d['error'][:120]}")
+            hub = name == M.hub()
+            add(alert_id("pueued", name), f"pueue on {L(name)} is not responding: {d['error'][:120]}"
+                + (" (taskq hub run starts it again; check taskq hub run --check on the hub)" if hub else ""), after=5 if hub else 0)
             continue
         own = set(M.groups(name))  # groups the machine table gives this machine; others belong to someone else's work on a shared pueue
         d = dict(d, tasks=[t for t in d["tasks"] if t["group"] in own])
