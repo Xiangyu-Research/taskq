@@ -2,7 +2,7 @@
 """Tests for hubapi.py (taskq hub get) with the fixture config; no machine contacted.
   1. the document table: every document has a maker, index lists them;
   2. summary and tasks from a fake hub queue, relay record and problems: the fields of proto's tables, times in seconds, words by name;
-  3. the command on a temp hub database: one line of JSON, task = taskq show, ops = the changes made; refusals print an error
+  3. the command on a temp hub database: one line of JSON, task = taskq show; refusals print an error
      object and exit 2 / 4.
     python3 monitor/test_hubapi.py
 """
@@ -27,9 +27,9 @@ import db as D  # noqa: E402
 D.connect(create=True)
 import hubapi as HA  # noqa: E402
 import proto as P  # noqa: E402
+import show as W  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
-import show as W  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
 fails = 0
@@ -176,36 +176,6 @@ ok("the task document carries the same legends as summary and tasks (hub, labels
    all(o[k] == json.loads(hub("tasks")[1])[k] for k in ("hub", "labels", "words")))
 rc, out, err = hub("index")
 ok("taskq hub get index", rc == 0 and tuple(json.loads(out)) == P.API_INDEX)
-rc, out, err = hub("ops")
-o = json.loads(out)
-ok("taskq hub get ops before any change: none, since API_OPS_BACK ago", rc == 0 and tuple(o) == P.API_OPS and o["ops"] == []
-   and o["now"] - o["since"] == P.API_OPS_BACK, (rc, out, err))
-os.environ["TASKQ_BY"] = "device mac"
-taskq.main(["set-nice", "--nice", "60", K[0], K[1]])
-taskq.main(["set-nice", "--nice", "61", "-n", K[0]])
-taskq.main(["stop", "--why", "a test", K[2]])
-taskq.main(["set-nice", "--nice", "62", "nope/x/0"])
-del os.environ["TASKQ_BY"]
-taskq.main(["resume", K[2]])
-taskq.main(["retry", "worker", "site-res/1"])
-rc, out, err = hub("ops")
-ops = json.loads(out)["ops"]
-ok("ops: one row per change, newest first, the fields of API_OP; a dry run is not one",
-   rc == 0 and [o["cmd"] for o in ops] == ["retry", "resume", "nice", "stop", "nice"] and all(tuple(o) == P.API_OP for o in ops), (rc, out, err))
-ok("ops: who (TASKQ_BY, else this account at this machine), the arguments as given, the exit code, the keys it named",
-   (ops[4]["by"], ops[4]["args"], ops[4]["rc"], ops[4]["keys"]) == ("device mac", ["--nice", "60", K[0], K[1]], 0, [K[0], K[1]])
-   and (ops[3]["by"], ops[3]["keys"], ops[3]["args"]) == ("device mac", [K[2]], ["--why", "a test", K[2]])
-   and (ops[2]["rc"], ops[2]["keys"]) == (P.EXIT["gone"], ["nope/x/0"]) and "@" in ops[1]["by"] and ops[1]["by"] != "device mac"
-   and (ops[0]["keys"], ops[0]["args"]) == ([], ["worker", "site-res/1"]), ops)
-ok("ops: the text the event log shows, naming who", ops[4]["text"] == "taskq nice --nice 60 by device mac"
-   and ops[3]["text"] == "taskq stop --why 'a test' by device mac" and ops[2]["text"].endswith(f"(exit {P.EXIT['gone']})")
-   and ops[0]["text"].startswith("taskq retry worker site-res/1 by "), [o["text"] for o in ops])
-W2 = W.gather(K[2])
-ok("OP_SELF: the commands that record their own changes (taskq.py OPS), so a run of one is not recorded twice",
-   set(P.OP_SELF) == set(taskq.OPS.values()))
-ok("taskq show shows a change to the task among its events", any("by device mac" in str(e) for e in json.loads(json.dumps(W2)).get("events") or []), W2.get("events"))
-rc, out, err = hub("ops", f"since={int(datetime.now().timestamp()) + 60}")
-ok("ops since a time: only those after it", rc == 0 and json.loads(out)["ops"] == [], out)
 
 
 def refused(*a):
@@ -224,8 +194,7 @@ for what, args, want in (("no such document", ("nope",), (4, "not_found")),
                          ("a parameter it does not take", ("tasks", "key=x"), (2, "bad_request")),
                          ("a parameter given twice", ("task", f"key={K[0]}", f"key={K[1]}"), (2, "bad_request")),
                          ("an argument that is not parameter=value", ("task", K[0]), (2, "bad_request")),
-                         ("a parameter name that is no name", ("task", f"--key={K[0]}"), (2, "bad_request")),
-                         ("since that is not whole seconds", ("ops", "since=yesterday"), (2, "bad_request"))):
+                         ("a parameter name that is no name", ("task", f"--key={K[0]}"), (2, "bad_request"))):
     rc, kind, text = refused(*args)
     ok(f"refused, {what}: exit {want[0]} and an error object of kind {want[1]}", (rc, kind) == want, text)
 rc, out, err = hub("task", "key=模型/x/0")
@@ -240,8 +209,8 @@ try:
     rc, out, err = hub("summary")
 finally:
     taskq.here = _here
-ok("not on the hub: nothing on stdout, says where it runs and how a signed-in machine sends it there, exit 2",
-   rc == 2 and not out and "runs on the hub (" in err and "taskq login <url>" in err, err)
+ok("not on the hub: nothing on stdout, says where it runs and that its host's taskq runs it in the hub's container, exit 2",
+   rc == 2 and not out and "runs on the hub (" in err and "hub's container" in err, err)
 
 print("All passed" if not fails else f"{fails} failed")
 sys.exit(1 if fails else 0)

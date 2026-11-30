@@ -119,7 +119,7 @@ class Box:
             if nonce in self.nonces:
                 return False
             if len(self.nonces) > 10000 or not hasattr(self, "pruned") or now - self.pruned > 60:
-                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * P.DEVICE_SKEW}
+                self.nonces = {k: v for k, v in self.nonces.items() if now - v < 2 * P.AGENT_SKEW}
                 self.pruned = now
             self.nonces[nonce] = now
             return True
@@ -138,7 +138,7 @@ class Box:
         key = read_key(self.d, m)
         ts, nonce, sig = (h.headers.get(x, "") for x in ("X-Agent-Ts", "X-Agent-Nonce", "X-Agent-Sig"))
         now = time.time()
-        if not key or not ts.isdigit() or abs(now - int(ts)) > P.DEVICE_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
+        if not key or not ts.isdigit() or abs(now - int(ts)) > P.AGENT_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
                 not A.hmac.compare_digest(sig, A.sign(key, "req", m, ts, nonce, method, h.path, A.sha256(body))) or \
                 not self.fresh_nonce(nonce, now):
             return send(h, 403)

@@ -55,8 +55,8 @@ advance = false
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
 `.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
-(the repo it runs and its git origin): the hub's file service makes documents and runs commands for signed-in machines in that
-repo (queue/README.md "Runs"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
+(the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo. On another machine
+on the hub's host, the commands that run on the hub run in its container (queue/README.md "Commands on the hub"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
 the hub database: when it is older than the code running them (a checkout ahead of the installed taskq), they read a migrated private
 copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass of the installed code.
 
@@ -85,7 +85,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
-| `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks) |
+| `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and on the executor, and its failed hub jobs (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed resident worker) |
@@ -147,16 +147,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 |---|---|
 | `taskq dag` | order between instances (--dot draws it, --check verifies, --who FILE: which instance produces this file) |
 
-**Using the hub from another machine** (signed in, every command the hub has is run by it as far as the key's scope goes, read, operate or admin, its output streamed back and its exit code kept; changes are recorded with the device's name; `--here` uses this machine; queue/README.md "Hub API")
-
-| command | what it does |
-|---|---|
-| `taskq login` | sign this machine in to a hub with a device key; then the hub runs its commands typed here, as far as the key's scope goes (no url: the current login) |
-| `taskq logout` | forget this machine's device key (the hub takes it until taskq device rm there) |
-| `taskq device add` | on the hub: make a key for one device and print it, once (<name> [--scope read\|operate\|admin] [--note TEXT] [--replace]) |
-| `taskq device list` | on the hub: the devices, who made each key and when each last asked something ([--json]) |
-| `taskq device rm` | on the hub: revoke keys; their requests are refused from now on (<name>...) |
-
 **Other**
 
 | command | what it does |
@@ -165,7 +155,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
-| `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
+| `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them) |
 | `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass whenever something changes, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--full`: a reconcile, as at its start; `--wait`: until it has run, then print how it ended) |
 | `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
@@ -230,7 +220,7 @@ and `bin/taskq` mean the full suite):
 <!-- tests -->
 | changed | run |
 |---|---|
-| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py`, `test_hubclient.py`, `test_runs.py` |
+| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py` |
 | `monitor/show.py` | `test_show.py`, `test_relay_store.py` |
 | `queue/run_tests.py` | `test_run_tests.py` |
 | `README.md`, `queue/README.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
@@ -269,14 +259,11 @@ and `bin/taskq` mean the full suite):
 | `sites/envlock.py` | `test_envlock.py` |
 | `sync/tunnel.py` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
-| `sync/web.py`, `sync/ui/` | `test_web.py`, `test_runs.py` |
-| `sync/runs.py` | `test_runs.py` |
-| `sync/devices.py` | `test_devices.py`, `test_web.py`, `test_hubclient.py` |
-| `sync/hubclient.py` | `test_hubclient.py`, `test_runs.py`, `test_cli.py` |
+| `sync/web.py`, `sync/ui/` | `test_web.py` |
 | `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/overview.py` | `test_overview.py` |
-| `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py`, `test_hubclient.py` |
-| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
+| `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
+| `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py` |
 | `monitor/gpu_log.sh` | `test_gpu_log.py` |

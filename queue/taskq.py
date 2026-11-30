@@ -1341,13 +1341,12 @@ def here():
 
 
 def off_hub(words):
-    """taskq <words> runs on the hub: on another machine say so on stderr, with how a signed-in machine sends it there when
-    the hub runs it for others (proto.API_COMMANDS) -> True; on the hub -> False."""
+    """taskq <words> runs on the hub: on another machine say so on stderr -> True; on the hub -> False."""
     hub, me = queue_host(), here()
     if me == hub:
         return False
-    via = ("; a machine signed in to the hub (taskq login <url>) sends it there by itself, except with --here or in a task"
-           if words in proto.API_COMMANDS else "")
+    via = ("; on the hub's host taskq runs it in the hub's container by itself, except with --here or in a task"
+           if words in proto.HUB_COMMANDS else "")
     print(f"taskq {words}: runs on the hub ({hub}); this is {me}{via}", file=sys.stderr)
     return True
 
@@ -1480,30 +1479,7 @@ def main(argv):
               set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
               stop=cmd_stop, resume=cmd_resume,
               missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry, digest=cmd_digest)[cmd.replace("-", "_")](a)
-    if cmd in OPS and not getattr(a, "dry_run", False) and here() == queue_host():
-        record_op(OPS[cmd], a, argv[1:], rc)
     return rc
-
-
-OPS = {"set-nice": "nice", "stop": "stop", "resume": "resume", "retry": "retry"}  # the commands of proto.OP_SELF, by their name here
-
-
-def record_op(name, a, args, rc):
-    """The hub queue was changed by one of OPS: one proto.EV_OP event for each key given, naming who (switches.by)."""
-    import events
-    import shlex
-    import switches
-    who = switches.by()
-    opts = {"nice": lambda: [f"--nice {a.nice}"], "stop": lambda: [f"--why {shlex.quote(a.why)}" if a.why else ""], "resume": lambda: [],
-            "retry": lambda: [f"--site {a.worker}" if a.worker else "", f"--exp {a.exp}" if a.exp else "", "--all-failed" if a.all_failed else ""]}[name]()
-    keys = list(dict.fromkeys(a.keys))
-    if name == "retry" and keys[:1] == ["worker"]:
-        opts, keys = ["worker", *keys[1:]], []
-    msg = " ".join(filter(None, [f"taskq {name}", *opts, f"by {who}"])) + (f" (exit {rc})" if rc else "")
-    data, now = dict(zip(proto.OP_DATA, (who, name, list(args), rc, os.environ.get("TASKQ_RUN")))), time.time()
-    if data["run"] is None:
-        del data["run"]
-    events.add_many([events._row("taskq", msg, kind=proto.EV_OP, key=k, data=data, t=now) for k in keys or [None]])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ script that records its arguments and ends as told; timings are shortened. Nothi
      raise one alert and stop waking it; silence wakes it once per threshold; a stalled watch is raised;
   4. a machine without an agent: its watch runs from here and a changed output wakes it; a hub job starting or ending wakes it;
   5. a source waking it too often is held back and raised; command pokes never are;
-  6. timers: housekeep and progress passes (progress only while tasks run), their last runs survive a restart.
+  6. timers: housekeep and progress passes (progress only while tasks run), their last runs survive a restart;
+  7. a git wake makes the git step due, no pass; reach waits for the hub's clone to have a command's commit (TASKQ_AT).
     python3 monitor/test_hubloop.py
 """
 import json
@@ -317,6 +318,57 @@ run(lp2, P.PASS_GAP + 0.5)
 ps = passes()[n0:]
 ok("a restart: a full pass again (reconcile), the timers' last runs carried over (no housekeep or progress again)",
    len(ps) == 1 and "--full" in ps[0]["argv"], ps)
+
+# ---- 7 ----
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+lp.dirty.clear()
+lp.timers["git"] = time.time()
+HS.poke("git")
+lp.read_wakes(time.time())
+ok("a git wake: no reason for a pass, the git step due now, the file consumed",
+   not lp.dirty and not lp.wakes and lp.timers["git"] == 0 and not os.listdir(HL.cfg.state(P.WAKE)), (lp.dirty, lp.wakes))
+CLONE = os.path.join(HOME, "clone")
+G = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+
+def git(*a):
+    return subprocess.run(["git", "-C", CLONE, *a], env=G, capture_output=True, text=True, check=True).stdout.strip()
+
+
+os.makedirs(CLONE)
+git("init", "-q")
+git("remote", "add", "origin", "git@example.com:Lab/Demo.git")
+git("commit", "-q", "--allow-empty", "-m", "a")
+A = git("rev-parse", "HEAD")
+git("commit", "-q", "--allow-empty", "-m", "b")
+B = git("rev-parse", "HEAD")
+git("reset", "-q", "--hard", A)
+
+
+def reach(at):
+    try:
+        HL.reach(at, CLONE)
+        return None
+    except RuntimeError as e:
+        return str(e)
+
+
+ok("reach: the clone has the commit: at once", reach(f"example.com/lab/demo {A}") is None)
+ok("reach: a checkout of another repo is refused", "the hub runs example.com/lab/demo" in (reach(f"example.com/lab/other {A}") or ""))
+real_up = HL.cfg.hub_run
+HL.cfg.hub_run = lambda: None
+ok("reach: a commit the clone lacks, taskq hub run not up: refused", "not up" in (reach(f"example.com/lab/demo {B}") or ""))
+HL.cfg.hub_run = lambda: 1
+P.GIT_WAIT = 30
+threading.Timer(1, git, ("reset", "-q", "--hard", B)).start()
+t0 = time.time()
+ok("reach: waits until the git step brings the commit, after asking for it with a git wake",
+   reach(f"example.com/lab/demo {B}") is None and time.time() - t0 < 10 and any(n.startswith("git.") for n in os.listdir(HL.cfg.state(P.WAKE))))
+git("reset", "-q", "--hard", A)
+P.GIT_WAIT = 1
+ok("reach: not within GIT_WAIT: refused, naming the commit", B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
+HL.cfg.hub_run = real_up
 
 print(f"\n{fails} failures" if fails else "\nAll passed")
 sys.exit(1 if fails else 0)

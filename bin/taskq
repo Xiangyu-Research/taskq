@@ -197,8 +197,8 @@ def cmd_path(argv, prog):
     return OK
 
 
-def git(*args):
-    return subprocess.run(["git", "-C", CORE, *args], capture_output=True, text=True)
+def git(*args, at=CORE):
+    return subprocess.run(["git", "-C", at, *args], capture_output=True, text=True, timeout=60)
 
 
 def cmd_update(argv, prog):
@@ -257,12 +257,12 @@ TREE = {
                 "(--spec: its spec and state; --log: its training parts, events and hub jobs)", py("show", prog="taskq show"), own_help=True),
     "log": Cmd("one task's training parts, event log rows and hub jobs for one data dir (<key> --data DIR [--json]; scripts read it)",
                py("tasklog", prog="taskq log"), own_help=True, hidden=True),
-    "status": Cmd("on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks)", cmd_status,
+    "status": Cmd("on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks)", cmd_status,
                   "[--all] [--json] [--queue] [words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last pass;\n"
                   "monitor/summary.py). --all: every task grouped by state; <words>: tasks whose key has every word.\n"
                   "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
-                  "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine).\n"
+                  "On another machine on the hub's host it runs in the hub's container (--here: this machine).\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
@@ -363,16 +363,6 @@ TREE = {
     "spec": Group("task specs (frozen)", {**{k: Cmd(d, py("spec", k, prog="taskq spec"), u) for k, (u, d) in SPEC_DOC.items()},
                                          **{k: Cmd(d, py("cli_json", f"spec-{k}", prog="taskq spec"), own_help=True) for k, d in RELAY_DOC.items()}},
                   hidden=True),
-    "login": Cmd("sign this machine in to a hub with a device key; then the hub runs its commands typed here, as far as the key's scope goes (no url: the current login)",
-                 py("hubclient", "login", prog="taskq"), own_help=True, project=False),
-    "logout": Cmd("forget this machine's device key (the hub takes it until taskq device rm there)", py("hubclient", "logout", prog="taskq"),
-                  own_help=True, project=False),
-    "device": Group("device keys: machines that use the hub API over the network (taskq login there); on the hub", {
-        "add": Cmd("make a key for one device and print it, once (<name> [--scope read|operate|admin] [--note TEXT] [--replace])",
-                   py("devices", "add", prog="taskq device"), own_help=True),
-        "list": Cmd("the devices, who made each key and when each last asked something ([--json])", py("devices", "list", prog="taskq device"), own_help=True),
-        "rm": Cmd("revoke keys: their requests are refused from now on (<name>...)", py("devices", "rm", prog="taskq device"), own_help=True),
-    }),
     "hub": Group("the hub: its API (documents to read; fields are add-only) and its own services", {
         "get": Cmd("one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; index lists them)",
                    py("hubapi", prog="taskq hub get"), own_help=True),
@@ -399,7 +389,6 @@ SECTIONS = [("queue", ["add", "set", "nice", "show", "status", "stop", "resume",
             ("switches", ["switches", "queue", "drain", "pause", "hold"]),
             ("executors and experiments", ["site", "env", "exp"]),
             ("dependencies", ["dag"]),
-            ("reading the hub from another machine", ["login", "logout", "device"]),
             ("other", ["tunnel", "pad", "check", "path", "machines", "self"])]
 
 
@@ -413,8 +402,8 @@ def top_help():
         lines.append("")
     hidden = [n for n, c in TREE.items() if c.hidden]
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
-              "  --here          run here, in this checkout; without it, on a machine signed in to a hub (taskq login), the hub runs",
-              "                  its commands instead (queue/README.md \"Runs\")", "  --version       version", "  -h, --help      this page", "",
+              "  --here          run here; without it, on another machine on the hub's host, commands that run on the hub run in",
+              "                  its container (queue/README.md \"Commands on the hub\")", "  --version       version", "  -h, --help      this page", "",
               f"help for one command: taskq <command> --help. Low-level commands ({', '.join(hidden)}): taskq <name> --help"]
     return "\n".join(lines)
 
@@ -426,28 +415,16 @@ def unknown(name, choices, prog):
     return USAGE
 
 
-READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "jobs", "site status",
-             "switches", "intents", "hub get", "device list"}
+NO_POKE = ("note", "notify", "plan", "site eta", "internal", "hub", "self")
 
 
-def raised(cmd, argv):
-    """A READ_ONLY command line with an option that changes something (proto.API_COMMANDS raises), such as intents --drop."""
-    import proto
-    c = proto.API_COMMANDS.get(cmd)
-    return bool(c and proto._given(argv, c[1]))
-
-
-NO_POKE = ("note", "notify", "plan", "site eta", "device", "internal", "hub", "self")
-
-
-def poke(cmd, argv):
-    """On the hub, after a command that may have changed the queue (operate or admin scope, no dry run, not run by a pass): a
-    wake file for taskq hub run (hubstate.poke)."""
-    import proto
-    c = proto.API_COMMANDS.get(cmd)
-    if c is None or os.environ.get("TASKQ_PASS") or os.environ.get("TASKQ_DRY") or cmd.split()[0] in NO_POKE or cmd in NO_POKE:
+def poke(cmd, argv, kind):
+    """On the hub, after a command that may have changed the queue (change, no dry run, not run by a pass): a wake file for
+    taskq hub run (hubstate.poke)."""
+    if kind != "change" or os.environ.get("TASKQ_PASS") or os.environ.get("TASKQ_DRY") or cmd.split()[0] in NO_POKE or cmd in NO_POKE:
         return
-    if proto.command_scope(dict(zip(proto.API_COMMAND, c)), argv) == "read" or proto._given(argv, ("-n", "--dry-run")):
+    import proto
+    if proto.given(argv, ("-n", "--dry-run")):
         return
     try:
         import mtab
@@ -458,28 +435,40 @@ def poke(cmd, argv):
         say(f"taskq hub run not told about this change: {e}")
 
 
-def forward(cmd, argv, here, root):
-    """The hubclient module when the hub this machine is signed in to runs this command line (proto.API_COMMANDS), else None:
-    with --here, in a task on its executor's queue (TASKQ_ROOT), in a run on the hub (TASKQ_RUN), or on the hub of the project
-    found here (root)."""
-    if here or os.environ.get("TASKQ_ROOT") or os.environ.get("TASKQ_RUN"):
+def in_hub(cmd, argv, kind, here, root):
+    """The command line that runs this one in the hub's container (proto.HUB_EXEC) when this machine shares the hub's host
+    (both ssh None, the hub's container set), else None: with --here, in a task on its executor's queue (TASKQ_ROOT), on the
+    hub, or for a command that runs where it is typed. Raises ValueError when it changes something and this checkout's commit
+    is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME)."""
+    if kind is None or here or os.environ.get("TASKQ_ROOT") or not has_config():
         return None
+    import mtab
     import proto
-    try:
-        if proto.command([*cmd.split(), *argv])[2] is None:
-            return None
-    except KeyError:
+    tq = load("taskq")
+    hub, me = tq.queue_host(), tq.here()
+    if me == hub or me not in mtab.MACHINES or hub not in mtab.MACHINES:
         return None
-    if not os.path.lexists(os.path.expanduser(os.environ.get("TASKQ_LOGIN") or proto.LOGIN)):
+    h = mtab.machine(hub)
+    if not h.get("container") or h.get("ssh") or mtab.machine(me).get("ssh"):
         return None
-    hc = load("hubclient")
-    if hc is None or not hc.signed_in():
-        return None
-    if root and has_config():
-        tq = load("taskq")
-        if tq.here() == tq.queue_host():
-            return None
-    return hc
+    home = os.environ.get("TASKQ_HOME") or os.path.expanduser(proto.HOME_DIR)
+    if os.path.realpath(CORE) != os.path.realpath(home):
+        raise ValueError(f"taskq {cmd} runs on the hub, and on this host the installed taskq runs it in the hub's container ({h['container']}); "
+                         f"this is the checkout {CORE}: run the installed taskq, or this checkout inside the container")
+    env = {"TASKQ_BY": load("switches").by()}
+    if "COLUMNS" in os.environ:
+        env["COLUMNS"] = os.environ["COLUMNS"]
+    r = git("rev-parse", "HEAD", at=root) if kind == "change" and root else None
+    head = r.stdout.strip() if r and r.returncode == 0 else ""
+    if head:
+        if git("merge-base", "--is-ancestor", "HEAD", "origin/main", at=root).returncode:
+            raise ValueError(f"taskq {cmd} runs on the hub, in its clone of origin/main, and this checkout's commit {head[:12]} is not "
+                             "on origin/main: push it first")
+        import project
+        env["TASKQ_AT"] = f"{project.origin(root) or ''} {head}"
+    tty = ["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []
+    return [*proto.HUB_EXEC, *tty, *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], h["container"],
+            "taskq", "--project", h.get("repo") or root, *cmd.split(), *argv]
 
 
 def use_project(explicit):
@@ -527,9 +516,6 @@ def main(argv):
         return USAGE
     name, rest, prog = argv[0], argv[1:], f"taskq {argv[0]}"
     sys.path.insert(0, os.path.join(CORE, "queue"))
-    reads = (name in READ_ONLY or f"{name} {rest[0] if rest else ''}" in READ_ONLY) and not raised(name, rest)
-    if reads:
-        os.environ["TASKQ_DRY"] = "1"
     if name == "help":  # taskq help [command...] = taskq [command...] --help
         return main([*rest, "--help"]) if rest else main(["--help"])
     node = TREE.get(name)
@@ -546,28 +532,38 @@ def main(argv):
     if node.wants_help(rest):
         print(node.help(prog))
         return OK
+    import proto
+    cmd = prog[len("taskq "):]
+    kind = proto.hub_command(cmd, rest)
+    if kind == "read":
+        os.environ["TASKQ_DRY"] = "1"
     if not (node.project(rest) if callable(node.project) else node.project):
         return node.fn(rest, prog)
     try:
-        asking = bool(set(rest) & set(HELP))
         root = use_project(explicit)
+        hub = in_hub(cmd, rest, kind, here, root)
     except ValueError as e:
         say(str(e))
         return USAGE
-    cmd = prog[len("taskq "):]
-    hc = forward(cmd, rest, here, root)
-    if hc and (not asking or root is None):  # help outside a project: the hub's project's
-        return run(lambda: hc.forward(cmd, rest, root), prog, rest)
+    if hub:
+        os.execvp(hub[0], hub)
     if not has_config():
         say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")
         return USAGE
+    at = os.environ.pop("TASKQ_AT", None)
+    if at and kind == "change":
+        try:
+            load("hubloop").reach(at, root)
+        except RuntimeError as e:
+            say(f"taskq {cmd}: {e}")
+            return ERR
     try:
         rc = node.fn(rest, prog)
     except (FileNotFoundError, NotADirectoryError) as e:  # data dir absent (not created, disk not mounted): say which one, no traceback
         say(f"cannot read {e.filename}: {e.strerror} (data dir not created, or disk not mounted?)")
         from proto import EXIT
         rc = EXIT["done_unreadable"]
-    poke(cmd, rest)
+    poke(cmd, rest, kind)
     return rc
 
 

@@ -192,16 +192,11 @@ def gather(remote=True, observe=False):
         if v["at"] and v["at"] > time.strftime(NT.TF):
             HS.later(time.mktime(time.strptime(v["at"], NT.TF)), "a notice is due")
     if remote:  # resident agents (sync/agent_box.py): when each last called the hub; and whether the file server answers (only taskq
-        # hub run starts it): the agents call it, and the hub API for people and devices (sync/web.py) is on it
+        # hub run starts it): the agents call it, and the web console (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
-        import devices
         s["agents"] = agent_box.ages()
-        try:
-            keys = devices.Registry(agent_box.server(start=False)[0]).names()
-        except Exception:  # noqa: BLE001  no private server dir: the probe below says why
-            keys = []
-        if s["agents"] or M.machine(M.hub()).get("ui_proxy") or keys:
+        if s["agents"] or M.machine(M.hub()).get("ui_proxy"):
             s["agents_err"] = server_down()
     if remote and M.whoami() == st and M.machine(st).get("quick") and any(M.machine(n).get("quick_tunnel") for n in M.MACHINES):
         sys.path.insert(0, os.path.join(CORE, "sync"))

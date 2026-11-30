@@ -218,7 +218,7 @@ class Routing(unittest.TestCase):
                   env=dict(ENV, TASKQ_DIR=os.path.join(T, "none"), TASKQ_MACHINE="site-res"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("taskq add: runs on the hub (", r.stderr)
-        self.assertIn("taskq login <url>", r.stderr)
+        self.assertIn("hub's container", r.stderr)
         self.assertEqual(r.stdout, "")
 
     def test_unknown(self):
@@ -356,6 +356,65 @@ class Errors(unittest.TestCase):
             self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
         self.assertFalse(os.path.exists(mark), "a local copy does not run rsync")
         self.check(("tunnel", "push"), 2)
+
+class HubCommands(unittest.TestCase):
+    """proto.hub_command, and in_hub: on another machine of the hub's host, the installed taskq runs the hub's commands in its container."""
+
+    def test_kinds(self):
+        import proto
+        hc = proto.hub_command
+        self.assertEqual([hc("status", []), hc("add", ["x"]), hc("intents", []), hc("intents", ["--drop", "i1"]), hc("exp", []),
+                          hc("add", ["--help"]), hc("note", ["--", "-h"]), hc("site setup", []), hc("site setup", ["res"])],
+                         ["read", "change", "read", "change", None, None, "change", None, "change"])
+        m = cli()
+        for words in proto.HUB_COMMANDS:
+            node = m.TREE
+            for w in words.split():
+                node = (node.cmds if isinstance(node, m.Group) else node).get(w)
+                self.assertIsNotNone(node, f"HUB_COMMANDS names {words}, which bin/taskq does not have")
+
+    def test_in_hub(self):
+        from unittest import mock
+        origin, repo = os.path.join(T, "fwd-origin.git"), os.path.join(T, "fwd")
+        g = dict(os.environ, **GIT)
+        subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, repo], check=True, capture_output=True)
+        shutil.copy(os.path.join(PROJ, ".taskq.toml"), repo)
+        for c in (["add", "."], ["commit", "-qm", "a"], ["push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(["git", "-C", repo, *c], check=True, env=g, capture_output=True)
+        m = cli()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_") and k != "COLUMNS"}
+        with mock.patch.dict(os.environ, dict(clean, TASKQ_HOME=CORE, TASKQ_BY="me@near"), clear=True):
+            m.use_project(repo)
+            import mtab
+            import project
+            tq = m.load("taskq")
+            table = dict(hub=dict(ssh=None, container="c1", repo="~/auto/demo"), near=dict(ssh=None))
+            with mock.patch.dict(mtab.MACHINES, near={}), mock.patch.object(mtab, "machine", lambda n: table[n]), \
+                    mock.patch.object(tq, "here", lambda: "near"), mock.patch.object(tq, "queue_host", lambda: "hub"):
+                head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+                self.assertEqual(m.in_hub("status", ["--all"], "read", False, repo),
+                                 ["docker", "exec", "-i", "-e", "TASKQ_BY=me@near", "c1", "taskq", "--project", "~/auto/demo", "status", "--all"])
+                self.assertEqual(m.in_hub("drain", ["res", "--why", "x y"], "change", False, repo),
+                                 ["docker", "exec", "-i", "-e", "TASKQ_BY=me@near", "-e", f"TASKQ_AT={project.origin(repo)} {head}", "c1",
+                                  "taskq", "--project", "~/auto/demo", "drain", "res", "--why", "x y"], "a change carries the pushed commit")
+                for why, args in (("--here", ("status", [], "read", True, repo)), ("runs where typed", ("exp", [], None, False, repo))):
+                    self.assertIsNone(m.in_hub(*args), why)
+                with mock.patch.dict(os.environ, TASKQ_ROOT="/q"):
+                    self.assertIsNone(m.in_hub("status", [], "read", False, repo), "in a task on its executor's queue")
+                with mock.patch.object(tq, "here", lambda: "hub"):
+                    self.assertIsNone(m.in_hub("status", [], "read", False, repo), "on the hub")
+                for t in (dict(table, hub=dict(ssh=None)), dict(table, near=dict(ssh="near-host"))):
+                    with mock.patch.object(mtab, "machine", lambda n, t=t: t[n]):
+                        self.assertIsNone(m.in_hub("status", [], "read", False, repo), t)
+                with mock.patch.dict(os.environ, TASKQ_HOME=T):
+                    with self.assertRaisesRegex(ValueError, "this is the checkout"):
+                        m.in_hub("status", [], "read", False, repo)
+                subprocess.run(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "b"], check=True, env=g)
+                with self.assertRaisesRegex(ValueError, "push it first"):
+                    m.in_hub("add", ["x"], "change", False, repo)
+                self.assertIsNotNone(m.in_hub("status", [], "read", False, repo), "a read needs no pushed commit")
+
 
 class Project(unittest.TestCase):
     def test_flag_and_env(self):

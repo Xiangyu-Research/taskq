@@ -102,7 +102,7 @@ ok("the READMEs have one timings table (<!-- timings --> ... <!-- /timings -->)"
 ok("the timings table matches what proto.py generates" + ("" if tables and tables[0] == proto.timings_markdown() else
    " (differs: regenerate with python3 queue/proto.py timings and paste it between the markers)"), tables and tables[0] == proto.timings_markdown())
 ok("timings_markdown: a duration, a pair and a count in people's units",
-   "| `PASS_MAX` | 30 min |" in proto.timings_markdown() and "| `RUN_GRACE` | 5 s, 5 s |" in proto.timings_markdown()
+   "| `PASS_MAX` | 30 min |" in proto.timings_markdown() and "| `CRASH_BACKOFF` | 1 min, 30 min |" in proto.timings_markdown()
    and "| `FLOOD_MAX` | 20 |" in proto.timings_markdown() and proto.span(7 * 86400) == "7 d" and proto.span(90) == "90 s")
 named = {k for r in READMES for k in re.findall(r"`([A-Z][A-Z0-9_]+)`", TEXT[r]) if k in proto.TIMINGS}
 ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(proto.TIMINGS) - named)}", set(proto.TIMINGS) <= named)

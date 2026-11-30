@@ -7,6 +7,7 @@ process group) when something changed, and the hub's few timers.
 What makes a pass (each a reason, logged and given to the pass as --why):
   cmd      a command that changed the queue ran on the hub (bin/taskq writes <state>/wake/cmd.<command>.<nonce>)
   poke     taskq hub poke (poke.<nonce>, full.<nonce>); a progress pass found a change no pass acted on (missed.<machine>.<nonce>)
+A wake git.<nonce> makes no pass: it makes the git timer due now (a command waiting for the hub's clone to have a commit, reach).
   watch    an executor's watch output changed: its agent reports a hash per watched command (info.json; what it watches is
            relay.watch_spec, recorded by every pass), and for a machine without an agent this loop runs those commands
            itself; a new agent process (reconnect)
@@ -122,6 +123,34 @@ def git_sync(repo):
     return out
 
 
+def reach(at, root):
+    """TASKQ_AT on the hub ("<origin> <commit>" of the checkout a command was typed in): return once root, the hub's clone, has
+    the commit, asking the loop for its git step when it does not yet; raises RuntimeError for another project's checkout, when
+    taskq hub run is not up, or after GIT_WAIT."""
+    import project
+    origin, _, commit = at.rpartition(" ")
+    mine = project.origin(root)
+    if origin and mine and origin != mine:
+        raise RuntimeError(f"typed in a checkout of {origin}; the hub runs {mine}")
+
+    def has():
+        return subprocess.run(["git", "-C", root, "merge-base", "--is-ancestor", commit, "HEAD"], capture_output=True, timeout=60).returncode == 0
+
+    if has():
+        return
+    if cfg.hub_run() is None:
+        raise RuntimeError(f"the hub's clone does not have {commit[:12]}, and taskq hub run, which syncs it, is not up")
+    HS.poke("git")
+    print(f"taskq: waiting for the hub's clone to reach {commit[:12]} (taskq hub run syncs it between passes; at most "
+          f"{P.GIT_WAIT // 60} min)", file=sys.stderr)
+    end = time.time() + P.GIT_WAIT
+    while time.time() < end:
+        time.sleep(2)
+        if has():
+            return
+    raise RuntimeError(f"the hub's clone did not reach {commit[:12]} within {P.GIT_WAIT // 60} min (taskq hub run --check; its log says why)")
+
+
 def heartbeat():
     url = os.environ.get("TASKQ_HEARTBEAT")
     if url:
@@ -222,6 +251,13 @@ class Loop:
                 continue
             kind, _, rest = n.partition(".")
             words = rest.rpartition(".")[0]
+            if kind == "git":
+                self.timers["git"] = 0
+                try:
+                    os.unlink(os.path.join(cfg.state(P.WAKE), n))
+                except OSError:
+                    pass
+                continue
             self.wakes[n] = kind
             if kind == "full":
                 self.full = True

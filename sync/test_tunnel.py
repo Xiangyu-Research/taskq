@@ -702,15 +702,11 @@ finally:
     else:
         os.environ["TASKQ_STATE"] = old_state
 
-# a hub API change, or a change to the commands it runs, restarts the hub's file server only through SERVER_VERSION: its latest
-# note names the current API, and the command table below is the one this SERVER_VERSION serves (bump both together)
+# a hub API change restarts the hub's file server only through SERVER_VERSION: its latest note names the current API
 note = next(ln for ln in open(tunnel.__file__) if ln.startswith("SERVER_VERSION = "))
 last = re.search(r"(\d+): [^;]*hub API (\d+)$", note.rstrip())
 ok(f"SERVER_VERSION's latest note names hub API {tunnel_proto.API_VERSION}",
    last and last.groups() == (str(tunnel.SERVER_VERSION), str(tunnel_proto.API_VERSION)))
-SERVED = (12, "8a3a70d27578ce2a")
-table = hashlib.sha256(json.dumps(sorted((k, repr(v)) for k, v in tunnel_proto.API_COMMANDS.items())).encode()).hexdigest()[:16]
-ok(f"the hub's command table is the one SERVER_VERSION {SERVED[0]} serves ({table})", (tunnel.SERVER_VERSION, table) == SERVED)
 
 print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

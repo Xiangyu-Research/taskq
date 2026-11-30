@@ -127,25 +127,7 @@ def task(now, key, d=None):
     return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
-def ops(now, since=None):
-    import db as D
-    import events
-    if since is not None and not re.fullmatch(r"\d{1,12}", since):
-        raise Refused("bad_request", "since must be whole seconds since the epoch")
-    t0 = epoch(now) - P.API_OPS_BACK if since is None else int(since)
-    db = D.connect(ro=True)
-    rows = events.query(db, since=t0, kind=P.EV_OP) if db is not None else []
-    done = {}  # one command wrote one event per key it named, all at one time with the same data
-    for r in rows:
-        o = done.setdefault((r["t"], r["data"]), dict(t=int(r["t"]), data=json.loads(r["data"] or "null") or {}, keys=[], text=r["msg"]))
-        if r["key"]:
-            o["keys"].append(r["key"])
-    out = [cut(P.API_OP, dict(t=o["t"], by=o["data"].get("by"), cmd=o["data"].get("cmd"), args=o["data"].get("args"), rc=o["data"].get("rc"),
-                              keys=o["keys"], text=o["text"], run=o["data"].get("run"))) for o in list(done.values())[::-1][:P.API_OPS_MOST]]
-    return cut(P.API_OPS, dict(version=P.API_VERSION, now=epoch(now), since=t0, ops=out))
-
-
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, ops=ops)
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task)
 
 
 def get(name, params=None, now=None):

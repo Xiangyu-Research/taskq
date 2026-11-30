@@ -151,7 +151,7 @@ def check(name, target, value):
 
 
 def by():
-    """Who this command runs for: TASKQ_BY (the hub API's caller, set by taskq hub do), else <user>@<host>."""
+    """Who this command runs for: TASKQ_BY (the caller, when bin/taskq ran it in the hub's container), else <user>@<host>."""
     return os.environ.get("TASKQ_BY") or f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}"
 
 

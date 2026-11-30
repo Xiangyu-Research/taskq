@@ -29,6 +29,7 @@ MACHINE_FIELDS = {
     # roles
     "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (archive backups go to backup)"),
     "repo": ("str?", None, "hub: the project clone its timed commands use"),
+    "container": ("str?", None, "hub: the docker container it runs in on its host; on another machine of that host (both without ssh) taskq runs the hub's commands there (docker exec)"),
     "data": ("str?", None, "store: data dir (home of results)"),
     "backup": ("str?", None, "backup: where archive backups go (data dir layout)"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),

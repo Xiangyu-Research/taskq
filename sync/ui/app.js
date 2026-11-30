@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v3/", SPEAKS = 3, EVERY = 60000, PAGE = 200;
+  const API = "api/v4/", SPEAKS = 4, EVERY = 60000, PAGE = 200;
   const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", waiting: "idle", not_sent: "idle",
     not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
   const $ = id => document.getElementById(id);
@@ -526,8 +526,8 @@
     go();
   });
   get("").then(o => {
-    $("who").textContent = o.caller.name;
-    $("who").title = `signed in (${o.caller.kind})`;
+    $("who").textContent = o.user;
+    $("who").title = "signed in";
   }, e => {
     if (e.kind === "signed_out" || e.kind === "version") {
       S.error = e;

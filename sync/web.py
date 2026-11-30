@@ -1,48 +1,30 @@
 #!/usr/bin/env python3
-"""The hub's web side on the store's file service (sync/tunnel.py _serve): who may ask, the hub API over HTTP, the console page.
+"""The hub's web side on the store's file service (sync/tunnel.py _serve): the hub API over HTTP and the console page, for
+people, read only.
 
-A mount is a path prefix with its own way of knowing the caller. There are two:
+Everything is under proto.UI_PREFIX. A request counts only when it comes from a front proxy (one that signs people in) and
+names the signed-in person in proto.UI_USER_HEADER. Anything else under the mount gets 404, as if there were nothing: the file
+service also answers on temporary tunnel addresses and on its listen address, where nobody signs in. The proxy has to put every
+path under the mount behind its sign-in and set the header itself. Paths are taken as written: one that needs decoding or
+tidying to match is not found, so the proxy and this file cannot disagree about what is under the mount.
 
-proto.UI_PREFIX, for people: a request counts only when it comes from a front proxy (one that signs people in) and names the
-signed-in person in proto.UI_USER_HEADER. Anything else under the mount gets 404, as if there were nothing: the file service
-also answers on temporary tunnel addresses and on its listen address, where nobody signs in. The proxy has to put every path
-under the mount behind its sign-in and set the header itself.
+The front proxies are the hub's ui_proxy in the machine table. The file service reads neither the table nor the hub database:
+each pass hands the proxy addresses over in <server dir>/proto.UI_FRONT (record), and the file service reads it again whenever
+it changes. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names.
 
-proto.DEVICE_PREFIX, for machines: a request counts only when it carries device credentials that hold (sync/devices.py,
-protocol in proto.py), whoever passed it on; the front proxy lets it through without a sign-in. One without them gets 401
-with WWW-Authenticate: proto.DEVICE_AUTH, the same for every path, and every other answer is signed for the device. No
-console page here.
+  GET <UI_PREFIX>                              the console page (sync/ui/, read from disk each time)
+  GET <UI_PREFIX><API_PATH>                    proto.API_HELLO: the API version and who is signed in
+  GET <UI_PREFIX><API_PATH><document>?<query>  that document (proto.API_DOCS); query: its parameters, form-encoded UTF-8
 
-On both, paths are taken as written: one that needs decoding or tidying to match is not found, so the proxy and this file
-cannot disagree about what is under a mount, and a device signs the very path it sends.
+HEAD is answered like GET, without the body; any other method gets 405 with Allow; a path that is none of these is 404.
 
-The front proxies are the hub's ui_proxy in the machine table, the device keys the ones taskq device made. The file service
-reads neither the table nor the hub database: each pass hands the proxy addresses over in <server dir>/proto.UI_FRONT
-(record), taskq device writes the keys under <server dir>/proto.DEVICES, and the file service reads both again whenever they
-change. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names
-and devices with the keys that are there now.
-
-  GET <mount>                              the console page (people only; sync/ui/, read from disk each time)
-  GET <mount><API_PATH>                    proto.API_HELLO: the API version and who the caller is
-  GET <mount><API_PATH><document>?<query>  that document (proto.API_DOCS); query: its parameters, form-encoded UTF-8
-  POST <mount><API_PATH>runs               start a run: a command of proto.API_COMMANDS (devices only; sync/runs.py)
-  GET <mount><API_PATH>runs/<id>?<query>   what it printed since the offsets in the query, and whether it ended
-  POST <mount><API_PATH>runs/<id>/stop     stop it
-
-HEAD is answered like GET, without the body. Any other method on one of these routes is refused with 405 and Allow (under
-DEVICE_PREFIX before the credentials are looked at, since its body is left unread); for people a path that is none of them
-is 404 whatever the method. A POST's body is read first, since a device's credentials cover it; one that is too long, has no
-Content-Length or is not all sent within BODY_WAIT seconds is refused unsigned and the connection closed. A person starts no
-runs: the console would first need a guard against other sites posting with the person's sign-in.
-
-A document is made by taskq hub get in a child process, in the hub's live project (proto.LIVE, as for runs), so documents
-follow taskq self update and a project sync without a restart here, and a fault in one cannot take transfers down. An answer, a refusal the command printed included, serves later requests for the same document
-and parameters for API_CACHE seconds, whoever asks; requests for one being made wait for it; at most API_BUILDS are made at
-once. When a new one is slow to come (a cold or busy disk), a request waits only API_WAIT and gets the document kept from before
-(at most API_STALE old, made since the last change to the queue) while the new one is still made for the next request; Age
-says how many seconds ago an answer began to be made. Refusals are {version, error: {kind, text}} with the status
-proto.API_ERRORS gives the kind. Once a run of scope operate or admin has ended, the answers kept so far neither serve nor stand
-in, so a caller reads what it changed.
+A document is made by taskq hub get in a child process, in the hub's live project (proto.LIVE), so documents follow taskq self
+update and a project sync without a restart here, and a fault in one cannot take transfers down. An answer, a refusal the
+command printed included, serves later requests for the same document and parameters for API_CACHE seconds, whoever asks;
+requests for one being made wait for it; at most API_BUILDS are made at once. When a new one is slow to come (a cold or busy
+disk), a request waits only API_WAIT and gets the document kept from before (at most API_STALE old) while the new one is still
+made for the next request; Age says how many seconds ago an answer began to be made. Refusals are {version, error: {kind,
+text}} with the status proto.API_ERRORS gives the kind.
 """
 import gzip
 import json
@@ -60,9 +42,6 @@ CORE = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import project  # noqa: E402
 import proto as P  # noqa: E402
-sys.path.insert(0, HERE)
-import devices  # noqa: E402
-import runs  # noqa: E402
 
 PAGES = os.path.join(HERE, "ui")
 STATIC = {"": ("index.html", "text/html; charset=utf-8"), "app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -73,16 +52,8 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-
                                       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
 NAME_RE = re.compile(P.API_NAME)
 READS = ("GET", "HEAD")  # HEAD: what GET would answer, without the body
-POSTS = ("POST",)
-# a run's paths under API_PATH (proto.API_RUNS) -> the methods each takes
-RUN_TAKES = dict(start=POSTS, read=READS, stop=POSTS)
-BODY_WAIT = 30
 WAIT_SLACK = 5  # seconds a request with no stand-in waits beyond API_TIMEOUT, for a build that first waited its turn
-Caller = namedtuple("Caller", P.API_CALLER)
 Answer = namedtuple("Answer", "status raw gz")
-# who: (request, its body) -> Grant or None; page: serves the console; hidden: strangers get 404; runs: takes runs
-Mount = namedtuple("Mount", "prefix who page hidden runs")
-Grant = namedtuple("Grant", "caller seal")  # seal: (status, raw body) -> headers that sign the answer, or None
 
 
 def dump(o):
@@ -120,28 +91,39 @@ def parameters(query):
 
 class Slot:
     """One document with its parameters: the answer kept for it and the build under way."""
-    __slots__ = ("answer", "made", "gen", "building", "again", "done", "last", "users")
+    __slots__ = ("answer", "made", "building", "done", "last", "users")
 
     def __init__(self):
-        self.answer = None    # the last answer kept: the document, or a refusal the command printed
-        self.made = 0.0       # when the build of answer started (monotonic)
-        self.gen = -1         # the generation it was made in
-        self.building = None  # the generation of the build under way, or None
-        self.again = False    # build once more when it ends: it started before a change
-        self.done = 0         # builds ended
-        self.last = None      # (Answer, gen, kept) of the build that ended last
-        self.users = 0        # requests waiting
+        self.answer = None      # the last answer kept: the document, or a refusal the command printed
+        self.made = 0.0         # when the build of answer started (monotonic)
+        self.building = False   # a build is under way
+        self.done = 0           # builds ended
+        self.last = None        # (Answer, kept) of the build that ended last
+        self.users = 0          # requests waiting
+
+
+def live_project(live=None):
+    """The hub's live project as each pass records it (live: that file, default proto.LIVE) -> its dir; raises LookupError
+    when there is none."""
+    try:
+        with open(live or os.path.expanduser(P.LIVE)) as f:
+            o = json.load(f)
+    except (OSError, ValueError):
+        o = None
+    repo = o.get("repo") if isinstance(o, dict) else None
+    if not isinstance(repo, str) or not os.path.isfile(os.path.join(repo, project.NAME)):
+        raise LookupError("the hub has no live project yet (each pass records it)")
+    return repo
 
 
 class Documents:
     """Answers for (document, parameters), each made by cmd in a child process: at most API_BUILDS at once, each stopped after
     API_TIMEOUT. An answer serves every request for API_CACHE seconds. A later request has a new one made, or joins the one being
-    made, and waits for it. When the answer kept is a document (not a refusal) made after the last change to the queue (forget())
-    and at most API_STALE old, the request waits only API_WAIT and then gets that one instead, while the new one is still made
-    for the requests after it. A refusal the command printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not
-    kept and goes only to the requests that waited for it. A request gets (Answer, seconds since its making started). cmd: taskq
-    (tests give their own), run as <cmd> --project <the live project> hub get <document> <name>=<value>...; live: the file naming
-    the hub's live project (default proto.LIVE)."""
+    made, and waits for it. When the answer kept is a document (not a refusal) at most API_STALE old, the request waits only
+    API_WAIT and then gets that one instead, while the new one is still made for the requests after it. A refusal the command
+    printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not kept and goes only to the requests that waited
+    for it. A request gets (Answer, seconds since its making started). cmd: taskq (tests give their own), run as <cmd> --project
+    <the live project> hub get <document> <name>=<value>...; live: the file naming the hub's live project (default proto.LIVE)."""
 
     def __init__(self, d, cmd=None, log=None, live=None):
         self.d = d
@@ -151,18 +133,12 @@ class Documents:
         self.cond = threading.Condition()
         self.slots = {}  # (document, parameters) -> Slot
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
-        self.gen = 0
-
-    def forget(self):
-        """Answers made so far neither serve nor stand in: the queue has changed."""
-        with self.cond:
-            self.gen += 1
 
     def fresh(self, s, now):
-        return s.answer is not None and s.gen == self.gen and now - s.made < P.API_CACHE
+        return s.answer is not None and now - s.made < P.API_CACHE
 
     def stand_in(self, s, now):
-        ok = s.answer is not None and s.answer.status == 200 and s.gen == self.gen and now - s.made < P.API_STALE
+        ok = s.answer is not None and s.answer.status == 200 and now - s.made < P.API_STALE
         return (s.answer, s.made) if ok else None
 
     def get(self, name, params):
@@ -178,7 +154,7 @@ class Documents:
     def place(self, key, now):
         """A new slot for key, dropping the idle ones that no longer serve, and then the oldest idle one that is not fresh while
         API_KEPT are kept -> it, or None when every place is in use or fresh."""
-        idle = [k for k, s in self.slots.items() if not s.users and s.building is None and not self.fresh(s, now)]
+        idle = [k for k, s in self.slots.items() if not s.users and not s.building and not self.fresh(s, now)]
         for k in [k for k in idle if not self.stand_in(self.slots[k], now)]:
             del self.slots[k]
             idle.remove(k)
@@ -193,20 +169,18 @@ class Documents:
         """For one request, holding self.cond -> (Answer, age): the fresh one, or the one made for it, or its stand-in."""
         if self.fresh(s, now):
             return s.answer, now - s.made
-        gen, done, alt = self.gen, s.done, self.stand_in(s, now)
-        if s.building is None:
-            s.building = gen
+        done, alt = s.done, self.stand_in(s, now)
+        if not s.building:
+            s.building = True
             threading.Thread(target=self.build, args=(s, name, params), daemon=True).start()
-        elif s.building != gen:
-            s.again = True
         end = now + (P.API_WAIT if alt else P.API_TIMEOUT + WAIT_SLACK)
         s.users += 1
         try:
             while True:
-                if s.done > done and s.last[1] >= gen and (s.last[2] or not alt):
-                    return s.last[0], time.monotonic() - (s.made if s.last[2] else now)
+                if s.done > done and (s.last[1] or not alt):
+                    return s.last[0], time.monotonic() - (s.made if s.last[1] else now)
                 left = end - time.monotonic()
-                if left <= 0 or (s.done > done and s.last[1] >= gen):
+                if left <= 0 or s.done > done:
                     break
                 self.cond.wait(left)
         finally:
@@ -216,18 +190,14 @@ class Documents:
         return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), time.monotonic() - now
 
     def build(self, s, name, params):
-        """Make the slot's answer in a thread of its own, once more while a change came during the build."""
-        while True:
-            a, made = self.make(name, params)
-            with self.cond:
-                kept = a.status < 500
-                if kept:
-                    s.answer, s.made, s.gen = a, made, s.building
-                s.last, s.done = (a, s.building, kept), s.done + 1
-                s.building, s.again = (self.gen if s.again else None), False
-                self.cond.notify_all()
-                if s.building is None:
-                    return
+        """Make the slot's answer in a thread of its own."""
+        a, made = self.make(name, params)
+        with self.cond:
+            kept = a.status < 500
+            if kept:
+                s.answer, s.made = a, made
+            s.last, s.done, s.building = (a, kept), s.done + 1, False
+            self.cond.notify_all()
 
     def make(self, name, params):
         """-> (the Answer, when the command started (monotonic))."""
@@ -235,9 +205,9 @@ class Documents:
         with self.room:
             made = time.monotonic()
             try:
-                argv = [*self.cmd, "--project", runs.live_project(self.live)[0], "hub", "get", name, *[f"{k}={v}" for k, v in params]]
-            except runs.Refused as e:
-                return refusal(e.kind, e.text), made
+                argv = [*self.cmd, "--project", live_project(self.live), "hub", "get", name, *[f"{k}={v}" for k, v in params]]
+            except LookupError as e:
+                return refusal("failed", str(e)), made
             try:
                 r = subprocess.run(argv, cwd=self.d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=P.API_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -264,38 +234,6 @@ def outcome(r, name, log):
     last = (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:300]
     log(f"hub API: {name}: exit {r.returncode}: {last}")
     return refusal("failed", f"{name} could not be made (exit {r.returncode}): {last}")
-
-
-def body_of(h, most=P.RUN_BODY):
-    """The body of a POST: Content-Length bytes, at most most, sent within BODY_WAIT seconds -> them, or None (not read)."""
-    try:
-        n = int(h.headers.get("Content-Length") or "")
-    except ValueError:
-        return None
-    if h.headers.get("Transfer-Encoding") or not 0 <= n <= most:
-        return None
-    sock = h.connection
-    was = sock.gettimeout()
-    sock.settimeout(BODY_WAIT)
-    try:
-        b = h.rfile.read(n)
-    except OSError:
-        return None
-    finally:
-        sock.settimeout(was)
-    return b if len(b) == n else None
-
-
-def run_route(name):
-    """A path under API_PATH -> (start | read | stop, the run's id or None) when it is a run's (proto.API_RUNS), else None."""
-    parts = name.split("/")
-    if parts[0] != P.API_RUNS:
-        return None
-    if len(parts) == 1:
-        return "start", None
-    if not runs.RID_RE.fullmatch(parts[1]) or len(parts) > 3 or (len(parts) == 3 and parts[2] != "stop"):
-        return None
-    return ("stop" if len(parts) == 3 else "read"), parts[1]
 
 
 def read_front(d):
@@ -351,39 +289,21 @@ class Gateway:
         self.log = log or (lambda msg: None)
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log, live)
-        self.runs = runs.Runs(d, log, live, self.docs.forget)
-        self.keys = devices.Registry(d)
-        self.check = devices.Verifier(self.keys, log)
-        self.mounts = (Mount(P.UI_PREFIX, self.person, True, True, False), Mount(P.DEVICE_PREFIX, self.device, False, False, True))
 
     def wanted(self):
-        """Someone may call at any time: a front proxy is recorded, or a device has a key; or a run is going on."""
-        return bool(self.proxies() or self.keys.names() or self.runs.active())
+        """Someone may call at any time: a front proxy is recorded."""
+        return bool(self.proxies())
 
-    def tick(self):
-        """From the file service's loop: stops carried on, runs nobody follows stopped, old runs and checkouts removed."""
-        self.runs.tick()
-
-    # ---- callers ----
-    def person(self, h, body=b""):
+    def person(self, h):
+        """Who the front proxy signed in, or None."""
         name = (h.headers.get(P.UI_USER_HEADER) or "").strip() if h.client_address[0] in self.proxies() else ""
-        return Grant(Caller("person", name, "read"), None) if name else None
-
-    def device(self, h, body=b""):
-        got = self.check(h.command, h.path, h.headers.get("Authorization"), body)
-        if got is None:
-            return None
-        r, nonce = got
-        return Grant(Caller("device", r["name"], r["scope"]),
-                     lambda status, raw: {P.DEVICE_SIG: devices.reply_sig(r["secret"], r["name"], nonce, status, raw)})
+        return name or None
 
     # ---- what the file service asks ----
-    def mount(self, path):
-        return next((m for m in self.mounts if path == m.prefix.rstrip("/") or path.startswith(m.prefix)), None)
-
     def owns(self, path):
-        """The request path (with its query) is under a mount, or is a mount without its closing slash."""
-        return self.mount(path.split("?", 1)[0]) is not None
+        """The request path (with its query) is under the mount, or is the mount without its closing slash."""
+        path = path.split("?", 1)[0]
+        return path == P.UI_PREFIX.rstrip("/") or path.startswith(P.UI_PREFIX)
 
     def front(self, h):
         """GET / from a browser that came through the front proxy: sent on to the console, where the proxy asks who it is
@@ -401,74 +321,39 @@ class Gateway:
 
     def answer(self, h, method):
         path, _, query = h.path.partition("?")
-        m = self.mount(path)
-        bare, rest = path == m.prefix.rstrip("/"), path[len(m.prefix):]
+        bare, rest = path == P.UI_PREFIX.rstrip("/"), path[len(P.UI_PREFIX):]
         name = rest[len(P.API_PATH):] if rest.startswith(P.API_PATH) else None
-        route = run_route(name) if m.runs and name else None
-        known = m.page and (bare or rest in STATIC) if name is None else route is not None or name == "" or bool(NAME_RE.fullmatch(name))
-        # name: a document (the command that makes it tells whether there is one), or a run's path
-        takes = RUN_TAKES[route[0]] if route else READS
-        body = body_of(h) if method in POSTS and method in takes else b""
-        if body is None or method not in takes:
+        known = bare or rest in STATIC if name is None else name == "" or bool(NAME_RE.fullmatch(name))
+        # name: a document (the command that makes it tells whether there is one)
+        if method not in READS:
             h.close_connection = True  # its body is left unread
-        if m.hidden:
-            g = m.who(h)
-            if g is None or not known:  # the same answer to a stranger and for a path that is nothing here
-                return h.reply(404)
-        else:
-            if method not in takes:
-                return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)})
-            if body is None:
-                return self.send(h, refusal("bad_request", f"the body: a JSON object of at most {P.RUN_BODY} bytes, with Content-Length"), JSON)
-            g = m.who(h, body)
-            if g is None:
-                return self.send(h, refusal("unauthorized", f"no device credentials that hold ({P.DEVICE_AUTH}; taskq login)"), JSON,
-                                 {"WWW-Authenticate": P.DEVICE_AUTH})
-            if not known:
-                return self.send(h, refusal("not_found", f"nothing at {path}"), JSON, seal=g.seal)
-        if method not in takes:
-            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(takes)}, g.seal)
-        if route:
-            return self.send(h, self.run(route, query, body, g.caller), JSON, seal=g.seal)
+        who = self.person(h)
+        if who is None or not known:  # the same answer to a stranger and for a path that is nothing here
+            return h.reply(404)
+        if method not in READS:
+            return self.send(h, refusal("not_allowed", f"{method} is not taken here"), JSON, {"Allow": ", ".join(READS)})
         if bare:
-            return self.redirect(h, m.prefix)
+            return self.redirect(h, P.UI_PREFIX)
         if name is None:
             f, ctype = STATIC[rest]
             with open(os.path.join(PAGES, f), "rb") as fh:
                 return self.send(h, answer(200, fh.read()), ctype)
         if name == "":
-            return self.send(h, answer(200, dict(zip(P.API_HELLO, (P.API_VERSION, g.caller._asdict())))), JSON, seal=g.seal)
+            return self.send(h, answer(200, dict(zip(P.API_HELLO, (P.API_VERSION, who)))), JSON)
         try:
             params = parameters(query)
         except ValueError as e:
-            return self.send(h, refusal("bad_request", str(e)), JSON, seal=g.seal)
+            return self.send(h, refusal("bad_request", str(e)), JSON)
         a, age = self.docs.get(name, params)
-        return self.send(h, a, JSON, {"Age": str(int(age))}, g.seal)
-
-    def run(self, route, query, body, caller):
-        kind, rid = route
-        try:
-            if kind != "read" and query:
-                raise runs.Refused("bad_request", "this takes no query")
-            if kind == "start":
-                return answer(200, self.runs.start(caller, body))
-            if kind == "stop":
-                return answer(200, self.runs.stop(caller, rid, body))
-            return answer(200, self.runs.read(caller, rid, query))
-        except runs.Refused as e:
-            return refusal(e.kind, e.text)
-        except OSError as e:
-            self.log(f"run: {e}")
-            return refusal("failed", f"the hub could not do it: {e}")
+        return self.send(h, a, JSON, {"Age": str(int(age))})
 
     # ---- answering ----
-    def send(self, h, a, ctype, more=None, seal=None):
+    def send(self, h, a, ctype, more=None):
         """more: headers; Allow only goes out with a 405 (the methods the path does take)."""
         zipped = a.gz is not None and "gzip" in (h.headers.get("Accept-Encoding") or "")
         body = a.gz if zipped else a.raw
         h.send_response(a.status)
         more = {k: v for k, v in (more or {}).items() if k != "Allow" or a.status == 405}
-        more.update(seal(a.status, a.raw) if seal else {})
         for k, v in {**HEADERS, **more, "Content-Type": ctype, "Content-Length": str(len(body)), "Vary": "Accept-Encoding"}.items():
             h.send_header(k, v)
         if zipped:

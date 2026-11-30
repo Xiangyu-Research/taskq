@@ -28,7 +28,7 @@ _DUE = []
 # ---------------- the hub loop ----------------
 def poke(kind, words=""):
     """Ask taskq hub run for a pass: kind cmd (a command changed the queue; words: the command), poke (taskq hub poke) or full
-    (taskq hub poke --full) -> the wake file's name."""
+    (taskq hub poke --full); or for its git step now: kind git (hubloop.reach) -> the wake file's name."""
     import secrets
     import cfg
     import proto

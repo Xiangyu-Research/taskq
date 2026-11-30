@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and for devices (documents;
-runs: sync/test_runs.py), and the console page, on the file service. Run on the hub."""
+"""Tests for sync/web.py: the hub API over HTTP for people (127.0.0.1 stands in for the front proxy) and the console page, on
+the file service. Run on the hub."""
 import atexit
 import gzip
 import http.client
@@ -26,7 +26,6 @@ fixture.use()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import proto as P  # noqa: E402
-import devices  # noqa: E402
 import tunnel  # noqa: E402
 import web  # noqa: E402
 
@@ -219,7 +218,7 @@ runs()
 
 def settle(d, key, most=20):
     end = time.monotonic() + most
-    while d.slots[key].building is not None and time.monotonic() < end:
+    while d.slots[key].building and time.monotonic() < end:
         time.sleep(0.05)
 
 
@@ -237,32 +236,15 @@ st.slots[KK].made -= P.API_CACHE
 os.environ["FAKE_DELAY"] = "1.5"
 runs()
 got, age, took = timed(st, "echo", K)
-ok("a slow new answer: after API_WAIT the document kept from before stands in (made since the last change, at most API_STALE old), "
+ok("a slow new answer: after API_WAIT the document kept from before stands in (at most API_STALE old), "
    "with its age", got is first and 0.25 < took < 1.2 and P.API_CACHE <= age < P.API_CACHE + 3, (took, age))
 settle(st, KK)
 second, age, took = timed(st, "echo", K)
 ok("the new one is still made meanwhile and serves the next request at once", second is not first and runs() == "se" and took < 0.2 and age < 3, (took, age))
-st.slots[KK].made -= P.API_CACHE
-st.forget()
-third, age, took = timed(st, "echo", K)
-ok("after a change to the queue (forget) nothing stands in: the request waits for the new answer", third is not second and took > 1.3 and age < 3, took)
 st.slots[KK].made -= P.API_STALE
-fourth, age, took = timed(st, "echo", K)
-ok("nor does one older than API_STALE", fourth is not third and took > 1.3, took)
+third, age, took = timed(st, "echo", K)
+ok("one older than API_STALE does not stand in: the request waits for the new answer", third is not second and took > 1.3 and age < 3, took)
 runs()
-os.environ["FAKE_DELAY"] = "1.0"
-st.slots[KK].made -= P.API_CACHE
-early = []
-th = threading.Thread(target=lambda: early.append(timed(st, "echo", K)))
-th.start()
-time.sleep(0.4)
-st.forget()
-after, age, took = timed(st, "echo", K)
-th.join()
-ok("a request after a change does not take an answer whose making began before the change: it is made once more for it, while the "
-   "request before the change got the stand-in", early[0][0] is fourth and after is not fourth and took > 1.2 and runs() == "sese"
-   and st.slots[KK].answer is after, (early, took))
-settle(st, KK)
 os.environ["FAKE_DELAY"] = ""
 FK = ("flaky", ())
 good = st.get("flaky", [])[0]
@@ -349,9 +331,9 @@ ok("the page's script and style sheet, each with its type",
 s, b_, h = ask(port, U.rstrip("/") + "?x=1", **USER)
 ok("the mount without its closing slash is sent to the page", (s, b_, h["Location"]) == (302, b"", U))
 s, b_, h = ask(port, API, **USER)
-ok("hello: the API version and who the caller is, as the front proxy names them",
-   s == 200 and json.loads(b_) == dict(api=P.API_VERSION, caller=dict(kind="person", name="alice", scope="read")) and tuple(json.loads(b_)) == P.API_HELLO
-   and tuple(json.loads(b_)["caller"]) == P.API_CALLER and json.loads(b_)["caller"]["kind"] in P.API_CALLERS and h["Content-Type"].startswith("application/json"))
+ok("hello: the API version and who is signed in, as the front proxy names them",
+   s == 200 and json.loads(b_) == dict(api=P.API_VERSION, user="alice") and tuple(json.loads(b_)) == P.API_HELLO
+   and h["Content-Type"].startswith("application/json"))
 runs()
 s, b_, h = ask(port, API + "echo?key=a%2Fb%2F1&n=%E4%B8%AD", **USER)
 ok("a document: its parameters from the query; Age: seconds since its making began", s == 200 and json.loads(b_)["argv"] == ["echo", "key=a/b/1", "n=中"]
@@ -368,7 +350,7 @@ ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encodi
 s, b_, h = ask(port, API + "big", "HEAD", **USER)
 ok("HEAD: what GET answers, without the body", (s, b_, h["Content-Length"]) == (200, b"", str(len(plain[1]))) and ask(port, U, "HEAD", **USER)[:2] == (200, b""))
 r = [ask(port, p, m, **USER) for p in (API + "echo", API + "nice", API, U, U + "app.js") for m in ("POST", "PUT")]
-ok("another method on a route: not_allowed, naming the methods it takes (POST is not taken on a name)",
+ok("another method on a route: not_allowed, naming the methods it takes",
    [err(x) for x in r] == [(405, "not_allowed")] * 10 and all(x[2]["Allow"] == "GET, HEAD" for x in r))
 ok("only the routes exist: any other path under the mount is the file service's plain 404, whatever the method",
    [ask(port, p, **USER) for p in (U + "nope", U + "index.html", U + "app.js/", U + "../serve.key", U + "%2e%2e/serve.key", U + "/", U + "./", "/%75i/", "/UI/",
@@ -398,121 +380,6 @@ ok("the record names another address: requests from here find nothing, header or
    [ask(port, U + n, **USER) for n in ("", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 3 and ask(port, "/", Accept="text/html", **USER)[:2] == (200, b"ok"))
 web.record(D, ())
 ok("the record taken away: no web side", ask(port, U, **USER) == NONE)
-
-# ---------------- devices: signed requests and answers ----------------
-DV, DAPI = P.DEVICE_PREFIX, P.DEVICE_PREFIX + P.API_PATH
-keys = devices.Registry(D)
-mac = keys.add("mac", "read", "test@here")
-
-
-def dask(path, rec=None, method="GET", sign=None, now=None, auth=None, body=None, signed=None, **headers):
-    """A device request (body: a POST's; signed: the body its credentials are made for, default body) -> (status, body, headers,
-    whether the answer is signed for it)."""
-    rec = rec or mac
-    nonce = None
-    if auth is None:
-        auth, nonce = devices.credential(rec["name"], rec["secret"], method, sign or path, (body if signed is None else signed) or b"", now=now)
-    s, b, h = ask(port, path, method, body, Authorization=auth, **headers)
-    raw = gzip.decompress(b) if h.get("Content-Encoding") == "gzip" else b
-    good = nonce is not None and h.get(P.DEVICE_SIG) == devices.reply_sig(rec["secret"], rec["name"], nonce, s, raw)
-    return s, raw, h, good
-
-
-def unsigned(path, method="GET", **headers):
-    s, b, h = ask(port, path, method, **headers)
-    return s, err((s, b, h))[1], h.get("WWW-Authenticate"), P.DEVICE_SIG in h
-
-
-NOAUTH = (401, "unauthorized", P.DEVICE_AUTH, False)
-ok("no device credentials: 401 unauthorized with WWW-Authenticate, unsigned, the same for every path under the mount and for the mount itself; "
-   "a person's header counts for nothing here",
-   [unsigned(p) for p in (DAPI, DAPI + "echo", DV + "nope", DV, DV.rstrip("/"), DAPI + "echo?k=1")] == [NOAUTH] * 6
-   and unsigned(DAPI, **USER) == NOAUTH and unsigned(DAPI, Authorization="Bearer x") == NOAUTH)
-s, b_, h, good = dask(DAPI)
-ok("hello for a device: who it is and the scope its key was made with, signed for the request",
-   s == 200 and good and json.loads(b_) == dict(api=P.API_VERSION, caller=dict(kind="device", name="mac", scope="read")), (s, b_, h))
-runs()
-s, b_, h, good = dask(DAPI + "echo?key=a%2Fb%2F7&n=%E4%B8%AD")
-ok("a document for a device: made like any other, signed", s == 200 and good and json.loads(b_)["argv"] == ["echo", "key=a/b/7", "n=中"] and runs() == "se")
-s, b_, h, good = dask(DAPI + "big", **{"Accept-Encoding": "gzip"})
-ok("compressed: the signature is over the body before compression", s == 200 and good and h.get("Content-Encoding") == "gzip" and b_ == plain[1])
-ok("refusals for a device are signed too: a query that cannot be taken, the command's own, a path that is nothing here",
-   [(x[0], err(x[:3])[1], x[3]) for x in (dask(DAPI + "echo?k=1&k=2"), dask(DAPI + "gone"), dask(DV + "nope"), dask(DAPI.rstrip("/")),
-                                          dask(DV), dask(DAPI + "Echo"))]
-   == [(400, "bad_request", True), (404, "not_found", True)] + [(404, "not_found", True)] * 4)
-r = [ask(port, p, m, **USER) for p, m in ((DAPI, "POST"), (DV + "nope", "POST"), (DAPI, "PUT"), (DV + "nope", "PUT"), (DAPI + "echo", "PUT"))]
-ok("another method: 405 naming the methods the path takes, before credentials are looked at (its body is left unread), unsigned",
-   [err(x) for x in r] == [(405, "not_allowed")] * 5 and [x[2]["Allow"] for x in r] == ["GET, HEAD"] * 5
-   and not any(P.DEVICE_SIG in x[2] for x in r), r)
-auth, _ = devices.credential("mac", mac["secret"], "GET", DAPI)
-first, again = ask(port, DAPI, Authorization=auth), ask(port, DAPI, Authorization=auth)
-ok("a request sent again (the same nonce) is refused", first[0] == 200 and (again[0], err(again)[1]) == (401, "unauthorized"))
-now = time.time()
-ok("a request whose time is more than DEVICE_SKEW off the hub's clock is refused; within it, taken",
-   dask(DAPI, now=now - P.DEVICE_SKEW - 5)[0] == 401 and dask(DAPI, now=now + P.DEVICE_SKEW + 5)[0] == 401
-   and dask(DAPI, now=now - P.DEVICE_SKEW + 30)[0] == 200)
-ok("a signature that does not hold is refused: another secret, another path or query than the one signed, another method",
-   dask(DAPI, rec=dict(mac, secret="x" * 43))[0] == 401 and dask(DAPI + "echo?key=2", sign=DAPI + "echo?key=1")[0] == 401
-   and dask(DAPI, sign=DAPI.rstrip("/"))[0] == 401 and ask(port, DAPI, Authorization=devices.credential("mac", mac["secret"], "HEAD", DAPI)[0])[0] == 401)
-ok("credentials that are not of the form: refused like none",
-   [unsigned(DAPI, Authorization=a)[:2] for a in (auth + "0", auth.replace("mac", "MAC"), f"{P.DEVICE_AUTH} mac:1:2:3", P.DEVICE_AUTH)] == [NOAUTH[:2]] * 4)
-ok("a device without a key is refused", dask(DAPI, rec=dict(mac, name="nokey"))[0] == 401)
-said = [x for x in glog if x.startswith("hub API: refused device")]
-ok("each refusal of a device's credentials says why in the log, once a minute for the same reason (none for requests without such credentials)",
-   all(any(w in x for x in said) for w in ("nonce was taken", "clock is -", "clock is +", "signature does not hold", "nokey: no such key"))
-   and len(said) == len(set(said)) == 5, said)
-ok("someone may call while a device has a key", gw.wanted() is True)
-new = keys.add("mac", "read", "test@here", replace=True)
-ok("a key replaced: the old one is refused, the new one taken, at once", dask(DAPI)[0] == 401 and dask(DAPI, rec=new)[:1] == (200,))
-mac = new
-keys.remove("mac")
-ok("a key revoked: refused at once", dask(DAPI)[0] == 401)
-ok("device credentials count for nothing under the people's mount", ask(port, API, Authorization=devices.credential("x", "y" * 43, "GET", API)[0]) == NONE)
-mac = keys.add("mac", "read", "test@here")
-
-# ---------------- devices: a run's body ----------------
-op = keys.add("op", "operate", "test@here")
-ok("a run that changed the queue: the documents kept so far neither serve nor stand in (Runs calls Documents.forget)",
-   gw.runs.changed == gw.docs.forget)
-
-
-def raw(head, body=b"", wait=10):
-    """Send this request as written -> (status, unsigned, whether the server closed the connection)."""
-    c = socket.create_connection(("127.0.0.1", port), timeout=wait)
-    try:
-        c.sendall(head.encode() + body)
-        got = b""
-        while True:
-            b = c.recv(65536)
-            if not b:
-                return int(got.split()[1]), P.DEVICE_SIG.encode() not in got, True
-            got += b
-            if b"\r\n\r\n" in got and len(got.split(b"\r\n\r\n", 1)[1]) >= int(re.search(rb"Content-Length: (\d+)", got).group(1)):
-                c.settimeout(1)
-                try:
-                    closed = c.recv(1) == b""
-                except socket.timeout:
-                    closed = False
-                return int(got.split()[1]), P.DEVICE_SIG.encode() not in got, closed
-    finally:
-        c.close()
-
-
-auth, _ = devices.credential("op", op["secret"], "POST", DAPI + P.API_RUNS, b"{}")
-head = f"POST {DAPI}{P.API_RUNS} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n"
-web.BODY_WAIT = 0.5
-t0 = time.time()
-r = [raw(head + f"Content-Length: {P.RUN_BODY + 1}\r\n\r\n", b"{" * 10), raw(head + "Transfer-Encoding: chunked\r\n\r\n", b"2\r\n{}\r\n0\r\n\r\n"),
-     raw(head + "\r\n"), raw(head + "Content-Length: 10\r\n\r\n", b"{}"), raw(head + "Content-Length: x\r\n\r\n", b"{}")]
-web.BODY_WAIT = 30
-ok("a body that is too long, chunked, without Content-Length, not all sent within BODY_WAIT, or of a length that is not one: "
-   "bad_request, unsigned, the connection closed",
-   r == [(400, True, True)] * 5 and time.time() - t0 < 5, r)
-r = raw(head + "Content-Length: 2\r\n\r\n", b"{}")
-ok("a body sent as it should be, over a connection kept open: read and answered for the device (here: refused, signed), and the "
-   "connection stays open", r == (400, False, False), r)
-
-keys.remove("op")
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------
 home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T, "real")
@@ -573,21 +440,12 @@ ok("refusals from the command: a task that is not there, a missing parameter, on
 time.sleep(2.5)
 ok("the file service stays up past its idle time while a front proxy is recorded, and its log says whom the web side is for",
    real.poll() is None and "for the front proxy at 127.0.0.1" in open(os.path.join(E, "serve.log")).read())
-ekeys = devices.Registry(E)
-dev = ekeys.add("box2", "read", "test@here")
 web.record(E, ())
-time.sleep(2.5)
-auth, nonce = devices.credential("box2", dev["secret"], "GET", P.DEVICE_PREFIX + P.API_PATH + "summary")
-s, b_, h = ask(eport, P.DEVICE_PREFIX + P.API_PATH + "summary", Authorization=auth)
-ok("with the record taken away it stays up while a device has a key, and the device gets the hub's documents, signed",
-   real.poll() is None and s == 200 and tuple(json.loads(b_)) == P.API_SUMMARY
-   and h.get(P.DEVICE_SIG) == devices.reply_sig(dev["secret"], "box2", nonce, 200, b_), (s, b_[:300]))
-ekeys.remove("box2")
 for _ in range(80):
     if real.poll() is not None:
         break
     time.sleep(0.1)
-ok("with neither a record nor a device key (and no session or agent) it exits when idle, as before", real.poll() == 0, open(os.path.join(E, "serve.log")).read())
+ok("with the record taken away (and no session or agent) it exits when idle, as before", real.poll() == 0, open(os.path.join(E, "serve.log")).read())
 
 # ---------------- a copy without the web files (an executor's bundle) ----------------
 web.record(D, ("127.0.0.1",))

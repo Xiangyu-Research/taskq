@@ -49,7 +49,9 @@ local copies.
 
 - log: `docker logs taskq-hub` (each step that did something, setup's output, failures)
 - health: `docker exec taskq-hub taskq-hub check` (also the image's health check: the last step within `HUB_LATE`, see the timings in `queue/README.md`)
-- commands: `docker exec -it taskq-hub taskq <command>`; a shell: `docker exec -it taskq-hub bash`
+- commands: with the hub's `container` set in the machine table, `taskq <command>` on the host runs the hub's commands in the
+  container by itself (queue/README.md "Commands on the hub"); any other: `docker exec -it taskq-hub taskq <command>`; a shell:
+  `docker exec -it taskq-hub bash`
 - stop: `docker compose stop taskq-hub` ends the hub's running jobs and stops the file server; after the next start the passes run
   the lost jobs again
 - image: rebuild (`docker compose up -d --build`) only when this directory's files change

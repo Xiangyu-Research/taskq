@@ -9,7 +9,7 @@ Goal: answer "how is it going, does anything need me, when will it finish" withi
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. On the hub, read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`) run outside any project or in another checkout of the same repo read the repo the hub runs, and say so on stderr: no `cd` is needed (`--here` reads this checkout instead). If `<project root>/.claude/taskq/check.md` exists, read it first and follow it: it adds the project's own checks, report format and rules on what to fix alone and what to ask about, and wins over this file on project matters.
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. Commands that read or change the hub queue run on the hub; on another machine of the hub's host `taskq` runs them in the hub's container, in the hub's own clone of the project (`--here` runs one on this machine instead), and one that changes something needs this checkout's commit pushed first. If `<project root>/.claude/taskq/check.md` exists, read it first and follow it: it adds the project's own checks, report format and rules on what to fix alone and what to ask about, and wins over this file on project matters.
 
 ## Check (send what can run in parallel together)
 
