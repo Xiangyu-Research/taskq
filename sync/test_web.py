@@ -588,6 +588,8 @@ bare = os.path.join(T, "bundle", "sync")
 os.makedirs(bare)
 for f in ("tunnel.py", "agent_box.py", "agent.py"):
     shutil.copy(os.path.join(HERE, f), bare)
+os.makedirs(os.path.join(T, "bundle", "queue"))
+shutil.copy(os.path.join(os.path.dirname(HERE), "queue", "proto.py"), os.path.join(T, "bundle", "queue"))
 r = subprocess.run([sys.executable, "-c", "import sys, tunnel; print(tunnel.LEVEL, tunnel.probe(sys.argv[1], sys.argv[2], tunnel.server_key(sys.argv[2])))",
                     f"127.0.0.1:{port}", D], cwd=bare, capture_output=True, text=True)
 ok("level: a copy without the web files asks for one less and accepts the hub's file service; the hub's copy is the higher one",
