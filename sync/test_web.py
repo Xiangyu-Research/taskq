@@ -668,7 +668,8 @@ ok("with neither a record nor a device key (and no session or agent) it exits wh
 web.record(D, ("127.0.0.1",))
 bare = os.path.join(T, "bundle", "sync")
 os.makedirs(bare)
-shutil.copy(os.path.join(HERE, "tunnel.py"), bare)
+for f in ("tunnel.py", "agent_box.py", "agent.py"):
+    shutil.copy(os.path.join(HERE, f), bare)
 r = subprocess.run([sys.executable, "-c", "import sys, tunnel; print(tunnel.LEVEL, tunnel.probe(sys.argv[1], sys.argv[2], tunnel.server_key(sys.argv[2])))",
                     f"127.0.0.1:{port}", D], cwd=bare, capture_output=True, text=True)
 ok("level: a copy without the web files asks for one less and accepts the hub's file service; the hub's copy is the higher one",
