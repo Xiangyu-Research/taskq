@@ -71,7 +71,7 @@ def child():
 
     hubq = []
     acts = [dict(op="stage", key="k/1", nice=0), dict(op="fetch", key="k/2"), dict(op="archive", key="k/3")]
-    relay.execute("site-res", acts, {}, run_add=lambda *a, **kw: hubq.append(a[4]) or 1)
+    relay.execute("site-res", acts, {}, run_add=lambda *a, **kw: hubq.append(a[2]) or 1)
     rp = cfg.local("queue", "relay.py")
     assert len(hubq) == 3 and f"python3 {rp} stage site-res" in hubq[0] and f"python3 {rp} fetch site-res" in hubq[1] \
         and f"python3 {rp} archive " in hubq[2], hubq

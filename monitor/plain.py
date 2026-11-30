@@ -160,7 +160,8 @@ def problem(pid, p):
         if kind == "gpulog":
             return f"GPU usage logging on {L(part[1])} stopped (does not affect jobs)"
         if kind == "boot":
-            return f"{L(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}; interrupted tasks were put back in the queue, check that they resumed"
+            return (f"{L(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}"
+                    + (proto.REBOOT_RESIDENT if part[1] in M.MACHINES and M.resident(part[1]) else ""))
         if kind == "advance" and part[1] == "error":
             return "The automatic scheduler failed: finished tasks will not queue their downstream steps"
         if kind == "site":  # executor (relay.py): site:<machine>:<sub>[:<key>]

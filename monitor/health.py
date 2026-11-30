@@ -345,8 +345,8 @@ def check(s):
         except ValueError:
             continue
         if now - t < timedelta(hours=24):
-            add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (
-                "; its workers start again when there is work for them" if M.resident(name) else ""), kind="event", data=dict(time=boot))
+            add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (proto.REBOOT_RESIDENT if M.resident(name) else ""),
+                kind="event", data=dict(time=boot))
     sweep = [j for j in s.get("jobs", {}).get(hub) or [] if j["name"] == f"relay_sweep:{M.store()}"]
     if sweep and sweep[-1]["state"] in ("failed", "stopped"):
         j = sweep[-1]

@@ -328,7 +328,7 @@ P = H.check(s)
 ok("rebooted -> an event per machine with its boot time; a resident executor's says its workers start again when there is work",
    sorted((k, p["msg"], p["kind"]) for k, p in P.items() if k.startswith("boot:")) == [
        (f"boot:hub:{ts(NOW - timedelta(hours=3))}", "hub rebooted at 10-16 09:00", "event"),
-       (f"boot:{PH}:{ts(NOW - timedelta(hours=2))}", "res rebooted at 10-16 10:00; its workers start again when there is work for them", "event")]
+       (f"boot:{PH}:{ts(NOW - timedelta(hours=2))}", "res rebooted at 10-16 10:00" + H.proto.REBOOT_RESIDENT, "event")]
    and P[f"boot:{PH}:{ts(NOW - timedelta(hours=2))}"]["data"] == dict(time=ts(NOW - timedelta(hours=2))))
 s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = "2026-10-01 08:00:00"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])

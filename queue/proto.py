@@ -463,6 +463,8 @@ TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", wa
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
+REBOOT_RESIDENT = (f"; its workers start again when there is work for them, and the tasks they were running are claimed again once "
+                   f"their claims go stale ({STALE_BEAT // 60} minutes without a heartbeat)")  # boot alert of a resident executor, after "<machine> rebooted at <time>"
 # id = kind:<args>…, args joined with ":" in the order below; a problem with the same id is pushed once
 ALERTS = dict(
     down=("machine",), unread=("machine",), readerr=("machine",), collect=("machine",), code=("machine",), taskq=("machine",),
@@ -473,7 +475,8 @@ ALERTS = dict(
     relayadd=("machine", "op", "key"),
     relaytask=("key",),
     health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail; flood: a
-    # machine's changes wake the hub too often; watch: a machine's watch stopped reporting)
+    # machine's changes wake the hub too often; watch: a machine's watch stopped reporting; sweep: the store's orphan sweep, a hub job,
+    # failed or was stopped)
     revive=("sub",),  # restarting agents that stopped calling (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
     agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call is not answering (sync/agent_box.py)
