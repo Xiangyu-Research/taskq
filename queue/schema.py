@@ -23,7 +23,7 @@ MACHINE_FIELDS = {
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
     "pueue": ("str", "~/.local/bin/pueue", "pueue location"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
-    "gpu_log": ("bool", False, "record GPU use at boot (taskq gpu usage)"),
+    "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them)"),
     "tunnel": ("tunnel", (), "file transfer direction between this machine and the store: push (store -> here), pull (here -> store)"),
     "quick_tunnel": ("bool", False, "transfer files over the store's temporary tunnel (its quick) instead of its fixed address"),
     "transfer_job": ("str?", None, "slurm: srun args for large transfers on a compute node"),

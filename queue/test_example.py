@@ -42,7 +42,7 @@ try:
     ok("status --queue: 2 tasks", r.returncode == 0 and "2 tasks" in r.stdout and "count/small/1" in r.stdout)
     r = tq("status")
     ok("status (the hub's summary): machines and progress per step", r.returncode == 0 and "Machines" in r.stdout and "Progress (done / all)" in r.stdout)
-    r = tq("show", "count/small/0")
+    r = tq("show", "count/small/0", "--spec")
     ok("show: the command is filled from the recipe", r.returncode == 0 and "bash bin/count.sh 100 {data}/results/small/seed_0" in r.stdout)
     r = tq("plan")
     ok("plan: executors unreachable, no bundle on the store yet (cannot check results), nothing changes",

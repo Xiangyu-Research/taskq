@@ -452,7 +452,7 @@ def main(argv):
     else:
         db_v = None
         if os.path.exists(dbp):
-            c = sqlite3.connect(dbp)  # an ordinary connection (query only): a read-only one would leave the -wal / -shm files behind
+            c = sqlite3.connect(dbp)
             c.execute("PRAGMA query_only=ON")
             db_v = c.execute("PRAGMA user_version").fetchone()[0]
             c.close()
