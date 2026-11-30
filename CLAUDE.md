@@ -55,7 +55,7 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
   add a general mechanism to the core (place, condition, plugin kind) with tests, not a special path per step or machine.
 - **Do not classify by model**: how many tasks share a GPU, when to refill the GPU pad, whether training can start all follow live state
   (GPU utilisation, memory, failure records); do not add "training code -> kind / threshold" tables.
-- **One path per job**: sending tasks is one step inside a pass; reading Slurm / pueue state, submitting jobs and starting workers
+- **One path per job**: sending tasks is one step inside a pass; reading Slurm state and the resident workers' jobs, submitting jobs and starting workers
   go only through adapters in `sites/`; "how many to start" is computed once by the caller, adapters do not repeat that rule; a leading
   `~` in a remote command is left for the other side to expand.
 - **"Done" means the outputs are there**: count actual files on disk, not just marker files or manifests; when copying, write marker files
