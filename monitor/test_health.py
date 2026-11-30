@@ -147,8 +147,10 @@ gp = H.gpus_of(out.splitlines())
 ok("GPU probe real run: one item per card, processes carry the command line, processes for unknown cards are dropped",
    [(x["gpu"], x["util"], x["mem"]) for x in gp] == [("0", "37", "1200"), ("1", "0", "5")]
    and [(a["pid"], a["mem"], a["args"]) for a in gp[0]["apps"]] == [(str(sl.pid), "1100", "sleep 30")] and gp[1]["apps"] == [])
-ok("the probe script has the GPU lines; machines without gpu_log, disk keep the default (not checked)", H.GPU_PROBE in H.probe_script(H.M.machine("hub"))
-   and "GPULOG" not in H.probe_script(H.M.machine("hub")) and "GPULOG" in H.probe_script(H.M.machine(PH)))
+ok("the probe script: the GPU lines and GPU usage logs only when observing (a progress pass); machines without gpu_log, disk keep the default",
+   H.GPU_PROBE in H.probe_script(H.M.machine("hub"), observe=True) and H.GPU_PROBE not in H.probe_script(H.M.machine("hub"))
+   and "GPULOG" not in H.probe_script(H.M.machine("hub"), observe=True) and "GPULOG" in H.probe_script(H.M.machine(PH), observe=True)
+   and "GPULOG" not in H.probe_script(H.M.machine(PH)))
 calls = []
 saved = (H.sh, H.run_on, H.RM.store_op, H.taskq.local_status)
 H.taskq.local_status = lambda: dict(enabled=True, tasks=[])  # hub queue
@@ -313,9 +315,9 @@ P = H.check(s)
 ok("site-pueue disk under 15 GB -> urgent", P[f"disk:{PH}"]["level"] == "urgent")
 s["probe"][PH]["DISK"] = str(int(30e9))
 ok("site-pueue disk under 40 GB -> notice", H.check(s)[f"disk:{PH}"]["level"] == "normal")
-s["probe"][PH]["GPULOG"] = ts(NOW - timedelta(minutes=30))
+s["gpulog"] = {PH: dict(last=ts(NOW - timedelta(minutes=30)), at=int(NOW.timestamp()))}
 P = H.check(s)
-ok("GPU records stopped -> reported", f"gpulog:{PH}" in P)
+ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpulog:{PH}" in P)
 
 s = snap(notices={"board": dict(text="board has new results, confirm before publishing", push=False),
                   "ring": dict(text="look now", push=True)})
@@ -446,11 +448,12 @@ got.clear()
 H.main()
 ok("feed.py import failed: feed:error reported, the health check still finishes", "feed:error" in got and "advance:error" in got)
 
-# ---------------- one round at a time (round lock), slow and stuck rounds ----------------
+# ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
 import time  # noqa: E402
+import hubstate as HSt  # noqa: E402
 gathered, pushed = [], []
-H.gather = lambda: gathered.append(1) or snap()
+H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
 _real_dt = H.datetime
 
@@ -462,7 +465,7 @@ class _Noon(_real_dt):
 
 
 H.datetime = _Noon
-_lk = open(os.path.join(H.HDIR, H.proto.TICK + ".lock"), "a+")
+_lk = open(os.path.join(H.HDIR, H.proto.PASS + ".lock"), "a+")
 fcntl.flock(_lk, fcntl.LOCK_EX)
 _lk.seek(0)
 _lk.truncate()
@@ -470,56 +473,56 @@ _lk.write(f"4242 {int(time.time()) - 600}\n")
 _lk.flush()
 got.clear()
 rc = H.main([])
-ok("another round holds the lock: this round skips (exit 0, nothing gathered, nothing pushed while it is young)",
-   rc == 0 and not gathered and not got and not pushed)
-_lk.seek(0)
-_lk.truncate()
-_lk.write(f"4242 {int(time.time()) - H.proto.TICK_STUCK - 60}\n")
-_lk.flush()
-rc = H.main([])
-ok("the round holding the lock has run longer than TICK_STUCK: the skipped round pushes that the health check is stuck",
-   rc == 0 and not gathered and len(pushed) == 1 and "stuck" in pushed[0] and "4242" in pushed[0])
+ok("another pass holds the lock: this one exits pass_busy (hub run tries again), nothing gathered, nothing pushed",
+   rc == H.proto.EXIT["pass_busy"] and not gathered and not got and not pushed)
 H.main(["-n"])
-ok("taskq plan (dry run) does not need the round lock", gathered == [1])
+ok("taskq plan (dry run) does not need the pass lock", gathered == [False])
 fcntl.flock(_lk, fcntl.LOCK_UN)
 _lk.close()
+H.gather = lambda observe=False: gathered.append(observe) or HSt.later(time.time() + 3600, "retry of a/b/0") or snap()
 H.main([])
+H.gather = lambda observe=False: gathered.append(observe) or snap()
 _db = NT.open_db(write=False)
-ok("lock free: the round runs, takes the lock (its pid in the lock file) and records how long it took",
-   len(gathered) == 2 and isinstance(NT.D.get_meta(_db, "tick_took"), int)
-   and {"gather", "advance", "feed", "push"} <= set(NT.D.get_meta(_db, "tick_steps") or {})
-   and open(os.path.join(H.HDIR, H.proto.TICK + ".lock")).read().split()[0] == str(os.getpid()))
+_due = NT.D.get_meta(_db, "pass_due")
+ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts, the next due time and how many tasks run",
+   len(gathered) == 2 and isinstance(NT.D.get_meta(_db, "pass_took"), int)
+   and {"gather", "advance", "feed", "push"} <= set(NT.D.get_meta(_db, "pass_steps") or {})
+   and open(os.path.join(H.HDIR, H.proto.PASS + ".lock")).read().split()[0] == str(os.getpid())
+   and _due and _due[1] == "retry of a/b/0" and NT.D.get_meta(_db, "pass_running") == 0)
 _wdb = NT.open_db()
 with NT.D.tx(_wdb):
-    NT.D.set_meta(_wdb, "tick_took", H.proto.TICK_SLOW + 300)
-    NT.D.set_meta(_wdb, "tick_steps", {"gather": 30, "feed": 1500, "relay prepare:lab": 900, "relay finish:lab": 400, "relay assign": 5, "push": 2})
+    NT.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
+    NT.D.set_meta(_wdb, "pass_steps", {"gather": 30, "feed": 1500, "relay prepare:lab": 900, "relay finish:lab": 400, "relay assign": 5, "push": 2})
 got.clear()
 H.main([])
-ok("the last round took longer than TICK_SLOW: reported as a problem", "health:slow" in got and "took" in got["health:slow"]["msg"])
-ok("the slow round names its three slowest parts", "slowest parts: relay prepare:lab 15 min, relay finish:lab 7 min, gather 30 s"
+ok("the last pass took longer than PASS_SLOW: reported as a problem", "health:slow" in got and "took" in got["health:slow"]["msg"])
+ok("the slow pass names its three slowest parts", "slowest parts: relay prepare:lab 15 min, relay finish:lab 7 min, gather 30 s"
    in got["health:slow"]["msg"])
-pinged, _real_open, _real_outputs = [], H.urllib.request.urlopen, H.cfg.outputs
-
-
-class _Resp:
-    def read(self):
-        return b""
-
-
-H.urllib.request.urlopen = lambda req, timeout=0: pinged.append(req.full_url) or _Resp()
-H.cfg.outputs = lambda k: "https://hb.example/ping" if k == "heartbeat" else _real_outputs(k)
-H.main(["-n"])
+_hr = H.cfg.state(H.proto.HUB_RUN + ".json")
+with open(_hr, "w") as f:
+    json.dump(dict(pid=1, loop=dict(alerts={"health:git": "the hub cannot reach the project's origin for 3 h"})), f)
+got.clear()
 H.main([])
-ok("OUTPUTS heartbeat: fetched once after a finished round (not by taskq plan)", pinged == ["https://hb.example/ping"])
-_real_gather, H.gather = H.gather, lambda: 1 / 0
+ok("what the hub loop noticed (hub-run.json loop alerts) is reported by the pass", got.get("health:git", {}).get("msg", "").startswith("the hub cannot reach"))
+os.unlink(_hr)
+gathered.clear()
+got.clear()
+_obs, _rl = [], types.ModuleType("relay")
+_rl.observe = lambda s_: _obs.append(s_) or ["site-pueue: a task ended that no pass acted on (woke the hub)"]
+sys.modules["relay"] = _rl
+rc = H.main(["--progress"])
+_db = NT.open_db(write=False)
+ok("--progress: observation only: gathers with the GPU probe, hands what it read to relay.observe, records GPU logs; pushes and reports nothing",
+   rc == 0 and gathered == [True] and len(_obs) == 1 and not got and not pushed and NT.D.get_meta(_db, "gpulog") == {})
+sys.modules["relay"] = None
+_real_gather, H.gather = H.gather, lambda observe=False: 1 / 0
 pushed.clear()
 rc_a, rc_b = H.main([]), H.main([])
-ok("a crash inside a round: exit 1, pushed once (the same error is not pushed again), no heartbeat",
-   (rc_a, rc_b) == (1, 1) and len(pushed) == 1 and "crashed" in pushed[0] and "ZeroDivisionError" in pushed[0] and len(pinged) == 1)
+ok("a crash inside a pass: exit 1, pushed once (the same error is not pushed again)",
+   (rc_a, rc_b) == (1, 1) and len(pushed) == 1 and "crashed" in pushed[0] and "ZeroDivisionError" in pushed[0])
 H.gather = _real_gather
 H.main([])
-ok("the next good round clears the crash mark (a new crash is pushed again)", NT.D.get_meta(NT.open_db(write=False), "crash_error") is None)
-H.urllib.request.urlopen, H.cfg.outputs = _real_open, _real_outputs
+ok("the next good pass clears the crash mark (a new crash is pushed again)", NT.D.get_meta(NT.open_db(write=False), "crash_error") is None)
 H.push, H.datetime = _real_push, _real_dt
 
 # ---------------- plain wording (plain.py): labels, task key -> experiment name + task short name ----------------
@@ -650,7 +653,7 @@ rc1, p1 = _health(_bad, 12)
 rc2, p2 = _health(_bad, 12)
 ok("a broken plugin: health exits non-zero, pushes once (with the bad file), the same error is not pushed again",
    rc1 != 0 and len(p1) == 1 and "zz_broken" in p1[0] and rc2 != 0 and len(p2) == 1)
-rc3, _ = _health(os.environ["TASKQ_PLUGINS"], 12, "--test")  # no real push (urlopen is replaced)
+rc3, _ = _health(os.environ["TASKQ_PLUGINS"], 12, "--housekeep")  # the lightest real pass
 ok("plugins fixed: imports again, the load error mark is cleared",
    rc3 == 0 and NT.D.get_meta(NT.open_db(write=False), "load_error") is None)
 shutil.rmtree(os.path.join(_lt, "home"))

@@ -650,5 +650,56 @@ try:
 finally:
     tunnel.quick_url, os.environ["TUNNEL_URL"] = real_quick, real_url
 
+# only taskq hub run starts or replaces the file server: a dry run never does, and where a hub run is up no other process does
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
+import cfg  # noqa: E402
+import proto as tunnel_proto  # noqa: E402
+HS_DIR = os.path.join(T, "hubrun_state")
+os.makedirs(HS_DIR)
+old_state = os.environ.get("TASKQ_STATE")
+os.environ["TASKQ_STATE"] = HS_DIR
+HR = os.path.join(HS_DIR, tunnel_proto.HUB_RUN + ".json")
+hub = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "hub", "run"])
+other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+try:
+    ok("no hub run up: this process may start the file server", tunnel.may_start())
+    os.environ["TASKQ_DRY"] = "1"
+    ok("a dry run (TASKQ_DRY) never starts the file server", not tunnel.may_start())
+    del os.environ["TASKQ_DRY"]
+    json.dump({"pid": other.pid}, open(HR, "w"))
+    ok("the hub run file names a live process that is not a hub run (left behind): no hub run up", cfg.hub_run() is None and tunnel.may_start())
+    json.dump({"pid": hub.pid}, open(HR, "w"))
+    ok("a hub run up in another process: this one may not start the file server", cfg.hub_run() == hub.pid and not tunnel.may_start())
+    gone = os.path.join(T, "srv_gone")
+    os.makedirs(gone)
+    free = fixture.free_port(26000, 32000)
+    ok("a hub run up elsewhere and nothing on bind: ensure_server reports and starts nothing",
+       tunnel.ensure_server(f"127.0.0.1:{free}", gone, tunnel.server_key(gone)) is False
+       and not os.path.exists(os.path.join(gone, "serve.pid")))
+    real_sleep, saved = time.sleep, {k: os.environ[k] for k in ("TUNNEL_BIND", "TUNNEL_URL")}
+    os.environ.update(TUNNEL_BIND=f"127.0.0.1:{free}", TUNNEL_URL=f"http://127.0.0.1:{free}")
+    time.sleep = lambda s: None
+    try:
+        tunnel.Session({"a/x.bin": (5,)}, dst=gone).open()
+        err = ""
+    except RuntimeError as e:
+        err = str(e)
+    finally:
+        time.sleep = real_sleep
+        os.environ.update(saved)
+    import socket  # noqa: E402
+    with socket.socket() as so:
+        free_still = so.connect_ex(("127.0.0.1", free)) != 0
+    ok("a transfer while a hub run is up elsewhere and no server answers: refused, says only taskq hub run starts it, starts nothing",
+       "only taskq hub run starts" in err and free_still)
+finally:
+    for p_ in (hub, other):
+        p_.kill()
+        p_.wait()
+    if old_state is None:
+        del os.environ["TASKQ_STATE"]
+    else:
+        os.environ["TASKQ_STATE"] = old_state
+
 print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

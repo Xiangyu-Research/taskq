@@ -140,6 +140,7 @@ TYPES = {  # type name -> (check, how to write it)
     "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
     "num?": (lambda v: v is None or _num(v), "a number or None"),
     "bool": (lambda v: isinstance(v, bool), "True / False"),
+    "hours?": (lambda v: v is None or (_tup(v) and len(v) == 2 and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "(start hour, end hour) or None"),
     "dict": (lambda v: isinstance(v, dict), "a dict"),
     "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
     "regex": (_regex, "a regex"),

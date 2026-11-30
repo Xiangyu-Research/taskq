@@ -217,6 +217,17 @@ def _proto():
     return proto
 
 
+def hub_run():
+    """The pid of the hub run (taskq hub run) up on this machine: its heartbeat file names a live process running it; else None."""
+    try:
+        with open(state(_proto().HUB_RUN + ".json")) as f:
+            pid = int(__import__("json").load(f)["pid"])
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if b"\0hub\0run" in f.read() else None
+    except Exception:  # noqa: BLE001  no config, no file, no such process: none up
+        return None
+
+
 def bundle_root():
     """The root this core runs from a bundle of (<root>/code/<bundle>/BUNDLE_CORE, with the root's machine file, as relay
     deploy leaves it) -> its path; not run from a root's bundle -> None."""
@@ -369,6 +380,8 @@ if __name__ == "__main__":
         print(gpu_log_dir())
     elif a == ["repo"]:
         print(REPO)
+    elif a == ["hub-run"]:
+        print(hub_run() or "")
     elif a[:1] == ["get"] and len(a) == 2:
         try:
             v = outputs(a[1])

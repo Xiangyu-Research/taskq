@@ -55,6 +55,8 @@ D=$HOME/.local/share/pueue CFG=~/.config/pueue/pueue.yml
 mkdir -p "$D" "$(dirname "$CFG")"
 if [[ -f $CFG ]]; then sed -i "s|^  runtime_directory: .*|  runtime_directory: $D|" "$CFG"; else printf 'shared:\n  runtime_directory: %s\n' "$D" > "$CFG"; fi
 if ! $P status > /dev/null 2>&1; then
+    hr=$($C hub-run)
+    [[ -z $hr || $hr == "$PPID" ]] || { echo "$PROG: the pueue daemon is not running; taskq hub run (pid $hr) starts it" >&2; exit 1; }
     rm -f "$D/pueue_$(whoami).socket"  # left from last time
     setsid -f "$(dirname "$P")/pueued" -d > /dev/null 2>&1 < /dev/null; sleep 2
 fi

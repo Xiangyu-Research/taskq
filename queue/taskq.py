@@ -41,11 +41,37 @@ REFUSED, GONE = X["refused"], X["gone"]  # remove exit codes: refused (assigned,
 LOST = X["lost"]  # beat --strict: some claims are no longer ours
 safe = proto.safe
 _DB = qstore.hub_db()  # the hub queue in the hub database; None: the queue dir TQ
+_LISTED = None  # while digest reads the queue dir: a _Listed store
 
 
 def ST():
     """This queue's store (qstore.py): the hub database's queue tables, or the queue dir TQ."""
-    return _DB or qstore.FileStore(TQ)
+    return _DB or _LISTED or qstore.FileStore(TQ)
+
+
+class _Listed(qstore.FileStore):
+    """The queue dir with each record dir listed once: a task without a claim or record costs no lookup (digest, read only)."""
+
+    def __init__(self, d):
+        super().__init__(d)
+        self.seen = {}
+
+    def names(self, kind):
+        if kind not in self.seen:
+            self.seen[kind] = super().names(kind)
+        return self.seen[kind]
+
+    def claim(self, key):
+        return super().claim(key) if safe(key) in self.names("claims") else None
+
+    def claim_made(self, key):
+        return super().claim_made(key) if safe(key) in self.names("claims") else None
+
+    def get(self, kind, key):
+        return super().get(kind, key) if safe(key) in self.names(kind) else None
+
+    def lines(self, kind, key=None):
+        return super().lines(kind, key) if key is None or safe(key) in self.names(kind) else []
 
 
 def tasks_path():
@@ -342,8 +368,9 @@ def code_mine():
 def fail_lines(key=None):
     """Countable failures in failures/ -> [(timestamp, job, reason)]: on the bundle in use, and ones not run from a bundle (empty bundle field);
     when the bundle in use here is unknown (not in an executor root), all count. key=None: all tasks."""
-    now, out = code_now(), []
-    for ln in ST().lines("failures", key):
+    lines = ST().lines("failures", key)
+    now, out = code_now() if lines else "", []
+    for ln in lines:
         x = ln.split("\t")
         if len(x) != 4:
             continue
@@ -1249,10 +1276,85 @@ def local_status(full=None):
                         out_age=f["out_age"] if f and st == "claimed" else None, failures=failures(t["key"]),
                         skipped_by=sorted(sk), progress=has_progress(t, f),
                         fail_tail=fail_tail(t["key"]) if safe(t["key"]) in tails else None, retry_at=at))
-    nf = recent_failures()
+    on, nf, paused = switches_now()
     day = [w for ts, w, _ in skips() if ts >= time.time() - 86400]
-    return dict(enabled=ST().enabled(), tasks=out, recent_failures=nf, paused=nf >= proto.PAUSE_N,
-                recent_skips={w: day.count(w) for w in set(day)})
+    return dict(enabled=on, tasks=out, recent_failures=nf, paused=paused, recent_skips={w: day.count(w) for w in set(day)})
+
+
+def switches_now():
+    """-> (master switch on, countable failures in PAUSE_WINDOW, claiming paused): what status reports and digest prints."""
+    nf = recent_failures()
+    return ST().enabled(), nf, nf >= proto.PAUSE_N
+
+
+def disk_arg(v):
+    path, _, gb = v.rpartition(":")
+    try:
+        return path, float(gb)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r}: expected PATH:GB") from None
+
+
+def digest_queue():
+    """The T, F and Q lines of digest: each task's state as status judges it (state() with lean facts) and its claim's worker,
+    failure counts, the master switch and pause."""
+    global _LISTED
+    if _DB is None:
+        _LISTED = _Listed(TQ)
+    try:
+        return _digest_queue()
+    finally:
+        _LISTED = None
+
+
+def _digest_queue():
+    tasks = read_tasks()
+    F = facts(tasks, full=set())
+    out = []
+    for t in tasks:
+        f = F.get(t["key"])
+        st = state(t, f)[0] if f else proto.S_BAD
+        ci = claim_info(t["key"]) or {}
+        out.append(f"T {t['key']} {st} {ci.get('worker') or '-'}")
+    keys = {safe(t["key"]): t["key"] for t in tasks}
+    for name in ST().names("failures") & set(keys):
+        n = failures(keys[name])
+        if n:
+            out.append(f"F {keys[name]} {n}")
+    on, _, paused = switches_now()
+    out.append(f"Q {'enabled' if on else 'off'} {'paused' if paused else '-'}")
+    return out
+
+
+def cmd_digest(a):
+    """One line per state of this machine's queue, sorted, for the agent's watch (it reports a hash; only "changed" matters):
+    T key state worker, F key failures, Q switch pause, B bundle in use, D low|ok (--disk), K boot id. Reads only (no lock,
+    nothing written; a heartbeat or a progress write changes no line). The queue or data dir unreadable: one E line instead of
+    T, F and Q, exit 0 still."""
+    try:
+        if _DB is None:
+            os.listdir(TQ)
+        out = digest_queue()
+    except (OSError, DiskError, sqlite3.Error) as e:
+        out = ["E " + " ".join(str(e).split())]
+    if code_now():
+        out.append(f"B {code_now()}")
+    if a.disk:
+        low = False
+        for path, gb in a.disk:
+            try:
+                st = os.statvfs(os.path.expanduser(path))
+                low |= st.f_bavail * st.f_frsize < gb * 1e9
+            except OSError:
+                low = True
+        out.append(f"D {'low' if low else 'ok'}")
+    try:
+        boot = open("/proc/sys/kernel/random/boot_id").read().strip() or "-"
+    except OSError:
+        boot = "-"
+    out.append(f"K {boot}")
+    print("\n".join(sorted(out)))
+    return 0
 
 
 def run(args):
@@ -1418,6 +1520,8 @@ def main(argv):
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true", help="one line of JSON (prefix proto.JSON_MARK): {version, enabled, tasks, ...} (proto.STATUS_TOP, STATUS_FIELDS; for cross-version reads)")
     p.add_argument("--internal", action="store_true", help="also list smoke tasks (keys starting with proto.SMOKE_PREFIX; the hub uses this when reading executor queues)")
+    p = sub.add_parser("digest", description="one sorted line per state of this machine's queue (no times or progress): the agent's watch reports a hash of it")
+    p.add_argument("--disk", action="append", default=[], type=disk_arg, metavar="PATH:GB", help="print D low when PATH has less than GB free (repeatable)")
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")
@@ -1429,7 +1533,7 @@ def main(argv):
     rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
               set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
               stop=cmd_stop, resume=cmd_resume,
-              missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
+              missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry, digest=cmd_digest)[cmd.replace("-", "_")](a)
     if cmd in OPS and not getattr(a, "dry_run", False) and here() == queue_host():
         record_op(OPS[cmd], a, argv[1:], rc)
     return rc

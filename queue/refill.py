@@ -25,6 +25,7 @@ import pueue as PQ  # noqa: E402
 import remote as R  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
+import hubstate as HS  # noqa: E402
 
 class Why:
     """Why an executor did not take a task: kind for decisions, text for display (as it reads in messages)."""
@@ -36,8 +37,6 @@ class Why:
     def __str__(self):
         return self.text
 
-_ENTRY = cfg.outputs("entry")  # main loop entry point (relative to the hub repo; policy.py OUTPUTS)
-KICK = _ENTRY and (_ENTRY if _ENTRY.startswith(("/", "~")) else M.MACHINES[M.hub()]["repo"] + "/" + _ENTRY)  # kick and the timer share one lock; wait at most 5 minutes
 
 
 def info(tq, key):
@@ -190,6 +189,9 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
                 return
             opts = [o["to"]]
         skipped = set(t.get("skipped_by") or [])
+        ends = [v for n, v in (t.get("retry_at") or {}).items() if n in opts and v > time.time()]
+        if ends:
+            HS.later(min(ends), f"skip of {t['key']} ends")
         if set(opts) <= skipped:
             at = {n: v for n, v in (t.get("retry_at") or {}).items() if n in opts}
             if at:
@@ -265,17 +267,6 @@ def add(name, label, step, key, args, run=sh, **rec):
     tid = q(name, args, run)
     C.set_record_id(r, tid)
     return tid
-
-
-def then_check(cmd, label):
-    """Command for one of the core's own pueue jobs (transfer data, fetch, archive) -> run a health check right after
-    it finishes (successfully), without waiting for the next round; it shares the timer's lock, and this task counts
-    as done in that check (health.py reads TASKQ_TASK_DONE). A check error does not fail the task. Without an entry
-    (OUTPUTS["entry"]) the command is returned as is."""
-    return f"{cmd}{KICK_SEP}{shlex.quote(label)} bash {KICK} kick || true; }}" if KICK else cmd
-
-
-KICK_SEP = " && { TASKQ_TASK_DONE="
 
 
 # ---------------- Slurm top-up ----------------

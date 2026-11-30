@@ -47,7 +47,7 @@ try:
     r = tq("plan")
     ok("plan: executors unreachable, no bundle on the store yet (cannot check results), nothing changes",
        r.returncode == 0 and "unreachable" in r.stdout and "cannot check results" in r.stdout and "not queueing this round" in r.stdout
-       and all(f"== {x}" in r.stdout for x in ("problems this round", "downstream steps", "send tasks")))
+       and all(f"== {x}" in r.stdout for x in ("problems (", "downstream steps", "send tasks", "next pass due")))
     r = tq("rm", "count/small/0", "count/small/1")
     ok("rm: removed", r.returncode == 0 and "0 tasks" in tq("status", "--queue").stdout)
     data = os.path.join(HOME, "taskq-example", "data", "results", "x")

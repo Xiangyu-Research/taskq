@@ -1462,5 +1462,109 @@ rc6, out6 = tqm(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, **dbe), "queue/events.
 check("problems --all stays allowed there; note without TASKQ_ROOT (the project's hub() helper) goes to the hub's database",
       rc5 == 0 and rc6 == 0 and out6 == "recorded")
 
+# ---------------- internal digest: one line per state of an executor queue, for the agent's watch ----------------
+TQD = os.path.join(T, "taskq_d")
+os.makedirs(TQD)
+for f in ("ENABLED", "tasks.jsonl"):
+    open(os.path.join(TQD, f), "w").close()
+DD = os.path.join(T, "data_d")
+os.makedirs(os.path.join(DD, proto.TASK_LOGS))
+
+
+def tqd(*args, stdin=None, **env):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQD, TASKQ_DATA=DD, **env),
+                       capture_output=True, text=True, input=stdin)
+    return r.returncode, r.stdout, r.stderr
+
+
+def dg(*args, **env):
+    rc, out, err = tqd("digest", *args, **env)
+    lines = out.splitlines()
+    return lines if rc == 0 and not err and lines == sorted(lines) else ["bad", rc, out, err]
+
+
+def dlog(key, name):
+    p = os.path.join(DD, f"x/{key}", name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a") as f:
+        f.write("epoch 1 loss 0.5\n")
+    return p
+
+
+tqd("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([dict(cspec(k), log="train_log*.txt") for k in ("d/a", "d/b", "d/c")]))
+d0 = dg()
+boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+check("digest: sorted lines T <key> <state> <worker|->, Q <switch> <pause>, K <boot id>; no B outside a root, no D without --disk",
+      d0 == ["K " + boot, "Q enabled -", "T d/a free -", "T d/b free -", "T d/c free -"])
+tqd("next", "--worker", "w1", "--envs", "stats")
+d1 = dg()
+check("digest: a claim changes it (state and worker)", "T d/a claimed w1" in d1 and d1 != d0)
+tqd("beat", "--worker", "w1", "d/a")
+tlog = dlog("d/a", "train_log_1.txt")
+dlog("d/a", "progress.json")
+open(os.path.join(DD, proto.TASK_LOGS, f"{taskq.safe('d/a')}{proto.SAFE}w1_{proto.LOG_PART}1.log"), "a").write("step 10\n")
+check("digest: a heartbeat and progress writes (training log, part log, files in out) change nothing", dg() == d1)
+os.utime(tlog, (time.time() - 3600, time.time() - 3600))
+d2 = dg(TASKQ_STALE_BEAT="0")
+check("digest: the claim going stale (heartbeat too old, log not moving) changes it", "T d/a stale w1" in d2 and d2 != d1)
+tqd("release", "--worker", "w1", "d/a")
+d3 = dg()
+check("digest: a release changes it", "T d/a free -" in d3 and d3 != d1)
+tqd("next", "--worker", "w2", "--envs", "stats")
+d4 = dg()
+dlog("d/a", "DONE")
+d5 = dg()
+tqd("release", "--worker", "w2", "d/a")
+d6 = dg()
+check("digest: done changes it, while claimed and after the release", "T d/a claimed w2" in d4 and "T d/a done w2" in d5 and "T d/a done -" in d6
+      and len({tuple(d) for d in (d4, d5, d6)}) == 3)
+tqd("next", "--worker", "w3", "--envs", "stats")
+tqd("release", "--worker", "w3", "d/b", "--failed", "exit code 1")
+d7 = dg()
+check("digest: a failure changes it (F <key> <count>)", "F d/b 1" in d7 and "T d/b free -" in d7 and d7 != d6)
+tqd("stop", "d/c")
+d8 = dg()
+check("digest: a stop changes it", "T d/c stopped -" in d8 and d8 != d7)
+with open(os.path.join(TQD, "failures", taskq.safe("d/b")), "a") as f:
+    f.write("".join(proto.FAIL_LINE_FMT % (time.strftime("%F %T"), w, "exit code 1", "") + "\n" for w in ("w4", "w5")))
+d9 = dg()
+st = taskq.S.json_in(tqd("status", "--json")[1])
+check("digest: Q is the master switch and pause as status reports them; more failures change F",
+      f"Q {'enabled' if st['enabled'] else 'off'} {'paused' if st['paused'] else '-'}" in d9 and st["paused"] and "F d/b 3" in d9
+      and "T d/b failed -" in d9)
+DR = os.path.join(T, "droot")
+os.makedirs(os.path.join(DR, "code", "b123"))
+os.symlink("b123", os.path.join(DR, proto.ROOT["current"]))
+check("digest: B <bundle in use> in an executor root", "B b123" in dg(TASKQ_ROOT=DR) and set(dg(TASKQ_ROOT=DR)) - set(d9) == {"B b123"})
+check("digest: D low|ok from --disk PATH:GB (repeatable; a path that cannot be read counts as low)",
+      "D ok" in dg("--disk", f"{T}:0") and "D low" in dg("--disk", f"{T}:0", "--disk", f"{T}:1e15")
+      and "D low" in dg("--disk", os.path.join(T, "nowhere") + ":0") and tqd("digest", "--disk", "nogb")[0] == 2)
+
+
+def tree(d):
+    return sorted((p, sorted(fs)) for p, _, fs in os.walk(d))
+
+
+before = (tree(TQD), tree(DD))
+for p, ds, fs in os.walk(TQD):
+    for x in fs:
+        os.chmod(os.path.join(p, x), 0o444)
+for p, ds, fs in sorted(os.walk(TQD), reverse=True):
+    os.chmod(p, 0o555)
+try:
+    dro = dg()
+    check("digest on a read-only queue dir: the same lines, nothing created (no lock, no record)", dro == d9 and (tree(TQD), tree(DD)) == before)
+    if os.geteuid() != 0:
+        os.chmod(TQD, 0)
+        dun = dg()
+        check("digest on an unreadable queue dir: one E line instead of T, F and Q, still K; exit 0",
+              len(dun) == 2 and dun[0].startswith("E ") and dun[1] == "K " + boot)
+finally:
+    os.chmod(TQD, 0o755)
+    for p, ds, fs in os.walk(TQD):
+        os.chmod(p, 0o755)
+        for x in fs:
+            os.chmod(os.path.join(p, x), 0o644)
+
 print("\nall passed" if ok else "\nfailed")
 sys.exit(0 if ok else 1)

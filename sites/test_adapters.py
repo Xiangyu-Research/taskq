@@ -20,6 +20,7 @@ import remote as R  # noqa: E402
 import pueue as PQ  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
+import executors as EX  # noqa: E402
 import policy as P  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
@@ -210,6 +211,66 @@ def machine_names():
     ok("machine_name.key: a key stays, a label (any case) gives the key; an unknown or ambiguous label comes back as typed")
 
 
+FAKE_SCHED = """#!/bin/bash
+[[ -n ${FAKE_FAIL:-} ]] && { echo down >&2; exit 1; }
+n=$(cat "$HOME/n" 2> /dev/null || echo 0); echo $((n + 1)) > "$HOME/n"
+[[ $(basename "$0") == squeue ]] && { echo "$*" > "$HOME/squeue.argv"; cat "$HOME/squeue.txt"; exit 0; }
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); n = int(sys.argv[2])
+for t in d["tasks"].values():
+    t["envs"] = dict(sorted(t["envs"].items(), reverse=n % 2 == 1))
+print(json.dumps(d))' "$HOME/status.json" "$n"
+"""
+
+
+def digests():
+    """digest_cmd: the pueue status and the squeue counts the agent's watch hashes stay the same while nothing changes (pueue
+    writes its maps in a new order on each call) and change with a task or job; run for real in bash with fake pueue and squeue."""
+    home = fixture.tmpdir()
+    os.makedirs(os.path.join(home, ".local", "bin"))
+    for path in (os.path.join(home, ".local", "bin", "pueue"), os.path.join(home, "squeue")):
+        with open(path, "w") as f:
+            f.write(FAKE_SCHED)
+        os.chmod(path, 0o755)
+
+    def run(cmd, **env):
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1",
+                           PATH=home + os.pathsep + os.environ["PATH"], **env))
+        return r.returncode, r.stdout
+
+    every, cmd = PQ.digest_cmd("site-pueue")
+    assert every == proto.WATCH_EVERY and cmd.startswith("~/.local/bin/pueue status --json")
+    task = dict(id=0, group="gpu1", label="worker:site-pueue-gpu1", envs={"A": "1", "B": "2", "C": "3"},
+                status={"Running": {"enqueued_at": "t0", "start": "t1"}})
+    with open(os.path.join(home, "status.json"), "w") as f:
+        json.dump(dict(tasks={"0": task}, groups={"gpu1": dict(status="Running", parallel_tasks=1)}), f)
+    a, b = run(cmd), run(cmd)
+    assert a[0] == 0 and a == b and json.loads(a[1])["tasks"]["0"]["status"] == task["status"] and "envs" not in a[1], (a, b)
+    task["status"] = {"Done": {"enqueued_at": "t0", "start": "t1", "end": "t2", "result": "Success"}}
+    with open(os.path.join(home, "status.json"), "w") as f:
+        json.dump(dict(tasks={"0": task}, groups={"gpu1": dict(status="Running", parallel_tasks=1)}), f)
+    c = run(cmd)
+    assert c[0] == 0 and c != a and run(cmd, FAKE_FAIL="1")[0] != 0, c
+    ok("pueue.digest_cmd: every WATCH_EVERY, the table's pueue (a leading ~ left to the shell) status --json, keys sorted and envs dropped: "
+       "the same output while nothing changes, another when a task ends, non-zero exit when pueue fails")
+
+    every, cmd = SL.digest_cmd("site-slurm")
+    assert every == proto.WATCH_SCHED_EVERY and cmd.count("squeue ") == 1 and "%o" in cmd
+    cur = f"/home/u1/q/code/current/{QR}"
+    with open(os.path.join(home, "squeue.txt"), "w") as f:
+        f.write(f"RUNNING|{cur}/worker.sbatch\nPENDING|{cur}/worker.sbatch\nRUNNING|/home/u1/q/code/b1/{QR}/worker.sbatch\n"
+                f"RUNNING|{cur}/cpu_worker.sbatch\nRUNNING|bash -c sleep|9\nPENDING|{cur}/worker.sbatch.bak\n")
+    rc, out = run(cmd)
+    assert rc == 0 and out == "J cpu RUNNING 1\nJ gpu PENDING 1\nJ gpu RUNNING 2\nJ other PENDING 1\nJ other RUNNING 1\n", out
+    assert open(os.path.join(home, "squeue.argv")).read().split()[:3] == ["-h", "-u", "u1"]
+    assert run(cmd, FAKE_FAIL="1")[0] == 1
+    ok("slurm.digest_cmd: every WATCH_SCHED_EVERY, one squeue -h -u $USER: sorted J <kind> <state> <count>, kind from the submitted "
+       "script (FILES), other jobs as other; squeue failing exits 1, not read as no jobs")
+    for name in M.MACHINES:
+        mod = EX.of(name)
+        assert mod is None or mod.digest_cmd(name) is None or isinstance(mod.digest_cmd(name)[1], str)
+    ok("digest_cmd: every executor in the table gives (every, command) or None")
+
+
 def main():
     ws = {w["name"]: w for w in M.workers("site-pueue")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
@@ -298,6 +359,7 @@ def main():
 
     setup()
     machine_names()
+    digests()
 
     # ---- slurm ----
     old = dict(P.SLURM)

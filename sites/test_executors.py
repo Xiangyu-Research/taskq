@@ -216,6 +216,10 @@ def worker_cmd(name, w):
     return None
 
 
+def digest_cmd(name):
+    return None
+
+
 EXECUTORS = {"toy": sys.modules[__name__]}
 '''
 

@@ -8,13 +8,13 @@ each machine's root and the store data dir all in temp dirs, stamped with this c
      are past it:
   3. the default (and --list) only lists: not one byte changes anywhere (no bundle pushed, no lock, no database written);
   4. Stops (a root cannot be read, a root newer than this code, a root older than MIN_FORMAT, a hub step that cannot be done,
-     a health check round running): exit 1, disk unchanged;
+     a scheduling pass running): exit 1, disk unchanged;
   5. --apply: snapshot of the hub database and stamp; each root switched to the new bundle (claimed tasks left), the
      root step applied once, stamped; the hub step applied once, the hub stamped last;
   6. running --apply again: nothing to do, nothing on disk changes; a root left behind is migrated alone;
   7. snapshots: only the newest proto.SNAPSHOT_KEEP stay; this code itself (no fake step) finds nothing to do; a hub database
      older than this code is listed and migrated, a newer one stops --apply;
-  8. the stamp binds this code: workers claim nothing, hub rounds and relay steps refuse; new roots are stamped.
+  8. the stamp binds this code: workers claim nothing, passes and relay steps refuse; new roots are stamped.
 The root half really runs migrate.py root from the new bundle through relay_remote.op: the bundle is hand-built (this core at
 proto.BUNDLE_CORE, .taskq.toml points to the test config and plugins); the hub (the store, ssh=None) runs locally, other
 machines via fake ssh locally (a marker file makes one unreachable). The hub half runs migrate.main in a process started by
@@ -356,16 +356,16 @@ d = diff(t1, tree())
 ok(f"--apply when a hub step cannot be done: exit 1 before anything changes, roots untouched ({d[:5]} {err.strip()[-200:]})",
    rc == 1 and f"hub step {FAKE}: the fake hub step cannot be done" in err and d == [])
 os.remove(STOP)
-LOCK = MG.round_lock()  # a health check round holds its lock
+LOCK = MG.pass_lock()  # a pass holds its lock
 t1 = tree()
 rc, out, err = run("--apply")
 d = diff(t1, tree())
 LOCK.close()
-ok(f"--apply while a health check round runs: exit 1, says so, nothing changed ({d[:5]} {err.strip()[-200:]})",
-   rc == 1 and "a health check round is running" in err and d == [])
+ok(f"--apply while a pass runs: exit 1, says so, nothing changed ({d[:5]} {err.strip()[-200:]})",
+   rc == 1 and "a scheduling pass is running" in err and d == [])
 LOCKFILE = LOCK.name
 t0[os.path.dirname(LOCKFILE)], t0[LOCKFILE] = ("dir",), ("file", b"")
-ok("after the Stop cases: disk is back to how it was (but for the round lock file)", diff(t0, tree()) == [])
+ok(f"after the Stop cases: disk is back to how it was (but for the pass lock file) {diff(t0, tree())[:5]}", diff(t0, tree()) == [])
 
 # ---------------- 5. --apply ----------------
 rc, out, err = run("--apply")
@@ -469,7 +469,7 @@ for x in ("-wal", "-shm"):
         os.remove(DBP + x)
 os.replace(DBP + ".keep", DBP)
 
-# ---------------- 8. the stamp binds this code: workers claim nothing, hub rounds and relay steps refuse; new roots stamped ----------------
+# ---------------- 8. the stamp binds this code: workers claim nothing, passes and relay steps refuse; new roots stamped ----------------
 ENVX = {k: v for k, v in os.environ.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE")}
 ENVX["TASKQ_FORMAT_ANY"] = "0"
 WR = os.path.join(T, "wroot")  # an executor root as a worker of this code sees it
@@ -506,17 +506,17 @@ con.commit()
 con.close()
 with open(OHDB, "rb") as f:
     OHDB_BYTES = f.read()
-r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "tick"], env=dict(ENVX, TASKQ_STATE=OH, TASKQ_DB=OHDB),
+r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "internal", "pass", "--why", "test"], env=dict(ENVX, TASKQ_STATE=OH, TASKQ_DB=OHDB),
                    capture_output=True, text=True, timeout=300)
 with open(OHDB, "rb") as f:
     same = f.read() == OHDB_BYTES
-ok(f"taskq tick on a hub without a stamp: exit 1, says run taskq self migrate, the database untouched (its schema not migrated), "
+ok(f"a pass on a hub without a stamp: exit 1, says run taskq self migrate, the database untouched (its schema not migrated), "
    f"no queue made, no stamp written ({r.returncode} {r.stderr.strip()[-300:]})",
-   r.returncode == 1 and "Health check not run" in r.stderr and "taskq self migrate" in r.stderr and same
+   r.returncode == 1 and "Scheduling stopped" in r.stderr and "taskq self migrate" in r.stderr and same
    and not os.path.exists(os.path.join(OH, "taskq")) and not os.path.exists(os.path.join(OH, proto.FORMAT_FILE)))
 r = subprocess.run([sys.executable, os.path.join(HERE, "relay.py"), "stage", "site-pueue", "D9/V/0", "--nice", "0"],
                    env=dict(ENVX, TASKQ_STATE=OH, TASKQ_DB=OHDB), capture_output=True, text=True, timeout=300)
-ok(f"relay stage (a step a hub round queues) on that hub: exit 1, not run ({r.returncode} {r.stderr.strip()[-200:]})",
+ok(f"relay stage (a step a pass queues) on that hub: exit 1, not run ({r.returncode} {r.stderr.strip()[-200:]})",
    r.returncode == 1 and "not run" in r.stderr and "taskq self migrate" in r.stderr)
 
 import relay as RLY  # noqa: E402

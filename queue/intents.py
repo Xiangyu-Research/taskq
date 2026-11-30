@@ -24,6 +24,7 @@ import db as D
 import events
 import proto
 import taskq
+import hubstate as HS
 
 ACTIVE = "active"
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "taskq")
@@ -242,14 +243,6 @@ def cmd_now(a):
     if taskq.stopped_info(a.key):
         print(f"  {a.key} is stopped: taskq resume {a.key} to send it")
     return 0
-
-
-def seconds(x):
-    import re
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", x.strip())
-    if not m:
-        raise argparse.ArgumentTypeError(f"not a duration: {x} (90s, 30m, 6h, 2d)")
-    return float(m.group(1)) * dict(s=1, m=60, h=3600, d=86400)[m.group(2) or "s"]
 
 
 def cmd_after(a):
@@ -551,6 +544,8 @@ def run(s=None, dry=False, kinds=None):
             if state is None and rd.now > (it["deadline"] or rd.now + 1):
                 undo(it, rd)
                 state, note = "expired", f"gave up after {(rd.now - it['t']) / 3600:.0f} h: {it['note']}"
+            elif state is None and it["deadline"]:
+                HS.later(it["deadline"] + 1, f"taskq {it['kind']} {it['key']} gives up")
         except Exception as e:  # noqa: BLE001  one intent's error stays with it
             state, note = None, None
             stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this round ({type(e).__name__}: {e})"[:300]
@@ -583,7 +578,7 @@ def main(argv):
     p = sub.add_parser("after", help="run one taskq command once a task is running, done or failed")
     p.add_argument("key")
     p.add_argument("when", choices=("running", "done", "failed"))
-    p.add_argument("--within", type=seconds, default=proto.AFTER_KEEP, help="give up after this long (default 7d)")
+    p.add_argument("--within", type=proto.seconds, default=proto.AFTER_KEEP, help="give up after this long (default 7d)")
     p.add_argument("then", nargs="*", metavar="cmd", help=f"after --: one of {', '.join(proto.AFTER_CMDS)} with its arguments")
     p = sub.add_parser("cancel", help="remove an experiment's tasks from the hub queue (those in use: stop, remove once released)")
     p.add_argument("--exp", required=True)

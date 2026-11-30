@@ -18,10 +18,10 @@ Without --apply (or with --list) it only lists: each place's format (roots read 
 the hub's steps would change and the hub database's schema (db.VERSION; none yet, older, current, or newer than this code,
 which stops --apply). Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
 for writing. With --apply:
-  1. hold the health check's round lock (no round runs meanwhile; the hub's clock should be stopped anyway);
+  1. hold the pass lock (no scheduling pass runs meanwhile; taskq hub run should be stopped anyway);
   2. snapshot the hub database and the stamp into <state dir>/snapshots/<time>-format<N>/ (the newest
      proto.SNAPSHOT_KEEP stay);
-  3. create the hub database or bring its schema to this code's (db.connect(create=True); a real tick does the same);
+  3. create the hub database or bring its schema to this code's (db.connect(create=True); a real pass does the same);
   4. each root behind: push the new bundle beside the one in use and run `migrate.py root` from it there (relay_remote.op):
      an executor switches to it with its unclaimed tasks set aside for a moment (hold_and_switch; claimed tasks keep running
      under their workers), runs the root steps under the queue lock and records each format reached;
@@ -30,9 +30,9 @@ Every root is read and the hub steps are checked before anything changes: a root
 cannot be done, stops the run with nothing changed. A run stopped later leaves each place at the last format it reached; run
 it again to continue. Run again after a full run, it does nothing.
 
-Until a place is stamped with this code's format, hub rounds refuse to run (taskq tick) and workers of this code claim
-nothing there (common.format_problem); workers of older bundles never read the stamp. Cutover: stop the hub's clock, push the code,
-(switch executors with taskq site bundle, or let this do it), taskq self migrate --apply, start the clock (taskq site setup).
+Until a place is stamped with this code's format, scheduling passes refuse to run and workers of this code claim nothing
+there (common.format_problem); workers of older bundles never read the stamp. Cutover: stop taskq hub run, push the code,
+(switch executors with taskq site bundle, or let this do it), taskq self migrate --apply, start taskq hub run again.
 """
 import argparse
 import contextlib
@@ -208,20 +208,19 @@ def read_root(name):
         return f"unreadable format stamp {f} ({s[:40]!r})"
 
 
-def round_lock():
-    """Hold the health check's round lock (monitor/health.py round_lock) until this process ends -> the open file; a round is
-    running -> Stop."""
+def pass_lock():
+    """Hold the pass lock (monitor/health.py pass_lock) until this process ends -> the open file; a pass is running -> Stop."""
     import fcntl
     import cfg
     import policy
     d = os.path.expanduser(getattr(policy, "OUTPUTS", {}).get("health") or cfg.state("health", expand=False))
     os.makedirs(d, exist_ok=True)
-    f = open(os.path.join(d, proto.TICK + ".lock"), "a+")
+    f = open(os.path.join(d, proto.PASS + ".lock"), "a+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         f.close()
-        raise Stop("a health check round is running (stop the hub's clock, wait for it to end) - nothing changed") from None
+        raise Stop("a scheduling pass is running (stop taskq hub run, wait for it to end) - nothing changed") from None
     return f
 
 
@@ -338,7 +337,7 @@ def main(argv):
         if not hub_steps and not todo and not db_todo:
             say(f"everything is in format {proto.FORMAT} already; nothing to do")
             return 0
-        lock = round_lock()  # noqa: F841  held until this process ends
+        lock = pass_lock()  # noqa: F841  held until this process ends
         snapshot(home, hub_v, say)
         if db_todo:
             D.connect(create=True).close()

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Health check for the machines in the machine table: the hub's agent clock runs it every 30 minutes, pushes problems to the phone (ntfy)
-and stores them in the hub database. Each problem has an id and is pushed once. gather() reads all machine state and is read-only.
+"""One scheduling pass: read every machine (gather() is read-only), act (downstream steps, operations under way, relay), push new
+problems to the phone (ntfy) once each and store them in the hub database. taskq hub run (monitor/hubloop.py) starts a pass whenever
+something changed, one at a time.
 
-    taskq tick              check, push, update state
-    taskq tick --dry-run    only print what this round finds; push nothing, change no file
-    taskq tick --test       push a test message
+    taskq internal pass --why WHY [--full | --progress | --housekeep]   one pass, as taskq hub run starts it
+    taskq plan                                                          only print what a pass would do now; push nothing, change no file
+    taskq hub poke [--full] [--wait]                                    ask taskq hub run for a pass now
 """
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
-import urllib.request
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,10 +23,11 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from push import push  # noqa: E402  (falls back to the default channel file when policy.py cannot be read)
+import hubstate as HS  # noqa: E402
+from push import push, quiet, quiet_end  # noqa: E402  (falls back to the defaults when policy.py cannot be read)
 
 NT = None
-try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the round must still push (load_failed)
+try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
     REPO = cfg.REPO  # root of the user's repo
     cfg.use_config()
     import mtab as M  # noqa: E402
@@ -51,10 +51,10 @@ else:
 
 
 def broken(msg, key, dry=False):
-    """The round cannot do its work (msg): print it; push it once (the same msg is not pushed again: hub database meta key;
-    at night wait until morning). Without a usable database (the config itself is broken) it is pushed every daytime round."""
+    """The pass cannot do its work (msg): print it; push it once (the same msg is not pushed again: hub database meta key;
+    in quiet hours wait until they end). Without a usable database (the config itself is broken) it is pushed by every pass."""
     print(msg, file=sys.stderr)
-    if dry or not proto.NIGHT[1] <= datetime.now().hour < proto.NIGHT[0]:
+    if dry or quiet(datetime.now()):
         return
     try:
         db = NT.open_db() if NT is not None else None
@@ -65,7 +65,7 @@ def broken(msg, key, dry=False):
         return
     try:
         push(msg, priority="high", tags="warning")
-    except Exception as e:  # noqa: BLE001  not recorded: tried again next round
+    except Exception as e:  # noqa: BLE001  not recorded: tried again next pass
         print(f"push failed: {e}", file=sys.stderr)
         return
     if w:
@@ -113,14 +113,15 @@ def own_state(m, *parts):
     return R.q("/".join([base, *parts]))
 
 
-def probe_script(m):
-    """What to check on a machine with a pueue group (per machine-table fields), one "item|value" per line."""
+def probe_script(m, observe=False):
+    """What to check on a machine with a pueue group (per machine-table fields), one "item|value" per line. observe: also its GPUs
+    and its GPU usage log (observations: a progress pass and taskq overview read them, a scheduling pass does not)."""
     logs = cfg.outputs("logs")
     boot = R.q(os.path.join(logs, proto.BOOT_LOG + ".log")) if logs else own_state(m, proto.LOGS, proto.BOOT_LOG + ".log")
-    lines = [f'echo "BOOT|$(uptime -s)|$(tail -1 {boot} 2>/dev/null)"', GPU_PROBE]
+    lines = [f'echo "BOOT|$(uptime -s)|$(tail -1 {boot} 2>/dev/null)"'] + ([GPU_PROBE] if observe else [])
     if m["disk"]:
         lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
-    if m["gpu_log"]:
+    if m["gpu_log"] and observe:
         lines.append(f'echo "GPULOG|$(tail -1 {own_state(m, proto.GPU_LOG_SUB)}/$(date +{proto.GPU_LOG_FILE}) 2>/dev/null | cut -d, -f1)"')
     return "\n".join(lines) + "\n"
 
@@ -131,10 +132,6 @@ def sh(cmd, inp=None, timeout=120):
     return rc, out if rc == 0 or out else err
 
 
-AGENT_DOWN = 30 * 60  # seconds without a call from a machine's agent before agent:<machine>
-AGENT_REVIVE = 5 * 60  # seconds without a call before the round starts that agent again over ssh (AUTO["revive"])
-
-
 def run_on(name, script, timeout=120):
     """A bash script (stdin) on that machine, the way mtab.via says (common.run_on) -> (exit code, stdout; stderr when it
     failed without output)."""
@@ -143,7 +140,7 @@ def run_on(name, script, timeout=120):
 
 
 def runs_here(name):
-    """Commands for that machine run on this one (mtab.via): what a round without the network (gather(remote=False)) reaches."""
+    """Commands for that machine run on this one (mtab.via): what a pass without the network (gather(remote=False)) reaches."""
     try:
         return M.via(name)[0] == "here"
     except M.Unreachable:
@@ -151,39 +148,38 @@ def runs_here(name):
 
 
 # ---------------- collect ----------------
-def gather(remote=True):
-    """State of the machines (read-only). remote=False: only this machine (no network)."""
+def gather(remote=True, observe=False):
+    """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
+    (probe_script)."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
     hosts = M.pueue_hosts()
     here = [n for n in hosts if (remote or runs_here(n)) and not M.paused(n)]
     for n in hosts:
         if M.paused(n):
             s["ok"][n], s["why"][n] = False, f"paused: {M.paused(n)}"
-    if here:  # qs without machine names asks all: only ask this round's machines
+    if here:  # qs without machine names asks all: only ask this pass's machines
         rc, out = sh([os.path.join(CORE, "queue", "qs"), "--json"] + here, timeout=180)
         s["pueue"] = json.loads(out) if rc == 0 else {n: {"error": out} for n in here}
     else:
         s["pueue"] = {}
     s["records"] = C.sync_records(s["pueue"], C.load_records())  # task records (queue/common.py), written back in main()
-    just = os.environ.get("TASKQ_TASK_DONE")  # set when a hub core task finishes and calls the check at once (its label): count it done this round
-    for t in (s["pueue"].get(M.hub()) or {}).get("tasks", []) if just else []:
-        if t["label"] == just and t["status"] == "Running":
-            t.update(status="Success", result="Success", code=0)
     # the hub queue is on the hub: collecting job status needs the queued tasks
     hub = M.hub()
     try:
         s["taskq"][hub] = taskq.local_status()
-    except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this round (relay still swaps the bundle)
+    except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this pass (relay still swaps the bundle)
         s["taskq"][hub], s["why"]["taskq"] = None, str(e)
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
     for name in here:
         m = M.machine(name)
-        rc, out = run_on(name, probe_script(m))
+        rc, out = run_on(name, probe_script(m, observe))
         ok = probe_ok(rc, out)
         if ok:
             lines = out.splitlines()
             s["probe"][name] = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
             s["gpus"][name] = gpus_of(lines)
+            if "GPULOG" in s["probe"][name]:
+                s.setdefault("gpulog", {})[name] = dict(last=s["probe"][name]["GPULOG"], at=int(s["now"].timestamp()))
         s["ok"][name] = ok
     specs = spec.task_specs(queue)
     st = M.store()  # each task's job status on the store (spec.collect, runs there); executor ones are read by relay status
@@ -195,8 +191,11 @@ def gather(remote=True):
             s["collect"][st] = str(e)[-300:]
     db = NT.open_db(write=False)
     s["notices"] = {n: dict(text=v["text"], push=v["push"]) for n, v in NT.notices(db).items()} if db else {}
-    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; and whether the file server answers (taskq hub
-        # run keeps it running): the agents call it, and the hub API for people and devices (sync/web.py) is on it
+    for v in NT.notices(db, due_only=False).values() if db else ():
+        if v["at"] and v["at"] > time.strftime(NT.TF):
+            HS.later(time.mktime(time.strptime(v["at"], NT.TF)), "a notice is due")
+    if remote:  # resident agents (sync/agent_box.py): when each last called the hub; and whether the file server answers (only taskq
+        # hub run starts it): the agents call it, and the hub API for people and devices (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
         import devices
@@ -232,7 +231,7 @@ def server_down():
 
 
 def pueue_seen(s, dry=False):
-    """Machines where pueued answered this round: record time and running groups (proto.PUEUE_SEEN). -> records (including older ones)."""
+    """Machines where pueued answered this pass: record time and running groups (proto.PUEUE_SEEN). -> records (including older ones)."""
     p = os.path.join(HDIR, proto.PUEUE_SEEN)
     try:
         seen = json.load(open(p))
@@ -257,7 +256,7 @@ def revive_agents(s, dry=False):
     import agent_box
     events, still = [], {}
     for name, a in (s.get("agents") or {}).items():
-        if a is None or a <= AGENT_REVIVE or M.paused(name):
+        if a is None or a <= proto.AGENT_REVIVE or M.paused(name):
             continue
         why = agent_box.no_bootstrap(name)
         if why:
@@ -289,7 +288,7 @@ def revive(s, seen, dry=False):
     --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
     uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo). The hub's own daemon is left to taskq
     hub run, which starts it again.
-    -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this round."""
+    -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this pass."""
     if not policy.AUTO.get("revive"):
         return [], {}
     events, still = [], {}
@@ -359,7 +358,7 @@ def check(s):
             add(alert_id("readerr", name), f"{L(name)}: reading status of {len(er)} tasks failed, not assigning or releasing them yet: "
                 f"{'; '.join(f'{k} ({v})' for k, v in er[:3])}{' ...' if len(er) > 3 else ''}", after=60, data=dict(n=len(er)))
     for name, a in (s.get("agents") or {}).items():
-        if (a is None or a > AGENT_DOWN) and not M.paused(name):
+        if (a is None or a > proto.AGENT_DOWN) and not M.paused(name):
             add(alert_id("agent", name), f"The agent on {L(name)} has not called the hub {'yet' if a is None else f'for {int(a // 60)} minutes'} "
                 f"(taskq site agent status {name}; start it again: taskq site agent start {name})", data=dict(seen=a))
     if s.get("agents_err"):
@@ -425,14 +424,14 @@ def check(s):
             if free < warn:
                 add(alert_id("disk", name), f"{L(name)} {m['disk'][0]} has only {free:.0f} GB left", level="urgent" if urgent and free < urgent else "normal",
                     data=dict(path=m["disk"][0], free_gb=free))
-        if m["gpu_log"]:
-            last = pr.get("GPULOG", "")
+        g = (s.get("gpulog") or {}).get(name)
+        if m["gpu_log"] and g:
             try:
-                age = now - datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
-            except ValueError:
+                age = datetime.fromtimestamp(g["at"]) - datetime.strptime(g["last"], "%Y-%m-%d %H:%M:%S")
+            except (ValueError, TypeError):
                 age = None
             if age is None or age > timedelta(minutes=10):
-                add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {last or 'none'})")
+                add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {g['last'] or 'none'})")
         boot, _, line = pr.get("BOOT", "").partition("|")
         try:
             t = datetime.strptime(boot, "%Y-%m-%d %H:%M:%S")
@@ -443,17 +442,14 @@ def check(s):
                 kind="event", data=dict(time=boot))
     for name, v in (s.get("notices") or {}).items():
         add(alert_id("notice", name), v["text"], data=dict(name=name, push=True) if v["push"] else dict(name=name))
-
+    for pid, text in (s.get("loop_alerts") or {}).items():
+        add(pid, text)
     return P
 
 
 # ---------------- push and state ----------------
 RANK = {"info": 0, "normal": 1, "urgent": 2}  # problem levels, least to most severe
 LEVEL = {v: k for k, v in RANK.items()}
-
-
-def night(now):
-    return now.hour >= proto.NIGHT[0] or now.hour < proto.NIGHT[1]
 
 
 def cause_line(ids, cur):
@@ -465,9 +461,9 @@ def cause_line(ids, cur):
 
 def update(P, now, db, dry=False):
     """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
-    message per round). A cause already pushed is pushed again only when its active problems double or get worse; a round
-    without any of them ends it (a state problem back within PROBLEM_KEEP is still not pushed again). At night only urgent
-    ones are pushed; the rest go with the first check in the morning."""
+    message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
+    without any of them ends it (a state problem back within PROBLEM_KEEP is still not pushed again). In quiet hours only urgent
+    ones are pushed; the rest go with a pass when they end. Both waits are recorded as due times (hubstate.later)."""
     old = NT.problems(db)[0] if db else {}
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
@@ -478,8 +474,10 @@ def update(P, now, db, dry=False):
         o = old.get(pid) or gone.get(pid) or {}  # a state problem gone for a while (flapping) keeps when it started and whether it was pushed
         p["first"] = o.get("first", stamp)
         p["notified"] = o.get("notified", False) and RANK.get(p["level"], 1) <= RANK.get(o.get("level"), 1)  # worse than when pushed: push again
-        age = (now - datetime.strptime(p["first"], "%Y-%m-%d %H:%M")).total_seconds() / 60
-        p["active"] = age >= p["after"]
+        first = datetime.strptime(p["first"], "%Y-%m-%d %H:%M")
+        p["active"] = (now - first).total_seconds() / 60 >= p["after"]
+        if not p["active"]:
+            HS.later((first + timedelta(minutes=p["after"])).timestamp(), f"problem {pid}")
         p["cause"] = proto.alert_cause(pid, p.get("data"))
         p["push"] = proto.alert_push(pid, p.get("data")) and p["level"] != "info"
         if p["active"] and p["push"]:
@@ -495,7 +493,10 @@ def update(P, now, db, dry=False):
     causes, msgs = {c: v for c, v in causes.items() if c in groups}, []
     for c, ids in sorted(groups.items()):
         fresh = [k for k in ids if not cur[k]["notified"]]
-        if not fresh or (night(now) and not any(cur[k]["level"] == "urgent" for k in fresh)):
+        if not fresh:
+            continue
+        if quiet(now) and not any(cur[k]["level"] == "urgent" for k in fresh):
+            HS.later(quiet_end(now).timestamp(), "quiet hours end")
             continue
         lvl = max(RANK.get(cur[k]["level"], 1) for k in ids)
         prev = causes.get(c)
@@ -517,7 +518,7 @@ def update(P, now, db, dry=False):
                     for k in ids:
                         cur[k]["notified"] = True
                     causes[c] = dict(n=len(ids), level=LEVEL[lvl])
-        except Exception as e:  # noqa: BLE001  push failed: try again next time
+        except Exception as e:  # noqa: BLE001  push failed: try again next pass
             sent_ok = False
             log.append(f"push failed: {e}")
         if db is not None and NT.D.writable(db):
@@ -550,18 +551,18 @@ def from_step(v):
 
 
 def slowest(steps, n=3):
-    """The n slowest parts of a round (tick_steps: {part: seconds}; feed includes the relay parts listed after it) as text."""
+    """The n slowest parts of a pass (pass_steps: {part: seconds}; feed includes the relay parts listed after it) as text."""
     skip = {"feed"} if any(k.startswith("relay ") for k in steps) else set()
     top = sorted(((v, k) for k, v in steps.items() if k not in skip and isinstance(v, (int, float))), reverse=True)[:n]
     return "; slowest parts: " + ", ".join(f"{k} {v / 60:.0f} min" if v >= 90 else f"{k} {v:.0f} s" for v, k in top) if top else ""
 
 
-def round_lock():
-    """Take the round lock (flock on <health dir>/tick.lock, held until this process exits) -> the open file; None when another
-    round is still running: say so, and push an alert once that round has run longer than proto.TICK_STUCK (daytime only)."""
+def pass_lock():
+    """Take the pass lock (flock on <health dir>/pass.lock, held until this process exits; self migrate takes it too) -> the
+    open file; None when another pass holds it (say so)."""
     import fcntl
     os.makedirs(HDIR, exist_ok=True)
-    f = open(os.path.join(HDIR, proto.TICK + ".lock"), "a+")
+    f = open(os.path.join(HDIR, proto.PASS + ".lock"), "a+")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -569,10 +570,7 @@ def round_lock():
         pid, t0 = (f.read().split() + ["?", ""])[:2]
         f.close()
         age = int(time.time()) - int(t0) if t0.isdigit() else 0
-        print(f"another health check round (pid {pid}) has been running for {age // 60} min; skipping this round", file=sys.stderr)
-        if age >= proto.TICK_STUCK and proto.NIGHT[1] <= datetime.now().hour < proto.NIGHT[0]:
-            push(f"Health check stuck: the round started {age / 3600:.1f} h ago (pid {pid} on the hub) is still running, so no "
-                 "checks, sending or fetching happen until it ends", priority="high", tags="warning")
+        print(f"another pass (pid {pid}) has been running for {age // 60} min; not starting one", file=sys.stderr)
         return None
     f.seek(0)
     f.truncate()
@@ -582,10 +580,15 @@ def round_lock():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="One health check round: check machines, push problems, queue downstream steps, send tasks")
-    ap.add_argument("-n", "--dry-run", action="store_true", help="what this round would do (taskq plan): problems, downstream steps, "
-                    "tasks to send; push nothing, change no file")
-    ap.add_argument("--test", action="store_true", help="push a test message")
+    ap = argparse.ArgumentParser(description="One scheduling pass: read every machine, act, push new problems "
+                                 "(taskq hub run starts these; taskq plan is the dry run)")
+    ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--full", action="store_true", help="reconcile: the same pass, logged as a full one (start of taskq hub run, taskq hub poke --full)")
+    g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use, changes not acted on; act on nothing, push nothing")
+    g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles, queue the store's orphan sweep")
+    g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
+                   "push nothing, change no file")
     a = ap.parse_args(argv)
     if a.dry_run:
         os.environ["TASKQ_DRY"] = "1"
@@ -593,11 +596,11 @@ def main(argv=None):
         load_failed(LOAD_ERROR, dry=a.dry_run)
         return 1
     try:
-        return one_round(a)
-    except Exception as e:  # noqa: BLE001  a crash must not end the checks silently: push it (once per distinct error)
+        return one_pass(a)
+    except Exception as e:  # noqa: BLE001  a crash must not end scheduling silently: push it (once per distinct error)
         import traceback
         traceback.print_exc()
-        broken(f"Health check crashed this round, so nothing was checked, sent or fetched: {type(e).__name__}: {e}"[:600], "crash_error", a.dry_run)
+        broken(f"A scheduling pass crashed, so nothing was checked, sent or fetched: {type(e).__name__}: {e}"[:600], "crash_error", a.dry_run)
         return 1
 
 
@@ -616,7 +619,7 @@ def web_front():
 
 
 def mark_live():
-    """Record this round's project as the hub's live one (proto.LIVE): the file service's documents and runs use it."""
+    """Record this pass's project as the hub's live one (proto.LIVE): the file service's documents and runs use it."""
     import project
     root = os.environ.get("TASKQ_REPO")
     if not root or not os.path.isfile(os.path.join(root, project.NAME)):
@@ -631,41 +634,88 @@ def mark_live():
         print(f"{path} not written: {e}", file=sys.stderr)
 
 
-def heartbeat():
-    """OUTPUTS heartbeat: fetch that URL after a finished round, so an outside service notices when rounds stop (clock gone, the
-    hub down, the config broken, a crash every round)."""
-    url = cfg.outputs("heartbeat")
-    if not url:
-        return
-    try:
-        urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "taskq"}), timeout=10).read()
-    except Exception as e:  # noqa: BLE001
-        print(f"heartbeat to {url} failed: {e}", file=sys.stderr)
-
-
 def format_refused(dry):
     """The hub state is not in this code's on-disk format (common.format_problem; a new hub, with no database yet, is stamped)
-    -> True after saying so: a round does nothing until taskq self migrate has run (pushed once per message, by day);
-    taskq plan only notes it and goes on."""
+    -> True after saying so: a pass does nothing until taskq self migrate has run (pushed once per message, outside quiet
+    hours); taskq plan only notes it and goes on."""
     fresh = not os.path.exists(NT.D.path())
-    why = None if dry and fresh else C.format_problem(fresh=fresh)  # a plan on a new hub: its first round stamps it
+    why = None if dry and fresh else C.format_problem(fresh=fresh)  # a plan on a new hub: its first pass stamps it
     if not why:
         return False
     if dry:
         print(f"note: {why}; this plan reads state in another format", file=sys.stderr)
         return False
-    msg = f"Health check not run: {why}. Nothing is checked, sent or fetched until then."
+    msg = f"Scheduling stopped: {why}. Nothing is checked, sent or fetched until then."
     print(msg, file=sys.stderr)
-    if proto.NIGHT[1] <= datetime.now().hour < proto.NIGHT[0] and C.changed("format_refused", msg):
+    if not quiet(datetime.now()) and C.changed("format_refused", msg):
         try:
             push(msg, priority="high", tags="warning")
-        except Exception as e:  # noqa: BLE001  not pushed: try again next round
+        except Exception as e:  # noqa: BLE001  not pushed: try again next pass
             print(f"push failed: {e}", file=sys.stderr)
             C.changed("format_refused", None)
     return True
 
 
-def one_round(a):
+def running(s):
+    """How many tasks of the hub queue run somewhere (claimed): the hub loop's progress timer runs while there are any."""
+    return sum(t.get("state") == proto.S_CLAIMED for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks", []))
+
+
+def loop_alerts():
+    """What the hub loop noticed but only a pass reports (hub-run.json loop.alerts): {problem id: text}."""
+    try:
+        with open(cfg.state(proto.HUB_RUN + ".json")) as f:
+            return (json.load(f).get("loop") or {}).get("alerts") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def housekeep(db):
+    """The daily upkeep pass: compact the hub database, prune old bundles on the hub, queue the store's orphan sweep as a hub IO
+    job (taskq internal sweep; a pass never waits for it) -> messages."""
+    import events
+    import relay
+    import refill
+    import shlex
+    out = []
+    try:
+        n = NT.D.compact(db)
+        if n:
+            out.append(f"compacted {NT.D.path()}: {n / 1e6:.0f} MB of free pages given back")
+    except Exception as e:  # noqa: BLE001  locked by a reader right now: next time
+        out.append(f"database not compacted: {e}")
+    try:
+        relay.prune_bundles(relay.wanted_bundle()[0])
+    except Exception as e:  # noqa: BLE001
+        out.append(f"failed to clean up old bundles on the hub: {e}")
+    if M.store() in M.executors():
+        lab = relay.label("relay_sweep", M.store())
+        cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} sweep"
+        try:
+            tid = refill.add(M.hub(), lab, "relay_sweep", M.store(), f"{proto.IO_GROUP} -p --label {shlex.quote(lab)} -- " + shlex.quote(cmd),
+                             to=M.store(), group=proto.IO_GROUP)
+            out.append(f"queued the store's orphan sweep ({M.hub()} task {tid})")
+        except Exception as e:  # noqa: BLE001
+            out.append(f"could not queue the store's orphan sweep: {e}")
+    events.lines("health", out, db=db)
+    return out
+
+
+def progress(a, db):
+    """The progress pass (observation only, while tasks run): progress and ETA rows, GPU use and GPU usage logs, executors that
+    run tasks read again; a change found there that no pass acted on wakes the hub (relay.observe). Acts on nothing, pushes nothing."""
+    import relay
+    s = gather(observe=True)
+    msgs = relay.observe(s)
+    if db is not None and NT.D.writable(db):
+        progress_snapshot(s, db)
+        with NT.D.tx(db):
+            NT.D.set_meta(db, "gpulog", s.get("gpulog") or {})
+    print("\n".join(msgs) or "no change missed")
+    return 0
+
+
+def one_pass(a):
     t0 = time.time()
     steps, lap0 = {}, [t0]
 
@@ -673,10 +723,11 @@ def one_round(a):
         t = time.time()
         steps[name] = round(t - lap0[0], 1)
         lap0[0] = t
-    lock = None if a.dry_run or a.test else round_lock()  # held until this returns: rounds never overlap (manual tick, slow round)
-    if not (a.dry_run or a.test) and lock is None:
-        return 0
-    if not a.test and format_refused(a.dry_run):  # before anything opens the database (a real round's first open migrates its schema)
+    HS.new_pass()
+    lock = None if a.dry_run else pass_lock()  # held until this returns: passes never overlap (taskq hub run, self migrate)
+    if not a.dry_run and lock is None:
+        return proto.EXIT["pass_busy"]
+    if format_refused(a.dry_run):  # before anything opens the database (a real pass's first open migrates its schema)
         return 1
     import events
     db = NT.open_db(write=not a.dry_run)
@@ -687,19 +738,14 @@ def one_round(a):
         except Exception as e:  # noqa: BLE001
             print(f"event spool not imported into the database: {e}", file=sys.stderr)
         try:
-            n = NT.D.compact(db)
-            if n:
-                events.add("health", f"compacted {NT.D.path()}: {n / 1e6:.0f} MB of free pages given back", db=db)
-        except Exception as e:  # noqa: BLE001  locked by a reader right now: next round
-            print(f"database not compacted: {e}", file=sys.stderr)
-        try:
             switches.prune()
         except Exception as e:  # noqa: BLE001
             print(f"expired switches not removed: {e}", file=sys.stderr)
-    if a.test:
-        push("test: a health check push reaches the phone", tags="tada")
-        print("test message pushed")
+    if a.housekeep:
+        print("\n".join(housekeep(db)) or "nothing to do")
         return 0
+    if a.progress:
+        return progress(a, db)
     lap("open")
     code_stuck = {}
     if not a.dry_run:  # the store's bundle before anything runs in it (feed.update_code)
@@ -710,6 +756,8 @@ def one_round(a):
             code_stuck = {"feed:error": f"queue/feed.py failed: {type(e).__name__}: {e}"[:300]}
     lap("code")
     s = gather()
+    s["gpulog"] = NT.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
+    s["loop_alerts"] = loop_alerts()
     if not a.dry_run:
         s["records"] = C.update_records(lambda recs: C.sync_records(s["pueue"], recs))
         s["front_err"] = web_front()
@@ -743,10 +791,10 @@ def one_round(a):
         if pid in P:
             P[pid] = dict(P[pid], msg=f"{P[pid]['msg']}; {why}")
     lap("revive")
-    # An error in these steps (including an import error) must not stop the health check itself (alerts and the ledger depend on it):
+    # An error in these steps (including an import error) must not stop the pass itself (alerts and the ledger depend on it):
     # report it and carry on.
     events, stuck, after = list(revived), {}, []
-    try:  # queue downstream steps first, so what this round queues is sent this round
+    try:  # queue downstream steps first, so what this pass queues is sent in it
         import advance  # queue/advance.py: queue the next step per experiment table
         done, stuck2 = advance.run(s, dry=a.dry_run, say=after)
         done = done + advance.sync(dry=a.dry_run, say=after)
@@ -784,14 +832,13 @@ def one_round(a):
     steps.update({f"relay {k}": v for k, v in relay_t.items()})
     for pid, v in {**code_stuck, **stuck, **stuck2}.items():
         P[pid] = from_step(v)
-    took = NT.D.get_meta(db, "tick_took") if db is not None else None
-    if isinstance(took, (int, float)) and took > proto.TICK_SLOW:
-        P[alert_id("health", "slow")] = problem(f"the last health check round took {took / 60:.0f} min (the clock starts one every 30 min): "
-                                                "rounds started while one runs are skipped, so checks and sending happen less often"
-                                                + slowest(NT.D.get_meta(db, "tick_steps") or {}), data=dict(took=took))
+    took = NT.D.get_meta(db, "pass_took") if db is not None else None
+    if isinstance(took, (int, float)) and took > proto.PASS_SLOW:
+        P[alert_id("health", "slow")] = problem(f"the last pass took {took / 60:.0f} min; events waited behind it"
+                                                + slowest(NT.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
     if not a.dry_run and (db is None or not NT.D.writable(db)):
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {NT.D.path()} (on a network disk, or created by a newer "
-                                             "taskq): every check will push these problems again", level="urgent")
+                                             "taskq): every pass will push these problems again", level="urgent")
     update(P, s["now"], db, dry=a.dry_run)
     lap("push")
     if not a.dry_run and db is not None and NT.D.writable(db):
@@ -801,22 +848,25 @@ def one_round(a):
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
             with NT.D.tx(db):
-                NT.D.set_meta(db, "tick_took", round(time.time() - t0))
-                NT.D.set_meta(db, "tick_steps", steps)
+                NT.D.set_meta(db, "pass_took", round(time.time() - t0))
+                NT.D.set_meta(db, "pass_steps", steps)
+                NT.D.set_meta(db, "pass_due", HS.due())
+                NT.D.set_meta(db, "pass_running", running(s))
                 NT.D.set_meta(db, "crash_error", None)
-        except Exception as e:  # noqa: BLE001  locked by a reader right now: next round
-            print(f"round time not recorded: {e}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
+            print(f"pass time not recorded: {e}", file=sys.stderr)
     if not a.dry_run:
-        heartbeat()
         mark_live()
     if a.dry_run:
         probs = []
         for pid, p in sorted(P.items()):
             wait = f" / reported after {p['after']} min" if p["after"] else ""
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
-        parts = [(f"problems this round ({len(probs)})", probs or ["none"]), ("downstream steps (advance)", after or ["nothing to queue"]),
+        due = HS.due()
+        parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
-                 ("send tasks, top up workers (feed -> relay)", events or ["nothing"])]
+                 ("send tasks, top up workers (feed -> relay)", events or ["nothing"]),
+                 ("next pass due", [f"{datetime.fromtimestamp(due[0]):%m-%d %H:%M}: {due[1]}" if due else "only when something changes"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))
     return 0
 

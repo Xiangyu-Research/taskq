@@ -7,9 +7,11 @@ Channel name: in the file policy.py OUTPUTS["topic"] points to, default ~/.confi
 Server: OUTPUTS["push_url"] (an ntfy server, default https://ntfy.sh; https only, except on this machine). Access token: in the
 file OUTPUTS["push_token"] points to, sent as Authorization: Bearer when the file exists (a protected topic: only token holders
 read or post). OUTPUTS["push_detail"] False: the message says only how many lines there are, never task names, paths or errors.
-Title prefix: OUTPUTS["name"] (default taskq).
+Title prefix: OUTPUTS["name"] (default taskq). OUTPUTS["quiet_hours"]: quiet() and quiet_end(), which the pass and the hub loop
+follow (in those hours only urgent problems are pushed).
 """
 import argparse
+from datetime import timedelta
 import json
 import os
 import sys
@@ -27,6 +29,26 @@ def _out(key):
     except Exception:  # noqa: BLE001
         from schema import OUTPUT_FIELDS
         return OUTPUT_FIELDS[key][1]
+
+
+def quiet_hours():
+    """OUTPUTS quiet_hours: (start hour, end hour), or None (push at any hour); its default when the config cannot be read."""
+    return _out("quiet_hours")
+
+
+def quiet(now):
+    """Whether now is within the quiet hours: only urgent problems are pushed."""
+    q = quiet_hours()
+    if not q:
+        return False
+    a, b = q
+    return (now.hour >= a or now.hour < b) if a > b else a <= now.hour < b
+
+
+def quiet_end(now):
+    """When the quiet hours around now end (datetime)."""
+    t = now.replace(hour=quiet_hours()[1], minute=0, second=0, microsecond=0)
+    return t if t > now else t + timedelta(days=1)
 
 
 def topic_file():

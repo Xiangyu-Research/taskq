@@ -6,6 +6,7 @@ in the same commit; it runs once in the cutover, where every executor switches b
 Standard library only, no imports of other scheduler files (site_ops.py on executors and bash scripts read it via proto.py sh).
   python3 proto.py sh     assignments for bash (eval "$(python3 proto.py sh)"), names are TQ_<UPPER>
   python3 proto.py json   the whole protocol (JSON)
+  python3 proto.py timings  the README's timings table (TIMINGS), with its markers
 """
 import json
 import sys
@@ -40,7 +41,7 @@ MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/log
 
 # ---------------- on-disk format version (taskq self migrate, queue/migrate.py) ----------------
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
-# the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub rounds and workers of
+# the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub passes and workers of
 # this code run only where the stamp says exactly FORMAT (common.format_problem); taskq self migrate runs the numbered steps
 # up to FORMAT and writes the stamps. No stamp is format 0 (state from before stamps). A format change bumps FORMAT and adds
 # its step to migrate.STEPS in the same commit; code of older bundles does not read the stamp.
@@ -185,20 +186,80 @@ SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as curren
 FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported
 NOSLOT_ALERT = 3 * 3600      # a claim this old that still cannot be staged (no CPU job slot) is reported
 VIEW_KEEP = 6 * 3600         # input views built this recently are kept (a task just staged, not added yet, or just released)
-ORPHAN_EVERY = 24 * 3600     # the store's blobs are swept for orphans this often (a blob whose data-dir hard link is gone holds space for nothing)
 ORPHAN_KEEP = 24 * 3600      # an orphan blob on the store is removed once its last change (ctime: its other link went away) is this old
-ORPHAN_GC_TIMEOUT = 1500     # the orphan sweep walks the store's whole data and blob dirs (cold metadata: 10+ minutes); under a health round's 30 minutes
+ORPHAN_GC_TIMEOUT = 1500     # the orphan sweep (a hub IO job the daily upkeep queues) walks the store's whole data and blob dirs (cold metadata: 10+ minutes)
 MISSING_TIMEOUT = (600, 0.05)  # site_ops missing before staging: seconds, plus this many per file (one stat each, slow on cold metadata)
-SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this round when its storage hangs this long
+SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
 JOB_WAIT = 600               # srun -I: most a command run in a CPU job (machines.py transfer_job) waits to be scheduled
-LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each health round writes it; the file service makes documents and runs commands there (sync/runs.py)
-NIGHT = (22, 8)              # 22:00-08:00 (hub time): only urgent problems are pushed
+LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents and runs commands there (sync/runs.py)
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
-TICK_SLOW = 25 * 60          # a health check round longer than this is reported (the hub's clock starts one every 30 minutes)
-TICK_STUCK = 2 * 3600        # a round still running after this long: the rounds it makes skip push an alert
+WATCH_EVERY = 30             # an executor's agent runs the queue digest (taskq internal digest) this often (agent watch)
+WATCH_SCHED_EVERY = 120      # an executor's agent runs the scheduler digest (the executor adapter's digest_cmd) this often on a Slurm executor
+PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waited behind it
+PASS_MAX = 30 * 60           # hub run kills a pass still running after this long
+AGENT_REVIVE = 5 * 60        # an agent silent this long is restarted by the next pass
+AGENT_DOWN = 30 * 60         # an agent silent this long is reported
+STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is tried again after this long
+HUB_WATCH = 5                # hub run reads the hub's own pueue (IO jobs ending) this often
+DEBOUNCE = 3                 # hub run starts a pass this long after the first change it has not handled (a burst of commands makes one pass)
+PASS_GAP = 20                # hub run starts a pass at least this long after the last one ended
+CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
+FLOOD_MAX = 20               # a machine whose watch wakes the hub more often than this in an hour is followed with a backoff instead
+FLOOD_BACKOFF = 10 * 60      # the longest wait of that backoff
+WATCH_STALL = 3              # a watch entry that has not ended for this many of its intervals is reported, and that machine read
+PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
+GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
+GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
+ETA_EVERY = 30 * 60          # with Slurm executors, the queue snapshot for taskq site eta is recorded this often
+HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs
+HEARTBEAT_EVERY = 10 * 60    # OUTPUTS heartbeat is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
                              # back later it is a new problem (pushed again)
 PUEUE_LIVE = ("Running", "Queued", "Stashed", "Paused", "Locked")  # pueue task statuses that are not finished
+
+
+# the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
+TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "HUB_WATCH", "WATCH_EVERY", "WATCH_SCHED_EVERY",
+           "WATCH_STALL", "FLOOD_MAX", "FLOOD_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN", "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY",
+           "GIT_ALERT", "ETA_EVERY", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH",
+           "FETCH_LATE", "PROGRESS_KEEP", "DEVICE_SKEW", "RUN_WAIT", "RUN_IDLE", "RUN_GRACE", "RUN_RETRY", "API_CACHE",
+           "API_TIMEOUT", "API_WAIT", "API_STALE", "API_OPS_BACK")
+COUNTS = ("WATCH_STALL", "FLOOD_MAX")  # in TIMINGS but counts, not seconds
+
+
+def span(sec):
+    """Seconds for people: 30 -> "30 s", 600 -> "10 min", 7200 -> "2 h", 604800 -> "7 d"."""
+    sec = int(sec)
+    if sec >= 2 * 86400 and sec % 86400 == 0:
+        return f"{sec // 86400} d"
+    if sec >= 3600 and sec % 3600 == 0:
+        return f"{sec // 3600} h"
+    if sec >= 60 and sec % 60 == 0:
+        return f"{sec // 60} min"
+    return f"{sec} s"
+
+
+def timings_markdown():
+    """The README's timings table: each TIMINGS constant, its value and its comment in this file."""
+    import re
+    src = open(__file__, encoding="utf-8").read()
+    rows = ["| constant | value | what |", "|---|---|---|"]
+    for k in TIMINGS:
+        m = re.search(rf"^{k} = [^#\n]*#\s*(.*)((?:\n[ ]+#.*)*)", src, re.M)
+        text = (m.group(1) + " " + " ".join(ln.strip().lstrip("#").strip() for ln in m.group(2).splitlines() if ln.strip())).strip()
+        v = globals()[k]
+        val = str(v) if k in COUNTS else ", ".join(span(x) for x in v) if isinstance(v, tuple) else span(v)
+        rows.append(f"| `{k}` | {val} | {text.replace('|', chr(92) + '|')} |")
+    return "\n".join(rows)
+
+
+def seconds(x):
+    """A duration, 90 or 90s, 30m, 6h, 2d -> seconds (float); ValueError when it is not one (the one parser for durations)."""
+    import re
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", str(x).strip())
+    if not m:
+        raise ValueError(f"not a duration: {x} (90s, 30m, 6h, 2d)")
+    return float(m.group(1)) * dict(s=1, m=60, h=3600, d=86400)[m.group(2) or "s"]
 
 
 def hours(sec):
@@ -270,6 +331,8 @@ EXIT = dict(
     done_yes=0, done_no=1, done_bad=2, done_unreadable=5,
     # relay.py stage
     stage_later=75,
+    # taskq internal pass: another pass holds the pass lock (taskq hub run tries again shortly)
+    pass_busy=76,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
     old_bundle=66,
     # taskq hub get (monitor/hubapi.py), and a command the hub refused for a signed-in machine (sync/hubclient.py): API_ERRORS
@@ -395,13 +458,14 @@ ALERTS = dict(
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
     relayadd=("machine", "op", "key"),
     bundlegate=("machine", "key"), relaytask=("key",),
-    health=("sub",),  # the health check itself (slow: the last round took longer than TICK_SLOW)
+    health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail; flood: a
+    # machine's changes wake the hub too often; watch: a machine's watch stopped reporting)
     revive=("sub",),  # automatic pueued recovery (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
     agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     quick=("machine",),  # the store's standing temporary tunnel (quick) is not ready while an executor transfers over it
-    intent=("id",),  # taskq rm / move / now / after failed or gave up this round, or its step raised (queue/intents.py)
+    intent=("id",),  # taskq rm / move / now / after failed or gave up this pass, or its step raised (queue/intents.py)
 )
 
 
@@ -474,13 +538,13 @@ def alert(msg, after=0, level=None, **data):
     return v if len(v) > 1 else msg
 
 
-# ---------------- env vars (TASKQ_*): who sets them, what they mean; kind = run (set in production) / tune (threshold, default in production) / test (tests only) ----------------
+# ---------------- env vars (TASKQ_*): who sets them, what they mean; kind = run (set in production) / test (tests only; thresholds keep their defaults in production) ----------------
 ENV = dict(
-    TASKQ_AGENT_STALE=("tune", "seconds without a call from a machine's agent before xssh treats it as unreachable (default 120; sync/agent_box.py)"),
-    TASKQ_AGENT_GONE=("tune", "seconds a caller's .alive may go stale before the agent stops its command (default 30)"),
-    TASKQ_AGENT_CLAIM=("tune", "seconds a command may wait for the agent to pick it up (default 60)"),
-    TASKQ_AGENT_WAIT=("tune", "seconds one long poll of the agent may hang on the hub (default 25; sync/agent.py)"),
-    TASKQ_AGENT_ALIVE=("tune", "seconds between the agent's reports of running commands (default 10)"),
+    TASKQ_AGENT_STALE=("test", "seconds without a call from a machine's agent before xssh treats it as unreachable (default 120; sync/agent_box.py)"),
+    TASKQ_AGENT_GONE=("test", "seconds a caller's .alive may go stale before the agent stops its command (default 30)"),
+    TASKQ_AGENT_CLAIM=("test", "seconds a command may wait for the agent to pick it up (default 60)"),
+    TASKQ_AGENT_WAIT=("test", "seconds one long poll of the agent may hang on the hub (default 25; sync/agent.py)"),
+    TASKQ_AGENT_ALIVE=("test", "seconds between the agent's reports of running commands (default 10)"),
     TASKQ_AGENT_HOME=("test", "home dir of the agent's files instead of ~ (tests only)"),
     TASKQ_AGENT_CODE=("test", "the agent.py the hub serves instead of sync/agent.py (tests only)"),
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
@@ -503,7 +567,7 @@ ENV = dict(
     TASKQ_PROGRESS=("run", "where the task's command may write its progress, {\"done\": n, \"total\": m} (run_task.sh sets it to <out>/PROGRESS_FILE)"),
     TASKQ_ENVS=("run", "envs a worker may claim (comma separated); when unset machines.py's envs"),
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq boot), used in usage and errors; scripts unset it after reading"),
-    TASKQ_TASK_DONE=("run", "set to its label when a task in the hub core group (IO_GROUP: transfer, fetch, archive, env build) finishes, to kick a health check (refill.then_check)"),
+    TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by pueue worker commands, worker.sbatch, relay_remote.prefix); when unset the unique hostname match"),
     TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
@@ -515,10 +579,10 @@ ENV = dict(
     TASKQ_STALE_BEAT=("test", "replaces STALE_BEAT"),
     TASKQ_FRESH_LOG=("test", "replaces FRESH_LOG"),
 )
-# consumer (consume.py) thresholds (tune), defaults in consume.py's Worker.__init__
+# consumer (consume.py) thresholds (test), defaults in consume.py's Worker.__init__
 for _k in ("ADD_AFTER", "UTIL_MAX", "MIN_LEFT", "PATIENCE", "ERR_MAX", "IDLE_MAX", "IDLE_POLL", "IDLE_EXIT", "EARLY_FAIL",
            "FAIL_WINDOW", "FAIL_RETRY", "STALL_MAX", "GIVEUP", "BEAT", "POLL", "STOP_POLL", "STOP_WAIT", "TERM_WAIT"):
-    ENV["TASKQ_" + _k] = ("tune", "consume.py threshold, default in Worker.__init__")
+    ENV["TASKQ_" + _k] = ("test", "consume.py threshold, default in Worker.__init__")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over
 HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
 HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since")  # idle_since: when the worker went idle,
@@ -531,7 +595,7 @@ ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.
 ENV["TASKQ_LOGIN"] = ("run", "this machine's login to a hub instead of LOGIN (sync/hubclient.py)")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in what it changes (EV_OP events, switches); a run on the hub sets it to the device; default <user>@<host>")
 ENV["TASKQ_RUN"] = ("run", "the run (RUN_ID) a command runs in on the hub for a signed-in machine (sync/runs.py sets it): recorded in its EV_OP events; a command in a run never goes to a hub itself")
-ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan / tick -n): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
+ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/pueue.py worker commands strip them
 HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
@@ -540,10 +604,10 @@ ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> r
 ENV["TASKQ_TEST_NOW"] = ("test", "a file holding a time (epoch seconds): the window plugin treats it as now")
 ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
-# gpu_pad.py arguments (tune), defaults on its command line
+# gpu_pad.py arguments (test), defaults on its command line
 for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB", "CHUNK_MIB", "MIN_FREE_MIB", "MIN_TRAIN_MIB", "MIN_TOTAL_MIB", "INTERVAL",
            "SETTLE", "START_HOLD", "RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
-    ENV["TASKQ_GPU_PAD_" + _k] = ("tune", "gpu_pad.py argument, default on its command line")
+    ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad.py argument, default on its command line")
 
 # ---------------- env vars of workers and tasks (not TASKQ_*: a task's own command reads several of them) ----------------
 # role -> (name, kind as in ENV, who sets it and what it means). A worker inherits them from its launcher, run_task.sh from the worker,
@@ -586,7 +650,7 @@ ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # policy.AUTO switches
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
     "envs": "build and switch executors' spec envs from lock files (True, or {machine: [env or (env, variant)]} for extra prebuilt ones, sites/envs.py)",
-    "revive": "health check restores pueued when it is gone",
+    "revive": "a pass restores pueued and agents when they are gone",
     "smoke": "run a smoke task the first time an executor trains a kind, and after an env switch",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
@@ -710,9 +774,12 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unsk
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
-DB_COMPACT = (0.5, 64 << 20)  # the hub tick compacts the database (VACUUM) when free pages are over this share and this many bytes
+DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one blob transfer (missing → ingest → push → view) at a time
-TICK = "tick"  # in the health check's state dir: tick.lock is held (flock) by the running round, one round at a time; text "pid start-time"
+PASS = "pass"  # in the passes' state dir (OUTPUTS health, default <state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
+HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
+WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
+WATCH = "watch"  # in the state dir: watch.json, what each executor's watch runs (relay.put_watches, every pass; taskq hub run reads it)
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
 EV_FAILED = "failed"  # event kind: a task failed on an executor without progress (relay released it so that machine does not take it again)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
@@ -745,7 +812,7 @@ PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems -
 # The hub answers reads with documents: named, versioned JSON objects of hub state. One command makes them (taskq hub get,
 # monitor/hubapi.py); the file service passes them on over HTTP to callers it knows (sync/web.py); the console page (sync/ui/)
 # is one such reader. A document depends only on its name and parameters, never on who asks, and is read from what the hub
-# has on disk (as of the last health round); making one connects to no machine. Changes go through runs (below).
+# has on disk (as of the last pass); making one connects to no machine. Changes go through runs (below).
 API_VERSION = 2               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
@@ -834,8 +901,8 @@ API_RUN = ("version", "id", "argv", "by", "scope", "follow", "project", "started
 RUN_STATES = dict(running="running", stopping="asked to stop, still running", done="ended, rc says how",
                   lost="ended without an exit code (its processes are gone, e.g. the hub's machine restarted)")
 RUN_MOST = 6
-RUN_WAIT = 20
-RUN_IDLE = 60
+RUN_WAIT = 20  # seconds a request for a run's output waits for more
+RUN_IDLE = 60  # a follow-style run not read this long is stopped
 RUN_KEEP = 86400
 RUN_GRACE = (5, 5)  # seconds from SIGINT to SIGTERM, from SIGTERM to SIGKILL
 RUN_BODY = 4 << 20
@@ -871,14 +938,15 @@ API_COMMANDS = {
     "notify": _cmd("operate", stdin="text:0"),
     "notice set": _cmd("operate", stdin="text:1:--push"),
     "plan": _cmd("admin"),
-    **{w: _cmd("admin", "live") for w in ("queue", "tick", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
+    "hub poke": _cmd("operate"),
+    **{w: _cmd("admin", "live") for w in ("queue", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
                                           "device add", "device list", "device rm", "self migrate",
-                                          "internal stage", "internal fetch", "internal archive")},
+                                          "internal stage", "internal fetch", "internal archive", "internal pass", "internal sweep")},
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
 API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "pueue-add", "path", "machines", "self update",
-            "self version", "self test", "dag", "login", "logout", "boot", "env lock", "hub run")
+            "self version", "self test", "dag", "login", "logout", "boot", "env lock", "hub run", "internal digest")
 API_BARE = ("site setup",)
 
 
@@ -948,7 +1016,7 @@ def command_reads_stdin(c, rest):
             continue
         plain, i = plain + 1, i + 1
     return plain <= n
-# now: when it was made; checked: the last health round; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
+# now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "notices", "machines", "steps", "soon",
@@ -977,12 +1045,12 @@ API_OPS = ("version", "now", "since", "ops")  # ops: [API_OP]
 # one); keys: the tasks it named (none for retry --exp, --all-failed or worker, and for runs of other commands); text: the line
 # taskq events shows
 API_OP = ("t", "by", "cmd", "args", "rc", "keys", "text", "run")
-API_OPS_BACK = 7 * 86400
+API_OPS_BACK = 7 * 86400  # the ops document's default reach back
 API_OPS_MOST = 500
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
-# in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each health
-# round writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
+# in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
+# writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
 UI_FRONT = "serve.front"
 # Machines read the API under DEVICE_PREFIX with a device key (sync/devices.py): a secret the hub makes for one device
 # (taskq device add) and the device keeps (taskq login, sync/hubclient.py). The secret never travels: each request carries
@@ -994,7 +1062,7 @@ UI_FRONT = "serve.front"
 DEVICE_PREFIX = "/device/"
 DEVICE_AUTH = "taskq-v1"
 DEVICE_SIG = "X-Taskq-Sig"
-DEVICE_SKEW = 300  # also an agent's request time (sync/agent_box.py)
+DEVICE_SKEW = 300  # a signed request's time may differ from the hub's clock by this much (also an agent's request time, sync/agent_box.py)
 DEVICE_NAME = r"[a-z0-9][a-z0-9_-]{0,31}"
 DEVICE_NONCE = r"[0-9a-f]{32}"
 DEVICE_UA = "taskq/1"  # User-Agent of a device's requests
@@ -1037,6 +1105,9 @@ def main(argv):
     import shlex
     if argv[:1] == ["sh"]:
         print("\n".join(f"{k}={shlex.quote(str(v))}" for k, v in sh_vars().items()))
+        return 0
+    if argv[:1] == ["timings"]:
+        print(f"<!-- timings -->\n{timings_markdown()}\n<!-- /timings -->")
         return 0
     if argv[:1] == ["json"]:
         print(json.dumps(everything(), ensure_ascii=False, indent=1))

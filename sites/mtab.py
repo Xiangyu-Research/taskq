@@ -2,7 +2,7 @@
 """The machine table: the project's machines.py holds data only (MACHINES, one entry per physical machine; fields in
 queue/schema.py), and this module says how to use it. Core code imports mtab as M, never machines directly.
 
-Roles: hub (hub queue, health checks, no tasks), store (data dir, operated through site_ops.py), backup (archives),
+Roles: hub (hub queue, scheduling passes, no tasks), store (data dir, operated through site_ops.py), backup (archives),
 executor (has root and scheduler, an executor type in sites/executors.py: pueue workers or Slurm jobs). Worker names
 (gpu<card>, cpu), ids (<machine>-<name>) and pueue groups come from the executor type.
 
@@ -110,7 +110,7 @@ def backups():
 
 def pueue_hosts():
     """Machines with pueue groups (groups non-empty): pueue executors, the hub, the store, and machines with manual_groups.
-    pueued runs on these (installed by setup.sh); health checks probe them, read pueue and restart pueued (the hub's: taskq hub run)."""
+    pueued runs on these (installed by setup.sh); passes probe them, read pueue and restart pueued (the hub's: taskq hub run)."""
     return [n for n in MACHINES if groups(n)]
 
 

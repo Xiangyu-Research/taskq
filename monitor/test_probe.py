@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 import health  # noqa: E402
 
 health.GPU_PROBE = "true"
-script = health.probe_script(dict(disk=[T, 50, 10], gpu_log=True))
+script = health.probe_script(dict(disk=[T, 50, 10], gpu_log=True), observe=True)
 r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30)
 assert health.probe_ok(r.returncode, r.stdout), (r.returncode, r.stdout)
 lines = dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
@@ -30,12 +30,12 @@ with open(os.path.join(st, "logs", "on_boot.log"), "w") as f:
     f.write("old\n2026-01-01 00:00:00 boot: no interrupted tasks\n")
 with open(os.path.join(st, "gpu_usage", time.strftime("gpu_%Y-%m.csv")), "w") as f:
     f.write("time,gpu\n2026-01-02 03:04:05,0\n")
-script = health.probe_script(dict(disk=None, gpu_log=True, root="~/mroot"))
+script = health.probe_script(dict(disk=None, gpu_log=True, root="~/mroot"), observe=True)
 assert "~/mroot/state/" in script and "'~" not in script, script
 r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=30)
 lines = dict(ln.split("|", 1) for ln in r.stdout.splitlines() if "|" in ln)
 assert lines["BOOT"].endswith("|2026-01-01 00:00:00 boot: no interrupted tasks") and lines["GPULOG"] == "2026-01-02 03:04:05", r.stdout
-script = health.probe_script(dict(disk=None, gpu_log=True, root=None))
+script = health.probe_script(dict(disk=None, gpu_log=True, root=None), observe=True)
 sh = health.cfg.state_home()  # the configured one, as the other machine has it (not this process's TASKQ_STATE)
 assert f"{sh}logs/on_boot.log" in script and f"{sh}gpu_usage/" in script, script
 print("PASS:boot log and GPU records read from the machine's own state dir (its root's state/, else the state dir)")

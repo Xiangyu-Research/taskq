@@ -1,6 +1,6 @@
 """The READMEs match the code: README.md's command table matches bin/taskq's TREE; the field tables between markers match what
 queue/schema.py generates; the files in the "which files to test after a change" table exist and every test file is listed; core
-paths mentioned in the READMEs exist. Reads only the core's own files; runs sites/mtab.py fields --markdown with the fixed config in
+paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own files; runs sites/mtab.py fields --markdown with the fixed config in
 queue/testdata/.
 """
 import glob
@@ -92,6 +92,18 @@ r = subprocess.run([sys.executable, mtab, "fields", "--markdown"], capture_outpu
 ok("mtab.py fields --markdown: all seven tables", r.returncode == 0 and all(f"<!-- fields:{t} -->" in r.stdout for t in schema.TABLES))
 r = subprocess.run([sys.executable, mtab, "fields", "--markdown", "NO_SUCH"], capture_output=True, text=True, env=env, timeout=60)
 ok("mtab.py fields --markdown with an unknown table -> exit 2", r.returncode == 2)
+
+# ---------------- timings table ----------------
+import proto  # noqa: E402
+tables = [b for r in READMES for b in between(TEXT[r], "<!-- timings -->", "<!-- /timings -->")]
+ok("the READMEs have one timings table (<!-- timings --> ... <!-- /timings -->)", len(tables) == 1)
+ok("the timings table matches what proto.py generates" + ("" if tables and tables[0] == proto.timings_markdown() else
+   " (differs: regenerate with python3 queue/proto.py timings and paste it between the markers)"), tables and tables[0] == proto.timings_markdown())
+ok("timings_markdown: a duration, a pair and a count in people's units",
+   "| `PASS_MAX` | 30 min |" in proto.timings_markdown() and "| `RUN_GRACE` | 5 s, 5 s |" in proto.timings_markdown()
+   and "| `FLOOD_MAX` | 20 |" in proto.timings_markdown() and proto.span(7 * 86400) == "7 d" and proto.span(90) == "90 s")
+named = {k for r in READMES for k in re.findall(r"`([A-Z][A-Z0-9_]+)`", TEXT[r]) if k in proto.TIMINGS}
+ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(proto.TIMINGS) - named)}", set(proto.TIMINGS) <= named)
 
 # ---------------- "which files to test after a change" ----------------
 blocks = between(TEXT["README.md"], "<!-- tests -->", "<!-- /tests -->")

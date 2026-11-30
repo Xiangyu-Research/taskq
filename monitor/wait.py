@@ -11,7 +11,6 @@ unreadable or stopped. A task that settles in another word ends its wait early. 
 """
 import argparse
 import os
-import re
 import sys
 import time
 from datetime import datetime
@@ -22,14 +21,6 @@ sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
 NAME = {v: k for k, v in P.TASK_WORDS.items()}
-UNIT = dict(s=1, m=60, h=3600, d=86400)
-
-
-def seconds(x):
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", x.strip())
-    if not m:
-        raise argparse.ArgumentTypeError(f"not a duration: {x} (90s, 30m, 6h, 2d)")
-    return float(m.group(1)) * UNIT[m.group(2) or "s"]
 
 
 def words():
@@ -57,8 +48,8 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="taskq wait", description=__doc__.split("\n\n")[0])
     ap.add_argument("keys", nargs="+")
     ap.add_argument("--until", choices=list(P.WAIT_UNTIL), default="settled")
-    ap.add_argument("--timeout", type=seconds, default=P.WAIT_TIMEOUT)
-    ap.add_argument("--every", type=seconds, default=P.WAIT_POLL[0])
+    ap.add_argument("--timeout", type=P.seconds, default=P.WAIT_TIMEOUT)
+    ap.add_argument("--every", type=P.seconds, default=P.WAIT_POLL[0])
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
