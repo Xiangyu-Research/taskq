@@ -148,6 +148,8 @@ else:
         NAME: SITE,
     }
     EXPS = os.path.join(T, "exps", "e2e", "experiments.py")
+UNBUILT = {n for n, m in MACHINES.items() if "toy" in (m.get("envs") or {})}  # their env problem is expected until toy is built there
+ENV_PROBLEMS = {}
 with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(f'"""Machine table for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nMACHINES = {MACHINES!r}\n')
 _core_rel = os.path.relpath(CORE, os.environ["TASKQ_REPO"])
@@ -155,7 +157,7 @@ _bundle = os.path.relpath(os.path.join(os.environ["TASKQ_REPO"], os.path.dirname
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
     f.write(f"state = {json.dumps(HS + '/')}\nbundle = {json.dumps([_bundle])}\n"
             + (f"experiments = {json.dumps(EXPS)}\n" if EXPS else "")
-            + 'name = "e2e"\n\n[auto]\nadvance = true\nenvs = false\nrevive = false\n')
+            + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
 # env spec: a venv on a base env that has numpy (pip has nothing to download)
 with open(os.path.join(CONF, "specs", "toy.yml"), "w") as f:
     f.write("# test\nbase: sys\npip:\n  - numpy\n")
@@ -338,6 +340,9 @@ def check(adv=False, src_ok=True):
     LOG.extend(more)
     msgs += more
     stuck.update(st)
+    for n in UNBUILT:
+        if proto.alert_id("site", n, "env") in stuck:
+            ENV_PROBLEMS[n] = stuck.pop(proto.alert_id("site", n, "env"))
     bad = [m for m in msgs if "failed" in m or "could not" in m]
     if bad or stuck:
         raise AssertionError(f"check failed: {bad}; stuck: {stuck}")
@@ -458,6 +463,14 @@ def setup_together():
     wb(os.path.join(T, "sheets/job.json"), json.dumps(sheets, ensure_ascii=False))
 
 
+def build_toy(name, **kw):
+    """envs.build of toy (what the hub job taskq site env starts runs there); once built, its env problem is no longer expected."""
+    rc, out = E.build(name, "toy", **kw)
+    if rc == 0:
+        UNBUILT.discard(name)
+    return rc, out
+
+
 def step_env_gate():
     out = add_sheets(f"{T}/sheets/job.json")
     bt = hub_tasks()
@@ -469,7 +482,11 @@ def step_env_gate():
     step("no .ok: nothing is claimed or sent, the remote queue is empty, no worker is started",
          all(t["state"] == "free" and not t["worker"] for t in bt.values()) and rs["taskq"]["tasks"] == [] and worker_jobs(RROOT) == [],
          [(t["key"], t["state"], t["worker"]) for t in bt.values()])
-    rc, out = E.build(NAME, "toy", run=run_local)
+    p = ENV_PROBLEMS.get(NAME) or {}
+    step("no .ok: one problem for the machine lists toy as not built and names taskq site env; the pass starts no build",
+         "toy (not built)" in p.get("msg", "") and p["msg"].endswith(f"taskq site env {NAME}") and p["data"]["envs"] == {"toy": "not built"}
+         and not any("env_build" in x for x in LOG), p)
+    rc, out = build_toy(NAME, run=run_local)
     okf = os.path.join(RROOT, "state/envs/toy.ok")
     step("how taskq site env builds (envs.build): built, checked, .ok written (= hash of the spec plus this machine's variant lock)",
          rc == 0 and open(okf).read().strip() == M.spec_hash("toy", M.spec_variant(NAME, "toy")), out)
@@ -662,7 +679,7 @@ def step_local():
     step("the local executor's job names (worker id-time; hostname-time when started by hand) map to it",
          M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"]
          and M.machine_of_jobtag(socket.gethostname().split(".")[0] + "-1107") == "hub")
-    rc, out = E.build(HUB, "toy")  # no run given: run here per the machine table (ssh=None)
+    rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"
     wb(os.path.join(T, "sheets/job7.json"), json.dumps([sheet(
@@ -1386,7 +1403,7 @@ def main_slurm():
     bid = setup_common()
     setup_slurm()
     step_slurm_deploy(bid)
-    rc, out = E.build(NAME, "toy", run=run_local)
+    rc, out = build_toy(NAME, run=run_local)
     step("the toy env is built on the Slurm executor", rc == 0 and os.path.isfile(os.path.join(SR, "state/envs/toy.ok")), out)
     step_slurm_submit(bid)
     pending = [j["id"] for j in sjobs() if j["state"] == "PENDING"][0]
@@ -1447,7 +1464,7 @@ def main_store():
     r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "taskq.py"), "status", "--json"], capture_output=True, text=True)
     step("the hub is not the store and has no data dir: the hub queue state is computed on the store (site_ops facts) and readable (taskq status --json)",
          r.returncode == 0 and S.json_in(r.stdout) is not None, (r.stdout + r.stderr).strip()[-300:])
-    rc, out = E.build(NAME, "toy", run=run_local)
+    rc, out = build_toy(NAME, run=run_local)
     step("toy built on the executor from its spec", rc == 0, out)
     n0 = len(LOG)
 
