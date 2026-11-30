@@ -664,7 +664,6 @@ NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was la
 ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
-    "envs": "build and switch executors' spec envs from lock files (sites/envs.py)",
     "revive": "a pass restarts agents that stopped calling",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
@@ -681,9 +680,9 @@ SWITCHES = dict(
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
 
-ENV_BUILD = "env_build"    # step name of a task that builds an env for an executor (a hub job named env_build:<machine>:<env>; relay.py reports its failure), env built on that executor
+ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 
-# ---------------- env build states (sites/envs.py classify writes them; relay.py and monitor/plain.py compare; they reach status --json) ----------------
+# ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
 ENV_STATE = dict(
     ok="ok",
     failed="check failed",
@@ -706,7 +705,6 @@ ENV_NOSPACE_FMT = "%s %d " + ENV_NOSPACE + " %d %d"  # hash, time, bytes needed,
 ENV_BUILD_MIN = 60                    # time limit of one build over there (minutes): Slurm job limit, else a timeout
 ENV_BUILD_TIMEOUT = 4 * 3600          # how long the hub waits for one build at most (seconds)
 ENV_STALE = ENV_BUILD_TIMEOUT         # .building untouched this long counts as stopped
-ENV_RETRY = 6 * 3600                  # a build skipped for lack of space is retried after this long
 
 # ---------------- Slurm GPU start prediction (sites/slurm_eta.py) ----------------
 ETA = "slurm_eta"  # under the state dir: <partition>/ with the queue snapshots and predictions of taskq site eta (sites/slurm_eta.py)

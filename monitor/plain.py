@@ -168,12 +168,9 @@ def problem(pid, p):
             site, sub, key = L(part[1]), part[2], ":".join(part[3:])
             if sub == "down":
                 return f"Cannot read {site}, so it is unknown whether the jobs assigned to it are still running"
-            if sub == "env" and d.get("state") == proto.ENV_STATE["nospace"]:
-                return f"{site} is out of space; env {key} was not built, so tasks using it are not sent there; it retries after space is freed"
-            if sub == "env" and key:
-                return f"Cannot build env {key} on {site}; tasks using it are not sent there, check the env build log"
             if sub == "env":
-                return f"Building envs on {site} failed"
+                return (f"Envs on {site} are not ready ({', '.join(f'{k}: {v}' for k, v in (d.get('envs') or {}).items())}), so tasks using "
+                        f"them are not sent there; build them with taskq site env {part[1]}")
             if sub == "worker" and key:
                 return f"The {key.upper()} worker on {site} failed and stopped; no one runs {key.upper()} tasks there, check the log and restart it"
             if sub == "worker":
@@ -190,7 +187,7 @@ def problem(pid, p):
                     return f"There is an unrecognized task in the {site} queue"
                 return f"{site} is running {key_name(key)}, but the hub queue has not assigned it there; it may be training twice"
         if kind == "relayadd":
-            what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive", env_build="build env").get(d.get("step"), "next step")
+            what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive").get(d.get("step"), "next step")
             return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next pass retries"
         if kind == "topup":
             return f"Submitting more jobs to {L(part[1])} failed; its queue will slowly drain"

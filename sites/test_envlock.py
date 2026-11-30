@@ -330,6 +330,9 @@ ok("--all: base envs first; base uses default and the variants written on machin
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))
    and ("bad", "default") in t
    and ("layer", "cu128") not in t, t)
+ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
+   L.next_step([("base", "cu128"), ("layer", "default")]) == "next: build it where it is used: taskq site env tl base layer"
+   and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "default")]))
 del M.MACHINES["tl"]
 
 # ---------- taskq check: old locks ----------

@@ -160,6 +160,79 @@ st = E.states("tsite", run=fake(f"ENV|base|||{h} {now - 60}|0\nENV|alt|||{uh} {n
 ok("states: building, building for a long time", st["base"] == "building" and st["alt"] == "building (may have stopped)")
 ok("unreachable → None", E.states("tsite", run=lambda *a, **k: (255, "", "")) is None)
 
+# ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import envs_cli  # noqa: E402
+import jobs  # noqa: E402
+
+
+def cli(*argv, states=None, build=None, add=None):
+    """envs_cli.main with states / build / refill.add replaced → (exit code, stdout + stderr)."""
+    save = E.states, E.build, refill.add
+    E.states = lambda name, run=None: dict(states) if states is not None else None
+    E.build = build or (lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")))
+    refill.add = add or (lambda *a: (_ for _ in ()).throw(AssertionError("started a job")))
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = envs_cli.main(list(argv))
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        E.states, E.build, refill.add = save
+    return rc, out.getvalue()
+
+
+adds = []
+rc, out = cli("env", "tsite", add=lambda *a: adds.append(a) or 41)
+ok("taskq site env <machine>: starts one hub job (step env_build, key the machine) that runs --wait, prints its id and how to follow it, returns",
+   rc == 0 and len(adds) == 1 and adds[0][:2] == (proto.ENV_BUILD, "tsite") and adds[0][3] == "tsite"
+   and adds[0][2].endswith("envs_cli.py env tsite --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite -n" in out, (adds, out))
+adds.clear()
+rc, out = cli("env", "tsite", "alt", "base", add=lambda *a: adds.append(a) or 42)
+ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env tsite alt base --wait"), adds)
+
+
+def busy(*a):
+    raise jobs.Busy("env_build:tsite is already running (job 41)")
+
+
+rc, out = cli("env", "tsite", add=busy)
+ok("a build of that machine is running: say so, exit non-zero, start nothing", rc == proto.EXIT["job_busy"] and "running already" in out, out)
+ok("--variant with more than one env, or an unknown env: refused before starting anything",
+   cli("env", "tsite", "alt", "base", "--variant", "x")[0] == 2 and cli("env", "tsite", "nosuch")[0] == proto.EXIT["gone"])
+built = []
+
+
+def fake_build(name, env, v=None, say=print, **kw):
+    built.append((env, v))
+    return (1, "check failed") if env in fail else (0, f"{env} built")
+
+
+fail = set()
+rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "not built", "alt": "spec changed"}, build=fake_build)
+ok("--wait, no env named: every spec env not ready, base env first, each with its variant", rc == 0 and built == [("base", "cu128"), ("alt", "default")], (built, out))
+built.clear()
+rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "check failed"}, build=fake_build)
+ok("--wait: envs already ok are left alone", rc == 0 and built == [("alt", "default")], built)
+built.clear()
+rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
+ok("--wait: nothing to build → exit 0, says so", rc == 0 and built == [] and "ready" in out, out)
+fail = {"base"}
+rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "no space", "alt": "not built"}, build=fake_build)
+ok("--wait: a failed build fails the run; an env on that base is not built", rc == 1 and built == [("base", "cu128")]
+   and "base env base is not ready" in out, (built, out))
+built.clear()
+fail = set()
+rc, out = cli("env", "tsite", "alt", "base", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
+ok("--wait with named envs: built even when ok, base env first", rc == 0 and built == [("base", "cu128"), ("alt", "default")], built)
+built.clear()
+rc, out = cli("env", "tsite", "--wait", states=None, build=fake_build)
+ok("--wait: machine not reachable → exit 1, nothing built", rc == 1 and built == [] and "cannot reach" in out, out)
+rc, out = cli("env", "tsite", "-n", states={"old": "not spec-built", "base": "ok"})
+ok("-n without an env: each env's state, nothing started", rc == 0 and "base\tok" in out, out)
+
 M.MACHINES.clear()
 M.MACHINES.update(SAVE_M)
 
@@ -275,19 +348,11 @@ ok("every spec entry is built, with its variant from the entry", E.wanted("lsite
 hc, ht = E.vhash("cbase", "default"), E.vhash("tiny", "default")
 now = 2_000_000_000
 W = {"cbase": "default", "tiny": "default"}
-rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1", log="a\nb\nbroken"), "tiny": dict(failed=f"{ht} {now - 60} nospace 900 100")}
+rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1"), "tiny": dict(failed=f"{ht} {now - 60} nospace 900 100")}
 st = E.classify(rows, W, now)
 ok("states: rc → check failed, nospace → no space", st == {"cbase": "check failed", "tiny": "no space"})
-ok("next: no rebuild after a failed check, no retry for lack of space before 6 hours", E.next_build(W, st, rows, now) is None)
-ok("next: a no-space build is retried after 6 hours", E.next_build(W, st, rows, now + 7 * 3600) == ("tiny", "default"))
-ok("next: nothing while one is building", E.next_build(W, {"cbase": "building", "tiny": "not built"}, {}, now) is None)
-ok("next: a stopped build is rebuilt", E.next_build(W, {"cbase": "building (may have stopped)", "tiny": "ok"}, {}, now) == ("cbase", "default"))
-pr = dict(E.problems("lsite", W, st, rows))
-ok("report: a failed check includes the last log lines, no space includes need and free", "broken" in pr["cbase"] and "0.0 GB" in pr["tiny"] and "no space" in pr["tiny"])
-os.rename(f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}", f"{LD}/moved")
-pr = E.problems("lsite", {"tiny": "default"}, {"tiny": "not built"}, {})
-ok("report: the wheelhouse is missing packages", len(pr) == 1 and "wheelhouse" in pr[0][1])
-os.rename(f"{LD}/moved", f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}")
+ok("not ready: every needed env whose state is not ok", E.not_ready("lsite", rows, now) == {"cbase": "check failed", "tiny": "no space"}
+   and E.not_ready("lsite", {"cbase": dict(ok=hc, active=True), "tiny": dict(ok=ht, active=True)}, now) == {})
 
 # build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; not reachable means no connection
 calls = []

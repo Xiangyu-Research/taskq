@@ -794,44 +794,17 @@ def log(lines, name):
     events.lines("relay", lines, site=name)
 
 
-def env_builds(s, name, rows, now, dry, stuck):
-    """Envs built from their spec (sites/envs.py): not built, spec changed, build stopped, or out of space past RETRY_S → start
-    one taskq site env as a hub job (one at a time per machine: skip while one runs);
-    broken builds, no space or missing wheelhouse packages alert site:<machine>:env:<env>. With envs off in [auto], only log to
-    the event log. rows, now: remote marker files and time (envs.read_rows or envs_st from the status script). → messages"""
-    on = cfg.auto("envs")
-    want = EV.wanted(name)
-    if not want:
-        return []
-    st = EV.classify(rows, want, now)
-    probs = EV.problems(name, want, st, rows)
-    if on:
-        for env, msg in probs:
-            stuck[alert_id("site", name, "env", env)] = alert(msg[:1500], machine=name, sub="env", key=env, state=st.get(env))
-    nb = EV.next_build(want, st, rows, now, skip={k for k, _ in probs if st.get(k) not in (proto.ENV_STATE["failed"], proto.ENV_STATE["nospace"])})
-    if nb is None:
-        return []
-    env, v = nb
-    hub, L = M.hub(), M.machine(name)["label"]
-    if any(j["name"].startswith(f"{proto.ENV_BUILD}:{name}:") and j["state"] == "running" for j in (s.get("jobs") or {}).get(hub) or []):
-        return []
-    what = f"env {env} on {L} ({v}, {st[env]})"
-    if dry:
-        return [f"would build {what}"]
-    if not on:
-        if C.changed(f"envs_{name}", f"{env} {v}"):
-            log([f"(switch off) would build {what}"], name)
-        return []
-    cmd = f"python3 {shlex.quote(cfg.local('sites', 'envs_cli.py'))} env {name} {shlex.quote(env)} --variant {shlex.quote(v)}"
-    try:
-        jid = refill.add(proto.ENV_BUILD, f"{name}:{env}", cmd, name, f"build of {what}")
-    except jobs.Busy:
-        return []
-    except Exception as e:  # noqa: BLE001
-        stuck[alert_id("relayadd", name, proto.ENV_BUILD, env)] = alert(f"env {env} on {L}: could not start the env build on {hub} ({RM.err_tail(str(e), 200)}); will retry next pass",
-                                                                         machine=name, step=proto.ENV_BUILD, key=env)
-        return []
-    return [f"started the build of {what} ({hub} job {jid})"]
+def env_problem(name, rs):
+    """The spec envs name needs that are not ready (sites/envs.py not_ready on the marker files the status read) → one problem
+    site:<machine>:env naming each with its state and the command that builds them (only recorded while every one is building);
+    {} when all are ready."""
+    bad = EV.not_ready(name, rs["envs_st"], rs["now"])
+    if not bad:
+        return {}
+    msg = (f"envs not ready on {RM.conf(name)['label']}: {', '.join(f'{k} ({v})' for k, v in bad.items())}; tasks using them are not "
+           f"sent there. Build them: taskq site env {name}")
+    return {alert_id("site", name, "env"): alert(msg, level="info" if set(bad.values()) == {proto.ENV_STATE["building"]} else None,
+                                                  machine=name, sub="env", envs=bad)}
 
 
 def run_all(s, dry=False, times=None):
@@ -993,7 +966,7 @@ def prepare(s, name, dry):
     st = ST.load_state()
     acts, stuck = plan(s, name, rs, st)
     if rs is not None and "envs_st" in rs:
-        notes += env_builds(s, name, rs["envs_st"], rs["now"], dry, stuck)
+        stuck.update(env_problem(name, rs))
     return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes)
 
 

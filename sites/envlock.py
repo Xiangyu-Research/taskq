@@ -538,6 +538,19 @@ def targets():
     return [(n, v) for n in sorted(names, key=lambda x: (d(x), x)) for v in sorted(vs[n], key=lambda x: (x != "default", x))]
 
 
+def next_step(done):
+    """One line naming the next step after locking done ([(env, variant)]): build them on the machines that use them."""
+    use = {}
+    for m in M.MACHINES:
+        want = EV.wanted(m)
+        ns = [n for n, v in done if want.get(n) == v]
+        if ns:
+            use[m] = ns
+    if not use:
+        return f"next: no machine uses {', '.join(f'{n} ({v})' for n, v in done)}, nothing to build"
+    return "next: build it where it is used: " + "; ".join(f"taskq site env {m} {' '.join(ns)}" for m, ns in use.items())
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq env", description="env locks: spec → <name>.<variant>.lock.json, files fetched to the wheelhouse")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -557,7 +570,7 @@ def main(argv):
     except (LockError, EV.EnvError) as e:
         print(f"taskq env lock: {e}", file=sys.stderr)
         return 2
-    bad = 0
+    bad, done = 0, []
     for n, v in todo:
         try:
             p, d = lk.lock(n, v)
@@ -565,8 +578,11 @@ def main(argv):
             print(f"FAILED\t{n}.{v}\t{e}", file=sys.stderr)
             bad += 1
             continue
+        done.append((n, v))
         mb = sum(e.get("size") or 0 for e in d["conda"] + d["pip"]) / 1e6
         print(f"{os.path.relpath(p, cfg.REPO)}\tconda {len(d['conda'])}\tpip {len(d['pip'])}\t{mb:.0f} MB")
+    if done:
+        print(next_step(done))
     return 1 if bad else 0
 
 

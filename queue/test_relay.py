@@ -54,7 +54,6 @@ os.environ.update(RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1
 import cfg  # noqa: E402
 
 cfg.use_config()
-AUTO = cfg.settings()["auto"]
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
@@ -1605,65 +1604,41 @@ def test_env_remote():
     ok("ensure_blobs: puts store files into remote blobs, transfers nothing already present, returns remote paths")
 
 
-def test_env_auto():
-    """Auto-build envs from their spec: an unbuilt one starts a hub job (base env first, one at a time per machine); do not
-    start another while one runs on the hub or is being built remotely; with the switch off, only log; no space or a broken build
-    alerts site:<machine>:env:<env>; a down master connection is not contacted."""
+def test_env_problem():
+    """A pass builds no env: the spec envs an executor needs that are not ready are one problem site:<machine>:env, each with
+    its state in words and the command that builds them (only recorded while all are building); no hub job is started; a down
+    master connection is not contacted."""
     EV = relay.EV
-    adds, logs = [], []
     hub = M.hub()
     now = 2_000_000_000
-    s = {"jobs": {hub: []}}
-    with patched(relay.refill, add=lambda step, k, cmd, to, label: adds.append((step, k, cmd, to, label)) or 77), \
-            patched(relay, log=lambda lines, name: logs.extend(lines)), mpatch(NAME, envs={"base": ("spec", "cu128"), "alt": "spec"}), \
-            pdict(AUTO, envs=True):
-        st = {}
-        msgs = relay.env_builds(s, NAME, {}, now, False, st)
-        assert len(adds) == 1 and not st, (adds, st)
-        step, k, cmd, to, label = adds[0]
-        assert step == proto.ENV_BUILD and k == f"{NAME}:base" and to == NAME and "base" in label, adds
-        assert f"envs_cli.py env {NAME} base --variant cu128" in cmd, cmd
-        assert msgs and "base" in msgs[0] and f"{hub} job 77" in msgs[0], msgs
-        ok("not built: start taskq site env as a hub job (base env first, variants per entry), one at a time")
-        adds.clear()
-        relay.env_builds({"jobs": {hub: [dict(name=f"{proto.ENV_BUILD}:{NAME}:base", state="running")]}}, NAME, {}, now, False, {})
+    with patched(relay.refill, add=lambda *a: (_ for _ in ()).throw(AssertionError(f"a pass started a hub job {a}"))), \
+            mpatch(NAME, envs={"base": ("spec", "cu128"), "alt": "spec"}):
         hb = EV.vhash("base", "cu128")
-        relay.env_builds(s, NAME, {"base": dict(building=f"{hb} {now - 60}")}, now, False, {})
-        assert adds == [], adds
-
-        def busy(*a):
-            raise relay.jobs.Busy("running")
-        with patched(relay.refill, add=busy):
-            st = {}
-            assert relay.env_builds(s, NAME, {}, now, False, st) == [] and not st, st
-        ok("a build of that machine running on the hub, or remote .building is fresh: do not start another; one started meanwhile: nothing to report")
-        relay.env_builds(s, NAME, {"base": dict(ok=hb, active=True)}, now, False, {})
-        assert len(adds) == 1 and adds[0][1] == f"{NAME}:alt" and "--variant default" in adds[0][2], adds
-        adds.clear()
-        ok("build the venv on top of the base env only after the base env is ready")
-        st = {}
-        relay.env_builds(s, NAME, {"base": dict(failed=f"{hb} {now - 60} nospace 5000000000 1000000000")}, now, False, st)
-        a = st.get(f"site:{NAME}:env:base")
-        assert adds == [] and a and a["data"]["state"] == "no space" and "5.0 GB" in a["msg"], st
-        st = {}
-        relay.env_builds(s, NAME, {"base": dict(failed=f"{hb} {now - 60} rc 1", log="...\npip broke\n")}, now, False, st)
-        assert adds == [] and "pip broke" in st[f"site:{NAME}:env:base"]["msg"], st
-        ok("no space or broken build: do not start again, alert site:<machine>:env:<env> (with required/free space and the last log lines)")
-        AUTO["envs"] = False
-        st = {}
-        relay.env_builds(s, NAME, {}, now, False, st)
-        relay.env_builds(s, NAME, {}, now, False, st)
-        assert adds == [] and not st and len([x for x in logs if "(switch off)" in x]) == 1, logs
-        assert relay.env_builds(s, NAME, {}, now, True, {}) and adds == []
-        ok("envs off in [auto]: no builds, no alerts, log once to the event log; dry only says what would be built")
-        AUTO["envs"] = True
-        M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "jobs": {hub: []}}
-        with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
-                     write_status=lambda *a: None, plan=lambda *a: ([], {})), patched(ST, gc=lambda *a, **kw: None):
-            relay.prepare(ts, NAME, False)
-        assert [x[1] for x in adds] == [f"{NAME}:base"], adds
-        adds.clear()
+
+        def pass_(envs_st, dry=False):
+            with patched(relay, remote_status=lambda n: dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
+                         write_status=lambda *a: None, plan=lambda *a: ([], {})), patched(ST, gc=lambda *a, **kw: None):
+                return relay.prepare(ts, NAME, dry)
+        pid = proto.alert_id("site", NAME, "env")
+        c = pass_({})
+        p = c["stuck"].get(pid)
+        assert list(c["stuck"]) == [pid] and p["data"]["envs"] == {"base": "not built", "alt": "not built"}, c["stuck"]
+        assert "base (not built), alt (not built)" in p["msg"] and p["msg"].endswith(f"taskq site env {NAME}") and "level" not in p, p
+        import plain
+        assert f"taskq site env {NAME}" in plain.problem(pid, p) and "base: not built" in plain.problem(pid, p), plain.problem(pid, p)
+        assert pass_({}, dry=True)["stuck"] == c["stuck"]
+        ok("not built: one problem site:<machine>:env listing each env (base first) with its state and the command; no hub job; a dry pass says the same")
+        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(failed=f"{EV.vhash('alt', 'default')} {now - 60} rc 1")})
+        assert c["stuck"][pid]["data"]["envs"] == {"alt": "check failed"}, c["stuck"]
+        c = pass_({"base": dict(failed=f"{hb} {now - 60} nospace 5000000000 1000000000"), "alt": dict(ok="0" * 64, active=True)})
+        assert c["stuck"][pid]["data"]["envs"] == {"base": "no space", "alt": "spec changed"}, c["stuck"]
+        c = pass_({"base": dict(building=f"{hb} {now - 60}"), "alt": dict(building=f"x {now - 60}")})
+        assert c["stuck"][pid]["level"] == "info" and "building" in c["stuck"][pid]["msg"], c["stuck"]
+        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(ok=EV.vhash("alt", "default"), active=True)})
+        assert c["stuck"] == {}, c["stuck"]
+        ok("check failed, no space, spec changed are listed; only building: recorded, not pushed (level info); all ready: no problem")
+        M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         calls = []
         with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), \
@@ -1672,16 +1647,15 @@ def test_env_auto():
             relay.prepare(ts, store, False)
             relay.prepare(ts, NAME, False) if NAME != store else None
             assert calls and not any(calls), calls
-        adds.clear()
         ok("a pass never sweeps the store's blobs for orphans (prepare's cleanup skips it; taskq internal sweep does it)")
         open(os.path.join(T, "master_down"), "w").close()
         try:
             c = relay.prepare(ts, NAME, False)
-            assert c["rs"] is None and adds == []
+            assert c["rs"] is None and pid not in c["stuck"]
             assert EV.read_rows(NAME, ["base"]) is None
         finally:
             os.remove(os.path.join(T, "master_down"))
-        ok("each pass also builds envs while reading status (even without tasks using them); with the ssh master down: unreadable, no build, no new connection")
+        ok("with the ssh master down: unreadable, no env problem from it, no new connection")
 
 
 def test_run_lines():
@@ -2180,7 +2154,7 @@ if __name__ == "__main__":
     test_outputs_used()
     test_status_blob_disk()
     test_env_remote()
-    test_env_auto()
+    test_env_problem()
     test_view_lock()
     test_view_no_overwrite()
     test_export_plugin_error()

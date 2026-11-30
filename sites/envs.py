@@ -28,7 +28,6 @@ DEACT = 'if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; 
 BUILD_MIN = proto.ENV_BUILD_MIN  # time limit for one build over there (minutes): on Slurm the job's limit (short jobs schedule sooner; a build takes a few minutes), elsewhere a timeout
 BUILD_TIMEOUT = proto.ENV_BUILD_TIMEOUT  # how long the hub waits for one build at most
 STALE_S = proto.ENV_STALE  # .building untouched this long counts as stopped
-RETRY_S = proto.ENV_RETRY  # a build skipped for lack of space is retried after this long
 SPACE_X = 2.5       # a built env is about this many times the lock's package bytes
 NAME_RE = re.compile(r"[A-Za-z0-9._+!-]+")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
@@ -378,7 +377,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
             return go()
     except RM.NoSlot as e:
         mark(name, env, h, "clear", run_op=run_op)
-        return proto.EXIT["stage_later"], f"{e}; not building this time, will retry on the next pass"
+        return proto.EXIT["stage_later"], f"{e}; not building this time, run taskq site env {name} {env} again later"
     except (RT.RelayError, RuntimeError, OSError) as e:
         mark(name, env, h, "clear", run_op=run_op)
         raise EnvError(f"packages were not put on {name}: {e}") from None
@@ -388,29 +387,21 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
 STATUS_SH = rf'''for n in "$@"; do
   ok=$(head -n1 "$SD/$n{MK['ok']}" 2>/dev/null | tr -d '|' || true); fl=$(head -n1 "$SD/$n{MK['failed']}" 2>/dev/null | tr -d '|' || true)
   bd=$(head -n1 "$SD/$n{MK['building']}" 2>/dev/null | tr -d '|' || true); ln=0; [[ -e $ROOT/$n/.activate ]] && ln=1
-  lg=; [[ -n $fl ]] && lg=$(tail -c 2000 "$SD/$n{MK['log']}" 2>/dev/null | base64 -w0 || true)
-  echo "ENV|$n|$ok|$fl|$bd|$ln|$lg"
+  echo "ENV|$n|$ok|$fl|$bd|$ln"
 done
 echo "NOW|$(date +%s)"
 '''
 
 
 def rows_of(txt):
-    """STATUS_SH's output → ({env: dict(ok, failed, building, active, log)}, the time over there)."""
-    import base64
+    """STATUS_SH's output → ({env: dict(ok, failed, building, active)}, the time over there)."""
     now, rows = time.time(), {}
     for ln in txt.splitlines():
         p = ln.split("|")
         if p[0] == "NOW" and len(p) > 1 and p[1].isdigit():
             now = int(p[1])
-        elif p[0] == "ENV" and len(p) in (6, 7):
-            lg = ""
-            if len(p) == 7 and p[6]:
-                try:
-                    lg = base64.b64decode(p[6]).decode(errors="replace")
-                except ValueError:
-                    pass
-            rows[p[1]] = dict(ok=p[2], failed=p[3], building=p[4], active=p[5] == "1", log=lg)
+        elif p[0] == "ENV" and len(p) == 6:
+            rows[p[1]] = dict(ok=p[2], failed=p[3], building=p[4], active=p[5] == "1")
     return rows, now
 
 
@@ -451,11 +442,13 @@ def read_rows(name, envs_, run=None):
 
 
 def states(name, run=None):
-    """→ {env: state}, read only. conda / venv entries: not spec-built. Unreachable → None."""
+    """→ {env: state}, read only: the spec envs this machine needs (wanted, base envs first, then spec entries without a spec);
+    conda / venv entries: not spec-built. Unreachable → None."""
     m = M.machine(name)
     envs = m.get("envs") or {}
     out = {k: ES["not_spec"] for k, e in envs.items() if not M.is_spec(e)}
-    want = {k: M.spec_variant(name, k) for k, e in envs.items() if M.is_spec(e)}
+    want = wanted(name)
+    want.update({k: M.spec_variant(name, k) for k, e in envs.items() if M.is_spec(e) and k not in want})
     if not want:
         return out
     got = read_rows(name, list(want), run)
@@ -465,9 +458,17 @@ def states(name, run=None):
     return out
 
 
-# ---------------- automatic builds (each pass calls this through relay.py) ----------------
+def base_of(name, env, v):
+    """The env that env builds on here when that base is built from its spec on this machine (own_base); else None."""
+    try:
+        b = load(env).get("base")
+        return b if b and own_base(name, env, v) else None
+    except Exception:  # noqa: BLE001  a bad spec or lock: the build reports it
+        return None
+
+
 def wanted(name):
-    """{env: variant} to build on this machine (base envs first): the entries' "spec" envs; a base also counts when it has a
+    """{env: variant} this machine needs built (base envs first): the entries' "spec" envs; a base also counts when it has a
     spec. Envs without a spec do not."""
     out = {}
     todo = [(k, M.spec_variant(name, k)) for k, e in (M.machine(name).get("envs") or {}).items() if M.is_spec(e)]
@@ -475,62 +476,26 @@ def wanted(name):
     def add(k, v, depth=0):
         if k in out or depth > 5 or M.spec_hash(k) is None:
             return
-        try:
-            b = load(k).get("base")
-            if b and own_base(name, k, v):
-                add(b, variant_of(name, b), depth + 1)
-        except Exception:  # noqa: BLE001  a bad spec or lock: problems reports it
-            pass
+        b = base_of(name, k, v)
+        if b:
+            add(b, variant_of(name, b), depth + 1)
         out[k] = v
     for k, v in todo:
         add(k, v)
     return out
 
 
-def next_build(want, st, rows, now, skip=()):
-    """→ the next (env, variant) to build; none → None. One build per machine at a time: none while one is building;
-    wait until the base env is ok; a failed check is not rebuilt automatically (only a spec change, hence a new hash,
-    does that); a build skipped for lack of space is retried after RETRY_S; skip (cannot build, e.g. wheelhouse missing
-    packages) is not built."""
-    if any(s == ES["building"] for s in st.values()):
-        return None
-    for k, v in want.items():
-        s = st.get(k)
-        if s in (ES["ok"], ES["failed"]) or k in skip:
-            continue
-        if s == ES["nospace"]:
-            fl = ((rows.get(k) or {}).get("failed") or "").split()
-            if len(fl) > 1 and fl[1].isdigit() and now - int(fl[1]) < RETRY_S:
-                continue
-        try:
-            b = load(k).get("base")
-        except Exception:  # noqa: BLE001
-            continue
-        if b in want and st.get(b) != ES["ok"]:
-            continue
-        return k, v
-    return None
+def not_ready(name, rows, now):
+    """{env: state} of the envs this machine needs (wanted) that are not ok; rows, now: the marker files read there (the
+    status read's envs_st, or read_rows)."""
+    return {k: s for k, s in classify(rows, wanted(name), now).items() if s != ES["ok"]}
 
 
-def problems(name, want, st, rows):
-    """→ [(env, explanation)]: check failed (with the last lines of the log), no space, wheelhouse missing packages,
-    bad lock file."""
-    out = []
-    for k, v in want.items():
-        r = rows.get(k) or {}
-        if st.get(k) == ES["failed"]:
-            tail = "\n".join((r.get("log") or "").strip().splitlines()[-8:])
-            out.append((k, f"building env {k} ({v}) on {name} failed: {(r.get('failed') or '').strip()}" + (f"\n{tail}" if tail else "")))
-        elif st.get(k) == ES["nospace"]:
-            fl = (r.get("failed") or "").split()
-            gb = lambda x: f"{int(x) / 1e9:.1f} GB" if x.isdigit() else x  # noqa: E731
-            out.append((k, f"{name} has no space, did not build env {k} ({v})" + (f": needs {gb(fl[3])}, {gb(fl[4])} free" if len(fl) > 4 else "")))
-        if st.get(k) != ES["ok"]:
-            try:
-                load(k)
-                lk = load_lock(k, v)
-                if lk:
-                    lock_files(lk)
-            except Exception as e:  # noqa: BLE001
-                out.append((k, f"cannot build env {k} ({v}) on {name}: {e}"))
-    return out
+def todo(name, st, envs=None):
+    """→ [(env, variant)] one taskq site env builds, in order: the named envs (in wanted's order, base envs first), or with
+    none named every env this machine needs whose state (st: states) is not ok."""
+    want = wanted(name)
+    if not envs:
+        return [(k, v) for k, v in want.items() if st.get(k) != ES["ok"]]
+    order = list(want)
+    return [(k, want.get(k) or variant_of(name, k)) for k in sorted(dict.fromkeys(envs), key=lambda k: order.index(k) if k in order else len(order))]

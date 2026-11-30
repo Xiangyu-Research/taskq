@@ -173,8 +173,8 @@ ok("setting: paths are relative to the project dir, given relative to the repo r
    setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'))", TASKQ_REPO=os.path.join(T, "rr"))
    == repr(("proj/exps/*.py", ["proj/bin", "/abs/x"])))
 ca = project("c_auto", "[auto]\nrevive = false\n")
-ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, False]"
-   and setting_in(c1, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, True]")
+ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'revive')]") == "[True, False]"
+   and setting_in(c1, "[cfg.auto(k) for k in ('advance', 'revive')]") == "[True, True]")
 ok("settings: TASKQ_PROJECT changed after import -> that project's settings (read per project dir)",
    setting_in(fixture.FIX, "(cfg.setting('name'), __import__('os').environ.update(TASKQ_PROJECT=%r), cfg.setting('name'))[::2]" % c1)
    == repr(("Demo", schema.PROJECT_FIELDS["name"][1])))

@@ -76,7 +76,7 @@ and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`,
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, and the `[auto]` table. Every command reads it again, so a pushed change applies from the next pass.
 
-- `[auto]`: `advance` (queue the next step after training), `envs` (build envs automatically), `revive` (start a machine's agent again when it stops calling the hub). Each is on unless set to `false`;
+- `[auto]`: `advance` (queue the next step after training), `revive` (start a machine's agent again when it stops calling the hub). Each is on unless set to `false`;
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
 
@@ -175,8 +175,8 @@ Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each pro
 own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
-job is reported by its owner (a transfer, fetch, archive or env build by that step, a resident worker by the pass that would restart
-it), naming `taskq jobs log <id> [<machine>]`. Notices
+job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming
+`taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. Notices
 (`taskq notice set`) are listed, not pushed, unless set with `--push` (the problem's data `push` overrides its kind's rule). A slow pass (`health:slow`, longer than `PASS_SLOW`) names its three slowest parts (the
 `pass_steps` meta row holds each part's seconds).
 
@@ -758,16 +758,21 @@ Each machine's `envs` in the machine table says how to activate an env name: `('
 #### Building envs
 
 The description is `<config>/specs/<env>.yml` (`python`, `channels`, `conda`, `base`, `torch: {variant: {index_url, packages}}`, `pip`,
-`pip_no_deps`), and the check is the same-named `.check.py`. With `AUTO["envs"]` on, each pass looks at each machine's needed envs (those
-written as `'spec'` in the machine table's `envs`, their base envs, plus those listed in `AUTO["envs"][machine]`): missing, description
-changed, or build interrupted means start `taskq site env <machine> <env>` as a hub job (one at a time per machine); it
-generates a bash snippet and runs it on that machine's CPU (Slurm uses `env_job`'s srun). A new version is built in `<name>-<hash>/` and
-only after a passing check does the `<name>` symlink switch and `.ok` get written; running tasks are unaffected. Broken builds and lack of
-space report `site:<machine>:env:<env>`. Executors whose env is not ready are not chosen when assigning tasks.
+`pip_no_deps`), and the check is the same-named `.check.py`. A machine needs the envs written as `'spec'` in its `envs` and their base
+envs (`envs.wanted`). Builds run only on demand: `taskq site env <machine> [<env>...]` starts one hub job (`env_build:<machine>`, one per
+machine at a time) that builds the named envs, or with none named every needed env that is not ready, base envs first (an env whose base
+is not ok is skipped), and returns; `--wait` builds in the foreground (what the job runs). With a lock, each build first checks the free
+space under `env_root` against what the lock needs (not enough writes `.failed` with `nospace`), then generates a bash snippet and runs it on
+that machine's CPU (Slurm uses `env_job`'s srun). A new version is built in `<name>-<hash>/` and only after a passing check does the
+`<name>` symlink switch and `.ok` get written; running tasks are unaffected. A failed build fails the job (`taskq jobs log <id>` says why)
+and is not retried. Executors whose env is not ready are not chosen when assigning tasks, and each pass reads the marker files with the
+executor's status and reports one problem `site:<machine>:env` listing every needed env that is not ok with its state (not built, spec
+changed, check failed, no space, building) and the command `taskq site env <machine>` (recorded, not pushed, while every one of them is building).
+`taskq env lock` names that command for each machine using the env it locked.
 
 The hash (`mtab.spec_hash`, what `.ok` records) is the description plus the lock of the variant used there. Without a lock nothing pins the
-rest, so the variant counts too (unless `default`), and a venv takes in its base's hashes: when the base is rebuilt the venv is rebuilt on
-it. A lock pins its base's lock, so a venv with a current lock keeps its hash; a stale lock (`mtab.lock_stale`: the description changed
+rest, so the variant counts too (unless `default`), and a venv takes in its base's hashes: when the base is rebuilt the venv shows as changed
+until it is rebuilt on it. A lock pins its base's lock, so a venv with a current lock keeps its hash; a stale lock (`mtab.lock_stale`: the description changed
 after locking, or the base was locked again) changes the hash and is not built from (lock it again), so an env never shows ready while
 built from an old description or on an old base.
 

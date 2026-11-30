@@ -296,7 +296,8 @@ TREE = {
                       py("relay", "status", prog="taskq site"), own_help=True),
         "bundle": Cmd("build, push and switch current", py("relay", "bundle", prog="taskq site"), own_help=True),
         "resend": Cmd("re-resolve sent tasks with current recipes and replace their specs there", py("relay", "resend", prog="taskq site"), own_help=True),
-        "env": Cmd("build an env on that machine and run its check (<machine> <env>; -n: the commands only; <machine> -n: each env's state)",
+        "env": Cmd("build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, "
+                   "base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state)",
                    py("envs_cli", "env", prog="taskq site"), own_help=True),
         "agent": Cmd("resident agent on that machine: install | start | status (sync/agent_box.py)", py("agent_box", prog="taskq site agent"),
                      own_help=True),

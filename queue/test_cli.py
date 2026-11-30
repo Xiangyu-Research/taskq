@@ -295,7 +295,7 @@ class Errors(unittest.TestCase):
         self.check(("site", "env", "NOPE", "base"), GONE, "taskq site env", "NOPE")
         self.check(("site", "env", "site-res", "nosuch"), GONE, "site-res", "nosuch")
         self.check(("site", "env", "NOPE", "-n"), GONE, "taskq site env", "NOPE")
-        self.check(("site", "env", "site-res"), 2, "-n to list each env's state")
+        self.check(("site", "env", "site-res", "base", "alt", "--variant", "x"), 2, "--variant needs exactly one env")
         r = self.check(("site", "setup", "NOPE"), GONE, "taskq site setup", "NOPE")
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
