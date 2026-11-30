@@ -77,9 +77,8 @@ else OB="python3 $CORE/bin/taskq --project $H boot$GL"; fi
 BL=$($C boot-log)
 mkdir -p "$(dirname "$BL")"
 clock+=("@reboot"$'\t'"$OB >> $BL 2>&1")
-entry=$($C get entry) mine=$($C cron "$me") old_entry=
+entry=$($C get entry) mine=$($C cron "$me")
 if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone only scripts change, so only committed code runs
-    old_entry="$H/$entry"
     [[ -d $H/.git ]] || git clone -q --recurse-submodules "$($C get origin)" "$H"
     while IFS=$'\t' read -r when sub; do
         [[ -n $when ]] && clock+=("$when"$'\t'"bash $H/$entry $sub")
@@ -87,14 +86,13 @@ if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone on
 fi
 printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t", 1) for l in sys.stdin if l.strip()]))' \
     | python3 "$CORE/sync/agent.py" clock "$me"
-# crontab: drop the lines earlier versions wrote (boot steps, the hub entry); keep the agent's own line, refreshed when installed.
+# crontab: the agent's own line, refreshed when installed.
 # The hub without an agent in the table runs its clock under taskq hub run: its agent's line goes and a running agent stops
 AG=${TASKQ_AGENT_HOME:-$HOME}/.local/share/taskq/agent.py hubrun=
 [[ -z $($M get . agent) && " $($M names hub) " == *" $me "* ]] && hubrun=1
 if command -v crontab > /dev/null; then
     cur=$(crontab -l 2> /dev/null || true)
-    new=$(printf '%s\n' "$cur" | grep -vE "on_boot\.sh|taskq.* boot" | { if [[ -n $old_entry ]]; then grep -vF "$old_entry"; else cat; fi; } \
-        | { if [[ -n $hubrun ]]; then grep -v -- "# taskq-agent $me\$"; else cat; fi; } || true)
+    new=$(printf '%s\n' "$cur" | { if [[ -n $hubrun ]]; then grep -v -- "# taskq-agent $me\$"; else cat; fi; } || true)
     [[ $new == "$cur" ]] || printf '%s\n' "$new" | crontab -
     if [[ -z $hubrun && -f $AG ]]; then
         python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)" "$AG"

@@ -436,12 +436,8 @@ def handler(reg, key, box=None, web=None):
 
 def serve_main(bind, d):
     """Shared file server (tunnel.py _serve); exits if bind already has one."""
-    try:
-        import agent_box
-        box = agent_box.Box(d)
-    except ImportError as e:  # an old bundle without the agent files: files only
-        log(f"no agent routes ({e})")
-        agent_box = box = None
+    import agent_box
+    box = agent_box.Box(d)
     try:
         import web
         gate = web.Gateway(d, log=log)
@@ -470,11 +466,10 @@ def serve_main(bind, d):
         n = reg.prune()
         if n is None:
             break
-        if box:
-            box.prune()
+        box.prune()
         if gate:
             gate.tick()
-        if n or (gate and gate.wanted()) or (box and agent_box.resident(d)):  # the web side, like an agent, may be called at any time
+        if n or (gate and gate.wanted()) or agent_box.resident(d):  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break

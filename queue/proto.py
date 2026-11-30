@@ -28,15 +28,12 @@ ROOT = dict(
     tmp="tmp",                   # temp files for half-transferred files
     envs="envs",                 # envs installed on the executor (conda, venv)
     overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}}; consumers/drain.py reads it
-    machine="machine",           # this root's machine name, one line (relay.py deploy and self migrate write it): processes started without TASKQ_MACHINE read it (worker_start.sh)
+    machine="machine",           # this root's machine name, one line (relay.py deploy and self migrate write it); cfg.bundle_root takes it as the mark of a root
     format="state/format",       # this root's on-disk format stamp (FORMAT_FILE under state/, what cfg.state(FORMAT_FILE) gives there)
 )
 # where the scheduler core sits inside a bundle (relative to the bundle root): queued Slurm jobs and worker commands find the launcher there
 BUNDLE_CORE = "scripts/taskq"
 BUNDLE_DOCS = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".ipynb", ".html", ".tex", ".bib", ".docx", ".pptx", ".xlsx")  # left out of the bundle by design: taskq check does not look for code naming them
-# launcher path in bundles from before the core moved to BUNDLE_CORE: workers started from such a bundle switch to this path under
-# code/current; every bundle has a generated forwarder there (relay_bundle.contents) until no such worker runs
-OLD_LAUNCHER = "scripts/queue/worker_start.sh"
 IO_GROUP = "taskq"  # the core's own group on pueue machines, the hub and the store (transfers, fetches, archives, unbounded concurrency), sites/mtab.groups creates it
 WORKER_LABEL = "worker:"  # label prefix for worker tasks on pueue executors: worker:<id> (sites/pueue.py)
 MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/logs/workers")  # created when relay.py first makes the root
@@ -96,11 +93,8 @@ INCOMPLETE = ".incomplete"     # a dir half created (tunnel_push.sh, relay makin
 MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
 RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
 STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
-GPU_PAD_BASE = "/tmp/gpu_pad_"  # handshake of GPU pads started by bundles from before GPU_PAD_DIR: /tmp/gpu_pad_<job>{.mib,.ready,.start}
 GPU_PAD_FILES = (".mib", ".ready", ".start")
-# GPU pad and worker handshake in this account's private dir (0700): <GPU_PAD_DIR><uid>/<job>{.mib,.ready,.start} (gpu_pad_base).
-# Workers and taskq pad room still find a pad started by an older bundle at GPU_PAD_BASE<job> (regular files of this account
-# only, no link followed) while a Slurm job started before GPU_PAD_DIR runs
+# GPU pad and worker handshake in this account's private dir (0700): <GPU_PAD_DIR><uid>/<job>{.mib,.ready,.start} (gpu_pad_base)
 GPU_PAD_DIR = "/tmp/taskq_gpu_pad_"
 
 
@@ -1082,11 +1076,10 @@ LOGIN_FIELDS = ("url", "device", "secret", "t")
 
 # ---------------- for bash ----------------
 def sh_vars():
-    out = {"TQ_SAFE": SAFE, "TQ_STAGE_DIR_PREFIX": STAGE_DIR_PREFIX, "TQ_GPU_PAD_BASE": GPU_PAD_BASE, "TQ_TASK_LOGS": TASK_LOGS,
+    out = {"TQ_SAFE": SAFE, "TQ_STAGE_DIR_PREFIX": STAGE_DIR_PREFIX, "TQ_TASK_LOGS": TASK_LOGS,
            "TQ_WORKER_LOGS": WORKER_LOGS, "TQ_STALL_LINE": STALL_LINE, "TQ_DONE_LINE": DONE_LINE, "TQ_JSON_MARK": JSON_MARK,
            "TQ_INCOMPLETE": INCOMPLETE, "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
            "TQ_GPU_LOG_FILE": GPU_LOG_FILE, "TQ_GPU_LOG_PID": GPU_LOG_PID, "TQ_PROGRESS_FILE": PROGRESS_FILE,
-           "TQ_BUNDLE_CORE": BUNDLE_CORE,
            "TQ_LOG_HEAD_FMT": LOG_HEAD_FMT, "TQ_LOG_ENDED_FMT": LOG_ENDED_FMT, "TQ_LOG_NOT_STARTED_FMT": LOG_NOT_STARTED_FMT,
            "TQ_LOG_GPU_BUSY_FMT": LOG_GPU_BUSY_FMT, "TQ_LOG_UNREADABLE": LOG_UNREADABLE}
     out.update({f"TQ_GPU_PAD_{x[1:].upper()}": x for x in GPU_PAD_FILES})  # TQ_GPU_PAD_MIB, _READY, _START

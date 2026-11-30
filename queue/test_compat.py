@@ -39,7 +39,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
-OLD = "258547b"  # the core before the review series that added this test
+OLD = "bc2dbda"  # the format 3 cutover (11-28): self migrate --apply moved every executor to a bundle at least this new
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
 VERSION = 1

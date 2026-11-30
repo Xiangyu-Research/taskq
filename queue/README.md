@@ -810,7 +810,7 @@ the job: hold floor while nothing trains; grow to target once training memory is
 grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`), and its memory is subtracted when computing free GPU memory.
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
-account, never through a link; a pad started by an older bundle is still found at `proto.GPU_PAD_BASE`.
+account, never through a link.
 Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq switch set gpu_pad <machine> off` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
 env vars.
 

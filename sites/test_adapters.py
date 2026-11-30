@@ -127,10 +127,9 @@ def setup():
     os.makedirs(os.path.dirname(ag))
     with open(ag, "w") as f:
         f.write("import sys\nsys.exit(0)\n")
-    old_cron = (f"MAILTO=x\n@reboot python3 /x/bin/taskq --project {home}/auto/demo boot >> /x/on_boot.log 2>&1\n"
-                f"5,35 * * * * bash {home}/auto/demo/bin/loop.sh health\n0 3 * * * /usr/bin/backup.sh\n"
+    old_cron = ("MAILTO=x\n0 3 * * * /usr/bin/backup.sh\n"
                 "@reboot /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n"
-                "*/10 * * * * /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n")  # earlier versions' lines + someone else's
+                "*/10 * * * * /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n")  # the agent's lines + someone else's
 
     r, log, cron = run("hub", crontab=old_cron)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -141,8 +140,7 @@ def setup():
                                                                             for t, sub in cfg.outputs("cron")], c
     assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
     ok("site setup (hub without an agent, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] "
-       "go into its clock (run by taskq hub run); crontab loses the lines earlier versions wrote (boot, the hub entry) and the agent's "
-       "lines, keeps others")
+       "go into its clock (run by taskq hub run); crontab loses the agent's lines, keeps others")
 
     r, _, cron = run("site-pueue", crontab="MAILTO=x\n")
     lines = cron.splitlines()

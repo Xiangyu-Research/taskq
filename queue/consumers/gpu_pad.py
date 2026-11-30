@@ -16,27 +16,21 @@ def active(w):
 
 
 def setup(w):
-    w.pad_bases = bases(w.W)
-    w.pad_now = lambda: pad_now(find(w.pad_bases))
+    w.pad_base = pad_base(w.W)
+    w.pad_now = lambda: pad_now(w.pad_base)
 
 
 def before_start(w):
-    make_room(find(w.pad_bases), w.say)
+    make_room(w.pad_base, w.say)
 
 
-def bases(job=None):
-    """Where this job's pad handshake can be: TASKQ_GPU_PAD_BASE; else this account's private dir (proto.gpu_pad_base), then where
-    a pad started by an older bundle keeps it (proto.GPU_PAD_BASE<job>). No job → []."""
+def pad_base(job=None):
+    """This job's pad handshake prefix: TASKQ_GPU_PAD_BASE, else in this account's private dir (proto.gpu_pad_base); no job → None."""
     b = os.environ.get("TASKQ_GPU_PAD_BASE")
     if b:
-        return [b]
+        return b
     job = job or os.environ.get("SLURM_JOB_ID")
-    return [proto.gpu_pad_base(job, os.getuid()), proto.GPU_PAD_BASE + job] if job else []
-
-
-def find(bs):
-    """The base whose pad publishes its share (<base>.mib, a regular file of this account) → that base; none → the first (None when no bases)."""
-    return next((b for b in bs if _own(b + MIB)), bs[0] if bs else None)
+    return proto.gpu_pad_base(job, os.getuid()) if job else None
 
 
 def _own(p):
@@ -107,7 +101,7 @@ def main(argv):
     ap = argparse.ArgumentParser(description="let this job's GPU pad drop to floor and wait until it is ready")
     ap.add_argument("--wait", type=float, default=30, help="seconds to wait at most (default 30)")
     a = ap.parse_args(argv)
-    base = find(bases())
+    base = pad_base()
     st = _own(base + MIB) if base else None
     if st is None or time.time() - st.st_mtime > 60:
         return 0

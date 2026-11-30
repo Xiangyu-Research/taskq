@@ -1312,18 +1312,6 @@ def age_claim(key):
     age_logs(key)
 
 
-# The frozen launcher: the sbatch body queue/relay_bundle.py gen_sbatch generated at 85146e9 (no TASKQ_ROOT/TASKQ_MACHINE;
-# root and machine come from the launcher once that change is made). Kept as text because queued jobs on the cluster run it.
-OLD_LAUNCHER = '''#!/bin/bash
-#SBATCH --nodes=1
-#SBATCH --gres=gpu:1
-R={root}
-REPO=$(readlink -f "$R/code/current")
-export TASKQ_DIR=$R/queue TASKQ_GPU_PAD_SWITCH=$R/queue/gpu_pad_DISABLED
-exec bash "$REPO/scripts/taskq/queue/worker_start.sh"
-'''
-
-
 def setup_slurm():
     wb(os.path.join(HD, "guest/e2e/code/toy.py"), TOY)
     for i in (1, 2):
@@ -1409,24 +1397,6 @@ def step_slurm_bundle_switch(oldbid, pending):
     res = json.load(open(os.path.join(HD, "guest/e2e/r/sl2/result.json")))
     step("the task finishes on the new bundle with real content", res["text"] == text_of(1) and res["start"] == 0, res)
     return nbid
-
-
-def step_old_launcher():
-    """A job queued by an older bundle's sbatch (no TASKQ_ROOT / TASKQ_MACHINE, only TASKQ_DIR) starts the bundle in use:
-    worker_start.sh finds the root from where the bundle sits and the machine from the root's machine file."""
-    clear_jobs()
-    p = os.path.join(T, "old_launcher.sbatch")
-    wb(p, OLD_LAUNCHER.format(root=SR))
-    cmd = (f"unset TASKQ_ROOT TASKQ_MACHINE; R={SR}; mkdir -p $R/{proto.ROOT['data']}/{proto.WORKER_LOGS} && sbatch --parsable -J old-pending --qos=gpu "
-           f"--time=00:30:00 --chdir=\"$R\" --output=$R/{proto.ROOT['data']}/{proto.WORKER_LOGS}/%x_%j.out --export=ALL {p}")
-    rc, out, err = RM.rsh(NAME, cmd)
-    step("an old launcher script submits through the fake sbatch", rc == 0 and out.strip().isdigit(), (rc, out, err))
-    jid = int(out.strip().splitlines()[-1])
-    slurm_start(jid)
-    slurm_wait(jid, 60)
-    log = slurm_output(jid)
-    step("a job queued by an older sbatch starts the worker in the bundle in use (root and machine found without TASKQ_ROOT / TASKQ_MACHINE)",
-         "task queue worker (" in log and "has no conda for this machine" not in log, log[-800:])
 
 
 def step_slurm_timeout():
@@ -1533,7 +1503,6 @@ def main_slurm():
     step_slurm_submit(bid)
     pending = [j["id"] for j in sjobs() if j["state"] == "PENDING"][0]
     step_slurm_bundle_switch(bid, pending)
-    step_old_launcher()
     step_slurm_timeout()
     left = step_slurm_close_end()
     step_slurm_node_fail(left)
