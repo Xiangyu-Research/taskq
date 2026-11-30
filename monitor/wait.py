@@ -3,7 +3,7 @@
 
     taskq wait <key>... [--until running|done|failed|settled] [--timeout 6h] [--every SECONDS]
 
-Each task's word is the one taskq status shows (queue/taskstate.py, as of the last health round for executors). --until (default
+Each task's word is the one taskq status shows (queue/taskstate.py, as of the last pass for executors). --until (default
 settled): running = running, overdue, coming back or done; done; failed = failed or spec unreadable; settled = done, failed, spec
 unreadable or stopped. A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
 --every seconds (default 60), doubling up to 10 minutes. --timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):

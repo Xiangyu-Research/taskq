@@ -48,7 +48,7 @@ local copies.
 ## Running it
 
 - log: `docker logs taskq-hub` (each step that did something, setup's output, failures)
-- health: `docker exec taskq-hub taskq-hub check` (also the image's health check: the last step within three minutes and the pueue
+- health: `docker exec taskq-hub taskq-hub check` (also the image's health check: the last step within `HUB_LATE`, see the timings in `queue/README.md`, and the pueue
   daemon up)
 - commands: `docker exec -it taskq-hub taskq <command>`; a shell: `docker exec -it taskq-hub bash`
 - stop: `docker compose stop taskq-hub` shuts the pueue daemon down (its running tasks end) and stops the file server; the next

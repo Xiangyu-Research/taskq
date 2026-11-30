@@ -6,8 +6,7 @@
     taskq logout          forget the key here (the hub takes it until taskq device rm there)
 
 Signed in, every command of proto.API_COMMANDS typed here runs on the hub instead (a run: sync/runs.py there), as far as the
-key's scope covers it: this machine sends the command line, its stdin when the command reads it and the content of the files
-its file options name, and prints what the command prints there while it runs, then exits with its exit code there. The
+key's scope covers it: this machine sends the command line and its stdin when the command reads it, and prints what the command prints there while it runs, then exits with its exit code there. The
 project: inside a checkout of the hub's project (found here or given with --project), the hub runs that checkout's commit
 (HEAD; changes not committed here are not used, and a line says so for the config dir and the experiment table; a commit
 not pushed is refused for a command that changes something, while a read-only one runs in the hub's own project, and a line
@@ -280,22 +279,13 @@ def request(words, rest, root):
     """The body that starts taskq <words> <rest> on the hub (proto.RUN_START)."""
     c = dict(zip(P.API_COMMAND, P.API_COMMANDS[words]))
     argv = [*words.split(), *rest]
-    files = {}
-    for i, prefix in P.command_files(argv, len(words.split()), c["files"]).items():
-        path = argv[int(i)][len(prefix):]
-        try:
-            with open(path, "rb") as f:
-                data = f.read(P.RUN_TEXT + 1)
-        except OSError as e:
-            raise Failed(f"cannot read {path}: {e.strerror}", CODES["bad_request"]) from None
-        files[i] = dict(name=os.path.basename(path), text=text_of(words, path, data))
     stdin = None
     if P.command_reads_stdin(c, rest) and (c["stdin"] in ("always",) or c["stdin"].startswith("--") or not sys.stdin.isatty()):
         if sys.stdin.isatty():
             say(words, "reading stdin for the hub; end with Ctrl-D")
         stdin = text_of(words, "stdin", sys.stdin.buffer.read(P.RUN_TEXT + 1))
     cols = shutil.get_terminal_size((0, 0)).columns if sys.stdout.isatty() else 0
-    return dict(argv=argv, stdin=stdin, files=files, project=project_of(words, root), cols=cols or None)
+    return dict(argv=argv, stdin=stdin, project=project_of(words, root), cols=cols or None)
 
 
 def emit(text, f):

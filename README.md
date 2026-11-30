@@ -89,7 +89,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |
 | `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks) |
-| `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: by the pass the command starts) |
+| `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
 | `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped now and removed once its executor releases it (`-n`: only show) |
@@ -129,7 +129,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq site status` | that machine's queue, disk, code and jobs, then its pueue groups with tasks finished in the last 24 hours (a machine with only pueue groups: those) |
+| `taskq site status` | that machine's queue, disk, code and jobs, then its pueue groups with tasks finished in the last `PUEUE_DONE_KEEP` (a machine with only pueue groups: those) |
 | `taskq site bundle` | build, push and switch current |
 | `taskq site resend` | replace the specs of sent tasks there with the hub's current recipe and params |
 | `taskq site env` | build an env on that machine and run its check (<machine> <env>; -n: the commands only; <machine> -n: each env's state) |
@@ -325,7 +325,7 @@ Exit codes (`proto.EXIT`):
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
-| `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished; 143 got SIGTERM |
+| `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
 | `taskq spec done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
 | `taskq internal stage` | 75 no slot now, staged again `STAGE_RETRY` later (not reported) |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |

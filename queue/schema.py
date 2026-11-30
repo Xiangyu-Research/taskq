@@ -44,7 +44,6 @@ MACHINE_FIELDS = {
     "gpu_pad": ("triple?", None, "slurm: (floor, target, high) MiB for the worker job's own GPU pad"),
     "job_names": ("str?", None, "slurm: job name style (STYLES in sites/slurm.py); None = pair"),
     "envs": ("envs", {}, "{env name: ('conda', name) | ('venv', dir, base env) | 'spec' | ('spec', variant)}"),
-    "prebuild": ("prebuild", (), "more envs built from their description here (as for 'spec' envs), each a name or (name, variant)"),
     "budget": ("pair", (100, 50), "(start cleaning when the disk has less than this many GB free, keep at least this many GB free after a transfer)"),
     "task_vars": ("strmap", {}, "extra env vars for tasks run on this machine"),
     "task_unset": ("strs", (), "env vars to drop from tasks run on this machine"),

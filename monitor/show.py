@@ -6,8 +6,8 @@
     taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, hub task records (queue/tasklog.py)
 
 The page: its word (as taskq status shows it), where it is claimed and since when, stop and missing-input marks, failures that count toward
-the retry limit and when an executor may take it again, why the last health round sent it to no executor (each executor's reason,
-from the assignment that round recorded), switches that touch it (hub queue off, pause or drain of the executors it can go to,
+the retry limit and when an executor may take it again, why the last pass sent it to no executor (each executor's reason,
+from the assignment that pass recorded), switches that touch it (hub queue off, pause or drain of the executors it can go to,
 hold patterns), operations under way on it (taskq intents), its last 10 events, the last failure's log tail, and one suggested
 next command. Exit code 4 when the key is neither in the hub queue nor in the experiment table.
 """
@@ -88,7 +88,7 @@ def suggest(o):
     k, w = o["key"], o["word"]
     if o["holds"] and not o["queued"]:
         h = o["holds"][0]
-        return f"taskq hold {h['pattern']} --clear to let the downstream round queue it"
+        return f"taskq hold {h['pattern']} --clear to let the next advance queue it"
     if not o["queued"]:
         return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
     if any(s["name"] == "queue" for s in o["switches"]):
@@ -110,7 +110,7 @@ def suggest(o):
         p = o.get("placement") or {}
         if p.get("by_site") and all(r == "full" for _, r in p["by_site"]):
             return f"taskq nice --nice <N> {k} with N below the tasks ahead sends it first once an executor has room"
-        return "it is sent at the next round once an executor it can go to has room" if p.get("why") else None
+        return "it is sent at the next pass once an executor it can go to has room" if p.get("why") else None
     return None
 
 
@@ -140,11 +140,11 @@ def show(o):
             lines.append(f"  runs again on {n} from {t} (automatic retry; taskq retry {o['key']} for now)")
         p = o.get("placement")
         if not p and o["word"] == "not_sent":
-            lines.append("  last assignment: not recorded yet (each health round records it)")
+            lines.append("  last assignment: not recorded yet (each pass records it)")
         if p and o["word"] == "not_sent":
             lines.append(f"  last assignment ({p['time']}): " + (p["why"] or "nothing held it back (being sent now, or added since)"))
             lines += [f"    {n}: {r}" for n, r in p.get("by_site") or []]
-            lines += [f"    {n} got nothing that round: {r}" for n, r in sorted((p.get("sites") or {}).items())
+            lines += [f"    {n} got nothing that pass: {r}" for n, r in sorted((p.get("sites") or {}).items())
                       if n not in {s for s, _ in p.get("by_site") or []}]
     for h in o["holds"]:
         lines.append(f"  held by {h['pattern']} ({h['why']})")

@@ -29,7 +29,7 @@ def idle(w, why, now, since, err_since):
     if w.zomb:
         msg = "zomb"
     if msg not in ("own", "zomb", "admit") and now - since >= w.IDLE_EXIT:
-        w.say(f"nothing running for {int((now - since) // 60)} minutes; exiting (the next check starts it again when there are tasks ready)")
+        w.say(f"nothing running for {int((now - since) // 60)} minutes; exiting (the next pass starts it again when there are tasks ready)")
         return None
     if msg != w.said_idle:
         text = {"zomb": f"unstoppable training still running ({' '.join(r.key for r in w.zomb.values())}); waiting for it to stop (still heartbeating), not exiting yet",

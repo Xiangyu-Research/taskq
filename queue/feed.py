@@ -31,7 +31,7 @@ def nobody(ctq):
 
 
 def update_code():
-    """Called by health.py first in each round, before reading anything: push the wanted bundle to the store and other machines
+    """Called by health.py first in each pass, before reading anything: push the wanted bundle to the store and other machines
     with a root that are not executors (relay.update_code), since the hub queue status and collecting job status run in it ->
     stuck {problem id: message}."""
     stuck = {}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How tasks are sent to executors (choose, Site) and how workers are topped up (pueue_plan; Slurm: topup_plan, cpu_plan, slurm_plan);
-queue/relay.py calls this each round. The rules are described in queue/README.md; places come from the experiment table's step
-place (read again every round), Slurm job limits from each jobs kind's qos in the machine table.
+queue/relay.py calls this each pass. The rules are described in queue/README.md; places come from the experiment table's step
+place (read again every pass), Slurm job limits from each jobs kind's qos in the machine table.
 """
 import os
 import re
@@ -103,12 +103,12 @@ def holders(views, usable):
 
 
 class Site:
-    """One executor's remaining room for this round (relay.py builds it from that side's state).
+    """One executor's remaining room for this pass (relay.py builds it from that side's state).
     room {kind: free slots} (nice < 0 does not take one); ready: inputs already there (relative to the data dir);
     envs: built envs; root, blob: (disk id, GB free) for the root (outputs) and blobs (inputs), the same id when on
     one disk, and executors on one disk share the budget; root's free space already has each task's out_gb deducted
     and the outputs it has written added back; keep: GB that must stay free after inputs and outputs (the second
-    item of machines.py budget); block(key, spec) -> why this executor will not take it this round; idle {kind: [dict(key, nice, out=its out_gb)]}:
+    item of machines.py budget); block(key, spec) -> why this executor will not take it this pass; idle {kind: [dict(key, nice, out=its out_gb)]}:
     prepared but unclaimed tasks with no progress, the one most worth yielding first; when full, yield one per kind
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help)."""
@@ -118,11 +118,11 @@ class Site:
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.root, self.blob, self.keep, self.busy = root, blob or root, keep, busy
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
-        self.take, self.swaps = [], []  # tasks taken this round; [(yielded, swapped in)]
+        self.take, self.swaps = [], []  # tasks taken this pass; [(yielded, swapped in)]
 
     def fit(self, t, sp, sizes, planned):
         """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
-        GB already planned this round}; space reserved for yielded tasks is added back."""
+        GB already planned this pass}; space reserved for yielded tasks is added back."""
         k = kind_of(sp)
         if k not in self.room:
             return Why("worker", f"no {k} worker")
@@ -152,7 +152,7 @@ class Site:
         if not same:
             planned[self.blob[0]] = planned.get(self.blob[0], 0.0) + gb
         if swap:
-            self.idle[k] = []  # one swap per kind per round
+            self.idle[k] = []  # one swap per kind per pass
             self.swaps.append((swap, t))
         elif t["nice"] >= 0:
             self.room[k] -= 1
@@ -167,10 +167,10 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
     queue order.
-    -> dict(why={key: why it was not sent this round} (text for display),
+    -> dict(why={key: why it was not sent this pass} (text for display),
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
     nowhere=[keys whose every candidate released it as unable to run it (skips; taskq retry clears them)],
-    noroom=[keys that fit on none of this round's available executors] (not full: waiting will not help, free space or
+    noroom=[keys that fit on none of this pass's available executors] (not full: waiting will not help, free space or
     lower out_gb),
     errors={key: error} (its spec or a plugin raised: that task is not sent, the others go on))."""
     held, sizes, only, planned, why, by_site, nowhere, noroom, errors = held or {}, sizes or {}, only or {}, {}, {}, {}, [], [], {}
@@ -197,7 +197,7 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
             opts = [n for n in opts if n in hs]
         live = [n for n in opts if n in sites]
         if not live:
-            why[t["key"]] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this round (unreachable or off)"
+            why[t["key"]] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
             return
         data = sp.get("inputs") or []
         live.sort(key=lambda n: not all(p in sites[n].ready for p in data))  # inputs already there first; the rest by preference

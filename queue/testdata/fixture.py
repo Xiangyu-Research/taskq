@@ -8,7 +8,8 @@ TASKQ_PROJECT, TASKQ_CONFIG and TASKQ_PLUGINS here (overriding existing values),
 set) and puts noremote/ before the real ssh on PATH (ssh and scp fail
 at once, so a test that forgets its fake ssh still cannot reach a real machine; a test's own fake ssh earlier on PATH works as
 usual); child processes inherit it. It also turns off the on-disk format stamp check (TASKQ_FORMAT_ANY=1, unless already set:
-a test of the check sets 0). Bash tests source fixture.sh.
+a test of the check sets 0), and points TASKQ_LOGIN at a file that does not exist, so no command forwards to a hub this
+machine is signed in to. Bash tests source fixture.sh.
 """
 import atexit
 import os
@@ -25,6 +26,7 @@ PLUGINS = os.path.join(FIX, "plugins")
 BIN = os.path.join(FIX, "bin")
 EXPS = os.path.join(FIX, "exps")
 NOREMOTE = os.path.join(FIX, "noremote")
+NO_LOGIN = os.path.join(NOREMOTE, "login.json")
 
 
 def _real_ssh(d):
@@ -54,6 +56,7 @@ def use():
     os.environ["TASKQ_CONFIG"] = CONFIG
     os.environ["TASKQ_PLUGINS"] = PLUGINS
     os.environ["PATH"] = guard_path(os.environ.get("PATH", ""))
+    os.environ["TASKQ_LOGIN"] = NO_LOGIN
     os.environ.setdefault("TASKQ_FORMAT_ANY", "1")  # state built by hand has no format stamp (a test that checks the stamp sets 0)
     if not os.environ.get("TASKQ_DB"):  # tests never use the real hub database
         os.environ["TASKQ_DB"] = os.path.join(tmpdir(prefix="taskq-db-"), "taskq.db")

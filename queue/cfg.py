@@ -289,7 +289,7 @@ def cron(machine=None):
 
 
 def boot_log():
-    """This machine's @reboot output (setup.sh's agent clock entry; the health check reads its last line): logs/ in this machine's
+    """This machine's @reboot output (setup.sh's agent clock entry; the pass reads its last line): logs/ in this machine's
     own state dir (machine_state)."""
     P = _proto()
     return machine_state(P.LOGS, P.BOOT_LOG + ".log")

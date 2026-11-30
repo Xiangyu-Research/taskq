@@ -73,7 +73,7 @@ def broken(msg, key, dry=False):
 
 def load_failed(e, dry=False):
     """Loading the config, experiment table or plugins failed: the whole check (sending, fetching, downstream steps) is stopped."""
-    broken("Health check cannot run: loading the config, experiment table or plugins failed; sending, fetching and downstream "
+    broken("The pass cannot run: loading the config, experiment table or plugins failed; sending, fetching and downstream "
            f"steps are stopped.\n{type(e).__name__}: {e}", "load_error", dry)
 
 

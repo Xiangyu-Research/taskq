@@ -17,12 +17,12 @@ Clock: besides running the hub's commands, the agent runs this machine's own tim
 the project's cron entries in .taskq.toml, @reboot boot steps), so nothing else is in crontab.
 when is a crontab time ("5,35 * * * *", local time) or "@reboot" (once per boot: run when the agent first starts after the
 machine booted; the very first start, with no record of an earlier boot, runs nothing). Minutes missed while the agent was down
-are made up for at most CATCHUP minutes back, each command once. Commands run in bash with the agent's clean environment
+are made up for at most CATCHUP seconds back, each command once. Commands run in bash with the agent's clean environment
 in their own session, are not waited for, and their output goes to agent-<machine>.clock.log next to the agent log.
 
 Watch: the hub also gives the agent commands to watch (agent-<machine>.watch.json next to the agent log). Each runs every
-`every` seconds (at least WATCH_MIN), in bash under nice from HOME as an ssh command runs (~/.bashrc first), never two runs of one
-entry at once, killed after 4 x every (at most WATCH_MAX; exit code 124 then). The agent reports, in X-Agent-Info, each entry's
+`every` seconds (at least WATCH_MIN), in bash under nice from HOME with the agent's clean environment (an entry that needs
+~/.bashrc sources it itself), never two runs of one entry at once, killed after 4 x every (at most WATCH_MAX; exit code 124 then). The agent reports, in X-Agent-Info, each entry's
 sha256 of exit code and stdout with the time its run ended (watch) and the sha256 of the watch file (watch_set); a changed sha
 is reported at once. It does not know what the commands mean. Removing an entry drops its state and stops its run.
 
@@ -55,7 +55,7 @@ ALIVE_EVERY = float(os.environ.get("TASKQ_AGENT_ALIVE", 10))  # seconds between 
 SKEW = 900  # a command older than this (by the hub's clock) is refused: a replay, or the caller gave up long ago
 CHUNK = 8 << 20  # most bytes per request (Cloudflare refuses bodies over 100 MB)
 MARK = "# taskq-agent"
-CATCHUP = 10  # minutes: after a gap (agent down, machine asleep), clock entries due within this many minutes still run, once each
+CATCHUP = 600  # seconds: after a gap (agent down, machine asleep), clock entries due within this long still run, once each
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 NAME_RE = r"[A-Za-z0-9_.-]{1,64}"
@@ -476,7 +476,7 @@ def clock_tick(m, now, start=clock_start, boot=None):
         todo += [e for e in entries if e[0] == "@reboot"]
         st["boot"] = b
     last = st.get("minute", cur - 1)
-    mins = range(max(last + 1, cur - CATCHUP + 1), cur + 1)
+    mins = range(max(last + 1, cur - CATCHUP // 60 + 1), cur + 1)
     for when, cmd in entries:
         if when == "@reboot":
             continue
@@ -590,7 +590,7 @@ class Watch:
     def run(self, rec):
         i, every, cmd = rec[0]
         try:
-            p = subprocess.Popen(["nice", "-n", "19", "bash", "-c", "unset BASH_ENV; cd ~ && " + cmd], cwd=home(), env=ssh_env(), stdin=subprocess.DEVNULL,
+            p = subprocess.Popen(["nice", "-n", "19", "bash", "-c", "cd ~ && " + cmd], cwd=home(), env=clean_env(), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         except OSError as e:
             p, rc, out, err = None, 127, b"", str(e).encode()

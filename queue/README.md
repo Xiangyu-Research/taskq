@@ -78,8 +78,7 @@ and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`,
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, and the `[auto]` table. Every command reads it again, so a pushed change applies from the next pass.
 
-- `[auto]`: `advance` (queue the next step after training), `envs` (build envs automatically; a machine's `prebuild` lists more envs to
-  build there), `revive` (restore pueued on a machine other than the hub when it stops responding). Each is on unless set to `false`;
+- `[auto]`: `advance` (queue the next step after training), `envs` (build envs automatically), `revive` (restore pueued on a machine other than the hub when it stops responding). Each is on unless set to `false`;
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
 
@@ -161,7 +160,7 @@ ignores the file.
 | want to know | look at |
 |---|---|
 | what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id, then due notices; `--all` also lists info problems, ones not yet due for a push and every notice, including those waiting for `--at`) |
-| what happened | `taskq events` (`--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's `on_boot.log` (in `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
+| what happened | `taskq events` (the last `EVENTS_BACK` unless `--since`, `-n` or `--key`; `--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's `on_boot.log` (in `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
 | a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
 | one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last pass sent it nowhere — each real pass stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot of each pass all use it |
@@ -200,7 +199,8 @@ What makes a pass (each a reason, logged and given to the pass as `--why`):
 - **watch**: each executor's agent runs a short watch list and reports a hash of each command's output (see "Agents"): the queue
   digest (`taskq internal digest`: each task's state and worker, the time of each failure record, the master switch and pause, the bundle in use,
   whether free space is below the first `budget` item, the boot id) every `WATCH_EVERY`, and the scheduler digest from its executor
-  type's `digest_cmd` (pueue: its `pueue status`, every `WATCH_EVERY`; Slurm: its jobs by kind and state, every `WATCH_SCHED_EVERY`).
+  type's `digest_cmd` (pueue: its `pueue status`, every `WATCH_EVERY`; Slurm: its jobs by kind and state after sourcing `~/.bashrc`,
+  every `WATCH_SCHED_EVERY`).
   A changed hash, or a new agent process, wakes the hub. Each pass records what each executor watches in `<state>/watch.json`
   (`relay.put_watches`) and gives an agent the current list when the one it reports differs; for an executor without an agent,
   `taskq hub run` runs the same commands itself over ssh (not while the machine is paused).
@@ -286,6 +286,22 @@ table). This file and `../README.md` refer to them by name.
 | `API_WAIT` | 10 s | seconds a request waits for a new answer when the document kept may stand in (sync/web.py Documents) |
 | `API_STALE` | 15 min | the oldest a document kept may be to stand in; Age (header): seconds since an answer began to be made |
 | `API_OPS_BACK` | 7 d | the ops document's default reach back |
+| `STOP_POLL` | 5 s | a worker looks for stop requests (taskq stop) of its running tasks this often |
+| `STOP_WAIT` | 20 s | then it gives the stopped training this long to exit before SIGKILL, and releases the task |
+| `STALL_WINDOW` | 7 d | a task that stalls again within this long of an earlier stall (its part logs) records a failure |
+| `UNREADABLE_WAIT` | 10 min | a task whose data disk could not be read is released and not claimed by that worker again for this long |
+| `AGENT_STALE` | 2 min | a machine whose agent has not called for this long is unreachable: xssh exits 255 at once |
+| `AGENT_CATCHUP` | 10 min | clock entries missed while the agent was down still run, once each, when due this recently (sync/agent.py keeps a copy) |
+| `HUB_STEP` | 1 min | hub run's own step (taskq site setup when needed, its clock, the file server, hub-run.json) runs this often |
+| `HUB_LATE` | 3 min | taskq hub run --check (the container's health check) fails when the last step is older than this |
+| `SAY_AGAIN` | 1 min | the file service logs the same refused request to serve.log at most this often |
+| `PUEUE_DONE_KEEP` | 24 h | taskq pueue-status and taskq site status list finished pueue tasks this recent |
+| `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
+| `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone) |
+| `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
+| `RUN_MOST` | 6 | runs at once (more are refused as busy) |
+| `RUN_KEEP` | 24 h | a run's dir is kept this long after it ends |
+| `RUN_TREES` | 4 | checkouts of commits kept on the hub, the most recently used |
 <!-- /timings -->
 
 ### Task queues
@@ -318,7 +334,7 @@ commands, and a local executor's calls drop `TASKQ_TASK` with the other hub-only
 
 Claim order: lower nice first; within a nice, half-done tasks first (has a checkpoint, or this machine has part logs and no failure record);
 then arrival order. A `taskq stop`ped task is not claimed again; a worker
-of the same queue running it stops and releases it within 30 seconds, while for a task the hub sent to an executor the stop reaches
+of the same queue running it stops and releases it within `STOP_POLL` + `STOP_WAIT`, while for a task the hub sent to an executor the stop reaches
 the executor in the pass the command starts; `taskq resume` undoes it. After the release the entry stays in the
 executor's queue as `stopped` (its results kept) and does not disappear: check that a stop has finished by the "released" line in
 `taskq events --source relay` or by the hub queue's state. Resumed before the release, the task continues on the same executor;
@@ -327,7 +343,7 @@ params (a way to resend a not-yet-started task with changed params).
 
 Operations that need more than one pass are rows of the hub database's `intent` table (`queue/intents.py`), advanced by every
 pass before sending (rm intents again after it) and each change of state logged as an `EV_INTENT` event; `taskq intents` lists
-them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (24 h) expires, undoes its stop and
+them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires, undoes its stop and
 is reported once (`intent:<id>`).
 - `taskq rm` of a task in use: stopped at once (and the stop pushed to its executor, `relay_remote.push_stop`), removed once released;
   resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...] [--hold]`
@@ -429,7 +445,7 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `refill.pueue_plan`, `refill.slurm_plan`) and their problems; start them |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
-| `digest_cmd(name)` | the watch (`relay.watch_spec`) | how often and with which command the machine's agent (or `taskq hub run`) reads its scheduler's state: stdout a stable digest, no times or progress; or None |
+| `digest_cmd(name)` | the watch (`relay.watch_spec`) | how often and with which command the machine's agent (or `taskq hub run`) reads its scheduler's state, one bash command run in a clean environment (it sources `~/.bashrc` itself when it needs it): stdout a stable digest, no times or progress; or None |
 
 #### Workers in Slurm jobs
 
@@ -504,7 +520,7 @@ pattern its log lines or reason match; none: `error`):
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
 since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, and a pushed problem stands until `taskq drain <machine> --clear`. Inside one job, the worker's own guards
-stay: a task that stalls is released and not claimed again by that job (stalling again within a week records a failure), and a job
+stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a job
 whose tasks fail shortly after start stops claiming.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
@@ -612,7 +628,7 @@ The agent only connects out, to the same file server and public address as trans
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs (so
 `rsync -e xssh` works), and reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops
-the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and
+the command. An agent not seen for `AGENT_STALE` is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and
 `-O check` answers for an ssh master the same way.
 The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
 has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_master`: opening another could fail its sign-in).
@@ -635,7 +651,8 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   `~/.local/state/taskq/agent-<machine>.log` on that machine.
 - Watch: the hub gives each agent a short list of commands to watch (`agent.py watch <machine>`, set through the agent itself; on the
   machine in `agent-<machine>.watch.json` next to its log), each with an id and an interval (see "The hub loop" for what is watched).
-  The agent runs each command on its own schedule under `nice`, in bash from the home dir as an ssh command runs (`~/.bashrc` first).
+  The agent runs each command on its own schedule under `nice`, in bash from the home dir with its clean environment (system
+  `PATH`; a command that needs `~/.bashrc`, such as the Slurm digest, sources it itself).
   A run never overlaps the previous run of the same entry, and a run that takes too long is killed and counts as exit code 124. The
   agent hashes each run's exit code and standard output and reports the hash and the run's end time, together with a hash of the
   watch list itself, on the requests it already makes to the hub; when a hash changes it reports at once instead of waiting for its
@@ -645,15 +662,15 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   them into `~/.config/taskq/agent-<machine>.clock.json`: on every pueue machine the boot step (`@reboot`: `on_boot.sh` or
   `taskq boot`, output to the boot log), and each `cron` entry of `.taskq.toml` for that machine (`python3 queue/cfg.py cron <machine>`:
   an entry names its machine third, by default the hub) calling the `entry` setting in that machine's repo. Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
-  Minutes missed while the agent was down are made up for at most 10 minutes back, each command once; commands run detached and
+  Minutes missed while the agent was down are made up for at most `AGENT_CATCHUP` back, each command once; commands run detached and
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
   with `taskq site setup`.
 - The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock and the hub loop ("The hub loop"), in the foreground,
-  as the main process of its container (`deploy/hub/`) or of a service on a bare host. Once a minute it runs `taskq site setup` when
+  as the main process of its container (`deploy/hub/`) or of a service on a bare host. Every `HUB_STEP` it runs `taskq site setup` when
   needed (the first step, after one that failed, the pueue daemon gone), steps the clock (`@reboot` once per start of its pueue daemon, since
   that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
-  records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check). When `taskq self update`
+  records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`). When `taskq self update`
   brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
   stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. While it is up,
   only it starts or replaces these two on the hub: `taskq site setup` and the boot step leave a missing daemon to it, transfers and
@@ -682,7 +699,7 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   the hub has needs a scope: `read` to read, `operate` to change the hub queue (`add`, `set`, `nice`, `stop`, `rm`, `move`,
   `note`, `drain`, `hub poke` and the like), `admin` to run the hub itself (`queue`, `plan`, `site ...`, `db ...`, `device ...`);
   some options need more (`intents --drop` operate, `add --spec-stdin` admin, since a resolved spec can run any
-  command). `POST /device/api/v3/runs` with `{argv, stdin, files, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
+  command). `POST /device/api/v3/runs` with `{argv, stdin, project, cols}` (`RUN_START`, at most 4 MiB) starts one and
   answers its state at once (`API_RUN`); `GET runs/<id>?out=<byte>&err=<byte>&wait=<seconds>` is what it printed from those
   offsets on (cut at character boundaries, at most 256 KiB of each; `more` when more is there already), waiting up to `RUN_WAIT`
   for something new or its end; `POST runs/<id>/stop` asks it to stop. Only the device that started a run sees it. The file
@@ -691,10 +708,10 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   operate or admin that does not record itself, one `op` event with the run's id; what it prints goes to files, so a run ends
   with its exit code also when the file service restarts meanwhile, and one whose wrapper is gone without an exit code is
   `lost`. A stop sends SIGINT to the command's process group, then SIGTERM and SIGKILL (`RUN_GRACE`); a
-  follow-style command (`events -f`, `wait`) not read for `RUN_IDLE` is stopped. At most 6 run at once (`busy` otherwise);
-  each is kept a day after it ends, in `tunnel_srv/runs/` in the state dir (0700). The project: a request naming a commit
+  follow-style command (`events -f`, `wait`) not read for `RUN_IDLE` is stopped. At most `RUN_MOST` run at once (`busy` otherwise);
+  each is kept `RUN_KEEP` after it ends, in `tunnel_srv/runs/` in the state dir (0700). The project: a request naming a commit
   (typed in a checkout of the hub's project, same origin) runs in a checkout of that commit (`git worktree add --detach` in the
-  live clone, in `tunnel_srv/trees/`; the 4 used last are kept) when it is on origin/main (the hub fetches once when it is not),
+  live clone, in `tunnel_srv/trees/`; the `RUN_TREES` used last are kept) when it is on origin/main (the hub fetches once when it is not),
   and its state says how many commits origin/main has after it (`behind`). A commit not on origin/main is refused with `push
   it first` for a command of scope operate or admin; a read-only one runs in the live project, its state saying so (`pushed`
   false). Commands that run the hub itself (scope admin, but `plan`) and requests without a commit run in the live project.
@@ -710,7 +727,7 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   the kept documents neither serve nor stand in. The runs above are under `/device/` only. Any other method is refused with 405
   and `Allow`. People start no runs: the console would first need a guard against other sites posting with the person's sign-in.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
-  when it should finish, what is due in the next 24 hours, progress by step), a table of every task to filter and sort, and one
+  when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of every task to filter and sort, and one
   page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all`, `<machine>` or `<words>`) and `taskq problems` print, drawn
@@ -741,7 +758,7 @@ Who gets in, machines (`/device/`):
   a device that has a key, which then needs `taskq login` again). A command's `--help` needs only `read`.
 - Every request is signed with the key: method, path and query, the body's digest, the time (within `DEVICE_SKEW` of the hub's) and
   a nonce used once (`proto.DEVICE_AUTH`). Anything else under `/device/` gets 401 with `WWW-Authenticate: taskq-v1`; why a
-  signed request was refused goes to `serve.log`, once a minute per reason. Every answer, refusals included, carries the hub's
+  signed request was refused goes to `serve.log`, at most once per reason every `SAY_AGAIN`. Every answer, refusals included, carries the hub's
   signature over that request's nonce, the status and the body (`X-Taskq-Sig`), and the device uses no answer without it, so
   the proxy in front or another server at the address cannot change what it reads.
 - The front proxy must pass `/device/` to the file service without its sign-in (devices sign their own requests); a device that

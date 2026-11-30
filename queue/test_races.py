@@ -159,7 +159,7 @@ def test_relay_err_fetch():
 
 
 def test_gc_pin():
-    """Cleanup reads the pins, then stage writes one (stage runs in the hub core group, parallel to the health check's cleanup):
+    """Cleanup reads the pins, then stage writes one (stage runs in the hub core group, parallel to the pass's cleanup):
     stage's missing already saw this blob as present and will not send it, cleanup deletes it anyway -> the view lacks a blob.
     Cleanup must check pins once more before deleting each blob."""
     R = os.path.join(TMP, "gcroot")

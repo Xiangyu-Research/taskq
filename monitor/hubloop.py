@@ -309,7 +309,7 @@ class Loop:
                 x.update(sha=h, p=None, next=x["t0"] + every)
             if now >= x["next"]:
                 try:
-                    argv = C.argv_on(m, f"nice -n 19 sh -c {shlex.quote(cmd)}", timeout=int(every * P.WATCH_STALL))
+                    argv = C.argv_on(m, f"nice -n 19 bash -c {shlex.quote(cmd)}", timeout=int(every * P.WATCH_STALL))
                 except LookupError:
                     x["next"] = now + every
                     continue

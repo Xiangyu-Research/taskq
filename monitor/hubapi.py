@@ -6,7 +6,7 @@
 The documents and their fields are in proto.py (API_DOCS and the tables it names); taskq hub get index lists them. They hold
 what taskq status, taskq status --all and taskq show print, as data: the file service passes them on over HTTP (sync/web.py)
 and the web console (sync/ui/) draws its page from them. A document depends only on its name and parameters and is read from
-what the hub has on disk, so it is as of the last health round; making one connects to no machine.
+what the hub has on disk, so it is as of the last pass; making one connects to no machine.
 
 A request that cannot be answered prints {version, error: {kind, text}} instead (proto.API_ERROR) and exits with 2
 (bad_request: unknown, repeated, missing or malformed parameter) or 4 (not_found: no such document, or nothing under that

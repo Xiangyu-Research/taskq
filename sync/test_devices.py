@@ -143,7 +143,7 @@ before = len(log)
 for i in range(3):
     check("GET", "/", devices.credential("pc", k["secret"], "GET", "/", now=NOW + i)[0], now=NOW + i)
 ok("the same refusal is said at most once a minute", len(log) == before)
-check("GET", "/", devices.credential("pc", k["secret"], "GET", "/", now=NOW + devices.SAY_AGAIN)[0], now=NOW + devices.SAY_AGAIN)
+check("GET", "/", devices.credential("pc", k["secret"], "GET", "/", now=NOW + devices.P.SAY_AGAIN)[0], now=NOW + devices.P.SAY_AGAIN)
 ok("and again after that", len(log) == before + 1)
 c, cn = devices.credential("mac", k["secret"], "GET", "/z", now=NOW + 1000)
 check("GET", "/z", c, now=NOW + 1000)

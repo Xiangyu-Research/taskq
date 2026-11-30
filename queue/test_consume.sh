@@ -87,7 +87,7 @@ waitfor 20 'grep -q "new bundle start" $T/whi.out'
 t1=$(date +%s)
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 t2=$(date +%s)
-check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next check starts it again" && (( t2 - t1 < 11 && t2 - t0 < 22 ))'
+check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next pass starts it again" && (( t2 - t1 < 11 && t2 - t0 < 22 ))'
 fi
 
 # idle. waiting for a free GPU (gpu_idle): no claims while someone else just used it or is on it (do not exit), claim once free; run_task.sh does not wait again when TASKQ_ADMITTED=1

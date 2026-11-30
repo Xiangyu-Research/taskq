@@ -66,7 +66,7 @@ t0=$(date +%s)
 python3 "$HERE/taskq.py" stop --why test t/a > "$T/stop.out"
 waitfor 40 '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
 dt=$(( $(date +%s) - t0 ))
-check "stop: stopped and released within $dt seconds (≤ 30), no failure" '(( dt <= 30 )) && grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/claims/t__a && ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "stops and releases within 30 seconds" $T/stop.out'
+check "stop: stopped and released within $dt seconds (≤ 30), no failure" '(( dt <= 30 )) && grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/claims/t__a && ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "stops and releases within 25 s" $T/stop.out'
 python3 "$HERE/taskq.py" status > "$T/st.out"
 check "status shows stopped" 'grep -q "t/a .*stopped stopped (" $T/st.out'
 t0=$(date +%s)

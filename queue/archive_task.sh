@@ -12,7 +12,7 @@
 #      backup are not deleted.
 #   2. verify: every file on the store exists on the backup with the same size and mtime (just transferred by rsync, which checked
 #      checksums; do not read a lot from the backup's login node).
-# Exit non-zero on mismatch (the health check reports it).
+# Exit non-zero on mismatch (the pass reports it).
 set -euo pipefail
 USAGE="usage: archive_task.sh --spec <spec JSON>|- [--dry-run]"
 [[ ${1:-} == --spec && -n ${2:-} ]] || { echo "$USAGE" >&2; exit 2; }

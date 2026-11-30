@@ -258,16 +258,17 @@ except E.EnvError:
 os.remove(f"{M.SPECS}/tiny.v2.lock.json")
 ok("no lock for that variant → None (builds from the network as before)", E.load_lock("tiny", "nolock") is None)
 
-# prebuild: entries still conda / venv can be built too, and a venv base uses the spec-built one
+# entries still conda / venv can be built by hand (taskq site env), and a venv base uses the spec-built one
 M.MACHINES["lsite"]["envs"]["tiny"] = ("venv", "/old/tiny", "sysbase")
 open(f"{LD}/specs/sysbase.yml", "w").write("python: '3.12'\n")
 open(f"{LD}/specs/sysbase.check.py", "w").write("print('ok')\n")
 s_ = E.build_script("lsite", "tiny", store="/r/l/blobs")
-ok("prebuild: a venv entry can be built, with the spec-built base under env_root", "source /r/l/envs/sysbase/.activate" in s_)
-ok("prebuild: the base env comes first", list(E.wanted("lsite", ["tiny"])) == ["cbase", "sysbase", "tiny"])
+ok("an entry still venv can be built by hand, with the spec-built base under env_root", "source /r/l/envs/sysbase/.activate" in s_)
+M.MACHINES["lsite"]["envs"].update(tiny="spec", sysbase="spec")
+ok("a spec entry's base env comes first", list(E.wanted("lsite")) == ["cbase", "sysbase", "tiny"])
 os.remove(f"{LD}/specs/sysbase.yml")
-ok("the base env has no spec: only it is built", list(E.wanted("lsite", ["tiny"])) == ["cbase", "tiny"])
-M.MACHINES["lsite"]["envs"]["tiny"] = "spec"
+ok("a base env without a spec is not built", list(E.wanted("lsite")) == ["cbase", "tiny"])
+M.MACHINES["lsite"]["envs"]["sysbase"] = ("conda", "s")
 ok("every spec entry is built, with its variant from the entry", E.wanted("lsite") == {"cbase": "default", "tiny": "default"})
 
 # states: the two forms of .failed

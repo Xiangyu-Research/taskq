@@ -1,4 +1,4 @@
-"""Operations that take more than one health check round, kept in the hub database's intent table and advanced by every round
+"""Operations that take more than one pass, kept in the hub database's intent table and advanced by every pass
 (health.py calls run before sending, and again after it for rm): taskq rm of a task in use, and move. Each change of state writes an
 event (source intent, kind proto.EV_INTENT).
 
@@ -87,8 +87,8 @@ def _where(ci):
 
 
 def _stop(keys, why, push=True):
-    """Stop keys in the hub queue; push: also in the queue of the executor each is assigned to, right away (the health check would
-    on its next round) -> lines."""
+    """Stop keys in the hub queue; push: also in the queue of the executor each is assigned to, right away (the next pass would
+    otherwise) -> lines."""
     rc, out, err = taskq.run(["stop", "--why", why, "--", *keys])
     lines = [ln for ln in (out + err).splitlines() if ln.strip()]
     by = {}
@@ -290,7 +290,7 @@ def cmd_list(a):
     return 0
 
 
-# ---------------- each round ----------------
+# ---------------- each pass ----------------
 class Round:
     def __init__(self, dry):
         self.dry, self.now, self.lines, self.edits = dry, time.time(), [], 0
@@ -375,7 +375,7 @@ def run(dry=False, kinds=None):
                 HS.later(it["deadline"] + 1, f"taskq {it['kind']} {it['key']} gives up")
         except Exception as e:  # noqa: BLE001  one intent's error stays with it
             state, note = None, None
-            stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this round ({type(e).__name__}: {e})"[:300]
+            stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this pass ({type(e).__name__}: {e})"[:300]
         if dry:
             rd.lines[n0:] = [f"{it['kind']} {it['key']}: {x}" for x in rd.lines[n0:]]
             if state or note:

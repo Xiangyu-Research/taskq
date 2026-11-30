@@ -186,8 +186,8 @@ class Worker:
         self.STALL_FAILS = 2
         self.GIVEUP = num("TASKQ_GIVEUP", 180)
         self.BEAT = num("TASKQ_BEAT", proto.BEAT)
-        self.STOP_POLL = num("TASKQ_STOP_POLL", 5)
-        self.STOP_WAIT = num("TASKQ_STOP_WAIT", 20)
+        self.STOP_POLL = num("TASKQ_STOP_POLL", proto.STOP_POLL)
+        self.STOP_WAIT = num("TASKQ_STOP_WAIT", proto.STOP_WAIT)
         self.TERM_WAIT = num("TASKQ_TERM_WAIT", 15)
         self.POLL = num("TASKQ_POLL", 30)
         self.runs, self.zomb = {}, {}
@@ -402,7 +402,7 @@ class Worker:
 
     def stalls(self, safe):
         d, n = os.path.join(self.data, proto.TASK_LOGS), 0
-        cut = time.time() - 7 * 86400
+        cut = time.time() - proto.STALL_WINDOW
         try:
             for e in os.scandir(d):
                 if e.name.startswith(safe + proto.SAFE) and e.stat().st_mtime > cut:
@@ -414,8 +414,8 @@ class Worker:
 
     def release_stalled(self, key, n, ran):
         if n >= self.STALL_FAILS:
-            say(f"{key} stalled again this week ({n} times); recording a failure")
-            self.fail(key, f"stalled ({n} times this week)", ran)
+            say(f"{key} stalled again within {proto.span(proto.STALL_WINDOW)} ({n} times); recording a failure")
+            self.fail(key, f"stalled ({n} times within {proto.span(proto.STALL_WINDOW)})", ran)
         else:
             self.tq("release", key)
             self.exclude(key)
@@ -787,9 +787,9 @@ class Worker:
                     self.tq("release", key)
                 self.exclude(key)
             elif rc == X["run_unreadable"]:
-                say(f"{key}: disk unreadable, cannot tell whether training finished; releasing (not a failure), this job will claim it again in 10 minutes")
+                say(f"{key}: disk unreadable, cannot tell whether training finished; releasing (not a failure), this job will claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
                 self.tq("release", key)
-                self.later[key] = time.time() + 600
+                self.later[key] = time.time() + proto.UNREADABLE_WAIT
             elif rc == X["run_not_done"]:
                 say(f"{key} command ended normally but training is not done; releasing and recording a failure")
                 self.fail(key, "exit code 0 but not done", ran)

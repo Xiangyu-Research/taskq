@@ -687,7 +687,7 @@ def _no_claim(key):
 def unwanted(key, worker):
     """Why this task should not be sent to executor `worker` now, or None: it was stopped here, or it is no longer that executor's
     (released, or claimed by someone else). The hub asks while it moves a task's inputs. Read without the lock: each answer is one
-    small file, and a stop that lands just after it is seen by the next check (the claim is still the executor's)."""
+    small file, and a stop that lands just after it is seen by the next pass (the claim is still the executor's)."""
     stop = stopped_info(key)
     if stop is not None:
         return f"stopped ({stop})"
@@ -820,7 +820,7 @@ def cmd_retry(a):
 
 
 def _retry_workers(targets):
-    """taskq retry worker <machine>/<worker>: its failed pueue worker is started again at the next round, with the automatic
+    """taskq retry worker <machine>/<worker>: its failed pueue worker is started again at the next pass, with the automatic
     restarts counted from now."""
     if off_hub("retry"):
         return 2
@@ -837,7 +837,7 @@ def _retry_workers(targets):
             bad = 1
             continue
         events.add("taskq", f"taskq retry worker {t}: restarts count from here", kind=proto.EV_RETRY_CLEAR, key=proto.RETRY_WORKER + w["id"], site=m)
-        print(f"{t}: the next round starts it again when it has work")
+        print(f"{t}: the next pass starts it again when it has work")
     return bad
 
 
@@ -1148,13 +1148,13 @@ def cmd_stop(a):
             ST().put("stopped", k, f"{time.strftime('%F %T')}\t{a.why or ''}\n")
             w = str((ci or {}).get("worker", ""))
             if (ci or {}).get("assigned"):
-                print(f"stopped: {k} (assigned to {ci['assigned']}; the hub stops and releases it on its next check)")
+                print(f"stopped: {k} (assigned to {ci['assigned']}; the hub stops and releases it at its next pass)")
             elif not ci:
                 print(f"stopped: {k} (nobody is working on it; it will not be claimed again)")
             elif w.isdigit():
-                print(f"stopped: {k} (job {w} stops and releases within 30 seconds)")
+                print(f"stopped: {k} (job {w} stops and releases within {proto.span(proto.STOP_POLL + proto.STOP_WAIT)})")
             else:
-                print(f"stopped: {k} (held by {w}; the hub stops and releases it on its next check)")
+                print(f"stopped: {k} (held by {w}; the hub stops and releases it at its next pass)")
     return 0
 
 
@@ -1295,7 +1295,7 @@ def cmd_digest(a):
                 low = True
         out.append(f"D {'low' if low else 'ok'}")
     try:
-        boot = open("/proc/sys/kernel/random/boot_id").read().strip() or "-"
+        boot = open(proto.BOOT_ID).read().strip() or "-"
     except OSError:
         boot = "-"
     out.append(f"K {boot}")
@@ -1304,7 +1304,7 @@ def cmd_digest(a):
 
 
 def run(args):
-    """taskq.py <args> in this process (argument list or a shell string) -> (exit code, stdout, stderr): the hub's own rounds
+    """taskq.py <args> in this process (argument list or a shell string) -> (exit code, stdout, stderr): the hub's own passes
     edit the hub queue this way (relay, advance)."""
     import contextlib
     import io

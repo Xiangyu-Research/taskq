@@ -118,8 +118,8 @@
       const hours = Math.round(d.window / 3600);
       return h("section", {class: "hero"},
         h("p", {class: "headline state " + shape}, text),
-        h("p", {class: "muted"}, d.checked == null ? "No health check has run yet."
-          : ["As of the health check at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago). `,
+        h("p", {class: "muted"}, d.checked == null ? "No pass has run yet."
+          : ["As of the pass at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago). `,
             `Last ${hours} hours: ${d.done} done, ${d.failed} failed.`]));
     }
 
@@ -356,8 +356,8 @@
       paint(d) {
         doc = d;
         document.title = "taskq · tasks";
-        asof.replaceChildren(...(d.checked == null ? ["No health check has run yet."]
-          : ["As of the health check at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago).`]));
+        asof.replaceChildren(...(d.checked == null ? ["No pass has run yet."]
+          : ["As of the pass at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago).`]));
         draw();
       },
       start: draw,

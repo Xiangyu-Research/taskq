@@ -128,7 +128,7 @@ for args in (["status"], ["status", "--all"]):
        there.returncode == here.returncode and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:] and there.stdout.count("\n") > 3
        and there.stderr == "", (here.stdout, there.stdout, there.stderr))
 here, there = on_hub("problems"), dev("problems")
-ok("taskq problems: the same as on the hub", there.returncode == here.returncode == 0 and there.stdout == here.stdout and "as of the health check" in there.stdout,
+ok("taskq problems: the same as on the hub", there.returncode == here.returncode == 0 and there.stdout == here.stdout and "as of the pass" in there.stdout,
    (here.stdout, there.stdout, there.stderr))
 tasks = json.loads(dev("hub", "get", "tasks").stdout)
 key = tasks["tasks"][0]["key"]

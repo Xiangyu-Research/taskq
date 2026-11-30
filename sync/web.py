@@ -17,7 +17,7 @@ On both, paths are taken as written: one that needs decoding or tidying to match
 cannot disagree about what is under a mount, and a device signs the very path it sends.
 
 The front proxies are the hub's ui_proxy in the machine table, the device keys the ones taskq device made. The file service
-reads neither the table nor the hub database: each health round hands the proxy addresses over in <server dir>/proto.UI_FRONT
+reads neither the table nor the hub database: each pass hands the proxy addresses over in <server dir>/proto.UI_FRONT
 (record), taskq device writes the keys under <server dir>/proto.DEVICES, and the file service reads both again whenever they
 change. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names
 and devices with the keys that are there now.
@@ -309,7 +309,7 @@ def read_front(d):
 
 
 def record(d, proxies):
-    """The health round: hand the hub's front proxy addresses to the file service in d (none: take the record away) -> whether
+    """In each pass: hand the hub's front proxy addresses to the file service in d (none: take the record away) -> whether
     that changed the record."""
     p = os.path.join(d, P.UI_FRONT)
     want = sorted(set(proxies))

@@ -29,12 +29,12 @@ class NoSlot(RuntimeError):
 
 class OldBundle(RuntimeError):
     """The bundle in use on that machine has no such script or operation (it is older than this core); bundle None: there is no
-    bundle in use there yet (a new root, before the health check first pushes one)."""
+    bundle in use there yet (a new root, before a pass first pushes one)."""
 
     def __init__(self, bundle, script, what):
         self.bundle = bundle
         super().__init__(f"the bundle {bundle} on that machine has no {script} {what}" if bundle else
-                         f"that machine has no bundle in use yet, so no {script} {what} (the health check pushes one)")
+                         f"that machine has no bundle in use yet, so no {script} {what} (the next pass pushes one)")
 
 
 ERR_LINE = re.compile(r"(?:[\w.]*(?:Error|Exception)\b|错误|[\w.-]+: (?:error|错误))")  # start of an error line: exception name (last line of a Traceback), the Chinese word for error, "<program>: error"; the Chinese alternative stays because other programs print it, not our format
@@ -139,13 +139,13 @@ def set_nice(name, keys, nice):
 
 
 def push_nice(name, keys, nice, dry=False):
-    """taskq nice on the hub, for keys assigned to executor name: change their nice in its queue now, as the health check's rnice
-    would on its next round (only that field, only those keys) → lines to print. Left as is there: keys not sent yet (staging
+    """taskq nice on the hub, for keys assigned to executor name: change their nice in its queue now, as the next pass's rnice
+    would (only that field, only those keys) → lines to print. Left as is there: keys not sent yet (staging
     sends the hub's nice), done, failed or bad ones (rnice skips them too); a running one keeps running, only its stored nice
-    changes. Not reachable (unreachable) or queue unreadable: nothing is sent (no new connection), the health check follows later.
+    changes. Not reachable (unreachable) or queue unreadable: nothing is sent (no new connection), a later pass follows.
     dry: only the lines, with "would set"."""
     L = conf(name)["label"]
-    later = "the health check sets it there once it can read that queue"
+    later = "a pass sets it there once it can read that queue"
     why = unreachable(name)
     if why:
         return [f"{L}: not contacted ({why}); {later}"]
@@ -190,9 +190,9 @@ def push_forget(name, keys):
 
 def push_stop(name, keys, why):
     """taskq rm, move or now on the hub, for keys assigned to executor name: stop them in its queue now (taskq.py stop there), as the
-    health check's rstop would on its next round → lines to print. Not reachable (unreachable): nothing is sent."""
+    next pass's rstop would → lines to print. Not reachable (unreachable): nothing is sent."""
     L = conf(name)["label"]
-    later = "the health check stops it there on its next round"
+    later = "the next pass stops it there"
     why = unreachable(name)
     if why:
         return [f"{L}: not contacted ({why}); {later}"]

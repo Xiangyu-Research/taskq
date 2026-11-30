@@ -47,7 +47,7 @@ echo b > "$T/head"
 (WORKER_ID=site-pueue-gpu1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_HEAD_CMD=$HEADCMD exec bash "$HERE/worker_start.sh") > "$T/w6d.out" 2>&1 &
 wpid=$!
 waitfor 20 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "outside Slurm: exits after idling past IDLE_EXIT (exit 0)" '[[ $rc == 0 ]] && grep -q "exiting (the next check starts it again when there are tasks ready)" $T/w6d.out'
+check "outside Slurm: exits after idling past IDLE_EXIT (exit 0)" '[[ $rc == 0 ]] && grep -q "exiting (the next pass starts it again when there are tasks ready)" $T/w6d.out'
 fi
 
 if want 6b; then

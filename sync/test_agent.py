@@ -171,7 +171,7 @@ def clock_tests():
         tick("2026-11-22 10:05")
         ok("clock: the same minute twice (restart, execv) runs it once", got == [], got)
         tick("2026-11-22 10:31")
-        ok("clock: after a gap, entries due in the last CATCHUP minutes run once each", got == ["echo registry"], got)
+        ok("clock: after a gap, entries due in the last CATCHUP run once each", got == ["echo registry"], got)
         tick("2026-11-22 10:40")
         ok("clock: and one due just inside the window too", got == ["echo health"], got)
         tick("2026-11-22 13:31")
@@ -272,6 +272,12 @@ def watch_tests():
         drive(1)
         ok("watch: an entry whose command changed runs at once; the exit code is in the sha",
            w.report()["s"][0] == A.sha256(b"3\nb") and len(changes) == 4, (w.report(), changes))
+
+        write(".bashrc", "export WATCH_RC=1\n")
+        put([["e", 0.3, "echo \"$PATH ${WATCH_RC:-none}\" > env"]])
+        drive(1)
+        ok("watch: commands run with the agent's clean environment, ~/.bashrc not read", words("env") == [A.BASE_PATH, "none"], words("env"))
+        os.remove(os.path.join(h, ".bashrc"))
 
         put([["o", 0.5, "echo start >> olog; sleep 0.8; echo end >> olog"]])
         drive(3)

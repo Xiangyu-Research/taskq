@@ -187,7 +187,7 @@ def problem(pid, p):
         if kind == "taskq":
             return f"Cannot read the task queue on {L(part[1])}, so its jobs are unknown"
         if kind == "collect":
-            return f"Collecting job status on {L(part[1])} failed; results are unknown this round and no task is released"
+            return f"Collecting job status on {L(part[1])} failed; results are unknown this pass and no task is released"
         if kind == "pueued":
             return f"The task queue on {L(part[1])} is not responding; jobs and analysis there may have stopped"
         if kind == "pueue" and "label" in d:
@@ -228,7 +228,7 @@ def problem(pid, p):
                 return f"{site} is running {key_name(key)}, but the hub queue has not assigned it there; it may be training twice"
         if kind == "relayadd":
             what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive", env_build="build env").get(d.get("step"), "next step")
-            return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next check retries"
+            return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next pass retries"
         if kind == "topup":
             return f"Submitting more jobs to {L(part[1])} failed; its queue will slowly drain"
         if kind == "advance":

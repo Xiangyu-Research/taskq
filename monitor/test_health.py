@@ -135,7 +135,7 @@ ok("hub queue unreadable -> reported", "taskq:hub" in H.check(snap(taskq={"hub":
 ok("hub queue off (queue switch) -> reported after 60 minutes", H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])})).get("tqoff:hub", {}).get("after") == 60)
 bq = [dict(tqrow(INF, "blocked", None), note="waiting for x, failed 2 times"), dict(tqrow(MET2, "claimed", PH), assigned=PH)]
 P = H.check(snap(taskq={"hub": dict(enabled=True, paused=False, tasks=bq)}))
-ok("blocked tasks in the hub queue are not reported by the health check (relay reports tqblocked when all executors skipped it)", f"tqblocked:{INF}" not in P)
+ok("blocked tasks in the hub queue are not reported by a pass (relay reports tqblocked when all executors skipped it)", f"tqblocked:{INF}" not in P)
 
 
 import subprocess  # noqa: E402
@@ -382,13 +382,13 @@ out = run({**A, **D}, datetime(2026, 10, 17, 10, 0))
 ok("pushed once it lasted long enough", len(out) == 1 and "Cannot read the status of Slurm" in out[0][1])
 B = {f"code:{PH}": dict(msg="g", level="normal", kind="state", after=0), f"gpulog:{PH}": dict(msg="l", level="normal", kind="state", after=0)}
 out = run(B, datetime(2026, 10, 17, 10, 30))
-ok("several in one round: one message", len(out) == 1 and " (2 items)" in out[0][0] and out[0][1].count("\n- ") == 1)
+ok("several in one pass: one message", len(out) == 1 and " (2 items)" in out[0][0] and out[0][1].count("\n- ") == 1)
 INFOS = {f"idle:{PH}:gpu1": dict(msg="only running jobs left", level="info", kind="state", after=0)}
 ok("info level is not pushed", run(INFOS, datetime(2026, 10, 17, 11, 0)) == [])
 F = {"down:site-slurm": dict(msg="Slurm unreachable", level="normal", kind="state", after=0)}
 d3 = datetime(2026, 10, 18, 12, 0)
 out = run(F, d3)
-ok("flapping: gone for a round and back within PROBLEM_KEEP -> not pushed again (keeps when it started)",
+ok("flapping: gone for a pass and back within PROBLEM_KEEP -> not pushed again (keeps when it started)",
    len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and run(F, d3 + timedelta(hours=1)) == []
    and NT.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00")
 ok("back after PROBLEM_KEEP: a new problem, pushed again", run({}, d3 + timedelta(hours=2)) == []
@@ -416,7 +416,7 @@ ok("more problems with a cause already pushed: not pushed until they double", ru
 MORE2 = {f"tqroom:n{i}": dict(ROOM["tqroom:k0"], data=dict(key=f"n{i}", places=["a", "b"])) for i in range(50)}
 out = run({**ROOM, **MORE, **MORE2}, d5 + timedelta(hours=1))
 ok("pushed again once they double (192 -> 392)", len(out) == 1 and "+391 more" in out[0][1])
-ok("a round without the cause ends it: the next one is pushed", run({}, d5 + timedelta(hours=2)) == []
+ok("a pass without the cause ends it: the next one is pushed", run({}, d5 + timedelta(hours=2)) == []
    and len(run({"tqroom:z": ROOM["tqroom:k0"]}, d5 + timedelta(hours=3))) == 1)
 N = {"notice:board": dict(msg="board waiting for confirmation", level="normal", kind="state", after=0)}
 ok("notices are not pushed, only listed under problems", run(N, datetime(2026, 10, 17, 11, 30)) == []
@@ -426,7 +426,7 @@ _out = run(N, datetime(2026, 10, 17, 12, 0))
 ok("a notice set with --push is pushed (its data's push overrides the rule for notices); the others still not",
    len(_out) == 1 and "look now" in _out[0][1] and "board waiting" not in _out[0][1])
 
-# ---------------- feed / advance errors do not stop the health check ----------------
+# ---------------- feed / advance errors do not stop the pass ----------------
 import types  # noqa: E402
 got = {}
 feed_calls = []
@@ -441,7 +441,7 @@ adv.run = lambda s, dry=False, say=None: 1 / 0
 sys.modules["advance"] = adv
 sys.argv = ["health.py"]
 H.main()
-ok("advance.py failed: reported, the health check still finishes",
+ok("advance.py failed: reported, the pass still finishes",
    "advance:error" in got and "ZeroDivisionError" in got["advance:error"]["msg"])
 ok("sending has one entry point: feed.run_all called once, its problems arrive, health does not import relay directly",
    feed_calls[-1:] == [False] and got.get("x:y", {}).get("msg") == "z" and "relay:error" not in got)
@@ -453,7 +453,7 @@ ok("a dry run (taskq plan) pushes no bundle", "code" not in feed_calls and "gath
 sys.modules["feed"] = None  # import fails
 got.clear()
 H.main()
-ok("feed.py import failed: feed:error reported, the health check still finishes", "feed:error" in got and "advance:error" in got)
+ok("feed.py import failed: feed:error reported, the pass still finishes", "feed:error" in got and "advance:error" in got)
 
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
@@ -747,7 +747,7 @@ finally:
     pause(PH, False)
     del H.M.MACHINES["loc"]
 
-# the hub's file server: only probed (taskq hub run keeps it running), never started by the round
+# the hub's file server: only probed (taskq hub run keeps it running), never started by the pass
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync"))
 import tunnel as _TU  # noqa: E402
 _lock0, _bind0 = _TU.LOCK, os.environ.get("TUNNEL_BIND")
@@ -866,7 +866,7 @@ finally:
     for _v in ("TASKQ_PUSH_URL", "TASKQ_PUSH_DETAIL"):
         os.environ.pop(_v, None)
 
-# web_front: each real round hands the hub's ui_proxy to the file service (serve.front in its dir); a failure is the problem web:<hub>
+# web_front: each real pass hands the hub's ui_proxy to the file service (serve.front in its dir); a failure is the problem web:<hub>
 _hubm = H.M.MACHINES["hub"]
 try:
     _hubm["ui_proxy"] = ("172.18.255.10", "fd00::1")

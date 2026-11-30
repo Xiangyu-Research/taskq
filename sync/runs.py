@@ -2,7 +2,7 @@
 """Runs: a command typed on a signed-in machine, run on the hub by the file service (protocol: proto.py, API_RUN and around it).
 
 The file service (sync/web.py) takes POST runs, GET runs/<id> and POST runs/<id>/stop from devices and hands them to Runs.
-Each run has a private dir under <server dir>/proto.RUN_DIR: run.json (the request as the hub took it), stdin, files/, out and
+Each run has a private dir under <server dir>/proto.RUN_DIR: run.json (the request as the hub took it), stdin, out and
 err (what the command prints, as it prints it), pid (the wrapper's), pgid (the command's process group), rc (its exit code,
 written once it ends), stop (when a stop was asked and which signal went last), seen (its mtime: the device's last read).
 
@@ -37,7 +37,6 @@ import proto as P  # noqa: E402
 
 RID_RE = re.compile(P.RUN_ID)
 COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-FILE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 ALIVE = ("running", "stopping")
 STARTING = 30  # seconds a run without its wrapper's pid still counts as starting
 PRUNE_EVERY = 60
@@ -61,12 +60,12 @@ def read_json(p):
 
 
 def live_project(live=None):
-    """The hub's live project as its health round records it (live: that file, default proto.LIVE) -> (its dir, its origin);
+    """The hub's live project as each pass records it (live: that file, default proto.LIVE) -> (its dir, its origin);
     raises Refused (failed) when there is none."""
     o = read_json(live or os.path.expanduser(P.LIVE))
     repo = o.get("repo") if isinstance(o, dict) else None
     if not repo or not os.path.isfile(os.path.join(repo, project.NAME)):
-        raise Refused("failed", "the hub has no live project yet (its health check records it)")
+        raise Refused("failed", "the hub has no live project yet (each pass records it)")
     return repo, o.get("origin")
 
 
@@ -260,19 +259,11 @@ class Runs:
             raise Refused("forbidden", f"taskq {' '.join(argv[:len(words.split())])} needs scope {need}"
                                        + (f" with {', '.join(P._given(rest, c['raises']))}" if need != c["scope"] else "")
                                        + f"; {caller.kind} {caller.name} has {caller.scope}")
-        stdin, files, proj, cols = o.get("stdin"), o.get("files") or {}, o.get("project"), o.get("cols")
+        stdin, proj, cols = o.get("stdin"), o.get("project"), o.get("cols")
         if stdin is not None and not (isinstance(stdin, str) and len(stdin.encode()) <= P.RUN_TEXT):
             raise Refused("bad_request", f"stdin is text of at most {P.RUN_TEXT} bytes, or null")
         if cols is not None and not (isinstance(cols, int) and not isinstance(cols, bool) and 0 < cols < 10000):
             raise Refused("bad_request", "cols is the terminal's width (a whole number), or null")
-        slots = P.command_files(argv, len(words.split()), c["files"])
-        if not isinstance(files, dict) or set(files) != set(slots):
-            raise Refused("bad_request", "files must hold the content of each file option's file, keyed by its place in argv"
-                                         + (f" ({', '.join(argv[int(i)] for i in sorted(slots, key=int))})" if slots else " (here: none)"))
-        for i, f in files.items():
-            if not (isinstance(f, dict) and set(f) == set(P.RUN_FILE) and isinstance(f["name"], str) and isinstance(f["text"], str)
-                    and len(f["text"].encode()) <= P.RUN_TEXT):
-                raise Refused("bad_request", f"files[{i}] is {{name, text}}, text of at most {P.RUN_TEXT} bytes")
         if proj is not None and not (isinstance(proj, dict) and set(proj) == set(P.RUN_PROJECT[:2]) and isinstance(proj.get("origin"), str)
                                      and COMMIT_RE.fullmatch(str(proj.get("commit")))):
             raise Refused("bad_request", "project is {origin, commit} (a full commit id), or null")
@@ -290,9 +281,9 @@ class Runs:
                 where, state["behind"] = self.tree(live, proj["commit"])
             elif need != "read":
                 raise Refused("bad_request", f"commit {proj['commit'][:12]} is not on origin/main of {origin}: push it first{why}")
-        return self.spawn(caller, argv, words, rest, need, P.command_follows(c, rest), state, where, stdin, files, cols)
+        return self.spawn(caller, argv, words, rest, need, P.command_follows(c, rest), state, where, stdin, cols)
 
-    def spawn(self, caller, argv, words, rest, need, follow, state, where, stdin, files, cols):
+    def spawn(self, caller, argv, words, rest, need, follow, state, where, stdin, cols):
         with self.lock:
             if len(self.running()) >= P.RUN_MOST:
                 raise Refused("busy", f"not started: the hub already runs {P.RUN_MOST} commands for devices; try again shortly")
@@ -301,19 +292,10 @@ class Runs:
             rid = secrets.token_hex(8)
             rd = self.dir(rid)
             os.mkdir(rd, 0o700)
-            run_argv = list(argv)
-            slots = P.command_files(argv, len(words.split()), P.API_COMMANDS[words][2])
-            if files:
-                os.mkdir(os.path.join(rd, "files"), 0o700)
-            for i, f in files.items():
-                name = FILE_NAME_RE.sub("_", os.path.basename(f["name"]))[:100].lstrip(".") or "file"
-                p = os.path.join(rd, "files", f"{i}-{name}")
-                write_text(p, f["text"])
-                run_argv[int(i)] = slots[i] + p
             if stdin is not None:
                 write_text(os.path.join(rd, "stdin"), stdin)
             by = f"{caller.kind} {caller.name}"
-            meta = dict(id=rid, device=caller.name, by=by, argv=argv, run_argv=run_argv, words=words, rest=rest, scope=need,
+            meta = dict(id=rid, device=caller.name, by=by, argv=argv, words=words, rest=rest, scope=need,
                         follow=follow, project=state, dir=where, cols=cols, started=time.time(), core=CORE)
             write_json(os.path.join(rd, "run.json"), meta)
             env = {k: v for k, v in os.environ.items() if k not in project.REBASE}
@@ -493,7 +475,7 @@ def wrap(rd):
     if meta.get("cols"):
         env["COLUMNS"] = str(meta["cols"])
     sin = os.path.join(rd, "stdin")
-    argv = [sys.executable, os.path.join(meta["core"], "bin", "taskq"), "--project", meta["dir"], *meta["run_argv"]]
+    argv = [sys.executable, os.path.join(meta["core"], "bin", "taskq"), "--project", meta["dir"], *meta["argv"]]
     try:
         with open(sin, "rb") if os.path.exists(sin) else open(os.devnull, "rb") as f:
             p = subprocess.Popen(argv, cwd=meta["dir"], env=env, stdin=f, start_new_session=True)

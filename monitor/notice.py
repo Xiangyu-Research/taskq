@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Problems and notices from the health check, stored in the hub database (queue/db.py).
+"""Problems and notices from the passes, stored in the hub database (queue/db.py).
 
     taskq problems [--all] [--json]                    what needs you (the same list as taskq status) and due notices;
                                                        --all: also info problems, those not reported yet and notices still waiting for --at
@@ -7,7 +7,7 @@
                                                        --push: push it to the phone like other problems (notices are only listed otherwise)
     taskq notice clear <name>...                       remove notices (a missing one is not an error)
 
-The health check reports each due notice as problem notice:<name> until it is cleared. Problems disappear once solved.
+Each pass reports each due notice as problem notice:<name> until it is cleared. Problems disappear once solved.
 Names use only letters, digits, _ and -.
 """
 import argparse
@@ -33,7 +33,7 @@ def open_db(write=True):
 
 # ---------------- problems ----------------
 def problems(db):
-    """-> ({id: problem dict}, time of the last check or None)."""
+    """-> ({id: problem dict}, time of the last pass or None)."""
     if not D.has(db, "problem"):
         return {}, None
     return {pid: json.loads(b) for pid, b in db.execute("SELECT id, body FROM problem")}, D.get_meta(db, "checked")
@@ -91,7 +91,7 @@ def problem_rows(probs, everything=False):
         except Exception:  # noqa: BLE001
             pl = p.get("msg")
         r = dict(p, id=pid, plain=pl, type=proto.alert_type(pid))
-        if r.get("cause") is None:  # saved by a health check before causes
+        if r.get("cause") is None:  # saved by a pass before causes
             r.update(cause=proto.alert_cause(pid, p.get("data")), push=proto.alert_push(pid, p.get("data")) and p.get("level") != "info",
                      members=1)
         rows.append({k: r.get(k) for k in proto.OVERVIEW_PROBLEM})
@@ -99,7 +99,7 @@ def problem_rows(probs, everything=False):
 
 
 def cmd_problems(argv):
-    ap = argparse.ArgumentParser(prog="taskq problems", description="Problems found by the last health check, and notices")
+    ap = argparse.ArgumentParser(prog="taskq problems", description="Problems found by the last pass, and notices")
     ap.add_argument("--all", action="store_true", help="also list info problems, those not reported yet (waiting for after) and notices "
                     "still waiting for their --at")
     ap.add_argument("--json", action="store_true", help="one line of JSON (proto.PROBLEMS_TOP; each problem proto.OVERVIEW_PROBLEM, "
@@ -133,7 +133,7 @@ def cmd_problems(argv):
 def main(argv):
     if argv[:1] == ["problems"]:
         return cmd_problems(argv[1:])
-    ap = argparse.ArgumentParser(prog="taskq notice", description="Notices reported by the health check (taskq problems --all lists them)")
+    ap = argparse.ArgumentParser(prog="taskq notice", description="Notices reported by the passes (taskq problems --all lists them)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("set", help="add a notice or change it")
     p.add_argument("name")

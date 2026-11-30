@@ -295,8 +295,6 @@ r = dev("notice", "set", "--push", "testnote", input="read from stdin\n")
 _nj = json.loads(on_hub("problems", "--all", "--json").stdout)["notices"]
 ok("taskq notice set --push with its text on stdin", r.returncode == 0 and [(x["text"], x["push"]) for x in _nj if x["name"] == "testnote"]
    == [("read from stdin", True)], (r.stderr, _nj))
-ok("file options: the places in argv of their values, before a bare --",
-   P.command_files(["add", "--sheet", "a.json", "--sheet=b.json", "--", "--sheet", "c"], 1, ("--sheet",)) == {"2": "", "3": "--sheet="})
 r = dev("add", "--spec-stdin", "--exp", "arch_m", input="{}")
 ok("taskq add --spec-stdin needs scope admin", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin with --spec-stdin" in r.stderr, r.stderr)
 r = dev("queue", "--clear")

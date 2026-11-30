@@ -5,9 +5,9 @@
     taskq status --all         every task, grouped by state, each group by machine
     taskq status <word>...     the tasks whose key contains every word
 
-Reads only what is on the hub: the hub queue, executor state recorded by relay.py each round (hubstate.sites), problems,
+Reads only what is on the hub: the hub queue, executor state recorded by relay.py each pass (hubstate.sites), problems,
 notices and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
-health round (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
+pass (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
 builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
 """
 import os

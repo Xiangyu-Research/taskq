@@ -201,10 +201,10 @@ def worker_cmd(name, w):
 
 def digest_cmd(name):
     """One squeue call -> sorted lines "J <kind> <state> <count>": kind from the submitted script (FILES, squeue %o), other jobs
-    "other"; squeue failing exits 1 (not read as "no jobs")."""
+    "other"; squeue failing exits 1 (not read as "no jobs"). ~/.bashrc first: squeue is often on PATH only after it."""
     kind = "".join(f'b == "{f}" ? "{k}" : ' for k, f in FILES.items())
     prog = f'NF {{ c = substr($0, length($1) + 2); split(c, w, " "); n = split(w[1], p, "/"); b = p[n]; print "J", ({kind}"other"), $1 }}'
-    return proto.WATCH_SCHED_EVERY, (f"q=$(squeue -h -u \"$USER\" -o '%T|%o') || exit 1; printf '%s\\n' \"$q\" | awk -F'|' {shlex.quote(prog)} "
+    return proto.WATCH_SCHED_EVERY, (f"[ ! -f ~/.bashrc ] || . ~/.bashrc; q=$(squeue -h -u \"$USER\" -o '%T|%o') || exit 1; printf '%s\\n' \"$q\" | awk -F'|' {shlex.quote(prog)} "
                                      "| LC_ALL=C sort | uniq -c | awk '{print $2, $3, $4, $1}'")
 
 

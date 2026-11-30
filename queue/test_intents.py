@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for intents.py: taskq rm of a task in use, rm --exp, move and taskq intents, advanced round by round, on a temp hub database
+"""Tests for intents.py: taskq rm of a task in use, rm --exp, move and taskq intents, advanced pass by pass, on a temp hub database
 with the fixture config; pushes to executors are faked (no machine contacted).
   1. rm: unclaimed removed at once; in use stopped (pushed to its executor), removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
@@ -73,10 +73,10 @@ ok("rm: the one in use is stopped, the stop pushed to its executor, an rm intent
    taskq.stopped_info(K[0]) and pushed[-1] == ("site-pueue", [K[0]], "taskq rm") and it_of(K[0], "rm")["state"] == I.ACTIVE)
 ok("rm again: refused politely (already being removed)", cli("rm", K[0]) == 0 and len(I.rows(key=K[0])) == 1)
 I.run()
-ok("round: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")["state"] == I.ACTIVE)
+ok("pass: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-pueue", K[0])
 lines, edited, stuck = I.run()
-ok("round after the release: removed, intent done", K[0] not in keys() and it_of(K[0], "rm")["state"] == "done" and edited and not stuck)
+ok("pass after the release: removed, intent done", K[0] not in keys() and it_of(K[0], "rm")["state"] == "done" and edited and not stuck)
 tq("take", "--worker", "site-pueue", "--assign", K[2])
 cli("rm", K[2])
 tq("resume", K[2])
@@ -94,10 +94,10 @@ ok("move: stopped where it is, the stop pushed", cli("move", k, "--to", "site-sl
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
 I.run()
-ok("round while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
+ok("pass while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-pueue", k)
 I.run()
-ok("round after the release: our stop resumed, still active", not taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
+ok("pass after the release: our stop resumed, still active", not taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("take", "--worker", "site-slurm", "--assign", k)
 I.run()
 ok("assigned to the target: done, only() empty", it_of(k, "move")["state"] == "done" and I.only() == {})
@@ -129,7 +129,7 @@ tq("take", "--worker", "site-pueue", "--assign", kn)
 cli("rm", kn)
 tq("release", "--worker", "site-pueue", kn)
 lines, edited, _ = I.run(dry=True)
-ok("dry round: says what it would do, changes nothing", any(f"would remove {kn}" in x for x in lines) and not edited and kn in keys(), lines)
+ok("dry pass: says what it would do, changes nothing", any(f"would remove {kn}" in x for x in lines) and not edited and kn in keys(), lines)
 I.run(kinds=("move",))
 ok("kinds: other kinds are left for later", kn in keys())
 I.run(kinds=("rm",))
