@@ -194,34 +194,10 @@ def export(root, force=False):
     return new
 
 
-REBASE = ("TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_CONFIG", "TASKQ_PLUGINS")
-
-
-def rebase(old, new, env=None):
-    """Paths under old in the REBASE variables of env (each :-separated part) moved under new -> {name: value} of the changed ones. old is compared by real path."""
-    env = os.environ if env is None else env
-    o = os.path.realpath(old)
-    out = {}
-    for k in REBASE:
-        v = env.get(k)
-        if not v:
-            continue
-        parts = []
-        for p in v.split(os.pathsep):
-            r = os.path.realpath(p)
-            rel = os.path.relpath(r, o) if r == o or r.startswith(o + os.sep) else None
-            parts.append(p if rel is None else os.path.normpath(os.path.join(new, rel)))
-        nv = os.pathsep.join(parts)
-        if nv != v:
-            out[k] = nv
-    return out
+ENV_VARS = ("TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_CONFIG", "TASKQ_PLUGINS")
 
 
 def main(argv):
-    if argv and argv[0] == "rebase" and len(argv) == 3:
-        for k, v in rebase(argv[1], argv[2]).items():
-            print(f"export {k}={shlex.quote(v)}")
-        return 0
     if not argv or argv[0] != "sh" or len(argv) not in (1, 3) or (len(argv) == 3 and argv[1] != "--project"):
         print(__doc__.split("\n\n")[-1].rstrip(), file=sys.stderr)
         return 2

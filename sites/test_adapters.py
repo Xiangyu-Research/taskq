@@ -327,11 +327,11 @@ def resident():
             j = status()[0]
             assert j["state"] == "stopped" and j["rc"] == 0 and j["stop"], j
             assert open(os.path.join(home, f"{w['id']}.log")).read() == "stopped\n"
-            assert RS.stop_worker("site-res", run, w) == (False, f"jobs.py: nothing running for {w['id']}")
+            assert RS.stop_worker("site-res", run, w) == (True, f"jobs.py: nothing running for {w['id']}")
             d3 = run(dig)
             assert d3[0] == 0 and d3 != d1 and f"1 {w['id']} stopped\n" in d3[1], d3
-            ok("resident.stop_worker: SIGTERM reaches the worker, which exits 0, and its job is stopped; stopping again is not ok "
-               "(nothing runs); the digest changes when a job ends and stays the same while nothing changes")
+            ok("resident.stop_worker: SIGTERM reaches the worker, which exits 0, and its job is stopped; stopping one that has ended "
+               "is ok too; the digest changes when a job ends and stays the same while nothing changes")
 
             pids = json.load(open(J.path(jd, 2, "pid")))
             for k in ("wrapper", "main"):

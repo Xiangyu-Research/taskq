@@ -97,9 +97,9 @@ def start_worker(name, run, w):
 
 def stop_worker(name, run, w):
     """Stop worker w for a drain: SIGTERM to its job's main process (the worker), which stops its trainings, releases its tasks
-    and exits 0 → (ok, output)."""
+    and exits 0 → (ok, output); one not running counts as stopped."""
     rc, out = run(jobs_cmd(name, "stop", shlex.quote(w["id"])))
-    return rc == 0, out.strip()[-200:]
+    return rc in (0, proto.EXIT["job_none"]), out.strip()[-200:]
 
 
 def start(name, subs, run):
