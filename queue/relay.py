@@ -220,7 +220,7 @@ def io_jobs(s, step, key, since=0):
     """The hub's jobs (s["jobs"][hub]) of step and key started since `since`, oldest first. Lost ones (the hub restarted under
     them) are left out, so their step is queued again at once."""
     name = f"{step}:{key}"
-    return [j for j in s["jobs"].get(M.hub()) or [] if j["name"] == name and j["state"] != "lost" and j["started"] >= since - 60]
+    return [j for j in (s.get("jobs") or {}).get(M.hub()) or [] if j["name"] == name and j["state"] != "lost" and j["started"] >= since - 60]
 
 
 def io_job(s, step, key, since=0):
@@ -813,7 +813,7 @@ def env_builds(s, name, rows, now, dry, stuck):
         return []
     env, v = nb
     hub, L = M.hub(), M.machine(name)["label"]
-    if any(j["name"].startswith(f"{proto.ENV_BUILD}:{name}:") and j["state"] == "running" for j in s["jobs"].get(hub) or []):
+    if any(j["name"].startswith(f"{proto.ENV_BUILD}:{name}:") and j["state"] == "running" for j in (s.get("jobs") or {}).get(hub) or []):
         return []
     what = f"env {env} on {L} ({v}, {st[env]})"
     if dry:
