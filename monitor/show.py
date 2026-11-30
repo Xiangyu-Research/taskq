@@ -3,7 +3,7 @@
 
     taskq show <key> [--json]                       the page (on the hub)
     taskq show <key> --spec [--json]                its spec and state in the queue here (--json: the resolved spec)
-    taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, hub task records (queue/tasklog.py)
+    taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, its hub jobs (queue/tasklog.py)
 
 The page: its word (as taskq status shows it), where it is claimed and since when, stop and missing-input marks, failures that count toward
 the retry limit and when an executor may take it again, why the last pass sent it to no executor (each executor's reason,
@@ -170,8 +170,8 @@ def main(argv):
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--spec", action="store_true", help="its spec and state in the queue here: run_task.sh line, env, cmd, out, done, inputs, "
                    "failure and skip records, the end of the last failed run's log (--json: the resolved spec)")
-    g.add_argument("--log", action="store_true", help="its history: each training part (part logs), event log rows about it, hub task "
-                   "records (--json: proto TASKLOG_*)")
+    g.add_argument("--log", action="store_true", help="its history: each training part (part logs), event log rows about it, its hub "
+                   "jobs (--json: proto TASKLOG_*)")
     ap.add_argument("--data", help="with --log: the data dir (default: this machine's)")
     ap.add_argument("--json", action="store_true", help="one line of JSON")
     a = ap.parse_args(argv)

@@ -1,6 +1,6 @@
 # taskq
 
-A general task scheduler: a hub queue on one machine (the hub), executors (workstations with resident pueue workers, Slurm clusters)
+A general task scheduler: a hub queue on one machine (the hub), executors (workstations with resident workers, Slurm clusters)
 joined through a machine table that claim tasks from the queue, train, and release them. Data has one home (the store): inputs are
 sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed, and executor
 disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
@@ -33,13 +33,10 @@ run it again after an update that adds or removes a skill (on the hub, `taskq hu
 is general; a project adds its own notes in `.claude/taskq/<skill name without taskq->.md` (`check.md`, `add.md`, ...), which each skill reads first.
 
 Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to build envs from env specs
-`<config>/specs/*.yml`), ssh; [pueue](https://github.com/Nukesor/pueue) on pueue machines, the hub and the store
-(`queue/install_pueue.sh` installs it, checking each file's sha256: pinned for the default version, given on the command line for any
-other); conda on executors (the machine table's `conda`).
-`taskq site setup [machine]` creates each machine's pueue daemon and groups and writes its agent clock (boot step and the project's
-timed commands). For another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it
-writes there comes from the current core and project, and a new machine can be set up before a pass has reached it. On the hub, where
-`taskq hub run` is up, only that process starts the pueue daemon.
+`<config>/specs/*.yml`), ssh; conda on executors (the machine table's `conda`).
+`taskq site setup [machine]` writes a machine's agent clock (the GPU usage log at boot and the project's timed commands). For
+another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it writes there comes
+from the current core and project, and a new machine can be set up before a pass has reached it.
 
 ## Project (`.taskq.toml`)
 
@@ -66,7 +63,7 @@ copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass o
 | file | what it holds |
 |---|---|
 | `.taskq.toml` | settings: where config, plugins and experiment tables are, what bundles carry, cron entries, state dir, automatic parts |
-| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup), executor roots and scheduling (pueue workers, Slurm jobs with their QOS, how many tasks to keep ready) |
+| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup), executor roots and scheduling (resident workers, Slurm jobs with their QOS, how many tasks to keep ready) |
 | `<config>/specs/<env>.yml` | envs built on executors from a description (`sites/envs.py`) |
 | `<plugins>/recipes.py` | recipes: how a kind of task runs, which env and data it needs, and how it counts as done |
 | the files `experiments` matches | experiment table `EXPERIMENTS`, `FINAL`: what each experiment trains, which steps run after it, where each step may run (`place`) and what it is called in pushes (`label`, `quiet`) |
@@ -87,11 +84,11 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
-| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |
+| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
 | `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
-| `taskq retry` | run failed or skipped tasks again now: clears skips and the failure record here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
+| `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and on the executor, and its failed hub jobs (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed resident worker) |
 | `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped now and removed once its executor releases it (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
@@ -107,6 +104,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | command | what it does |
 |---|---|
 | `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
+| `taskq jobs` | the hub's jobs (transfers, fetches, archives, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output |
 | `taskq problems` | what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json]) |
 | `taskq notice set` | post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text) |
 | `taskq notice clear` | remove (<name>...) |
@@ -129,13 +127,13 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq site status` | that machine's queue, disk, code and jobs, then its pueue groups with tasks finished in the last `PUEUE_DONE_KEEP` (a machine with only pueue groups: those) |
+| `taskq site status` | that machine's queue, disk, code and jobs |
 | `taskq site bundle` | build, push and switch current |
 | `taskq site resend` | replace the specs of sent tasks there with the hub's current recipe and params |
 | `taskq site env` | build an env on that machine and run its check (<machine> <env>; -n: the commands only; <machine> -n: each env's state) |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--record` for a periodic job, `--backtest`, `--replay`) |
-| `taskq site setup` | pueue daemon, groups, agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
+| `taskq site setup` | agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
 | `taskq env lock` | resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere) |
 | `taskq exp list` | list experiments |
 | `taskq exp tasks` | expanded tasks (--json) |
@@ -166,10 +164,9 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq tunnel rsync` | rsync stand-in: transfer through the tunnel first, then run rsync unchanged |
 | `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
-| `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
-| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its pueue daemon, clock and file server running and schedule (a pass whenever something changes, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
+| `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass whenever something changes, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--full`: a reconcile, as at its start; `--wait`: until it has run, then print how it ended) |
 | `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
@@ -183,8 +180,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | command | what it does |
 |---|---|
 | `taskq log` | `taskq show <key> --log` for one data dir (`<key> --data DIR [--json]`) |
-| `taskq boot` | boot (the clock's @reboot): start pueued, put interrupted tasks back |
-| `taskq pueue-status` | each pueue machine's queue (--json: one line for the scheduling pass; people read `taskq site status <machine>`) |
 | `taskq worker next` | claim one task |
 | `taskq worker beat` | heartbeat |
 | `taskq worker release` | release |
@@ -220,7 +215,7 @@ settings for optional tests, and the fixed config in `queue/testdata/`; it does 
 `test_real_ssh.py` sends the core's ssh commands through a real sshd instead when `TQTEST_SSH_HOST` names one that logs into this same
 machine as this user with key auth (an alias in `~/.ssh/config` works), and skips otherwise. One result line per file (result, seconds,
 count of "PASS:" lines, skip reason) is written to `~/.cache/taskq-test/report.tsv`, and each file's output to `log_<file>.txt` in the
-same dir. Tests missing numpy, pueue, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
+same dir. Tests missing numpy, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
 line for each, and the reasons go in its note. Exit codes: 0 all pass (or skip), 1 some failed, 2 no matching tests.
 
 CI (`.github/workflows/test.yml`, job `test`) runs the lint, the whole suite and the example project check on every push to any branch
@@ -243,6 +238,7 @@ and `bin/taskq` mean the full suite):
 | any core file (no specific project, machine or path) | `test_core_clean.py` |
 | `queue/cfg.py`, `queue/project.py`, `sites/mtab.py` | `test_cfg.py`, `test_common.py` |
 | `queue/common.py` | `test_common.py` |
+| `queue/jobs.py` | `test_jobs.py`, `test_adapters.py`, `test_executors.py` |
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py` |
@@ -267,7 +263,7 @@ and `bin/taskq` mean the full suite):
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
 | `sites/slurm_eta.py` | `test_slurm_eta.py` |
-| `sites/pueue.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh`, `queue/worker.sbatch`, `queue/cpu_worker.sbatch` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain) |
+| `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh`, `queue/worker.sbatch`, `queue/cpu_worker.sbatch` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain) |
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sites/envlock.py` | `test_envlock.py` |
@@ -286,12 +282,12 @@ and `bin/taskq` mean the full suite):
 | `monitor/gpu_log.sh` | `test_gpu_log.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
-| anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (pueue, separate store and fake Slurm layouts) |
+| anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts) |
 <!-- /tests -->
 
 ## Example project
 
-[`example/`](example/) is a minimal project: one hub (this machine, also the store), one pueue executor, one Slurm executor (fake hostname,
+[`example/`](example/) is a minimal project: one hub (this machine, also the store), one resident executor, one Slurm executor (fake hostname,
 unreachable), one recipe, two experiments, and one step queued after each task finishes. Read-only commands need no other machine:
 
 ```bash

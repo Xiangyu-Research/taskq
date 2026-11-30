@@ -1,4 +1,4 @@
-"""Plain wording for phone pushes: task key or pueue label -> experiment name; health problem -> what happened and what it affects.
+"""Plain wording for phone pushes: task key or hub job label -> experiment name; health problem -> what happened and what it affects.
 Used by health.py (problem pushes) and overview.py; the detailed descriptions stay in health.py's problem list.
 """
 import os
@@ -109,7 +109,7 @@ def plan_of(who):
 
 
 def label(lab):
-    """pueue label -> (experiment name, what was done, task short name (E.short, e.g. "f1") or None); intermediate step -> None.
+    """Hub job label (<step>:<task name>) -> (experiment name, what was done, task short name (E.short, e.g. "f1") or None); intermediate step -> None.
     A final step of the experiment table (no second half) -> ("All experiments", step, None); an analysis with a title
     -> ("Analysis", "id title", None); other one-off tasks -> ("Other", label, None)."""
     step, _, who = lab.partition(":")
@@ -124,40 +124,6 @@ def label(lab):
     if not e:
         return ("Other", lab, None)
     return exp_name(e), step_name(step), (E.short(t) or None) if t else None
-
-
-def task(lab):
-    """pueue label -> one phrase (for problem pushes; intermediate steps included)."""
-    step, _, who = lab.partition(":")
-    if step == "train":
-        return f"{key_name(who)} training"
-    if quiet(step):
-        e, t = E.parse_label(who)
-        if not e:
-            return f"{step_name(step)} task {who}"
-        return " ".join(x for x in (exp_name(e), E.short(t) if t else "") if x) + " " + step_name(step)
-    r = label(lab)
-    if r and r[0] == "Analysis":
-        return f"Analysis {r[1]}"
-    if r and r[0] == "All experiments":
-        return f"{r[1]} (all experiments)"
-    if r and r[0] != "Other":
-        return " ".join(x for x in (r[0], r[2], r[1]) if x)
-    if lab.startswith(proto.WORKER_LABEL):
-        return f"worker {who}"
-    if who and known_step(step):
-        return f"{key_name(who)} {step_name(step)}" if key_name(who) != who else f"{step_name(step)} task {who}"
-    return f"one-off task {lab}"
-
-
-def _cat(*parts):
-    """Join sentence parts, adding a space between ASCII words/numbers and neighbours."""
-    out = ""
-    for x in parts:
-        if out and x and (out[-1].isascii() and out[-1].isalnum() or x[0].isascii() and x[0].isalnum()) and out[-1] != " " and x[0] != " ":
-            out += " "
-        out += x
-    return out
 
 
 def _who(key):
@@ -188,10 +154,6 @@ def problem(pid, p):
             return f"Cannot read the task queue on {L(part[1])}, so its jobs are unknown"
         if kind == "collect":
             return f"Collecting job status on {L(part[1])} failed; results are unknown this pass and no task is released"
-        if kind == "pueued":
-            return f"The task queue on {L(part[1])} is not responding; jobs and analysis there may have stopped"
-        if kind == "pueue" and "label" in d:
-            return f"{_cat(L(part[1]), task(d['label']), 'failed and stopped')}"
         if kind == "disk":
             what = f"{L(part[1])} {d['path']} has only {d['free_gb']:.0f} GB left"
             return f"{what}; if the disk fills, jobs and archiving fail"

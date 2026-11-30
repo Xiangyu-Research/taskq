@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import overview as O  # noqa: E402
 import proto  # noqa: E402
 import spec as S  # noqa: E402
+import experiments as EX  # noqa: E402
+import plain as PL  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
 fails = 0
@@ -38,6 +40,8 @@ def prog(final=False, epochs=100, end=NOW, total=1000):
 
 keys = [t["key"] for t in S.all_tasks()]
 A, B, C = keys[0], keys[1], keys[2]
+_t = EX.tasks()[A]
+_e = EX.experiment(_t["exp"])
 seg_first = "job 77_1 @ hub, task=x, part 1, env base, code abc1234, 2026-11-01 10:00:00"
 s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreachable"},
          gpus={"hub": [dict(gpu=0, uuid="u", util=90, mem=1000, apps=[])]},
@@ -50,8 +54,12 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
                                                  dict(key=A, state="claimed", nice=0, assigned="site-res", note="", worker="w1", host="h"),
                                                  dict(key="extra/key", state="free", nice=5, assigned=None, note="", worker=None, host=None,
                                                       spec=dict(key="extra/key", out="extra/out", recipe="r"))])},
-         pueue={"hub": {"groups": {"gpu": {}}, "tasks": [dict(id=1, start="2026-10-16T10:00:00.000000000+08:00", end=None)]},
-                "site-res": {"error": "ssh"}},
+         jobs={"hub": [dict(id=1, name=f"relay_fetch:{A}", cmd="f", cwd="/", started=NOW.timestamp() - 600, step="relay_fetch", key=A,
+                            to="site-res", label=f"relay_fetch:{EX.label(_e, _t)}",
+                            state="running", rc=None, ended=None, pid=10, stop=None),
+                       dict(id=2, name="hub-cpu", cmd="w", cwd="/", started=NOW.timestamp() - 900, state="failed", rc=1,
+                            ended=NOW.timestamp() - 60, pid=11, stop=None)],
+               "site-res": None},
          code={"main": "abc"})
 relay = {"relay-site-res": dict(name="site-res", time=NOW.timestamp(), tasks={A: dict(prog(epochs=300), metrics={})}, seglogs=[])}
 o = O.build(s, relay=relay)
@@ -72,12 +80,15 @@ ok("part logs: the same part counted once, with commit and machine", [(p["job"],
    and all(tuple(p) == proto.OVERVIEW_PART for p in T[A]["parts"]))
 ok("commits only from parts that trained", T[A]["commits"] == ["abc1234"])
 ok("data: the store and its data dir", o["data"] == dict(machine="hub", path="/data/others/DEMO_DATA"))
-ok("machines: unreachable ones carry why, pueue errors carry error, tasks have timestamps; hub is not an executor and scheduler is null",
-   [(m["name"], m["scheduler"]) for m in o["machines"]] == [("hub", None), ("site-res", "pueue")]
+_J = {j["id"]: j for j in o["machines"][0]["jobs"]}
+ok("machines: unreachable ones carry why and no jobs; hub is not an executor and scheduler is null",
+   [(m["name"], m["scheduler"]) for m in o["machines"]] == [("hub", None), ("site-res", "resident")]
    and all(tuple(m) == proto.OVERVIEW_MACHINE for m in o["machines"])
-   and o["machines"][1]["why"] == "unreachable" and o["machines"][1]["pueue"]["error"] == "ssh"
-   and isinstance(o["machines"][0]["pueue"]["tasks"][0]["start_ts"], float))
-ok("pueue tasks carry about (plain.label): an empty label is Other", o["machines"][0]["pueue"]["tasks"][0]["about"] == ["Other", "", None])
+   and o["machines"][1]["why"] == "unreachable" and o["machines"][1]["jobs"] is None)
+ok("jobs keep their fields (times in seconds) and carry about: plain.label of the label, a job without one is about its name",
+   _J[1]["started"] == NOW.timestamp() - 600 and _J[1]["state"] == "running"
+   and _J[1]["about"] == [PL.exp_name(_e), PL.step_name("relay_fetch"), EX.short(_t) or None]
+   and _J[2]["about"] == ["Other", "hub-cpu", None])
 ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in o["sources"]][-1] == ("relay-site-res", "relay"))
 ok("problems are empty when there is no health record", o["health"] == dict(checked=None, problems=[]))
 ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.VERSION)
