@@ -4,7 +4,7 @@
     taskq hub get <document> [<parameter>=<value> ...]
 
 The documents and their fields are in proto.py (API_DOCS and the tables it names); taskq hub get index lists them. They hold
-what taskq status, taskq status --all and taskq why print, as data: the file service passes them on over HTTP (sync/web.py)
+what taskq status, taskq status --all and taskq show print, as data: the file service passes them on over HTTP (sync/web.py)
 and the web console (sync/ui/) draws its page from them. A document depends only on its name and parameters and is read from
 what the hub has on disk, so it is as of the last health round; making one connects to no machine.
 
@@ -120,13 +120,13 @@ def tasks(now, d=None):
 def task(now, key, d=None):
     import summary as SU
     import taskstate as TS
-    import why
+    import show
     d = SU.read_local(now, (key,)) if d is None else d
-    o = why.gather(key, (d["queue"] or {}).get("tasks"))
+    o = show.gather(key, (d["queue"] or {}).get("tasks"))
     if o is None:
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
     t = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now).get(key)
-    return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=why.show(o)))
+    return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
 def ops(now, since=None):

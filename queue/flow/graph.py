@@ -1,4 +1,4 @@
-"""Order between instances and file ownership: taskq who (whose output a file is), taskq dag (order), check's validations."""
+"""Order between instances and file ownership: taskq dag (order; --who: whose output a file is), check's validations."""
 from common import under
 from flow.model import Flow
 

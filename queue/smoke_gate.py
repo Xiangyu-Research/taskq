@@ -39,8 +39,7 @@ TAG = "{smoke}"
 
 
 def on():
-    import switches
-    return switches.auto("smoke", bool(P.AUTO.get("smoke")))
+    return bool(P.AUTO.get("smoke"))
 
 
 class DefError(Exception):
@@ -483,7 +482,7 @@ def main(argv):
         if a.json:
             S.json_out(dict(version=proto.VERSION, on=on(), sites=allr))
             return 0
-        print(f"smoke gate {'on' if on() else 'off (only relay.log)'}")
+        print(f"smoke gate {'on' if on() else 'off (only logged as relay events)'}")
         for s, recs in allr.items():
             print(f"{s}: {len(recs)} kinds")
             for k, r in sorted(recs.items()):

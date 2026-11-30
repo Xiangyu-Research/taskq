@@ -23,7 +23,7 @@ MACHINE_FIELDS = {
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
     "pueue": ("str", "~/.local/bin/pueue", "pueue location"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
-    "gpu_log": ("bool", False, "record GPU use at boot (taskq gpu usage)"),
+    "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them)"),
     "tunnel": ("tunnel", (), "file transfer direction between this machine and the store: push (store -> here), pull (here -> store)"),
     "quick_tunnel": ("bool", False, "transfer files over the store's temporary tunnel (its quick) instead of its fixed address"),
     "transfer_job": ("str?", None, "slurm: srun args for large transfers on a compute node"),
@@ -91,7 +91,7 @@ OUTPUT_FIELDS = {
     "push_url": ("str", "https://ntfy.sh", "push server (ntfy; your own server keeps messages off a public one); https only, except on this machine"),
     "push_token": ("str", "~/.config/taskq/ntfy_token", "file holding an access token for the push server (sent as Authorization: Bearer when the file exists)"),
     "push_detail": ("bool", True, "False: a push says only how many items need attention, never task names, paths or error text"),
-    "logs": ("str?", None, "dir for plain text logs (relay.log, advance.log, on_boot.log, ...); None = logs/ in the state dir (a machine with a root: on_boot.log in its root's state/)"),
+    "logs": ("str?", None, "dir for each machine's on_boot.log (its @reboot output); None = logs/ in the machine's own state dir (its root's state/ when it has a root)"),
     "heartbeat": ("str?", None, "URL fetched after every finished health check round, so an outside service (a dead-man's switch) alerts when rounds stop"),
 }
 

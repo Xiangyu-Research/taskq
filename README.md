@@ -79,15 +79,13 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq add` | add a task: experiment table (--exp), recipe (--recipe) or task file (--file) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
-| `taskq show` | one task's full spec and state |
-| `taskq log` | one task's training parts (part logs), event log rows about it, hub task records |
-| `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks) |
+| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last round sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |
+| `taskq status` | on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, failures and the failure tail here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
 | `taskq rm` | remove tasks; one in use is stopped now and removed once its executor releases it |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
-| `taskq why` | one task on one page: its state, claim, marks, failures and retry times, why the last round sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command |
 
 **One-step operations** (kept in the hub database and carried on by each health check round; `taskq intents` lists them)
 
@@ -105,39 +103,32 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 |---|---|
 | `taskq tick` | one health check (really does it: push, queue downstream steps, send tasks; -n is taskq plan) |
 | `taskq plan` | dry run of one health check: problems it would find, what it would queue downstream, which tasks it would send |
-| `taskq boot` | boot (the clock's @reboot): start pueued, put interrupted tasks back |
-| `taskq problems` | what needs you (the same list as taskq status, with ids for notice ack) and due notices ([--all] [--json]) |
-| `taskq notice set` | post or edit text (<name> [text...]; reads stdin without text) |
+| `taskq problems` | what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json]) |
+| `taskq notice set` | post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text) |
 | `taskq notice clear` | remove (<name>...) |
-| `taskq notice list` | every posted notice, also those waiting for --at (due ones are under Notes in taskq problems; [--json]) |
-| `taskq notice ack` | acknowledge "things that happened" reported by the health check (such as a reboot; <problem id or prefix>...), not listed again |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |
 | `taskq progress` | task progress over time ([--key K] [--since T] [--json]) |
 | `taskq notify` | push a message to a phone (ntfy) and record it in the event log |
 
-**Switches** (override `policy.py` until cleared or ended; each change is one event, see queue/README.md "Day-to-day switches")
+**Switches** (override `policy.py` until `--clear` or their end time; each change is one event, see queue/README.md "Day-to-day switches")
 
 | command | what it does |
 |---|---|
-| `taskq queue` | the hub queue's master switch: on \| off (off: nothing is assigned or sent; running tasks keep running) |
-| `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why) |
-| `taskq undrain` | end a drain |
-| `taskq pause` | no connections or sends to a machine (--for / --until, --why) |
-| `taskq unpause` | end a pause |
-| `taskq switch list` | switches in force ([--json]) |
-| `taskq switch set` | set one (<name> <target> <value> [--for 4h \| --until TIME] [--why TEXT]); names, targets and values in `proto.SWITCHES` |
-| `taskq switch clear` | remove one (<name> [<target>]) |
+| `taskq switches` | switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json]) |
+| `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
+| `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
+| `taskq pause` | no connections or sends to a machine (--for / --until, --why; --clear) |
+| `taskq hold` | do not queue downstream steps matching a pattern (added to `policy.py` `HOLD`; --for / --until, --why; --clear) |
 
 **Executors and experiments**
 
 | command | what it does |
 |---|---|
-| `taskq site status` | that machine's queue |
+| `taskq site status` | that machine's queue, disk, code and jobs, then its pueue groups with tasks finished in the last 24 hours (a machine with only pueue groups: those) |
 | `taskq site bundle` | build, push and switch current |
 | `taskq site resend` | replace the specs of sent tasks there with the hub's current recipe and params |
-| `taskq site env` | build envs on that machine and run checks |
-| `taskq site envs` | dry run: each env's state on that machine |
+| `taskq site env` | build an env on that machine and run its check (<machine> <env>; -n: the commands only; <machine> -n: each env's state) |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--record` for a periodic job, `--backtest`, `--replay`) |
 | `taskq site setup` | pueue daemon, groups, agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
@@ -155,8 +146,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq who` | which instance produces this file |
-| `taskq dag` | order between instances (--dot draws it, --check verifies) |
+| `taskq dag` | order between instances (--dot draws it, --check verifies, --who FILE: which instance produces this file) |
 
 **Using the hub from another machine** (signed in, every command the hub has is run by it as far as the key's scope goes, read, operate or admin, its output streamed back and its exit code kept; changes are recorded with the device's name; `--here` uses this machine; queue/README.md "Hub API")
 
@@ -176,28 +166,27 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq tunnel push` | this machine -> the other side |
 | `taskq tunnel pull` | the other side -> this machine |
 | `taskq tunnel push-dirs` | this machine -> the other side, whole subdirs, verified afterwards |
-| `taskq gpu usage` | who used each GPU by hour, and each use by someone else ([dir] [--me account] [--days N] [--json]) |
+| `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
-| `taskq pueue-status` | each pueue machine's queue (read-only) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them; `ops` who changed what; on the hub or a machine signed in to it) |
 | `taskq hub do` | on the hub: run one action of the hub API for a caller, its parameters a JSON object on stdin, and print the outcome as a line of JSON: what the file service runs for a device of scope operate (<action> [--by WHO] [--scope SCOPE]) |
 | `taskq hub run` | on a hub without an agent (the main process of its container, deploy/hub/): keep its pueue daemon, clock and file server running, in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
-| `taskq db migrate` | create the database or run pending migrations (hub only) |
-| `taskq db path` | where it is |
-| `taskq db version` | on-disk and code schema version |
-| `taskq path` | core locations: lib / api (queue/), core (root) |
+| `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
 | `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
-| `taskq self migrate` | rewrite old on-disk formats to current ones (run once at a cutover; lists by default, --apply changes) |
+| `taskq self migrate` | rewrite old on-disk formats and the hub database schema to current ones (run once at a cutover; lists by default, --apply changes) |
 
 **Low-level commands (workers, programs on executors, the scheduler itself; arguments and exit codes do not change)**
 
 | command | what it does |
 |---|---|
+| `taskq log` | `taskq show <key> --log` for one data dir (`<key> --data DIR [--json]`) |
+| `taskq boot` | boot (the clock's @reboot): start pueued, put interrupted tasks back |
+| `taskq pueue-status` | each pueue machine's queue (--json: one line for the health check; people read `taskq site status <machine>`) |
 | `taskq worker next` | claim one task |
 | `taskq worker beat` | heartbeat |
 | `taskq worker release` | release |
@@ -246,7 +235,7 @@ and `bin/taskq` mean the full suite):
 | changed | run |
 |---|---|
 | `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py`, `test_hubclient.py`, `test_runs.py` |
-| `monitor/why.py` | `test_why.py`, `test_relay_store.py` |
+| `monitor/show.py` | `test_show.py`, `test_relay_store.py` |
 | `queue/run_tests.py` | `test_run_tests.py` |
 | `README.md`, `queue/README.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
 | `queue/proto.py` | `test_protocol.py`, `test_core_clean.py`, then the full suite |
@@ -295,7 +284,7 @@ and `bin/taskq` mean the full suite):
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py`, `test_hubclient.py` |
 | `monitor/hubact.py` | `test_hubact.py`, `test_web.py`, `test_hubclient.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py` |
-| `monitor/gpu_usage.py`, `monitor/gpu_log.sh` | `test_gpu_usage.py` |
+| `monitor/gpu_log.sh` | `test_gpu_log.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one round) | `test_e2e.py` (pueue, separate store and fake Slurm layouts) |

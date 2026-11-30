@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Test GPU usage records: program names written by gpu_log.sh (fake nvidia-smi, ps) and gpu_usage.py summaries (text and --json).
+"""Test GPU usage records: rows and program names written by gpu_log.sh (fake nvidia-smi, ps).
 
-    python3 monitor/test_gpu_usage.py
+    python3 monitor/test_gpu_log.py
 """
-import json
 import os
 import signal
 import subprocess
@@ -18,7 +17,6 @@ sys.path.insert(0, os.path.join(CORE, "queue"))
 import proto  # noqa: E402
 
 T = fixture.tmpdir()
-TQ = os.path.join(CORE, "bin", "taskq")
 fails = 0
 
 
@@ -83,44 +81,6 @@ got = {int(r[6]): r[8] for r in rows[1:1 + len(ARGS) + 1] if len(r) == 9 and r[6
 ok("program name (first non-option argument after an interpreter, -m X -> X, -c -> <interpreter> -c, otherwise the executable)", got == WANT, got)
 ok("every row has 9 columns and the account is column 6", all(len(r) == 9 for r in rows[1:]) and all(r[5] == "alice" for r in rows[1:] if r[6]), rows[1:3])
 ok("an idle card still gets a row (empty account)", any(r[1] == "1" and r[5] == "" for r in rows[1:]), rows[-2:])
-
-# ---------- gpu_usage.py ----------
-D = os.path.join(T, "usage")
-os.makedirs(D)
-lines = ["time,gpu,util_pct,mem_used_mib,mem_total_mib,user,pid,proc_mem_mib,program"]
-# bob uses GPU 0 on 11/3 (Mon) 10:00-10:20 with a 5 minute gap, still one span; another span at 11:00 (gap > 10 min); me on GPU 1; idle on 11/8 (Sat)
-for m in list(range(0, 10)) + list(range(15, 21)):
-    lines.append(f"2026-11-03 10:{m:02d}:00,0,90,20000,81920,bob,11,{18000 + m},a.py")
-    lines.append(f"2026-11-03 10:{m:02d}:00,1,50,9000,81920,me,12,9000,train.py")
-for m in range(0, 31):
-    lines.append(f"2026-11-03 11:{m:02d}:00,0,90,20000,81920,bob,13,4000,b.py")
-    lines.append(f"2026-11-03 11:{m:02d}:00,0,90,20000,81920,me,14,4000,c.py")
-for m in range(0, 10):
-    lines.append(f"2026-11-08 03:{m:02d}:00,0,0,0,81920,,,,")
-with open(os.path.join(D, "gpu_2026-11.csv"), "w") as fh:
-    fh.write("\n".join(lines) + "\n")
-p = subprocess.run([sys.executable, TQ, "gpu", "usage", D, "--me", "me", "--days", "0", "--json"], capture_output=True, text=True)
-j = json.loads(p.stdout) if p.returncode == 0 else {}
-ok("--json top-level fields", tuple(j) == proto.GPU_USAGE_TOP, p.stderr[-300:] or list(j))
-seg = [(s["gpu"], s["user"], s["start"], s["end"], s["max_mem_mib"], s["programs"]) for s in j.get("spans", [])]
-ok("each other user's spans (a gap of 10 minutes or less stays one span)", seg == [("0", "bob", "2026-11-03 10:00:00", "2026-11-03 10:20:00", 18020, ["a.py"]),
-                                      ("0", "bob", "2026-11-03 11:00:00", "2026-11-03 11:30:00", 4000, ["b.py"])], seg)
-ok("totals", j.get("totals") == [dict(gpu="0", user="bob", hours=round(50 / 60, 3))], j.get("totals"))
-wd = {(h["gpu"], h["hour"]): (h["n"], h["other"], h["me"], h["idle"]) for h in j.get("hours", {}).get("weekday", [])}
-ok("weekday by hour: at one moment others > me > idle", wd == {("0", 10): (16, 16, 0, 0), ("1", 10): (16, 0, 16, 0), ("0", 11): (31, 31, 0, 0)}, wd)
-we = j.get("hours", {}).get("weekend", [])
-ok("weekend", [(h["gpu"], h["hour"], h["idle"]) for h in we] == [("0", 3, 10)], we)
-ok("from, to", (j.get("from"), j.get("to")) == ("2026-11-03 10:00:00", "2026-11-08 03:09:00"), (j.get("from"), j.get("to")))
-p = subprocess.run([sys.executable, TQ, "gpu", "usage", D, "--me", "me", "--days", "0"], capture_output=True, text=True)
-ok("three text sections", p.returncode == 0 and all(s in p.stdout for s in ("## 1.", "### Weekday", "### Weekend", "## 2.", "## 3.", "GPU0 bob: 0.8",
-                                                                   "0 | bob | 11-03 Tue 10:00 | 11-03 10:20 | 0.3 h | 17.6 GB | a.py",
-                                                                   "10 | 100 /   0 /   0 |   0 / 100 /   0")), p.stdout + p.stderr)
-p = subprocess.run([sys.executable, TQ, "gpu", "usage", D, "--me", "me", "--days", "1", "--json"], capture_output=True, text=True)
-ok("--days: only the last day", json.loads(p.stdout)["spans"] == [], p.stdout[:200])
-p = subprocess.run([sys.executable, TQ, "gpu", "usage", "--json"], capture_output=True, text=True,
-                   env=dict(os.environ, GPU_LOG_DIR=os.path.join(T, "empty")))
-ok("default dir is GPU_LOG_DIR; no records", p.returncode == 0 and json.loads(p.stdout)["dir"] == os.path.join(T, "empty")
-   and json.loads(p.stdout)["spans"] == [], p.stdout + p.stderr)
 
 print(f"\n{'all passed' if not fails else f'{fails} failed'}")
 sys.exit(1 if fails else 0)

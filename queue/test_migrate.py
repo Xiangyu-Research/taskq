@@ -12,7 +12,8 @@ each machine's root and the store data dir all in temp dirs, stamped with this c
   5. --apply: snapshot of the hub database and stamp; each root switched to the new bundle (claimed tasks left), the
      root step applied once, stamped; the hub step applied once, the hub stamped last;
   6. running --apply again: nothing to do, nothing on disk changes; a root left behind is migrated alone;
-  7. snapshots: only the newest proto.SNAPSHOT_KEEP stay; this code itself (no fake step) finds nothing to do;
+  7. snapshots: only the newest proto.SNAPSHOT_KEEP stay; this code itself (no fake step) finds nothing to do; a hub database
+     older than this code is listed and migrated, a newer one stops --apply;
   8. the stamp binds this code: workers claim nothing, hub rounds and relay steps refuse; new roots are stamped.
 The root half really runs migrate.py root from the new bundle through relay_remote.op: the bundle is hand-built (this core at
 proto.BUNDLE_CORE, .taskq.toml points to the test config and plugins); the hub (the store, ssh=None) runs locally, other
@@ -367,8 +368,6 @@ t0[os.path.dirname(LOCKFILE)], t0[LOCKFILE] = ("dir",), ("file", b"")
 ok("after the Stop cases: disk is back to how it was (but for the round lock file)", diff(t0, tree()) == [])
 
 # ---------------- 5. --apply ----------------
-with open(os.environ["TASKQ_DB"], "rb") as f:
-    before_db = f.read()
 rc, out, err = run("--apply")
 ok(f"--apply: exit code 0 ({(err or out).strip()[-800:]})", rc == 0 and "migration complete" in out)
 ok("every place stamped with the step's format: the hub and every root",
@@ -384,8 +383,11 @@ if len(snaps) == 1:
                and read(os.path.join(sd, proto.FORMAT_FILE)) == f"{F}\n")
     sc.close()
 ok(f"a snapshot before applying: the hub database and the stamp as they were ({snaps})", snap_ok)
-with open(os.environ["TASKQ_DB"], "rb") as f:
-    ok("the hub database itself: the step did not touch it, nor did the run", f.read() == before_db)
+_c = sqlite3.connect(os.environ["TASKQ_DB"])
+ok("the hub database: brought to this code's schema, its rows kept; the step did not touch it",
+   _c.execute("PRAGMA user_version").fetchone()[0] == DB.VERSION
+   and _c.execute("SELECT v FROM meta WHERE k='mark'").fetchone() == ('"before"',))
+_c.close()
 ok(f"the hub step ran once, in the hub state dir ({marks(HUB_MARK)})", marks(HUB_MARK) == [dict(home=STATE)])
 ok("executors switched to the new bundle, the machine name recorded, no held tasks left",
    all(os.readlink(os.path.join(ROOTS[n], proto.ROOT["current"])) == NEWB
@@ -442,6 +444,30 @@ rc, out, err = run("--apply", real=True)
 d = diff(t4, tree())
 ok(f"... and --apply: exit 0, nothing to do, nothing on disk changes ({d[:5]} {out.strip()[-200:]} {err.strip()[-300:]})",
    rc == 0 and f"everything is in format {F} already; nothing to do" in out and d == [])
+D = DB
+DBP = os.environ["TASKQ_DB"]
+os.replace(DBP, DBP + ".keep")
+c = sqlite3.connect(DBP, isolation_level=None)
+for stmt in D.SCHEMA[:D.VERSION - 1]:
+    c.executescript(stmt)
+c.execute(f"PRAGMA user_version={D.VERSION - 1}")
+c.close()
+dbv = lambda: sqlite3.connect(DBP).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
+rc, out, err = run(real=True)
+ok(f"a hub database older than this code: listed with the schema --apply brings it to, left as it is ({out.strip()[-300:]})",
+   rc == 0 and f"hub database {DBP}: schema {D.VERSION - 1}, --apply brings it to schema {D.VERSION}" in out and dbv() == D.VERSION - 1)
+rc, out, err = run("--apply", real=True)
+ok(f"... --apply migrates it, alone ({out.strip()[-300:]} {err.strip()[-300:]})",
+   rc == 0 and f"hub database {DBP}: schema {D.VERSION}" in out and dbv() == D.VERSION)
+sqlite3.connect(DBP, isolation_level=None).execute(f"PRAGMA user_version={D.VERSION + 1}")
+n = len(os.listdir(SNAPS))
+rc, out, err = run("--apply", real=True)
+ok(f"... one newer than this code: --apply refuses, no snapshot, its schema left ({out.strip()[-300:]} {err.strip()[-300:]})",
+   rc == 1 and "newer than this code's" in out + err and len(os.listdir(SNAPS)) == n and dbv() == D.VERSION + 1)
+for x in ("-wal", "-shm"):
+    if os.path.exists(DBP + x):
+        os.remove(DBP + x)
+os.replace(DBP + ".keep", DBP)
 
 # ---------------- 8. the stamp binds this code: workers claim nothing, hub rounds and relay steps refuse; new roots stamped ----------------
 ENVX = {k: v for k, v in os.environ.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE")}

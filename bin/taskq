@@ -108,9 +108,9 @@ class Cmd:
     """One subcommand. own_help: the module's own argparse handles -h (passed through); otherwise usage / doc is printed here and the module is not called.
     project: needs the project config. help_in: where to look for -h (default everything before "--")."""
 
-    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None):
+    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None, hidden=False):
         self.summary, self.fn, self.usage, self.doc = summary, fn, usage, doc
-        self.own_help, self.project, self.help_in = own_help, project, help_in
+        self.own_help, self.project, self.help_in, self.hidden = own_help, project, help_in, hidden
 
     def wants_help(self, argv):
         if self.own_help:
@@ -190,10 +190,10 @@ def cmd_machines(argv, prog):
 
 
 def cmd_path(argv, prog):
-    if len(argv) != 1 or argv[0] not in ("lib", "api", "core"):
-        say(f"usage: {prog} lib|api|core")
+    if len(argv) != 1 or argv[0] not in ("api", "core", "db"):
+        say(f"usage: {prog} api|core|db")
         return USAGE
-    print(CORE if argv[0] == "core" else os.path.join(CORE, "queue"))
+    print(CORE if argv[0] == "core" else load("db").path() if argv[0] == "db" else os.path.join(CORE, "queue"))
     return OK
 
 
@@ -253,12 +253,14 @@ TREE = {
     "add": Cmd("add a task: experiment table (--exp), recipe (--recipe) or task sheet (--file)", py("taskq", "add"), own_help=True),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
     "nice": Cmd("change nice (order); a task sent to an executor changes there too (-n: only show)", py("taskq", "nice"), own_help=True),
-    "show": Cmd("one task's full spec and state", py("taskq", "show"), own_help=True),
-    "log": Cmd("one task's training parts (part log), event log rows about it, hub task records", py("tasklog", prog="taskq log"), own_help=True),
-    "status": Cmd("on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks)", cmd_status,
-                  "[--all] [--json] [--queue] [machine | words...]",
+    "show": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step "
+                "(--spec: its spec and state; --log: its training parts, events and hub task records)", py("show", prog="taskq show"), own_help=True),
+    "log": Cmd("one task's training parts, event log rows and hub task records for one data dir (<key> --data DIR [--json]; scripts read it)",
+               py("tasklog", prog="taskq log"), own_help=True, hidden=True),
+    "status": Cmd("on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <words>: matching tasks)", cmd_status,
+                  "[--all] [--json] [--queue] [words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last health check;\n"
-                  "monitor/summary.py). --all: every task grouped by state; <machine>: one machine's tasks; <words>: tasks whose key has every word.\n"
+                  "monitor/summary.py). --all: every task grouped by state; <words>: tasks whose key has every word.\n"
                   "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
                   "On a machine signed in to a hub (taskq login), the hub runs it (--here: this machine); the forms without --json and --queue\n"
                   "are drawn from the hub's documents.\n"
@@ -279,20 +281,15 @@ TREE = {
                    py("intents", "intents"), own_help=True),
     "wait": Cmd("wait until tasks are running, done, failed or settled, then exit (reads only; exit code says which)", py("wait", prog="taskq wait"),
                 own_help=True),
-    "why": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step",
-               py("why", prog="taskq why"), own_help=True),
     # scheduling
-    "switch": Group("day-to-day switches that override policy.py until cleared or ended (queue, drain, pause, auto, ready, hold, gpu_pad)", {
-        "list": Cmd("switches in force ([--json])", py("switches", "list", prog="taskq switch"), own_help=True),
-        "set": Cmd("set one (<name> <target> <value> [--for 4h | --until TIME] [--why TEXT])", py("switches", "set", prog="taskq switch"), own_help=True),
-        "clear": Cmd("remove one (<name> [<target>])", py("switches", "clear", prog="taskq switch"), own_help=True),
-    }),
-    "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself)",
+    "switches": Cmd("switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json])", py("switches", "switches"),
+                    own_help=True),
+    "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                  py("switches", "drain"), own_help=True),
-    "undrain": Cmd("end a drain", py("switches", "undrain"), own_help=True),
-    "pause": Cmd("no connections or sends to a machine (--for / --until, --why)", py("switches", "pause"), own_help=True),
-    "unpause": Cmd("end a pause", py("switches", "unpause"), own_help=True),
-    "queue": Cmd("the hub queue's master switch: on | off (off: nothing is assigned or sent; running tasks keep running)",
+    "pause": Cmd("no connections or sends to a machine (--for / --until, --why; --clear)", py("switches", "pause"), own_help=True),
+    "hold": Cmd("do not queue downstream steps matching a pattern (added to policy.py HOLD; --for / --until, --why; --clear)",
+                py("switches", "hold"), own_help=True),
+    "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) | --clear",
                  py("switches", "queue"), own_help=True),
     "tick": Cmd("one health check (really does it: push, queue downstream steps, send tasks; -n is taskq plan)",
                 lambda argv, prog: script(os.path.join("monitor", "health.py"), argv, prog), own_help=True),
@@ -300,14 +297,15 @@ TREE = {
                 lambda argv, prog: script(os.path.join("monitor", "health.py"), ["-n", *[x for x in argv if x not in ("-n", "--dry-run")]], prog),
                 own_help=True),
     "boot": Cmd("boot (@reboot): start pueued, put interrupted tasks back", sh("queue/on_boot.sh"), "[--gpu-log]",
-                "--gpu-log: also start GPU usage logging (when omitted, follow gpu_log in the machine table)"),
+                "--gpu-log: also start GPU usage logging (when omitted, follow gpu_log in the machine table)", hidden=True),
     # executor
     "site": Group("executors", {
-        "status": Cmd("that machine's queue", py("relay", "status", prog="taskq site"), own_help=True),
+        "status": Cmd("that machine's queue, disk, code and jobs, then its pueue groups (a machine with only pueue groups: those)",
+                      py("relay", "status", prog="taskq site"), own_help=True),
         "bundle": Cmd("build, push and switch current", py("relay", "bundle", prog="taskq site"), own_help=True),
         "resend": Cmd("re-resolve sent tasks with current recipes and replace their specs there", py("relay", "resend", prog="taskq site"), own_help=True),
-        "env": Cmd("build envs on that machine and run checks", py("envs_cli", "env", prog="taskq site"), own_help=True),
-        "envs": Cmd("dry run: each env's state on that machine", py("envs_cli", "envs", prog="taskq site"), own_help=True),
+        "env": Cmd("build an env on that machine and run its check (<machine> <env>; -n: the commands only; <machine> -n: each env's state)",
+                   py("envs_cli", "env", prog="taskq site"), own_help=True),
         "agent": Cmd("resident agent on that machine: install | start | status (sync/agent_box.py)", py("agent_box", prog="taskq site agent"),
                      own_help=True),
         "eta": Cmd("Slurm executors: when each gets its next GPU (simulated from a snapshot of the whole partition; --record, --backtest, --replay)",
@@ -324,13 +322,11 @@ TREE = {
     "note": Cmd("record a line in the event log (what happened, what was done)", py("events", "note", prog="taskq"), own_help=True),
     "progress": Cmd("task progress over time ([--key K] [--since T] [--json])", py("events", "progress", prog="taskq"), own_help=True),
     "notify": Cmd("push a message to a phone (ntfy) and record it in the event log", py("push", prog="taskq"), own_help=True),
-    "problems": Cmd("what needs you (the same list as taskq status, with ids for notice ack) and due notices ([--all] [--json])", py("notice", "problems", prog="taskq"), own_help=True),
-    "notice": Group("notices attached to the health check (listed in taskq problems, not pushed; gone when cleared)", {
-        "set": Cmd("post or edit text (<name> [text...]; reads stdin without text)", py("notice", "set", prog="taskq notice"), own_help=True),
+    "problems": Cmd("what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json])",
+                    py("notice", "problems", prog="taskq"), own_help=True),
+    "notice": Group("notices attached to the health check (listed in taskq problems, pushed only with --push; gone when cleared)", {
+        "set": Cmd("post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text)", py("notice", "set", prog="taskq notice"), own_help=True),
         "clear": Cmd("remove (<name>...)", py("notice", "clear", prog="taskq notice"), own_help=True),
-        "list": Cmd("every posted notice, also those waiting for --at (due ones are under Notes in taskq problems; [--json])", py("notice", "list", prog="taskq notice"), own_help=True),
-        "ack": Cmd("acknowledge \"things that happened\" reported by the health check (such as a reboot; <problem id or prefix>...), not listed again",
-                   py("notice", "ack", prog="taskq notice"), own_help=True),
     }),
     "smoke": Group("smoke gate: the first time a kind of task is sent to an executor, run a smoke test", {
         "status": Cmd("each machine's records ([executor] [--json])", py("smoke_gate", "status", prog="taskq smoke"), own_help=True),
@@ -360,33 +356,27 @@ TREE = {
                          "transfers through tunnel push; before it starts, puts an unfinished marker in each subdir there; at the end both sides md5 every file and compare, and only then removes the markers.\n"
                          "files already there with the same size and mtime are skipped; an interrupted run continues. Takes tens of minutes; run it in the background or tmux"),
     }),
-    "gpu": Group("GPU usage log", {
-        "usage": Cmd("who held each GPU by the hour, and other users' parts ([dir] [--me account] [--days N] [--json])",
-                     py("gpu_usage", prog="taskq gpu usage"), own_help=True, project=False),
-    }),
     "pad": Group("GPU pad inside a job", {
+        "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
+                   own_help=True),
         "room": Cmd("let the pad drop to floor and wait for it to say so ([--wait seconds]; does nothing without a pad)", py("consumers.gpu_pad", prog="taskq pad room"),
                     own_help=True, project=False),
     }),
     "pueue-add": Cmd("add a one-off task to a pueue manual group on this machine (working dir is this machine's repo)", sh("queue/q"),
                      "<group> [pueue add options] -- '<command>'", "sets the GPU and group env vars from the machine table"),
-    "pueue-status": Cmd("each pueue machine's queue (dry run)", lambda argv, prog: script("queue/qs", argv, prog), own_help=True),
-    "who": Cmd("which instance produced this file", py("flow.cli", "who", prog="taskq"), own_help=True),
-    "dag": Cmd("order between instances (--dot draws it, --check verifies)", py("flow.cli", "dag", prog="taskq"), own_help=True),
+    "pueue-status": Cmd("each pueue machine's queue (--json: for the health check; people read taskq site status <machine>)",
+                        lambda argv, prog: script("queue/qs", argv, prog), own_help=True, hidden=True),
+    "dag": Cmd("order between instances (--dot draws it, --check verifies, --who FILE: whose output a file is)", py("flow.cli", "dag", prog="taskq"), own_help=True),
     "check": Cmd("check the whole project (config, plugins, experiment table, all tasks)", py("check", prog="taskq check"), own_help=True),
-    "db": Group("hub database", {
-        "migrate": Cmd("create the database or apply pending migrations (hub only)", py("db", "migrate", prog="taskq db"), own_help=True),
-        "path": Cmd("where it is", py("db", "path", prog="taskq db"), own_help=True),
-        "version": Cmd("schema version on disk and in this code", py("db", "version", prog="taskq db"), own_help=True),
-    }),
-    "path": Cmd("core location: lib / api (queue/), core (root)", cmd_path, "lib|api|core", project=False),
+    "path": Cmd("where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project)", cmd_path, "api|core|db",
+                project=lambda rest: rest[:1] == ["db"]),
     "machines": Cmd("machine table (get, names, activate, show...)", cmd_machines, own_help=True),
     "self": Group("taskq itself", {
         "update": Cmd("pull origin/main (retry 5 times, stay at the current version when it cannot)", cmd_update, project=False),
         "version": Cmd("version", cmd_version, project=False),
         "test": Cmd("run all core tests (each with its own temp HOME, several at a time, result table)", py("run_tests", prog="taskq self test"),
                     own_help=True, project=False),
-        "migrate": Cmd("rewrite old on-disk formats to the current ones (run once at cutover; lists by default, --apply writes)",
+        "migrate": Cmd("rewrite old on-disk formats and the hub database schema to the current ones (run once at cutover; lists by default, --apply writes)",
                        py("migrate", prog="taskq self migrate"), own_help=True),
     }),
     # low level (not on the front page)
@@ -425,14 +415,14 @@ TREE = {
     }, hidden=True),
 }
 
-SECTIONS = [("queue", ["add", "set", "nice", "show", "why", "log", "status", "stop", "resume", "retry", "rm", "wait"]),
+SECTIONS = [("queue", ["add", "set", "nice", "show", "status", "stop", "resume", "retry", "rm", "wait"]),
             ("one-step operations", ["move", "now", "after", "cancel", "intents"]),
-            ("scheduling", ["tick", "plan", "boot", "problems", "notice", "events", "note", "progress", "notify"]),
-            ("switches", ["queue", "drain", "undrain", "pause", "unpause", "switch"]),
+            ("scheduling", ["tick", "plan", "problems", "notice", "events", "note", "progress", "notify"]),
+            ("switches", ["switches", "queue", "drain", "pause", "hold"]),
             ("executors and experiments", ["site", "env", "smoke", "exp"]),
-            ("dependencies", ["who", "dag"]),
+            ("dependencies", ["dag"]),
             ("reading the hub from another machine", ["login", "logout", "device"]),
-            ("other", ["tunnel", "gpu", "pad", "pueue-add", "pueue-status", "check", "db", "path", "machines", "self"])]
+            ("other", ["tunnel", "pad", "pueue-add", "check", "path", "machines", "self"])]
 
 
 def top_help():
@@ -443,7 +433,7 @@ def top_help():
         lines.append(f"{title}:")
         lines += [f"  {n:{w}}{TREE[n].summary}" for n in names]
         lines.append("")
-    hidden = [n for n, c in TREE.items() if isinstance(c, Group) and c.hidden]
+    hidden = [n for n, c in TREE.items() if c.hidden]
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
               "  --here          read this checkout; without it, read-only commands run in another checkout of the hub's project",
               "                  (or outside any project) read the project the hub's health check runs; on a machine signed in to a hub",
@@ -459,8 +449,8 @@ def unknown(name, choices, prog):
     return USAGE
 
 
-READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
-             "switch list", "intents", "hub get", "device list"}
+READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "pueue-status", "site status", "smoke status",
+             "switches", "intents", "hub get", "device list"}
 LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 
 
@@ -585,7 +575,7 @@ def main(argv):
     if node.wants_help(rest):
         print(node.help(prog))
         return OK
-    if not node.project:
+    if not (node.project(rest) if callable(node.project) else node.project):
         return node.fn(rest, prog)
     try:
         asking = bool(set(rest) & set(HELP))

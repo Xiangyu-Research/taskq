@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hub database (db.py) and event log (events.py): never created by readers, refused on a network filesystem, spool when it
-cannot be written, concurrent writers, a newer schema opens read-only, an older one under TASKQ_DRY is migrated in a private copy, TEXT_LOGS sources also get a text line, progress rows only on
+cannot be written, concurrent writers, a newer schema opens read-only, an older one under TASKQ_DRY is migrated in a private copy, progress rows only on
 change, no sha256 cache in the hub database (it is on the store: site_ops.hashes), the hub bookkeeping (hubstate.py).
 
     python3 queue/test_db.py
@@ -37,7 +37,6 @@ ok("readers never create it: connect() and connect(ro=True) → None, no file", 
    and not os.path.exists(os.path.dirname(P)))
 EV.add("relay", "x happened")
 ok("events.add without a database: nothing written, no spool (executors)", not os.path.exists(P) and not os.path.exists(EV.spool_path()))
-ok("TEXT_LOGS source: also a plain line in its text log", "x happened" in open(os.environ["RELAY_LOG"]).read())
 
 real = D.fstype
 D.fstype = lambda p: "nfs4"

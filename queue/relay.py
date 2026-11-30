@@ -14,7 +14,8 @@ executors; finally execute the plan and top up worker jobs. See queue/README.md 
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
     taskq internal archive <key>                   back up this task's store results to the backup machine and verify
     taskq site bundle <name> [--commit C]          build a bundle, push it and switch current
-    taskq site status <name>                       remote queue (the format of taskq status --queue)
+    taskq site status <name>                       remote queue (the format of taskq status --queue), disk, code and jobs; then its
+                                                   pueue groups when it has any (a machine with only pueue groups: those)
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
 """
 import argparse
@@ -890,18 +891,17 @@ def log(lines, name):
 
 
 def envs_switch(name):
-    """policy.py AUTO["envs"] (taskq switch auto envs on|off overrides whether) → (enabled, extra envs to prebuild for this
-    machine, each an env or (env, variant))."""
+    """policy.py AUTO["envs"] → (enabled, extra envs to prebuild for this machine, each an env or (env, variant))."""
     a = P.AUTO.get("envs")
     extra = list(a.get(name) or []) if isinstance(a, dict) else []
-    return switches.auto("envs", bool(a)), extra
+    return bool(a), extra
 
 
 def env_builds(s, name, rows, now, dry, stuck):
     """Envs built from their spec (sites/envs.py): not built, spec changed, build stopped, or out of space past RETRY_S → queue
     one taskq site env in the hub's IO group (proto.IO_GROUP) (one at a time per machine; skip when one is already queued);
     broken builds, no space or missing wheelhouse packages alert site:<machine>:env:<env>. With AUTO["envs"] off, only log to
-    relay.log. rows, now: remote marker files and time (envs.read_rows or envs_st from the status script). → messages"""
+    the event log. rows, now: remote marker files and time (envs.read_rows or envs_st from the status script). → messages"""
     on, extra = envs_switch(name)
     want = EV.wanted(name, extra)
     if not want:
@@ -1075,7 +1075,7 @@ def sweep_orphans(ctxs):
 
 def push_switches(name, rs, dry, now=False, run=None):
     """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
-    taskq switch gpu_pad → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
+    taskq pad off → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
     that still run (they release their tasks and exit 0; a Slurm worker stops on reading the file). Writes only what differs
     from what was last written there (meta switches_pushed:<machine>). rs: this round's remote state (its pueue jobs), or None
     (now=True: taskq drain right after the change; a paused machine or a down ssh master is left to the next round).
@@ -1157,7 +1157,7 @@ def main(argv):
     p.add_argument("key")
     p = sub.add_parser("bundle", help="push the wanted bundle and switch current (an executor, or a store/hub with a root)")
     p.add_argument("name")
-    p = sub.add_parser("status", help="remote queue")
+    p = sub.add_parser("status", help="remote queue, then its pueue groups")
     p.add_argument("name")
     p = sub.add_parser("resend", help="replace staged tasks' specs in the remote queue with the hub's current ones")
     p.add_argument("name")
@@ -1177,6 +1177,8 @@ def main(argv):
         return 0
     if a.cmd == "bundle" and a.name in code_only():
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, current_bundle(a.name), claims=[]))
+    if a.cmd == "status":
+        return status_cmd(ap.prog, a.name)
     if not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return 2 if a.cmd == "stage" else proto.EXIT["gone"]
@@ -1199,22 +1201,38 @@ def main(argv):
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, (rs or {}).get("bundle"), claim_times(rs)))
     elif a.cmd == "resend":
         RT.resend(a.name)
-    elif a.cmd == "status":
-        rs = remote_status(a.name)
-        if rs is None:
-            print(f"cannot read {a.name}", file=sys.stderr)
-            return 1
-        print(taskq.queue_text(rs["taskq"]))
-        jobs = rs.get("squeue")
-        if jobs is not None:  # Slurm rows: id, name, state, time, partition, reason (node when running)
-            why = {}
-            for j in jobs:
-                if j[2] != "RUNNING":
-                    why[j[-1].strip("()")] = why.get(j[-1].strip("()"), 0) + 1
-            n = sum(j[2] == "RUNNING" for j in jobs)
-            jobs = f"; jobs {n} running, {len(jobs) - n} queued" + (f" ({', '.join(f'{k} {v}' for k, v in sorted(why.items()))})" if why else "")
-        print(f"{rs['free'] / 1e9:.0f} GB free; code {rs['bundle']}{jobs or ''}")
     return 0
+
+
+def status_cmd(prog, name):
+    """taskq site status: an executor's queue, disk, code and jobs; then the machine's pueue groups (queue/qs) when it has any."""
+    pq = name in M.pueue_hosts()
+    if not M.is_exec(name) and not pq:
+        print(f"{prog} status: {name} is neither an executor nor a machine with pueue groups (executors: {', '.join(M.executors()) or 'none'}; "
+              f"pueue: {', '.join(M.pueue_hosts()) or 'none'})", file=sys.stderr)
+        return proto.EXIT["gone"]
+    rc = 0
+    if M.is_exec(name):
+        rs = remote_status(name)
+        if rs is None:
+            print(f"cannot read {name}", file=sys.stderr)
+            rc = 1
+        else:
+            print(taskq.queue_text(rs["taskq"]))
+            jobs = rs.get("squeue")
+            if jobs is not None:  # Slurm rows: id, name, state, time, partition, reason (node when running)
+                why = {}
+                for j in jobs:
+                    if j[2] != "RUNNING":
+                        why[j[-1].strip("()")] = why.get(j[-1].strip("()"), 0) + 1
+                n = sum(j[2] == "RUNNING" for j in jobs)
+                jobs = f"; jobs {n} running, {len(jobs) - n} queued" + (f" ({', '.join(f'{k} {v}' for k, v in sorted(why.items()))})" if why else "")
+            print(f"{rs['free'] / 1e9:.0f} GB free; code {rs['bundle']}{jobs or ''}")
+    if pq:
+        if M.is_exec(name):
+            print(flush=True)
+        rc = subprocess.run([sys.executable, os.path.join(HERE, "qs"), name]).returncode or rc
+    return rc
 
 
 if __name__ == "__main__":

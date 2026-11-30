@@ -194,7 +194,7 @@ def gather(remote=True):
         except RuntimeError as e:
             s["collect"][st] = str(e)[-300:]
     db = NT.open_db(write=False)
-    s["notices"] = {n: v["text"] for n, v in NT.notices(db).items()} if db else {}
+    s["notices"] = {n: dict(text=v["text"], push=v["push"]) for n, v in NT.notices(db).items()} if db else {}
     if remote:  # resident agents (sync/agent_box.py): when each last called the hub; also starts the file server again when it is
         # down: the agents call it, and the hub API for people and devices (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
@@ -237,10 +237,10 @@ def pueue_seen(s, dry=False):
 
 
 def revive_agents(s, dry=False):
-    """Agents that stopped calling (switch AUTO["revive"]): start them again the way taskq site agent start does (real ssh, or
+    """Agents that stopped calling (policy.py AUTO["revive"]): start them again the way taskq site agent start does (real ssh, or
     here for the hub's own machine), only when that ssh can be opened safely (ssh_master: its master connection is up). Agents
     that never called (not installed) are left alone. -> (events, {machine: why it still fails})."""
-    if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
+    if not policy.AUTO.get("revive"):
         return [], {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import agent_box
@@ -278,11 +278,11 @@ def revive_agents(s, dry=False):
 
 
 def revive(s, seen, dry=False):
-    """pueued not responding and the machine reachable (switch AUTO["revive"]): run on_boot.sh --since (last time it was seen)
+    """pueued not responding and the machine reachable (policy.py AUTO["revive"]): run on_boot.sh --since (last time it was seen)
     --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
     uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo).
     -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this round."""
-    if not switches.auto("revive", bool(policy.AUTO.get("revive"))):
+    if not policy.AUTO.get("revive"):
         return [], {}
     events, still = [], {}
     for name in M.pueue_hosts():
@@ -371,7 +371,7 @@ def check(s):
         add(alert_id("taskq", hub), f"{L(hub)} cannot read the hub queue ({taskq.tasks_path()}){(': ' + s['why']['taskq']) if s.get('why', {}).get('taskq') else ''}")
     elif ctq and not ctq.get("enabled"):
         sw = switches.queue_off()
-        off = (f"taskq queue off: {switches.why(sw)}; taskq queue on turns it back on" if sw else
+        off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
                "its queue switch in the hub database is off")
         add(alert_id("tqoff", hub), f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
     # --- pueue ---
@@ -430,21 +430,13 @@ def check(s):
         if now - t < timedelta(hours=24):
             add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}: {line[20:] or 'no boot record (on_boot.sh did not run?)'}",
                 kind="event", data=dict(time=boot))
-    for name, text in (s.get("notices") or {}).items():
-        add(alert_id("notice", name), text, data=dict(name=name))
+    for name, v in (s.get("notices") or {}).items():
+        add(alert_id("notice", name), v["text"], data=dict(name=name, push=True) if v["push"] else dict(name=name))
 
     return P
 
 
 # ---------------- push and state ----------------
-def drop_acked(P, db, dry=False):
-    """Acknowledged event problems (taskq notice ack) are not listed; acks of problems no longer raised are dropped."""
-    d = NT.acked(db) if db else {}
-    if d and not dry and NT.D.writable(db):
-        NT.prune_acks(db, set(P))
-    return {k: p for k, p in P.items() if not (k in d and p.get("kind") == "event")}
-
-
 RANK = {"info": 0, "normal": 1, "urgent": 2}  # problem levels, least to most severe
 LEVEL = {v: k for k, v in RANK.items()}
 
@@ -478,7 +470,7 @@ def update(P, now, db, dry=False):
         age = (now - datetime.strptime(p["first"], "%Y-%m-%d %H:%M")).total_seconds() / 60
         p["active"] = age >= p["after"]
         p["cause"] = proto.alert_cause(pid, p.get("data"))
-        p["push"] = proto.alert_push(pid) and p["level"] != "info"
+        p["push"] = proto.alert_push(pid, p.get("data")) and p["level"] != "info"
         if p["active"] and p["push"]:
             groups.setdefault(p["cause"], []).append(pid)
         if pid not in old:
@@ -789,7 +781,6 @@ def one_round(a):
     if not a.dry_run and (db is None or not NT.D.writable(db)):
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {NT.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every check will push these problems again", level="urgent")
-    P = drop_acked(P, db, dry=a.dry_run)
     update(P, s["now"], db, dry=a.dry_run)
     lap("push")
     if not a.dry_run and db is not None and NT.D.writable(db):

@@ -78,7 +78,7 @@ side to expand.
 | `conda` | `pair` | `None` | (conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install) |
 | `pueue` | `str` | `'~/.local/bin/pueue'` | pueue location |
 | `disk` | `disk?` | `None` | (dir to check, alert below this many GB free, urgent below this many GB or None) |
-| `gpu_log` | `bool` | `False` | record GPU use at boot (taskq gpu usage) |
+| `gpu_log` | `bool` | `False` | start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them) |
 | `tunnel` | `tunnel` | `()` | file transfer direction between this machine and the store: push (store -> here), pull (here -> store) |
 | `quick_tunnel` | `bool` | `False` | transfer files over the store's temporary tunnel (its quick) instead of its fixed address |
 | `transfer_job` | `str?` | `None` | slurm: srun args for large transfers on a compute node |
@@ -160,7 +160,7 @@ Each worker of a pueue executor (each entry in `workers`):
 | `push_url` | `str` | `'https://ntfy.sh'` | push server (ntfy; your own server keeps messages off a public one); https only, except on this machine |
 | `push_token` | `str` | `'~/.config/taskq/ntfy_token'` | file holding an access token for the push server (sent as Authorization: Bearer when the file exists) |
 | `push_detail` | `bool` | `True` | False: a push says only how many items need attention, never task names, paths or error text |
-| `logs` | `str?` | `None` | dir for plain text logs (relay.log, advance.log, on_boot.log, ...); None = logs/ in the state dir (a machine with a root: on_boot.log in its root's state/) |
+| `logs` | `str?` | `None` | dir for each machine's on_boot.log (its @reboot output); None = logs/ in the machine's own state dir (its root's state/ when it has a root) |
 | `heartbeat` | `str?` | `None` | URL fetched after every finished health check round, so an outside service (a dead-man's switch) alerts when rounds stop |
 <!-- /fields -->
 
@@ -170,21 +170,20 @@ State dir order: `TASKQ_STATE` > `TASKQ_ROOT` (processes on an executor: queue i
 ### Day-to-day switches
 
 `policy.py` and the machine table hold the defaults; a temporary change is a switch in the hub database (table `switch`,
-`queue/switches.py`), set with a command and ended by a command or by its own end time (`--for 4h`, `--until "YYYY-MM-DD HH:MM"`
-or `--until HH:MM`), never by editing config. Each set, clear and end is one event (source `switch`) with who and why; an ended
-switch stops counting at once and the next health check removes it. `proto.SWITCHES` lists them:
+`queue/switches.py`), set with its command and ended by the same command with `--clear` or by its own end time (`--for 4h`,
+`--until "YYYY-MM-DD HH:MM"` or `--until HH:MM`), never by editing config. Each set, clear and end is one event (source `switch`)
+with who and why; an ended switch stops counting at once and the next health check removes it. `taskq switches` lists those in
+force; `proto.SWITCHES` lists the kinds:
 
 | switch | target | what it does |
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (pueue: SIGTERM to the worker's group; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | as `policy.py` `PAUSE`: no connections or sends |
-| `auto` | part of `AUTO` | turn one automatic part on or off |
-| `ready` | executor | as `READY` |
-| `hold` | step pattern | added to `HOLD` |
-| `gpu_pad` | executor | `off`: the hub makes that machine's `R/queue/gpu_pad_DISABLED` (and removes it when the switch ends, only if the hub made it) |
+| `hold` (`taskq hold`) | step pattern | added to `HOLD` |
+| `gpu_pad` (`taskq pad off`) | executor | `off`: the hub makes that machine's `R/queue/gpu_pad_DISABLED` (and removes it when the switch ends, only if the hub made it) |
 
-Executors get their part each round (`relay.push_switches`, and at once after `taskq drain`/`undrain`): `R/state/overrides.json`
+Executors get their part each round (`relay.push_switches`, and at once after `taskq drain` or `taskq pad off`, set or cleared): `R/state/overrides.json`
 (`ROOT["overrides"]`: each drained worker id, or `*` for the whole machine, with its value, end time and reason) and the GPU pad
 file; a write that fails alerts `site:<machine>:switches` and is retried next round. The end time travels with the entry, so a drain
 ends on time even while the hub cannot reach the machine. `machines.py` worker `hours` stay the weekly timetable; a one-off stop is a
@@ -240,7 +239,7 @@ Names usable in templates: recipe params, `each` values, `names`, and `{data}` (
 in as is (in a command the shell splits it at spaces and reads any shell syntax in it); `{name:q}` puts it in shell-quoted, as one word
 whatever it holds (use it for values that may hold spaces, quotes, `;`, `$` and the like). Instance ids: a per-task step
 is `<step>/<experiment id>_<short>`, an experiment-level one is `<step>/<experiment id>`, and a `FINAL` one is `<step>`. `taskq exp steps`
-lists expanded steps, `taskq dag` shows the order, and `taskq who <file>` tells whose output a file is.
+lists expanded steps, `taskq dag` shows the order, and `taskq dag --who <file>` tells whose output a file is.
 
 ### Recipes
 
@@ -311,14 +310,14 @@ ignores the file.
 
 | want to know | look at |
 |---|---|
-| what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id for `taskq notice ack`, then due notices; `--all` also lists info problems and ones not yet due for a push) |
-| what happened | `taskq events` (`--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `relay`, `feed`, `advance` and `health` also write a plain text log (`OUTPUTS`'s `logs` dir, default `logs/` in the state dir: `relay.log` etc.; each machine's `on_boot.log` and GPU usage records are in its own state dir: its root's `state/` when it has one) |
-| a machine or worker gets nothing, the queue is off | `taskq switch list` (drains, pauses, queue off, with reason and end), `taskq events --source switch` |
-| one task | `taskq why <key>` (everything on one page: state, claim, marks, failures and retry times, why the last round sent it nowhere — each real round stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, a suggested next command), `taskq show <key>` (spec, state, failure and skip records, the end of the last failed run's log), `taskq log <key>` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
+| what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id, then due notices; `--all` also lists info problems, ones not yet due for a push and every notice, including those waiting for `--at`) |
+| what happened | `taskq events` (`--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's `on_boot.log` (`OUTPUTS`'s `logs` dir, default `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
+| a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
+| one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last round sent it nowhere — each real round stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot each health round all use it |
 | what this round would do | `taskq plan` (read-only: the problems, downstream steps and sending of one health check) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend`, `env`, `envs` and `taskq smoke` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`), `taskq site envs <machine>` (envs); what relay last read there is a `site` row in the hub database |
+| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend`, `env` and `taskq smoke` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs, then its pueue groups), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
 | the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `pueue log` on a pueue executor |
 | training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
 | whether config is right | `taskq check` (`--quick` does not contact the store) |
@@ -327,8 +326,8 @@ Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each pro
 own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per round ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. pueue
-tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those steps, not again as `pueue:` problems. "Things that
-happened" such as a reboot are acknowledged with `taskq notice ack`. A slow round (`health:slow`) names its three slowest parts (the
+tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those steps, not again as `pueue:` problems. Notices
+(`taskq notice set`) are listed, not pushed, unless set with `--push` (the problem's data `push` overrides its kind's rule). A slow round (`health:slow`) names its three slowest parts (the
 `tick_steps` meta row holds each part's seconds).
 
 ## How it runs
@@ -343,8 +342,8 @@ edit one transaction; executor queues stay files. The hub queue has no `ENABLED`
 
 A failure keeps the end of its own log: `release --failed` also writes `failtail/<key>`, the last 50 lines of the run's part log (each
 cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage return), and the hub's check copies
-it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it with
-the failure and skip records; `taskq status --queue` and `taskq site status` add its last meaningful line (`; last failure: ...`) to
+it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it, and
+`--spec` with the failure and skip records; `taskq status --queue` and `taskq site status` add its last meaningful line (`; last failure: ...`) to
 the task's line, and the hub's release, event and alert for the failure name it too.
 
 `taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`), failures and failure
@@ -354,7 +353,7 @@ worker whose restarts are used up: a worker whose pueue task failed is started a
 (at once, then 30 min, 1 h), three times, then reported.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
-database (`note`, `notify`, `notice set` / `clear` / `ack`) refuse to run inside a task's command when what they would write is the
+database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
 `taskq add` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
 on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (relay, `taskq nice`) run outside task
@@ -691,7 +690,7 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last health round left on disk (it connects to no machine). `index` lists the
-  documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq why`
+  documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`, or `not_allowed` for an action's name) or 4 (`not_found`). `ops [since=<seconds since the epoch>]`
@@ -704,7 +703,7 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   the refusal object and exits 2, 3 (`forbidden`: SCOPE does not cover the action) or 4. Each run of these four commands on the
   hub, typed there or asked over the API, is recorded unless it is a dry run: one event per key given (kind `op`; data: who,
   the command, its arguments, its exit code, the run when it ran in one), naming the caller (`TASKQ_BY`, which `hub do` and a
-  run set to `device <name>` over the API; else `<user>@<host>`). `taskq why` shows them among the task's events.
+  run set to `device <name>` over the API; else `<user>@<host>`). `taskq show` shows them among the task's events.
 - **Runs** (`sync/runs.py`, on the file service): every taskq command is either one the hub has (`proto.API_COMMANDS`) or one
   that runs where it is typed (`API_HERE`: `exp`, `worker`, `spec`, `check`, `login`, `self`, help and the like). Each command
   the hub has needs a scope: `read` to read, `operate` to change the hub queue (`add`, `set`, `nice`, `stop`, `rm`, `move`,
@@ -797,7 +796,7 @@ On the signed-in machine (`sync/hubclient.py`):
   and exits with its exit code there. Ctrl-C asks the hub to stop the command; a second Ctrl-C stops waiting (exit 130). While
   the hub cannot be reached it keeps trying for 2 minutes. A command the key's scope does not cover exits 3, naming the scope
   needed and how to get it. Help (`-h`) is this machine's own.
-- `taskq status` (without `--json`, `--queue` or `--internal`), `taskq problems` (without `--all` or `--json`), `taskq why` and
+- `taskq status` (without `--json`, `--queue` or `--internal`), `taskq problems` (without `--all` or `--json`) and
   `taskq hub get` are drawn from the hub's documents instead, faster and the same text; in a project on another machine a line on
   stderr says the hub answered. When no usable answer comes (the hub cannot be reached, it refuses the key, an answer without its
   signature, a proxy's error page in its place) the command says what to do and exits 1. A run whose start is not answered may
@@ -811,7 +810,7 @@ grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`),
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
-Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq switch set gpu_pad <machine> off` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
+Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq pad off <machine>` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
 env vars.
 
 ### Envs
@@ -874,10 +873,11 @@ refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks alre
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
-records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs and
-what the hub's steps would change; it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps
-(anything wrong: nothing changes), holds the health check's round lock, copies the hub database and stamp to
-`<state dir>/snapshots/<time>-format<N>/` (the newest `proto.SNAPSHOT_KEEP` stay), migrates each root that is behind from the new
+records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,
+what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, older, current, or newer than this code, which
+stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
+nothing changes), holds the health check's round lock, copies the hub database and stamp to `<state dir>/snapshots/<time>-format<N>/`
+(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database or brings its schema to this code's, migrates each root that is behind from the new
 bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
 it does nothing; a root that was unreachable is migrated on a later run.
 

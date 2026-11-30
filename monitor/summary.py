@@ -3,7 +3,7 @@
 
     taskq status               the summary
     taskq status --all         every task, grouped by state, each group by machine
-    taskq status <word>...     one machine (name or label), or the tasks whose key contains every word
+    taskq status <word>...     the tasks whose key contains every word
 
 Reads only what is on the hub: the hub queue, executor state recorded by relay.py each round (hubstate.sites), problems,
 notices and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
@@ -151,7 +151,7 @@ def main(argv):
     import hubapi
     ap = argparse.ArgumentParser(prog="taskq status", description="The summary (hub); --all: every task; <word>: a machine or matching tasks")
     ap.add_argument("--all", action="store_true", help="every task, grouped by state")
-    ap.add_argument("words", nargs="*", help="a machine name or label, or words every listed key must contain")
+    ap.add_argument("words", nargs="*", help="words every listed key must contain")
     a = ap.parse_args(argv)
     now = datetime.now()
     d = read_local(now)

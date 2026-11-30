@@ -21,7 +21,6 @@ TMP = fixture.tmpdir(prefix="smoke_")
 os.environ["TASKQ_STATE"] = os.path.join(TMP, "state")
 os.environ["TASKQ_DATA"] = os.path.join(TMP, "data")
 os.environ["TASKQ_LAST"] = os.path.join(TMP, "last")
-os.environ["RELAY_LOG"] = os.path.join(TMP, "relay.log")
 os.makedirs(os.environ["TASKQ_DATA"])
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
@@ -329,13 +328,17 @@ def test_off():
         more, why, stuck, notes = fill()
         assert T in [a["key"] for a in kinds_of(more, "take")] and not kinds_of(more, "smoke_add") and not stuck, more
         assert notes and "would queue smoke" in notes[0] and "V_off" in notes[0], notes
-        before = os.path.getsize(os.environ["RELAY_LOG"]) if os.path.exists(os.environ["RELAY_LOG"]) else 0
-        relay.log(notes, NAME)
-        assert os.path.getsize(os.environ["RELAY_LOG"]) > before
+        got, lines0 = [], relay.events.lines
+        relay.events.lines = lambda src, msgs, **kw: got.append((src, list(msgs), kw.get("site")))
+        try:
+            relay.log(notes, NAME)
+        finally:
+            relay.events.lines = lines0
+        assert got == [("relay", notes, NAME)], got
     finally:
         relay.P.AUTO["smoke"] = True
         relay.P.READY[NAME] = 2
-    ok("switch off: send as usual, only log the smoke tasks it would queue and the tasks it would hold back to relay.log")
+    ok("switch off: send as usual, only log the smoke tasks it would queue and the tasks it would hold back to the event log")
 
 
 def test_plugin_table():

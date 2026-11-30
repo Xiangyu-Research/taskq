@@ -50,13 +50,8 @@ def use():
     os.environ["TASKQ_PLUGINS"] = PLUGINS
     os.environ["PATH"] = guard_path(os.environ.get("PATH", ""))
     os.environ.setdefault("TASKQ_FORMAT_ANY", "1")  # state built by hand has no format stamp (a test that checks the stamp sets 0)
-    if not os.environ.get("TASKQ_DB"):  # the hub database and plain text logs: tests never use the real ones
-        sys.path.insert(0, os.path.dirname(FIX)) if os.path.dirname(FIX) not in sys.path else None
-        import proto
-        d = tmpdir(prefix="taskq-logs-")
-        os.environ["TASKQ_DB"] = os.path.join(d, "taskq.db")
-        for n in sorted(set(proto.TEXT_LOGS.values())):
-            os.environ.setdefault(n.upper() + "_LOG", os.path.join(d, n + ".log"))
+    if not os.environ.get("TASKQ_DB"):  # tests never use the real hub database
+        os.environ["TASKQ_DB"] = os.path.join(tmpdir(prefix="taskq-db-"), "taskq.db")
     return CONFIG, PLUGINS
 
 

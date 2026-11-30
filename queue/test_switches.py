@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Day-to-day switches (queue/switches.py) and what reads them:
-  1. no hub database: no switches, policy.py defaults; set / clear / expiry each write one event; bad names, values, machines,
-     workers and automatic parts are refused; prune removes what has ended;
-  2. readers: auto, ready (sites/remote.py), holds, pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
+  1. no hub database: no switches, policy.py defaults; set / clear / expiry each write one event; bad names, values, machines
+     and workers are refused; prune removes what has ended;
+  2. readers: holds, pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
   3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.pueue_plan skips a drained worker,
      relay.push_switches writes the executor's copy once, SIGTERMs running hard-drained pueue workers, makes and removes the
      GPU pad file only when it made it; consumers/drain.py reads that copy (admit, tick, expiry);
-  4. the command line: drain / undrain / pause / queue / switch set|list|clear.
+  4. the command line: drain / pause / hold / queue / pad off, each with --clear, and switches.
     python3 queue/test_switches.py"""
 import io
 import json
@@ -58,22 +58,22 @@ def cli(*a):
 
 
 # 1. no database, then set / clear / expiry
-ok("no database: no switches", SW.rows() == [] and SW.auto("smoke", True) is True and SW.ready("site-pueue", 2) == 2)
+ok("no database: no switches", SW.rows() == [] and SW.drained("site-pueue") is None)
 SW._cache[1] = None
 D.connect(create=True).close()
 now = time.time()
-r = SW.put("auto", "smoke", "off", why_="testing")
-ok("set: stored and read back", SW.auto("smoke", True) is False and SW.get("auto", "smoke")["why"] == "testing")
+r = SW.put("drain", "site-pueue", "soft", why_="testing")
+ok("set: stored and read back", SW.drained("site-pueue")["value"] == "soft" and SW.get("drain", "site-pueue")["why"] == "testing")
 e = evs()
-ok("set: one event", len(e) == 1 and e[0]["kind"] == "set" and "auto smoke off" in e[0]["msg"], e)
-SW.put("auto", "smoke", "on")
-ok("set again: replaced, not added", len([x for x in SW.rows() if x["name"] == "auto"]) == 1 and SW.auto("smoke", False) is True)
-ok("clear: removed with an event", SW.drop("auto", "smoke") and SW.get("auto", "smoke") is None and evs()[-1]["kind"] == "cleared")
-ok("clear what is not set: None, no event", SW.drop("auto", "smoke") is None and len(evs()) == 3)
+ok("set: one event", len(e) == 1 and e[0]["kind"] == "set" and "drain site-pueue soft" in e[0]["msg"], e)
+SW.put("drain", "site-pueue", "on")
+ok("set again: replaced, not added", len([x for x in SW.rows() if x["name"] == "drain"]) == 1 and SW.drained("site-pueue")["value"] == "on")
+ok("clear: removed with an event", SW.drop("drain", "site-pueue") and SW.get("drain", "site-pueue") is None and evs()[-1]["kind"] == "cleared")
+ok("clear what is not set: None, no event", SW.drop("drain", "site-pueue") is None and len(evs()) == 3)
 for bad, args in (("unknown name", ("nope", "", "on")), ("bad value", ("drain", "site-pueue", "maybe")),
                   ("unknown machine", ("drain", "nowhere", "on")), ("unknown worker", ("drain", "site-pueue/gpu9", "on")),
-                  ("worker on a machine-only switch", ("pause", "site-pueue/gpu0", "on")), ("not an executor", ("ready", "hub", "2")),
-                  ("not a number", ("ready", "site-pueue", "lots")), ("unknown automatic part", ("auto", "nope", "on")),
+                  ("worker on a machine-only switch", ("pause", "site-pueue/gpu0", "on")), ("not an executor", ("gpu_pad", "hub", "off")),
+                  ("a kind that is config, not a switch", ("ready", "site-pueue", "2")),
                   ("target on the queue switch", ("queue", "hub", "off")), ("no target", ("drain", "", "on"))):
     try:
         SW.put(*args)
@@ -93,11 +93,6 @@ ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kin
    (msgs, SW.all_rows()))
 
 # 2. other readers
-SW.put("ready", "site-pueue", "5")
-import remote as R  # noqa: E402
-ok("ready: sites/remote.py takes the switch", R.ready("site-pueue") == 5)
-SW.drop("ready", "site-pueue")
-ok("ready: back to policy.py", R.ready("site-pueue") == 2)
 SW.put("hold", "lprob/*", "on")
 ok("hold: listed", SW.holds() == ["lprob/*"])
 SW.drop("hold", "lprob/*")
@@ -214,30 +209,49 @@ relay.push_switches = lambda name, rs, dry, now=False, run=None: (pushed.append(
 rc, out = cli("drain", "site-pueue/gpu1", "--for", "2h", "--why", "card swap")
 r = SW.get("drain", "site-pueue/gpu1")
 ok("drain: set with an end about 2h away, pushed now", rc == 0 and r and abs(r["until"] - time.time() - 7200) < 60 and pushed == ["site-pueue"], out)
-rc, out = cli("list", "--json")
+rc, out = cli("switches", "--json")
 j = json.loads(out.split(proto.JSON_MARK, 1)[1])
-ok("list --json: the switch, with the fields", rc == 0 and [x["target"] for x in j["switches"]] == ["site-pueue/gpu1"]
+ok("switches --json: the switch, with the fields", rc == 0 and [x["target"] for x in j["switches"]] == ["site-pueue/gpu1"]
    and set(j) == set(proto.SWITCH_TOP) and set(j["switches"][0]) == set(proto.SWITCH_FIELDS), out)
-rc, out = cli("undrain", "site-pueue/gpu1")
-ok("undrain: removed and pushed", rc == 0 and SW.get("drain", "site-pueue/gpu1") is None and pushed == ["site-pueue"] * 2, out)
-rc, out = cli("undrain", "site-pueue/gpu1")
-ok("undrain what is not drained: exit 1", rc == 1, out)
+rc, out = cli("switches")
+ok("switches: one line per switch, with its reason", rc == 0 and "site-pueue/gpu1" in out and "card swap" in out, out)
+rc, out = cli("drain", "site-pueue/gpu1", "--clear")
+ok("drain --clear: removed and pushed", rc == 0 and SW.get("drain", "site-pueue/gpu1") is None and pushed == ["site-pueue"] * 2, out)
+rc, out = cli("drain", "site-pueue/gpu1", "--clear")
+ok("drain --clear what is not drained: exit 1", rc == 1, out)
+try:
+    with redirect_stderr(io.StringIO()):
+        SW.main(["drain", "site-pueue", "--clear", "--for", "2h"])
+    ok("--clear with --for: refused", False, "accepted")
+except SystemExit as e:
+    ok("--clear with --for: refused", e.code == 2)
 rc, out = cli("drain", "nowhere")
 ok("drain an unknown machine: exit 2 with the machines", rc == 2 and "site-pueue" in out, out)
 rc, out = cli("pause", "site-slurm2", "--until", "23:59")
 ok("pause --until HH:MM: in force, ends within a day", rc == 0 and 0 < SW.get("pause", "site-slurm2")["until"] - time.time() <= 86400, out)
-rc, out = cli("unpause", "site-slurm2")
-ok("unpause", rc == 0 and SW.get("pause", "site-slurm2") is None, out)
+rc, out = cli("pause", "site-slurm2", "--clear")
+ok("pause --clear", rc == 0 and SW.get("pause", "site-slurm2") is None, out)
 rc, out = cli("queue", "off", "--why", "moving disks")
 ok("queue off", rc == 0 and not qstore.DbStore().enabled(), out)
-rc, out = cli("queue", "on")
-ok("queue on", rc == 0 and qstore.DbStore().enabled(), out)
-rc, out = cli("set", "auto", "advance", "off", "--for", "30m")
-ok("switch set auto", rc == 0 and SW.auto("advance", True) is False, out)
-rc, out = cli("clear", "auto", "advance")
-ok("switch clear", rc == 0 and SW.auto("advance", False) is False and SW.get("auto", "advance") is None, out)
-rc, out = cli("set", "auto", "advance", "maybe")
-ok("switch set with a bad value: exit 2", rc == 2 and "on, off" in out, out)
+rc, out = cli("queue", "--clear")
+ok("queue --clear", rc == 0 and qstore.DbStore().enabled(), out)
+try:
+    with redirect_stderr(io.StringIO()):
+        SW.main(["queue"])
+    ok("queue with neither off nor --clear: refused", False, "accepted")
+except SystemExit as e:
+    ok("queue with neither off nor --clear: refused", e.code == 2)
+rc, out = cli("hold", "lprob/*", "--for", "30m", "--why", "checking")
+ok("hold: listed for advance", rc == 0 and SW.holds() == ["lprob/*"], out)
+rc, out = cli("hold", "lprob/*", "--clear")
+ok("hold --clear", rc == 0 and SW.holds() == [], out)
+pushed.clear()
+rc, out = cli("off", "site-slurm", "--why", "cluster quiet")
+ok("pad off: set and pushed now", rc == 0 and SW.gpu_pad_off("site-slurm") and pushed == ["site-slurm"], out)
+rc, out = cli("off", "hub")
+ok("pad off on a machine that is not an executor: exit 2", rc == 2 and "not an executor" in out, out)
+rc, out = cli("off", "site-slurm", "--clear")
+ok("pad off --clear: removed and pushed", rc == 0 and not SW.gpu_pad_off("site-slurm") and pushed == ["site-slurm"] * 2, out)
 ok("every change wrote one event", all(x["msg"] for x in evs()) and len([x for x in evs() if x["kind"] == "set"]) >= 10)
 
 print(f"\n{'all passed' if not fails else f'{fails} failed'}")

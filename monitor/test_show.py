@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Tests for why.py (taskq why) on a temp hub database with the fixture config; no machine contacted.
+"""Tests for show.py (taskq show) on a temp hub database with the fixture config; no machine contacted.
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
   2. the last round's reasons per executor; all full: suggests taskq now; --json carries the same;
   3. stopped: the stop and taskq resume; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
-  4. not queued and matching a hold switch: held, and the command that clears it.
-    python3 monitor/test_why.py
+  4. not queued and matching a hold switch: held, and the command that clears it;
+  5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
+    python3 monitor/test_show.py
 """
 import contextlib
 import io
@@ -30,7 +31,7 @@ import intents as I  # noqa: E402
 import proto  # noqa: E402
 import switches  # noqa: E402
 import taskq  # noqa: E402
-import why as W  # noqa: E402
+import show as W  # noqa: E402
 
 sys.modules["relay_remote"] = types.SimpleNamespace(push_stop=lambda name, keys, why: [], push_nice=lambda name, keys, nice, dry=False: [])
 fails = 0
@@ -92,7 +93,26 @@ switches.put("hold", "*/" + k2.rsplit("/", 1)[0].rsplit("/", 1)[-1] + "*", "on",
 pat = next(r["target"] for r in switches.rows() if r["name"] == "hold")
 rc, out = why(k2)
 ok("not queued, matching a hold switch: held, and how to clear it",
-   rc == 0 and "not queued yet" in out and f"held by {pat}" in out and f"taskq switch clear hold {pat}" in out, out)
+   rc == 0 and "not queued yet" in out and f"held by {pat}" in out and f"taskq hold {pat} --clear" in out, out)
+
+# ---- 5 ----
+rc, out = why(k0, "--spec")
+ok("--spec: the run_task.sh line and the spec's fields", rc == 0 and out.startswith(f"{k0}: nice") and "run_task.sh" in out and "  cmd " in out, out)
+rc, out = why(k0, "--spec", "--json")
+ok("--spec --json: the resolved spec", rc == 0 and json.loads(out.split(proto.JSON_MARK, 1)[-1])["key"] == k0, out[:300])
+rc, out = why("nope/x/0", "--spec")
+ok("--spec for an unknown key: exit 4", rc == taskq.GONE, out)
+data = fixture.tmpdir()
+rc, out = why(k0, "--log", "--data", data, "--json")
+d = json.loads(out)
+ok("--log --json: the task's history for that data dir", rc == 0 and d["key"] == k0 and d["data"] == data and d["attempts"] == [], out[:300])
+rc, out = why(k0, "--log", "--data", os.path.join(data, "nope"))
+ok("--log with a data dir that is not there: exit 2", rc == 2 and "no data dir" in out, out)
+try:
+    why(k0, "--data", data)
+    ok("--data without --log: refused", False)
+except SystemExit as e:
+    ok("--data without --log: refused", e.code == 2)
 
 print("all passed" if not fails else f"{fails} failed")
 sys.exit(1 if fails else 0)

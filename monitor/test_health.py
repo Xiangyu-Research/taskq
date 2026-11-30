@@ -243,7 +243,7 @@ if g["ok"].get("hub") is False:
     print(g["why"]["hub"])
 H.taskq.local_status = saved[3]
 
-# ---------------- notices, acks, problems: the hub database (monitor/notice.py) ----------------
+# ---------------- notices and problems: the hub database (monitor/notice.py) ----------------
 import notice as NT  # noqa: E402
 _nh = fixture.tmpdir()
 _nenv = dict(os.environ, HOME=_nh)
@@ -256,60 +256,47 @@ def tqn(*a, inp=None):
 
 r1 = tqn("set", "board", "board has new results", "waiting for confirmation")
 r2 = tqn("set", "b-2_x", inp="from stdin\n")
-r3 = tqn("list", "--json")
+r3 = subprocess.run([sys.executable, TQ, "problems", "--all", "--json"], capture_output=True, text=True, env=_nenv, timeout=60)
 _nl = json.loads(r3.stdout)
 _db = NT.open_db(write=False)
-ok("notice set: text from arguments or stdin goes into the database; list --json lists them by name",
+ok("notice set: text from arguments or stdin goes into the database; problems --all --json lists them by name",
    r1.returncode == r2.returncode == r3.returncode == 0 and NT.notices(_db)["board"]["text"] == "board has new results waiting for confirmation"
-   and tuple(_nl) == H.proto.NOTICE_TOP and [x["name"] for x in _nl["notices"]] == ["b-2_x", "board"]
-   and _nl["notices"][0]["text"] == "from stdin" and all(tuple(x) == H.proto.NOTICE_FIELDS for x in _nl["notices"]))
+   and [x["name"] for x in _nl["notices"]] == ["b-2_x", "board"] and _nl["notices"][0]["text"] == "from stdin"
+   and all(tuple(x) == H.proto.NOTICE_FIELDS and x["push"] is False for x in _nl["notices"]))
 r4 = tqn("set", "a/b", "x")
 r5 = tqn("set", "x y", "x")
 r6 = tqn("set", "empty", inp="")
 ok("notice set: bad name or no text -> usage error, nothing written", r4.returncode == r5.returncode == r6.returncode == 2
    and sorted(NT.notices(_db)) == ["b-2_x", "board"])
 r7 = tqn("clear", "b-2_x", "nope")
-r8 = tqn("list")
-ok("notice clear: missing ones are not an error; list as text", r7.returncode == 0 and "No such notice: nope" in r7.stdout
-   and r8.stdout.startswith("board (") and "board has new results waiting for confirmation" in r8.stdout and "b-2_x" not in r8.stdout)
-ok("notice --help", tqn("--help").returncode == 0 and "set" in tqn("--help").stdout)
-r9 = tqn("set", "later", "--at", "3d", "do it later")
-ok("notice set --at: listed with its time, not reported before then",
-   r9.returncode == 0 and NT.notices(_db, due_only=False)["later"]["at"] > NT.time.strftime(NT.TF) and "later" not in NT.notices(_db))
+ok("notice clear: missing ones are not an error", r7.returncode == 0 and "No such notice: nope" in r7.stdout and sorted(NT.notices(_db)) == ["board"])
+ok("notice --help: set and clear", tqn("--help").returncode == 0 and [ln.split()[0] for ln in tqn("--help").stdout.split("commands:")[1].splitlines()[1:3]] == ["set", "clear"])
+r9 = tqn("set", "later", "--at", "3d", "--push", "do it later")
+_pa = subprocess.run([sys.executable, TQ, "problems", "--all"], capture_output=True, text=True, env=_nenv, timeout=60)
+_pd = json.loads(subprocess.run([sys.executable, TQ, "problems", "--json"], capture_output=True, text=True, env=_nenv, timeout=60).stdout)
+ok("notice set --at --push: kept with its time and push, not reported before then; problems --all lists it, problems --json only due ones",
+   r9.returncode == 0 and NT.notices(_db, due_only=False)["later"]["at"] > NT.time.strftime(NT.TF) and "later" not in NT.notices(_db)
+   and NT.notices(_db, due_only=False)["later"]["push"] is True and "All notices (2)" in _pa.stdout and "later (set " in _pa.stdout
+   and ", pushed): do it later" in _pa.stdout and [x["name"] for x in _pd["notices"]] == ["board"])
 tqn("clear", "later")
 saved = H.sh, H.run_on, H.RM.store_op
 H.sh, H.run_on, H.RM.store_op = fake_sh, fake_run_on, fake_store_op
 g = H.gather(remote=False)
-ok("gather: notices -> s['notices']", g["notices"] == {"board": "board has new results waiting for confirmation"})
+ok("gather: notices -> s['notices']", g["notices"] == {"board": dict(text="board has new results waiting for confirmation", push=False)})
 tqn("clear", "board")
 ok("gather: gone once cleared", H.gather(remote=False)["notices"] == {})
 H.sh, H.run_on, H.RM.store_op = saved
 
-# recorded problems: one event, one ongoing
 _wdb = NT.open_db()
-NT.save_problems(_wdb, {"boot:hub:2026-11-05 13:52:30": H.problem("x", kind="event"), "disk:hub": H.problem("y")}, "2026-11-05 13:00")
+NT.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 13:00")
 
-# taskq notice ack: only kind=event; acked ones are left out; acks of gone problems are dropped
-ra, rb, rc_ = tqn("ack", "boot:hub"), tqn("ack", "disk:hub"), tqn("ack", "nosuch")
-ok("notice ack: prefix finds the event; ongoing or unknown problems are not acked (exit 1)",
-   ra.returncode == 0 and "boot:hub:2026-11-05 13:52:30" in NT.acked(_wdb) and rb.returncode == 1 and "ongoing problem" in rb.stderr
-   and rc_.returncode == 1 and "no such problem" in rc_.stderr)
-_P = {"boot:hub:2026-11-05 13:52:30": H.problem("x", kind="event"), "disk:hub": H.problem("y")}
-ok("drop_acked: acked events left out, others kept", list(H.drop_acked(dict(_P), _wdb)) == ["disk:hub"])
-NT.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 14:00")
-ok("an ack outlives the save of the filtered list: still left out on the next check",
-   list(H.drop_acked(dict(_P), _wdb)) == ["disk:hub"] and "boot:hub:2026-11-05 13:52:30" in NT.acked(_wdb))
-H.drop_acked({"disk:hub": H.problem("y")}, _wdb, dry=True)
-ok("dry run: acks kept even when the event is gone", "boot:hub:2026-11-05 13:52:30" in NT.acked(_wdb))
-H.drop_acked({"disk:hub": H.problem("y")}, _wdb)
-ok("event no longer raised: its ack dropped", NT.acked(_wdb) == {})
 rp = subprocess.run([sys.executable, TQ, "problems", "--json", "--all"], capture_output=True, text=True, env=_nenv, timeout=60)
 _pj = json.loads(rp.stdout)
 ok("taskq problems --json: proto.PROBLEMS_TOP, each problem proto.OVERVIEW_PROBLEM",
-   tuple(_pj) == H.proto.PROBLEMS_TOP and [p["id"] for p in _pj["problems"]] == ["disk:hub"]
+   tuple(_pj) == H.proto.PROBLEMS_TOP and [p["id"] for p in _pj["problems"]] == ["disk:hub"] and _pj["notices"] == []
    and all(tuple(p) == H.proto.OVERVIEW_PROBLEM for p in _pj["problems"]))
 NT.save_problems(_wdb, {"disk:hub": dict(H.problem("y"), active=True, first="2026-11-05 13:00"), "gone:hub": H.problem("z"),
-                        "notice:board2": dict(H.check(snap(notices={"board2": "a note for the user"}))["notice:board2"], active=True, first="x")},
+                        "notice:board2": dict(H.check(snap(notices={"board2": dict(text="a note for the user", push=False)}))["notice:board2"], active=True, first="x")},
                 "2026-11-05 14:00")  # the notice's problem as health.check makes it
 tqn("set", "board2", "a note for the user")
 _rt = subprocess.run([sys.executable, TQ, "problems"], capture_output=True, text=True, env=_nenv, timeout=60)
@@ -331,7 +318,8 @@ s["probe"][PH]["GPULOG"] = ts(NOW - timedelta(minutes=30))
 P = H.check(s)
 ok("GPU records stopped -> reported", f"gpulog:{PH}" in P)
 
-s = snap(notices={"board": "board has new results, confirm before publishing"})
+s = snap(notices={"board": dict(text="board has new results, confirm before publishing", push=False),
+                  "ring": dict(text="look now", push=True)})
 s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2)) + "|2026-10-16 10:01:00 boot: put back 3 4"
 P = H.check(s)
 ok("rebooted -> reported (with the tasks put back)", [p["msg"] for k, p in P.items() if k.startswith("boot:")] == ["pueue rebooted at 10-16 10:00: boot: put back 3 4"])
@@ -339,7 +327,7 @@ s["probe"][PH]["BOOT"] = "2026-10-01 08:00:00|"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])
 ok("active notices -> one notice:<name> each, with the notice text",
    P.get("notice:board", {}).get("msg") == "board has new results, confirm before publishing" and P["notice:board"]["data"] == dict(name="board")
-   and "board" not in P)
+   and "board" not in P and P["notice:ring"]["data"] == dict(name="ring", push=True))
 
 
 # ---------------- fifth machine: only add an entry to the table (missing fields use defaults) ----------------
@@ -425,6 +413,10 @@ ok("a round without the cause ends it: the next one is pushed", run({}, d5 + tim
 N = {"notice:board": dict(msg="board waiting for confirmation", level="normal", kind="state", after=0)}
 ok("notices are not pushed, only listed under problems", run(N, datetime(2026, 10, 17, 11, 30)) == []
    and "notice:board" in NT.problems(_wdb)[0])
+N["notice:ring"] = dict(msg="look now", level="normal", kind="state", after=0, data=dict(name="ring", push=True))
+_out = run(N, datetime(2026, 10, 17, 12, 0))
+ok("a notice set with --push is pushed (its data's push overrides the rule for notices); the others still not",
+   len(_out) == 1 and "look now" in _out[0][1] and "board waiting" not in _out[0][1])
 
 # ---------------- feed / advance errors do not stop the health check ----------------
 import types  # noqa: E402
@@ -551,7 +543,7 @@ _ki = "infer/" + _k
 _inf = task(1, "gpu0", "Failed (1)", "bash x", f"infer:{EX.label(_e, _t)}", end=NOW - timedelta(hours=1))
 s = snap(pueue={PH: {"groups": {}, "tasks": [_inf, task(2, "cpu", "Failed (1)", "bash y", "", end=NOW - timedelta(hours=1))]}},
          src={"hub": {"tasks": {}, "stuck": ["a/b/0", "c/d/1"]}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(hours=2))}}},
-         notices={"board": "board has new results, confirm before publishing (3 files)."})
+         notices={"board": dict(text="board has new results, confirm before publishing (3 files).", push=False)})
 s["probe"][PH]["DISK"] = str(int(10e9))
 s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2)) + "|2026-10-16 10:01:00 boot: put back 3 4"
 P = H.check(s)

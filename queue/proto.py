@@ -117,9 +117,9 @@ STALL_LINE = "STALLED"         # a part log line starting with it = stopped by t
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs; on_boot.sh checks the lock
-# ---------------- plain text logs (cfg.log, cfg.boot_log) ----------------
-LOGS = "logs"                    # in the state dir (policy.py's OUTPUTS["logs"] overrides): <name>.log of the hub's relay, feed, advance, health
-BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS of this machine's own state dir
+# ---------------- the @reboot log (cfg.boot_log) ----------------
+LOGS = "logs"                    # in this machine's own state dir (policy.py's OUTPUTS["logs"] overrides)
+BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
@@ -403,7 +403,8 @@ ALERTS = dict(
 )
 
 
-# how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems.
+# how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems
+# (a problem's data push overrides it: alert_push).
 # cause: a template over the id's parts (named as in ALERTS) and the problem's data; problems with the same cause go out as one
 # line, pushed again only when their number doubles or their level rises (a cause unseen for PROBLEM_KEEP starts over);
 # a template whose fields are missing falls back to the id
@@ -430,7 +431,7 @@ def alert_id(kind, *args):
 
 def alert_type(pid):
     """A problem id -> its type (the first part, alert_id's kind): the only way to tell problems apart by what they are about.
-    A problem's kind field says something else: event (happened once, can be acknowledged) or state (lasts until solved)."""
+    A problem's kind field says something else: event (happened once) or state (lasts until solved)."""
     return str(pid).split(":", 1)[0]
 
 
@@ -453,8 +454,10 @@ def alert_cause(pid, data=None):
         return str(pid)
 
 
-def alert_push(pid):
-    """Whether problems of this type are pushed at all (ALERT_RULES push)."""
+def alert_push(pid, data=None):
+    """Whether this problem is pushed at all: its data's push when set (a notice set with --push), else its type's ALERT_RULES push."""
+    if (data or {}).get("push") is not None:
+        return bool(data["push"])
     return ALERT_RULES.get(alert_type(pid), {}).get("push", True)
 
 
@@ -576,8 +579,7 @@ SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT"
 
 # project notices (taskq notice, monitor/notice.py): in the hub database; each reports one problem notice:<name>
 NOTICE_NAME = r"[A-Za-z0-9_-]+"
-NOTICE_TOP = ("version", "notices")  # taskq notice list --json
-NOTICE_FIELDS = ("name", "text", "since", "at")  # since: when it was last posted (%Y-%m-%d %H:%M:%S)
+NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was last posted (%Y-%m-%d %H:%M:%S); push: notice set --push
 ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # policy.AUTO switches
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
@@ -593,12 +595,10 @@ SWITCHES = dict(
            " elsewhere) and start none; soft: running tasks finish, nothing new is claimed; a drained machine is sent no new tasks and"
            " a drained Slurm executor submits no jobs"),
     pause=("machine", ("on",), "no connections or sends to that machine (as policy.py PAUSE)"),
-    auto=("part of policy.py AUTO", ("on", "off"), "turn one automatic part on or off (as policy.py AUTO)"),
-    ready=("executor", "int", "how many unclaimed tasks to keep ready there (as policy.py READY)"),
     hold=("step pattern", ("on",), "do not queue matching downstream steps (added to policy.py HOLD)"),
     gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (the hub makes and removes its gpu_pad_DISABLED file)"),
 )
-SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switch list --json rows
+SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
 PUEUE_SEEN = "pueue_seen.json"  # in the health check's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
 
@@ -660,7 +660,7 @@ def wheel(h):
     return f"{WHEELHOUSE}/{h[:2]}/{h}"
 
 
-# ---------------- one task's history (taskq log, queue/tasklog.py) ----------------
+# ---------------- one task's history (taskq show --log, queue/tasklog.py) ----------------
 # first line of each part in a part log (run_task.sh writes): job_part @ host, task=key, part N, env E, code C, start time
 LOG_HEAD_FMT = "job %s @ %s, task=%s, part %s, env %s, code %s, %s"  # printf format: job, host, key, part, env, code, start
 LOG_HEAD = r"job (\S+) @ ([^,]+), task=([^,]*), part (\d+), env ([^,]*), code ([^,]*), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
@@ -706,11 +706,6 @@ FAIL_TAIL_READ = 64 * 1024  # bytes read from the end of the part log
 # queue edits that belong to the hub queue: refused inside a task's command (TASKQ_TASK) when the queue is the executor's own (TASKQ_ROOT)
 HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unskip", "retry")
 
-# ---------------- GPU usage summary (taskq gpu usage, monitor/gpu_usage.py) ----------------
-GPU_USAGE_TOP = ("version", "dir", "me", "days", "from", "to", "hours", "spans", "totals")  # hours: {weekday|weekend: [GPU_USAGE_HOUR]}
-GPU_USAGE_HOUR = ("gpu", "hour", "n", "other", "me", "idle")  # n: records at this hour; other, me, idle: how many had someone else, only me, idle
-
-
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
 DB_COMPACT = (0.5, 64 << 20)  # the hub tick compacts the database (VACUUM) when free pages are over this share and this many bytes
@@ -738,11 +733,9 @@ AFTER_CMDS = ("resume", "stop", "nice", "now", "move", "rm", "retry", "add")
 NOW_NICE = -1000  # taskq now: lower than any nice the tables use, so it is sent first and yielded to
 NOW_WAIT = 600  # taskq now: seconds waiting on an executor before one task there is stopped to make room
 RETRY_WORKER = "worker:"  # key prefix of a pueue worker's retry events (then its id)
-# source -> plain text log name (cfg.log; "health" is health.log): events from these sources also write a line there for tailing
-TEXT_LOGS = {"relay": "relay", "feed": "feed", "advance": "advance", "health": "health"}
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
-PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
+PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM, each notice's in NOTICE_FIELDS (due ones; --all: every one)
 
 
 # ---------------- hub API and web console ----------------
@@ -799,7 +792,7 @@ API_DOCS = dict(
     index=((), (), "the documents there are (API_INDEX)"),
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
-    task=(("key",), (), "one task: everything that decides where it is and why (what taskq why prints; API_TASK_PAGE)"),
+    task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
     ops=((), ("since",), "who changed what: the actions run on the hub queue since then (whole seconds since the epoch; default "
                          "API_OPS_BACK ago), newest first, at most API_OPS_MOST (API_OPS)"),
 )
@@ -883,8 +876,8 @@ RUN_TREES_DIR = "trees"
 # command words -> API_COMMAND, for every command of bin/taskq a signed-in machine has the hub run; the others are in API_HERE.
 # scope: what it needs (a key of API_SCOPES); raises: {option: scope} options that need more; files: options whose value names a
 # file whose content travels (RUN_FILE); follow: "always", or options that make it run until stopped; stdin: when it reads stdin,
-# so that the machine sends it: None (never), "always", "--<option>" (when given), "text:<n>" (when given no text after its first n
-# arguments; each of its options takes a value); tree: "commit" (the caller's commit when it sends one) or "live" (the hub's live project)
+# so that the machine sends it: None (never), "always", "--<option>" (when given), "text:<n>[:<option>,...]" (when given no text after
+# its first n arguments; each of its options takes a value except those listed); tree: "commit" (the caller's commit when it sends one) or "live" (the hub's live project)
 API_COMMAND = ("scope", "raises", "files", "follow", "stdin", "tree")
 
 
@@ -893,27 +886,27 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 
 API_COMMANDS = {
-    **{w: _cmd("read") for w in ("status", "problems", "why", "show", "log", "progress", "pueue-status", "site status", "site envs",
-                                 "notice list", "smoke status", "switch list", "hub get")},
+    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status",
+                                 "smoke status", "switches", "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
     "wait": _cmd("read", follow="always"),
-    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "undrain",
-                                    "pause", "unpause", "switch set", "switch clear", "notice clear", "notice ack", "smoke retry", "smoke adopt")},
+    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "pause",
+                                    "hold", "pad off", "notice clear", "smoke retry", "smoke adopt")},
     "add": _cmd("operate", raises={"--spec-stdin": "admin"}, files=("--file",), stdin="--spec-stdin"),
     "note": _cmd("operate", stdin="text:0"),
     "notify": _cmd("operate", stdin="text:0"),
-    "notice set": _cmd("operate", stdin="text:1"),
+    "notice set": _cmd("operate", stdin="text:1:--push"),
     "plan": _cmd("admin"),
     **{w: _cmd("admin", "live") for w in ("queue", "tick", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
-                                          "db migrate", "db path", "db version", "device add", "device list", "device rm", "self migrate",
+                                          "device add", "device list", "device rm", "self migrate",
                                           "internal stage", "internal fetch", "internal archive")},
     "hub do": _cmd("admin", "live", stdin="always"),
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
-API_HERE = ("exp", "tunnel", "worker", "spec", "check", "gpu usage", "pad room", "pueue-add", "path", "machines", "self update",
-            "self version", "self test", "who", "dag", "login", "logout", "boot", "env lock", "hub run")
+API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "pueue-add", "path", "machines", "self update",
+            "self version", "self test", "dag", "login", "logout", "boot", "env lock", "hub run")
 API_BARE = ("site setup",)
 
 
@@ -969,14 +962,15 @@ def command_reads_stdin(c, rest):
         return s == "always"
     if s.startswith("--"):
         return bool(_given(rest, (s,)))
-    n, i, plain = int(s.split(":")[1]), 0, 0
+    _, n, *bare = s.split(":")
+    n, bare, i, plain = int(n), set(",".join(bare).split(",")), 0, 0
     while i < len(rest):
         a = rest[i]
         if a == "--":
             plain += len(rest) - i - 1
             break
         if a.startswith("-") and a != "-":
-            i += 1 if "=" in a else 2
+            i += 1 if "=" in a or a in bare else 2
             continue
         plain, i = plain + 1, i + 1
     return plain <= n
@@ -1001,8 +995,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK] (never smoke tasks): experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
-# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq why
-# --json (its own times are text); page: the text taskq why prints
+# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
+# --json (its own times are text); page: the text taskq show prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
 API_OPS = ("version", "now", "since", "ops")  # ops: [API_OP]
 # one action, or one run of scope operate or admin, on the hub (its EV_OP events): t: when; by, action, args, rc, run: OP_DATA

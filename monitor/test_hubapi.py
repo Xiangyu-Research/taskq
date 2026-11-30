@@ -2,7 +2,7 @@
 """Tests for hubapi.py (taskq hub get) with the fixture config; no machine contacted.
   1. the document table: every document has a maker, index lists them;
   2. summary and tasks from a fake hub queue, relay record and problems: the fields of proto's tables, times in seconds, words by name;
-  3. the command on a temp hub database: one line of JSON, task = taskq why, ops = the actions run; refusals print an error
+  3. the command on a temp hub database: one line of JSON, task = taskq show, ops = the actions run; refusals print an error
      object and exit 2 / 4.
     python3 monitor/test_hubapi.py
 """
@@ -29,7 +29,7 @@ import hubapi as HA  # noqa: E402
 import proto as P  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
-import why as W  # noqa: E402
+import show as W  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
 fails = 0
@@ -166,7 +166,7 @@ ok("taskq hub get summary on a hub without a health round yet: checked is null",
 rc, out, err = hub("task", f"key={K[0]}")
 o = json.loads(out)
 g = W.gather(K[0])
-ok("taskq hub get task key=<key>: the task row, the object of taskq why --json and the page taskq why prints",
+ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and the page taskq show prints",
    rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "not_sent" and o["why"] == json.loads(json.dumps(g))
    and o["page"] == W.show(g), (rc, err))
 reads, real_ls = [], taskq.local_status
@@ -208,7 +208,7 @@ ok("ops: the text the event log shows, naming who", ops[4]["text"] == "taskq nic
    and ops[3]["text"] == "taskq stop --why 'a test' by device mac" and ops[2]["text"].endswith(f"(exit {P.EXIT['gone']})")
    and ops[0]["text"].startswith("taskq retry worker site-pueue/1 by "), [o["text"] for o in ops])
 W2 = W.gather(K[2])
-ok("taskq why shows an action on the task among its events", any("by device mac" in str(e) for e in json.loads(json.dumps(W2)).get("events") or []), W2.get("events"))
+ok("taskq show shows an action on the task among its events", any("by device mac" in str(e) for e in json.loads(json.dumps(W2)).get("events") or []), W2.get("events"))
 rc, out, err = hub("ops", f"since={int(datetime.now().timestamp()) + 60}")
 ok("ops since a time: only those after it", rc == 0 and json.loads(out)["ops"] == [], out)
 

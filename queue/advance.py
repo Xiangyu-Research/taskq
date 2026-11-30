@@ -2,8 +2,8 @@
 """Downstream steps (a step's after, group_after, FINAL) on the hub: each health check calls run.
 
 The order comes from flow/compile.py. Each round: queue instances whose dependencies are done; rerun a step when an input
-is newer than its done file; delete temp files once every user is done and fetched. HOLD (and taskq switch hold) is skipped;
-with policy.py AUTO["advance"] false (or taskq switch auto advance off) only what would be queued is written. An error in the experiment table holds back only the instances it
+is newer than its done file; delete temp files once every user is done and fetched. HOLD (and taskq hold) is skipped;
+with policy.py AUTO["advance"] false only what would be queued is written. An error in the experiment table holds back only the instances it
 concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this round would do (health.py -n).
 """
 import fnmatch
@@ -29,7 +29,7 @@ from flow import compile as FC  # noqa: E402
 from flow.graph import Graph  # noqa: E402
 from flow.model import SOURCE  # noqa: E402
 
-NOTES = []  # why nothing was queued this round (written to advance.log (cfg.log), not reported as a problem)
+NOTES = []  # why nothing was queued this round (written to the event log, not reported as a problem)
 STORED = None  # keys whose results are on the store, from the last plan() that could read the store (run() saves it in taskq.db)
 
 
@@ -217,7 +217,7 @@ def run(s, dry=False, tq=None, store=None, say=None):
     tq = tq or taskq_add
     store = store or RM.store_op
     todo, stuck = plan(s)
-    live = switches.auto("advance", bool(P.AUTO.get("advance"))) and not dry
+    live = bool(P.AUTO.get("advance")) and not dry
     did, lines = [], []
     for t in todo:
         if t["op"] == "rerun":
@@ -284,7 +284,7 @@ def save_stored():
 
 
 def log(lines, stuck, live):
-    """Write advance.log (cfg.log): skip a repeat of the last lines (same "would queue", "not queued", stuck)."""
+    """Write the event log (source advance): skip a repeat of the last lines (same "would queue", "not queued", stuck)."""
     acted = ("queued ", "redid ", "deleted ")
     cur = dict(lines=[ln for ln in lines if not ln.startswith(acted)], stuck=sorted(stuck))
     out = [ln for ln in lines if ln.startswith(acted)]

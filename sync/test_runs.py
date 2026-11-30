@@ -210,6 +210,10 @@ ok("add --spec-stdin needs admin; intents --drop operate; status read",
    P.command_scope(c, ["--spec-stdin"]) == "admin" and P.command_scope(c, ["--exp", "x"]) == "operate"
    and P.command_scope(dict(zip(P.API_COMMAND, P.API_COMMANDS["intents"])), ["--drop", "k"]) == "operate"
    and P.command_scope(dict(zip(P.API_COMMAND, P.API_COMMANDS["status"])), []) == "read")
+c = dict(zip(P.API_COMMAND, P.API_COMMANDS["notice set"]))
+ok("notice set reads stdin when given no text after its name; --push takes no value, --at does",
+   P.command_reads_stdin(c, ["n"]) and P.command_reads_stdin(c, ["--push", "n"]) and P.command_reads_stdin(c, ["--at", "2h", "n"])
+   and not P.command_reads_stdin(c, ["--push", "n", "text"]) and not P.command_reads_stdin(c, ["n", "text"]))
 
 # ---------------- text at character boundaries ----------------
 fn = os.path.join(T, "utf8")
@@ -289,8 +293,10 @@ o = ops(t0)
 ok("taskq note with its text on stdin: sent, run, recorded once by the wrapper with the run", r.returncode == 0
    and "a note from the device" in on_hub("events", "--key", key).stdout and o[0]["action"] == "note" and o[0]["by"] == "device op"
    and re.fullmatch(P.RUN_ID, o[0]["run"] or "") and o[0]["rc"] == 0 and sum(x["run"] == o[0]["run"] for x in o) == 1, (r.stderr, o[:2]))
-r = dev("notice", "set", "testnote", input="read from stdin\n")
-ok("taskq notice set with its text on stdin", r.returncode == 0 and "read from stdin" in on_hub("notice", "list").stdout, (r.stderr, on_hub("notice", "list").stdout))
+r = dev("notice", "set", "--push", "testnote", input="read from stdin\n")
+_nj = json.loads(on_hub("problems", "--all", "--json").stdout)["notices"]
+ok("taskq notice set --push with its text on stdin", r.returncode == 0 and [(x["text"], x["push"]) for x in _nj if x["name"] == "testnote"]
+   == [("read from stdin", True)], (r.stderr, _nj))
 sheet = os.path.join(away, "sheet.json")
 with open(sheet, "w") as f:
     json.dump(dict(key="guest/dev/toy", owner="dev", env="base", cmd="python3 train.py", out="guest/dev/toy", done=["DONE"], res=dict(gpus=1), nice=61), f)
@@ -303,13 +309,15 @@ r = dev("add", "--file", os.path.join(away, "no-such.json"))
 ok("taskq add --file with a file not there: said here, nothing sent", r.returncode == P.EXIT["api_bad"] and "cannot read" in r.stderr, r.stderr)
 r = dev("add", "--spec-stdin", "--exp", "arch_m", input="{}")
 ok("taskq add --spec-stdin needs scope admin", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin with --spec-stdin" in r.stderr, r.stderr)
-r = dev("db", "version")
+r = dev("queue", "--clear")
 ok("a command of scope admin with a key of scope operate: refused", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin" in r.stderr, r.stderr)
 
 # ---------------- a key of scope admin: live commands ----------------
 login("ad")
-here, there = on_hub("db", "version"), dev("db", "version")
-ok("taskq db version (admin, the live project): as on the hub", there.returncode == here.returncode == 0 and there.stdout == here.stdout, (here, there))
+off = on_hub("queue", "off")
+there, again = dev("queue", "--clear"), dev("queue", "--clear")
+ok("taskq queue --clear (admin, the live project): run on the hub, where the switch was set",
+   off.returncode == there.returncode == 0 and "cleared" in there.stdout and again.returncode == 1 and "not set" in again.stdout, (off, there, again))
 
 # ---------------- in a checkout: its commit, behind, unpushed, dirty, another origin ----------------
 DC = dict(TASKQ_MACHINE="site-pueue")

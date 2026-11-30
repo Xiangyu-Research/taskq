@@ -303,7 +303,7 @@ def sweep_last():
         assert pl.get("keys") == {"k": "b: full"} and pl.get("by_site") == {"k": [["b", "full"]]} and pl.get("sites") == {"b": "full"}, pl
         R.run_all(s, dry=True)
         assert ("sweep", "store", True) not in order and R.HS.placement()["t"] == pl["t"], order
-        ok("each real round records why the assignment sent each task nowhere (taskq why reads it); a dry round does not")
+        ok("each real round records why the assignment sent each task nowhere (taskq show reads it); a dry round does not")
     finally:
         for k, v in saved.items():
             setattr(R, k, v)

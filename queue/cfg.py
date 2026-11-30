@@ -217,12 +217,6 @@ def _proto():
     return proto
 
 
-def log(name):
-    """The log file <name>.log: env var <NAME>_LOG (for tests) > OUTPUTS["logs"] dir > logs/ in the state dir."""
-    v = os.environ.get(name.upper() + "_LOG")
-    return os.path.expanduser(v or os.path.join(outputs("logs") or state(_proto().LOGS), name + ".log"))
-
-
 def bundle_root():
     """The root this core runs from a bundle of (<root>/code/<bundle>/BUNDLE_CORE, with the root's machine file, as relay
     deploy leaves it) -> its path; not run from a root's bundle -> None."""
@@ -366,8 +360,6 @@ if __name__ == "__main__":
         print(state(*a[1:]))
     elif a == ["data"]:
         print(data_dir())
-    elif a[:1] == ["log"] and len(a) == 2:
-        print(log(a[1]))
     elif a == ["boot-log"]:
         print(boot_log())
     elif a[:1] == ["cron"] and len(a) <= 2:

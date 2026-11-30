@@ -116,7 +116,7 @@ ok("taskq login: the hub and device, and that the hub still takes the key", r.re
    and "the hub takes the key (scope read)" in r.stdout, (r.stdout, r.stderr))
 
 # ---------------- what the hub prints ----------------
-for args in (["status"], ["status", "--all"], ["status", "pueue"]):
+for args in (["status"], ["status", "--all"]):
     here, there = on_hub(*args), dev(*args)
     ok(f"taskq {' '.join(args)}: the same as on the hub (but the clock in the first line), the same exit code",
        there.returncode == here.returncode and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:] and there.stdout.count("\n") > 3
@@ -130,13 +130,13 @@ word = key.split("/")[-1]
 here, there = on_hub("status", word), dev("status", word)
 ok("taskq status <words>: the same as on the hub", there.returncode == here.returncode == 0 and there.stdout.splitlines()[1:] == here.stdout.splitlines()[1:]
    and key in there.stdout, (here.stdout, there.stdout))
-here, there = on_hub("why", key), dev("why", key)
-ok("taskq why <key>: the hub's page", there.returncode == here.returncode == 0 and there.stdout == here.stdout and key in there.stdout, (here.stdout, there.stdout, there.stderr))
-here, there = on_hub("why", key, "--json"), dev("why", key, "--json")
-ok("taskq why <key> --json: the same object", there.returncode == 0 and json.loads(there.stdout.split(P.JSON_MARK, 1)[-1])["why"]
+here, there = on_hub("show", key), dev("show", key)
+ok("taskq show <key>: the hub's page", there.returncode == here.returncode == 0 and there.stdout == here.stdout and key in there.stdout, (here.stdout, there.stdout, there.stderr))
+here, there = on_hub("show", key, "--json"), dev("show", key, "--json")
+ok("taskq show <key> --json: the same object", there.returncode == 0 and json.loads(there.stdout.split(P.JSON_MARK, 1)[-1])["why"]
    == json.loads(here.stdout.split(P.JSON_MARK, 1)[-1])["why"] and there.stdout.startswith(P.JSON_MARK), (here.stdout[:500], there.stdout[:500]))
-r = dev("why", "no/such/key")
-ok("taskq why for a key the hub does not know: said, exit gone", r.returncode == P.EXIT["gone"] and "neither in the hub queue nor in the experiment table" in r.stderr, r.stderr)
+r = dev("show", "no/such/key")
+ok("taskq show for a key the hub does not know: said, exit gone", r.returncode == P.EXIT["gone"] and "neither in the hub queue nor in the experiment table" in r.stderr, r.stderr)
 r = dev("hub", "get", "index")
 o = json.loads(r.stdout)
 ok("taskq hub get: the hub's document as it sent it, on one line", r.returncode == 0 and tuple(o) == P.API_INDEX and r.stdout.count("\n") == 1
@@ -151,10 +151,10 @@ ok("taskq hub get without a document: the usage on stderr, exit bad_request, as 
    and there.stdout == "" and there.stderr.startswith("usage: taskq hub get <document>"), (here.stderr, there.stderr))
 with open(os.path.join(T, "broken"), "w") as f:
     f.write("{}")
-r = [dev(*a, TASKQ_LOGIN=os.path.join(T, "broken")) for a in (["why", "--help"], ["problems", "-h"], ["hub", "get", "--help"], ["status", "--help"])]
+r = [dev(*a, TASKQ_LOGIN=os.path.join(T, "broken")) for a in (["problems", "-h"], ["hub", "get", "--help"], ["status", "--help"])]
 ok("help for these commands with no project here: what this machine can ask the hub (it needs neither an answer nor a good login)",
-   [x.returncode for x in r] == [0] * 4 and r[0].stdout.startswith("usage: taskq why") and r[1].stdout.startswith("usage: taskq problems")
-   and "documents:" in r[2].stdout and all(f"  {n} " in r[2].stdout for n in P.API_DOCS) and "On a machine signed in to a hub" in r[3].stdout,
+   [x.returncode for x in r] == [0] * 3 and r[0].stdout.startswith("usage: taskq problems")
+   and "documents:" in r[1].stdout and all(f"  {n} " in r[1].stdout for n in P.API_DOCS) and "On a machine signed in to a hub" in r[2].stdout,
    [(x.stdout[:200], x.stderr) for x in r])
 
 # ---------------- when it does not ask ----------------
@@ -223,7 +223,7 @@ ok("taskq hub get ops: who changed what, newest first, with its arguments, exit 
                                                       ("resume", "device ops", [key]), ("stop", "device ops", [key]), ("nice", "device ops", [key])]
    and o[0]["rc"] != 0 and all(x["rc"] == 0 for x in o[1:]) and o[-1]["args"][:2] == ["--nice", "7"] and o[-1]["text"] == "taskq nice --nice 7 by device ops"
    and o[-2]["text"] == "taskq stop --why 'a test from a device' by device ops", o)
-ok("taskq why <key>: the actions among its events", "taskq nice --nice 7 by device ops" in dev("why", key).stdout)
+ok("taskq show <key>: the actions among its events", "taskq nice --nice 7 by device ops" in dev("show", key).stdout)
 on_hub("nice", "--nice", str(nice0), key)
 r = [dev(a, "--help", cwd=proj, TASKQ_MACHINE="site-pueue", TASKQ_LOGIN=os.path.join(T, "broken")) for a in P.API_ACTIONS]
 ok("help for the actions: this machine's own, in a project (no answer and no good login needed)",

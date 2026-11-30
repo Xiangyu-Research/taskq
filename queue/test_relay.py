@@ -47,7 +47,7 @@ os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
 os.environ.update(RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
                   TUNNEL_POLL="0.1", TUNNEL_LOCK=os.path.join(T, "lock"),
-                  TASKQ_LAST=os.path.join(T, "last"), RELAY_LOG=os.path.join(T, "relay.log"),
+                  TASKQ_LAST=os.path.join(T, "last"),
                   PATH=BIN + ":" + os.environ["PATH"])
 
 import cfg  # noqa: E402
@@ -1470,7 +1470,7 @@ def test_env_auto():
         relay.env_builds(s, NAME, {}, now, False, st)
         assert adds == [] and not st and len([x for x in logs if "(switch off)" in x]) == 1, logs
         assert relay.env_builds(s, NAME, {}, now, True, {}) and adds == []
-        ok("AUTO['envs'] off: no queueing, no alerts, log once to relay.log; dry only says what would be built")
+        ok("AUTO['envs'] off: no queueing, no alerts, log once to the event log; dry only says what would be built")
         relay.P.AUTO["envs"] = {NAME: ["alt"]}
         M.MACHINES[NAME]["envs"] = {"base": ("conda", "x")}
         relay.env_builds(s, NAME, {}, now, False, {})

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""taskq why: everything that decides where one task is and why it is or is not running, on one page; reads only.
+"""taskq show: one task on one page, everything that decides where it is and why it is or is not running; reads only.
 
-    taskq why <key> [--json]
+    taskq show <key> [--json]                       the page (on the hub)
+    taskq show <key> --spec [--json]                its spec and state in the queue here (--json: the resolved spec)
+    taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, hub task records (queue/tasklog.py)
 
-Its word (as taskq status shows it), where it is claimed and since when, stop and missing-input marks, failures that count toward
+The page: its word (as taskq status shows it), where it is claimed and since when, stop and missing-input marks, failures that count toward
 the retry limit and when an executor may take it again, why the last health round sent it to no executor (each executor's reason,
 from the assignment that round recorded), switches that touch it (hub queue off, pause or drain of the executors it can go to,
 hold patterns), operations under way on it (taskq intents), its last 10 events, the last failure's log tail, and one suggested
@@ -35,7 +37,7 @@ def hm(t):
 
 
 def gather(key, q=None):
-    """-> dict with every part taskq why shows, or None when the key is unknown (neither in the hub queue nor the experiment table).
+    """-> dict with every part taskq show prints, or None when the key is unknown (neither in the hub queue nor the experiment table).
     q: the hub queue's tasks when already read (taskq.local_status, with every field for key)."""
     import events
     import hubstate as HS
@@ -90,19 +92,19 @@ def suggest(o):
     if o["holds"] and not o["queued"]:
         h = o["holds"][0]
         return (f"remove {h['pattern']} from policy.py HOLD" if h["why"] == "policy.py HOLD"
-                else f"taskq switch clear hold {h['pattern']}") + " to let the downstream round queue it"
+                else f"taskq hold {h['pattern']} --clear") + " to let the downstream round queue it"
     if not o["queued"]:
         return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
     if any(s["name"] == "queue" for s in o["switches"]):
-        return "the hub queue is off: taskq queue on"
+        return "the hub queue is off: taskq queue --clear"
     if w == "stopped" or o.get("stopped"):
         return f"taskq resume {k}"
     if w in ("failed", "bad"):
         return f"fix the cause shown above, then taskq retry {k}"
     if w == "missing":
-        return f"its inputs are not there yet (taskq show {k} lists them); it starts once they appear"
+        return f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear"
     if w in ("running", "overdue"):
-        return f"taskq log {k}"
+        return f"taskq show {k} --log"
     if w == "not_sent":
         places, skipped = o.get("places") or [], set(o.get("skipped_by") or [])
         if places and set(places) <= skipped and not o.get("retry_at"):
@@ -164,12 +166,25 @@ def show(o):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="taskq why", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="taskq show", description=__doc__.split("\n\n")[0])
     ap.add_argument("key")
-    ap.add_argument("--json", action="store_true")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--spec", action="store_true", help="its spec and state in the queue here: run_task.sh line, env, cmd, out, done, inputs, "
+                   "failure and skip records, the end of the last failed run's log (--json: the resolved spec)")
+    g.add_argument("--log", action="store_true", help="its history: each training part (part logs), event log rows about it, hub task "
+                   "records (--json: proto TASKLOG_*)")
+    ap.add_argument("--data", help="with --log: the data dir (default: this machine's)")
+    ap.add_argument("--json", action="store_true", help="one line of JSON")
     a = ap.parse_args(argv)
+    if a.data and not a.log:
+        ap.error("--data goes with --log")
+    if a.log:
+        import tasklog
+        return tasklog.run(a.key, a.data, a.json, "taskq show")
     import taskq
-    if taskq.off_hub("why"):
+    if a.spec:
+        return taskq.main(["show", a.key, *(["--json"] if a.json else [])])
+    if taskq.off_hub("show"):
         return 2
     o = gather(a.key)
     if o is None:

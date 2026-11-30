@@ -161,6 +161,18 @@ class Routing(unittest.TestCase):
         r = taskq("wait", "D2/V/0", "--until", "done")
         self.assertEqual(r.returncode, W["gone"], r.stdout + r.stderr)
 
+    def test_dag_who(self):
+        """taskq dag --who FILE: the instance whose declared output holds the file; nobody's -> exit 4; goes alone."""
+        inst = json.loads(taskq("dag", "--json").stdout)["instances"]
+        i = next(x for x in inst if x["outputs"])
+        r = taskq("dag", "--who", i["outputs"][0] + "/x", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(i["id"], [o["id"] for o in json.loads(r.stdout)["owners"]])
+        self.assertIn(i["id"], taskq("dag", "--who", i["outputs"][0] + "/x").stdout)
+        self.assertEqual(taskq("dag", "--who", "nowhere/x").returncode, GONE)
+        self.assertEqual(taskq("dag", "--who", "nowhere/x", "--check").returncode, 2)
+        self.assertEqual(taskq("who", "nowhere/x").returncode, 2)
+
     def test_pueue_status_and_push_dirs_usage(self):
         """The two new entry points route to the old scripts: bad usage exits 2, not in the machine table 4, connects to nothing."""
         self.assertEqual(taskq("pueue-status", "no-such-machine").returncode, GONE)
@@ -260,7 +272,8 @@ class Errors(unittest.TestCase):
         self.assertEqual(taskq("machines", "get", "site-slurm", "root").stdout.strip(), "~/q")
 
     def test_queue(self):
-        for args in (("show", "nokey"), ("show", "--json", "nokey"), ("set", "nokey", "a=1")):
+        self.check(("show", "nokey"), GONE, "nokey: neither in the hub queue nor in the experiment table")
+        for args in (("show", "--spec", "nokey"), ("show", "--spec", "--json", "nokey"), ("set", "nokey", "a=1")):
             self.check(args, GONE, "no nokey in the queue")
         self.check(("set", "D1/V/0", "bad"), 2, "k=v")
         self.check(("add",), 2, "--exp")
@@ -275,7 +288,8 @@ class Errors(unittest.TestCase):
     def test_sites(self):
         self.check(("site", "env", "NOPE", "base"), GONE, "taskq site env", "NOPE")
         self.check(("site", "env", "site-pueue", "nosuch"), GONE, "site-pueue", "nosuch")
-        self.check(("site", "envs", "NOPE"), GONE, "taskq site envs")
+        self.check(("site", "env", "NOPE", "-n"), GONE, "taskq site env", "NOPE")
+        self.check(("site", "env", "site-pueue"), 2, "-n to list each env's state")
         r = self.check(("site", "setup", "NOPE"), GONE, "taskq site setup", "NOPE")
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.check(("site", "setup", "--bogus"), 2, "taskq site setup")
@@ -363,12 +377,13 @@ class Project(unittest.TestCase):
         r = taskq("status", cwd=empty)
         self.assertEqual(r.returncode, 2)
         self.assertIn("no project found", r.stderr)
-        self.assertEqual(taskq("path", "lib", cwd=empty).returncode, 0, "path needs no project")
+        self.assertEqual(taskq("path", "api", cwd=empty).returncode, 0, "path api needs no project")
+        self.assertEqual(taskq("path", "db", cwd=empty).returncode, 2, "path db does")
 
 
     def test_reads_leave_an_older_database(self):
         """Read-only commands and taskq plan never migrate the hub database: one older than this code is read through a migrated
-        copy; taskq db migrate migrates it."""
+        copy; a command that changes something (or taskq self migrate --apply) migrates it."""
         import db as D
         p = os.path.join(T, "olddb", "taskq.db")
         os.makedirs(os.path.dirname(p))
@@ -383,8 +398,8 @@ class Project(unittest.TestCase):
             r = taskq(*args, env=env)
             self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
         self.assertIn("uses a migrated copy", r.stderr)
-        self.assertEqual(taskq("db", "migrate", env=env).returncode, 0)
-        self.assertEqual(v(), D.VERSION, "taskq db migrate (not read-only) migrates it")
+        r = taskq("notice", "set", "older", "a notice", env=env)
+        self.assertEqual(v(), D.VERSION, "a command that changes something migrates it: " + r.stderr[-800:])
 
     def test_live_project(self):
         """Read-only commands run in another checkout of the hub's project, or outside any project, read the project the
@@ -437,15 +452,16 @@ class Project(unittest.TestCase):
 
 class Self(unittest.TestCase):
     def test_path(self):
-        self.assertEqual(taskq("path", "lib").stdout.strip(), os.path.join(CORE, "queue"))
         self.assertEqual(taskq("path", "api").stdout.strip(), os.path.join(CORE, "queue"))
+        self.assertEqual(taskq("path", "db", env=dict(ENV, TASKQ_DB=os.path.join(T, "here.db"))).stdout.strip(), os.path.join(T, "here.db"))
+        self.assertEqual(taskq("path", "lib").returncode, 2)
         self.assertEqual(taskq("path", "core").stdout.strip(), CORE)
         self.assertEqual(taskq("path", "x").returncode, 2)
         link = os.path.join(T, "linkbin")
         os.makedirs(link, exist_ok=True)
         if not os.path.exists(os.path.join(link, "taskq")):
             os.symlink(BIN, os.path.join(link, "taskq"))
-        self.assertEqual(taskq("path", "lib", exe=os.path.join(link, "taskq")).stdout.strip(), os.path.join(CORE, "queue"),
+        self.assertEqual(taskq("path", "api", exe=os.path.join(link, "taskq")).stdout.strip(), os.path.join(CORE, "queue"),
                          "finds the real core when called through a symlink")
 
     def test_version(self):

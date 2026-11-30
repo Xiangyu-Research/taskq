@@ -1,7 +1,7 @@
 """Event log: one table (log) in the hub database for scheduler and human events.
 
     taskq events [...]    taskq note "<text>" [...]    taskq progress [...]
-add() never raises: when the database is busy or broken, events go to a spool file next to it and are imported on the next tick (flush()). No database (executors) stores nothing. Sources in proto.TEXT_LOGS also get a "time message" line in their text file (cfg.log(source)) for tail; nothing reads those files back.
+add() never raises: when the database is busy or broken, events go to a spool file next to it and are imported on the next tick (flush()). No database (executors) stores nothing. `taskq events -f` follows it.
 Times (--since/--until/--at): "YYYY-MM-DD[ HH:MM[:SS]]" or relative "30m", "2h", "3d".
 """
 import argparse
@@ -35,25 +35,11 @@ def _insert(db, rows):
                        [tuple(r[c] for c in COLS) for r in rows])
 
 
-def _text(rows):
-    by = {}
-    for r in rows:
-        if r["source"] in proto.TEXT_LOGS and r.get("uid") is None:
-            by.setdefault(r["source"], []).append(r)
-    for src, rs in by.items():
-        try:
-            with open(cfg.log(proto.TEXT_LOGS[src]), "a") as f:
-                f.writelines(f"{time.strftime('%F %T', time.localtime(r['t']))} {r['msg']}\n" for r in rs)
-        except OSError:
-            pass
-
-
 def add_many(rows, db=None):
     """rows: made by _row(). Never raises."""
     rows = list(rows)
     if not rows:
         return
-    _text(rows)
     own = db is None
     try:
         db = db or D.connect()
@@ -288,7 +274,7 @@ def cmd_note(argv):
         return 2
     db = D.connect()
     if db is None or not D.has(db, "log"):
-        print(f"taskq note: no database at {D.path()} (run on the hub; `taskq db migrate` creates it)", file=sys.stderr)
+        print(f"taskq note: no database at {D.path()} (run on the hub; `taskq self migrate --apply` creates it)", file=sys.stderr)
         return 1
     n = db.total_changes
     _insert(db, [_row(a.source, text, kind=a.kind, key=a.key, site=site_key(a.site), t=t, uid=a.uid, data=data)])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What taskq status (with --all, <machine> or <words>) and taskq problems print, made from the hub API's documents
+"""What taskq status (with --all or <words>) and taskq problems print, made from the hub API's documents
 (proto.API_SUMMARY, API_TASKS) and nothing else: the hub (monitor/summary.py, monitor/notice.py) and a machine that reads the
 hub over the network (sync/hubclient.py) print the same. Times are shown in this machine's time zone; machine labels and
 the words for where a task is come from the document.
@@ -41,8 +41,8 @@ def word(doc, w):
 
 
 def attention_lines(doc, ids=False):
-    """The "Needs you" section of taskq status and taskq problems; ids=True adds each item's id (for taskq notice ack) and
-    since when."""
+    """The "Needs you" section of taskq status and taskq problems; ids=True adds each item's id and since
+    when."""
     out = []
     for a in doc["attention"]:
         out.append(f"  ! {a['text']}")
@@ -115,7 +115,7 @@ def summary(doc):
     out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed"]
     if doc["notices"]:
         out.append(f"Notes ({len(doc['notices'])}): {', '.join(x['name'] for x in doc['notices'])}   (taskq problems)")
-    out.append("More: taskq status --all | taskq status <machine> | taskq status <part of a key>")
+    out.append("More: taskq status --all | taskq status <part of a key> | taskq site status <machine>")
     return "\n".join(out)
 
 
@@ -134,14 +134,10 @@ def status(get, every=False, words=()):
     if not every and not words:
         s = get("summary")
         return summary(s), 0 if s["queue_ok"] else 1
-    s = get("summary") if not every and len(words) == 1 else None
-    m = next((x for x in s["machines"] if words[0] in (x["name"], x["label"])), None) if s else None
     d = get("tasks")
     rc = 0 if d.get("queue_ok", True) else 1
     if every:
         return listing(d, d["tasks"], "every task"), rc
-    if m:
-        return machine_head(s, m) + "\n" + listing(d, [t for t in d["tasks"] if t["where"] == m["name"]], f"tasks on {m['label']}"), rc
     return listing(d, [t for t in d["tasks"] if all(w in t["key"] for w in words)], "tasks matching " + " ".join(words)), rc
 
 
