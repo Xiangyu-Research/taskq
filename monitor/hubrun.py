@@ -6,19 +6,19 @@
     taskq hub run --check    exit 0 when a hub run is up here and its last step is recent (the container's health check)
 
 Once a minute, one step:
-  setup   taskq site setup for this machine (queue/setup.sh: the pueue daemon, the hub's groups, this machine's clock entries):
-          at the first step, after one that failed, and when the daemon is gone (crashed, killed), which starts it again
+  setup   taskq site setup for this machine (queue/setup.sh: this machine's clock entries): at the first step and after one
+          that failed
   clock   this machine's timed commands (the entries setup wrote, run as an agent runs them: sync/agent.py clock_tick), with
-          @reboot meaning once per start of the pueue daemon, since that is when the hub's tasks were interrupted
+          @reboot meaning once per boot of the machine or start of the hub's container (boot)
   server  the file server on this machine's transfer bind (the hub API, the web console, agents' mailboxes, transfers): started
           again when it does not answer as ours
   code    the scheduler code changed (taskq self update): this command starts itself again in place once the new code loads;
-          the daemon and the file server keep running
+          the hub's jobs and the file server keep running
 and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
 Every second, the hub loop (monitor/hubloop.py): a scheduling pass when something changed, and the hub's timers; it starts
 with a full pass, and starts this command again in place after resetting the hub's project clone to its origin.
-Stop (SIGTERM, SIGINT): pueue shutdown (the boot step of the next start puts back what it interrupted), the file server stopped
-by its pid file, exit 0. One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
+Stop (SIGTERM, SIGINT): the file server stopped by its pid file, exit 0 (the hub's jobs keep running; a container stop ends
+them, and the next passes start the lost ones again). One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
 it runs with is not the hub's repo in the machine table.
 """
 import argparse
@@ -40,7 +40,7 @@ import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
 SETUP_TIMEOUT = 900
-HEARTBEAT = ("pid", "started", "step", "setup", "pueued", "boot", "server", "code", "loop", "last_pass", "timers")
+HEARTBEAT = ("pid", "started", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers")
 
 
 class Stop(BaseException):
@@ -56,22 +56,15 @@ def paths():
     return cfg.state(P.HUB_RUN + ".json"), cfg.state(P.HUB_RUN + ".lock")
 
 
-def pueued():
-    """This account's pueue daemon (pid file in the runtime directory setup.sh gives it) → (pid, start in clock ticks), or None."""
+def boot():
+    """What names this start of the machine or of the hub's container for the clock's @reboot: the kernel's boot and the start
+    of pid 1 (in clock ticks), so a container restart counts as one."""
     try:
-        with open(os.path.join(os.path.expanduser("~"), ".local", "share", "pueue", "pueue.pid")) as f:
-            pid = int(f.read().strip())
-        with open(f"/proc/{pid}/stat") as f:
-            stat = f.read()
-    except (OSError, ValueError):
-        return None
-    name, rest = stat[stat.index("(") + 1:stat.rindex(")")], stat[stat.rindex(")") + 2:].split()
-    return (pid, int(rest[19])) if name.startswith("pueued") and rest[0] != "Z" else None
-
-
-def boot_of(d):
-    """The pueue daemon's start → what names the current boot for the clock (the kernel's boot and that start)."""
-    return f"{A.boot_id()}/{d[0]}.{d[1]}" if d else f"{A.boot_id()}/none"
+        with open("/proc/1/stat") as f:
+            start = f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        start = "none"
+    return f"{A.boot_id()}/{start}"
 
 
 def setup():
@@ -102,7 +95,8 @@ def server(bind):
 
 
 def reap(keep=()):
-    """Collect children that ended: the file server is started as ours, and after starting again in place no Popen knows it.
+    """Collect children that ended: the file server is started as ours (after starting again in place no Popen knows it), and
+    as a container's pid 1 this process adopts the hub's job wrappers once the pass that started them has exited.
     keep: pids the loop waits for itself (left for it, and with them whoever ended after them, until next time)."""
     while True:
         try:
@@ -148,14 +142,12 @@ def loads():
 def step(me, beat, bind, now, keep=()):
     """One step at time now (beat: the heartbeat so far, updated; keep: see reap)."""
     reap(keep)
-    d = pueued()
-    if d is None or beat["setup"] != 0:
-        log("taskq site setup" + ("" if d else " (the pueue daemon is not running)"))
+    if beat["setup"] != 0:
+        log("taskq site setup")
         beat["setup"] = setup()
-        d = pueued()
-        if beat["setup"] or d is None:
-            log(f"taskq site setup: exit {beat['setup']}, pueue daemon {d[0] if d else 'not running'}; again at the next step")
-    beat.update(pueued=d and d[0], boot=boot_of(d))
+        if beat["setup"]:
+            log(f"taskq site setup: exit {beat['setup']}; again at the next step")
+    beat["boot"] = beat["boot"] or boot()
     try:
         for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"]):
             log(f"clock {when}: {cmd}")
@@ -171,10 +163,6 @@ def step(me, beat, bind, now, keep=()):
 
 
 def stopping(me, bind):
-    import mtab as M
-    if pueued():
-        log("stopping: pueue shutdown")
-        subprocess.run([os.path.expanduser(M.machine(me)["pueue"]), "shutdown"], capture_output=True, timeout=60)
     if bind:
         stop_server(bind)
     log("stopped")
@@ -193,8 +181,8 @@ def check():
     if late > P.HUB_LATE:
         print(f"taskq hub run (pid {b['pid']}) last stepped {late:.0f} s ago", file=sys.stderr)
         return 1
-    print(f"taskq hub run up (pid {b['pid']}): pueue daemon {b['pueued'] or 'not running'}, file server {b['server'] or 'not here'}")
-    return 0 if b["pueued"] else 1
+    print(f"taskq hub run up (pid {b['pid']}): file server {b['server'] or 'not here'}")
+    return 0
 
 
 def run():
@@ -278,7 +266,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="taskq hub run", description=__doc__.split("\n\n")[0].split(": ", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[2])
     ap.add_argument("--check", action="store_true", help="exit 0 when a hub run is up here, its last step within "
-                                                         f"{P.span(P.HUB_LATE)} and the pueue daemon running")
+                                                         f"{P.span(P.HUB_LATE)}")
     a = ap.parse_args(argv)
     return check() if a.check else run()
 
