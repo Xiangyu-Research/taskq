@@ -8,5 +8,4 @@ name = "Example"
 
 [auto]  # all automatic parts off: plan only prints what it would do
 advance = false
-envs = false
 revive = false
