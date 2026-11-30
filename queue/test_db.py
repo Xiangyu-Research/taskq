@@ -133,7 +133,7 @@ EV.snapshot(db, [dict(key="b", state="failed")], t=t1 + 2)
 EV.add("relay", "x failed on site-a", kind=proto.EV_FAILED, key="x", site="site-a", db=db, t=t1 + 3)
 ok("failed_since: hub queue failures and failures released by an executor, oldest first",
    [(r["key"], r["site"]) for r in EV.failed_since(db, t1)] == [("b", None), ("x", "site-a")])
-ok("schema 3: stored is empty before the first advance round, then holds exactly the last set", EV.stored(db) == set()
+ok("stored is empty before the first pass, then holds exactly the last set", EV.stored(db) == set()
    and (EV.set_stored(db, {"a", "b"}), EV.set_stored(db, {"b", "c"}), EV.stored(db))[-1] == {"b", "c"})
 
 # compaction: only when most of the file is free pages

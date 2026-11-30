@@ -3,7 +3,7 @@
 with the fixture config; pushes to executors are faked (no machine contacted).
   1. rm: unclaimed removed at once; in use stopped (pushed to its executor), removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
-  3. dry rounds change nothing; a move past its deadline expires; rm --exp: -n lists, --only, --hold holds the downstream steps.
+  3. dry passes change nothing; a move past its deadline expires; rm --exp: -n lists, --only, --hold holds the downstream steps.
     python3 queue/test_intents.py
 """
 import os
@@ -113,7 +113,7 @@ cli("intents", "--drop", str(it_of(k3, "move")["id"]))
 ok("drop of a move that stopped it: the stop is undone", not taskq.stopped_info(k3))
 tq("release", "--worker", "site-pueue", k3)
 
-# ---- 3. dry rounds, deadline, rm --exp ----
+# ---- 3. dry passes, deadline, rm --exp ----
 kd = K[4]
 tq("take", "--worker", "site-pueue", "--assign", kd)
 cli("move", kd, "--to", "site-slurm")

@@ -83,7 +83,7 @@ _DRY = {}
 
 
 def dry_path(p):
-    """Read-only commands and dry rounds change nothing, not even the schema: a database older than this code (or none yet) -> a private
+    """Read-only commands and dry passes change nothing, not even the schema: a database older than this code (or none yet) -> a private
     copy migrated to this code's version, made once per process, removed at exit, passed to child processes through TASKQ_DB;
     otherwise p itself."""
     if p in _DRY:
