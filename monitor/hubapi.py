@@ -93,7 +93,7 @@ def summary(now, d=None):
     row = rower(d)
     notes = d["notices"] if isinstance(d["notices"], dict) else {n: {} for n in d["notices"]}
     machines = [cut(P.API_MACHINE, dict(
-        m, read=epoch(m["read"]), count=count(m["count"]), windows=m["windows"] or None,
+        m, read=epoch(m["read"]), count=count(m["count"]),
         jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
         held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
         running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])) for m in o["machines"]]

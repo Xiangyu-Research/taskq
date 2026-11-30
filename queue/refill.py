@@ -171,7 +171,7 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     queue order.
     -> dict(why={key: why it was not sent this round} (text for display),
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
-    nowhere=[keys whose every candidate skipped it for good (no failure skip that expires: retry_at)],
+    nowhere=[keys whose every candidate released it as unable to run it (skips; taskq retry clears them)],
     noroom=[keys that fit on none of this round's available executors] (not full: waiting will not help, free space or
     lower out_gb),
     errors={key: error} (its spec or a plugin raised: that task is not sent, the others go on))."""
@@ -191,12 +191,7 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
             opts = [o["to"]]
         skipped = set(t.get("skipped_by") or [])
         if set(opts) <= skipped:
-            at = {n: v for n, v in (t.get("retry_at") or {}).items() if n in opts}
-            if at:
-                n = min(at, key=at.get)
-                why[t["key"]] = f"every executor it can go to failed it; {n} may take it again at {time.strftime('%m-%d %H:%M', time.localtime(at[n]))}"
-            else:
-                nowhere.append(t["key"])
+            nowhere.append(t["key"])
             return
         opts = [n for n in opts if n not in skipped]
         hs = None if o and o.get("restart") else held.get(t["key"])
@@ -297,10 +292,8 @@ def topup_plan(tq, counts, qos):
     ends (the slurm plugin in consume.py). If neither exists, add nothing."""
     if not tq:
         return [], "cannot read the task queue"
-    if not tq.get("enabled"):
-        return [], "task queue is disabled"
     if tq.get("paused"):
-        return [], "task queue paused after too many failures"
+        return [], "task queue refuses claims (on-disk format)"
     if not unclaimed(tq, "gpu") and not training(tq):
         return [], "no GPU tasks in the queue (none prepared, none running)"
     if any(q not in counts for q in qos):
@@ -313,8 +306,8 @@ def cpu_plan(tq, have, conf, free=None):
     """Worker jobs for CPU-only tasks -> ([(QOS, time limit, how many, "cpu")], why not). have: our queued and running
     CPU worker jobs; free: submit slots left (None = cannot read, add none)."""
     q, t, most = conf
-    if not tq or not tq.get("enabled") or tq.get("paused"):
-        return [], "task queue disabled or paused"
+    if not tq or tq.get("paused"):
+        return [], "task queue unreadable or refusing claims"
     if have is None or free is None:
         return [], "cannot read job counts"
     if not unclaimed(tq, "cpu"):
@@ -335,10 +328,10 @@ def slurm_plan(tq, st, conf):
 
 
 def pueue_plan(name, rs):
-    """Workers a pueue machine should start -> (workers, why none, {problem id: alert}): each machines.py worker when it is inside
-    its hours window, none is alive, it is not drained, and there is a staged unclaimed task of its kind. A previous one that
-    failed is started again after the RETRY worker wait (the worker carries retry: why); once those restarts are used up it is
-    an alert (pueue task id, state) until taskq retry worker."""
+    """Workers a pueue machine should start -> (workers, why none, {problem id: alert}): each machines.py worker when none is alive,
+    it is not drained, and there is a staged unclaimed task of its kind. A previous one that
+    failed is started again after each wait of proto.WORKER_WAITS (the worker carries retry: why); once those restarts are used up
+    it is an alert (pueue task id, state) until taskq retry worker."""
     if rs.get("jobs") is None:
         return [], "cannot read pueue", {}
     import events
@@ -348,14 +341,14 @@ def pueue_plan(name, rs):
         retry = None
         if mine and mine[-1][2] == "Done" and mine[-1][3] not in ("Success", "Killed"):
             tid, state = mine[-1][0], mine[-1][3]
-            done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), proto.RETRY["worker"][3]
-            at = done[-1] + proto.retry_wait("worker", len(done)) if done else now
+            done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
             if len(done) >= tries:
                 failed[proto.alert_id("site", name, "worker", w["id"])] = proto.alert(
                     f"{L} previous {w['id']} (pueue task {tid}) failed ({state}) after {len(done)} automatic restarts; check the pueue log over there,"
                     f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))
                 why.append(f"previous {w['id']} (pueue task {tid}) failed ({state}), restarts used up")
                 continue
+            at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
             if now < at:
                 why.append(f"previous {w['id']} (pueue task {tid}) failed ({state}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
@@ -364,8 +357,6 @@ def pueue_plan(name, rs):
             why.append(f"{w['id']} is running")
         elif switches.drained(name, w["name"]):
             why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
-        elif not M.working(name, w):
-            why.append(f"{w['id']} is outside its hours window")
         elif not unclaimed(rs["taskq"], w["kind"]):
             why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")  # an idle worker exits after 30 minutes; start one when work appears
         else:

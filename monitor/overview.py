@@ -45,20 +45,16 @@ def machine_of(job):
     return M.machine_of_jobtag(job)
 
 
-def tz_of(name):
-    return M.tz_of(name) if name in M.MACHINES else None
-
-
 def best_copy(sources, key):
-    """The same task in several places: the finished one, then most rounds done, then last update (first wins on a tie; each
-    machine's times in local time here, spec.local_time) -> (source id, content) or (None, None)."""
+    """The same task in several places: the finished one, then most rounds done, then last update (first wins on a tie)
+    -> (source id, content) or (None, None)."""
     best, where = None, None
     for lab, data in sources.items():
         f = (data.get("tasks") or {}).get(key)
         if not f:
             continue
         runs = f.get("runs") or []
-        end = S.local_time(max([r.get("end") or "" for r in runs] or [""]), tz_of(data.get("name")))
+        end = max([r.get("end") or "" for r in runs] or [""])
         score = (bool(f.get("final")), max([r.get("epochs_done") or 0 for r in runs] or [0]), end)
         if best is None or score > best[0]:
             best, where = (score, f), lab
@@ -144,7 +140,7 @@ def build(s, relay=None):
         where, best = best_copy(sources, key)
         f = best[1] if best else None
         src = sources[where] if where else {}
-        pg = S.progress_of(f, tz_of(src.get("name")))
+        pg = S.progress_of(f)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         runs = (f or {}).get("runs") or []
         o = S.outputs(sp)

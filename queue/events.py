@@ -135,6 +135,22 @@ def retries(key, site, now=None):
         db.close()
 
 
+def failed_keys(site, since):
+    """Keys of the tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed; no database
+    -> set()."""
+    db = D.connect(ro=True)
+    if db is None:
+        return set()
+    try:
+        for r in query(db, since=since, site=site, source="switch"):
+            d = json.loads(r.get("data") or "{}")
+            if d.get("name") == "drain" and d.get("target") == site:
+                since = max(since, r["t"])
+        return {r["key"] for r in query(db, since=since, site=site, kind=proto.EV_FAILED) if r.get("key") and r["t"] >= since}
+    finally:
+        db.close()
+
+
 def query(db, since=None, until=None, key=None, site=None, source=None, kind=None, level=None, grep=None, limit=None, after_id=None):
     """-> [row dicts with id], oldest first. key matches the key column; rows without a key match the text."""
     if not D.has(db, "log"):
@@ -318,7 +334,7 @@ def transitions(db, since, states):
 
 def failed_since(db, since):
     """Failures since then -> [dict(t, key, site)] oldest first: a hub queue task that became failed, or a task that failed on an
-    executor and was released there (proto.EV_FAILED; it goes back to the queue, so the hub state never says failed)."""
+    executor (proto.EV_FAILED; the hub keeps its claim, so the hub state never says failed)."""
     rows = [dict(t=c["t"], key=c["key"], site=None) for c in transitions(db, since, (proto.S_FAILED,))]
     rows += [dict(t=r["t"], key=r["key"], site=r["site"]) for r in query(db, since=since, kind=proto.EV_FAILED) if r.get("key")]
     return sorted(rows, key=lambda r: r["t"])

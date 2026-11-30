@@ -61,7 +61,6 @@ LITERALS = {
     "taskq_stage_": r"taskq_stage_",
     "taskq_gpu_pad_": r"taskq_gpu_pad_",
     "@@JSON": r"@@JSON",
-    "gpu_pad_DISABLED": r"gpu_pad_DISABLED",
     "view.lock": r"view\.lock",
     "state/pins": r"""state/pins|['"]state['"],\s*['"]pins['"]""",  # reading it as a proto.ROOT key (sub(R, "pins")) does not count
     ".incomplete": r"\.incomplete",
@@ -83,7 +82,7 @@ LITERALS = {
     "env marker suffix": r"""\$\w+\.(ok|failed|building)\b|['"]\.(ok|failed|building)['"]""",
     "nospace": r"""(?<![\[\w])['"]nospace['"]|\bnospace %""",
     "lock owner": r"""join\([^)]*['"]owner['"]""",
-    # time windows and status sets with one definition (proto.PAUSE_WINDOW / proto.hours, proto.PUEUE_LIVE)
+    # time windows and status sets with one definition (proto.hours, proto.PUEUE_LIVE)
     "3 hours": r"\b3 hours\b",
     "pueue live statuses": r"""['"]Running['"],\s*['"]Queued['"],\s*['"]Stashed['"]""",
 }

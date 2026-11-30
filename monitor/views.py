@@ -73,8 +73,6 @@ def machine_head(doc, m):
     bits = [f"running {run}"]
     if m["slots"] is not None:
         bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
-    if m.get("later"):
-        bits.append(f"{m['later']} more slot{'s' if m['later'] > 1 else ''} {m['windows']}")
     if m["jobs"] is not None:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
     wait = sum(c(w, 0) for w in WAITS)

@@ -17,7 +17,7 @@ EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 FAKE_HANG=t/a timeout 40 bash "$HERE/worker_start.sh") > "$T/w.out" 2>&1
 check "pueue worker: stalled t/a is stopped and released" 'grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
 check "pueue worker: trains t/b after the stall" 'grep -q "end .* t/b" $T/train.log'
-check "first stall: release only, no failure" '[[ ! -e $TASKQ_DIR/failures/t__a ]] && grep -q "^STALLED" $TASKQ_DATA/logs/tasks/t__a__*_part1.log'
+check "first stall: release only, no failure" '[[ ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "^STALLED" $TASKQ_DATA/logs/tasks/t__a__*_part1.log'
 
 # unstoppable (run_task.sh exited, training still running): free the slot for other tasks, keep heartbeating, release only once it really stops; do not exit while it runs
 reset
@@ -36,7 +36,7 @@ beat=$(python3 -c 'import json, sys, time; print(int(time.time() - json.load(ope
 check "unstoppable: frees the slot to finish t/b, worker does not exit" 'kill -0 $wpid && grep -q "t/z has not stopped for 3 seconds" $T/wz.out && grep -q "unstoppable training" $T/wz.out'
 check "unstoppable: keeps heartbeating, no release (claim heartbeat $beat seconds ago)" '[[ -n $beat ]] && (( beat <= 3 ))'
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "unstoppable task stops: release, no failure, then the worker exits" '[[ $rc == 0 ]] && grep -q "unstoppable t/z finally stopped; releasing" $T/wz.out && [[ ! -e $TASKQ_DIR/claims/t__z && ! -e $TASKQ_DIR/failures/t__z ]]'
+check "unstoppable task stops: release, no failure, then the worker exits" '[[ $rc == 0 ]] && grep -q "unstoppable t/z finally stopped; releasing" $T/wz.out && [[ ! -e $TASKQ_DIR/claims/t__z && ! -e $TASKQ_DIR/failtail/t__z ]]'
 [[ -s $FAKE_LOG.escape ]] && kill "$(cat "$FAKE_LOG.escape")" 2> /dev/null
 
 # second stall within a week: record one failure
@@ -45,7 +45,7 @@ table << EOT
 t/z base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 FAKE_HANG=t/z timeout 40 bash "$HERE/worker_start.sh") > "$T/wz2.out" 2>&1
-check "second stall: record one failure" 'grep -q "stalled again this week (2 times); recording a failure" $T/wz2.out && grep -q "stalled (2 times this week)" $TASKQ_DIR/failures/t__z'
+check "second stall: record one failure" 'grep -q "stalled again this week (2 times); recording a failure" $T/wz2.out && grep -q "stalled (2 times this week)" $TASKQ_DIR/failtail/t__z'
 
 # heartbeat finds the claim is no longer ours: stop the training, no release, no failure
 reset
@@ -57,6 +57,6 @@ wpid=$!
 waitfor 30 'grep -q "^start .* t/l" $T/train.log'
 python3 -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p)); c["worker"] = "other"; json.dump(c, open(p, "w"))' "$TASKQ_DIR/claims/t__l/info"
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid
-check "claim taken over: stop the training, no release, no failure" 'grep -q "t/l: claim is no longer" $T/wl.out && grep -q "^term t/l" $T/train.log && grep -q "\"other\"" $TASKQ_DIR/claims/t__l/info && [[ ! -e $TASKQ_DIR/failures/t__l ]]'
+check "claim taken over: stop the training, no release, no failure" 'grep -q "t/l: claim is no longer" $T/wl.out && grep -q "^term t/l" $T/train.log && grep -q "\"other\"" $TASKQ_DIR/claims/t__l/info && [[ ! -e $TASKQ_DIR/failtail/t__l ]]'
 
 (( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }

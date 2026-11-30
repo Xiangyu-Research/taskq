@@ -108,18 +108,17 @@ def queue_off():
     return get("queue", "")
 
 
-def gpu_pad_off(machine):
-    return get("gpu_pad", machine) is not None
-
-
 def site_doc(machine, worker_ids, now=None):
-    """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why}}}. worker_ids:
-    {worker name: worker id} (mtab.workers)."""
+    """What machine's workers and GPU pad read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why}},
+    "gpu_pad": {value, until, why}}. worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
     for r in rows(now):
         m, _, w = r["target"].partition("/")
+        e = dict(value=r["value"], until=r["until"], why=r["why"])
         if r["name"] == "drain" and m == machine and (not w or w in worker_ids):
-            d.setdefault("drain", {})[worker_ids[w] if w else "*"] = dict(value=r["value"], until=r["until"], why=r["why"])
+            d.setdefault("drain", {})[worker_ids[w] if w else "*"] = e
+        elif r["name"] == "gpu_pad" and r["target"] == machine:
+            d["gpu_pad"] = e
     return d
 
 

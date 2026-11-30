@@ -125,7 +125,7 @@ def tqrow(key, state, worker=None, since=None, log_age=None, kind="toy", task_lo
 INF = "infer/D103_alpha_one/x/frag_2"
 
 ok("hub queue unreadable -> reported", "taskq:hub" in H.check(snap(taskq={"hub": None})))
-ok("hub queue off (no ENABLED) -> reported after 60 minutes", H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])})).get("tqoff:hub", {}).get("after") == 60)
+ok("hub queue off (queue switch) -> reported after 60 minutes", H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])})).get("tqoff:hub", {}).get("after") == 60)
 bq = [dict(tqrow(INF, "blocked", None), note="waiting for x, failed 2 times"), dict(tqrow(MET2, "claimed", PH), assigned=PH)]
 P = H.check(snap(taskq={"hub": dict(enabled=True, paused=False, tasks=bq)}))
 ok("blocked tasks in the hub queue are not reported by the health check (relay reports tqblocked when all executors skipped it)", f"tqblocked:{INF}" not in P)
@@ -546,8 +546,10 @@ s = snap(pueue={PH: {"groups": {}, "tasks": [_inf, task(2, "cpu", "Failed (1)", 
 s["probe"][PH]["DISK"] = str(int(10e9))
 s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2)) + "|2026-10-16 10:01:00 boot: put back 3 4"
 P = H.check(s)
-_rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed twice, with progress...", data=dict(progress=True, failures=2)),
-       f"site:{PH}:fail:{_ki}": dict(msg="...failed...", data=dict(progress=False)),
+_rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed (oom) after 3 automatic retries...", data=dict(state="failed", progress=True, failures=1,
+                                                                                                 why="CUDA out of memory", cls="oom", retries=3)),
+       f"site:{PH}:fail:{_ki}": dict(msg="...is bad...", data=dict(state="bad", progress=False)),
+       f"site:{PH}:drained": dict(msg="...drained automatically...", data=dict(why="3 different tasks failed here within 1 h: a, b, c")),
        f"site:{PH}:orphan:zz": dict(msg="...unrecognized...", data=dict(unknown=True)),
        f"site:{PH}:orphan:{MEN0}": dict(msg="...not claimed there...", data=dict(unknown=False)),
        f"tqblocked:{_ki}": dict(msg="...all skipped...", data=dict(key=_ki))}  # reported by relay
@@ -561,7 +563,8 @@ want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is p
         f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and archiving fail",
         f"boot:{PH}:" + ts(NOW - timedelta(hours=2)): f"{_l1} rebooted at 10-16 10:00; interrupted tasks were put back in the queue, check that they resumed",
         "notice:board": "board has new results, confirm before publishing (3 files).",
-        f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} with progress; decide whether to resume or drop it",
+        f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} (CUDA out of memory) after 3 automatic retries; fix the cause, then retry or move it",
+        f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
         f"site:{PH}:fail:{_ki}": f"No training started for {PL.key_name(_ki)} on {_l1}",
         f"site:{PH}:orphan:zz": f"There is an unrecognized task in the {_l1} queue",
         f"site:{PH}:orphan:{MEN0}": f"{_l1} is running {_f}, but the hub queue has not assigned it there; it may be training twice"}

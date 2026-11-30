@@ -15,8 +15,7 @@ if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-
       && -n ${TASKQ_GPU_PAD_TARGET_MIB:-} && -n ${TASKQ_GPU_PAD_HIGH_MIB:-} ]] \
    && command -v nvidia-smi > /dev/null 2>&1; then
     _pad=${TASKQ_GPU_PAD_SCRIPT:-$_padhere/gpu_pad.py}
-    _switch=$(python3 "$_padhere/cfg.py" state gpu_pad/DISABLED)  # on an executor it is under queue/ in the root (TASKQ_ROOT)
-    if [[ -f $_pad && ! -e $_switch && -z ${TASKQ_GPU_PAD_STARTED:-} ]]; then
+    if [[ -f $_pad && -z ${TASKQ_GPU_PAD_STARTED:-} ]] && ! python3 "$_padhere/gpu_pad.py" off; then
         export TASKQ_GPU_PAD_STARTED=1
         while IFS= read -r _l; do
             case $_l in TQ_WORKER_LOGS=* | TQ_GPU_PAD_DIR=*) eval "$_l" ;; esac
@@ -39,7 +38,7 @@ if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-
                 "$6" "$1" --parent-pid "$2" --supervisor-pid "$BASHPID" >> "$3" 2>&1
                 rc=$?
                 (( rc == 0 )) && exit 0
-                [[ -e $4 ]] && exit 0
+                "$6" "$4" off && exit 0
                 kill -0 "$2" 2> /dev/null || exit 0
                 (( rc == 2 )) && { echo "$(date "+%F %T") !! GPU pad has bad arguments (exit code 2); this job has no GPU pad ($3)"; exit 1; }
                 (( SECONDS - t0 >= $8 )) && n=0 m=1
@@ -51,7 +50,7 @@ if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-
                 for ((i = 0; i < m; i++)); do sleep "$5"; done
                 (( m < 16 )) && m=$((m * 2))
             done'
-        _args=(_ "$_pad" "$$" "$_padlog" "$_switch" "${TASKQ_GPU_PAD_RETRY_DELAY:-30}" "$_py"
+        _args=(_ "$_pad" "$$" "$_padlog" "$_padhere/gpu_pad.py" "${TASKQ_GPU_PAD_RETRY_DELAY:-30}" "$_py"
                "${TASKQ_GPU_PAD_MAX_FAILS:-5}" "${TASKQ_GPU_PAD_RESET_AFTER:-600}")
         if [[ -f /dev/stdout ]]; then  # the job log is a file: write the supervisor's messages into it (sharing the same open file)
             nohup nice -n 19 bash -c "$_sup" "${_args[@]}" 2>&1 &
@@ -62,6 +61,6 @@ if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-
     elif [[ ! -f $_pad ]]; then
         echo "$(date '+%F %T') GPU pad not started: cannot find $_pad"
     fi
-    unset _pad _switch _padlog _py _sup _args
+    unset _pad _padlog _py _sup _args
 fi
 unset _padhere

@@ -187,10 +187,7 @@ def test_pueue_worker():
     with patched(events, retries=lambda k, site, now=None: [time.time()] * 3):
         subs, why, _ = relay.topup("site-pueue", dict(jobs=[[5, lab(cw), "Done", "{'Failed': 1}"]], taskq=dict(tasks=cpu["tasks"] + ready["tasks"][:1])))
     assert ids(subs) == [g1["id"], g0["id"]] and why == f"previous {cw['id']} (pueue task 5) failed ({{'Failed': 1}}), restarts used up", (subs, why)
-    with patched(relay.M, working=lambda n, w, t=None: w["id"] != g0["id"]):
-        subs, why, _ = relay.topup("site-pueue", dict(jobs=[], taskq=ready))
-    assert ids(subs) == [g1["id"]] and f"{g0['id']} is outside its hours window" in why, (subs, why)
-    ok("pueue executor: a CPU worker only looks at pure CPU tasks; workers outside their hours window are not started (machines.py hours)")
+    ok("pueue executor: a CPU worker only looks at pure CPU tasks")
 
 
 def test_slurm_topup_ready():
@@ -388,71 +385,106 @@ def test_plan():
     ok("tasks to archive: once the store has them, drop the remote ones; when the backup machine is usable, queue archive separately (relay_archive) and release only after it succeeds; archive failure → alert and keep the claim; "
        "backup machine paused → release without archive; only unreachable this time → wait; a separate fetch failure → alert")
 
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)
-    assert ops(acts) == [("drop", K), ("release", K)] and [a for a in acts if a["op"] == "release"][0].get("skip"), acts
     import events
-    rel, logged = [a for a in acts if a["op"] == "release"], []
-    with patched(relay.taskq, run=lambda args, timeout=300: (0, "", "")), patched(events, add=lambda *a, **kw: logged.append((a, kw))):
-        relay.execute(NAME, rel, S0([]))
-    assert [(kw["kind"], kw["key"], kw["site"]) for _, kw in logged] == [(proto.EV_FAILED, K, NAME)], logged
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed"), tasks={A: dict(final=False, runs=[dict(epochs_done=3)])}), st)
-    assert ops(acts) == [("beat", K)] and f"site:{NAME}:fail:{K}" in stuck, acts
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
-    assert ops(acts) == [("beat", K)] and f"site:{NAME}:fail:{K}" in stuck, stuck
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
-    assert f"site:{NAME}:fail" in stuck, stuck
-    ok("remote FAIL: no progress → release (--skip, recorded as a failure event) and drop; progress or bad → keep and alert site:<name>:fail:<key>; remote paused → site:<name>:fail")
+    quiet = dict(retries=lambda k, site, now=None: [], failed_keys=lambda site, since: set())
+    with patched(relay.events, **quiet):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)
+        al = stuck.get(f"site:{NAME}:fail:{K}") or {}
+        assert ops(acts) == [("beat", K)] and al["data"]["cls"] == "error" and f"taskq retry {K}" in al["msg"] and f"taskq move {K} --to" in al["msg"], (acts, stuck)
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
+        assert ops(acts) == [("beat", K)] and f"site:{NAME}:fail:{K}" in stuck, stuck
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
+        assert not [i for i in stuck if i.startswith(f"site:{NAME}:fail")], stuck
+    ok("remote FAIL of a class not in RETRY_CLASSES (error here): keep the claim and alert site:<name>:fail:<key> at once (taskq retry, taskq move);"
+       " bad: the same alert; a queue refusing claims raises no failure alert")
 
-    assert [a for a in relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)[0] if a["op"] == "release"][0]["skip"].startswith(proto.FAIL_SKIP)
-    prog = dict(final=False, runs=[dict(epochs_done=3)])
     nf = lambda acts: [o for o in ops(acts) if o[0] != "failtail"]  # noqa: E731
 
     def failed_at(ago, lines=("Traceback", "RuntimeError: CUDA out of memory")):
         return dict(rtask(A, "failed"), fail_tail=dict(time=time.strftime("%F %T", time.localtime(time.time() - ago)), lines=list(lines)))
-    first = proto.retry_wait("progress", 1)
-    with patched(relay.events, retries=lambda k, site, now=None: []):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60), tasks={A: prog}), st)
+    first = proto.RETRY_WAITS[0]
+    with patched(relay.events, **quiet):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
         assert nf(acts) == [("beat", K), ("forget", K)] and not stuck and "(oom)" in acts[-1]["why"] and "retry 1 of 3" in acts[-1]["why"], (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first - 60), tasks={A: prog}), st)
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first - 60)), st)
         assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60, ("Traceback", "FileNotFoundError: x"))), st)
+        assert nf(acts) == [("beat", K)] and stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == "missing", (acts, stuck)
+        killed = dict(failed_at(first + 60, ()), fail_tail=dict(failed_at(first + 60)["fail_tail"], lines=[], why="killed by SIGTERM (exit code 143)"))
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(killed), st)
+        assert nf(acts) == [("beat", K), ("forget", K)] and "(killed)" in acts[-1]["why"], (acts, stuck)
+    with patched(relay.events, retries=lambda k, site, now=None: [time.time() - 600], failed_keys=lambda site, since: set()):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(10 * 3600)), st)
+    assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
     t3 = [time.time() - 9 * 3600, time.time() - 6 * 3600, time.time() - 3 * 3600]
-    with patched(relay.events, retries=lambda k, site, now=None: t3):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60), tasks={A: prog}), st)
+    with patched(relay.events, retries=lambda k, site, now=None: t3, failed_keys=lambda site, since: set()):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
     al = stuck.get(f"site:{NAME}:fail:{K}") or {}
     assert nf(acts) == [("beat", K)] and "after 3 automatic retries" in al.get("msg", "") and al["data"]["cls"] == "oom" \
         and f"taskq retry {K}" in al["msg"], (acts, stuck)
-    sent, logged = [], []
+    sent, logged, dropped = [], [], []
     fg = [dict(op="forget", key=K, rkey=A, why="w")]
-    with patched(relay.RM, rtq=lambda n, args, **kw: sent.append(args) or (0, "")), patched(events, add=lambda *a, **kw: logged.append(kw)):
+    hubq = type("Q", (), dict(drop=lambda self, kind, k: dropped.append((kind, k))))()
+    with patched(relay.RM, rtq=lambda n, args, **kw: sent.append(args) or (0, "")), patched(events, add=lambda *a, **kw: logged.append(kw)), \
+            patched(relay.taskq, ST=lambda: hubq):
         msgs = relay.execute(NAME, fg, S0([]))
-    assert sent == [f"forget -- {A}"] and [(kw["kind"], kw["key"], kw["site"]) for kw in logged] == [(proto.EV_RETRY, K, NAME)], (sent, logged, msgs)
-    ok("remote FAIL with progress: after the RETRY progress wait from the failure, forget there (clears its failures so it resumes) and log a retry event;"
-       " before the wait nothing; after the last retry an alert naming the failure class and taskq retry; no progress: the skip starts with FAIL_SKIP")
+    assert sent == [f"forget -- {A}"] and [(kw["kind"], kw["key"], kw["site"]) for kw in logged] == [(proto.EV_RETRY, K, NAME)] \
+        and dropped == [("failtail", K)], (sent, logged, dropped, msgs)
+    ok("remote FAIL of a class in RETRY_CLASSES (oom; killed, also from the reason): after each RETRY_WAITS wait from the failure or the last"
+       " retry, forget there, drop the hub's copy of the failure record and log a retry event; before the wait nothing; missing: alert at once;"
+       " after the last retry an alert naming the class and taskq retry")
 
     why = "RuntimeError: CUDA out of memory"
     tail = dict(time="2026-11-27 08:00:00", job="w9", log="x.log", machine=None,
                 lines=["step 1", why, "2026-11-27 08:00:00 " + proto.LOG_ENDED_FMT % (1, "after 3 s")])
     rf = dict(rtask(A, "failed"), fail_tail=tail)
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
-    rel, ft = [a for a in acts if a["op"] == "release"], [a for a in acts if a["op"] == "failtail"]
-    assert ops(acts) == [("drop", K), ("failtail", K), ("release", K)] and ft[0]["tail"]["machine"] == NAME and ft[0]["tail"]["lines"] == tail["lines"], acts
-    assert rel[0]["skip"] == f"failed on {RM.conf(NAME)['label']}: {why}" and rel[0]["reason"] == why, rel
-    acts, _ = relay.plan(S0([dict(mtask(K), fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)
-    assert "failtail" not in [a["op"] for a in acts], acts
-    with patched(relay.events, retries=lambda k, site, now=None: [time.time() - 3600] * 3):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf, tasks={A: dict(final=False, runs=[dict(epochs_done=3)])}), st)
+    with patched(relay.events, **quiet):
+        acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+        ft = [a for a in acts if a["op"] == "failtail"]
+        assert ops(acts) == [("beat", K), ("failtail", K), ("forget", K)] and ft[0]["tail"]["machine"] == NAME and ft[0]["tail"]["lines"] == tail["lines"], acts
+        acts, _ = relay.plan(S0([dict(mtask(K), fail_tail=dict(tail, machine=NAME))]), NAME, RS(rf), st)
+        assert "failtail" not in [a["op"] for a in acts], acts
+    with patched(relay.events, retries=lambda k, site, now=None: [time.time() - 3600 * 9] * 3, failed_keys=lambda site, since: set()):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
     al = stuck[f"site:{NAME}:fail:{K}"]
     assert ops(acts) == [("beat", K), ("failtail", K)] and why in al["msg"] and f"taskq show {K}" in al["msg"] and al["data"]["why"] == why, (acts, al)
     import plain
     assert f"({why})" in plain.problem(f"site:{NAME}:fail:{K}", al), plain.problem(f"site:{NAME}:fail:{K}", al)
     wrote, logged = [], []
-    with patched(relay.taskq, run=lambda args, timeout=300: (0, "", ""), write_fail_tail=lambda k, r: wrote.append((k, r)) or True), \
-            patched(events, add=lambda *a, **kw: logged.append((a, kw))):
-        relay.execute(NAME, rel + ft, S0([]))
-    assert wrote == [(K, ft[0]["tail"])] and logged[0][1]["data"] == dict(why=why, cls="oom") and logged[0][0][1].endswith(why), (wrote, logged)
+    with patched(relay.taskq, write_fail_tail=lambda k, r: wrote.append((k, r)) or True), patched(events, add=lambda *a, **kw: logged.append((a, kw))):
+        relay.execute(NAME, ft, S0([]))
+    assert wrote == [(K, ft[0]["tail"])] and [kw["kind"] for _, kw in logged] == [proto.EV_FAILED] and logged[0][1]["data"] == dict(why=why, cls="oom") \
+        and logged[0][0][1].endswith(why), (wrote, logged)
+    logged = []
+    with patched(relay.taskq, write_fail_tail=lambda k, r: False), patched(events, add=lambda *a, **kw: logged.append((a, kw))):
+        msgs = relay.execute(NAME, ft, S0([]))
+    assert not logged and any("could not record" in m for m in msgs), (logged, msgs)
     txt = relay.taskq.queue_text(dict(enabled=True, tasks=[dict(rf, spec=None, nice=0, failures=1)]))
     assert f"; last failure: {why}" in txt, txt
-    ok("a failure over there carries the end of its log: copied into the hub queue once (failtail), named in the release skip, the failure event, the alert and site status")
+    ok("a failure over there: its record (the end of its log) is copied into the hub queue once (failtail) and logged as a failure event when"
+       " the copy is written; named in the alert and site status")
+
+    put, pushed = [], []
+    many = dict(retries=lambda k, site, now=None: [], failed_keys=lambda site, since: {"x/1", "x/2"})
+    with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: None):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+    dr = [a for a in acts if a["op"] == "drain"]
+    assert dr and dr[0]["key"] == NAME and dr[0]["why"].startswith("3 different tasks failed here") and K in dr[0]["why"] \
+        and f"site:{NAME}:drained" in stuck, (acts, stuck)
+    with patched(relay.events, retries=lambda k, site, now=None: [], failed_keys=lambda site, since: {"x/1"}), patched(relay.switches, get=lambda *a, **kw: None):
+        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+    assert "drain" not in [a["op"] for a in acts] and f"site:{NAME}:drained" not in stuck, (acts, stuck)
+    for by, shown in ((proto.DRAIN_BY, True), ("someone", False)):
+        with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: dict(by=by, why="w")):
+            acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
+        assert "drain" not in [a["op"] for a in acts] and (f"site:{NAME}:drained" in stuck) == shown, (by, acts, stuck)
+    with patched(relay.switches, put=lambda *a, **kw: put.append((a, kw))), patched(relay, push_switches=lambda *a, **kw: pushed.append(kw) or (["pushed"], {})):
+        msgs = relay.execute(NAME, [dict(op="drain", key=NAME, why="w")], S0([]))
+    assert put == [(("drain", NAME, "soft"), dict(why_="w", who=proto.DRAIN_BY))] and pushed == [dict(now=True)] and "pushed" in msgs, (put, pushed, msgs)
+    txt = plain.problem(f"site:{NAME}:drained", dict(msg="m", data={}))
+    assert f"taskq drain {NAME} --clear" in txt, txt
+    ok("DRAIN_FAILS different tasks failing on one executor within DRAIN_WINDOW (this round's included): a soft drain switch by the relay with"
+       " the reason, pushed at once, and a pushed problem site:<name>:drained while that drain stands; fewer, or already drained: no new drain")
 
     ri = dict(rtask(A, "input"), input_since=5000.0)
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(ri), st)
@@ -689,12 +721,9 @@ def test_assign():
         ok("reserve out_gb (default proto.OUT_GB) for every remote task (done but not fetched, and claimed this round) and add back what they already wrote; "
            "when blobs are on another disk, check inputs there; on the same disk, deduct together")
 
-        with patched(relay.M, working=lambda n, w, t=None: False):
-            out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {} and why[NAME] == "no worker is inside its hours window (machines.py hours)", (out, why)
         out, why, _ = run([mtask(K)] + cands, {NAME: (None, st)})
         assert out == {} and why[NAME] == "unreachable", (out, why)
-        ok("no assignment to machines with all workers outside their hours window, or unreachable")
+        ok("no assignment to unreachable machines")
 
 
 def test_refcount():
@@ -2008,7 +2037,7 @@ def test_site_status_format():
     out = buf.getvalue()
     assert out.startswith(taskq.queue_text(rs["taskq"]) + "\n"), out
     lines = taskq.queue_text(rs["taskq"]).splitlines()
-    assert lines[0] == "master switch: on; 2 tasks" and len(lines) == 3 and "a/b" in lines[1] and "a/c" not in out, lines
+    assert lines[0] == "2 tasks" and len(lines) == 3 and "a/b" in lines[1] and "a/c" not in out, lines
     assert lines[2] == "claimed 1; done 1; 1 smoke (taskq smoke status)", lines
     assert "5 GB free; code b1; jobs 1 running, 2 queued (Priority 2)" in out, out
     assert len(taskq.queue_text(rs["taskq"], internal=True).splitlines()) == 4

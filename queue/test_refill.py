@@ -41,9 +41,9 @@ K_UM = f"D101_alpha/{UM}/1"
 QUEUE = [tq(K_T14, 0, 1), tq(K_UM, 50, 2), tq(K_T1C[0], 50, 3), tq(K_T1C[1], 50, 4), tq(K_T1C[2], 100, 5)]
 
 
-def snap(queue=QUEUE, enabled=True):
+def snap(queue=QUEUE):
     return dict(ok={"hub": True, "site-slurm": True}, src={"hub": {"tasks": {}}, "site-slurm": {"tasks": {}}},
-                taskq={"hub": dict(enabled=enabled, tasks=copy.deepcopy(list(queue)), recent_skips={})}, pueue={"hub": {"tasks": []}})
+                taskq={"hub": dict(enabled=True, tasks=copy.deepcopy(list(queue)), recent_skips={})}, pueue={"hub": {"tasks": []}})
 
 
 # ---------------- Slurm top-up ----------------
@@ -63,7 +63,6 @@ ok("nothing unclaimed but some running: still fill (accumulate queue time)", R.t
    == [("long", "1-12:00:00", 8, "gpu"), ("normal", "08:00:00", 10, "gpu")])
 ok("no unclaimed and none running: add none", R.topup_plan(snap(queue=[tq(K_T14, 0, 1, "done")])["taskq"]["hub"], {"long": (10, 0, 0), "normal": (10, 0, 0)}, QOS)[0] == [])
 ok("stale claims count as unclaimed", R.topup_plan(snap(queue=[tq(K_T14, 0, 1, "stale")])["taskq"]["hub"], {"long": (10, 0, 0), "normal": (10, 10, 0)}, QOS)[0] != [])
-ok("main switch off: add none", R.topup_plan(snap(enabled=False)["taskq"]["hub"], {"long": (10, 0, 0), "normal": (10, 0, 0)}, QOS)[0] == [])
 paused = snap()["taskq"]["hub"] | {"paused": True}
 ok("queue paused: add none", R.topup_plan(paused, {"long": (10, 0, 0), "normal": (10, 0, 0)}, QOS)[0] == [])
 ok("cannot read one QOS's job count: add none", R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 0, 0)}, QOS)[0] == [])
@@ -145,10 +144,6 @@ got, res = pick([ctq("s/1", skipped_by=["site-pueue"])], [site("site-pueue", dic
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
 got, res = pick([ctq("s/2", skipped_by=["site-pueue", "site-slurm", "site-slurm2"])], [site("site-pueue", dict(gpu=1))])
 ok("every candidate skipped it: not sent, recorded in nowhere (relay alerts)", got == {} and res["nowhere"] == ["s/2"])
-t = dict(ctq("s/4", skipped_by=["site-pueue", "site-slurm", "site-slurm2"]), retry_at={"site-slurm": 2e9, "site-pueue": 1.9e9})
-got, res = pick([t], [site("site-pueue", dict(gpu=1))])
-ok("every candidate skipped it but a failure skip expires later (retry_at): not nowhere, it waits and says who takes it again when",
-   got == {} and res["nowhere"] == [] and res["why"]["s/4"].startswith("every executor it can go to failed it; site-pueue may take it again at"))
 got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("PLACE allows one only and it skipped: also nowhere, do not go elsewhere", got == {} and res["nowhere"] == ["s/3"])
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]

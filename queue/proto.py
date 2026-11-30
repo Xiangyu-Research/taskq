@@ -27,7 +27,7 @@ ROOT = dict(
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
     tmp="tmp",                   # temp files for half-transferred files
     envs="envs",                 # envs installed on the executor (conda, venv)
-    overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}}; consumers/drain.py reads it
+    overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}, "gpu_pad": {value, until, why}}; consumers/drain.py and gpu_pad.py read it
     machine="machine",           # this root's machine name, one line (relay.py deploy and self migrate write it); cfg.bundle_root takes it as the mark of a root
     format="state/format",       # this root's on-disk format stamp (FORMAT_FILE under state/, what cfg.state(FORMAT_FILE) gives there)
 )
@@ -68,15 +68,12 @@ OUT_GB = 10             # GB reserved for a task's outputs (archive, results) wh
 QUEUE = dict(
     tasks="tasks.jsonl",      # one task per line
     claims="claims",          # claims/<safe key>/info
-    failures="failures",
     skips="skips",
     inputs="inputs",          # missing inputs
     released="released",      # last release: "<time> <worker> <why>" (see RELEASE_WHY)
     failtail="failtail",      # failtail/<safe key>: the end of the part log of the last failure (JSON, FAIL_TAIL_FIELDS)
     stopped="stopped",        # stopped/<safe key>: stopped tasks; running workers check every 5 seconds
-    enabled="ENABLED",        # master switch: a queued worker exits at start when it is absent (worker_start.sh)
     lock="lock",
-    gpu_pad_off="gpu_pad_DISABLED",  # executor's GPU pad master switch (cfg.state("gpu_pad/DISABLED"), STATE_IN_ROOT)
     held="tasks.held.jsonl",  # unclaimed tasks set aside while self migrate switches the bundle (nobody can claim them meanwhile)
 )
 CLAIM_INFO = "info"
@@ -85,7 +82,7 @@ LOCK_OWNER = "owner"      # inside the queue lock dir (QUEUE["lock"]): one line 
 CLAIM_FIELDS = ("worker", "host", "since", "beat", "token", "log")  # log: job name in the part log (next --log-tag; same as worker when absent)
 
 # ---------------- state of processes on an executor (TASKQ_ROOT) inside the root (cfg.state; the rest is under state/) ----------------
-STATE_IN_ROOT = {"taskq": ROOT["queue"], "gpu_pad/DISABLED": ROOT["queue"] + "/" + QUEUE["gpu_pad_off"]}  # everything else -> state/
+STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
 
 # ---------------- marker files ----------------
 INCOMPLETE = ".incomplete"     # a dir half created (relay making a view); any level means missing
@@ -148,37 +145,34 @@ LOCK_KEEP = 30
 LOCK_DEAD, LOCK_REMOTE, LOCK_MAX = 120, 600, 900
 LOCK_WAIT = 0.5        # retry interval while waiting for a lock
 BEAT = 5 * 60          # worker heartbeat interval
-FAIL_RETRY = 60 * 60   # after a task fails or stalls and is released, the same worker waits this long before claiming it again
-                       # (after MAX_FAIL failures the queue marks it failed and nobody claims it)
-XFER_TRIES = 3         # a failed transfer (stage / fetch) is queued again at the next check; reported only after this many failures within one claim
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
 SWITCH_HOLD_S = 90           # self migrate: after switching an executor's bundle, keep unclaimed tasks aside this long (a worker of the old bundle that checked the bundle just before can still claim once)
 CODE_KEEP_S = 4 * 86400      # bundles under the root's code/ touched within this long are kept (running workers touch theirs every round)
 CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before the earliest claim among tasks still claimed: a task that keeps running after a switch still uses its claim's bundle
-MAX_FAIL = 2                 # a task that failed this many times (on the bundle in use) is failed in that queue; nobody claims it
-PAUSE_N, PAUSE_WINDOW = 3, 3 * 3600  # a queue stops claiming when it has this many failures within this window
-# automatic retries: kind -> (first wait s, factor, longest wait s, tries); wait before try n+1 = min(first * factor**(n-1), longest).
-# skip: an executor that failed a task without progress may take it again after the wait (the hub's skip line expires); after the
-# last try the skip stays until taskq retry. progress: a task that failed with progress is cleared on its executor and resumed there.
-# worker: a pueue worker whose task failed is started again.
-RETRY = dict(skip=(3600, 3, 12 * 3600, 4), progress=(1800, 3, 6 * 3600, 3), worker=(1800, 2, 4 * 3600, 3))
-RETRY_KEEP = 3 * 86400       # failures further apart than this start the count again
-FAIL_SKIP = "failed on "     # a hub skip line whose reason starts with this was written by the relay for a failure (expires by RETRY skip)
-# failure classes from the end of the part log (first match wins; none: "error")
+# retries: each list holds the waits (seconds) before automatic retry 1, 2, ...; once it is used up the failure needs you.
+# A task that failed on an executor keeps its claim there: a failure of a class in RETRY_CLASSES is run again there after each wait
+# from the failure; any other class needs you at once (relay.plan)
+RETRY_CLASSES = ("killed", "oom")
+RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)
+WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a pueue worker whose task failed is started again (refill.pueue_plan)
+XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again (since the bundle last changed; relay.again)
+RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
+# this many different tasks failing on one executor within this window (counted since its drain last changed) drain it (soft) with the
+# reason and a pushed problem, until taskq drain <machine> --clear
+DRAIN_FAILS, DRAIN_WINDOW = 3, 3600
+DRAIN_BY = "relay"           # the switch's by for an automatic drain
+# failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
                 ("missing", r"No such file or directory|FileNotFoundError|does not exist"),
-                ("killed", r"\bKilled\b|SIGKILL|signal 9|DUE TO TIME LIMIT|CANCELLED"))
+                ("killed", r"\bKilled\b|SIGKILL|SIGTERM|signal 9|DUE TO TIME LIMIT|CANCELLED"))
 
 
-def retry_wait(kind, n):
-    first, factor, longest, _ = RETRY[kind]
-    return min(first * factor ** (max(n, 1) - 1), longest)
-
-
-def fail_class(lines):
+def fail_class(tail):
+    """A failure record (failtail: lines, why) -> the first class in FAIL_CLASSES its text matches, else "error"."""
     import re
-    text = "\n".join(lines or [])
+    t = tail or {}
+    text = "\n".join(list(t.get("lines") or []) + [t.get("why") or ""])
     return next((c for c, rx in FAIL_CLASSES if re.search(rx, text)), "error")
 # hub side
 SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported
@@ -245,7 +239,7 @@ STATES = dict(
     claimed="claimed (or assigned to an executor)",
     busy="unclaimed, but its training log changed within 15 minutes",
     stale="claim expired",
-    failed=f"failed {MAX_FAIL} times",
+    failed="failed (its failure record waits for the hub: retried after a wait, or it needs you)",
     input="missing inputs",
     stopped="stopped",
     bad="spec cannot be parsed",
@@ -284,7 +278,7 @@ EXIT = dict(
 STATUS_FIELDS = ("spec", "state", "note", "worker", "host", "since", "assigned", "input_since", "beat", "log_age",
                  "task_log_age", "out_age", "failures", "skipped_by", "progress",  # progress: half-done on this machine (taskq.has_progress)
                  "fail_tail",  # fail_tail: the last failure's log tail (FAIL_TAIL_FIELDS) or None
-                 "retry_at")  # retry_at: {executor: when its failure skip expires}
+                 "retry_at")  # retry_at: {executor: when the hub runs it again there after its failure}
 STATUS_TOP = ("enabled", "tasks", "recent_failures", "paused", "recent_skips")
 TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added")  # a line of tasks.jsonl; added: when it entered this queue
 # third item of released/<key>: why it was released (taskq.py records it from release's arguments; worker calls do not change)
@@ -296,10 +290,10 @@ RELEASE_WHY = dict(back="back",        # normal release: stopped, time limit, st
 # OVERVIEW_TOP, OVERVIEW_TASK and OVERVIEW_TASK_QUEUE is described)
 STATUS_DOC = (
     ("taskq status --json: the hub queue", dict(
-        enabled="the hub queue's master switch is on (tasks are sent out)",
+        enabled="the hub queue's master switch is on (tasks are sent out); always true for an executor's queue",
         tasks="one entry per task (smoke tasks left out), fields below",
-        recent_failures=f"failures recorded in the last {PAUSE_WINDOW // 3600} h; paused is true at {PAUSE_N} or more",
-        paused="claiming is paused after too many recent failures",
+        recent_failures=f"tasks whose failure was recorded in the last {hours(DRAIN_WINDOW)}",
+        paused="claiming is refused (the on-disk state is not in this code's format)",
         recent_skips="{executor: how many tasks it released as unable to run in the last 24 h}")),
     ("each task", dict(
         order="position it was added in", nice="priority, lower runs first", key="task id", exp="experiment table entry (null: added by recipe or sheet)",
@@ -310,9 +304,9 @@ STATUS_DOC = (
         since="claimed at (seconds)", assigned="executor it is assigned to (claimed by the hub for an executor)",
         input_since="missing inputs recorded at (seconds)", beat="last heartbeat (seconds)", log_age="seconds since its part log changed",
         task_log_age="seconds since the claiming job's own log changed", out_age="seconds since its output dir changed (claimed tasks)",
-        failures="failures counted against it", skipped_by="executors that do not take it now (released it as unable to run it, or failed it: see retry_at)",
+        failures="1 while its failure record is there (failed, or on the hub: failed on its executor), else 0", skipped_by="executors that released it as unable to run it (taskq retry clears it)",
         progress="half-done somewhere (has epochs or a checkpoint)", fail_tail="the last failure's log tail, or null",
-        retry_at="{executor: when (seconds) an executor that failed it may take it again}; absent: not retried automatically (taskq retry)")),
+        retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)")),
     ("taskq status --all --json: every task with its copies (overview.py)", dict(
         version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
         sources="where state was read and when", machines="each machine: reachable, GPUs, pueue", tasks="one entry per task, fields below",
@@ -517,14 +511,14 @@ ENV = dict(
 )
 # consumer (consume.py) thresholds (tune), defaults in consume.py's Worker.__init__
 for _k in ("ADD_AFTER", "UTIL_MAX", "MIN_LEFT", "PATIENCE", "ERR_MAX", "IDLE_MAX", "IDLE_POLL", "IDLE_EXIT", "EARLY_FAIL",
-           "FAIL_WINDOW", "FAIL_RETRY", "STALL_MAX", "GIVEUP", "BEAT", "POLL", "STOP_POLL", "STOP_WAIT", "TERM_WAIT"):
+           "FAIL_WINDOW", "STALL_MAX", "GIVEUP", "BEAT", "POLL", "STOP_POLL", "STOP_WAIT", "TERM_WAIT"):
     ENV["TASKQ_" + _k] = ("tune", "consume.py threshold, default in Worker.__init__")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over
 HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
 HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since")  # idle_since: when the worker went idle,
 # so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch
 HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended")
-ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK); worker_start.sh skips the master switch when set")
+ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK); worker_start.sh keeps going without a worker env when set")
 ENV["TASKQ_ADMITTED"] = ("run", "1 = the consumer checked the GPU before claiming (gpu_idle plugin); run_task.sh no longer waits for it")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
@@ -537,7 +531,6 @@ ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by 
 HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
-ENV["TASKQ_TEST_NOW"] = ("test", "a file holding a time (epoch seconds): the window plugin treats it as now")
 ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
 # gpu_pad.py arguments (tune), defaults on its command line
@@ -590,7 +583,7 @@ AUTO_SWITCHES = {  # policy.AUTO switches
     "smoke": "run a smoke task the first time an executor trains a kind, and after an env switch",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
-# switch overrides policy.py until it is cleared or expires; executors get theirs in ROOT["overrides"] and the GPU pad file.
+# switch overrides policy.py until it is cleared or expires; executors get theirs in ROOT["overrides"].
 SWITCHES = dict(
     queue=("", ("off",), "the hub queue's master switch: off = nothing is assigned or sent; running tasks keep running"),
     drain=("machine or machine/worker", ("on", "soft"), "on: stop the workers there now (running tasks are released and resume later or"
@@ -598,7 +591,7 @@ SWITCHES = dict(
            " a drained Slurm executor submits no jobs"),
     pause=("machine", ("on",), "no connections or sends to that machine (as policy.py PAUSE)"),
     hold=("step pattern", ("on",), "do not queue matching downstream steps (added to policy.py HOLD)"),
-    gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (the hub makes and removes its gpu_pad_DISABLED file)"),
+    gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (sent there with its other switches; ends on time even when the hub cannot reach it)"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
@@ -696,11 +689,10 @@ TASKLOG_STATES = dict(
     ended="no end record (stopped, released or the job ended)",
 )
 
-# failure record line failures/<key> (taskq.py writes and reads): time, job, reason, bundle that ran it
-FAIL_LINE_FMT = "%s\tjob %s\t%s\t%s"
-# failtail/<key> (QUEUE["failtail"]): the end of the failed run's part log, written by release --failed on the executor and copied to the
-# hub queue by the relay (the executor's records and logs go when the task is dropped there). machine: set by the relay
-FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines")
+# failtail/<key> (QUEUE["failtail"]): a task's failure record, the one sign that it failed. release --failed writes it on the executor
+# (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
+# the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
+FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why")
 FAIL_TAIL_LINES = 50     # at most this many lines
 FAIL_TAIL_WIDTH = 300    # each cut to this many characters
 FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (oldest dropped first)
@@ -714,7 +706,7 @@ DB_COMPACT = (0.5, 64 << 20)  # the hub tick compacts the database (VACUUM) when
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one blob transfer (missing → ingest → push → view) at a time
 TICK = "tick"  # in the health check's state dir: tick.lock is held (flock) by the running round, one round at a time; text "pid start-time"
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
-EV_FAILED = "failed"  # event kind: a task failed on an executor without progress (relay released it so that machine does not take it again)
+EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one round (queue/intents.py) was made or changed state
@@ -746,7 +738,7 @@ PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems -
 # monitor/hubapi.py); the file service passes them on over HTTP to callers it knows (sync/web.py); the console page (sync/ui/)
 # is one such reader. A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last health round); making one connects to no machine. Changes go through runs (below).
-API_VERSION = 2               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 3               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # under a mount: GET <mount><API_PATH> -> API_HELLO; GET <mount><API_PATH><document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
@@ -957,10 +949,9 @@ API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words"
 # (overdue:<key>) or an executor without news (stale:<machine>)
 API_ATTENTION = ("id", "text", "since", "more")
 # an executor. paused: why (null: not paused); read: when relay last read it (null: never); stale: not read within SITE_FRESH;
-# count: {word: tasks there} without zeros; slots: slots of resident workers inside their hours now (null: it has none),
-# later: slots outside their hours, windows: those hours as written; jobs: {running, queued} at its scheduler (null: it has
-# none); held: [API_HELD] kept back by the send gate; running: [API_TASK] running or overdue there
-API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "later", "windows", "jobs", "held", "running")
+# count: {word: tasks there} without zeros; slots: slots of its resident workers (null: it has none); jobs: {running, queued}
+# at its scheduler (null: it has none); held: [API_HELD] kept back by the send gate; running: [API_TASK] running or overdue there
+API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;

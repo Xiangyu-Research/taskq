@@ -70,7 +70,6 @@ def gather(key, q=None):
         out.update(nice=x.get("nice"), exp=x.get("exp"), state=x.get("state"), note=x.get("note"), claim=ci if ci["worker"] or ci["assigned"] else None,
                    stopped=taskq.stopped_info(key) or None, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                    skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},
-                   fail_lines=[dict(time=hm(ts), site=s, why=y) for ts, s, y in sorted(taskq.fail_lines(key))[-3:]],
                    fail_tail=x.get("fail_tail"), places=places)
         pl = HS.placement()
         if pl:
@@ -99,16 +98,18 @@ def suggest(o):
         return "the hub queue is off: taskq queue --clear"
     if w == "stopped" or o.get("stopped"):
         return f"taskq resume {k}"
+    if w == "failed" and o.get("retry_at"):
+        return f"nothing: it runs again by itself (taskq retry {k} runs it now)"
     if w in ("failed", "bad"):
-        return f"fix the cause shown above, then taskq retry {k}"
+        return f"fix the cause shown above, then taskq retry {k}" + (f" (or taskq move {k} --to <executor>)" if o.get("claim") else "")
     if w == "missing":
         return f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear"
     if w in ("running", "overdue"):
         return f"taskq show {k} --log"
     if w == "not_sent":
         places, skipped = o.get("places") or [], set(o.get("skipped_by") or [])
-        if places and set(places) <= skipped and not o.get("retry_at"):
-            return f"every executor it can go to failed it: fix the cause, then taskq retry {k}"
+        if places and set(places) <= skipped:
+            return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
         p = o.get("placement") or {}
         if p.get("by_site") and all(r == "full" for _, r in p["by_site"]):
             return f"taskq now {k} runs it first (making room after {P.NOW_WAIT // 60} minutes)"
@@ -132,13 +133,14 @@ def show(o):
         if o.get("input_since"):
             lines.append(f"  waiting for inputs since {o['input_since']}")
         lines.append(f"  can go to: {', '.join(o['places']) or 'no executor (PLACE, machines and worker kinds do not intersect)'}")
-        if o.get("failures") or o.get("fail_lines"):
-            lines.append(f"  failures counted: {o['failures']} (limit {P.RETRY['skip'][3]} per executor before it stops trying)")
-            lines += [f"    {f['time']} {f['site']}: {f['why']}" for f in o["fail_lines"]]
+        ft = o.get("fail_tail")
+        if ft:
+            lines.append(f"  failed {ft.get('time') or ''}" + (f" on {ft['machine']}" if ft.get("machine") else "")
+                         + f" ({P.fail_class(ft)})" + (f": {ft['why']}" if ft.get("why") else ""))
         if o.get("skipped_by"):
-            lines.append(f"  skipped by: {', '.join(o['skipped_by'])}")
+            lines.append(f"  skipped by: {', '.join(o['skipped_by'])} (released as unable to run it)")
         for n, t in sorted((o.get("retry_at") or {}).items()):
-            lines.append(f"  {n} may take it again from {t} (taskq retry {o['key']} for now)")
+            lines.append(f"  runs again on {n} from {t} (automatic retry; taskq retry {o['key']} for now)")
         p = o.get("placement")
         if not p and o["word"] == "not_sent":
             lines.append("  last assignment: not recorded yet (each health round records it)")
@@ -155,7 +157,7 @@ def show(o):
         lines.append(f"  under way: {it['kind']} {it['key']} (taskq intents, id {it['id']}): {it['note']}")
     ft = o.get("fail_tail")
     if ft and ft.get("lines"):
-        lines.append(f"  last failure {ft.get('time')}" + (f" on {ft['machine']}" if ft.get("machine") else "") + ", its last lines:")
+        lines.append("  the end of its log:")
         lines += [f"    | {ln}" for ln in ft["lines"][-8:]]
     if o["events"]:
         lines.append("  recent events:")

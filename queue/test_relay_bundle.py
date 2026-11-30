@@ -284,7 +284,7 @@ def test_in_bundle(T, bid, path):
     assert run(tq + ["resume", key], env).returncode == 0
     assert run(tq + ["remove", key], env).returncode == 0
     assert not open(os.path.join(R, "queue", "tasks.jsonl")).read().strip()
-    assert status()["enabled"] is False
+    assert status()["enabled"] is True
     ok("taskq.py in the bundle: add (recipe toy from the plugin in .taskq.toml) → status --json → next (0; claiming again gives 10) → beat → stop → release → "
        "resume → remove; the queue is under TASKQ_ROOT/queue/")
 

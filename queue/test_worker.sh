@@ -121,7 +121,7 @@ kill $padpid 2> /dev/null
 check "the pad drops only to floor (not 0): training starts after it writes ready; the old ready does not count" '[[ -f $T/pad.released ]] && awk -v r=$(cat $T/pad.released) "/^start/ {exit !(\$2 >= r)}" $T/train.log && ! grep -q "did not respond" $T/w2c2.out'
 fi
 
-# 2d. training fails: release, record one failure, this job does not claim it again
+# 2d. training fails: release with its failure record (nobody claims it until the hub retries it), claim the next
 if want 2d; then
 reset
 table << EOF
@@ -129,7 +129,7 @@ t/a base
 t/b base
 EOF
 SLURM_JOB_ID=900109 FAKE_FAIL=t/a TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2d.out" 2>&1
-check "training fails: one failure recorded, next task claimed" '[[ $(wc -l < $TASKQ_DIR/failures/t__a) == 1 ]] && grep -q "end .* t/b" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
+check "training fails: its failure record written, next task claimed" '[[ -f $TASKQ_DIR/failtail/t__a ]] && grep -q "end .* t/b" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
 check "training fails: the end of its part log kept in failtail/" 'python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(not (r[\"log\"] == \"t__a__900109_part1.log\" and any(\"command ended (exit 1)\" in x for x in r[\"lines\"])))" $TASKQ_DIR/failtail/t__a'
 fi
 
@@ -149,7 +149,7 @@ ts[0]["params"]["inputs"] = ["in/nothere"]
 open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))
 PY
 SLURM_JOB_ID=900110 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2m.out" 2>&1
-check "missing inputs: did not start, no failure, recorded as missing inputs, next task trained" '! grep -q "start .* t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failures/t__a ]] && [[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
+check "missing inputs: did not start, no failure, recorded as missing inputs, next task trained" '! grep -q "start .* t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failtail/t__a ]] && [[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
 check "missing inputs: claim released" '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
 rm -rf "$TASKQ_DIR/inputs"
 fi
@@ -163,7 +163,7 @@ t/b base
 t/c base
 EOF
 SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=3 FAKE_HANG=t/a FAKE_BUSY=t/b FAKE_BUSY_SECS=7 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
-check "stalled: stopped, released, no failure" 'grep -q "^term t/a" $T/train.log && grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w2f.out && grep -q "stalled t/a stopped" $T/w2f.out && [[ ! -e $TASKQ_DIR/failures/t__a ]]'
+check "stalled: stopped, released, no failure" 'grep -q "^term t/a" $T/train.log && grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w2f.out && grep -q "stalled t/a stopped" $T/w2f.out && [[ ! -e $TASKQ_DIR/failtail/t__a ]]'
 check "after the stalled task stops, this job claims the next ones" 'grep -q "end .* t/b" $T/train.log && grep -q "end .* t/c" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
 check "one that keeps writing its output dir (not the log) is not stalled" '! grep -q "t/b: log and output dir unchanged" $T/w2f.out'
 check "all claims released" '[[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'

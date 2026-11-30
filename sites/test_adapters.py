@@ -218,7 +218,7 @@ def main():
     # ---- machine table → workers, groups ----
     assert list(ws) == ["gpu1", "gpu0", "cpu"] and [x["id"] for x in ws.values()] == ["site-pueue-gpu1", "site-pueue-gpu0", "site-pueue-cpu"]
     assert [x["group"] for x in ws.values()] == ["gpu1", "gpu0", "cpu"] and [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"]
-    assert w0["idle"] == 60 and w0["hours"] and not w["hours"] and cw["cpus"] == 8
+    assert w0["idle"] == 60 and cw["cpus"] == 8
     ok("mtab.workers: one worker per workers entry on a pueue machine, named gpu<card> / cpu, id = <machine>-<name>, group of the same name (computed, not written by hand)")
     lab = M.MACHINES["site-pueue"]["label"]
     assert M.machine_of_jobtag(f"{w['id']}-20261107120001") == lab and M.machine_of_jobtag(cw["id"]) == lab

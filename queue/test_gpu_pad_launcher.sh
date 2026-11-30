@@ -9,7 +9,8 @@ source "$HERE/testdata/fixture.sh"
 ENV_SCRIPT=$REPO/$(python3 "$HERE/cfg.py" get env_script)
 T=$(mktemp -d)
 trap 'stop_pads; rm -rf "${T:?}"' EXIT
-SWITCH=$(TASKQ_ROOT=$T/root python3 "$HERE/cfg.py" state gpu_pad/DISABLED)  # executor master switch: under queue/ in the root
+SWITCH=$(TASKQ_ROOT=$T/root python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gpu_pad; print(gpu_pad.default_switch())' "$HERE")
+OFF='{"gpu_pad": {"value": "off", "until": null, "why": ""}}'
 fails=0
 check() {
     if "${@:2}"; then echo "PASS:$1"; else echo "FAIL:$1"; fails=$((fails + 1)); fi
@@ -33,6 +34,10 @@ if os.environ.get("FAKE_PAD_FAIL_ONCE") == "1" and not os.path.exists(os.environ
     open(os.environ["FAKE_PAD_FAILED"], "w").close()
     sys.exit(1)
 if os.environ.get("FAKE_PAD_FAIL") == "1":
+    sys.exit(1)
+if os.environ.get("FAKE_PAD_OFF_THEN_FAIL"):
+    with open(os.environ["FAKE_PAD_OFF_THEN_FAIL"], "w") as f:
+        f.write(os.environ["OFF"])
     sys.exit(1)
 time.sleep(60)
 EOF
@@ -106,9 +111,17 @@ waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
 check "thresholds from the machine table gpu_pad: starts" test "$(lines)" -eq 1
 reset; source_it "$T/bin" SLURM_JOB_ID=1007 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD=0
 sleep 0.3; check "TASKQ_GPU_PAD=0: does not start" test "$(lines)" -eq 0
-reset; mkdir -p "$(dirname "$SWITCH")"; touch "$SWITCH"
+reset; mkdir -p "$(dirname "$SWITCH")"; echo "$OFF" > "$SWITCH"
 source_it "$T/bin" SLURM_JOB_ID=1008 CUDA_VISIBLE_DEVICES=0
-sleep 0.3; check "DISABLED switch: does not start" test "$(lines)" -eq 0
+sleep 0.3; check "switched off by the hub (taskq pad off, in the root's overrides file): does not start" test "$(lines)" -eq 0
+reset; mkdir -p "$(dirname "$SWITCH")"; echo '{"gpu_pad": {"value": "off", "until": 1, "why": ""}}' > "$SWITCH"
+source_it "$T/bin" SLURM_JOB_ID=1017 CUDA_VISIBLE_DEVICES=0
+waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
+check "a GPU pad switch past its end time: starts" test "$(lines)" -eq 1
+reset; mkdir -p "$(dirname "$SWITCH")"
+source_it "$T/bin" SLURM_JOB_ID=1018 CUDA_VISIBLE_DEVICES=0 FAKE_PAD_OFF_THEN_FAIL="$SWITCH" OFF="$OFF" > "$T/wlog"
+waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.5
+check "the pad fails after the hub switched it off: not restarted" bash -c "test \$(wc -l < '$T/args') -eq 1 && ! grep -q restarting '$T/wlog'"
 reset; source_it "$T/nobin" SLURM_JOB_ID=1009 CUDA_VISIBLE_DEVICES=0
 sleep 0.3; check "no nvidia-smi: does not start" test "$(lines)" -eq 0
 reset; out=$(source_it "$T/bin" SLURM_JOB_ID=1013 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_SCRIPT=$T/nope.py 2>&1)

@@ -8,7 +8,7 @@ keys whose results are on the store (events.stored). A task claimed for an execu
 reported: not there yet -> being sent (held when the send gate holds it), claimed there -> running (overdue when past its
 estimated finish by proto.SUMMARY_OVERDUE), done there -> coming back, otherwise waiting there. Any other task's word follows its
 hub queue state; not in the queue -> done when its results are on the store, otherwise not queued yet. Progress (frac, eta,
-last, epochs, total) is spec.progress_of on the executor's record, in local time.
+last, epochs, total) is spec.progress_of on the executor's record.
 """
 import os
 import sys
@@ -54,9 +54,11 @@ def compute(queue, sites, stored, now):
         st = f.get("state")
         if st == P.S_DONE:
             t["word"] = BACK
+        elif st == P.S_FAILED:
+            t["word"] = FAILED
         elif st == P.S_CLAIMED:
             t["word"], t["since"] = RUNNING, f.get("since")
-            pg = S.progress_of(f, M.tz_of(n))
+            pg = S.progress_of(f)
             t.update(frac=pg["frac"], eta=pg["eta"], last=pg["last"] if not f.get("final") else None, epochs=pg["epochs"], total=pg["total"])
             if t["eta"] and t["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:
                 t["word"] = OVERDUE

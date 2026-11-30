@@ -4,8 +4,8 @@
      and workers are refused; prune removes what has ended;
   2. readers: holds, pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
   3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.pueue_plan skips a drained worker,
-     relay.push_switches writes the executor's copy once, SIGTERMs running hard-drained pueue workers, makes and removes the
-     GPU pad file only when it made it; consumers/drain.py reads that copy (admit, tick, expiry);
+     relay.push_switches writes the executor's copy once, SIGTERMs running hard-drained pueue workers, puts the GPU pad switch
+     into the same copy; consumers/drain.py and gpu_pad.py read that copy (admit, tick, expiry);
   4. the command line: drain / pause / hold / queue / pad off, each with --clear, and switches.
     python3 queue/test_switches.py"""
 import io
@@ -143,20 +143,24 @@ wrote = [x for x in sent if x[1] is not None]
 kills = [x for x in sent if "kill -s SIGTERM" in x[0]]
 ok("push: writes the executor's copy", len(wrote) == 1 and json.loads(wrote[0][1]) == doc and proto.ROOT["overrides"] in wrote[0][0], sent)
 ok("push: SIGTERMs the running drained worker's group", len(kills) == 1 and f"-g {g0['group']}" in kills[0][0], sent)
-ok("push: no GPU pad file touched", "gpu_pad" not in wrote[0][0])
+ok("push: no GPU pad entry without its switch", "gpu_pad" not in json.loads(wrote[0][1]))
 sent.clear()
 msgs, stuck = relay.push_switches("site-pueue", dict(jobs=[[7, f"{proto.WORKER_LABEL}{g0['id']}", "Done", "Success"]]), dry=False, run=run)
 ok("push again, nothing changed and the worker stopped: nothing sent", sent == [] and msgs == [], sent)
-SW.put("gpu_pad", "site-slurm", "off")
+SW.put("gpu_pad", "site-slurm", "off", until=time.time() + 3600, why_="cluster quiet")
+ok("site_doc: the GPU pad switch only in its own machine's copy", "gpu_pad" not in SW.site_doc("site-slurm2", {})
+   and SW.site_doc("site-slurm", {})["gpu_pad"]["why"] == "cluster quiet")
 msgs, stuck = relay.push_switches("site-slurm", dict(), dry=False, run=run)
-ok("gpu_pad off: the hub makes the file", any("touch" in c and proto.QUEUE["gpu_pad_off"] in c for c, _ in sent), sent)
+pad_doc = json.loads(sent[0][1]) if sent and sent[0][1] else {}
+ok("gpu_pad off: written into that machine's copy, with its end and reason", len(sent) == 1 and proto.ROOT["overrides"] in sent[0][0]
+   and pad_doc.get("gpu_pad", {}).get("value") == "off" and pad_doc["gpu_pad"]["until"] and msgs and "pushed switches" in msgs[0], (sent, msgs))
 sent.clear()
 SW.drop("gpu_pad", "site-slurm")
 relay.push_switches("site-slurm", dict(), dry=False, run=run)
-ok("gpu_pad back on: the hub removes the file it made", any("rm -f" in c and proto.QUEUE["gpu_pad_off"] in c for c, _ in sent), sent)
+ok("gpu_pad back on: the copy no longer has it", [json.loads(i) for _, i in sent if i is not None] == [{}], sent)
 sent.clear()
 relay.push_switches("site-slurm", dict(), dry=False, run=run)
-ok("gpu_pad: a file the hub did not make is left alone", sent == [], sent)
+ok("gpu_pad: nothing changed, nothing sent", sent == [], sent)
 
 
 def fail(c, i=None):
@@ -200,6 +204,17 @@ w2 = types.SimpleNamespace(W="other-worker", qdir=w.qdir)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump(doc, f)
 ok("plugin: another worker's entry does not count", DP.admit(w2) is None)
+import gpu_pad as G  # noqa: E402
+ov = os.path.join(root, proto.ROOT["overrides"])
+ok("gpu_pad: reads the root's copy", G.default_switch() == ov)
+ok("gpu_pad: no entry → on", G.pad_off(ov) is None)
+with open(ov, "w") as f:
+    json.dump(pad_doc, f)
+ok("gpu_pad: the hub's entry → off, with its reason", (G.pad_off(ov) or {}).get("why") == "cluster quiet")
+ok("gpu_pad: ended entry no longer counts", G.pad_off(ov, now=pad_doc["gpu_pad"]["until"] + 1) is None)
+with open(ov, "w") as f:
+    f.write("not json")
+ok("gpu_pad: unreadable copy → on", G.pad_off(ov) is None)
 os.environ.pop("TASKQ_ROOT")
 SW.drop("drain", "site-pueue/gpu0")
 
@@ -247,11 +262,11 @@ rc, out = cli("hold", "lprob/*", "--clear")
 ok("hold --clear", rc == 0 and SW.holds() == [], out)
 pushed.clear()
 rc, out = cli("off", "site-slurm", "--why", "cluster quiet")
-ok("pad off: set and pushed now", rc == 0 and SW.gpu_pad_off("site-slurm") and pushed == ["site-slurm"], out)
+ok("pad off: set and pushed now", rc == 0 and SW.get("gpu_pad", "site-slurm") and pushed == ["site-slurm"], out)
 rc, out = cli("off", "hub")
 ok("pad off on a machine that is not an executor: exit 2", rc == 2 and "not an executor" in out, out)
 rc, out = cli("off", "site-slurm", "--clear")
-ok("pad off --clear: removed and pushed", rc == 0 and not SW.gpu_pad_off("site-slurm") and pushed == ["site-slurm"] * 2, out)
+ok("pad off --clear: removed and pushed", rc == 0 and not SW.get("gpu_pad", "site-slurm") and pushed == ["site-slurm"] * 2, out)
 ok("every change wrote one event", all(x["msg"] for x in evs()) and len([x for x in evs() if x["kind"] == "set"]) >= 10)
 
 print(f"\n{'all passed' if not fails else f'{fails} failed'}")
