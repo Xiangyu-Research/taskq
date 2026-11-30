@@ -289,7 +289,7 @@ pr = E.problems("lsite", {"tiny": "default"}, {"tiny": "not built"}, {})
 ok("report: the wheelhouse is missing packages", len(pr) == 1 and "wheelhouse" in pr[0][1])
 os.rename(f"{LD}/moved", f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}")
 
-# build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; ssh master down means no connection
+# build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; not reachable means no connection
 calls = []
 
 
@@ -304,7 +304,7 @@ class Pin:
         calls.append(("unpin",))
 
 
-SAVE_RT, SAVE_MD = (RT.pinned, RT.ensure_blobs), RM.master_down
+SAVE_RT, SAVE_UR = (RT.pinned, RT.ensure_blobs), RM.unreachable
 RT.pinned = Pin
 RT.ensure_blobs = lambda name, files, say=print, **kw: calls.append(("blobs", files, kw.get("src"))) or {h: f"/r/l/blobs/{h[:2]}/{h}" for h in files}
 free = [10 ** 12]
@@ -320,7 +320,7 @@ def run_cmd(name, cmd, timeout, input=None):
     return 0, "built", ""
 
 
-RM.master_down = lambda m: False
+RM.unreachable = lambda name: None
 rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
 ok("executor: check space (site_ops env_mark, by cap) → pin → put into blobs → run → unpin",
    rc == 0 and [c[0] for c in calls] == ["mark", "pin", "blobs", "run", "unpin"]
@@ -344,13 +344,13 @@ rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: No
 ok("executor: no CPU job slot → stage_later, .building removed, no run", rc == proto.EXIT["stage_later"]
    and [c[:2] for c in calls] == [("mark", "reserve"), ("pin", "env.tiny"), ("unpin",), ("mark", "clear")], calls)
 calls.clear()
-RM.master_down = lambda m: True
+RM.unreachable = lambda name: "its persistent ssh connection is down"
 try:
     E.build("lsite", "tiny", run=run_cmd, run_op=run_op)
-    ok("ssh master down → error, no connection", False)
+    ok("not reachable now (persistent ssh connection down) → error, no connection", False)
 except E.EnvError:
-    ok("ssh master down → error, no connection", calls == [])
-RM.master_down = SAVE_MD
+    ok("not reachable now (persistent ssh connection down) → error, no connection", calls == [])
+RM.unreachable = SAVE_UR
 RT.pinned, RT.ensure_blobs = SAVE_RT
 M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", conda=None, envs={"tiny": "spec"})
 try:

@@ -69,7 +69,7 @@ import db as HDB  # noqa: E402
 assert M.machine("hub")["root"] == HROOT and M.data() == TN.ROOT, "the copied config was not used"
 NAME = "site-slurm2"
 UNSET = " ".join(f"-u {v}" for v in proto.HUB_ONLY_ENV)
-with open(FAKE, "w") as f:  # fake ssh: skip -o, answer -O check for master_down, run the rest locally (hub-only vars removed, as after a login)
+with open(FAKE, "w") as f:  # fake ssh: skip -o, answer -O check (down while the master_down file exists), run the rest locally (hub-only vars removed, as after a login)
     f.write(f'#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n[[ $1 == -O ]] && {{ [[ -e {T}/master_down ]] && exit 255; exit 0; }}\n'
             f'shift\ncd / && exec env {UNSET} bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
@@ -1054,6 +1054,27 @@ def test_e2e():
     os.remove(os.path.join(T, "master_down"))
     assert relay.remote_status(NAME)["bundle"] == bid
     ok("ssh_master: a down master connection counts as unreachable without opening another; when up, read as usual")
+
+    agent_check = os.path.join(T, "fake_xssh_check")
+    with open(agent_check, "w") as f:
+        f.write(f'#!/bin/bash\necho "$*" >> {T}/xssh_checks\n[[ ! -e {T}/agent_silent ]]\n')
+    os.chmod(agent_check, 0o755)
+    xs, RM.C.XSSH = RM.C.XSSH, agent_check
+    M.MACHINES[NAME]["agent"] = True
+    try:
+        up = RM.unreachable(NAME)
+        open(os.path.join(T, "agent_silent"), "w").close()
+        silent = RM.unreachable(NAME)
+        with pdict(relay.P.PAUSE, **{NAME: (None, "test")}):
+            paused = RM.unreachable(NAME)
+    finally:
+        RM.C.XSSH = xs
+        M.MACHINES[NAME].pop("agent")
+        os.remove(os.path.join(T, "agent_silent"))
+    checks = open(os.path.join(T, "xssh_checks")).read().splitlines()
+    assert up is None and silent == "its agent has not called lately" and paused == "paused" \
+        and checks == [f"--machine {NAME} -O check"] * 2, (up, silent, paused, checks)
+    ok("unreachable: an agent machine is checked through its agent (xssh --machine -O check), not its ssh; paused: not checked at all")
 
     if os.path.exists(os.path.join(T, "srun_args")):
         os.remove(os.path.join(T, "srun_args"))

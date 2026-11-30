@@ -103,9 +103,8 @@ def check_all(spec, ids, out=None):
 
 def current(name):
     """Bundles in use there (in_use arguments: current, live); unreachable -> None."""
-    c = RM.conf(name)
-    if c.get("ssh_master") and subprocess.run(RM.ssh_argv()[:1] + ["-O", "check", c["ssh"]], capture_output=True, timeout=30).returncode:
-        return None  # persistent connection is down: do not start another (too many auth failures lock the relay site's account)
+    if RM.unreachable(name):
+        return None
     d = f"{R.q(RM.root(name))}/{proto.ROOT['code']}"
     cur = f"{R.q(RM.root(name))}/{proto.ROOT['current']}"
     rc, out, _ = RM.rsh(name, f'[ -e {cur} ] && basename "$(readlink -f {cur})"; echo; [ -d {d} ] && '

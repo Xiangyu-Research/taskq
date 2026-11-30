@@ -85,9 +85,9 @@ def gate(name, rs, mtq, key):
 
 # ---------------- remote state ----------------
 def remote_status(name):
-    """→ remote status dict; unreachable or failed → None."""
+    """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None."""
     c = RM.conf(name)
-    if RM.master_down(c):
+    if RM.unreachable(name):
         return None
     try:
         rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), cap=c.get("cap"), blob_cap=c.get("blob_cap"), env_root=M.env_root(name),
@@ -100,8 +100,7 @@ def remote_status(name):
 def current_bundle(name):
     """When status cannot be read, look at remote code/current → bundle name; no bundle yet (first time on a new machine) → "";
     unreachable → None."""
-    c = RM.conf(name)
-    if RM.master_down(c):
+    if RM.unreachable(name):
         return None
     cur = f"{R.q(RM.root(name))}/{ROOT['current']}"
     rc, out, _ = RM.rsh(name, f'if [ -e {cur} ]; then basename "$(readlink -f {cur})"; fi', timeout=30)
@@ -1078,7 +1077,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     taskq switch gpu_pad → the GPU pad file (removed only when the hub made it), and SIGTERM the pueue workers a drain "on" covers
     that still run (they release their tasks and exit 0; a Slurm worker stops on reading the file). Writes only what differs
     from what was last written there (meta switches_pushed:<machine>). rs: this round's remote state (its pueue jobs), or None
-    (now=True: taskq drain right after the change; a paused machine or a down ssh master is left to the next round).
+    (now=True: taskq drain right after the change; a machine not reachable now, relay_remote.unreachable, is left to the next round).
     → (lines, {problem id: alert}); dry: the lines only."""
     m = RM.conf(name)
     L = m["label"]
@@ -1096,8 +1095,9 @@ def push_switches(name, rs, dry, now=False, run=None):
         + ([f"GPU pad {'off' if pad else 'back on'}"] if pad != bool(was.get("pad")) else []) + [f"stop {w['id']}" for w in kill]
     if dry:
         return [f"{L}: would push {', '.join(what)}"], {}
-    if now and (M.paused(name) or RM.master_down(m)):
-        return [f"{L}: not contacted now (paused, or its ssh master connection is down); the next health check pushes it"], {}
+    why = now and RM.unreachable(name)
+    if why:
+        return [f"{L}: not contacted now ({why}); the next health check pushes it"], {}
     run = run or (lambda c, i=None: RM.rsh(name, c, input=i))
     msgs, stuck, aid = [], {}, alert_id("site", name, "switches")
     if write:

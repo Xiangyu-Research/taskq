@@ -519,7 +519,7 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`;
      `taskq nice` on the hub does the `rnice` part at once for the keys it changes (`relay_remote.push_nice`: reads that queue, then
      `set-nice` there for keys queued or running there; a running task keeps running, only its stored nice changes; keys not sent yet,
-     done, failed or bad are left as is; paused or ssh master down: not contacted, the round follows later); `-n` prints both sides only.
+     done, failed or bad are left as is; not reachable now: not contacted, the round follows later); `-n` prints both sides only.
      `rnice` reads the hub queue's nice again just before sending (`relay.hub_nice`): a round can run for minutes, and a value
      `taskq nice` set meanwhile is not set back to the one the round read;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
@@ -651,6 +651,8 @@ first, a clean environment however the agent was started), streams stdin in and 
 `rsync -e xssh` works), and reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops
 the command. An agent not seen for 2 minutes is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and
 `-O check` answers for an ssh master the same way.
+The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
+has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_master`: opening another could fail its sign-in).
 
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in
   `sync/agent_box.py`). The file server stays up while any machine has a mailbox, a front proxy is recorded or a device has
