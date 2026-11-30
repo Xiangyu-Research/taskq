@@ -37,6 +37,11 @@ fi
 if ! $P status > /dev/null 2>&1; then
     hr=$(python3 "$CORE/queue/cfg.py" hub-run)
     [[ -z $hr ]] || { log "the pueue daemon is not running; taskq hub run (pid $hr) starts it"; exit 1; }
+    pp=$(cat ~/.local/share/pueue/pueue.pid 2> /dev/null)
+    if [[ $pp =~ ^[0-9]+$ && $(cat /proc/"$pp"/comm 2> /dev/null) == pueued ]]; then
+        log "the pueue daemon (pid $pp) is running but does not answer; its socket stays, no second daemon started"
+        exit 1
+    fi
     rm -f ~/.local/share/pueue/pueue_"$(whoami)".socket  # socket left from last time
     setsid -f "$(dirname "$P")/pueued" -d > /dev/null 2>&1 < /dev/null
     sleep 5

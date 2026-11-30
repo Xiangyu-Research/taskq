@@ -701,5 +701,10 @@ finally:
     else:
         os.environ["TASKQ_STATE"] = old_state
 
+# a hub API change restarts the hub's file server only through SERVER_VERSION: its latest note names the current API
+note = next(ln for ln in open(tunnel.__file__) if ln.startswith("SERVER_VERSION = "))
+ok(f"SERVER_VERSION's latest note names hub API {tunnel_proto.API_VERSION}",
+   note.rstrip().endswith(f"{tunnel.SERVER_VERSION}: hub API {tunnel_proto.API_VERSION}"))
+
 print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)
