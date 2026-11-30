@@ -10,7 +10,7 @@ What makes a pass (each a reason, logged and given to the pass as --why):
   watch    an executor's watch output changed: its agent reports a hash per watched command (info.json; what it watches is
            relay.watch_spec, recorded by every pass), and for a machine without an agent this loop runs those commands
            itself; a new agent process (reconnect)
-  hub      the hub's own pueue changed (pueue status, every HUB_WATCH)
+  hub      a hub job started or ended (the mtime of the hub's jobs dir, every loop step)
   silence  an agent stopped calling (AGENT_REVIVE: the pass starts it again; AGENT_DOWN: it raises the problem), or its watch
            stopped reporting (WATCH_STALL runs late)
   due      the time the last pass recorded (meta pass_due: retry waits, switch ends, quiet hours ending, ...)
@@ -142,7 +142,8 @@ class Loop:
         self.last_end = self.retry_at = 0.0
         self.fails, self.due, self.running = 0, None, 0
         self.agents, self.local, self.flood, self.held = {}, {}, {}, {}
-        self.hub_sha, self.hub_next = None, 0.0
+        self.jobs_dir = cfg.state(P.JOBS)
+        self.jobs_t = self.jobs_mtime()
         self.git_fail = self.git_result = None
         self.alerts, self.pushed, self.restart = {}, None, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
@@ -317,22 +318,18 @@ class Loop:
                 x.update(t0=now, p=subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=x["out"], stderr=subprocess.DEVNULL,
                                                     start_new_session=True))
 
-    def hub_pueue(self, now):
-        if now < self.hub_next:
-            return
-        self.hub_next = now + P.HUB_WATCH
-        import mtab as M
+    def jobs_mtime(self):
         try:
-            r = subprocess.run([os.path.expanduser(M.machine(M.hub())["pueue"]), "status", "--json"], capture_output=True, timeout=30)
-            d = json.loads(r.stdout) if r.returncode == 0 else {"down": r.returncode}
-            for t in (d.get("tasks") or {}).values():
-                t.pop("envs", None)
-            h = sha(d)
-        except Exception as e:  # noqa: BLE001  no pueue in the machine table, no binary, a hung daemon: one state like any other
-            h = sha("error", type(e).__name__)
-        if self.hub_sha not in (None, h):
-            self.mark("the hub's pueue", now)
-        self.hub_sha = h
+            return os.stat(self.jobs_dir).st_mtime_ns
+        except OSError:
+            return None
+
+    def hub_jobs(self, now):
+        """A hub job started or ended: a start or end renames a file into the hub's jobs dir, which changes its mtime."""
+        t = self.jobs_mtime()
+        if t != self.jobs_t:
+            self.mark("the hub's jobs", now)
+        self.jobs_t = t
 
     # ---------------- passes ----------------
     def due_timer(self, name, every, now):
@@ -503,7 +500,7 @@ class Loop:
             self.read_agents(now)
         if self.watch:
             self.run_local(now)
-        self.hub_pueue(now)
+        self.hub_jobs(now)
         if self.proc is not None:
             self.check_pass(now)
         if self.proc is None and not self.restart:
