@@ -5,7 +5,7 @@ description: Check a taskq project across the hub and every executor, and handle
 
 # Check a taskq project and handle alerts
 
-Goal: answer "how is it going, does anything need me, when will it finish" within minutes, and when something is wrong, separate false alarms from real faults and fix real ones so work resumes by itself. The check itself is read only; only the handling section changes anything. Alerts come from the hub's scheduling passes, which `taskq hub run` starts whenever something changes. The core's `queue/README.md` has the full "Where to look when something is wrong" table.
+Goal: answer "how is it going, does anything need me, when will it finish" within minutes, and when something is wrong, separate false alarms from real faults and fix real ones so work resumes by itself. The check itself is read only; only the handling section changes anything. Alerts come from the hub's scheduling passes, which `taskq hub run` starts every few minutes and when a command or a hub job wakes it. The core's `queue/README.md` has the full "Where to look when something is wrong" table.
 
 ## Project notes
 

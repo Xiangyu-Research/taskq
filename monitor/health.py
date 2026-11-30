@@ -488,7 +488,7 @@ def main(argv=None):
                                  "(taskq hub run starts these; taskq plan is the dry run)")
     ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use, changes not acted on; act on nothing, push nothing")
+    g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use; act on nothing, push nothing")
     g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles, queue the store's orphan sweep")
     g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
                    "push nothing, change no file")
@@ -614,7 +614,7 @@ def progress(a, db):
         progress_snapshot(s, db)
         with NT.D.tx(db):
             NT.D.set_meta(db, "gpulog", s.get("gpulog") or {})
-    print(f"read {', '.join(read)}" if read else "no executor running tasks could be read")
+    print(f"read {', '.join(read) or 'no executor'}")
     return 0
 
 

@@ -7,7 +7,7 @@ each part runs, where files live, and how to add things.
 
 ```
                          hub (role hub in machines.py)
-  taskq hub run (monitor/hubrun.py, hubloop.py): a pass whenever something changes
+  taskq hub run (monitor/hubrun.py, hubloop.py): a pass when woken and every PASS_EVERY
                         taskq internal pass (monitor/health.py)
                         ├─ check every machine, push problems (monitor/plain.py, push.py), record them in the hub database (queue/db.py, events.py)
                         ├─ queue/advance.py   downstream steps: look at the store for finished work, add the next step to the hub queue
