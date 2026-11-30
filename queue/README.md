@@ -671,8 +671,8 @@ grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`),
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
-Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq pad off <machine>` makes it). Thresholds can also be given through `TASKQ_GPU_PAD_*`
-env vars.
+Master switch: off while `R/queue/gpu_pad_DISABLED` exists in the executor root (`taskq pad off <machine>` makes it). The thresholds come only
+from the machine table's `gpu_pad`; gpu_pad.py's other settings (chunk size, intervals, retries) are `TASKQ_GPU_PAD_*` env vars.
 
 ### Envs
 
