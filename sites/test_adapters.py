@@ -119,9 +119,10 @@ def setup():
     assert not any("remove" in x for x in log), log
     c = clock("site-pueue")
     assert len(c) == 1 and c[0][0] == "@reboot" and "--gpu-log" in c[0][1] and not cron.strip(), (c, cron)
+    assert c[0][1].startswith("TASKQ_MACHINE=site-pueue "), c
     assert "no agent installed" in r.stderr, r.stderr
     ok("site setup (this machine): all worker groups plus the core group, existing ones only get their concurrency; other groups (other) "
-       "are left alone; the boot step (with --gpu-log) goes into the agent clock, not crontab; says when no agent is installed")
+       "are left alone; the boot step (with --gpu-log, naming its machine) goes into the agent clock, not crontab; says when no agent is installed")
 
     ag = os.path.join(home, ".local", "share", "taskq", "agent.py")  # an installed agent (ensure: already running)
     os.makedirs(os.path.dirname(ag))

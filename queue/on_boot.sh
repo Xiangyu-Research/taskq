@@ -13,6 +13,7 @@
 set -u
 CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)  # scheduler core root; the user repo root REPO (TASKQ_REPO, else as in cfg.py)
 P=$(python3 "$CORE/sites/mtab.py" get . pueue)
+[[ -n $P ]] || { echo "$(date '+%F %T') cannot tell which machine this is (TASKQ_MACHINE unset or not in the table, hostname $(hostname -s) matches no machine): nothing done"; exit 1; }
 if [[ -n ${TASKQ_REPO:-} ]]; then REPO=$TASKQ_REPO; elif [[ $CORE == */scripts/taskq ]]; then REPO=${CORE%/scripts/taskq}; else eval "$(python3 "$CORE/queue/project.py" sh 2> /dev/null)"; REPO=${TASKQ_REPO:-$CORE}; fi
 log() { echo "$(date '+%F %T') $*"; }
 PROG=${TASKQ_PROG:-on_boot.sh}
@@ -71,3 +72,4 @@ if [[ -n $RESUME ]]; then
         [[ " $paused " == *" $g "* ]] && $P start -g "$g" > /dev/null && log "$what: started group $g (running before pueued disappeared)"
     done
 fi
+exit 0

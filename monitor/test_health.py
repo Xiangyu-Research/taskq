@@ -711,9 +711,9 @@ try:
     loc_cmd = next(sc for sh_, sc in _ran if sh_ is None)
     ph_cmd = next(sc for sh_, sc in _ran if sh_ == "fake-pueue-host")
     ok("revive: a local machine (ssh=None) also runs on_boot.sh from its root's code/current with --since <last seen - 60> --resume <groups open then>",
-       loc_cmd == f"bash /tmp/loc_root/code/current{BOOT_SH} --since 940 --resume cpu,wait" and H.M.code("loc") == "/tmp/loc_root/code/current")
+       loc_cmd == f"TASKQ_MACHINE=loc bash /tmp/loc_root/code/current{BOOT_SH} --since 940 --resume cpu,wait" and H.M.code("loc") == "/tmp/loc_root/code/current")
     ok("revive: other machines run on_boot.sh from their bundle (no --resume without open groups; --gpu-log when gpu_log is set)",
-       ph_cmd == f"bash {H.M.code(PH)}{BOOT_SH} --since 1940 --gpu-log")
+       ph_cmd == f"TASKQ_MACHINE={PH} bash {H.M.code(PH)}{BOOT_SH} --since 1940 --gpu-log")
     ok("revive: recovered -> log an event (health/revive), no reason left", len(ev) == 2 and all("recovered automatically" in e and "put back 3 4" in e for e in ev)
        and still == {} and {x[2].get("site") for x in _ev_added} == {"loc", PH} and _ev_added[0][2]["kind"] == "revive")
     _ran.clear()

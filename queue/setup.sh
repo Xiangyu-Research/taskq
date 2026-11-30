@@ -57,6 +57,11 @@ if [[ -f $CFG ]]; then sed -i "s|^  runtime_directory: .*|  runtime_directory: $
 if ! $P status > /dev/null 2>&1; then
     hr=$($C hub-run)
     [[ -z $hr || $hr == "$PPID" ]] || { echo "$PROG: the pueue daemon is not running; taskq hub run (pid $hr) starts it" >&2; exit 1; }
+    pp=$(cat "$D/pueue.pid" 2> /dev/null)
+    if [[ $pp =~ ^[0-9]+$ && $(cat /proc/"$pp"/comm 2> /dev/null) == pueued ]]; then
+        echo "$PROG: the pueue daemon (pid $pp) is running but does not answer; its socket stays, no second daemon started" >&2
+        exit 1
+    fi
     rm -f "$D/pueue_$(whoami).socket"  # left from last time
     setsid -f "$(dirname "$P")/pueued" -d > /dev/null 2>&1 < /dev/null; sleep 2
 fi
@@ -73,8 +78,8 @@ clock=()  # "when<TAB>command" lines for the agent clock
 core=$($M get . core) H=$($M get . repo)
 [[ -n $H ]] || H=$($C repo)
 [[ -n ${SETUP_GPU_LOG-$($M get . gpu_log)} ]] && GL=" --gpu-log" || GL=
-if [[ -n $core && $CORE == "$(readlink -f "$core")" ]]; then OB="bash $core/queue/on_boot.sh$GL"
-else OB="python3 $CORE/bin/taskq --project $H boot$GL"; fi
+if [[ -n $core && $CORE == "$(readlink -f "$core")" ]]; then OB="TASKQ_MACHINE=$me bash $core/queue/on_boot.sh$GL"
+else OB="TASKQ_MACHINE=$me python3 $CORE/bin/taskq --project $H boot$GL"; fi
 BL=$($C boot-log)
 mkdir -p "$(dirname "$BL")"
 clock+=("@reboot"$'\t'"$OB >> $BL 2>&1")

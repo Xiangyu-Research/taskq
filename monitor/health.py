@@ -299,7 +299,7 @@ def revive(s, seen, dry=False):
             continue
         since = int(last["t"]) - 60 if last.get("t") else int(s["now"].timestamp())  # no record: just start it, put no task back
         args = ["--since", str(since)] + (["--resume", ",".join(last["running"])] if last.get("running") else [])
-        script = " ".join(["bash", core + "/queue/on_boot.sh"] + args
+        script = " ".join([f"TASKQ_MACHINE={name}", "bash", core + "/queue/on_boot.sh"] + args
                           + (["--gpu-log"] if m.get("gpu_log") else []))
         if dry:
             events.append(f"{L(name)} pueued is not responding: it will be recovered automatically ({script})")
