@@ -350,14 +350,6 @@ TREE = {
     "tunnel": Group("transfer large files through the tunnel", {
         "rsync": Cmd("rsync stand-in: transfer through the tunnel first, then run rsync unchanged", py("tunnel", "rsync", prog="taskq tunnel"),
                      "<rsync args> <source> <target>", help_in=rsync_help),
-        "push": Cmd("this machine -> the other side", py("tunnel", "push", prog="taskq tunnel"), "<machine> <local source dir> <target dir there> <list>",
-                    "the list has one path per line, relative to the source dir"),
-        "pull": Cmd("the other side -> this machine", py("tunnel", "pull", prog="taskq tunnel"), "<machine> <source dir there> <local target dir> <list>",
-                    "the list has one \"relative path<TAB>bytes\" per line"),
-        "push-dirs": Cmd("this machine -> the other side, whole subdirs, verify after transfer", sh("sync/tunnel_push.sh"),
-                         "<machine> <local source dir> <target dir there (relative to home)> <subdir>...",
-                         "transfers through tunnel push; before it starts, puts an unfinished marker in each subdir there; at the end both sides md5 every file and compare, and only then removes the markers.\n"
-                         "files already there with the same size and mtime are skipped; an interrupted run continues. Takes tens of minutes; run it in the background or tmux"),
     }),
     "gpu": Group("GPU usage log", {
         "usage": Cmd("who held each GPU by the hour, and other users' parts ([dir] [--me account] [--days N] [--json])",

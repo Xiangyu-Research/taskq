@@ -8,8 +8,8 @@ caps one request at 100 MB). Transfers for one machine run one at a time; differ
   taskq tunnel rsync <rsync args> <source> <target>  drop-in rsync: transfer the files through the tunnel to a staging
                                                      dir next to the target, run rsync as usual (with --link-dest, so
                                                      matching files do not go over ssh), then delete the staging dir
-  taskq tunnel push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
-  taskq tunnel pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes" per line
+  tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
+  tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes" per line
 """
 import fcntl
 import hashlib
@@ -1145,7 +1145,7 @@ def main(argv):
     if cmd in ("push", "pull") and len(a) == 4:
         M = machines()
         from proto import EXIT
-        prog = f"{os.path.basename(sys.argv[0])} {cmd}"  # tunnel.py push, or taskq tunnel push
+        prog = f"{os.path.basename(sys.argv[0])} {cmd}"
         try:
             host, site = M.machine(a[0]).get("ssh"), (a[0] if M.MACHINES[a[0]].get("root") else None)
         except KeyError:

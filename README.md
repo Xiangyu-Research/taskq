@@ -172,9 +172,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | command | what it does |
 |---|---|
 | `taskq tunnel rsync` | rsync stand-in: transfer through the tunnel first, then run rsync unchanged |
-| `taskq tunnel push` | this machine -> the other side |
-| `taskq tunnel pull` | the other side -> this machine |
-| `taskq tunnel push-dirs` | this machine -> the other side, whole subdirs, verified afterwards |
 | `taskq gpu usage` | who used each GPU by hour, and each use by someone else ([dir] [--me account] [--days N] [--json]) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq pueue-add` | add a one-off task to this machine's pueue manual group (manual_groups; working dir is this machine's repo; the command is written to a script file and queued as `bash <file>`) |
@@ -281,7 +278,7 @@ and `bin/taskq` mean the full suite):
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sites/envlock.py` | `test_envlock.py` |
-| `sync/tunnel.py`, `sync/tunnel_push.sh` | `test_tunnel.py` |
+| `sync/tunnel.py` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py`, `test_runs.py` |
 | `sync/runs.py` | `test_runs.py` |

@@ -117,9 +117,6 @@ class Help(unittest.TestCase):
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
         for args in (("push", "--help"), ("rsync", "--help"), ("--help",)):
             self.assertEqual(old("sync/tunnel.py", *args).returncode, 0, args)
-        for h in ("--help", "-h"):
-            r = subprocess.run(["bash", os.path.join(CORE, "sync", "tunnel_push.sh"), h], env=OLD_ENV, capture_output=True, text=True)
-            self.assertEqual((r.returncode, bool(r.stdout.strip())), (0, True), h)
         self.assertEqual(tree(T), before)
 
 
@@ -161,13 +158,11 @@ class Routing(unittest.TestCase):
         r = taskq("wait", "D2/V/0", "--until", "done")
         self.assertEqual(r.returncode, W["gone"], r.stdout + r.stderr)
 
-    def test_pueue_status_and_push_dirs_usage(self):
-        """The two new entry points route to the old scripts: bad usage exits 2, not in the machine table 4, connects to nothing."""
+    def test_pueue_status_usage(self):
+        """pueue-status routes to the old script: bad usage exits 2, not in the machine table 4, connects to nothing."""
         self.assertEqual(taskq("pueue-status", "no-such-machine").returncode, GONE)
         self.assertEqual(old("queue/qs", "no-such-machine").returncode, GONE)
         self.assertEqual(taskq("pueue-status", "site-slurm").returncode, 2, "machine exists but is not a pueue machine: usage error")
-        self.assertEqual(taskq("tunnel", "push-dirs", "site-pueue", T).returncode, 2)
-        self.assertEqual(taskq("tunnel", "push-dirs", "no-such-machine", T, "x", "y").returncode, GONE)
 
     def test_unknown_site_name(self):
         """A name that is not an executor (such as a display label): exit code 4 (internal stage is frozen, still 2), lists what exists, connects to nothing."""
@@ -295,9 +290,14 @@ class Errors(unittest.TestCase):
         self.assertFalse(os.path.exists(mark), "no args: rsync is not run")
         lst = os.path.join(T, "list.txt")
         open(lst, "w").close()
+        tun = [sys.executable, os.path.join(CORE, "sync", "tunnel.py")]
         for way in ("push", "pull"):
-            self.check(("tunnel", way, "NOPE", T, "x", lst), GONE, f"taskq tunnel {way}", "NOPE")
-        self.check(("tunnel", "push", "site-pueue", T, "x", os.path.join(T, "no-list")), 2, "no-list")
+            r = subprocess.run([*tun, way, "NOPE", T, "x", lst], env=OLD_ENV, capture_output=True, text=True)
+            self.assertEqual(r.returncode, GONE, r.stderr[-300:])
+            self.assertIn(f"tunnel.py {way}: no NOPE", r.stderr)
+        r = subprocess.run([*tun, "push", "site-pueue", T, "x", os.path.join(T, "no-list")], env=OLD_ENV, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr[-300:])
+        self.assertIn("no-list", r.stderr)
         src = os.path.join(T, "tsrc")
         os.makedirs(src, exist_ok=True)
         with open(os.path.join(src, "a.txt"), "w") as f:
@@ -305,13 +305,12 @@ class Errors(unittest.TestCase):
         one = os.path.join(T, "one.txt")
         with open(one, "w") as f:
             f.write("a.txt\n")
-        r = taskq("tunnel", "push", "hub", src, "tdst", one, env=env)
+        r = subprocess.run([*tun, "push", "hub", src, "tdst", one], env=dict(OLD_ENV, PATH=env["PATH"]), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
         with open(os.path.join(HOME, "tdst", "a.txt")) as f:
             self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
         self.assertFalse(os.path.exists(mark), "a local copy does not run rsync")
-        self.check(("tunnel", "push-dirs"), 2, "taskq tunnel push-dirs")
-        self.check(("tunnel", "push-dirs", "NOPE", T, "x", "y"), GONE, "taskq tunnel push-dirs", "NOPE")
+        self.check(("tunnel", "push"), 2)
 
     def test_pueue_add(self):
         for args in ((), ("gpu",), ("gpu", "--")):

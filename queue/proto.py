@@ -92,7 +92,7 @@ ASSIGN_FIELDS = ("worker", "host", "since", "beat", "assigned")
 STATE_IN_ROOT = {"taskq": ROOT["queue"], "gpu_pad/DISABLED": ROOT["queue"] + "/" + QUEUE["gpu_pad_off"]}  # everything else -> state/
 
 # ---------------- marker files ----------------
-INCOMPLETE = ".incomplete"     # a dir half created (tunnel_push.sh, relay making a view); any level means missing
+INCOMPLETE = ".incomplete"     # a dir half created (relay making a view); any level means missing
 MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
 RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
 STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
