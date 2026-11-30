@@ -58,11 +58,7 @@ def root(name):
     return conf(name)["root"].rstrip("/")
 
 
-def py(name):
-    """Python to run site_ops with: the machine table's conda one if present, otherwise python3 from the remote PATH
-    (site_ops only uses the standard library)."""
-    c = conf(name).get("conda")
-    return c[0] + "/bin/python3" if c else "python3"
+py = R.py
 
 
 def ssh_argv():

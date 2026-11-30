@@ -77,13 +77,9 @@ def check(name, m):
 
 
 def workers(name, m):
-    """One per jobs entry (name and kind are the jobs keys, no pueue group)."""
-    return [dict(name=k, id=f"{name}-{k}", kind=k, group=None, gpu=None, cpus=o.get("cpus"), slots=o.get("slots") or 1,
+    """One per jobs entry (name and kind are the jobs keys)."""
+    return [dict(name=k, id=f"{name}-{k}", kind=k, gpu=None, cpus=o.get("cpus"), slots=o.get("slots") or 1,
                  idle=None, wait=None) for k, o in (m["jobs"] or {}).items()]
-
-
-def groups(name, ws):
-    return {}
 
 
 def status_args(name):

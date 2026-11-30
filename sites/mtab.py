@@ -3,8 +3,8 @@
 queue/schema.py), and this module says how to use it. Core code imports mtab as M, never machines directly.
 
 Roles: hub (hub queue, scheduling passes, no tasks), store (data dir, operated through site_ops.py), backup (archives),
-executor (has root and scheduler, an executor type in sites/executors.py: pueue workers or Slurm jobs). Worker names
-(gpu<card>, cpu), ids (<machine>-<name>) and pueue groups come from the executor type.
+executor (has root and scheduler, an executor type in sites/executors.py: resident workers or Slurm jobs). Worker names
+(gpu<card>, cpu) and ids (<machine>-<name>) come from the executor type.
 
 Commands:
   mtab.py whoami                 this machine's name (exit 1 when unrecognised)
@@ -13,12 +13,8 @@ Commands:
   mtab.py get <name|.> <field>   field value (defaults filled in); tuples and lists joined by spaces; on this machine
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
                                  scheduler code's root); exit 4 when the machine is unknown, 1 when the field is unknown
-  mtab.py names [role|scheduler] machine names, one per line (names pueue, names exec, names hub)
+  mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub)
   mtab.py backups                machines with the backup role, one per line
-  mtab.py q-env <group>          this machine's env vars for the group (export lines, used by queue/q); exit 2 when
-                                 there is no such group
-  mtab.py groups [name|.]        pueue groups of that machine (default this one), one "group:parallel" per line
-                                 (used by queue/setup.sh); exit 4 when the machine is unknown
   mtab.py activate <env> [name|.] shell statements that activate the env (eval "$(...)"); exit 4 when the machine or
                                  env is unknown
   mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (conda's
@@ -106,10 +102,15 @@ def backups():
     return names("backup")
 
 
-def pueue_hosts():
-    """Machines with pueue groups (groups non-empty): pueue executors, the hub, the store, and machines with manual_groups.
-    pueued runs on these (installed by setup.sh); passes probe them, read pueue and restart pueued (the hub's: taskq hub run)."""
-    return [n for n in MACHINES if groups(n)]
+def resident(name):
+    """Its executor type keeps resident workers (RESIDENT in sites/executors.py)."""
+    import executors as X
+    return MACHINES[name].get("scheduler") in X.resident()
+
+
+def probed():
+    """Machines each pass probes for boots, disk and GPUs: executors with resident workers, the hub and the store."""
+    return [n for n in MACHINES if resident(n) or {"hub", "store"} & set(roles(n))]
 
 
 def local(name):
@@ -145,9 +146,8 @@ def via(name):
 # ---------------- workers ----------------
 
 def workers(name, kind=None):
-    """This machine's workers (ordered): [dict(name, id, kind, group, gpu, cpus, slots, idle, wait)], as its executor
-    type gives them (sites/executors.py; pueue: one per workers entry with a pueue group of the same name; slurm: one per
-    jobs entry); not an executor → []."""
+    """This machine's workers (ordered): [dict(name, id, kind, gpu, cpus, slots, idle, wait)], as its executor type gives them
+    (sites/executors.py; resident: one per workers entry; slurm: one per jobs entry); not an executor → []."""
     import executors as X
     m = machine(name)
     t = X.get(m.get("scheduler"))
@@ -167,7 +167,7 @@ def kinds(name):
 
 
 def worker_env(w):
-    """pueue worker env vars {name: value} (cards, GPU wait rules; the worker reads its slots and cpus from the machine table itself)."""
+    """A resident worker's env vars {name: value} (cards, GPU wait rules; the worker reads its slots and cpus from the machine table itself)."""
     V = proto.RUN_VARS
     env = {V["worker"]: w["id"], V["device"]: w["kind"], "CUDA_VISIBLE_DEVICES": w["gpu"] or ""}
     if w.get("idle"):
@@ -175,20 +175,6 @@ def worker_env(w):
     if w.get("wait"):
         env[V["wait_gpu"]] = str(w["wait"])
     return env
-
-
-def groups(name):
-    """This machine's pueue groups {group: (parallel, gpu, {env})}: those of its executor type (pueue: one per worker, one
-    worker at a time, plus the core's own group proto.IO_GROUP: transfers, fetches, archives), the core's own group on the
-    hub and the store, plus manual_groups."""
-    import executors as X
-    m = machine(name)
-    t = X.get(m.get("scheduler"))
-    out = dict(t.groups(name, workers(name))) if t else {}
-    if {"hub", "store"} & set(roles(name)):
-        out[proto.IO_GROUP] = (0, None, {})
-    out.update(m["manual_groups"] or {})
-    return out
 
 
 # ---------------- pause ----------------
@@ -246,7 +232,7 @@ def machine_of_jobtag(tag):
     for n in MACHINES:
         if any(tag == w["id"] or tag.startswith(w["id"] + "-") for w in workers(n)):
             return MACHINES[n]["label"]
-    for n in names("pueue"):
+    for n in [n for n in MACHINES if resident(n)]:
         if re.match(MACHINES[n]["hostname"], tag):
             return MACHINES[n]["label"]
     return tag
@@ -428,7 +414,7 @@ def worker_activate(name):
 
 # ---------------- command line ----------------
 
-EXPAND = ("conda", "repo", "root", "data", "code", "core", "backup", "pueue")  # fields mtab get expands ~ for on this machine
+EXPAND = ("conda", "repo", "root", "data", "code", "core", "backup")  # fields mtab get expands ~ for on this machine
 
 
 def _value(name, field):
@@ -475,9 +461,8 @@ def main(argv):
         if name in (".", None):
             return err("cannot tell which machine this is", 1)
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
-    usage = {"via": "<name>", "get": "<name|.> <field>", "q-env": "<group>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "groups": "[name|.]", "names": "[role|scheduler]"}
-    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "q-env": (1, 1), "groups": (0, 1),
-             "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
+    usage = {"via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
+    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
     lo, hi = nargs[cmd]
@@ -512,16 +497,6 @@ def main(argv):
         print("\n".join(names(args[0] if args else None)))
     elif cmd == "backups":
         print("\n".join(backups()))
-    elif cmd == "q-env":
-        gs = groups(me) if me else {}
-        if args[0] not in gs:
-            print(f"no group {args[0]} on {me or 'this machine'} (have: {', '.join(gs) or 'none'})", file=sys.stderr)
-            return 2
-        _, gpu, env = gs[args[0]]
-        w = next((w for w in workers(me) if w["group"] == args[0]), None)
-        env = {**(worker_env(w) if w else {"CUDA_VISIBLE_DEVICES": gpu or ""}), **env}
-        for k, v in env.items():
-            print(f"export {k}=${{{k}:-{v}}}" if k != "CUDA_VISIBLE_DEVICES" else f"export {k}={v}")
     elif cmd == "activate":
         name = me if len(args) < 2 or args[1] == "." else args[1]
         if name not in MACHINES:
@@ -538,12 +513,6 @@ def main(argv):
         if a is None:
             return err(f"{name} has no conda in the machine table", EXIT["gone"])
         print(a)
-    elif cmd == "groups":
-        name = me if not args or args[0] == "." else args[0]
-        if name not in MACHINES:
-            return gone(name)
-        for g, (n, _, _) in groups(name).items():
-            print(f"{g}:{n}")
     return 0
 
 

@@ -1,5 +1,5 @@
 """Small helpers shared by executor adapters: one machine from the table, how many tasks to keep ready per machine,
-how to quote a root path for the shell, and worker kinds in messages and problem ids."""
+how to quote a root path for the shell, which python runs core scripts there, and worker kinds in messages and problem ids."""
 import os
 import shlex
 import sys
@@ -16,6 +16,13 @@ import mtab as M  # noqa: E402
 def conf(name):
     """One machine from the table (mtab.machine, defaults filled in)."""
     return M.machine(name)
+
+
+def py(name):
+    """Python for core scripts on that machine: the machine table's conda one if present, otherwise python3 from its PATH (they
+    use only the standard library)."""
+    c = conf(name).get("conda")
+    return c[0] + "/bin/python3" if c else "python3"
 
 
 def ready(name):

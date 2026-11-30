@@ -122,9 +122,6 @@ TYPES = {  # type name -> (check, how to write it)
     "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
     "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
     "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
-    "groups": (lambda v: isinstance(v, dict) and all(_tup(g, 3) and isinstance(g[0], int) and (g[1] is None or isinstance(g[1], str))
-                                                     and isinstance(g[2], dict) for g in v.values()),
-               "{group: (how many at once, GPU or None, {env vars})}"),
     "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
     "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu", "cpu"} and all(isinstance(o, dict) for o in v.values())
              and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
@@ -237,9 +234,6 @@ def check_machines(r):
             ids = [w["name"] for w in ws]
             if len(set(ids)) != len(ids):
                 r.bad(g, f"{where}: duplicate worker names {ids} (one GPU written twice)")
-            clash = sorted(set(m.get("manual_groups") or {}) & set(ids))
-            if clash:
-                r.bad(g, f"{where}: manual_groups and worker groups have the same names: {clash}")
             if TYPES["int"][0](m.get("ready", 1)) and m.get("ready", 1) < 0:
                 r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
         elif m.get("ready") is not None:
@@ -332,7 +326,7 @@ def check_specs(r, M):
                 continue
             envs = {x: "spec" for x in names}
             envs[n] = ("spec", v)
-            M.MACHINES[fake] = dict(label=fake, hostname=r"\A\Z", ssh="-", scheduler="pueue", root="/check/root",
+            M.MACHINES[fake] = dict(label=fake, hostname=r"\A\Z", ssh="-", scheduler="resident", root="/check/root",
                                     conda=("/check/conda", "base"), envs=envs, workers=[dict(cpus=1)])
             try:
                 EV.build_script(fake, n, store="/check/root/blobs")

@@ -38,7 +38,7 @@ def machine_json(n):
     t = cfg.executors().get(m["scheduler"]) if m["root"] else None
     cmds = {w["id"]: c for w in ws if t and (c := t.worker_cmd(n, w))}
     return dict(name=n, label=m["label"], scheduler=m["scheduler"], roles=list(M.roles(n)), executor=M.is_exec(n),
-                paused=M.paused(n), kinds=list(M.kinds(n)), workers=ws, worker_cmds=cmds, groups=M.groups(n),
+                paused=M.paused(n), kinds=list(M.kinds(n)), workers=ws, worker_cmds=cmds,
                 root=m["root"], root_q=R.q(m["root"]) if m["root"] else None, ready_envs=sorted(M.ready_envs(n)),
                 activate={e: M.activate(n, e) for e in m["envs"] or {}}, task_sh=S.machine_vars(m))
 

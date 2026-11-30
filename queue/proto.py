@@ -353,6 +353,8 @@ EXIT = dict(
     api_bad=2, api_none=4, api_forbidden=3,
     # common.run: timeout, failed to start
     timeout=124,
+    # queue/jobs.py: start found a job of that name running; start could not start it, stop or rm found nothing to act on
+    job_busy=3, job_none=1,
 )
 
 REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, then "<key>: <why>", for each spec it cannot read

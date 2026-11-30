@@ -21,7 +21,6 @@ MACHINE_FIELDS = {
     "agent": ("bool", False, "the hub reaches this machine through its resident agent (taskq site agent install) instead of ssh"),
     "ssh_master": ("bool", False, "ssh only over a persistent connection (ControlMaster); do not connect while it is down"),
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
-    "pueue": ("str", "~/.local/bin/pueue", "pueue location"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
     "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them)"),
     "quick_tunnel": ("bool", False, "transfer files over the store's temporary tunnel (its quick) instead of its fixed address"),
@@ -37,8 +36,8 @@ MACHINE_FIELDS = {
     "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each pass hands them to it); empty = neither"),
     # execution
     "root": ("str?", None, "root (blobs, data, code, queue, state, tmp); executors and the store need it"),
-    "scheduler": ("sched?", None, "executor type: pueue (resident workers), slurm (submit worker jobs) or one from the executors plugin"),
-    "workers": ("workers", (), "pueue executor: this machine's workers, each see WORKER_FIELDS"),
+    "scheduler": ("sched?", None, "executor type: resident (workers that stay up, each a job under the root), slurm (submit worker jobs) or one from the executors plugin"),
+    "workers": ("workers", (), "resident executor: this machine's workers, each see WORKER_FIELDS"),
     "jobs": ("jobs", {}, "slurm executor: {gpu|cpu: sbatch options dict(partition, gres, cpus, mem), plus two that are not sbatch options: slots, how many trainings one job runs at once (default 1), and qos, gpu {QOS: (time limit per job, jobs left for others)}, cpu (QOS, time limit, most jobs); a kind without qos submits no jobs}"),
     "ready": ("int", 1, "executor: how many unclaimed tasks to keep ready there (per worker kind)"),
     "gpu_pad": ("triple?", None, "slurm: (floor, target, high) MiB for the worker job's own GPU pad"),
@@ -47,10 +46,9 @@ MACHINE_FIELDS = {
     "budget": ("pair", (100, 50), "(start cleaning when the disk has less than this many GB free, keep at least this many GB free after a transfer)"),
     "task_vars": ("strmap", {}, "extra env vars for tasks run on this machine"),
     "task_unset": ("strs", (), "env vars to drop from tasks run on this machine"),
-    "manual_groups": ("groups", {}, "manual pueue groups {group: (how many at once, GPU or None, {env vars})}; the core never queues into them"),
 }
 
-# ---------------- one worker of a pueue executor ----------------
+# ---------------- one worker of a resident executor ----------------
 WORKER_FIELDS = {
     "gpu": ("str?", None, "which GPU (CUDA_VISIBLE_DEVICES); None = a CPU-only worker"),
     "cpus": ("int?", None, "most cores to use; None = all"),
@@ -70,7 +68,6 @@ PROJECT_FIELDS = {
     "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards over paths from the project root)"),
     "bundle_check": ("str?", None, "check that the bundle compiles, using this machine's env python"),
     "code_dirs": ("strs", (), "dirs watched for '+changes' after the code version in logs"),
-    "env_script": ("str?", None, "script sourced first by tasks added with taskq pueue-add"),
     "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
     "cron": ("cron", (), "[[time, subcommand(, machine)], ...]: taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo (cloned from the hub repo's git origin when missing)"),
     "state": ("str", "~/.local/state/taskq/", "state dir"),
@@ -79,7 +76,7 @@ PROJECT_FIELDS = {
     "auto": ("auto", {k: True for k in AUTO_SWITCHES}, "[auto] table: which automatic parts are on (each true unless set false): " + ", ".join(AUTO_SWITCHES)),
     "quiet_hours": ("hours?", (22, 8), "[start hour, end hour], hub time: in between only urgent problems are pushed, the rest when they end; [] = push at any hour"),
 }
-PROJECT_PATHS = ("config", "plugins", "experiments", "bundle", "code_dirs", "env_script")  # relative to the dir holding .taskq.toml
+PROJECT_PATHS = ("config", "plugins", "experiments", "bundle", "code_dirs")  # relative to the dir holding .taskq.toml
 
 
 # ---------------- experiment table (each module in .taskq.toml's experiments: EXPERIMENTS, FINAL) ----------------
@@ -163,7 +160,7 @@ def defaults(table, entry):
 
 TABLES = {  # taskq machines fields prints these
     "MACHINE_FIELDS": "machine table (MACHINES in machines.py, one entry per machine)",
-    "WORKER_FIELDS": "pueue executor workers (each workers entry)",
+    "WORKER_FIELDS": "resident executor workers (each workers entry)",
     "PROJECT_FIELDS": "the project file (.taskq.toml at the project root)",
     "EXP_FIELDS": "experiments (EXPERIMENTS in each experiment table)",
     "STEP_FIELDS": "steps (after, group_after, FINAL in the experiment tables)",

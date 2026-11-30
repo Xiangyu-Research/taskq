@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How tasks are sent to executors (choose, Site) and how workers are topped up (pueue_plan; Slurm: topup_plan, cpu_plan, slurm_plan);
+"""How tasks are sent to executors (choose, Site) and how workers are topped up (resident_plan; Slurm: topup_plan, cpu_plan, slurm_plan);
 queue/relay.py calls this each pass. The rules are described in queue/README.md; places come from the experiment table's step
 place (read again every pass), Slurm job limits from each jobs kind's qos in the machine table.
 """
@@ -22,7 +22,6 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
-import pueue as PQ  # noqa: E402
 import remote as R  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
@@ -314,39 +313,42 @@ def slurm_plan(tq, st, conf):
     return subs, why
 
 
-def pueue_plan(name, rs):
-    """Workers a pueue machine should start -> (workers, why none, {problem id: alert}): each machines.py worker when none is alive,
-    it is not drained, and there is a staged unclaimed task of its kind. A previous one that
-    failed is started again after each wait of proto.WORKER_WAITS (the worker carries retry: why); once those restarts are used up
-    it is an alert (pueue task id, state) until taskq retry worker."""
+def resident_plan(name, rs):
+    """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
+    queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
+    proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
+    none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when it is
+    not drained and a staged unclaimed task of its kind is there."""
     if rs.get("jobs") is None:
-        return [], "cannot read pueue", {}
+        return [], "cannot read its workers' jobs", {}
     import events
     L, subs, why, failed, now = M.machine(name)["label"], [], [], {}, time.time()
+    last = {j["name"]: j for j in rs["jobs"]}
     for w in M.workers(name):
-        mine = PQ.tasks_of(w, rs["jobs"])
-        retry = None
-        if mine and mine[-1][2] == "Done" and mine[-1][3] not in ("Success", "Killed"):
-            tid, state = mine[-1][0], mine[-1][3]
+        j, retry = last.get(w["id"]), None
+        if j and j["state"] == "running":
+            why.append(f"{w['id']} is running")
+            continue
+        if switches.drained(name, w["name"]):
+            why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
+            continue
+        if j and j["state"] == "failed":
+            last_run = f"its job {j['id']} exited {j['rc']}"
             done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
             if len(done) >= tries:
                 failed[proto.alert_id("site", name, "worker", w["id"])] = proto.alert(
-                    f"{L} previous {w['id']} (pueue task {tid}) failed ({state}) after {len(done)} automatic restarts; check the pueue log over there,"
+                    f"{L} {w['id']} failed: {last_run} after {len(done)} automatic restarts; read taskq jobs log {j['id']} {name},"
                     f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))
-                why.append(f"previous {w['id']} (pueue task {tid}) failed ({state}), restarts used up")
+                why.append(f"{w['id']} failed ({last_run}), restarts used up")
                 continue
             at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
             if now < at:
                 HS.later(at, f"restart {w['id']}")
-                why.append(f"previous {w['id']} (pueue task {tid}) failed ({state}); started again from {time.strftime('%H:%M', time.localtime(at))}")
+                why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
-            retry = f"pueue task {tid} failed ({state}); restart {len(done) + 1} of {tries}"
-        if any(j[2] != "Done" for j in mine):
-            why.append(f"{w['id']} is running")
-        elif switches.drained(name, w["name"]):
-            why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
-        elif not unclaimed(rs["taskq"], w["kind"]):
-            why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")  # an idle worker exits after 30 minutes; start one when work appears
-        else:
-            subs.append(dict(w, retry=retry) if retry else w)
+            retry = f"{last_run}; restart {len(done) + 1} of {tries}"
+        if not unclaimed(rs["taskq"], w["kind"]):
+            why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
+            continue
+        subs.append(dict(w, retry=retry) if retry else w)
     return subs, "; ".join(why), failed

@@ -1,16 +1,16 @@
 """Executor types: how a machine with `scheduler` set in the table runs workers. TYPES maps each scheduler value to the module
-that implements it: pueue (sites/pueue.py, resident workers) and slurm (sites/slurm.py, worker jobs). The core reaches a type
-only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
+that implements it: resident (sites/resident.py, workers that stay up) and slurm (sites/slurm.py, worker jobs). The core reaches
+a type only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
 
 Every type provides the names in INTERFACE (run: fn(command) -> (exit code, output), run on that machine; m: its table entry):
   RESIDENT                     True when its workers are resident, one per workers entry of the table (slots);
                                only such types may write workers
   check(name, m)               -> [problem]: what this type needs in the entry as written (taskq check)
-  workers(name, m)             -> [dict(name, id, kind, group, gpu, cpus, slots, idle, wait)] (mtab.workers; m with defaults)
-  groups(name, ws)             -> {pueue group: (parallel, gpu, {env})} it runs on that machine, given its workers (mtab.groups)
+  workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots, idle, wait)] (mtab.workers; m with defaults)
   status_args(name)            -> {arg: value} the hub adds to site_ops status's args
-  read_status(A)               -> raw scheduler output or None; runs on the executor inside site_ops status (A: its args)
-  parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None)
+  read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
+  parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
+                               resident type gives jobs: its workers' runs as queue/jobs.py dicts, named by worker id
   plan(name, rs, run)          -> (subs, why none, {problem id: alert}): workers to start this pass, the only place that decides
                                how many (relay.topup); the alerts are for earlier workers that failed
   describe(sub)                -> one sub in words (taskq plan)
@@ -21,6 +21,7 @@ Every type provides the names in INTERFACE (run: fn(command) -> (exit code, outp
   digest_cmd(name)             -> (every seconds, one bash command whose stdout is a stable digest of that machine's scheduler
                                state: no times or progress) the agent's watch runs there in a clean environment (the
                                command sources ~/.bashrc itself when it needs it), or None
+A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w the way a drain does (relay.deploy).
 """
 import importlib
 import os
@@ -32,8 +33,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 
-BUILTIN = {"pueue": "pueue", "slurm": "slurm"}  # type -> module in sites/, imported when first used
-INTERFACE = ("RESIDENT", "check", "workers", "groups", "status_args", "read_status", "parse_status", "plan", "describe", "start",
+BUILTIN = {"resident": "resident", "slurm": "slurm"}  # type -> module in sites/, imported when first used
+INTERFACE = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start",
              "env_launch", "worker_cmd", "digest_cmd")
 TYPES = dict(BUILTIN)
 

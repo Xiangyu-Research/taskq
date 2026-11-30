@@ -276,10 +276,10 @@ def main(argv):
             print(start(d, a.name, " ".join(cmd), cwd=a.cwd, **dict(kv.split("=", 1) for kv in a.set)))
         except Busy as e:
             print(f"jobs.py: {e}", file=sys.stderr)
-            return 3
+            return P.EXIT["job_busy"]
         except RuntimeError as e:
             print(f"jobs.py: {e}", file=sys.stderr)
-            return 1
+            return P.EXIT["job_none"]
     elif a.cmd == "list":
         js = jobs(d)
         if a.json:
@@ -292,13 +292,13 @@ def main(argv):
     elif a.cmd == "stop":
         if not stop(d, a.which, a.signal):
             print(f"jobs.py: nothing running for {a.which}", file=sys.stderr)
-            return 1
+            return P.EXIT["job_none"]
     elif a.cmd == "log":
         sys.stdout.write(tail(d, a.id, a.n))
     elif a.cmd == "rm":
         if not remove(d, a.id):
             print(f"jobs.py: job {a.id} is running or gone", file=sys.stderr)
-            return 1
+            return P.EXIT["job_none"]
     return 0
 
 
