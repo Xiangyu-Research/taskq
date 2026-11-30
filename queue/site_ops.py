@@ -343,14 +343,6 @@ def op_states(A):
     return {t["key"]: t["state"] for t in local_status()["tasks"]}
 
 
-def capped_free(path, cap, top=None):
-    """Bytes free on path's disk; with cap (GB), at most cap minus what top (default path) already uses."""
-    free = shutil.disk_usage(path).free
-    if not cap:
-        return free
-    return min(free, max(0, int(cap * 1e9) - C.du([top or path])[0]))
-
-
 def env_states(R, A):
     ed = sub(R, "envs_ok")
     sfx = proto.ENV_MARK["ok"]
@@ -396,7 +388,7 @@ def outputs_used(data, specs):
 
 
 def op_status(A):
-    """A: sched (the executor type), its status_args, cap, blob_cap, env_root, envs."""
+    """A: sched (the executor type), its status_args, env_root, envs."""
     R = root()
     st = local_status()
     sp = [{k: t["spec"].get(k) for k in proto.COLLECT_FIELDS} for t in st["tasks"] if t.get("spec")]
@@ -406,7 +398,7 @@ def op_status(A):
     except Exception:
         raw = None
     oks, envs_st = env_states(R, A)
-    free = capped_free(R, A.get("cap"))
+    free = shutil.disk_usage(R).free
     out_used = outputs_used(sub(R, "data"), sp)
     cdir = sub(R, "code")
     live = [d for d in (os.listdir(cdir) if os.path.isdir(cdir) else []) if ".tmp" not in d and os.path.isdir(os.path.join(cdir, d))
@@ -416,7 +408,7 @@ def op_status(A):
     bdev = os.stat(B).st_dev if os.path.isdir(B) else dev
     bfree = free
     if bdev != dev:
-        bfree = capped_free(B, A.get("blob_cap"))
+        bfree = shutil.disk_usage(B).free
     return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=dev, envs_ok=oks, envs_st=envs_st, now=int(time.time()),
                 out_used=out_used, blob_dev=bdev, blob_free=bfree,
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))), live=live)
@@ -449,25 +441,20 @@ def pins(R):
 
 
 def op_gc(A):
-    """When free space (free / blob_free, measured if absent) is below soft_gb: first remove views in views and under scan that
+    """When free space (free, measured if absent) is below soft_gb: first remove views in views and under scan that
     are not in keep, then remove blobs least recently used first (not referenced by a view, not pinned, only one link).
     orphans (seconds, the store only, whose blobs are hard links of its data dir): whatever the free space, also remove such
     blobs whose ctime (when their other link went away) is at least this old.
-    → dict(freed, removed_views, removed_blobs, free[, blob_free])."""
+    → dict(freed, removed_views, removed_blobs, free)."""
     R = root()
     soft = int(A["soft_gb"] * 1e9)
     D, B = sub(R, "data"), sub(R, "blobs")
     blobs_ok = os.path.isdir(B) and (C.inside(B, R) or os.path.islink(B) and not C.inside(R, B))
     free0 = A["free"] if A.get("free") is not None else shutil.disk_usage(R).free
-    bfree0 = A.get("blob_free")
     out = dict(freed=0, removed_views=[], removed_blobs=0, free=free0)
-    bf = [0]
 
     def free():
-        return free0 + out["freed"] - (bf[0] if bfree0 is not None else 0)
-
-    def bfree():
-        return free() if bfree0 is None else bfree0 + bf[0]
+        return free0 + out["freed"]
 
     def rmtree(d):
         if os.path.islink(d):
@@ -487,7 +474,7 @@ def op_gc(A):
                 os.remove(p) if os.path.islink(p) else os.rmdir(p)
         os.rmdir(d)
 
-    if free() < soft or bfree() < soft:
+    if free() < soft:
         L = lock(R)
         keep = {os.path.normpath(k) for k in A.get("keep") or []}
         cand = set()
@@ -513,7 +500,7 @@ def op_gc(A):
             out["removed_views"].append(rel)
         L.close()
     orphans = A.get("orphans")
-    if (bfree() < soft or orphans is not None) and blobs_ok:
+    if (free() < soft or orphans is not None) and blobs_ok:
         now = time.time()
         used = set()
         for dp, dns, fns in os.walk(D):
@@ -545,7 +532,7 @@ def op_gc(A):
                     continue
                 cand.append((max(x.st_atime, x.st_mtime), p, x.st_size, f, x.st_ctime))
         for _, p, sz, h, ct in sorted(cand):
-            if bfree() >= soft and (orphans is None or now - ct < orphans):
+            if free() >= soft and (orphans is None or now - ct < orphans):
                 continue
             if not C.inside(p, B) or h in pins(R):
                 continue
@@ -556,18 +543,14 @@ def op_gc(A):
             if os.path.exists(p + proto.BLOB_STAT):
                 os.remove(p + proto.BLOB_STAT)
             out["freed"] += sz
-            bf[0] += sz
             out["removed_blobs"] += 1
     out["free"] = free()
-    if bfree0 is not None:
-        out["blob_free"] = bfree()
     return out
 
 
 # ---------------- env ----------------
 def op_env_mark(A):
-    """Before building an env: mode=reserve checks free space on env_root's disk against need (bytes) (cap: based on what the
-    root already uses); enough → write <env>.building, not enough → .failed. mode=clear removes the .building written this
+    """Before building an env: mode=reserve checks free space on env_root's disk against need (bytes); enough → write <env>.building, not enough → .failed. mode=clear removes the .building written this
     time. sd: marker dir."""
     E, SD, n = os.path.expanduser(A["env_root"]), os.path.expanduser(A["sd"]), A["env"]
     os.makedirs(SD, exist_ok=True)
@@ -582,7 +565,7 @@ def op_env_mark(A):
     p = E
     while not os.path.isdir(p):
         p = os.path.dirname(p)
-    free = capped_free(p, A.get("cap"), root() if A.get("cap") else None)
+    free = shutil.disk_usage(p).free
     now = int(time.time())
     ok = free >= A["need"]
     with open(os.path.join(SD, n + proto.ENV_MARK["building" if ok else "failed"]), "w") as f:

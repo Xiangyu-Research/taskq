@@ -322,13 +322,12 @@ def runner(name):
 
 def mark(name, env, h, mode, need=0, run_op=None):
     """Before a build (with a lock) run site_ops' env_mark on that machine → dict(ok, free, need): check the free space
-    against what is needed (with a cap, and env_root under the root, from the cap minus what is used); enough writes
+    against what is needed; enough writes
     .building, not enough writes .failed; clear removes the .building written this time. run_op replaces
     relay_remote.op (tests)."""
     import relay_remote as RM
     m = M.machine(name)
-    cap = m.get("cap") if m.get("root") and M.env_root(name).startswith(m["root"].rstrip("/") + "/") else None
-    data = dict(env_root=M.env_root(name), sd=state_dir(m), env=env, hash=h, mode=mode, need=int(need), cap=cap)
+    data = dict(env_root=M.env_root(name), sd=state_dir(m), env=env, hash=h, mode=mode, need=int(need))
     try:
         return (run_op or RM.op)(name, "env_mark", data)
     except RuntimeError as e:

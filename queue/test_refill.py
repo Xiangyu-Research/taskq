@@ -80,7 +80,7 @@ ok("duplicates of sites/slurm.py removed from refill", not any(hasattr(R, f) for
 
 # CPU-only tasks (device=cpu): GPU workers are not topped up for them; CPU workers only when such tasks exist
 K_EV = "eval/D101_alpha/x/frag_0"
-ev_spec = dict(key=K_EV, env="base", machines=["site-slurm"], device="cpu")
+ev_spec = dict(key=K_EV, env="base", place=["site-slurm"], device="cpu")
 cpu_q = [tq(K_T14, 0, 1, "done"), dict(tq(K_EV, -100, 2), spec=ev_spec), dict(tq(K_EV + "b", -100, 3), spec=dict(ev_spec, key=K_EV + "b"))]
 cq = snap(queue=cpu_q)["taskq"]["hub"]
 p, why = R.topup_plan(cq, {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 2)})
@@ -128,8 +128,10 @@ def pick(tasks, sites, **kw):
 
 ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places("demo", {}) == ["site-pueue", "site-slurm", "site-slurm2"])
 ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-pueue", "site-slurm"])
-ok("places: PLACE entries are followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-pueue"])
-ok("places: then intersected with the spec's machines", R.places("x", dict(step="infer", machines=["site-pueue"])) == ["site-pueue"])
+ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-pueue"])
+ok("places: then intersected with the spec's place", R.places("x", dict(step="infer", place=["site-pueue"])) == ["site-pueue"])
+ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
+   R.places("x", dict(step="eval")) == R.places("x", dict(step="nosuch")) == ["site-pueue", "site-slurm", "site-slurm2"])
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
 got, res = pick(four, [site("site-pueue", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
 ok("two or three can take it: split by free slots (fill the preferred one first, then the next)",
@@ -150,7 +152,7 @@ got, res = pick([t], [site("site-pueue", dict(gpu=1))])
 ok("every candidate skipped it but a failure skip expires later (retry_at): not nowhere, it waits and says who takes it again when",
    got == {} and res["nowhere"] == [] and res["why"]["s/4"].startswith("every executor it can go to failed it; site-pueue may take it again at"))
 got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
-ok("PLACE allows one only and it skipped: also nowhere, do not go elsewhere", got == {} and res["nowhere"] == ["s/3"])
+ok("its step's place allows one only and it skipped: also nowhere, do not go elsewhere", got == {} and res["nowhere"] == ["s/3"])
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]
 got, res = pick(ts, [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
 ok("half-done: only to the executor with progress, first within its nice", got == {"h/1": "site-slurm", "h/2": "site-pueue"})
@@ -163,7 +165,7 @@ ok("only (taskq move / now --on): sent only to that executor, whatever the prefe
 got, res = pick([ctq("o/2")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
 ok("only, that executor full: waits for it", got == {} and "site-slurm: full" in res["why"]["o/2"])
 got, res = pick([ctq("o/3", step="p1")], [site("site-pueue", dict(gpu=1))], only={"o/3": dict(to="site-pueue", restart=False)})
-ok("only, an executor PLACE does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-pueue, which cannot take it"))
+ok("only, an executor its step's place does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-pueue, which cannot take it"))
 got, _ = pick([ctq("o/4")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/4": ["site-slurm"]},
               only={"o/4": dict(to="site-pueue", restart=True)})
 ok("only with restart: progress elsewhere does not tie it", got == {"o/4": "site-pueue"})
@@ -219,9 +221,8 @@ held = R.holders({"site-pueue": {"h/c": {"ran": True}}, "site-slurm": {"h/b": {"
                   "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}, lambda n: n != "site-slurm2")
 ok("holders: only executors with progress that are usable now", held == {"h/c": ["site-pueue"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
-R.SL.P.SLURM = {"site-slurm": dict(gpu={"long": ("3-00:00:00", 2)}, cpu=("normal", "08:00:00", 1))}
 probe = R.SL.probe("site-slurm")
-ok("job-count probe uses policy.py QOS and recognises the CPU worker by the script submitted",
+ok("job-count probe uses the jobs kinds' qos and recognises the CPU worker by the script submitted",
    "show qos normal " in probe and "cpu_worker[.]sbatch" in probe and "for q in long;" in probe)
 
 

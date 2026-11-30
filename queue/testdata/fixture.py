@@ -1,10 +1,11 @@
-"""Fixed config for core tests: machine table and policy (config/), recipes and plugins (plugins/), experiment table
-(exps/demo/), fake conda and venvs, step scripts (bin/).
+"""Fixed config for core tests: project settings (.taskq.toml), machine table (config/), recipes and plugins (plugins/),
+experiment table (exps/demo/), fake conda and venvs, step scripts (bin/).
 
     sys.path.insert(0, os.path.join(HERE, "testdata")); import fixture; fixture.use()
 
-Call use() before importing modules that read config (machines, policy, recipes, relay_plugins, spec, experiments...): it sets
-TASKQ_CONFIG and TASKQ_PLUGINS here (overriding existing values) and puts noremote/ before the real ssh on PATH (ssh and scp fail
+Call use() before importing modules that read config (cfg, machines, recipes, relay_plugins, spec, experiments...): it sets
+TASKQ_PROJECT, TASKQ_CONFIG and TASKQ_PLUGINS here (overriding existing values), TASKQ_REPO to the repo holding this core (unless
+set) and puts noremote/ before the real ssh on PATH (ssh and scp fail
 at once, so a test that forgets its fake ssh still cannot reach a real machine; a test's own fake ssh earlier on PATH works as
 usual); child processes inherit it. It also turns off the on-disk format stamp check (TASKQ_FORMAT_ANY=1, unless already set:
 a test of the check sets 0). Bash tests source fixture.sh.
@@ -17,6 +18,8 @@ import sys
 import tempfile
 
 FIX = os.path.dirname(os.path.abspath(__file__))
+CORE = os.path.dirname(os.path.dirname(FIX))
+REPO = CORE[:-len("/scripts/taskq")] if CORE.endswith("/scripts/taskq") else CORE
 CONFIG = os.path.join(FIX, "config")
 PLUGINS = os.path.join(FIX, "plugins")
 BIN = os.path.join(FIX, "bin")
@@ -46,6 +49,8 @@ def guard_path(path):
 
 
 def use():
+    os.environ["TASKQ_PROJECT"] = FIX
+    os.environ.setdefault("TASKQ_REPO", REPO)
     os.environ["TASKQ_CONFIG"] = CONFIG
     os.environ["TASKQ_PLUGINS"] = PLUGINS
     os.environ["PATH"] = guard_path(os.environ.get("PATH", ""))
@@ -139,7 +144,7 @@ FINAL = [dict(name="xfin", env="base", out="x/fin", done="ok.txt")]
 
 def exp_tables(more):
     """The test experiment table (exps/demo, linked) plus more tables {dir name: module source} in a temp dir -> the glob that
-    reads them all (absolute, so OUTPUTS["experiments"] can be it)."""
+    reads them all (absolute, so the experiments setting can be it)."""
     d = tmpdir(prefix="exps-")
     for name, src in dict(more, demo=None).items():
         os.makedirs(os.path.join(d, name))
@@ -152,29 +157,36 @@ def exp_tables(more):
     return os.path.join(d, "*", "experiments.py")
 
 
+_TABLES = {}
+
+
 def read_tables(pat):
     """In this process, experiments.py reads the experiment tables matching pat from now on (its cache cleared); pat None -> the
     test table again."""
     import cfg
     import experiments
-    if not hasattr(cfg, "_fixture_outputs"):
-        cfg._fixture_outputs = cfg.outputs
-    real = cfg._fixture_outputs
-    cfg.outputs = real if pat is None else (lambda key: pat if key == "experiments" else real(key))
+    s = cfg.settings()
+    _TABLES.setdefault("experiments", s["experiments"])
+    s["experiments"] = _TABLES["experiments"] if pat is None else pat
     experiments._cache.clear()
 
 
-def config_reading(pat):
-    """A copy of config/ whose policy.py reads the experiment tables matching pat (for commands run as child processes)."""
-    d = os.path.join(tmpdir(prefix="config-"), "config")
-    shutil.copytree(CONFIG, d)
-    p = os.path.join(d, "policy.py")
-    with open(p, encoding="utf-8") as f:
+def project_reading(pat):
+    """A copy of this project dir whose .taskq.toml reads the experiment tables matching pat (for commands run as child processes:
+    set TASKQ_PROJECT to it)."""
+    import json
+    d = os.path.join(tmpdir(prefix="project-"), "testdata")
+    os.makedirs(d)
+    with open(os.path.join(FIX, ".taskq.toml"), encoding="utf-8") as f:
         text = f.read()
-    old = 'experiments=QR + "/testdata/exps/*/experiments.py",'
-    assert old in text, "config/policy.py no longer names the test experiment table this way"
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(text.replace(old, f"experiments={pat!r},"))
+    old = 'experiments = "exps/*/experiments.py"\n'
+    assert old in text, ".taskq.toml no longer names the test experiment table this way"
+    text = text.replace(old, f"experiments = {json.dumps(pat)}\n")
+    with open(os.path.join(d, ".taskq.toml"), "w", encoding="utf-8") as f:
+        f.write(text)
+    for n in os.listdir(FIX):
+        if n != ".taskq.toml":
+            os.symlink(os.path.join(FIX, n), os.path.join(d, n))
     return d
 
 

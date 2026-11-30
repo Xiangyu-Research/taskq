@@ -80,9 +80,9 @@ export CUDA_VISIBLE_DEVICES=0
 export SLURM_JOB_ID=999001
 export TASKQ_GPU_PAD_SWITCH=$T/switch
 export TASKQ_GPU_PAD_BASE=$T/padsig
-export TASKQ_GPU_PAD_FLOOR_MIB=5000
-export TASKQ_GPU_PAD_TARGET_MIB=8000
-export TASKQ_GPU_PAD_HIGH_MIB=9000
+mkdir -p "$T/conf"
+printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(5000, 8000, 9000))}\n' > "$T/conf/machines.py"
+export TASKQ_CONFIG=$T/conf
 export TASKQ_GPU_PAD_MIN_FREE_MIB=2000
 export TASKQ_GPU_PAD_MIN_TOTAL_MIB=2000
 export TASKQ_GPU_PAD_MIN_TRAIN_MIB=1000

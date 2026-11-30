@@ -1,7 +1,7 @@
 """The Slurm executor type (machines with scheduler="slurm"; interface in executors.py): read job counts per QOS, share slots,
 submit worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them; it submits
 the core's queue/worker.sbatch (GPU) and cpu_worker.sbatch (CPU), with partition, cards, cpus, memory (the table's jobs),
-QOS, time limit (policy.py SLURM), logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; worker_start.sh is found
+QOS and time limit (each jobs kind's qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; worker_start.sh is found
 through code/current when the job starts, so it uses that bundle. run: fn(command) → (exit code, output)."""
 import os
 import secrets
@@ -13,7 +13,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cfg  # noqa: E402
 cfg.use_config()
-import policy as P  # noqa: E402
 import proto  # noqa: E402
 import mtab as M  # noqa: E402
 import remote as R  # noqa: E402
@@ -50,8 +49,26 @@ def jobname(style=None):
     return STYLES[style or "pair"]()
 
 
+def qos_of(name):
+    """{kind: qos} of the machine's jobs kinds that have one (gpu {QOS: (time limit, jobs kept for others)}, cpu (QOS, time
+    limit, most jobs))."""
+    return {k: o["qos"] for k, o in (M.machine(name)["jobs"] or {}).items() if (o or {}).get("qos")}
+
+
+def _qos_bad(kind, q):
+    if kind == "gpu":
+        ok = isinstance(q, dict) and q and all(isinstance(k, str) and (isinstance(v, str) or (isinstance(v, (tuple, list)) and len(v) == 2
+                                                                        and isinstance(v[0], str) and isinstance(v[1], int))) for k, v in q.items())
+        return None if ok else "gpu qos must be {QOS: time limit or (time limit, jobs kept for others)}"
+    ok = isinstance(q, (tuple, list)) and len(q) == 3 and isinstance(q[0], str) and isinstance(q[1], str) and isinstance(q[2], int)
+    return None if ok else "cpu qos must be (QOS, time limit, most jobs)"
+
+
 def check(name, m):
     out = [] if m.get("jobs") else ["a slurm executor needs jobs"]
+    for k, o in (m.get("jobs") or {}).items():
+        if (o or {}).get("qos") is not None and _qos_bad(k, o["qos"]):
+            out.append(f"jobs {k}: {_qos_bad(k, o['qos'])}")
     if m.get("workers"):
         out.append("a slurm executor does not write workers (it submits jobs from jobs)")
     if m.get("job_names") is not None and m["job_names"] not in STYLES:
@@ -93,9 +110,9 @@ def probe(name):
     """One line per GPU QOS "QOS|name|submit limit|our queued and running jobs|of which still queued (not started)";
     when submitting CPU workers also "CPU|our CPU worker jobs" and "ALL|that QOS's submit limit|all our jobs" (some
     clusters put every partition on the same QOS, so every job takes a slot there); any command failing fails the whole
-    probe (not counted as 0). QOS come from policy.py's SLURM; CPU workers are told apart by the submitted script
+    probe (not counted as 0). QOS come from each jobs kind's qos; CPU workers are told apart by the submitted script
     (FILES["cpu"])."""
-    conf = P.SLURM[name]
+    conf = qos_of(name)
     out = "set -e; for q in " + " ".join(conf["gpu"]) + "; do lim=$(sacctmgr -nP show qos $q format=maxsubmitpu); " \
         "ids=$(squeue -u $USER -h -r -q $q -o %i); pd=$(squeue -u $USER -h -r -q $q -t PD -o %i); " \
         "echo \"QOS|$q|$lim|$(printf '%s' \"$ids\" | grep -c . || true)|$(printf '%s' \"$pd\" | grep -c . || true)\"; done"
@@ -150,11 +167,11 @@ def distribute(qos, counts, room, kind):
 
 
 def plan(name, rs, run):
-    """Kinds this machine can run from policy.py SLURM, submitted by refill.slurm_plan → subs [(QOS, time limit, count, kind)]."""
+    """Jobs kinds with a qos, submitted by refill.slurm_plan → subs [(QOS, time limit, count, kind)]."""
     import refill
-    conf_ = {k: v for k, v in (P.SLURM.get(name) or {}).items() if k in M.kinds(name)}
+    conf_ = qos_of(name)
     if not conf_:
-        return [], "not in policy.py SLURM", {}
+        return [], "no jobs kind has a qos in the machine table", {}
     st = status(name, run)
     if st is None:
         return [], "cannot read job counts", {}
@@ -192,7 +209,8 @@ def submit_cmd(name, qos, time_, kind):
     the other side to expand (assigned to R first)."""
     m = M.machine(name)
     job = dict(m["jobs"][kind] or {})
-    job.pop("slots", None)  # the worker reads it from the machine table when the job starts; not an sbatch option
+    job.pop("slots", None)
+    job.pop("qos", None)
     opts = " ".join(f"--{'cpus-per-task' if k == 'cpus' else k}={shlex.quote(str(v))}" for k, v in job.items() if v is not None)
     cur = f'"$R"/{proto.ROOT["current"]}'
     logs = f'"$R"/{proto.ROOT["data"]}/{proto.WORKER_LOGS}'

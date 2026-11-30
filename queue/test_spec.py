@@ -65,16 +65,16 @@ ok("closed recipe: a task cannot set cmd, inputs_cmd, vars, resume, out, done, i
    all(raises(lambda f=f, v=v: S.resolve("closed", dict(CL, **{f: v}))) for f, v in
        (("cmd", "echo pwned"), ("inputs_cmd", "echo x"), ("vars", {"BASH_ENV": "/tmp/x"}), ("resume", ["*"]), ("out", "x/y"),
         ("done", ["x"]), ("inputs", ["raw"]), ("env", "alt"))))
-_cl = S.resolve("closed", dict(CL, key="closed/b/0", machines=["site-pueue"], res={"cpus": 2}, device="cpu", out_gb="3", owner="bob"))
-ok("closed recipe: a task may set key, machines, res, device, out_gb, owner (schema.TASK_SETS)",
-   (_cl["key"], _cl["machines"], _cl["res"], _cl["device"], _cl["out_gb"], _cl["owner"])
+_cl = S.resolve("closed", dict(CL, key="closed/b/0", place=["site-pueue"], res={"cpus": 2}, device="cpu", out_gb="3", owner="bob"))
+ok("closed recipe: a task may set key, place, res, device, out_gb, owner (schema.TASK_SETS)",
+   (_cl["key"], _cl["place"], _cl["res"], _cl["device"], _cl["out_gb"], _cl["owner"])
    == ("closed/b/0", ["site-pueue"], {"cpus": 2}, "cpu", "3", "bob") and _cl["cmd"].startswith("bash bin/count.sh 100 "))
 try:
     S.resolve("closed", dict(CL, cmd="echo pwned"))
     _why = ""
 except S.SpecError as e:
     _why = str(e)
-ok("closed recipe: the refusal names the field and what the task may set", "cmd" in _why and "override" in _why and "machines" in _why)
+ok("closed recipe: the refusal names the field and what the task may set", "cmd" in _why and "override" in _why and "place" in _why)
 RCP.RECIPES["closed"]["override"] = ["vars", "resume"]
 _cv = S.resolve("closed", dict(CL, vars={"X": "1"}, resume=["last.ckpt"]))
 ok("override: the fields a recipe lists may be set by its tasks (vars, resume)", _cv["vars"] == {"X": "1"} and _cv["resume"] == ["last.ckpt"]
@@ -107,7 +107,7 @@ ok("spec: inputs (string becomes a list), res converted to numbers, resume becom
 g0 = S.resolve("command", G)
 ok("spec: command defaults to inputs in inputs (relay=path), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["relay"] == "path" and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
-   and g0["machines"] is None and g0["inputs"] == [])
+   and g0["place"] is None and g0["inputs"] == [])
 ok("res.gpus > 1 -> error (a worker gives one GPU)", raises(lambda: S.resolve("command", dict(G, res={"gpus": 2}))))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
    and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]

@@ -864,7 +864,7 @@ def seg_logs(root):
 
 
 # ---------------- looking up tasks ----------------
-SENT_DROP = ("machines", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
+SENT_DROP = ("place", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
 
 
 def sendable(s):

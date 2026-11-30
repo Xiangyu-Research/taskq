@@ -25,7 +25,6 @@ from proto import alert, alert_id, is_smoke  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import mtab as M  # noqa: E402
 import machine_name  # noqa: E402
-import policy as P  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
@@ -39,7 +38,7 @@ TAG = "{smoke}"
 
 
 def on():
-    return bool(P.AUTO.get("smoke"))
+    return cfg.auto("smoke")
 
 
 class DefError(Exception):
@@ -311,7 +310,7 @@ class Gate:
             params.update(subst(d["params"], sid))
             if d["vars"]:
                 params["vars"] = subst(d["vars"], sid)
-            params.update(machines=[self.site], key=key)
+            params.update(place=[self.site], key=key)
             out.append(dict(op="smoke_add", key=key, recipe=m["recipe"], params=params, mark=m, envs=S.envs_of(sp),
                             bundle=self.bundle, sid=sid))
         return out

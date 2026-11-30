@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Find the user's project: the project root holds .taskq.toml, stating the config and plugin dirs (relative to the project root):
+"""Find the user's project: the project root holds .taskq.toml, the project's settings (fields: schema.PROJECT_FIELDS, taskq
+machines fields PROJECT_FIELDS; dirs relative to the project root), e.g.
 
     config = "config"
     plugins = ["plugins"]
+    experiments = "exps/*/experiments.py"
+
+    [auto]
+    advance = false
 
 Lookup order: an explicit dir (--project; taskq passes it to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the
 current dir. Standard library only, no core modules imported.
 
-    python3 project.py sh [--project dir]   export statements for bash (TASKQ_REPO, TASKQ_CONFIG, TASKQ_PLUGINS; ones already set
+    python3 project.py sh [--project dir]   export statements for bash (TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS; ones already set
                                             are not printed); no project found prints nothing and exits 1
 """
+import json
 import os
 import re
 import shlex
@@ -34,31 +40,115 @@ def find(explicit=None, start=None):
         d = up
 
 
-_STR = r'"((?:[^"\\]|\\.)*)"'
-_LINE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(.*?)\s*(?:#[^"]*)?$')
+_ESC = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+_BASIC = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+_KEY = re.compile(r"([A-Za-z0-9_-]+)[ \t]*=[ \t]*")
+_HEAD = re.compile(r"\[[ \t]*([A-Za-z0-9_-]+)[ \t]*\]")
+_ATOM = re.compile(r"(true|false|[+-]?\d[\d_]*)(?=[ \t\r\n,\]#]|$)")
 
 
 def _unq(s):
-    return s.encode("utf-8").decode("unicode_escape") if "\\" in s else s
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)",
+                  lambda m: chr(int(m.group(1)[1:], 16)) if len(m.group(1)) > 1 else _ESC.get(m.group(1), m.group(0)), s)
 
 
 def parse(text):
-    """A small parser for when tomllib is absent (Python < 3.11): only key = "string" and key = ["a", "b"] (on one line); comments
-    and blank lines are skipped."""
-    out = {}
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = _LINE.fullmatch(line)
-        v = m and m.group(2)
-        if v and re.fullmatch(_STR, v):
-            out[m.group(1)] = _unq(re.fullmatch(_STR, v).group(1))
-        elif v and re.fullmatch(r"\[\s*(?:%s\s*(?:,\s*%s\s*)*,?\s*)?\]" % (_STR, _STR), v):
-            out[m.group(1)] = [_unq(x) for x in re.findall(_STR, v)]
+    """The part of TOML a .taskq.toml uses, for when tomllib is absent (Python < 3.11): key = value with strings ("..." or
+    '...'), true / false, integers and arrays of them (nested, over several lines), [table] headers, comments. Anything else is
+    an error naming the line."""
+    out, n = {}, len(text)
+    tab = out
+
+    def err(p, what):
+        raise ValueError(f"{NAME} line {text.count(chr(10), 0, p) + 1}: {what}")
+
+    def skip(p, lines=True):
+        while p < n:
+            if text[p] in " \t\r" or (lines and text[p] == "\n"):
+                p += 1
+            elif text[p] == "#":
+                while p < n and text[p] != "\n":
+                    p += 1
+            else:
+                break
+        return p
+
+    def value(p):
+        c = text[p] if p < n else ""
+        if c == '"':
+            m = _BASIC.match(text, p)
+            if not m:
+                err(p, "unterminated string")
+            return _unq(m.group(1)), m.end()
+        if c == "'":
+            e = text.find("'", p + 1)
+            if e < 0 or "\n" in text[p:e]:
+                err(p, "unterminated string")
+            return text[p + 1:e], e + 1
+        if c == "[":
+            arr, p = [], skip(p + 1)
+            while p < n and text[p] != "]":
+                v, p = value(p)
+                arr.append(v)
+                p = skip(p)
+                if p < n and text[p] == ",":
+                    p = skip(p + 1)
+                elif p < n and text[p] != "]":
+                    err(p, "expected , or ] in an array")
+            if p >= n:
+                err(p, "unterminated array")
+            return arr, p + 1
+        m = _ATOM.match(text, p)
+        if not m:
+            err(p, f"cannot parse the value {text[p:text.find(chr(10), p) if chr(10) in text[p:] else n]!r}")
+        v = m.group(1)
+        return (v == "true") if v in ("true", "false") else int(v.replace("_", "")), m.end()
+
+    p = 0
+    while True:
+        p = skip(p)
+        if p >= n:
+            return out
+        m = _HEAD.match(text, p)
+        if m:
+            if m.group(1) in out:
+                err(p, f"{m.group(1)} defined twice")
+            tab = out[m.group(1)] = {}
         else:
-            raise ValueError(f"{NAME} line {n}: cannot parse: {raw}")
-    return out
+            m = _KEY.match(text, p)
+            if not m:
+                err(p, f"cannot parse: {text[p:].splitlines()[0]}")
+            if m.group(1) in tab:
+                err(p, f"{m.group(1)} set twice")
+            tab[m.group(1)], end = value(m.end())
+        p = skip(m.end() if m.re is _HEAD else end, lines=False)
+        if p < n and text[p] != "\n":
+            err(p, "expected the end of the line")
+
+
+def dump(d):
+    """{key: str, bool, int, list of them, or a table {key: ...}} -> TOML text (tables last)."""
+    def val(v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, str):
+            return json.dumps(v, ensure_ascii=False)
+        if isinstance(v, (list, tuple)):
+            return "[" + ", ".join(val(x) for x in v) + "]"
+        raise TypeError(f"{NAME} cannot hold {v!r}")
+    top = "".join(f"{k} = {val(v)}\n" for k, v in d.items() if not isinstance(v, dict))
+    return top + "".join(f"\n[{k}]\n" + "".join(f"{a} = {val(b)}\n" for a, b in v.items()) for k, v in d.items() if isinstance(v, dict))
+
+
+def loads(text):
+    """.taskq.toml text -> dict (tomllib when present, else parse)."""
+    try:
+        import tomllib
+    except ImportError:
+        return parse(text)
+    return tomllib.loads(text)
 
 
 def load(root):
@@ -67,12 +157,7 @@ def load(root):
     if not os.path.isfile(p):
         return {}
     with open(p, "rb") as f:
-        data = f.read()
-    try:
-        import tomllib
-    except ImportError:
-        return parse(data.decode("utf-8"))
-    return tomllib.loads(data.decode("utf-8"))
+        return loads(f.read().decode("utf-8"))
 
 
 def _plugins(v):
@@ -80,9 +165,10 @@ def _plugins(v):
 
 
 def env_of(root):
-    """The project's env vars {name: value}: always TASKQ_REPO; TASKQ_CONFIG and TASKQ_PLUGINS only when .taskq.toml states them."""
+    """The project's env vars {name: value}: always TASKQ_REPO and TASKQ_PROJECT; TASKQ_CONFIG and TASKQ_PLUGINS only when
+    .taskq.toml states them."""
     conf = load(root)
-    out = {"TASKQ_REPO": root}
+    out = {"TASKQ_REPO": root, "TASKQ_PROJECT": root}
     if "config" in conf:
         out["TASKQ_CONFIG"] = os.path.join(root, conf["config"])
     if "plugins" in conf:
@@ -137,7 +223,7 @@ def main(argv):
             print(f"export {k}={shlex.quote(v)}")
         return 0
     if not argv or argv[0] != "sh" or len(argv) not in (1, 3) or (len(argv) == 3 and argv[1] != "--project"):
-        print(__doc__.split("\n\n")[3], file=sys.stderr)
+        print(__doc__.split("\n\n")[-1].rstrip(), file=sys.stderr)
         return 2
     root = find(argv[2] if len(argv) == 3 else None)
     if not root:

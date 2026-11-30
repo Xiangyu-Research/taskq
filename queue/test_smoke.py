@@ -91,8 +91,8 @@ def setup():
     open(taskq.tasks_path(), "w").close()
     relay.relayable = lambda i: True
     relay.refill.data_sizes = lambda paths, probe: {p: 1.0 for p in paths}
-    relay.P.READY[NAME] = 2
-    relay.P.AUTO["smoke"] = True
+    M.MACHINES[NAME]["ready"] = 2
+    cfg.settings()["auto"]["smoke"] = True
     SG.SMOKE["toy"] = DEF
 
 
@@ -105,7 +105,7 @@ def test_enqueue_pass():
     sid = SG.sid_of(a["key"])
     assert a["key"].startswith(f"_smoke/{NAME}/") and sid.startswith(f"{NAME}-") and a["params"]["variant"] == "V_save", a
     assert a["params"]["model"] == f"smoke/{sid}" and a["params"]["vars"]["DEMO_RESULTS"] == f"{{data}}/smoke/{sid}/results", a
-    assert a["params"]["machines"] == [NAME], a
+    assert a["params"]["place"] == [NAME], a
     ok("no record -> queue one smoke task (by parameters from the real task, {smoke} replaced by this run's name, only for this executor); the real task is not claimed this time")
     msgs = run(more)
     K = a["key"]
@@ -260,7 +260,7 @@ def test_canary():
         if proto.is_smoke(t["key"]):
             central("rm", t["key"])
     SG.SMOKE.pop("toy")
-    relay.P.READY[NAME] = 20
+    M.MACHINES[NAME]["ready"] = 20
     try:
         T1, T2 = add("D5", "0", variant="V_can"), add("D5", "1", variant="V_can")
         more, *_ = fill()
@@ -283,7 +283,7 @@ def test_canary():
         ok("after one canary task finished, no more limit")
     finally:
         SG.SMOKE["toy"] = DEF
-        relay.P.READY[NAME] = 2
+        M.MACHINES[NAME]["ready"] = 2
 
 
 def test_hidden():
@@ -321,8 +321,8 @@ def test_hidden():
 
 
 def test_off():
-    relay.P.AUTO["smoke"] = False
-    relay.P.READY[NAME] = 50
+    cfg.settings()["auto"]["smoke"] = False
+    M.MACHINES[NAME]["ready"] = 50
     try:
         T = add("D8", "0", variant="V_off")
         more, why, stuck, notes = fill()
@@ -336,8 +336,8 @@ def test_off():
             relay.events.lines = lines0
         assert got == [("relay", notes, NAME)], got
     finally:
-        relay.P.AUTO["smoke"] = True
-        relay.P.READY[NAME] = 2
+        cfg.settings()["auto"]["smoke"] = True
+        M.MACHINES[NAME]["ready"] = 2
     ok("switch off: send as usual, only log the smoke tasks it would queue and the tasks it would hold back to the event log")
 
 

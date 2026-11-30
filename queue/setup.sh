@@ -13,7 +13,7 @@
 # the hub). Lines earlier versions wrote are removed.
 #   every pueue machine: @reboot on_boot.sh (start pueued, put tasks interrupted by the reboot back; add --gpu-log with gpu_log),
 #                        run from the bundle, a repo clone or an installed taskq (taskq boot)
-#   OUTPUTS["cron"] entries for this machine (cfg.py cron): clone OUTPUTS["origin"] into this machine's repo, each entry calls OUTPUTS["entry"] there
+#   the cron setting's entries for this machine (cfg.py cron): clone the hub repo's git origin into this machine's repo, each entry calls the entry setting there
 set -euo pipefail
 CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)  # this scheduler code's root (cfg.py finds the project itself)
 M="python3 $CORE/sites/mtab.py"
@@ -41,7 +41,7 @@ if [[ -n ${1:-} ]]; then
             [[ $out == unchanged ]] || echo "$out"
         fi
         [[ $how == agent* ]] && to=(--machine "${how#agent }") || to=("${how#ssh }")
-        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GROUPS='$($M groups "$1" | tr '\n' ' ')' SETUP_GPU_LOG='$($M get "$1" gpu_log)' bash $core/queue/setup.sh"
+        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GROUPS='$($M groups "$1" | tr '\n' ' ')' SETUP_GPU_LOG='$($M get "$1" gpu_log)' SETUP_ORIGIN='$(git -C "$($C repo)" remote get-url origin 2> /dev/null || true)' bash $core/queue/setup.sh"
     fi
 fi
 me=$($M whoami) || { echo "this machine ($(hostname -s)) is not in the machine table (machines.py)" >&2; exit 1; }
@@ -78,7 +78,9 @@ mkdir -p "$(dirname "$BL")"
 clock+=("@reboot"$'\t'"$OB >> $BL 2>&1")
 entry=$($C get entry) mine=$($C cron "$me")
 if [[ -n $entry && -n $mine ]]; then  # run from this machine's repo, a clone only scripts change, so only committed code runs
-    [[ -d $H/.git ]] || git clone -q --recurse-submodules "$($C get origin)" "$H"
+    origin=${SETUP_ORIGIN-$(git -C "$($C repo)" remote get-url origin 2> /dev/null || true)}
+    [[ -d $H/.git || -n $origin ]] || { echo "$me: $H is not cloned and the hub repo has no git origin to clone it from" >&2; exit 1; }
+    [[ -d $H/.git ]] || git clone -q --recurse-submodules "$origin" "$H"
     while IFS=$'\t' read -r when sub; do
         [[ -n $when ]] && clock+=("$when"$'\t'"bash $H/$entry $sub")
     done <<< "$mine"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for relay_bundle.py: taking files, secrets, bundle contents unchanged (nothing generated or rewritten), bundle name,
 a full run of taskq.py and site_ops.py from the bundle, and the bundled worker running a few test_worker*.sh cases.
-Bundles are built from the worktree (commit=None) into a temp root; config is the test one (testdata/; OUTPUTS["bundle"] is the
+Bundles are built from the worktree (commit=None) into a temp root; config is the test one (testdata/; its bundle setting is the
 dir holding the scheduler code). Commands in the bundle do not get the local TASKQ_CONFIG or TASKQ_PLUGINS: config and plugins
 come from the bundle's .taskq.toml, TASKQ_MACHINE says which machine it is and TASKQ_ROOT gives the root.
     python3 queue/test_relay_bundle.py
@@ -62,7 +62,7 @@ def test_source_files_from_commit():
     (_, mode, oid, _, repo, _), = B._entries("HEAD", ["queue/testdata/bin/step.sh"], CORE)  # core files come from the core repo
     head = subprocess.run(["git", "-C", repo, "cat-file", "blob", oid], capture_output=True).stdout
     assert head and files[STEP] == (head, mode == "100755")
-    ok("take files from a commit: code (including .R) and small data files under OUTPUTS[\"bundle\"], content and executable bit match the commit (.sh is made executable in the bundle), and no papers/ etc")
+    ok("take files from a commit: code (including .R) and small data files under the bundle setting, content and executable bit match the commit (.sh is made executable in the bundle), and no papers/ etc")
 
 
 def test_source_files_submodule(T):
@@ -122,7 +122,7 @@ def test_source_files_submodule(T):
         B.REPO, B.CORE, B.TOPS, B.RUNTIME, B.RUNTIME_B = saved
     files, wd, y, ver = got["nested"]
     assert sorted(files) == ["cfg/m.py", "scripts/queue/worker_start.sh", f"{BC}/big.json", f"{BC}/q/a.sh", f"{BC}/q/b.py",
-                             f"{BC}/q/hub_only.py", "x/lib/l.py", "x/y.py"], sorted(files)  # OUTPUTS["bundle"] covers the core: the whole core
+                             f"{BC}/q/hub_only.py", "x/lib/l.py", "x/y.py"], sorted(files)  # the bundle setting covers the core: the whole core
     assert files[f"{BC}/q/b.py"] == (b"B = 2\n", False) and files[f"{BC}/q/a.sh"] == (b"echo a\n", True), files
     assert wd[f"{BC}/q/a.sh"] == (b"echo wd\n", True) and sorted(wd) == sorted(files), wd
     assert y == "Y = 3\n" and re.fullmatch(r"[0-9a-f]{7,}", ver)
@@ -134,20 +134,30 @@ def test_source_files_submodule(T):
        f"{BC}/; commit=None reads both worktrees; with the core outside the repo only RUNTIME is taken")
 
 
-def test_rules_from_commit():
-    """Bundle dirs and skips come from policy.py at the commit being bundled, not from the policy this process loaded (a hub
-    that loaded an older policy.py builds the bundle the commit describes); commit None uses the loaded ones."""
-    f = f"{BQ}/testdata/exps/demo/experiments.py"
-    saved = B.TOPS, B.SKIP
-    B.TOPS, B.SKIP = ("no_such_dir",), (f,)
+def test_rules_from_commit(T):
+    """Bundle dirs and skips come from the repo's own .taskq.toml at the commit being bundled, not from the settings this process
+    loaded (a hub that loaded an older one builds the bundle the commit describes); commit None, or a project file outside the
+    repo root (TASKQ_PROJECT, as in these tests), uses the loaded ones."""
+    assert not B.own_project() and B.rules("HEAD") == (B.TOPS, B.SKIP)
+    d = os.path.join(T, "rules")
+    os.makedirs(d)
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    pf = os.path.join(d, B.PROJECT_FILE)
+    with open(pf, "w") as f:
+        f.write('bundle = ["a"]\nbundle_skip = ["a/s.py"]\n')
+    for a in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "c")):
+        subprocess.run(["git", *a], cwd=d, env=env, check=True, capture_output=True)
+    with open(pf, "w") as f:
+        f.write('bundle = ["b"]\n')
+    saved, proj = B.REPO, os.environ["TASKQ_PROJECT"]
+    B.REPO, os.environ["TASKQ_PROJECT"] = d, d
     try:
-        at_commit, wd = B.source_files("HEAD"), B.source_files(None)
-        tops, skip = B.rules("HEAD")
+        own, at_commit, wd = B.own_project(), B.rules("HEAD"), B.rules(None)
     finally:
-        B.TOPS, B.SKIP = saved
-    assert f in at_commit and f not in wd, (f in at_commit, f in wd)
-    assert tops == B.TOPS and skip == B.SKIP, (tops, skip)
-    ok("bundle dirs and bundle_skip are read from policy.py at the bundled commit; commit None uses the loaded policy")
+        B.REPO, os.environ["TASKQ_PROJECT"] = saved, proj
+    assert own and at_commit == (("a",), ("a/s.py",)) and wd == (B.TOPS, B.SKIP), (own, at_commit, wd)
+    ok("bundle dirs and bundle_skip are read from the repo's own .taskq.toml at the bundled commit; commit None or a project file "
+       "elsewhere uses the loaded settings")
 
 
 def test_secrets():
@@ -230,15 +240,18 @@ def test_bundle(T):
     for f, (raw, exe) in src.items():
         assert open(os.path.join(path, f), "rb").read() == raw, f"{f} differs from the worktree"
         assert os.access(os.path.join(path, f), os.X_OK) == (exe or f.endswith(".sh")), f
-    for f in ("machines.py", "policy.py"):
+    for f in ("machines.py",):
         assert open(os.path.join(path, B.conf_path(f)), "rb").read() == open(os.path.join(cfg.config_dir(), f), "rb").read(), f
     sha = subprocess.run(["git", "-C", CORE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert open(os.path.join(path, B.VERSION)).read() == sha + "\n"
     plug = os.path.relpath(os.path.realpath(fixture.PLUGINS), os.path.realpath(REPO))
     toml = open(os.path.join(path, B.PROJECT_FILE)).read()
-    assert toml == f'config = "{B.conf_rel()}"\nplugins = ["{plug}"]\n', toml
-    ok("bundle contents: worktree code and the config dir (machines.py, policy.py) as is, nothing generated or rewritten, "
-       "no symlinks or old entry points; all of RUNTIME is there (including site_ops.py); VERSION is the core commit; .taskq.toml records the config dir and plugin locations in the bundle")
+    conf = cfg._project().loads(toml)
+    assert conf["config"] == B.conf_rel() and conf["plugins"] == [plug] and conf["name"] == "Demo" \
+        and conf["experiments"] == cfg.setting("experiments") and "state" not in conf, toml
+    ok("bundle contents: worktree code and the config dir (machines.py) as is, nothing else generated or rewritten, "
+       "no symlinks or old entry points; all of RUNTIME is there (including site_ops.py); VERSION is the core commit; .taskq.toml records "
+       "the config dir, plugin locations and the settings that are not their default (paths relative to the bundle root)")
     return bid, path
 
 
@@ -319,7 +332,7 @@ def test_in_bundle(T, bid, path):
 
 
 def test_scope_and_id(T):
-    """The bundle has only the scheduler files executors need (RUNTIME) plus OUTPUTS["bundle"] minus bundle_skip; the name depends
+    """The bundle has only the scheduler files executors need (RUNTIME) plus the bundle setting minus bundle_skip; the name depends
     only on content. Here bundle is replaced with testdata (as the project) and bundle_skip with */bin/*, */test_* and
     run_task.sh from RUNTIME."""
     saved = B.TOPS, B.SKIP
@@ -378,6 +391,7 @@ def test_worker_in_bundle(T):
     _, path = B.build(None, out=os.path.join(R, "code"))
     fake = os.path.join(path, os.path.dirname(B.conf_rel()))  # FAKE from the bundle machine table (testdata/)
     shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(fake, "venv"))  # fake venv (bin/activate is not code, so not in the bundle)
+    shutil.copy(os.path.join(fixture.FIX, B.PROJECT_FILE), os.path.join(path, BQ, "testdata"))  # TASKQ_PROJECT of fixture.sh there (.toml is not code)
     fx ='source "$HERE/testdata/fixture.sh"'
     bare = 'PATH=$(python3 "$HERE/testdata/fixture.py" path "$PATH") || exit 1; export PATH'  # no TASKQ_CONFIG or TASKQ_PLUGINS
     procs = {}
@@ -421,7 +435,7 @@ def main():
     T = fixture.tmpdir(prefix="test_relay_bundle.")
     try:
         test_source_files_from_commit()
-        test_rules_from_commit()
+        test_rules_from_commit(T)
         test_secrets()
         test_source_files_submodule(T)
         bid, path = test_bundle(T)

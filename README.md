@@ -8,12 +8,12 @@ disk is only a staging area. Downstream steps (inference, evaluation, summaries,
 On the hub, the agent's clock runs a health check every 30 minutes (`taskq tick`): check every machine, push problems, queue downstream steps,
 send tasks to executors, top up workers, and fetch results. One round runs at a time: a round started while another is still
 running (a manual `taskq tick`, a slow round) skips itself, a round slower than 25 minutes is reported, and one still running after
-2 hours makes the skipped rounds push an alert; a broken config or a crashing round is pushed too, and with `OUTPUTS["heartbeat"]`
-set, every finished round fetches that URL so an outside service notices when rounds stop. The scheduler knows no specific model or training code: how a kind of task runs,
+2 hours makes the skipped rounds push an alert; a broken config or a crashing round is pushed too, and with `TASKQ_HEARTBEAT`
+set on the hub, every finished round fetches that URL so an outside service notices when rounds stop. The scheduler knows no specific model or training code: how a kind of task runs,
 which env and data it needs, and how it counts as done all live in the project's recipes (plugins) and experiment table; how many
 tasks share a GPU and when to yield memory follows live state (GPU utilisation, memory, failure records).
 
-A project uses it through only three things: a config dir (`machines.py`, `policy.py`), a plugins dir, and the command line.
+A project uses it through only four things: a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins dir, and the command line.
 Mechanisms, config fields and how to write plugins are in [`queue/README.md`](queue/README.md).
 
 ## Install
@@ -40,11 +40,17 @@ writes there comes from the current core and project, and a new machine can be s
 
 ## Project (`.taskq.toml`)
 
-Put a `.taskq.toml` in the project root naming the config and plugins dirs (relative to the project root):
+Put a `.taskq.toml` in the project root: the project's settings (`taskq machines fields PROJECT_FIELDS`; dirs relative to the
+project root), e.g.
 
 ```toml
-config = "config"        # the dir holding machines.py and policy.py
-plugins = ["plugins"]    # plugins dir (recipes.py, relay_plugins.py, consumers.py, smoke.py, labels.py, readers/)
+config = "config"                         # the dir holding machines.py
+plugins = ["plugins"]                     # plugins dir (recipes.py, relay_plugins.py, consumers.py, smoke.py, labels.py, readers/)
+experiments = "exps/*/experiments.py"     # experiment tables
+bundle = ["exps", "plugins"]              # project dirs carried in executor bundles
+
+[auto]                                    # automatic parts, each on unless set false
+advance = false
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
@@ -56,13 +62,13 @@ copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real round 
 
 | file | what it holds |
 |---|---|
-| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup), executor roots and scheduling (pueue workers, Slurm jobs) |
-| `<config>/policy.py` | how to use them: automatic switches `AUTO`, pauses `PAUSE`, holds `HOLD`, allowed destinations `PLACE`, how many to keep ready `READY`, how many Slurm jobs `SLURM`, project outputs `OUTPUTS` |
+| `.taskq.toml` | settings: where config, plugins and experiment tables are, what bundles carry, cron entries, state dir, automatic parts |
+| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup), executor roots and scheduling (pueue workers, Slurm jobs with their QOS, how many tasks to keep ready) |
 | `<config>/specs/<env>.yml` | envs built on executors from a description (`sites/envs.py`) |
 | `<plugins>/recipes.py` | recipes: how a kind of task runs, which env and data it needs, and how it counts as done |
-| the file `OUTPUTS["experiments"]` points to | experiment table `EXPERIMENTS`, `FINAL`: what each experiment trains and which steps run after it |
+| the files `experiments` matches | experiment table `EXPERIMENTS`, `FINAL`: what each experiment trains, which steps run after it, where each step may run (`place`) and what it is called in pushes (`label`, `quiet`) |
 
-Field tables are in [`queue/README.md`](queue/README.md)'s "config", or `taskq machines fields`. After changing config run `taskq check`.
+`taskq machines fields` prints every field with its type, default and meaning. After changing config run `taskq check`.
 
 ## Commands
 
@@ -110,7 +116,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq progress` | task progress over time ([--key K] [--since T] [--json]) |
 | `taskq notify` | push a message to a phone (ntfy) and record it in the event log |
 
-**Switches** (override `policy.py` until `--clear` or their end time; each change is one event, see queue/README.md "Day-to-day switches")
+**Switches** (temporary changes that last until `--clear` or their end time; each change is one event, see queue/README.md "Day-to-day switches")
 
 | command | what it does |
 |---|---|
@@ -118,7 +124,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
 | `taskq pause` | no connections or sends to a machine (--for / --until, --why; --clear) |
-| `taskq hold` | do not queue downstream steps matching a pattern (added to `policy.py` `HOLD`; --for / --until, --why; --clear) |
+| `taskq hold` | do not queue downstream steps matching a pattern (--for / --until, --why; --clear) |
 
 **Executors and experiments**
 

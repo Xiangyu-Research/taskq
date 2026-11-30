@@ -19,8 +19,15 @@ os.environ["TASKQ_STATE"] = fixture.tmpdir()  # health's own state (pueue_seen, 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "queue"))
 import health as H  # noqa: E402
 import cfg  # noqa: E402
+import switches as SW  # noqa: E402
 
-H.policy.PAUSE = {}  # not affected by paused machines in the config
+
+def pause(machine, on=True):
+    SW.put("pause", machine, "on", why_="maintenance") if on else SW.drop("pause", machine)
+
+
+def auto(name, on):
+    cfg.settings()["auto"][name] = on
 
 NOW = datetime(2026, 10, 16, 12, 0)
 MET2 = "D116_gamma/V_save/2"
@@ -197,13 +204,13 @@ ok("gather: collection on the store failed -> record the reason, report collect 
    and "collect:hub" in H.check(dict(g, now=NOW)) and "down:hub" not in H.check(dict(g, now=NOW)))
 H.RM.store_op = fake_store_op
 calls.clear()
-H.policy.PAUSE = {PH: (None, "maintenance")}
+pause(PH)
 g = H.gather()
 P_off = H.check(dict(g, now=NOW))
 ok("gather: a paused machine is not connected (not probed), counts as unreachable, but down is not reported",
    not [c for c in calls if c[0] == "run_on" and c[1] == H.M.MACHINES[PH]["label"]] and g["ok"][PH] is False
    and "paused: maintenance" in g["why"][PH] and f"down:{PH}" not in P_off)
-H.policy.PAUSE = {}
+pause(PH, False)
 calls.clear()
 g = H.gather(remote=False)
 qs_call = next(c[1] for c in calls if c[0] == "sh" and c[1][0] != "git")
@@ -498,7 +505,7 @@ H.main([])
 ok("the last round took longer than TICK_SLOW: reported as a problem", "health:slow" in got and "took" in got["health:slow"]["msg"])
 ok("the slow round names its three slowest parts", "slowest parts: relay prepare:lab 15 min, relay finish:lab 7 min, gather 30 s"
    in got["health:slow"]["msg"])
-pinged, _real_open, _real_outputs = [], H.urllib.request.urlopen, H.cfg.outputs
+pinged, _real_open = [], H.urllib.request.urlopen
 
 
 class _Resp:
@@ -507,10 +514,10 @@ class _Resp:
 
 
 H.urllib.request.urlopen = lambda req, timeout=0: pinged.append(req.full_url) or _Resp()
-H.cfg.outputs = lambda k: "https://hb.example/ping" if k == "heartbeat" else _real_outputs(k)
+os.environ["TASKQ_HEARTBEAT"] = "https://hb.example/ping"
 H.main(["-n"])
 H.main([])
-ok("OUTPUTS heartbeat: fetched once after a finished round (not by taskq plan)", pinged == ["https://hb.example/ping"])
+ok("TASKQ_HEARTBEAT: fetched once after a finished round (not by taskq plan)", pinged == ["https://hb.example/ping"])
 _real_gather, H.gather = H.gather, lambda: 1 / 0
 pushed.clear()
 rc_a, rc_b = H.main([]), H.main([])
@@ -519,7 +526,8 @@ ok("a crash inside a round: exit 1, pushed once (the same error is not pushed ag
 H.gather = _real_gather
 H.main([])
 ok("the next good round clears the crash mark (a new crash is pushed again)", NT.D.get_meta(NT.open_db(write=False), "crash_error") is None)
-H.urllib.request.urlopen, H.cfg.outputs = _real_open, _real_outputs
+H.urllib.request.urlopen = _real_open
+del os.environ["TASKQ_HEARTBEAT"]
 H.push, H.datetime = _real_push, _real_dt
 
 # ---------------- plain wording (plain.py): labels, task key -> experiment name + task short name ----------------
@@ -530,12 +538,9 @@ _e = EX.experiment(_t["exp"])
 _n = PL.exp_name(_e)
 ok("plain: task key -> experiment name + short name (e.g. f0)", PL.key_name(_k) == f"{_n} {EX.short(_t)}" and EX.short(_t))
 ok("plain: a per-task step label -> (experiment name, step, short name); an experiment-level one -> short name None",
-   PL.label(f"eval:{EX.label(_e, _t)}") == (_n, PL.STEPS["eval"], EX.short(_t)) and PL.label(f"eval:{_e['id']}") == (_n, PL.STEPS["eval"], None))
+   PL.label(f"eval:{EX.label(_e, _t)}") == (_n, PL.step_name("eval"), EX.short(_t)) and PL.label(f"eval:{_e['id']}") == (_n, PL.step_name("eval"), None))
 ok("plain: an unrecognized label -> Other", PL.label("eval:nope_f1") == ("Other", "eval:nope_f1", None))
-_pm = "policy.py PLACE['x'] has ['y'], which is not an executor. Downstream steps were not queued this time; fix it, commit and push and the next check recovers automatically"
-ok("plain: a bad PLACE (advance:policy) says what is wrong and how to recover, not as a task step failure",
-   PL.problem("advance:policy", dict(msg=_pm)).startswith("Downstream steps are stopped") and "['y'], which is not an executor" in PL.problem("advance:policy", dict(msg=_pm)))
-ok("plain: a push phrase carries the short name", PL.task(f"infer:{EX.label(_e, _t)}") == f"{_n} {EX.short(_t)} {PL.STEPS['infer']}")
+ok("plain: a push phrase carries the short name", PL.task(f"infer:{EX.label(_e, _t)}") == f"{_n} {EX.short(_t)} {PL.step_name('infer')}")
 
 # plain wording from structured data: the push text of each problem kind
 _ki = "infer/" + _k
@@ -575,17 +580,19 @@ ok("a stuck report from an executor may be a message or dict(msg, data)", H.from
    and H.from_step(dict(msg="m", data=dict(n=1)))["data"] == dict(n=1))
 ok("an executor report that is only waiting (level=info) is recorded, not pushed; notices are not pushed",
    H.from_step(dict(msg="m", data=dict(n=1), level="info"))["level"] == "info" and not H.proto.alert_push("notice:x"))
-ok("plain: every step in the experiment table has a display name (core + plugin labels.py STEPS)",
+ok("plain: every step in the experiment table has a display name (its label)",
    all(PL.step_name(n) != n for n in PL.table_steps()) and PL.step_name("nope") == "nope")
 
-# The project part of plain wording comes from plugin labels.py: step names, steps not listed, analysis titles; experiment names omit the most common model
-ok("plain: step names come from core and plugin STEPS, else the step name itself",
-   PL.step_name("lprob") == PL.STEPS["lprob"] != "lprob" and PL.step_name("relay_fetch") == "fetch results" and PL.step_name(H.proto.ENV_BUILD) == "build env")
-ok("plain: plugin QUIET follows the core one; a step not listed -> None",
-   PL.QUIET == ["train", "archive", "infer", "prune"] and PL.label(f"prune:{_e['id']}") is None)
+# Step names and quiet steps come from the experiment table's step fields label and quiet, analysis titles from plugin labels.py;
+# experiment names omit the most common model
+ok("plain: step names come from core STEPS, else the table step's label, else the step name itself",
+   PL.step_name("lprob") == PL.table_steps()["lprob"]["label"] != "lprob" and PL.step_name("relay_fetch") == "fetch results"
+   and PL.step_name(H.proto.ENV_BUILD) == "build env")
+ok("plain: core QUIET plus table steps with quiet are not listed (-> None)",
+   PL.QUIET == ["train", "archive"] and PL.quiet("infer") and not PL.quiet("eval") and PL.label(f"infer:{_e['id']}") is None)
 ok("plain: a final experiment-table step (no second half) -> All experiments; other no-second-half labels -> Other",
-   PL.label("compare_all") == ("All experiments", PL.STEPS["compare_all"], None) and PL.label("nope") == ("Other", "nope", None)
-   and PL.task("compare_all") == f"{PL.STEPS['compare_all']} (all experiments)")
+   PL.label("compare_all") == ("All experiments", PL.step_name("compare_all"), None) and PL.label("nope") == ("Other", "nope", None)
+   and PL.task("compare_all") == f"{PL.step_name('compare_all')} (all experiments)")
 ok("plain: analysis titles come from plugin PLAN_TITLES: <id> or <id>_... only",
    PL.label("sens:X1") == ("Analysis", f"X1 {PL.plan_items()['X1']}", None) and PL.label("sens:X12_b") == ("Analysis", f"X12 {PL.plan_items()['X12']}", None)
    and PL.label("sens:X1b") == ("Other", "sens:X1b", None) and PL.label("sens:X3_a") == ("Other", "sens:X3_a", None)
@@ -598,10 +605,9 @@ ok("plain: all possible executors skipped (tqblocked) is worded by key; without 
    PL.problem(f"tqblocked:{_ke}", dict(msg="m", data=dict(key=_ke))) == f"{PL.key_name(_ke)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own"
    and PL.problem(f"tqblocked:{_k}", dict(msg="m")).startswith(f"{PL.key_name(_k)}: every executor"))
 _np = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import plain as PL; "
-                      "print(PL.step_name('lprob'), PL.plan_items(), PL.QUIET, PL.label('sens:X1'))", HERE],
+                      "print(PL.plan_items(), PL.label('sens:X1'))", HERE],
                      capture_output=True, text=True, env=dict(os.environ, TASKQ_PLUGINS=""), timeout=60)
-ok("plain: without plugins only core step names, no analysis titles", _np.returncode == 0
-   and _np.stdout.split() == ["lprob", "{}", "['train',", "'archive']", "('Other',", "'sens:X1',", "None)"], )
+ok("plain: without plugins no analysis titles", _np.returncode == 0 and _np.stdout.split() == ["{}", "('Other',", "'sens:X1',", "None)"])
 if _np.returncode:
     print(_np.stderr[-2000:])
 
@@ -660,11 +666,11 @@ rc4, p4 = _health(_bad, 23)
 ok("a broken plugin at night: no push (it waits for the first morning check)", rc4 != 0 and p4 == [])
 _bcfg = os.path.join(_lt, "badcfg")
 shutil.copytree(os.environ["TASKQ_CONFIG"], _bcfg)
-with open(os.path.join(_bcfg, "policy.py"), "a") as f:
+with open(os.path.join(_bcfg, "machines.py"), "a") as f:
     f.write("\nTHIS IS ( BROKEN\n")
 rc5, p5 = _health(os.environ["TASKQ_PLUGINS"], 12, config=_bcfg)
-ok(f"policy.py with a syntax error: health still starts, exits non-zero and pushes why (to the default channel file) ({p5} {_health.err[-600:]})",
-   rc5 != 0 and len(p5) == 1 and "policy.py" in p5[0] and "SyntaxError" in p5[0] and "/t0?" in p5[0])
+ok(f"machines.py with a syntax error: health still starts, exits non-zero and pushes why (to the default channel file) ({p5} {_health.err[-600:]})",
+   rc5 != 0 and len(p5) == 1 and "machines.py" in p5[0] and "SyntaxError" in p5[0] and "/t0?" in p5[0])
 
 # ---------------- pueued gone: automatic recovery ----------------
 LOC = dict(label="loc", hostname=r"\A\Z", ssh=None, agent=True, scheduler="pueue", root="/tmp/loc_root", workers=[dict(cpus=2)])
@@ -692,9 +698,9 @@ _EV.add = lambda source, msg, db=None, **kw: _ev_added.append((source, msg, kw))
 BOOT_SH = "/" + cfg.bundle_rel("queue", "on_boot.sh")
 try:
     _down = snap(pueue={"loc": {"error": "Error: no socket"}, PH: {"error": "Error: no socket"}}, ok={PH: True, "loc": True})
-    H.policy.AUTO["revive"] = False
+    auto("revive", False)
     ok("revive: switch off does nothing", H.revive(_down, {}) == ([], {}) and not _ran)
-    H.policy.AUTO["revive"] = True
+    auto("revive", True)
     _qs["out"] = json.dumps({"loc": {"groups": {}, "tasks": []}, PH: {"groups": {}, "tasks": []}})
     ev, still = H.revive(_down, {"loc": dict(t=1000, running=["cpu", "wait"]), PH: dict(t=2000, running=[])})
     loc_cmd = next(sc for sh_, sc in _ran if sh_ is None)
@@ -720,11 +726,11 @@ try:
     H.revive(dict(_down, ok={"loc": True, PH: False}), {})
     ok("revive: unreachable machines are left alone", [x[0] for x in _ran] == [None])
     _ran.clear()
-    H.policy.PAUSE = {PH: (None, "maintenance")}
+    pause(PH)
     H.revive(_down, {})
     ok("revive: paused machines are left alone", [x[0] for x in _ran] == [None])
     _ran.clear()
-    H.policy.PAUSE = {}
+    pause(PH, False)
     _hd = snap(pueue={"hub": {"error": "Error: no socket"}}, ok={"hub": True})
     H.revive(_hd, {})
     _hp = H.check(_hd).get("pueued:hub") or {}
@@ -732,8 +738,8 @@ try:
        "hub" in H.M.pueue_hosts() and not _ran and "taskq hub run starts it again" in _hp.get("msg", "") and _hp.get("after") == 5)
 finally:
     H.run_on, H.sh, _EV.add = _ro, _sh, _EV_add
-    H.policy.AUTO.pop("revive", None)
-    H.policy.PAUSE = {}
+    auto("revive", True)
+    pause(PH, False)
     del H.M.MACHINES["loc"]
 
 # the hub's file server: only probed (taskq hub run keeps it running), never started by the round
@@ -782,9 +788,9 @@ _ev_added.clear()
 _EV.add = lambda source, msg, db=None, **kw: _ev_added.append((source, msg, kw))
 try:
     _sa = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
-    H.policy.AUTO["revive"] = False
+    auto("revive", False)
     ok("revive_agents: switch off does nothing", H.revive_agents(_sa) == ([], {}) and not _fab_state["started"])
-    H.policy.AUTO["revive"] = True
+    auto("revive", True)
     ev, still = H.revive_agents(_sa, dry=True)
     ok("revive_agents: dry only says what it would do", not _fab_state["started"] and len(ev) == 1 and "will be started again" in ev[0])
     ev, still = H.revive_agents(_sa)
@@ -797,13 +803,13 @@ try:
     ev, still = H.revive_agents(dict(agents={"site-slurm": 3600.0}))
     ok("revive_agents: ssh_master with its master up is started; a failed start returns the reason",
        _fab_state["started"] == ["site-slurm"] and ev == [] and "failed (exit 1)" in still.get("site-slurm", ""))
-    H.policy.PAUSE = {PH: (None, "maintenance")}
+    pause(PH)
     _fab_state.update(started=[], rc=0)
     H.revive_agents(dict(agents={PH: 3600.0}))
     ok("revive_agents: paused machines are left alone", not _fab_state["started"])
 finally:
-    H.policy.AUTO.pop("revive", None)
-    H.policy.PAUSE = {}
+    auto("revive", True)
+    pause(PH, False)
     _EV.add = _EV_add
     if _real_ab is not None:
         sys.modules["agent_box"] = _real_ab
@@ -816,8 +822,8 @@ finally:
 
 # ---------------- push channel: server, access token, detail ----------------
 import push as PU  # noqa: E402
-_reqs, _po = [], {}
-_real_uo, _real_out = PU.urllib.request.urlopen, PU._out
+_reqs = []
+_real_uo, _real_topic, _real_token = PU.urllib.request.urlopen, PU.proto.PUSH_TOPIC, PU.proto.PUSH_TOKEN
 
 
 class _R2:
@@ -826,33 +832,34 @@ class _R2:
 
 
 PU.urllib.request.urlopen = lambda req, timeout=0: _reqs.append(req) or _R2()
-PU._out = lambda k: _po.get(k, _real_out(k))
 _tdir = fixture.tmpdir()
 open(os.path.join(_tdir, "topic"), "w").write("tp\n")
-_po.update(topic=os.path.join(_tdir, "topic"), push_token=os.path.join(_tdir, "token"))
+PU.proto.PUSH_TOPIC, PU.proto.PUSH_TOKEN = os.path.join(_tdir, "topic"), os.path.join(_tdir, "token")
 try:
     PU.push("a/b failed\nc/d stuck", title="t")
     r0 = _reqs[-1]
     open(os.path.join(_tdir, "token"), "w").write("tk_secret\n")
-    _po.update(push_url="https://push.example.org/", push_detail=False)
+    os.environ.update(TASKQ_PUSH_URL="https://push.example.org/", TASKQ_PUSH_DETAIL="0")
     PU.push("a/b failed\nc/d stuck", title="t")
     r1 = _reqs[-1]
-    _po.update(push_url="http://push.example.org")
+    os.environ["TASKQ_PUSH_URL"] = "http://push.example.org"
     try:
         PU.push("x")
         plain_ok = False
     except OSError:
         plain_ok = True
-    _po.update(push_url="http://127.0.0.1:8090")
+    os.environ["TASKQ_PUSH_URL"] = "http://127.0.0.1:8090"
     PU.push("x")
     ok("push: default server ntfy.sh, no token header without the token file, the text as given",
        r0.full_url.startswith("https://ntfy.sh/tp?") and "Authorization" not in r0.headers and r0.data == b"a/b failed\nc/d stuck")
-    ok("push: own server and access token (Authorization: Bearer); push_detail False sends only how many items, no names",
+    ok("push: own server and access token (Authorization: Bearer); TASKQ_PUSH_DETAIL=0 sends only how many items, no names",
        r1.full_url.startswith("https://push.example.org/tp?") and r1.headers.get("Authorization") == "Bearer tk_secret"
        and b"a/b" not in r1.data and r1.data.startswith(b"2 items"))
     ok("push: a plain http server is refused (except on this machine)", plain_ok and _reqs[-1].full_url.startswith("http://127.0.0.1:8090/tp?"))
 finally:
-    PU.urllib.request.urlopen, PU._out = _real_uo, _real_out
+    PU.urllib.request.urlopen, PU.proto.PUSH_TOPIC, PU.proto.PUSH_TOKEN = _real_uo, _real_topic, _real_token
+    for _v in ("TASKQ_PUSH_URL", "TASKQ_PUSH_DETAIL"):
+        os.environ.pop(_v, None)
 
 # web_front: each real round hands the hub's ui_proxy to the file service (serve.front in its dir); a failure is the problem web:<hub>
 _hubm = H.M.MACHINES["hub"]

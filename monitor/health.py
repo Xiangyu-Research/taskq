@@ -24,19 +24,17 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from push import push  # noqa: E402  (falls back to the default channel file when policy.py cannot be read)
+from push import push  # noqa: E402
 
 NT = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the round must still push (load_failed)
     REPO = cfg.REPO  # root of the user's repo
     cfg.use_config()
     import mtab as M  # noqa: E402
-    import policy  # noqa: E402
-    import remote as R  # noqa: E402  sites/remote.py (reads policy.py at import)
+    import remote as R  # noqa: E402  sites/remote.py
     import notice as NT  # noqa: E402
-    OUT = getattr(policy, "OUTPUTS", {})
-    HDIR = os.path.expanduser(OUT.get("health") or cfg.state("health", expand=False))
-    NAME = OUT.get("name", "taskq")
+    HDIR = cfg.state("health")
+    NAME = cfg.setting("name")
     import spec  # noqa: E402  queue/spec.py: task specs, collection on each machine
     import relay_remote as RM  # noqa: E402  queue/relay_remote.py: runs site_ops on the store (reads plugins at import)
     import taskq  # noqa: E402  queue/taskq.py: hub queue (on the hub)
@@ -115,8 +113,7 @@ def own_state(m, *parts):
 
 def probe_script(m):
     """What to check on a machine with a pueue group (per machine-table fields), one "item|value" per line."""
-    logs = cfg.outputs("logs")
-    boot = R.q(os.path.join(logs, proto.BOOT_LOG + ".log")) if logs else own_state(m, proto.LOGS, proto.BOOT_LOG + ".log")
+    boot = own_state(m, proto.LOGS, proto.BOOT_LOG + ".log")
     lines = [f'echo "BOOT|$(uptime -s)|$(tail -1 {boot} 2>/dev/null)"', GPU_PROBE]
     if m["disk"]:
         lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
@@ -248,10 +245,10 @@ def pueue_seen(s, dry=False):
 
 
 def revive_agents(s, dry=False):
-    """Agents that stopped calling (policy.py AUTO["revive"]): start them again the way taskq site agent start does (real ssh),
+    """Agents that stopped calling (revive in .taskq.toml's [auto]): start them again the way taskq site agent start does (real ssh),
     only when that ssh can be opened safely (agent_box.no_bootstrap). Agents that never called (not installed) are left alone.
     -> (events, {machine: why it still fails})."""
-    if not policy.AUTO.get("revive"):
+    if not cfg.auto("revive"):
         return [], {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import agent_box
@@ -285,12 +282,12 @@ def revive_agents(s, dry=False):
 
 
 def revive(s, seen, dry=False):
-    """pueued not responding and the machine reachable (policy.py AUTO["revive"]): run on_boot.sh --since (last time it was seen)
+    """pueued not responding and the machine reachable (revive in .taskq.toml's [auto]): run on_boot.sh --since (last time it was seen)
     --resume (the groups open then) there, which starts pueued, puts back interrupted tasks and reopens those groups. on_boot.sh
     uses that machine's scheduling code (mtab.core: the bundle, or a clone of the repo). The hub's own daemon is left to taskq
     hub run, which starts it again.
     -> (events, {machine: why it still fails}). A recovered machine is not reported as pueued this round."""
-    if not policy.AUTO.get("revive"):
+    if not cfg.auto("revive"):
         return [], {}
     events, still = [], {}
     for name in M.pueue_hosts():
@@ -632,9 +629,9 @@ def mark_live():
 
 
 def heartbeat():
-    """OUTPUTS heartbeat: fetch that URL after a finished round, so an outside service notices when rounds stop (clock gone, the
-    hub down, the config broken, a crash every round)."""
-    url = cfg.outputs("heartbeat")
+    """TASKQ_HEARTBEAT (the hub's deployment): fetch that URL after a finished round, so an outside service notices when rounds
+    stop (clock gone, the hub down, the config broken, a crash every round)."""
+    url = os.environ.get("TASKQ_HEARTBEAT")
     if not url:
         return
     try:

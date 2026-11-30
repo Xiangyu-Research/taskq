@@ -13,7 +13,7 @@ xssh) is sync/agent_box.py; the protocol is in the README ("Agents").
     agent.py selftest                exit 0 (an update is checked with it before it replaces this file)
 
 Clock: besides running the hub's commands, the agent runs this machine's own timed commands (taskq site setup writes them:
-the hub's health check and the project's other OUTPUTS["cron"] entries, @reboot boot steps), so nothing else is in crontab.
+the hub's health check and the project's other cron entries in .taskq.toml, @reboot boot steps), so nothing else is in crontab.
 when is a crontab time ("5,35 * * * *", local time) or "@reboot" (once per boot: run when the agent first starts after the
 machine booted; the very first start, with no record of an earlier boot, runs nothing). Minutes missed while the agent was down
 are made up for at most CATCHUP minutes back, each command once. Commands run in bash with the agent's clean environment

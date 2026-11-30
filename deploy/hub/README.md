@@ -29,6 +29,9 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_DATA` | a host directory mounted at the same path: the hub's root and data, and the roots of executors on this host |
 | `COMPOSE_PROFILES` | `quick` to run the temporary tunnel, empty for none |
 | `HUB_SERVE`, `HUB_QUICK_METRICS` | the tunnel's target and metrics address: the hub's `transfer` bind and its `quick` without `http://` |
+| `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `home/.config/taskq/ntfy_topic`, an access token in `home/.config/taskq/ntfy_token` |
+| `HUB_PUSH_DETAIL` | `0`: pushes say only how many items need attention, never task names, paths or error text |
+| `HUB_HEARTBEAT` | URL fetched after every finished health check round, so an outside service (a dead-man's switch) alerts when rounds stop |
 
 The hub's machine table entry: `hostname` matching `HUB_HOSTNAME`, `ssh=None`, no `agent`, `roles=("hub", "store")`,
 `repo=HUB_PROJECT`, `pueue="/usr/local/bin/pueue"`, `transfer=(<public https address>, HUB_SERVE)`, `quick="http://" + HUB_QUICK_METRICS`

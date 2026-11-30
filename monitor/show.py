@@ -43,7 +43,6 @@ def gather(key, q=None):
     import hubstate as HS
     import intents as I
     import notice as NT
-    import policy
     import refill
     import switches
     import taskq
@@ -57,7 +56,7 @@ def gather(key, q=None):
     word = NAME.get(w["word"], w["word"]) if w else "not_queued"
     out = dict(key=key, word=word, text=P.TASK_WORDS.get(word, word), where=(w or {}).get("where"), frac=(w or {}).get("frac"),
                eta=(w or {}).get("eta").strftime("%m-%d %H:%M") if (w or {}).get("eta") else None, queued=x is not None)
-    holds = [(pat, "policy.py HOLD") for pat in policy.HOLD] + [(r["target"], switches.why(r)) for r in switches.rows() if r["name"] == "hold"]
+    holds = [(r["target"], switches.why(r)) for r in switches.rows() if r["name"] == "hold"]
     out["holds"] = [dict(pattern=p, why=y) for p, y in holds if fnmatch.fnmatch(key, p)]
     places = []
     if x is not None:
@@ -91,8 +90,7 @@ def suggest(o):
     k, w = o["key"], o["word"]
     if o["holds"] and not o["queued"]:
         h = o["holds"][0]
-        return (f"remove {h['pattern']} from policy.py HOLD" if h["why"] == "policy.py HOLD"
-                else f"taskq hold {h['pattern']} --clear") + " to let the downstream round queue it"
+        return f"taskq hold {h['pattern']} --clear to let the downstream round queue it"
     if not o["queued"]:
         return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
     if any(s["name"] == "queue" for s in o["switches"]):
@@ -131,7 +129,7 @@ def show(o):
             lines.append(f"  stopped: {o['stopped'].strip()}")
         if o.get("input_since"):
             lines.append(f"  waiting for inputs since {o['input_since']}")
-        lines.append(f"  can go to: {', '.join(o['places']) or 'no executor (PLACE, machines and worker kinds do not intersect)'}")
+        lines.append(f"  can go to: {', '.join(o['places']) or 'no executor (its place and worker kinds do not intersect)'}")
         if o.get("failures") or o.get("fail_lines"):
             lines.append(f"  failures counted: {o['failures']} (limit {P.RETRY['skip'][3]} per executor before it stops trying)")
             lines += [f"    {f['time']} {f['site']}: {f['why']}" for f in o["fail_lines"]]

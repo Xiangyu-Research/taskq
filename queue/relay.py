@@ -40,7 +40,6 @@ sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import machine_name  # noqa: E402
-import policy as P  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import taskq  # noqa: E402
@@ -91,7 +90,7 @@ def remote_status(name):
     if RM.unreachable(name):
         return None
     try:
-        rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), cap=c.get("cap"), blob_cap=c.get("blob_cap"), env_root=M.env_root(name),
+        rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
                                              envs=sorted(EV.wanted(name, envs_switch(name)[1]))), timeout=proto.SITE_STATUS_TIMEOUT)
     except RuntimeError:
         return None
@@ -535,7 +534,7 @@ def plan(s, name, rs, st, now=None):
 
 def site_for(name, rs, st, mtq):
     """This machine's room this round → (refill.Site, smoke gate) or (None, reason not to assign).
-    Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count READY per worker
+    Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count against the machine's ready per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
     staged) and add back what they have already written (out_used)."""
     if not any(M.working(name, w) for w in M.workers(name)):
@@ -566,8 +565,8 @@ def site_for(name, rs, st, mtq):
     on = set(rt) | {t["key"] for t in mine if remote(t) is None}
     root_gb = (rs.get("free", 0) + (rs.get("out_used") or 0)) / 1e9 - sum(refill.out_gb(spec.get(k) or {}) for k in on)
     dev, bdev = rs.get("dev"), rs.get("blob_dev", rs.get("dev"))
-    rootk = (name, "cap") if c.get("cap") else (c["ssh"], dev)  # with cap it is this machine's own quota; otherwise share one deduction across machines on the same disk
-    blobk = rootk if bdev == dev else (name, "blob_cap") if c.get("blob_cap") else (c["ssh"], bdev)
+    rootk = (c["ssh"], dev)  # machines on the same disk share one deduction
+    blobk = rootk if bdev == dev else (c["ssh"], bdev)
     idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=refill.out_gb(spec[t["key"]]))
                    for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
                for k in kinds}
@@ -584,7 +583,7 @@ def site_for(name, rs, st, mtq):
 
 def held_all(ctxs):
     """Half-done tasks on each executor → {key: [executors]} (refill.holders): use what was read this round, and what was
-    read at the last check for the rest (hubstate.sites); paused (policy.py PAUSE) or non-executor machines do not count
+    read at the last check for the rest (hubstate.sites); paused (taskq pause) or non-executor machines do not count
     (their tasks are opened up to others to start over)."""
     views = {n: (d or {}).get("tasks") or {} for n, d in HS.sites().items()}
     views.update({n: site_view(n, c["rs"], c["st"]) for n, c in ctxs.items() if c.get("rs") is not None})
@@ -890,16 +889,14 @@ def log(lines, name):
 
 
 def envs_switch(name):
-    """policy.py AUTO["envs"] → (enabled, extra envs to prebuild for this machine, each an env or (env, variant))."""
-    a = P.AUTO.get("envs")
-    extra = list(a.get(name) or []) if isinstance(a, dict) else []
-    return bool(a), extra
+    """→ (envs on in .taskq.toml's [auto], extra envs to prebuild for this machine: its prebuild, each an env or (env, variant))."""
+    return cfg.auto("envs"), list(M.machine(name)["prebuild"] or ())
 
 
 def env_builds(s, name, rows, now, dry, stuck):
     """Envs built from their spec (sites/envs.py): not built, spec changed, build stopped, or out of space past RETRY_S → queue
     one taskq site env in the hub's IO group (proto.IO_GROUP) (one at a time per machine; skip when one is already queued);
-    broken builds, no space or missing wheelhouse packages alert site:<machine>:env:<env>. With AUTO["envs"] off, only log to
+    broken builds, no space or missing wheelhouse packages alert site:<machine>:env:<env>. With envs off in [auto], only log to
     the event log. rows, now: remote marker files and time (envs.read_rows or envs_st from the status script). → messages"""
     on, extra = envs_switch(name)
     want = EV.wanted(name, extra)
@@ -1046,8 +1043,7 @@ def cleanup(name, rs, orphans=False):
         reg = (st.get("views") or {}).get(name) or {}
         keep = {v for k in ST.keys_of(st, name).values() for v in ST.paths_of(k)}
         keep |= {v for v, t in reg.items() if time.time() - t < proto.VIEW_KEEP}
-        g = ST.gc(name, keep, RM.op, views=reg, free=rs.get("free") if RM.conf(name).get("cap") else None,
-                  blob_free=rs.get("blob_free") if RM.conf(name).get("blob_cap") else None, orphans=orphans)
+        g = ST.gc(name, keep, RM.op, views=reg, orphans=orphans)
         if orphans and g is not None:
             ST.update_state(lambda x: x.setdefault("orphans_at", {}).update({name: time.time()}))
         if g and g["removed_views"]:

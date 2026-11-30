@@ -1,19 +1,13 @@
 _padhere=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# Start only when this machine's table entry has gpu_pad=(floor, target, high) in MiB, or all three thresholds are in the environment
+# Start only when this machine's table entry has gpu_pad=(floor, target, high) in MiB
+_pf= _pt= _ph=
 if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-} && -z ${QUEUE_TEST_DIR:-} \
       && ${TASKQ_GPU_PAD:-} != 0 && -n ${CUDA_VISIBLE_DEVICES:-} ]] \
    && command -v nvidia-smi > /dev/null 2>&1; then
-    if [[ -z ${TASKQ_GPU_PAD_FLOOR_MIB:-} || -z ${TASKQ_GPU_PAD_TARGET_MIB:-} || -z ${TASKQ_GPU_PAD_HIGH_MIB:-} ]]; then
-        read -r _pf _pt _ph < <(python3 "$_padhere/../sites/mtab.py" get . gpu_pad 2> /dev/null) || true
-        [[ -n ${_pf:-} && -n ${_pt:-} && -n ${_ph:-} ]] && export TASKQ_GPU_PAD_FLOOR_MIB=${TASKQ_GPU_PAD_FLOOR_MIB:-$_pf} \
-            TASKQ_GPU_PAD_TARGET_MIB=${TASKQ_GPU_PAD_TARGET_MIB:-$_pt} TASKQ_GPU_PAD_HIGH_MIB=${TASKQ_GPU_PAD_HIGH_MIB:-$_ph}
-        unset _pf _pt _ph
-    fi
+    read -r _pf _pt _ph < <(python3 "$_padhere/../sites/mtab.py" get . gpu_pad 2> /dev/null) || true
 fi
-if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-} && -z ${QUEUE_TEST_DIR:-} \
-      && ${TASKQ_GPU_PAD:-} != 0 && -n ${CUDA_VISIBLE_DEVICES:-} && -n ${TASKQ_GPU_PAD_FLOOR_MIB:-} \
-      && -n ${TASKQ_GPU_PAD_TARGET_MIB:-} && -n ${TASKQ_GPU_PAD_HIGH_MIB:-} ]] \
-   && command -v nvidia-smi > /dev/null 2>&1; then
+if [[ -n ${_pf:-} && -n ${_pt:-} && -n ${_ph:-} ]]; then
+    export TASKQ_GPU_PAD_FLOOR_MIB=$_pf TASKQ_GPU_PAD_TARGET_MIB=$_pt TASKQ_GPU_PAD_HIGH_MIB=$_ph
     _pad=${TASKQ_GPU_PAD_SCRIPT:-$_padhere/gpu_pad.py}
     _switch=$(python3 "$_padhere/cfg.py" state gpu_pad/DISABLED)  # on an executor it is under queue/ in the root (TASKQ_ROOT)
     if [[ -f $_pad && ! -e $_switch && -z ${TASKQ_GPU_PAD_STARTED:-} ]]; then
@@ -64,4 +58,4 @@ if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-
     fi
     unset _pad _switch _padlog _py _sup _args
 fi
-unset _padhere
+unset _padhere _pf _pt _ph

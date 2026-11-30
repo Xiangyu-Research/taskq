@@ -24,7 +24,7 @@ HOME, PROJ, TQ, DATA, TMP = (os.path.join(T, x) for x in ("home", "proj", "tq", 
 for d in (HOME, PROJ, TQ, DATA, TMP):
     os.makedirs(d)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\n')
+    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\nexperiments = "{fixture.EXPS}/*/experiments.py"\n')
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
 ENV = dict(CLEAN, HOME=HOME, TMPDIR=TMP, TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_MACHINE="hub", PYTHONDONTWRITEBYTECODE="1")
 OLD_ENV = dict(ENV, TASKQ_CONFIG=fixture.CONFIG, TASKQ_PLUGINS=fixture.PLUGINS, TASKQ_REPO=PROJ)  # old scripts: given the vars that project lookup exports
@@ -337,6 +337,7 @@ class Errors(unittest.TestCase):
         queues bash <file>, so source, [[ ]], arrays and quotes in it work."""
         home = os.path.join(T, "qhome")
         os.makedirs(os.path.join(home, "auto", "demo"), exist_ok=True)
+        shutil.copy(os.path.join(PROJ, ".taskq.toml"), os.path.join(home, "auto", "demo"))
         os.makedirs(os.path.join(home, ".local", "bin"), exist_ok=True)
         out = os.path.join(T, "q_out")
         fake = os.path.join(home, ".local", "bin", "pueue")

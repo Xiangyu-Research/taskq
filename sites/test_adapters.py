@@ -20,7 +20,6 @@ import remote as R  # noqa: E402
 import pueue as PQ  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
-import policy as P  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
 QR = cfg.bundle_rel("queue")  # queue/ of the scheduler code in the bundle (always scripts/taskq/queue)
@@ -89,7 +88,7 @@ def setup():
             f.write(text)
         os.chmod(path, 0o755)
 
-    def run(me, *args, crontab=None, config=None):
+    def run(me, *args, crontab=None, config=None, project=None):
         for x in ("pueue.log", "crontab.txt", "ssh.argv", "bundle.argv"):
             if os.path.exists(os.path.join(home, x)):
                 os.remove(os.path.join(home, x))
@@ -101,7 +100,7 @@ def setup():
         env = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_MACHINE=me, TASKQ_REPO=CORE,
                    TASKQ_STATE=os.path.join(home, "state"),  # the boot log goes here, not under the table's root (not writable on a test machine)
                    SETUP_CODE=M.code("site-pueue") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"),
-                   **({"TASKQ_CONFIG": config} if config else {}))
+                   **({"TASKQ_CONFIG": config} if config else {}), **({"TASKQ_PROJECT": project} if project else {}))
         r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=env, capture_output=True, text=True, timeout=120)
         log = open(os.path.join(home, "pueue.log")).read().splitlines() if os.path.exists(os.path.join(home, "pueue.log")) else []
         cron = open(os.path.join(home, "crontab.txt")).read() if os.path.exists(os.path.join(home, "crontab.txt")) else ""
@@ -137,9 +136,9 @@ def setup():
     assert not any("remove" in x for x in log), log
     c = clock("hub")
     assert c[0][0] == "@reboot" and "--gpu-log" not in c[0][1] and c[1:] == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"]
-                                                                            for t, sub in cfg.outputs("cron")], c
+                                                                            for t, sub in cfg.setting("cron")], c
     assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
-    ok("site setup (the hub, no scheduler): creates the core group and manual_groups; the boot step and OUTPUTS['cron'] go into its "
+    ok("site setup (the hub, no scheduler): creates the core group and manual_groups; the boot step and the cron setting go into its "
        "clock (run by taskq hub run), no agent is started there; crontab loses the agent's lines, keeps others")
 
     r, _, cron = run("site-pueue", crontab="MAILTO=x\n")
@@ -177,17 +176,22 @@ def setup():
         mt = f.read().replace('scheduler="pueue", root=WS1_ROOT,', 'scheduler="pueue", root=WS1_ROOT, repo="~/auto/demo",', 1)
     with open(os.path.join(cc, "machines.py"), "w") as f:
         f.write(mt)
-    with open(os.path.join(cc, "policy.py")) as f:
-        pt = re.sub(r"\n    cron=\((.*)\),\n", r'\n    cron=(\1, ("0 * * * *", "reg", "site-pueue")),\n', f.read(), count=1)
-    with open(os.path.join(cc, "policy.py"), "w") as f:
+    pd = os.path.join(home, "project")
+    os.makedirs(pd)
+    for n in os.listdir(fixture.FIX):
+        if n != ".taskq.toml":
+            os.symlink(os.path.join(fixture.FIX, n), os.path.join(pd, n))
+    with open(os.path.join(fixture.FIX, ".taskq.toml")) as f:
+        pt = re.sub(r"^cron = \[(.*)\]$", r'cron = [\1, ["0 * * * *", "reg", "site-pueue"]]', f.read(), count=1, flags=re.M)
+    with open(os.path.join(pd, ".taskq.toml"), "w") as f:
         f.write(pt)
-    r, _, _ = run("site-pueue", config=cc)
+    r, _, _ = run("site-pueue", config=cc, project=pd)
     assert r.returncode == 0, r.stdout + r.stderr
     c = clock("site-pueue")
     assert c[0][0] == "@reboot" and c[1:] == [["0 * * * *", f"bash {home}/auto/demo/bin/loop.sh reg"]], c
-    r, _, _ = run("hub", config=cc)
-    assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == 1 + len(cfg.outputs("cron")), clock("hub")
-    ok("site setup: an OUTPUTS['cron'] entry naming a machine goes into that machine's clock, calling entry in its repo, and not into the hub's")
+    r, _, _ = run("hub", config=cc, project=pd)
+    assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == 1 + len(cfg.setting("cron")), clock("hub")
+    ok("site setup: a cron entry naming a machine goes into that machine's clock, calling entry in its repo, and not into the hub's")
 
     r, log, _ = run("site-slurm")
     assert r.returncode == 1 and "has no pueue groups" in r.stderr and not log, (r.returncode, r.stderr, log)
@@ -300,9 +304,9 @@ def main():
     machine_names()
 
     # ---- slurm ----
-    old = dict(P.SLURM)
+    old = M.MACHINES["site-slurm2"]["jobs"]
     try:
-        P.SLURM["site-slurm2"] = dict(gpu={"long": ("3-00:00:00", 0), "normal": "1-00:00:00"})
+        M.MACHINES["site-slurm2"]["jobs"] = dict(old, gpu=dict(old["gpu"], qos={"long": ("3-00:00:00", 0), "normal": "1-00:00:00"}))
         pr = SL.probe("site-slurm2")
         assert "for q in long normal;" in pr and "CPU|" not in pr
         st = SL.status("site-slurm2", Fake([("sacctmgr", (0, "QOS|long|10|8|1\nQOS|normal||1|0\n"))]))
@@ -313,7 +317,7 @@ def main():
         assert SL.squeue("101|w|RUNNING|1:00|long|n1\n\n") == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
         ok("slurm.squeue: split each line on |, skip blank lines")
 
-        qos = P.SLURM["site-slurm2"]["gpu"]
+        qos = SL.qos_of("site-slurm2")["gpu"]
         assert SL.distribute(qos, st["counts"], 5, "gpu") == [("long", "3-00:00:00", 2, "gpu"), ("normal", "1-00:00:00", 3, "gpu")]
         assert SL.distribute(qos, st["counts"], 1, "gpu") == [("long", "3-00:00:00", 1, "gpu")]
         ok("slurm.distribute: in QOS order, each up to its own limit (SUBMIT_CAP when unreadable), never more than asked")
@@ -388,8 +392,7 @@ def main():
         assert "refill.slurm_plan(" in inspect.getsource(SL.plan) and "refill.pueue_plan(" in inspect.getsource(PQ.plan)
         ok("how many to start is computed only in refill (pueue_plan, slurm_plan); the types' plan reads state and calls it")
     finally:
-        P.SLURM.clear()
-        P.SLURM.update(old)
+        M.MACHINES["site-slurm2"]["jobs"] = old
 
     # ---- remote ----
     assert R.q("~") == "~" and R.q("~/st/a b") == "~/'st/a b'" and R.q("/scr/x") == "/scr/x"

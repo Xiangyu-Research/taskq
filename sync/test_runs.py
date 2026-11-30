@@ -85,9 +85,8 @@ os.makedirs(os.path.join(home, ".config", "taskq"))
 subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], env=GIT_ENV, check=True)
 os.makedirs(os.path.join(proj, "config"))
 git(proj, "init", "-q", "-b", "main")
-for name in ("machines.py", "policy.py"):
-    with open(os.path.join(proj, "config", name), "w") as f:
-        f.write(f"import runpy\nglobals().update({{k: v for k, v in runpy.run_path({os.path.join(fixture.CONFIG, name)!r}).items() if not k.startswith('__')}})\n")
+with open(os.path.join(proj, "config", "machines.py"), "w") as f:
+    f.write(f"import runpy\nglobals().update({{k: v for k, v in runpy.run_path({os.path.join(fixture.CONFIG, 'machines.py')!r}).items() if not k.startswith('__')}})\n")
 os.symlink(os.path.join(fixture.CONFIG, "specs"), os.path.join(proj, "config", "specs"))
 with open(os.path.join(proj, project.NAME), "w") as f:
     f.write(f'config = "config"\nplugins = [{json.dumps(fixture.PLUGINS)}]\n')
@@ -344,12 +343,12 @@ git(dclone, "push", "-q", "origin", "main")
 r = dev("status", "--json", cwd=dclone, **DC)
 ok("pushed since the hub last fetched: the hub fetches it", r.returncode == 0 and "behind" not in r.stderr
    and os.path.isfile(os.path.join(E, P.RUN_TREES_DIR, c3, project.NAME)), r.stderr)
-with open(os.path.join(dclone, "config", "policy.py"), "a") as f:
+with open(os.path.join(dclone, "config", "machines.py"), "a") as f:
     f.write("# changed here\n")
 r = dev("status", "--json", cwd=dclone, **DC)
 ok("changes not committed in the config dir: the hub runs the commit, and a line says what is not used", r.returncode == 0
-   and f"the hub runs commit {c3[:12]}" in r.stderr and "config/policy.py" in r.stderr, r.stderr)
-git(dclone, "checkout", "-q", "--", "config/policy.py")
+   and f"the hub runs commit {c3[:12]}" in r.stderr and "config/machines.py" in r.stderr, r.stderr)
+git(dclone, "checkout", "-q", "--", "config/machines.py")
 r = dev("--project", dclone, "status", "--json")
 r2 = dev("status", "--json", TASKQ_PROJECT=dclone)
 ok("--project and TASKQ_PROJECT: forwarded like a checkout found here", r.returncode == r2.returncode == 0 and r.stdout == r2.stdout

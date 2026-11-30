@@ -1,14 +1,13 @@
-"""Where config, plugins and state live: TASKQ_CONFIG (the dir holding machines.py and policy.py), TASKQ_PLUGINS (dirs holding
-recipes, relay plugins and progress readers, several separated by :), TASKQ_STATE (this machine's state dir), TASKQ_ROOT (processes on
-an executor: that machine's root). See "Switches and config" in queue/README.md.
+"""Where config, plugins and state live: the project file .taskq.toml (settings, schema.PROJECT_FIELDS), TASKQ_CONFIG (the dir
+holding machines.py), TASKQ_PLUGINS (dirs holding recipes, relay plugins and progress readers, several separated by :), TASKQ_STATE
+(this machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root). See "Switches and config" in queue/README.md.
 
-    import cfg; cfg.use_config()     add the config dir to sys.path, then import policy; machine table via cfg.mtab() (sites/mtab.py)
-    cfg.py get <key>                 one entry of policy.py's OUTPUTS (for bash; a tuple joins with spaces, a tuple of tuples one per line; empty when absent)
+    cfg.setting(key), cfg.auto(name) one project setting; machine table via cfg.mtab() (sites/mtab.py)
+    cfg.py get <key>                 one project setting (for bash; a list joins with spaces, a list of lists one per line; empty when absent)
     cfg.py state [name...]           this machine's state dir (or a path in it, ~ expanded)
     cfg.py data                      this process's data dir (data_dir; empty when absent)
-    cfg.py log <name>                where the log file <name>.log goes (~ expanded)
     cfg.py boot-log                  where this machine's @reboot output goes (boot_log)
-    cfg.py cron [machine]            OUTPUTS["cron"] entries that run on that machine (default the hub): "time<TAB>subcommand" per line
+    cfg.py cron [machine]            the cron setting's entries that run on that machine (default the hub): "time<TAB>subcommand" per line
     cfg.py gpu-log-dir               this machine's GPU usage records dir (gpu_log_dir)
     cfg.py repo                      the project's root (REPO)
 
@@ -22,9 +21,7 @@ the core, never other core modules.
                      VIEW_ROOTS  [dirs to build views from] (optional)
   consumers.py       CONSUMERS  {plugin name: consumer plugin} (hooks in consume.py, "Consumers" in queue/README.md)
   smoke.py           SMOKE  {recipe name: dict(by=[param names], params={...}, vars={...})} (smoke gate, see smoke_gate.py)
-  labels.py          STEPS  {step name: plain name} (pushes, progress report wording, monitor/plain.py)
-                     QUIET  [steps not listed in the progress report] (optional)
-                     PLAN_TITLES  function() -> {analysis number: title} (optional; a pueue label <number> or <number>_... becomes "analysis <number> <title>")
+  labels.py          PLAN_TITLES  function() -> {analysis number: title} (a pueue label <number> or <number>_... becomes "analysis <number> <title>")
   readers/*.py       PROGRESS, INFO, TRAINED (read by spec.py; stdlib only, sent to other machines over ssh)
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
 """
@@ -83,29 +80,79 @@ def local(*parts):
 
 
 # State dir: TASKQ_STATE > TASKQ_ROOT (processes on an executor: under the root, the task queue in queue/ and the rest in state/,
-# proto.STATE_IN_ROOT) > policy.py's OUTPUTS["state"] (default from schema.OUTPUT_FIELDS when absent)
+# proto.STATE_IN_ROOT) > the state setting
 
 
-_PROJECT = []
+_PROJECT = {}
+_SETTINGS = {}
+
+
+def project_dir():
+    """The dir holding .taskq.toml: TASKQ_PROJECT, else REPO."""
+    v = os.environ.get("TASKQ_PROJECT")
+    return os.path.abspath(os.path.expanduser(v)) if v else REPO
 
 
 def project_conf():
-    """The user's repo root .taskq.toml (project.py) -> dict; no such file -> None."""
-    if not _PROJECT:
+    """The project file (project_dir()/.taskq.toml, project.py) as written -> dict; no such file -> None (TASKQ_PROJECT names a
+    dir without one -> error: never fall back to the default state dir silently)."""
+    d = project_dir()
+    if d not in _PROJECT:
         pj = _project()
-        _PROJECT.append(pj.load(REPO) if os.path.isfile(os.path.join(REPO, pj.NAME)) else None)
-    return _PROJECT[0]
+        if os.path.isfile(os.path.join(d, pj.NAME)):
+            _PROJECT[d] = pj.load(d)
+        elif os.environ.get("TASKQ_PROJECT"):
+            raise ValueError(f"TASKQ_PROJECT {d} has no {pj.NAME}")
+        else:
+            _PROJECT[d] = None
+    return _PROJECT[d]
+
+
+def _repo_rel(p):
+    return p if os.path.isabs(p) else os.path.normpath(os.path.relpath(os.path.join(project_dir(), p), REPO))
+
+
+def settings():
+    """The project settings (schema.PROJECT_FIELDS, defaults filled in, auto over all on); path fields relative to REPO."""
+    d = project_dir()
+    if d not in _SETTINGS:
+        from schema import PROJECT_FIELDS, PROJECT_PATHS
+        conf = project_conf() or {}
+        out = {k: v[1] for k, v in PROJECT_FIELDS.items()}
+        out.update({k: v for k, v in conf.items() if k in PROJECT_FIELDS})
+        out["auto"] = {**PROJECT_FIELDS["auto"][1], **(conf.get("auto") or {})}
+        for k in PROJECT_PATHS:
+            v = out[k]
+            if isinstance(v, str):
+                out[k] = _repo_rel(v)
+            elif v:
+                out[k] = [_repo_rel(x) for x in v]
+        _SETTINGS[d] = out
+    return _SETTINGS[d]
+
+
+def setting(key):
+    """One project setting (unknown key -> KeyError)."""
+    s = settings()
+    if key not in s:
+        raise KeyError(f".taskq.toml has no field {key} (have: {', '.join(s)})")
+    return s[key]
+
+
+def auto(name):
+    """Is the automatic part name on (the auto setting)."""
+    return bool(settings()["auto"].get(name))
 
 
 def config_dir():
-    """Config dir: TASKQ_CONFIG > repo root .taskq.toml's config > <repo>/config when there is no .taskq.toml (like example/)."""
+    """Config dir: TASKQ_CONFIG > .taskq.toml's config > <project>/config when there is no .taskq.toml."""
     v = os.environ.get("TASKQ_CONFIG")
     if v:
         return os.path.expanduser(v)
     conf = project_conf()
     if conf is None:
-        return os.path.join(REPO, "config")
-    return os.path.normpath(os.path.join(REPO, conf.get("config", ".")))
+        return os.path.join(project_dir(), "config")
+    return os.path.normpath(os.path.join(project_dir(), conf.get("config", ".")))
 
 
 def mtab():
@@ -132,30 +179,9 @@ def use_config():
     return d
 
 
-def outputs(key):
-    """policy.py's OUTPUTS[key]; when absent or config dir has no policy.py -> schema.OUTPUT_FIELDS default (unknown key -> KeyError).
-    A stated config dir that is missing or a policy.py that cannot be read -> error (never silently fall back to the default state dir)."""
-    from schema import OUTPUT_FIELDS
-    if key not in OUTPUT_FIELDS:
-        raise KeyError(f"OUTPUTS has no field {key} (have: {', '.join(OUTPUT_FIELDS)})")
-    default = OUTPUT_FIELDS[key][1]
-    d = config_dir()
-    if d not in sys.path:
-        sys.path.insert(0, d)
-    try:
-        import policy
-    except ModuleNotFoundError as e:
-        if e.name != "policy":
-            raise
-        if (os.environ.get("TASKQ_CONFIG") or project_conf() is not None) and not os.path.isdir(d):
-            raise ValueError(f"config dir {d} does not exist (TASKQ_CONFIG or .taskq.toml config)") from None
-        return default
-    return getattr(policy, "OUTPUTS", {}).get(key, default)
-
-
 def state_home():
-    """The configured state dir (without expanding ~, ending in /): OUTPUTS["state"]."""
-    return outputs("state").rstrip("/") + "/"
+    """The configured state dir (without expanding ~, ending in /): the state setting."""
+    return setting("state").rstrip("/") + "/"
 
 
 def state(*parts, expand=True):
@@ -249,18 +275,17 @@ def machine_state(*parts):
 
 
 def cron(machine=None):
-    """OUTPUTS["cron"] entries that run on machine (default: the hub) → [(time, subcommand)]. An entry names its machine third, or
-    runs on the hub."""
+    """The cron setting's entries that run on machine (default: the hub) → [(time, subcommand)]. An entry names its machine third,
+    or runs on the hub."""
     hub = mtab().hub()
-    return [(e[0], e[1]) for e in outputs("cron") if (e[2] if len(e) > 2 else hub) == (machine or hub)]
+    return [(e[0], e[1]) for e in setting("cron") if (e[2] if len(e) > 2 else hub) == (machine or hub)]
 
 
 def boot_log():
-    """This machine's @reboot output (setup.sh's agent clock entry; the health check reads its last line): OUTPUTS["logs"] dir >
-    logs/ in this machine's own state dir (machine_state)."""
+    """This machine's @reboot output (setup.sh's agent clock entry; the health check reads its last line): logs/ in this machine's
+    own state dir (machine_state)."""
     P = _proto()
-    d = outputs("logs")
-    return os.path.expanduser(os.path.join(d, P.BOOT_LOG + ".log")) if d else machine_state(P.LOGS, P.BOOT_LOG + ".log")
+    return machine_state(P.LOGS, P.BOOT_LOG + ".log")
 
 
 def gpu_log_dir():
@@ -275,14 +300,14 @@ def env(name, default=None):
 
 
 def plugin_dirs():
-    """Plugin dirs: TASKQ_PLUGINS (even empty when set) > repo root .taskq.toml's plugins > no plugins without a .taskq.toml."""
+    """Plugin dirs: TASKQ_PLUGINS (even empty when set) > .taskq.toml's plugins > no plugins without a .taskq.toml."""
     v = os.environ.get("TASKQ_PLUGINS")
     if v is None:
         conf = project_conf()
         if conf is None:
             return []
         p = conf.get("plugins") or []
-        return [os.path.join(REPO, d) for d in ([p] if isinstance(p, str) else p)]
+        return [os.path.join(project_dir(), d) for d in ([p] if isinstance(p, str) else p)]
     return [os.path.expanduser(d) for d in v.split(os.pathsep) if d]
 
 
@@ -291,7 +316,7 @@ KINDS = {
     "relay_plugins": ("PLUGINS", "ACCEPTS", "VIEW_ROOTS"),
     "consumers": ("CONSUMERS",),
     "smoke": ("SMOKE",),
-    "labels": ("STEPS", "QUIET", "PLAN_TITLES"),
+    "labels": ("PLAN_TITLES",),
     "executors": ("EXECUTORS",),
 }
 
@@ -371,10 +396,10 @@ if __name__ == "__main__":
         print(REPO)
     elif a[:1] == ["get"] and len(a) == 2:
         try:
-            v = outputs(a[1])
+            v = setting(a[1])
         except KeyError as e:
             sys.exit(f"cfg.py get: {e.args[0]}")
-        if isinstance(v, (tuple, list)):  # a tuple joins with spaces; a tuple of tuples one per line
+        if isinstance(v, (tuple, list)):
             seq = (tuple, list)
             print(("\n" if any(isinstance(x, seq) for x in v) else " ").join(" ".join(map(str, x)) if isinstance(x, seq) else str(x) for x in v))
         else:

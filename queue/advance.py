@@ -2,8 +2,8 @@
 """Downstream steps (a step's after, group_after, FINAL) on the hub: each health check calls run.
 
 The order comes from flow/compile.py. Each round: queue instances whose dependencies are done; rerun a step when an input
-is newer than its done file; delete temp files once every user is done and fetched. HOLD (and taskq hold) is skipped;
-with policy.py AUTO["advance"] false only what would be queued is written. An error in the experiment table holds back only the instances it
+is newer than its done file; delete temp files once every user is done and fetched. Steps matching taskq hold are skipped;
+with advance off in .taskq.toml's [auto] only what would be queued is written. An error in the experiment table holds back only the instances it
 concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this round would do (health.py -n).
 """
 import fnmatch
@@ -21,7 +21,6 @@ cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import policy as P  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import relay_remote as RM  # noqa: E402
@@ -98,7 +97,7 @@ def plan(s):
     g = Graph(flow)
     inst = flow.instances
     queued = {t["key"]: t for t in mq["tasks"]}
-    holds = list(P.HOLD) + switches.holds()
+    holds = switches.holds()
     moving = fetching(s)
     try:
         miss = RM.store_op("done", dict(items={k: done_items(i) for k, i in inst.items()}))
@@ -217,7 +216,7 @@ def run(s, dry=False, tq=None, store=None, say=None):
     tq = tq or taskq_add
     store = store or RM.store_op
     todo, stuck = plan(s)
-    live = bool(P.AUTO.get("advance")) and not dry
+    live = cfg.auto("advance") and not dry
     did, lines = [], []
     for t in todo:
         if t["op"] == "rerun":

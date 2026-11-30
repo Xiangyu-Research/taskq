@@ -23,8 +23,7 @@ Commands:
                                  env is unknown
   mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (conda's
                                  second item, see worker_activate); exit 4 when the machine is unknown or has no conda
-  mtab.py fields                 field tables for the machine table, workers and policy
-  mtab.py fields --markdown [table...] the field tables as Markdown (schema.TABLES names, default all), with README markers
+  mtab.py fields [table...]      the config field tables (schema.TABLES names, default all)
   (taskq machines show [name...]: values computed from the table by the core, one JSON line, in queue/cli_json.py)
 """
 import datetime as dt
@@ -237,23 +236,12 @@ def working(name, w, t=None):
 # ---------------- pause ----------------
 
 def paused(name, t=None):
-    """Reason if this machine is paused right now (taskq pause, else policy.py's PAUSE); None when absent or expired. The
-    PAUSE expiry time is the hub's local time "YYYY-MM-DD HH:MM"."""
+    """Reason if this machine is paused right now (taskq pause); None when absent or expired."""
     try:
         import switches
-        r = switches.paused(name, t)
     except ImportError:
-        r = None
-    if r:
-        return r
-    import policy as P
-    x = (getattr(P, "PAUSE", None) or {}).get(name)
-    if not x:
         return None
-    until, why = x
-    import time
-    now = dt.datetime.fromtimestamp(time.time() if t is None else t).strftime("%Y-%m-%d %H:%M")
-    return why if until is None or now < until else None
+    return switches.paused(name, t)
 
 
 # ---------------- this machine, paths ----------------
@@ -505,14 +493,11 @@ def _value(name, field):
     return str(v)
 
 
-def fields_text():
+def fields_text(names=None):
     """The field tables as text (taskq machines fields)."""
     def show(d):
         return "\n".join(f"  {k:<14} {t:<10} {'required' if df is schema.REQUIRED else repr(df):<22} {doc}" for k, (t, df, doc) in d.items())
-    return "\n\n".join([f"machine table (MACHINES in machines.py, one entry per machine):\n{show(schema.MACHINE_FIELDS)}",
-                        f"pueue executor workers (each workers entry):\n{show(schema.WORKER_FIELDS)}",
-                        f"policy.py:\n{show(schema.POLICY_FIELDS)}",
-                        f"policy.py's OUTPUTS:\n{show(schema.OUTPUT_FIELDS)}"])
+    return "\n\n".join(f"{n}: {schema.TABLES[n]}\n{show(getattr(schema, n))}" for n in names or schema.TABLES)
 
 
 def main(argv):
@@ -534,7 +519,7 @@ def main(argv):
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
     usage = {"via": "<name>", "get": "<name|.> <field>", "q-env": "<group>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "groups": "[name|.]", "names": "[role|scheduler]"}
     nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "q-env": (1, 1), "groups": (0, 1),
-             "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES) + 1)}
+             "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
     lo, hi = nargs[cmd]
@@ -554,14 +539,9 @@ def main(argv):
             return err(str(e), 1)
         print(how if to is None else f"{how} {to}")
     elif cmd == "fields":
-        if not args:
-            print(fields_text())
-            return 0
-        tabs = args[1:] or list(schema.TABLES)
-        bad = [n for n in tabs if n not in schema.TABLES]
-        if args[0] != "--markdown" or bad:
-            return err(f"usage: {prog} fields [--markdown [{' '.join(schema.TABLES)}]]", 2)
-        print("\n\n".join(f"<!-- fields:{n} -->\n{schema.markdown(n)}\n<!-- /fields -->" for n in tabs))
+        if any(n not in schema.TABLES for n in args):
+            return err(f"usage: {prog} fields [{' '.join(schema.TABLES)}]", 2)
+        print(fields_text(args))
     elif cmd == "get":
         name = me if args[0] == "." else args[0]
         if name not in MACHINES:

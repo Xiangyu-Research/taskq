@@ -145,6 +145,7 @@ def kind(a):
 D = os.path.join(T, "srv")
 os.mkdir(D, 0o700)
 logs = []
+_project_was = os.environ.get("TASKQ_PROJECT")
 os.environ["TASKQ_PROJECT"] = "/somewhere/else"
 nolive = web.Documents(D, CMD, logs.append, os.path.join(T, "nolive.json")).get("echo", [])[0]
 ok("no live project recorded yet: failed, saying so, and nothing made", kind(nolive) == (500, "failed")
@@ -156,7 +157,7 @@ ok("a document: the command's last output line as it is, made in the file servic
    "age: seconds since its making began",
    a.status == 200 and a.raw == a.raw.strip() and body(a)["argv"] == ["echo", "key=a/b/1", "n=中"] and body(a)["live"] == LP
    and os.path.samefile(body(a)["cwd"], D) and body(a)["project"] == [] and a.gz is None and 0 < age < 10, (a, age))
-del os.environ["TASKQ_PROJECT"]
+os.environ["TASKQ_PROJECT"] = _project_was
 ok("kept: the same document and parameters again within API_CACHE come from memory, in whatever order the parameters are given",
    docs.get("echo", [("n", "中"), ("key", "a/b/1")])[0] is a and runs() == "se")
 b = docs.get("echo", [("key", "a/b/2"), ("n", "中")])[0]
@@ -518,8 +519,14 @@ home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T
 os.makedirs(os.path.join(home, ".config", "taskq"))
 os.makedirs(proj)
 os.mkdir(E, 0o700)
+_conf = web.project.load(fixture.FIX)
+for _k in ("config", "plugins", "experiments", "bundle", "code_dirs", "env_script"):
+    if isinstance(_conf.get(_k), str):
+        _conf[_k] = os.path.join(fixture.FIX, _conf[_k])
+    elif _conf.get(_k):
+        _conf[_k] = [os.path.normpath(os.path.join(fixture.FIX, x)) for x in _conf[_k]]
 with open(os.path.join(proj, web.project.NAME), "w") as f:
-    f.write(f"config = {json.dumps(fixture.CONFIG)}\nplugins = [{json.dumps(fixture.PLUGINS)}]\n")
+    f.write(web.project.dump(_conf))
 with open(os.path.join(home, os.path.relpath(os.path.expanduser(P.LIVE), os.path.expanduser("~"))), "w") as f:
     json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
 web.record(E, ("127.0.0.1",))

@@ -4,7 +4,7 @@
 #   taskq pueue-add <group> [pueue add options, such as --label NAME] -- '<command>'  (this is queue/q)
 # Which groups each machine has, which GPU each uses and which env vars it gets are in the config dir's machines.py (setup.sh
 # creates groups from it); a group without a GPU sets CUDA_VISIBLE_DEVICES empty (no GPU visible). Every task gets the env vars
-# from policy.py's OUTPUTS["env_script"].
+# from .taskq.toml's env_script.
 # The command is written to a script file under ~/.local/state/taskq/pueue-add (kept 30 days) and queued as bash <file>: pueue
 # joins a command's words with spaces and runs them with sh -c, so quotes, source, [[ ]] and arrays would not survive otherwise.
 # To pin the code version and have the scheduler run it on an executor, use taskq add (bundle).

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""The commands in the example project's README work: run in a temp HOME, no other machines.
-  python3 queue/test_example.py
-"""
+"""The commands in the example project's README work: run on a copy of example/ in its own git repo (origin/main is its HEAD,
+so taskq add's preflight reads this tree, not upstream), in a temp HOME, no other machines.  python3 queue/test_example.py"""
 import os
 import shutil
 import subprocess
@@ -9,9 +8,13 @@ import sys
 import tempfile
 
 CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXAMPLE = os.path.join(CORE, "example")
 HOME = tempfile.mkdtemp(prefix="tq_example_")
 ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "HOME": HOME}
+EXAMPLE = os.path.join(HOME, "example")
+shutil.copytree(os.path.join(CORE, "example"), EXAMPLE)
+GIT = dict(ENV, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+for c in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "example"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+    subprocess.run(["git", *c], cwd=EXAMPLE, env=GIT, check=True, capture_output=True)
 fails = 0
 
 

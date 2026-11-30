@@ -22,7 +22,7 @@ ENV = dict(os.environ, TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_MACHINE="slurm-login
 ENV.pop("DEMO_RESULTS", None)
 sys.path.insert(0, HERE)
 fixture.use()
-ENV.update(TASKQ_CONFIG=fixture.CONFIG, TASKQ_PLUGINS=fixture.PLUGINS)
+ENV.update({k: os.environ[k] for k in ("TASKQ_PROJECT", "TASKQ_REPO", "TASKQ_CONFIG", "TASKQ_PLUGINS")})
 os.environ.update(TASKQ_DIR=TQ, TASKQ_LOCK_WAIT="0.05")  # lock retry interval in this process (try_lock cases that must not get it)
 import taskq  # noqa: E402
 from common import write_json  # noqa: E402
@@ -471,14 +471,14 @@ with open(os.path.join(TQ3, "tasks.jsonl"), "a") as f:
 rc, out, _ = tq3("status")
 check("a task that cannot be resolved shows bad and does not affect others", rc == 0 and "bad" in out)
 
-# machines restricts which machines may claim it (inference only on Slurm)
-tq3("add", "--nice", "-100", "--recipe", "command", "key=toy/m", "cmd=true", "env=base", "out=toy/m", 'done=["DONE"]', 'machines=["slurm-login"]')
+# place restricts which machines may claim it (inference only on Slurm)
+tq3("add", "--nice", "-100", "--recipe", "command", "key=toy/m", "cmd=true", "env=base", "out=toy/m", 'done=["DONE"]', 'place=["slurm-login"]')
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "710", "--envs", "base"],
                    env=dict(ENV3, TASKQ_MACHINE="pueue-host"), capture_output=True, text=True)
-check("next: not claimed when machines does not list this machine", r.returncode == 10)
+check("next: not claimed when place does not list this machine", r.returncode == 10)
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "711", "--envs", "base"],
                    env=dict(ENV3, TASKQ_MACHINE="slurm-login"), capture_output=True, text=True)
-check("next: claimed by nice order when machines lists this machine", r.returncode == 0 and r.stdout.startswith("toy/m"))
+check("next: claimed by nice order when place lists this machine", r.returncode == 0 and r.stdout.startswith("toy/m"))
 # device=cpu tasks go only to CPU workers (--device cpu); without --device (GPU workers, older running workers) they are not claimed
 tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/c", "cmd=true", "env=base", "out=toy/c", 'done=["DONE"]', "device=cpu")
 rc, out, _ = tq3("next", "--worker", "712", "--envs", "base")

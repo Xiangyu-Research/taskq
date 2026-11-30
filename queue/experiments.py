@@ -1,4 +1,4 @@
-"""Read every experiment table (policy.py's OUTPUTS["experiments"] in the config dir, a glob relative to the repo root) and expand
+"""Read every experiment table (the experiments setting in .taskq.toml, a wildcard path) and expand
 it into tasks. taskq.py (add --exp, resolving queued tasks), flow/compile.py (step instances and order) and the ledger all read
 from here; analysis scripts look up the owning experiment's declarations by model dir (name-of, names_of).
 
@@ -87,7 +87,7 @@ def load():
     if "exps" in _cache:
         return _cache["exps"], _cache["final"]
     exps, final, errs = [], [], []
-    pat = cfg.outputs("experiments")
+    pat = cfg.setting("experiments")
     for path in sorted(glob.glob(os.path.join(REPO, pat))) if pat else []:
         rq, rel = os.path.basename(os.path.dirname(path)), os.path.relpath(path, REPO)
         try:
@@ -138,6 +138,27 @@ def load():
     _cache["errors"] = errs
     _cache["exps"], _cache["final"] = exps, final
     return exps, final
+
+
+def named_steps():
+    """Every step in the tables by name (the first of each name; check reports same-named steps that differ in place, label or
+    quiet) -> {name: step}."""
+    if "named" not in _cache:
+        exps, final = load()
+        named = {}
+        for st in [x for e in exps for x in e["after"] + e["group_after"]] + final:
+            named.setdefault(st["name"], st)
+        _cache["named"] = named
+    return _cache["named"]
+
+
+def place_of(name):
+    """The place of the step called name (None = any executor). Not in the tables while they have errors -> SpecError (it may be
+    in an entry left out); not in them at all -> None."""
+    st = named_steps().get(name)
+    if st is None and errors():
+        raise _missing(f"step {name} is not in the experiment tables, so its place is unknown")
+    return st.get("place") if st else None
 
 
 def _msg(err):
@@ -337,7 +358,7 @@ def main(argv):
             return fail(err)
         print(USAGE.replace("experiments.py", prog), file=sys.stderr)
         return 2
-    ap = argparse.ArgumentParser(prog=prog, description="experiment table (OUTPUTS[\"experiments\"])",
+    ap = argparse.ArgumentParser(prog=prog, description="experiment table (.taskq.toml's experiments)",
                                  epilog=USAGE.replace("experiments.py", prog), formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list", help="entries of the experiment tables")

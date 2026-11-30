@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Day-to-day switches (queue/switches.py) and what reads them:
-  1. no hub database: no switches, policy.py defaults; set / clear / expiry each write one event; bad names, values, machines
+  1. no hub database: no switches; set / clear / expiry each write one event; bad names, values, machines
      and workers are refused; prune removes what has ended;
   2. readers: holds, pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
   3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.pueue_plan skips a drained worker,

@@ -1,7 +1,7 @@
 # Notes for Claude Code: changing the taskq core
 
 taskq is a general task scheduler (the hub queue lives on the hub; executors join through the machine table). A project uses it only
-through a config dir (`machines.py`, `policy.py`), a plugins dir and the command line; structure, commands and conventions are in
+through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins dir and the command line; structure, commands and conventions are in
 `README.md` and `queue/README.md`.
 
 ## Sync and release
@@ -63,6 +63,6 @@ through a config dir (`machines.py`, `policy.py`), a plugins dir and the command
   Follow these three rules when adding a new result path, and add a "copied halfway" test.
 - A command's `--json` output is one JSON line, its field table in `proto.py`, with a `version`; only frozen commands read back over ssh
   start with `@@JSON `.
-- Config fields are defined only in `queue/schema.py` (type, default, description), and `check` reports unknown fields against it; the
-  README's field tables are generated from it, and the command table matches `bin/taskq` (`test_readme.py` checks); README describes only
-  current general mechanisms, never history or dates, and project-specific notes stay in the project.
+- Config fields are defined only in `queue/schema.py` (type, default, description), and `check` reports unknown fields against it;
+  `taskq machines fields` prints them (README links there, no copies), and the command table matches `bin/taskq` (`test_readme.py`
+  checks); README describes only current general mechanisms, never history or dates, and project-specific notes stay in the project.

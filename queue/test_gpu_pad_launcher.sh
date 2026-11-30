@@ -1,5 +1,5 @@
 #!/bin/bash
-# GPU pad launcher (gpu_pad_start.sh): when sourced through an env script (policy.py's OUTPUTS["env_script"], testdata/env.sh here),
+# GPU pad launcher (gpu_pad_start.sh): when sourced through an env script (.taskq.toml's env_script, testdata/env.sh here),
 # when it starts, that it starts only once, and that it restarts after a failure.  bash queue/test_gpu_pad_launcher.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,12 +23,16 @@ for c in bash sh python3 dirname mkdir date nohup nice sleep cat tr env wc; do
 done
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/nvidia-smi"
 chmod +x "$T/bin/nvidia-smi"
+printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(1, 2, 3))}\n' > "$T/machines_pad.py"
+mkdir -p "$T/conf_pad" "$T/conf_nopad"; mv "$T/machines_pad.py" "$T/conf_pad/machines.py"
+sed 's/, gpu_pad=(1, 2, 3)//' "$T/conf_pad/machines.py" > "$T/conf_nopad/machines.py"
 cat > "$T/fake_pad.py" <<'EOF'
 import os
 import sys
 import time
 with open(os.environ["FAKE_PAD_ARGS"], "a") as f:
-    f.write(" ".join(sys.argv[1:]) + f" pid={os.getpid()} ppid={os.getppid()}\n")
+    env = " ".join(f"{k}={os.environ.get('TASKQ_GPU_PAD_' + k.upper() + '_MIB')}" for k in ("floor", "target", "high"))
+    f.write(" ".join(sys.argv[1:]) + f" pid={os.getpid()} ppid={os.getppid()}" + (f" {env}" if os.environ.get("FAKE_PAD_ENV") else "") + "\n")
 if os.environ.get("FAKE_PAD_FAIL_ONCE") == "1" and not os.path.exists(os.environ["FAKE_PAD_FAILED"]):
     open(os.environ["FAKE_PAD_FAILED"], "w").close()
     sys.exit(1)
@@ -42,8 +46,7 @@ source_it() {
     (
         export PATH=$path TASKQ_DATA=$T/bt TASKQ_GPU_PAD_SCRIPT=$T/fake_pad.py \
                TASKQ_ROOT=$T/root TASKQ_GPU_PAD_RETRY_DELAY=0.1 \
-               FAKE_PAD_ARGS=$T/args FAKE_PAD_FAILED=$T/failed \
-               TASKQ_GPU_PAD_FLOOR_MIB=1 TASKQ_GPU_PAD_TARGET_MIB=2 TASKQ_GPU_PAD_HIGH_MIB=3
+               FAKE_PAD_ARGS=$T/args FAKE_PAD_FAILED=$T/failed TASKQ_CONFIG=$T/conf_pad
         local kv
         for kv in "$@"; do export "$kv"; done
         source "$ENV_SCRIPT"
@@ -54,8 +57,7 @@ source_it_twice() {
         export PATH=$T/bin TASKQ_DATA=$T/bt TASKQ_GPU_PAD_SCRIPT=$T/fake_pad.py \
                TASKQ_ROOT=$T/root TASKQ_GPU_PAD_RETRY_DELAY=0.1 \
                FAKE_PAD_ARGS=$T/args FAKE_PAD_FAILED=$T/failed \
-               SLURM_JOB_ID=2001 CUDA_VISIBLE_DEVICES=0 \
-               TASKQ_GPU_PAD_FLOOR_MIB=1 TASKQ_GPU_PAD_TARGET_MIB=2 TASKQ_GPU_PAD_HIGH_MIB=3
+               SLURM_JOB_ID=2001 CUDA_VISIBLE_DEVICES=0 TASKQ_CONFIG=$T/conf_pad
         source "$ENV_SCRIPT"
         source "$ENV_SCRIPT"
     )
@@ -96,14 +98,12 @@ reset; source_it "$T/bin" SLURM_JOB_ID=1005 CUDA_VISIBLE_DEVICES=0 TASKQ_TEST_FA
 sleep 0.3; check "test env TASKQ_TEST_FAKEBIN: does not start" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1006 CUDA_VISIBLE_DEVICES=0 QUEUE_TEST_DIR=$T
 sleep 0.3; check "test env QUEUE_TEST_DIR: does not start" test "$(lines)" -eq 0
-printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(1, 2, 3))}\n' > "$T/machines_pad.py"
-mkdir -p "$T/conf_pad" "$T/conf_nopad"; mv "$T/machines_pad.py" "$T/conf_pad/machines.py"
-sed 's/, gpu_pad=(1, 2, 3)//' "$T/conf_pad/machines.py" > "$T/conf_nopad/machines.py"
-reset; source_it "$T/bin" SLURM_JOB_ID=1014 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_FLOOR_MIB= TASKQ_GPU_PAD_TARGET_MIB= TASKQ_GPU_PAD_HIGH_MIB= TASKQ_CONFIG=$T/conf_nopad
-sleep 0.3; check "no gpu_pad in the machine table and no thresholds in the environment: does not start" test "$(lines)" -eq 0
-reset; source_it "$T/bin" SLURM_JOB_ID=1015 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_FLOOR_MIB= TASKQ_GPU_PAD_TARGET_MIB= TASKQ_GPU_PAD_HIGH_MIB= TASKQ_CONFIG=$T/conf_pad
+reset; source_it "$T/bin" SLURM_JOB_ID=1014 CUDA_VISIBLE_DEVICES=0 TASKQ_CONFIG=$T/conf_nopad \
+    TASKQ_GPU_PAD_FLOOR_MIB=1 TASKQ_GPU_PAD_TARGET_MIB=2 TASKQ_GPU_PAD_HIGH_MIB=3
+sleep 0.3; check "no gpu_pad in the machine table: does not start (thresholds in the environment are not read)" test "$(lines)" -eq 0
+reset; source_it "$T/bin" SLURM_JOB_ID=1015 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_FLOOR_MIB=9 FAKE_PAD_ENV=1
 waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
-check "thresholds from the machine table gpu_pad: starts" test "$(lines)" -eq 1
+check "thresholds from the machine table gpu_pad: starts with them" bash -c "test $(lines) -eq 1 && grep -q 'floor=1 target=2 high=3' '$T/args'"
 reset; source_it "$T/bin" SLURM_JOB_ID=1007 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD=0
 sleep 0.3; check "TASKQ_GPU_PAD=0: does not start" test "$(lines)" -eq 0
 reset; mkdir -p "$(dirname "$SWITCH")"; touch "$SWITCH"
