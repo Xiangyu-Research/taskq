@@ -83,9 +83,12 @@ def mark(c):
 def err(kind, text):
     print(json.dumps(dict(version=1, error=dict(kind=kind, text=text))))
 mark("s")
+time.sleep(float(p.get("t", os.environ.get("FAKE_DELAY") or 0)))
 code = 0
-if name in ("echo", "slow", "big"):
-    time.sleep(float(p.get("t", 0)))
+if name == "flaky" and os.environ.get("FAKE_FAIL"):
+    sys.stderr.write("RuntimeError: not this time\\n")
+    code = 1
+elif name in ("echo", "slow", "big", "flaky"):
     print("a line before the document")
     sys.stdout.flush()
     sys.stdout.buffer.write(json.dumps(dict(version=1, argv=sys.argv[1:], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
@@ -178,33 +181,36 @@ os.mkdir(D, 0o700)
 logs = []
 os.environ["TASKQ_PROJECT"] = "/somewhere/else"
 docs = web.Documents(D, CMD, logs.append)
-a = docs.get("echo", [("key", "a/b/1"), ("n", "中")])
+a, age = docs.get("echo", [("key", "a/b/1"), ("n", "中")])
 ok("a document: the command's last output line as it is, made in the file service's dir with the document and its parameters "
-   "as arguments and without this process's project variables (the command finds the hub's live project itself)",
+   "as arguments and without this process's project variables (the command finds the hub's live project itself); its age: "
+   "seconds since its making began",
    a.status == 200 and a.raw == a.raw.strip() and body(a)["argv"] == ["echo", "key=a/b/1", "n=中"] and os.path.samefile(body(a)["cwd"], D)
-   and body(a)["project"] == [] and a.gz is None, a)
+   and body(a)["project"] == [] and a.gz is None and 0 < age < 10, (a, age))
 del os.environ["TASKQ_PROJECT"]
 ok("kept: the same document and parameters again within API_CACHE come from memory, in whatever order the parameters are given",
-   docs.get("echo", [("n", "中"), ("key", "a/b/1")]) is a and runs() == "se")
-b = docs.get("echo", [("key", "a/b/2"), ("n", "中")])
+   docs.get("echo", [("n", "中"), ("key", "a/b/1")])[0] is a and runs() == "se")
+b = docs.get("echo", [("key", "a/b/2"), ("n", "中")])[0]
 ok("kept by parameters: another value is another document", b is not a and body(b)["argv"][1] == "key=a/b/2" and runs() == "se")
-docs.slots[("echo", (("key", "a/b/1"), ("n", "中")))][1] -= P.API_CACHE
-ok("made again once it is API_CACHE old", docs.get("echo", [("key", "a/b/1"), ("n", "中")]) is not a and runs() == "se")
-big = docs.get("big", [])
+docs.slots[("echo", (("key", "a/b/1"), ("n", "中")))].made -= P.API_CACHE
+ok("made again once it is API_CACHE old", docs.get("echo", [("key", "a/b/1"), ("n", "中")])[0] is not a and runs() == "se")
+big = docs.get("big", [])[0]
 ok("an answer over 1 KB is also kept compressed", big.gz is not None and gzip.decompress(big.gz) == big.raw and len(big.raw) > 5000)
 runs()
-g = docs.get("gone", [])
+g = docs.get("gone", [])[0]
 ok("a refusal the command prints is passed on with its kind's status, and kept like any answer",
    kind(g) == (404, "not_found") and body(g) == dict(version=P.API_VERSION, error=dict(kind="not_found", text="no such thing"))
-   and tuple(body(g)) == P.API_ERROR and docs.get("gone", []) is g and runs() == "se" and kind(docs.get("bad", [])) == (400, "bad_request"))
-c = docs.get("crash", [])
+   and tuple(body(g)) == P.API_ERROR and docs.get("gone", [])[0] is g and runs() == "se" and kind(docs.get("bad", [])[0]) == (400, "bad_request"))
+c = docs.get("crash", [])[0]
 ok("a command that fails without such an object: failed, with its exit code and last error line, and a line in the log",
    kind(c) == (500, "failed") and "exit 1" in body(c)["error"]["text"] and "ValueError: boom" in body(c)["error"]["text"]
    and any("crash" in x and "ValueError: boom" in x for x in logs), (body(c), logs))
+runs()
+ok("a failure is not kept: asked again, it is made again", docs.get("crash", [])[0] is not c and runs() == "se")
 ok("failed too: exit 2 without an object (a usage message is not a bad request), an object with exit 0, a kind that is not one, "
-   "output that is not JSON", [kind(docs.get(n, [])) for n in ("usage", "liar", "odd", "text")] == [(500, "failed")] * 4)
+   "output that is not JSON", [kind(docs.get(n, [])[0]) for n in ("usage", "liar", "odd", "text")] == [(500, "failed")] * 4)
 web.P.API_TIMEOUT = 0.4
-t = docs.get("slow", [("t", "5")])
+t = docs.get("slow", [("t", "5")])[0]
 web.P.API_TIMEOUT = 60
 ok("a document not made within API_TIMEOUT: timeout", kind(t) == (503, "timeout") and "0.4 s" in body(t)["error"]["text"], body(t))
 ok("every refusal status is the one proto.API_ERRORS gives its kind, and none is 502 or 504 (Cloudflare replaces those, unsigned)",
@@ -212,7 +218,7 @@ ok("every refusal status is the one proto.API_ERRORS gives its kind, and none is
    and not {502, 504} & set(P.API_ERRORS.values()))
 runs()
 got = []
-ts = [threading.Thread(target=lambda: got.append(docs.get("slow", [("t", "0.5")]))) for _ in range(6)]
+ts = [threading.Thread(target=lambda: got.append(docs.get("slow", [("t", "0.5")])[0])) for _ in range(6)]
 [x.start() for x in ts]
 [x.join() for x in ts]
 ok("requests for a document being made wait for it: made once, the same answer for all", runs() == "se" and len(got) == 6 and all(x is got[0] for x in got))
@@ -225,15 +231,86 @@ web.P.API_BUILDS = 4
 ok("at most API_BUILDS documents are made at once; the others wait their turn", runs() == "sesese")
 web.P.API_KEPT = 2
 few = web.Documents(D, CMD)
-k1, k2, k3 = (few.get("echo", [("i", str(i))]) for i in range(3))
+k1, k2, k3 = (few.get("echo", [("i", str(i))])[0] for i in range(3))
 ok("at most API_KEPT answers are kept: with every place fresh, a further document is made each time it is asked for",
-   len(few.slots) == 2 and few.get("echo", [("i", "0")]) is k1 and few.get("echo", [("i", "1")]) is k2 and runs() == "sesese"
-   and few.get("echo", [("i", "2")]) is not k3 and runs() == "se")
+   len(few.slots) == 2 and few.get("echo", [("i", "0")])[0] is k1 and few.get("echo", [("i", "1")])[0] is k2 and runs() == "sesese"
+   and few.get("echo", [("i", "2")])[0] is not k3 and runs() == "se")
 for s in few.slots.values():
-    s[1] -= P.API_CACHE
-k3 = few.get("echo", [("i", "2")])
-ok("a place is free again once its answer is API_CACHE old", few.get("echo", [("i", "2")]) is k3 and list(few.slots) == [("echo", (("i", "2"),))])
+    s.made -= P.API_CACHE
+k3 = few.get("echo", [("i", "2")])[0]
+ok("past API_KEPT, the oldest answer that is not fresh makes way (the others may still stand in)",
+   few.get("echo", [("i", "2")])[0] is k3 and sorted(few.slots) == [("echo", (("i", "1"),)), ("echo", (("i", "2"),))])
+few.slots[("echo", (("i", "1"),))].made -= P.API_STALE
+few.get("echo", [("i", "3")])
+ok("one that can no longer stand in (API_STALE old) makes way first", sorted(few.slots) == [("echo", (("i", "2"),)), ("echo", (("i", "3"),))])
 web.P.API_KEPT = 64
+runs()
+
+
+def settle(d, key, most=20):
+    end = time.monotonic() + most
+    while d.slots[key].building is not None and time.monotonic() < end:
+        time.sleep(0.05)
+
+
+def timed(d, name, params):
+    t0 = time.monotonic()
+    a, age = d.get(name, params)
+    return a, age, time.monotonic() - t0
+
+
+web.P.API_WAIT = 0.3
+st = web.Documents(D, CMD)
+K, KK = [("i", "s")], ("echo", (("i", "s"),))
+first = st.get("echo", K)[0]
+st.slots[KK].made -= P.API_CACHE
+os.environ["FAKE_DELAY"] = "1.5"
+runs()
+got, age, took = timed(st, "echo", K)
+ok("a slow new answer: after API_WAIT the document kept from before stands in (made since the last change, at most API_STALE old), "
+   "with its age", got is first and 0.25 < took < 1.2 and P.API_CACHE <= age < P.API_CACHE + 3, (took, age))
+settle(st, KK)
+second, age, took = timed(st, "echo", K)
+ok("the new one is still made meanwhile and serves the next request at once", second is not first and runs() == "se" and took < 0.2 and age < 3, (took, age))
+st.slots[KK].made -= P.API_CACHE
+st.forget()
+third, age, took = timed(st, "echo", K)
+ok("after a change to the queue (forget) nothing stands in: the request waits for the new answer", third is not second and took > 1.3 and age < 3, took)
+st.slots[KK].made -= P.API_STALE
+fourth, age, took = timed(st, "echo", K)
+ok("nor does one older than API_STALE", fourth is not third and took > 1.3, took)
+runs()
+os.environ["FAKE_DELAY"] = "1.0"
+st.slots[KK].made -= P.API_CACHE
+early = []
+th = threading.Thread(target=lambda: early.append(timed(st, "echo", K)))
+th.start()
+time.sleep(0.4)
+st.forget()
+after, age, took = timed(st, "echo", K)
+th.join()
+ok("a request after a change does not take an answer whose making began before the change: it is made once more for it, while the "
+   "request before the change got the stand-in", early[0][0] is fourth and after is not fourth and took > 1.2 and runs() == "sese"
+   and st.slots[KK].answer is after, (early, took))
+settle(st, KK)
+os.environ["FAKE_DELAY"] = ""
+FK = ("flaky", ())
+good = st.get("flaky", [])[0]
+st.slots[FK].made -= P.API_CACHE
+os.environ["FAKE_FAIL"] = "1"
+got, age, took = timed(st, "flaky", [])
+settle(st, FK)
+ok("a failure with a document to stand in: the stand-in at once, and the failure is not kept",
+   got is good and took < 1.2 and st.slots[FK].answer is good and st.slots[FK].last[0].status == 500, took)
+del os.environ["FAKE_FAIL"]
+gone = st.get("gone", [])[0]
+st.slots[("gone", ())].made -= P.API_CACHE
+os.environ["FAKE_DELAY"] = "1.0"
+again, age, took = timed(st, "gone", [])
+ok("a refusal does not stand in: the request waits for the new answer", again is not gone and took > 0.9, took)
+settle(st, ("gone", ()))
+os.environ["FAKE_DELAY"] = ""
+web.P.API_WAIT = 10
 runs()
 
 # ---------------- the front proxy record ----------------
@@ -307,8 +384,8 @@ ok("hello: the API version and who the caller is, as the front proxy names them"
    and tuple(json.loads(b_)["caller"]) == P.API_CALLER and json.loads(b_)["caller"]["kind"] in P.API_CALLERS and h["Content-Type"].startswith("application/json"))
 runs()
 s, b_, h = ask(port, API + "echo?key=a%2Fb%2F1&n=%E4%B8%AD", **USER)
-ok("a document: its parameters from the query", s == 200 and json.loads(b_)["argv"] == ["echo", "key=a/b/1", "n=中"] and h["Content-Type"].startswith("application/json")
-   and "Content-Encoding" not in h and runs() == "se")
+ok("a document: its parameters from the query; Age: seconds since its making began", s == 200 and json.loads(b_)["argv"] == ["echo", "key=a/b/1", "n=中"]
+   and h["Content-Type"].startswith("application/json") and "Content-Encoding" not in h and runs() == "se" and h.get("Age", "x").isdigit() and int(h["Age"]) < 10, h)
 ok("a query that cannot be taken: bad_request with the reason, and no document is made",
    err(ask(port, API + "echo?key", **USER)) == (400, "bad_request") and err(ask(port, API + "echo?k=1&k=2", **USER)) == (400, "bad_request")
    and "given twice" in json.loads(ask(port, API + "echo?k=1&k=2", **USER)[1])["error"]["text"] and runs() == "")

@@ -793,9 +793,11 @@ API_VERSION = 1               # in the path and in every document; fields are ad
 # POST <mount><API_PATH><action> with a JSON object of its parameters as the body (application/json) -> API_DONE
 API_PATH = "api/v1/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
-API_TIMEOUT = 60              # seconds one document may take
+API_TIMEOUT = 60              # seconds one document may take (it is not made then)
+API_WAIT = 10                 # seconds a request waits for a new answer when the document kept may stand in (sync/web.py Documents)
+API_STALE = 900               # the oldest a document kept may be to stand in; Age (header): seconds since an answer began to be made
 API_BUILDS = 4                # documents made at once; further requests wait
-API_KEPT = 64                 # answers kept for API_CACHE
+API_KEPT = 64                 # answers kept; past that, the oldest one that is not fresh makes way
 API_PARAMS = (8, 512)         # most parameters in one request, longest value in characters
 API_NAME = r"[a-z][a-z0-9_]*"  # a document's, an action's or a parameter's name
 API_HELLO = ("api", "caller")  # api: API_VERSION; caller: API_CALLER

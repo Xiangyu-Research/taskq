@@ -255,7 +255,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.send_response({"redirect": 302, "unsigned_401": 401, "proxy": 504}.get(m, 200))
         if m == "redirect":
             self.send_header("Location", "https://auth.example.org/?rd=x")
-        sig = {"signed": nonce, "old": "0" * 32, "html": nonce}.get(m)
+        sig = {"signed": nonce, "old": "0" * 32, "html": nonce, "aged": nonce, "young": nonce}.get(m)
+        if m in ("aged", "young"):
+            self.send_header("Age", "75" if m == "aged" else str(P.API_CACHE - 1))
         if m in ("html", "proxy"):
             body = b"<html>sign in</html>" if m == "html" else PROXY_PAGE
         if sig:
@@ -290,9 +292,14 @@ FLOGIN = os.path.join(T, "fake_login.json")
 with open(os.open(FLOGIN, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
     json.dump(dict(url=FURL, device="mac", secret=mac["secret"], t=1), f)
 said = {}
-for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew", "proxy"):
+for m in ("signed", "unsigned", "old", "html", "redirect", "unsigned_401", "skew", "proxy", "aged", "young"):
     MODE["now"] = m
-    said[m] = dev("problems", TASKQ_LOGIN=FLOGIN) if m in ("html",) else dev("login", TASKQ_LOGIN=FLOGIN)
+    said[m] = (dev("problems", TASKQ_LOGIN=FLOGIN) if m in ("html",) else dev("hub", "get", "summary", TASKQ_LOGIN=FLOGIN) if m in ("aged", "young")
+               else dev("login", TASKQ_LOGIN=FLOGIN))
+ok("a document the hub kept from before (Age API_CACHE or more, while it makes a new one): used, and said how old, on stderr",
+   said["aged"].returncode == 0 and json.loads(said["aged"].stdout)["api"] == 1
+   and "the hub is slow to make a new summary; this one is from 75 s ago" in said["aged"].stderr
+   and said["young"].returncode == 0 and "slow" not in said["young"].stderr, (said["aged"].stderr, said["young"].stderr))
 ok("a stand-in that signs for the request is taken (this test's own check)", said["signed"].returncode == 0, said["signed"].stderr)
 ok("an answer without the hub's signature for this request is not used: none, or one made for another request",
    all(said[m].returncode == 1 and "is not signed by the hub for this request" in said[m].stderr for m in ("unsigned", "old")), [said[m].stderr for m in ("unsigned", "old")])

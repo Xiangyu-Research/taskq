@@ -153,8 +153,8 @@ class Hub:
         self.url, self.name, self.secret = login["url"], login["device"], login["secret"]
 
     def ask(self, target, body=None, timeout=TIMEOUT):
-        """GET target (path and query, exactly as sent), or POST body (JSON) to it -> (status, body) of an answer the hub signed
-        for that request; raises Failed (gone: the hub may not have answered at all, so trying again may help)."""
+        """GET target (path and query, exactly as sent), or POST body (JSON) to it -> (status, body, headers) of an answer the hub
+        signed for that request; raises Failed (gone: the hub may not have answered at all, so trying again may help)."""
         method = "GET" if body is None else "POST"
         auth, nonce = devices.credential(self.name, self.secret, method, target, body or b"")
         head = {"Authorization": auth, "User-Agent": P.DEVICE_UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
@@ -191,7 +191,7 @@ class Hub:
         if not hmac.compare_digest(sig or "", devices.reply_sig(self.secret, self.name, nonce, status, body)):
             raise Failed(f"the answer from {self.url} (HTTP {status}) is not signed by the hub for this request: another server at that "
                          "address, or it was changed on the way; not used")
-        return status, body
+        return status, body, head
 
     def refused(self, head):
         try:
@@ -209,7 +209,7 @@ class Hub:
         if not re.fullmatch(P.API_NAME, name):
             raise Refused("not_found", f"no document {name}", None)
         q = urllib.parse.urlencode(list(params), quote_via=urllib.parse.quote)
-        status, body = self.ask(P.DEVICE_PREFIX + P.API_PATH + name + (f"?{q}" if q else ""))
+        status, body, head = self.ask(P.DEVICE_PREFIX + P.API_PATH + name + (f"?{q}" if q else ""))
         try:
             o = json.loads(body)
         except ValueError:
@@ -217,13 +217,14 @@ class Hub:
         if not isinstance(o, dict):
             raise Failed(f"the hub's answer for {name} is not a JSON object (HTTP {status})")
         if status == 200:
+            stood_in(name, head.get("Age"))
             return o, body
         e = o.get("error") if isinstance(o.get("error"), dict) else {}
         raise Refused(str(e.get("kind")), str(e.get("text")), body)
 
     def run(self, target, body=None, timeout=READ_TIMEOUT):
         """Start, read or stop a run -> its state (proto.API_RUN); raises Refused or Failed."""
-        status, raw = self.ask(P.DEVICE_PREFIX + P.API_PATH + target, body, timeout)
+        status, raw, _ = self.ask(P.DEVICE_PREFIX + P.API_PATH + target, body, timeout)
         try:
             o = json.loads(raw)
         except ValueError:
@@ -244,7 +245,7 @@ class Hub:
 
     def hello(self):
         """-> the caller the hub sees (proto.API_CALLER); raises Failed unless it is this device."""
-        status, body = self.ask(P.DEVICE_PREFIX + P.API_PATH)
+        status, body, _ = self.ask(P.DEVICE_PREFIX + P.API_PATH)
         try:
             c = json.loads(body)["caller"]
         except (ValueError, KeyError, TypeError):
@@ -252,6 +253,17 @@ class Hub:
         if status != 200 or not isinstance(c, dict) or (c.get("kind"), c.get("name")) != ("device", self.name):
             raise Failed(f"the hub at {self.url} did not answer as expected (HTTP {status}): {body[:200].decode('utf-8', 'replace')}")
         return c
+
+
+def stood_in(name, age):
+    """A document the hub kept from before, given while it makes a new one (its Age is API_CACHE or more): say how old, on stderr."""
+    try:
+        age = int(age)
+    except (TypeError, ValueError):
+        return
+    if age >= P.API_CACHE:
+        print(f"taskq: the hub is slow to make a new {name}; this one is from {age} s ago" if age < 120 else
+              f"taskq: the hub is slow to make a new {name}; this one is from {views.ago(age)} ago", file=sys.stderr)
 
 
 # ---------------- commands answered by the hub ----------------

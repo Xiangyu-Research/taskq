@@ -39,13 +39,16 @@ actions yet: the console would first need a guard against other sites posting wi
 
 A document is made by taskq hub get in a child process, in the hub's live project (bin/taskq's rule for read-only commands
 run outside a project), so documents follow taskq self update and a project sync without a restart here, and a fault in one
-cannot take transfers down. An answer, a refusal included, serves later requests for the same document and parameters for
-API_CACHE seconds, whoever asks; requests for one being made wait for it; at most API_BUILDS are made at once. Refusals are
-{version, error: {kind, text}} with the status proto.API_ERRORS gives the kind.
+cannot take transfers down. An answer, a refusal the command printed included, serves later requests for the same document
+and parameters for API_CACHE seconds, whoever asks; requests for one being made wait for it; at most API_BUILDS are made at
+once. When a new one is slow to come (a cold or busy disk), a request waits only API_WAIT and gets the document kept from before
+(at most API_STALE old, made since the last change to the queue) while the new one is still made for the next request; Age
+says how many seconds ago an answer began to be made. Refusals are {version, error: {kind, text}} with the status
+proto.API_ERRORS gives the kind.
 
 An action is run by taskq hub do in a child process the same way, for the caller (by: "<kind> <name>", with its scope; the
 hub records it), never kept or run twice: one at a time, a request waiting at most proto.API_DO_WAIT for the one before.
-Once one has run, the answers kept so far no longer serve, so a caller reads what it changed.
+Once one has run, the answers kept so far neither serve nor stand in, so a caller reads what it changed.
 """
 import gzip
 import json
@@ -81,6 +84,7 @@ RUNS = ("POST",)  # an action
 RUN_TAKES = dict(start=RUNS, read=READS, stop=RUNS)
 BODY_WAIT = 30
 DO_SLACK = 10  # seconds taskq hub do may take beyond API_DO_TIMEOUT (it stops taskq <action> then and says so)
+WAIT_SLACK = 5  # seconds a request with no stand-in waits beyond API_TIMEOUT, for a build that first waited its turn
 Caller = namedtuple("Caller", P.API_CALLER)
 Answer = namedtuple("Answer", "status raw gz")
 # who: (request, its body) -> Grant or None; page: serves the console; hidden: strangers get 404; acts: takes actions
@@ -121,63 +125,129 @@ def parameters(query):
     return pairs
 
 
+class Slot:
+    """One document with its parameters: the answer kept for it and the build under way."""
+    __slots__ = ("answer", "made", "gen", "building", "again", "done", "last", "users")
+
+    def __init__(self):
+        self.answer = None    # the last answer kept: the document, or a refusal the command printed
+        self.made = 0.0       # when the build of answer started (monotonic)
+        self.gen = -1         # the generation it was made in
+        self.building = None  # the generation of the build under way, or None
+        self.again = False    # build once more when it ends: it started before a change
+        self.done = 0         # builds ended
+        self.last = None      # (Answer, gen, kept) of the build that ended last
+        self.users = 0        # requests waiting
+
+
 class Documents:
-    """Answers for (document, parameters): made by cmd in a child process, kept API_CACHE seconds or until forget()."""
+    """Answers for (document, parameters), each made by cmd in a child process: at most API_BUILDS at once, each stopped after
+    API_TIMEOUT. An answer serves every request for API_CACHE seconds. A later request has a new one made, or joins the one being
+    made, and waits for it. When the answer kept is a document (not a refusal) made after the last change to the queue (forget())
+    and at most API_STALE old, the request waits only API_WAIT and then gets that one instead, while the new one is still made
+    for the requests after it. A refusal the command printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not
+    kept and goes only to the requests that waited for it. A request gets (Answer, seconds since its making started)."""
 
     def __init__(self, d, cmd=None, log=None):
         self.d = d
         self.cmd = cmd or [sys.executable, os.path.join(CORE, "bin", "taskq"), "hub", "get"]
         self.log = log or (lambda msg: None)
-        self.lock = threading.Lock()
-        self.slots = {}  # (document, parameters) -> [lock, made at (monotonic), Answer, requests using it, made in generation]
+        self.cond = threading.Condition()
+        self.slots = {}  # (document, parameters) -> Slot
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
         self.gen = 0
 
     def forget(self):
-        """Answers made so far no longer serve: the queue has changed."""
-        with self.lock:
+        """Answers made so far neither serve nor stand in: the queue has changed."""
+        with self.cond:
             self.gen += 1
 
-    def fresh(self, slot, now):
-        return slot[2] is not None and now - slot[1] < P.API_CACHE and slot[4] == self.gen
+    def fresh(self, s, now):
+        return s.answer is not None and s.gen == self.gen and now - s.made < P.API_CACHE
+
+    def stand_in(self, s, now):
+        ok = s.answer is not None and s.answer.status == 200 and s.gen == self.gen and now - s.made < P.API_STALE
+        return (s.answer, s.made) if ok else None
 
     def get(self, name, params):
         key = (name, tuple(sorted(params)))
-        with self.lock:
+        with self.cond:
             now = time.monotonic()
-            for k in [k for k, s in self.slots.items() if not s[3] and not self.fresh(s, now)]:
-                del self.slots[k]
-            slot = self.slots.get(key)
-            if slot is None and len(self.slots) < P.API_KEPT:
-                slot = self.slots[key] = [threading.Lock(), 0.0, None, 0, 0]
-            if slot:
-                slot[3] += 1
-        if slot is None:  # every place holds a fresh answer or one being made: make this one without keeping it
-            return self.make(name, params)
+            s = self.slots.get(key) or self.place(key, now)
+            if s is not None:
+                return self.wait(s, name, params, now)
+        a, made = self.make(name, params)  # every place is in use or fresh: made for this request alone
+        return a, time.monotonic() - made
+
+    def place(self, key, now):
+        """A new slot for key, dropping the idle ones that no longer serve, and then the oldest idle one that is not fresh while
+        API_KEPT are kept -> it, or None when every place is in use or fresh."""
+        idle = [k for k, s in self.slots.items() if not s.users and s.building is None and not self.fresh(s, now)]
+        for k in [k for k in idle if not self.stand_in(self.slots[k], now)]:
+            del self.slots[k]
+            idle.remove(k)
+        if len(self.slots) >= P.API_KEPT:
+            if not idle:
+                return None
+            del self.slots[min(idle, key=lambda k: self.slots[k].made)]
+        s = self.slots[key] = Slot()
+        return s
+
+    def wait(self, s, name, params, now):
+        """For one request, holding self.cond -> (Answer, age): the fresh one, or the one made for it, or its stand-in."""
+        if self.fresh(s, now):
+            return s.answer, now - s.made
+        gen, done, alt = self.gen, s.done, self.stand_in(s, now)
+        if s.building is None:
+            s.building = gen
+            threading.Thread(target=self.build, args=(s, name, params), daemon=True).start()
+        elif s.building != gen:
+            s.again = True
+        end = now + (P.API_WAIT if alt else P.API_TIMEOUT + WAIT_SLACK)
+        s.users += 1
         try:
-            with slot[0]:
-                if not self.fresh(slot, time.monotonic()):
-                    gen = self.gen
-                    slot[2] = self.make(name, params)
-                    slot[1], slot[4] = time.monotonic(), gen
-                return slot[2]
+            while True:
+                if s.done > done and s.last[1] >= gen and (s.last[2] or not alt):
+                    return s.last[0], time.monotonic() - (s.made if s.last[2] else now)
+                left = end - time.monotonic()
+                if left <= 0 or (s.done > done and s.last[1] >= gen):
+                    break
+                self.cond.wait(left)
         finally:
-            with self.lock:
-                slot[3] -= 1
+            s.users -= 1
+        if alt:
+            return alt[0], time.monotonic() - alt[1]
+        return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), time.monotonic() - now
+
+    def build(self, s, name, params):
+        """Make the slot's answer in a thread of its own, once more while a change came during the build."""
+        while True:
+            a, made = self.make(name, params)
+            with self.cond:
+                kept = a.status < 500
+                if kept:
+                    s.answer, s.made, s.gen = a, made, s.building
+                s.last, s.done = (a, s.building, kept), s.done + 1
+                s.building, s.again = (self.gen if s.again else None), False
+                self.cond.notify_all()
+                if s.building is None:
+                    return
 
     def make(self, name, params):
+        """-> (the Answer, when the command started (monotonic))."""
         argv = [*self.cmd, name, *[f"{k}={v}" for k, v in params]]
         env = {k: v for k, v in os.environ.items() if k not in project.REBASE}
         with self.room:
+            made = time.monotonic()
             try:
                 r = subprocess.run(argv, cwd=self.d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=P.API_TIMEOUT)
             except subprocess.TimeoutExpired:
                 self.log(f"hub API: {name} not made within {P.API_TIMEOUT} s")
-                return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s")
+                return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), made
             except OSError as e:
                 self.log(f"hub API: {name}: {e}")
-                return refusal("failed", f"{name} could not be made: {e}")
-        return outcome(r, name, "made", self.log)
+                return refusal("failed", f"{name} could not be made: {e}"), made
+        return outcome(r, name, "made", self.log), made
 
 
 def outcome(r, name, done, log):
@@ -410,7 +480,8 @@ class Gateway:
             params = parameters(query)
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON, seal=g.seal)
-        return self.send(h, self.docs.get(name, params), JSON, {"Allow": ", ".join(RUNS) if m.acts else ""}, g.seal)
+        a, age = self.docs.get(name, params)
+        return self.send(h, a, JSON, {"Allow": ", ".join(RUNS) if m.acts else "", "Age": str(int(age))}, g.seal)
 
     def run(self, route, query, body, caller):
         kind, rid = route

@@ -730,13 +730,17 @@ The hub's queue can be read in a browser at `<public address>/ui/`, and read and
   machines. `GET <mount>api/v1/` says the API version and who is asking (kind, name, scope);
   `GET <mount>api/v1/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the hub's
   live project (so it follows `taskq self update` without a restart), kept 10 seconds for later requests, at most 4 made at
-  once. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers 503, never 502 or
+  once, each within 60 seconds. When a new one does not come within 10 seconds (a cold or busy disk), the request gets the
+  document kept from before instead, when it is at most 15 minutes old and was made since the last change to the queue, while
+  the new one is still made for the next request (`API_WAIT`, `API_STALE`); a refusal never stands in, and a failure is not kept.
+  `Age` says how many seconds ago an answer began to be made, and a signed-in machine says on stderr when it got such an older
+  document. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers 503, never 502 or
   504, for which Cloudflare puts its own page, unsigned, in place of the hub's. Under `/device/`,
   `POST /device/api/v1/<action>` with the parameters as a JSON body (at most 64 KiB, with `Content-Length`) runs that action
   through `taskq hub do` for a device whose scope covers it. Actions run one at a time: a request waits at most 20 seconds for
   the one before, then the action at most 60, so the answer comes within the 100 seconds Cloudflare waits for one
-  (`API_DO_WAIT`, `API_DO_TIMEOUT`). An action is never kept or run twice, and once one has run the kept documents no longer
-  serve, as they do once a run of scope operate or admin has ended. The runs above are under `/device/` too. Any other method is
+  (`API_DO_WAIT`, `API_DO_TIMEOUT`). An action is never kept or run twice, and once one has run the kept documents neither
+  serve nor stand in, as after a run of scope operate or admin has ended. The runs above are under `/device/` too. Any other method is
   refused with 405 and `Allow`. People run no actions yet: the console would first need a guard against other sites posting
   with the person's sign-in.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
