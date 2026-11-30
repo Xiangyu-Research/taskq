@@ -4,8 +4,6 @@ queue/relay.py calls this each pass. The rules are described in queue/README.md;
 place (read again every pass), Slurm job limits from each jobs kind's qos in the machine table.
 """
 import os
-import re
-import shlex
 import sys
 import time
 
@@ -24,7 +22,6 @@ import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
 import remote as R  # noqa: E402
 import spec as S  # noqa: E402
-import common as C  # noqa: E402
 import hubstate as HS  # noqa: E402
 
 class Why:
@@ -232,31 +229,12 @@ def data_sizes(paths, probe):
     return {p: (got[p]["size"] / 1e9 if got.get(p) and got[p]["n"] and got[p]["size"] is not None else None) for p in paths}
 
 
-# ---------------- running ----------------
-def sh(cmd, host=None, timeout=300):
-    """Run a shell command on the hub (host=None) or another machine -> (exit code, output)."""
-    rc, out, err = C.run(cmd, host, timeout)
-    return rc, (out + err).strip()
-
-
-def q(name, args, run=sh):
-    """Add a task with queue/q on a pueue machine -> job id."""
-    m = M.MACHINES[name]
-    qp = shlex.quote(cfg.local("queue", "q")) if m["ssh"] is None else cfg.rel("queue", "q")  # local: absolute path in the core
-    rc, out = run(f"cd {m['repo']} && {qp} {args}", m["ssh"])
-    # with -p it prints only the job id, without it "New task added (id 118)." (accept both)
-    hit = re.fullmatch(r"(?:New task added \(id )?(\d+)\)?\.?", out.strip().splitlines()[-1].strip()) if out.strip() else None
-    if rc or not hit:
-        raise RuntimeError(f"failed to add a task on {name}: {out[-200:]}")
-    return int(hit.group(1))
-
-
-def add(name, label, step, key, args, run=sh, **rec):
-    """Record the task first (queue/common.py), then add it on that machine -> job id."""
-    r = C.new_record(name, label, step, key, **rec)
-    tid = q(name, args, run)
-    C.set_record_id(r, tid)
-    return tid
+# ---------------- hub jobs ----------------
+def add(step, key, cmd, to, label):
+    """Start cmd on the hub as the job f"{step}:{key}" in cfg.state(proto.JOBS) (queue/jobs.py; at most one runs per step and
+    key) → its id. to: the machine it is for; label: what it does, in words. jobs.Busy when that one runs already."""
+    import jobs
+    return jobs.start(cfg.state(proto.JOBS), f"{step}:{key}", cmd, cwd=cfg.REPO, step=step, key=key, to=to, label=label)
 
 
 # ---------------- Slurm top-up ----------------

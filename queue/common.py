@@ -232,23 +232,6 @@ def run_on(name, cmd, timeout=120, input=None, ssh=None):
     return run(argv, None, timeout, input=input)
 
 
-def pueue_time(x):
-    """pueue time (with timezone; the fractional part may have 0, 3, 6 or 9 digits) -> timestamp; missing -> None."""
-    import re
-    from datetime import datetime
-    if not x:
-        return None
-    m = re.fullmatch(r"(.+T\d\d:\d\d:\d\d)(\.\d+)?(.*)", x)
-    return datetime.fromisoformat(m.group(1) + (m.group(2) or "")[:7] + m.group(3)).timestamp() if m else None
-
-
-def local_time(x):
-    """pueue time -> a naive datetime in local time; missing -> None."""
-    from datetime import datetime
-    ts = pueue_time(x)
-    return None if ts is None else datetime.fromtimestamp(ts)
-
-
 # ---------------- Skip the log when nothing changed ----------------
 def changed(name, value):
     """value differs from the recorded one -> record it and return True; same -> False. Stored at last/<name>.json in the state dir (such as ~/.local/state/taskq/last/)."""
@@ -307,76 +290,6 @@ def format_problem(path=None, fresh=False):
                 "run `taskq self migrate` on the hub (it lists the steps; --apply runs them)")
     return (f"the state here is in on-disk format {v} ({p}), newer than this taskq (format {P.FORMAT}): update taskq "
             "(an older bundle or checkout cannot run on it)")
-
-
-# ---------------- task records: the only way to know who a pueue task the core added (transfer, fetch, archive, env build in the hub core group) is ----------------
-# (kept in the hub database, hubstate.records; none elsewhere)
-def load_records():
-    import hubstate
-    return hubstate.records()
-
-
-def update_records(fn):
-    """fn(records) -> new list, read-modify-write in one transaction -> new list."""
-    import hubstate
-    return hubstate.update_records(fn)
-
-
-def new_record(machine, label, step, key, **kw):
-    """Record it before adding the task (id still None) -> the record; fill in the task id with set_record_id after adding."""
-    import time
-    rec = dict(machine=machine, id=None, label=label, added=time.time(), step=step, key=key,
-               **{k: v for k, v in kw.items() if v is not None})
-    update_records(lambda recs: recs + [rec])
-    return rec
-
-
-def set_record_id(rec, tid):
-    def f(recs):
-        for r in recs:
-            if r["machine"] == rec["machine"] and r["label"] == rec["label"] and r["added"] == rec["added"]:
-                r["id"] = tid
-        return recs
-    rec["id"] = tid
-    update_records(f)
-
-
-SKEW = 300  # clock skew between machines
-LOST = 3600  # how long to keep records of tasks whose add failed or that cannot be found
-
-
-def sync_records(pueue, recs, now=None):
-    """Each machine's pueue (qs --json) + records -> new records (not written): a missing task id is recovered by "same machine,
-    same label, created no earlier than the record"; records for tasks that are gone are dropped. Records of unreadable machines
-    are left alone."""
-    import time
-    now = now or time.time()
-    taken = {(r["machine"], r["id"]) for r in recs if r.get("id") is not None}
-    out = []
-    for r in recs:
-        tasks = (pueue.get(r["machine"]) or {}).get("tasks")
-        if tasks is None:
-            out.append(r)
-            continue
-        if r.get("id") is None:
-            hit = sorted((t for t in tasks if (t.get("label") or "") == r["label"] and (r["machine"], t["id"]) not in taken
-                          and (pueue_time(t.get("created_at")) or 0) >= r["added"] - SKEW), key=lambda t: t["id"])
-            if hit:
-                r = dict(r, id=hit[0]["id"])
-                taken.add((r["machine"], r["id"]))
-            elif now - r["added"] > LOST:
-                continue
-            out.append(r)
-            continue
-        if any(t["id"] == r["id"] and (t.get("label") or "") == r["label"] for t in tasks):
-            out.append(r)
-    return out
-
-
-def identify(machine, task, recs):
-    """Who a pueue task on this machine is -> its record dict(step, key, ...) (id and label both match); no record (added by hand) -> None."""
-    label = task.get("label") or ""
-    return next((r for r in recs if r["machine"] == machine and r.get("id") == task["id"] and r["label"] == label), None)
 
 
 def backup_down(ok=None):
