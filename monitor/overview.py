@@ -151,7 +151,7 @@ def build(s, relay=None):
         parts = parts_of(seglogs, key, sp)
         tasks.append(dict(
             key=key, exp=e["id"] if e else None, recipe=sp.get("recipe"), params=E.jsonable(sp.get("params") or {}),
-            names=E.jsonable(sp.get("names") or {}), owner=sp.get("owner"), out=o["outs"][0],
+            names=E.jsonable(sp.get("names") or {}), owner=None, out=o["outs"][0],
             checkpoint=os.path.join(o["outs"][0], sp["checkpoint"]) if sp.get("checkpoint") else None,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),

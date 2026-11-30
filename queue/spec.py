@@ -68,8 +68,6 @@ class SpecError(ValueError):
 
 _REF = re.compile(r"(?<!\$)\{(\w+)(:q)?\}")  # {name} puts the value in as is, {name:q} shell-quoted (one word)
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # an env var name in vars (it becomes a shell variable)
-_PLAIN = re.compile(r"[\w@%+=:,./ -]*")  # a value a closed recipe's command takes as is ({name}): no shell syntax
-PLAIN_DESC = "letters, digits, spaces and _@%+=:,./-"
 
 
 def fill(v, names, keep=BUILTIN):
@@ -108,30 +106,19 @@ def resolve(recipe, params, exp=None):
     if odd:
         raise SpecError(f"unknown field {', '.join(odd)} in recipe {recipe} (see RECIPE_FIELDS in queue/schema.py)")
     fields = list(schema.RECIPE_FIELDS)
-    may = settable(recipe, r)
     over = {k: v for k, v in params.items() if k in fields and k not in r["params"]}
     p = {k: v for k, v in r["params"].items()}
     extra = [k for k in params if k not in p and k not in over]
     taken = sorted(set(params) & set(BUILTIN))
     if taken:
         raise SpecError(f"a param cannot be named {', '.join(taken)} ({{{taken[0]}}} is expanded per executor; write inputs in inputs)")
-    if extra and not r.get("open"):
-        raise SpecError(f"recipe {recipe} has no params {', '.join(extra)} (have: {', '.join(list(p) + sorted(may))})")
-    shut = sorted(set(over) - may)
-    if shut:
-        raise SpecError(f"recipe {recipe} does not let a task set {', '.join(shut)} (a task may set its params {', '.join(p) or 'none'} "
-                        f"and the fields {', '.join(sorted(may))}; the recipe lists further fields its tasks may set in override)")
+    if extra:
+        raise SpecError(f"recipe {recipe} has no params {', '.join(extra)} (have: {', '.join(p)}; a param named after a field sets it)")
     p.update({k: v for k, v in params.items() if k not in over})
     missing = [k for k, v in p.items() if v is R.REQUIRED]
     if missing:
         raise SpecError(f"recipe {recipe} is missing params {', '.join(missing)}")
     p = {k: (str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in p.items()}
-    if not r.get("open"):
-        for k in sorted(raw_names(r) & set(params)):
-            bad = sorted({c for c in str(p[k]) if not _PLAIN.fullmatch(c)})
-            if bad:
-                raise SpecError(f"recipe {recipe} puts param {k} into its command as is ({{{k}}}), so its value may hold only {PLAIN_DESC} "
-                                f"(it holds {''.join(bad)!r}); the recipe can write {{{k}:q}} to take any value as one word")
     p = fill_params(p)  # a default referring to another param (e.g. model)
     s = {}
     for k in fields:
@@ -180,34 +167,6 @@ def fill_params(p):
     for k in p:
         get(k)
     return {k: out[k] for k in p}
-
-
-def raw_names(r):
-    """The params recipe r's cmd and inputs_cmd (schema.OPEN_ONLY) put in as is, directly or through other params' defaults -> set."""
-    import schema
-    todo, seen = [n for k in schema.OPEN_ONLY for n in refs(r.get(k), raw=True)], set()
-    while todo:
-        n = todo.pop()
-        if n not in seen:
-            seen.add(n)
-            todo += refs((r.get("params") or {}).get(n), raw=True)
-    return seen
-
-
-def settable(recipe, r):
-    """The spec fields a task's params may set on recipe r -> set: every field on an open recipe; otherwise schema.TASK_SETS plus
-    the recipe's override, which may not name schema.OPEN_ONLY (code a task would bring along) -> SpecError."""
-    import schema
-    if r.get("open"):
-        return set(schema.RECIPE_FIELDS)
-    extra = r.get("override") or ()
-    if isinstance(extra, str) or not isinstance(extra, (list, tuple)) or not all(x in schema.RECIPE_FIELDS for x in extra):
-        raise SpecError(f"recipe {recipe}: override must be a list of field names (RECIPE_FIELDS in queue/schema.py): {extra!r}")
-    code = sorted(set(extra) & set(schema.OPEN_ONLY))
-    if code:
-        raise SpecError(f"recipe {recipe} lists {', '.join(code)} in override: a recipe whose tasks bring their own command is open "
-                        "(open=True)")
-    return set(schema.TASK_SETS) | set(extra)
 
 
 def _size_ok(sent):

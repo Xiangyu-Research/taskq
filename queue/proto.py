@@ -318,7 +318,7 @@ STATUS_DOC = (
         sources="where state was read and when", machines="each machine: reachable, GPUs, pueue", tasks="one entry per task, fields below",
         health="the last health check's problems (taskq problems --json fields)", code="code version")),
     ("each task (--all)", dict(
-        key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="who added it",
+        key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="always null",
         out="output dir", checkpoint="checkpoint file", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
         copy="the best copy of its results: where, epochs, last, metrics", total="rounds in all", progress="fraction done (0-1)",
         eta="expected finish (seconds)", parts="training parts (part logs)", commits="code commits it ran with",
@@ -866,7 +866,7 @@ API_COMMANDS = {
     "wait": _cmd("read", follow="always"),
     **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "pause",
                                     "hold", "pad off", "notice clear", "smoke retry", "smoke adopt")},
-    "add": _cmd("operate", raises={"--spec-stdin": "admin"}, files=("--file",), stdin="--spec-stdin"),
+    "add": _cmd("operate", raises={"--spec-stdin": "admin"}, stdin="--spec-stdin"),
     "note": _cmd("operate", stdin="text:0"),
     "notify": _cmd("operate", stdin="text:0"),
     "notice set": _cmd("operate", stdin="text:1:--push"),

@@ -500,9 +500,17 @@ RROOT = RLINK
 
 
 def sheet(key, inputs, cmd, out, machines):
-    return dict(key=key, owner="alice", env="toy", inputs=inputs, cmd=cmd, out=out, done=["DONE"], progress="progress_json",
+    return dict(key=key, env="toy", inputs=inputs, cmd=cmd, out=out, done=["DONE"], progress="progress_json",
                 resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, machines=machines, nice=50,
                 out_gb=0.01)  # space left for outputs when choosing an executor: anything fits on the test disk
+
+
+def add_sheets(path):
+    """Each task in the JSON list at path -> taskq add --recipe command (its nice from the entry)."""
+    out = ""
+    for x in json.load(open(path)):
+        out += central(["add", "--nice", str(x["nice"]), "--recipe"] + S.kv_args("command", {k: v for k, v in x.items() if k != "nice"}))
+    return out
 
 
 def setup_together():
@@ -521,9 +529,9 @@ def setup_together():
 
 
 def step_env_gate():
-    out = central(f"add --file {T}/sheets/job.json")
+    out = add_sheets(f"{T}/sheets/job.json")
     bt = hub_tasks()
-    step("the sheet added 5 tasks, default relay=path", sorted(bt) == KEYS and all(t["spec"]["relay"] == "path" for t in bt.values()), out)
+    step("5 tasks added, default relay=path", sorted(bt) == KEYS and all(t["spec"]["relay"] == "path" for t in bt.values()), out)
     st = E.states(NAME, run=run_local)
     step("before the env is built: toy not built", st == {"sys": "not spec-built", "toy": "not built"}, st)
     check()
@@ -684,7 +692,7 @@ def step_stop_in_transfer():
         K8, ["guest/e2e/code", "guest/e2e/d3"],
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", [NAME])],
         ensure_ascii=False))
-    central(f"add --file {T}/sheets/job8.json")
+    add_sheets(f"{T}/sheets/job8.json")
     moved = RT.ensure_blobs
 
     def stop_after(*a, **kw):
@@ -730,7 +738,7 @@ def step_local():
         K7, ["guest/e2e/code", "guest/e2e/d2"],
         f"mkdir -p {out_t7} && env > {out_t7}/env.txt && python3 {{data}}/guest/e2e/code/toy.py --data {{data}}/guest/e2e/d2 --out {out_t7}",
         "guest/e2e/r/t7", [HUB])], ensure_ascii=False))
-    central(f"add --file {T}/sheets/job7.json")
+    add_sheets(f"{T}/sheets/job7.json")
     n0, nlog = len(ops()), len(LOG)
     check()
     t7 = hub_tasks()[K7]
@@ -765,7 +773,7 @@ def step_two_workers():
         K6, ["guest/e2e/code", "guest/e2e/d1"],
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d1 --out {data}/guest/e2e/r/t6 --pause 600",
         "guest/e2e/r/t6", [HUB])], ensure_ascii=False))
-    central(f"add --file {T}/sheets/job6.json")
+    add_sheets(f"{T}/sheets/job6.json")
     w0 = f"{proto.WORKER_LABEL}{HUB}-gpu0"
     first = max([j[0] for j in jobs(PQH)], default=-1)
 
@@ -1273,7 +1281,7 @@ def add_slurm_task(key, pause=0, data="d1"):
         cmd += f" --pause {pause}"
     p = os.path.join(T, "sheets", name + ".json")
     wb(p, json.dumps([sheet(key, ["guest/e2e/code", f"guest/e2e/{data}"], cmd, out, [NAME])], ensure_ascii=False))
-    central(f"add --file {p}")
+    add_sheets(f"{p}")
     return out
 
 
@@ -1534,7 +1542,7 @@ def setup_store():
     wb(os.path.join(SD, "e2e/code/total.py"), TOTAL_PY)
     wb(os.path.join(SD, "e2e/d1/a.txt"), SRC_TXT)
     wb(os.path.join(T, "sheets/job.json"), json.dumps([dict(
-        key=KS, owner="alice", env="toy", inputs=["e2e/code", "e2e/d1"],
+        key=KS, env="toy", inputs=["e2e/code", "e2e/d1"],
         cmd="python3 {data}/e2e/code/toy.py --data {data}/e2e/d1 --out {data}/e2e/r/s1", out="e2e/r/s1", done=["DONE"],
         progress="progress_json", resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, nice=50, out_gb=0.01)], ensure_ascii=False))
 
@@ -1554,7 +1562,7 @@ def files_under(d, skip=()):
 def main_store():
     bid = setup_common()
     setup_store()
-    central(f"add --file {T}/sheets/job.json")
+    add_sheets(f"{T}/sheets/job.json")
     step_deploy(bid)
     r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "taskq.py"), "status", "--json"], capture_output=True, text=True)
     step("the hub is not the store and has no data dir: the hub queue state is computed on the store (site_ops facts) and readable (taskq status --json)",

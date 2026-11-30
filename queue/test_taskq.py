@@ -700,7 +700,7 @@ check("missing inputs: not claimed again", rc == 10 or not out.startswith(kt7 + 
 rc, out = tqe("input-ok", kt7)
 check("missing inputs: input-ok clears the marker -> claimable as usual", rc == 0 and st7(EQ)[kt7]["state"] == "free")
 
-# ---------------- add --file (task sheet) ----------------
+# ---------------- add --recipe command ----------------
 TQF = os.path.join(T, "taskqf")
 os.makedirs(TQF)
 open(os.path.join(TQF, "tasks.jsonl"), "w").close()
@@ -712,42 +712,34 @@ def tqf(*args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
-sheet = dict(key="guest/alice/toy", owner="alice", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
+def addc(t, nice="40"):
+    return tqf("add", "--nice", nice, "--recipe", *S.kv_args("command", t))
+
+
+sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
              inputs=["guest/alice/in"], out="guest/alice/toy", done=["DONE"], progress="progress_json", resume=["ckpt_*.pt"],
-             res=dict(gpus=1, cpus=8, mem="32G"), nice=40)
-fn = os.path.join(T, "job.json")
-json.dump(sheet, open(fn, "w"))
-rc, out, _ = tqf("add", "--file", fn)
+             res=dict(gpus=1, cpus=8, mem="32G"))
+rc, out, _ = addc(sheet)
 tf = taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))
-check("add --file: one task sheet -> a command task, nice from the sheet", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
-      and tf[0]["recipe"] == "command" and tf[0]["nice"] == 40 and "nice" not in tf[0]["params"])
+check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
+      and tf[0]["recipe"] == "command" and tf[0]["nice"] == 40)
 sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
-check("add --file: inputs, res, resume, owner go into the spec", sf["inputs"] == ["guest/alice/in"]
-      and sf["res"] == dict(gpus=1, cpus=8, mem="32G") and sf["resume"] == ["ckpt_*.pt"] and sf["owner"] == "alice")
-check("add --file: without relay in the sheet, inputs use the default path (not added to params)", sf["relay"] == "path" and "relay" not in tf[0]["params"])
-json.dump([dict(sheet, key="guest/alice/b", out="guest/alice/b"), dict(sheet, key="guest/alice/c", out="guest/alice/c")], open(fn, "w"))
-rc, out, _ = tqf("add", "--nice", "7", "--file", fn)
-tf = {t["key"]: t for t in taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))}
-check("add --file: a list of task sheets, --nice wins", rc == 0 and tf["guest/alice/b"]["nice"] == 7 and tf["guest/alice/c"]["nice"] == 7)
-json.dump(dict(sheet, key="guest/alice/d", res=dict(gpu=1)), open(fn, "w"))
-rc, _, err = tqf("add", "--file", fn)
-check("add --file: a wrong res field is an error and adds nothing", rc == 2 and "res" in err and len(taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))) == 3)
-json.dump(dict(sheet, key="guest/alice/e", nice=None), open(fn, "w"))
-rc, out, err = tqf("add", "--file", fn)
-check("add --file: no nice in the sheet or on the command line -> error, not added", rc != 0 and len(taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))) == 3)
-open(fn, "w").write("{oops")
-rc, _, err = tqf("add", "--nice", "1", "--file", fn)
-check("add --file: not JSON -> error", rc == 2 and "task sheet" in err)
+check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
+      and sf["res"] == dict(gpus=1, cpus=8, mem="32G") and sf["resume"] == ["ckpt_*.pt"])
+check("add --recipe command: without relay given, inputs use the default path (not added to params)", sf["relay"] == "path" and "relay" not in tf[0]["params"])
+for k in ("b", "c"):
+    addc(dict(sheet, key=f"guest/alice/{k}", out=f"guest/alice/{k}"), nice="7")
+rc, _, err = addc(dict(sheet, key="guest/alice/d", res=dict(gpu=1)))
+check("add --recipe command: a wrong res field is an error and adds nothing", rc == 2 and "res" in err and len(taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))) == 3)
 
 # ---------------- a line of tasks.jsonl that cannot be read is never dropped by a rewrite ----------------
 tjf = os.path.join(TQF, "tasks.jsonl")
 good = open(tjf).read()
-json.dump(dict(sheet, key="guest/alice/f", out="guest/alice/f"), open(fn, "w"))
 for what, line in (("broken JSON", '{"order": 9, "nice": 0, "key": "guest/alice/cut", "recipe": "comm\n'),
                    ("a field missing", '{"nice": 0, "key": "guest/alice/noorder", "recipe": "command", "params": {}}\n'),
                    ("not a task", "[1, 2]\n")):
     open(tjf, "w").write(good + line)
-    rc, _, err = tqf("add", "--nice", "1", "--file", fn)
+    rc, _, err = addc(dict(sheet, key="guest/alice/f", out="guest/alice/f"), nice="1")
     check(f"unreadable line ({what}): add stops and names the line, the file is left as it was (the line is not lost)",
           rc != 0 and "line 4 cannot be read" in err and open(tjf).read() == good + line)
     rc, _, err = tqf("remove", "guest/alice/b")
@@ -756,7 +748,7 @@ for what, line in (("broken JSON", '{"order": 9, "nice": 0, "key": "guest/alice/
     check(f"unreadable line ({what}): status still lists the readable tasks and says so on stderr",
           rc == 0 and "guest/alice/toy" in out and "line 4 cannot be read" in err)
 open(tjf, "w").write(good)
-rc, _, err = tqf("add", "--nice", "1", "--file", fn)
+rc, _, err = addc(dict(sheet, key="guest/alice/f", out="guest/alice/f"), nice="1")
 check("the line fixed by hand: the queue can be changed again, and the write leaves no temp file behind",
       rc == 0 and len(taskq.read_tasks(tjf)) == 4 and sorted(os.listdir(TQF)) == sorted(set(os.listdir(TQF)) - {f for f in os.listdir(TQF) if "tmp" in f}))
 

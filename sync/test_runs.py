@@ -246,10 +246,9 @@ ok("a command of scope operate with a key of scope read: refused before it runs,
 r = dev("intents", "--drop", "x")
 ok("a read command with an option that changes something (intents --drop): scope operate", r.returncode == P.EXIT["api_forbidden"]
    and "needs scope operate with --drop" in r.stderr, r.stderr)
-ok("refused by the hub: a command it does not have, one that runs where it is typed, global options, extra fields, missing files",
+ok("refused by the hub: a command it does not have, one that runs where it is typed, global options, extra fields",
    [refusal(lambda a=a: start("rd", a))[0] for a in (["nosuch"], ["exp", "list"], ["--project", "/x", "status"])] == ["not_found", "bad_request", "bad_request"]
    and refusal(lambda: start("rd", ["status"], cwd="/"))[0] == "bad_request"
-   and refusal(lambda: start("ad", ["add", "--file", "x.json"]))[0] == "bad_request"
    and "runs where it is typed" in refusal(lambda: start("rd", ["exp", "list"]))[1])
 o = start("rd", ["events", "-f"])
 ok("a run's state: its id, who, scope, follow, running", re.fullmatch(P.RUN_ID, o["id"]) and o["by"] == "device rd" and o["scope"] == "read"
@@ -298,16 +297,8 @@ r = dev("notice", "set", "--push", "testnote", input="read from stdin\n")
 _nj = json.loads(on_hub("problems", "--all", "--json").stdout)["notices"]
 ok("taskq notice set --push with its text on stdin", r.returncode == 0 and [(x["text"], x["push"]) for x in _nj if x["name"] == "testnote"]
    == [("read from stdin", True)], (r.stderr, _nj))
-sheet = os.path.join(away, "sheet.json")
-with open(sheet, "w") as f:
-    json.dump(dict(key="guest/dev/toy", owner="dev", env="base", cmd="python3 train.py", out="guest/dev/toy", done=["DONE"], res=dict(gpus=1), nice=61), f)
-r = dev("add", "--file", sheet)
-added = [t for t in json.loads(on_hub("hub", "get", "tasks").stdout)["tasks"] if t["key"] == "guest/dev/toy"]
-o = ops(t0)
-ok("taskq add --file: the file's content sent and given to the command on the hub as a file of its own; recorded with the run",
-   r.returncode == 0 and len(added) == 1 and added[0]["nice"] == 61 and o[0]["cmd"] == "add" and o[0]["args"] == ["--file", sheet], (r.stdout, r.stderr, added, o[:1]))
-r = dev("add", "--file", os.path.join(away, "no-such.json"))
-ok("taskq add --file with a file not there: said here, nothing sent", r.returncode == P.EXIT["api_bad"] and "cannot read" in r.stderr, r.stderr)
+ok("file options: the places in argv of their values, before a bare --",
+   P.command_files(["add", "--sheet", "a.json", "--sheet=b.json", "--", "--sheet", "c"], 1, ("--sheet",)) == {"2": "", "3": "--sheet="})
 r = dev("add", "--spec-stdin", "--exp", "arch_m", input="{}")
 ok("taskq add --spec-stdin needs scope admin", r.returncode == P.EXIT["api_forbidden"] and "needs scope admin with --spec-stdin" in r.stderr, r.stderr)
 r = dev("queue", "--clear")

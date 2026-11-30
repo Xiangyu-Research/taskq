@@ -75,7 +75,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq add` | add a task: experiment table (--exp), recipe (--recipe) or task file (--file) |
+| `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there too (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last round sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, hub task records |

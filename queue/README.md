@@ -204,7 +204,7 @@ The file `OUTPUTS["experiments"]` points to holds `EXPERIMENTS = [dict(...), ...
 | `hours` | `num?` | `None` | hours each task counts as (ledger total progress) |
 | `recipe` | `str` | required | training recipe (recipes.py); PLACE places training tasks by it |
 | `params` | `dict` | `{}` | recipe params |
-| `fields` | `dict` | `{}` | extra spec fields to set (e.g. metrics, vars, inputs); the recipe must let tasks set them (its override) |
+| `fields` | `dict` | `{}` | extra spec fields to set (e.g. metrics, vars, inputs) |
 | `each` | `dict` | `{}` | {param: [values...]}: expand into one task per combination; absent = one task |
 | `after` | `steps` | `()` | steps after each task is done (STEP_FIELDS), done in order |
 | `group_after` | `steps` | `()` | experiment-wide steps (STEP_FIELDS); order follows inputs and outputs |
@@ -244,16 +244,10 @@ lists expanded steps, `taskq dag` shows the order, and `taskq dag --who <file>` 
 ### Recipes
 
 A recipe (`command` in `queue/recipes.py`, plus `RECIPES` in the project's `recipes.py`) is a template for a kind of task: `params` are
-parameters and defaults (`REQUIRED` = must be given, defaults may use `{other param}`), `open=True` lets a task carry params not listed
-here; the other fields form the task spec (templates, `{param}` replaced by the value).
-A task param named after a field in the table below (and not in the recipe's `params`) sets that spec field only where the recipe lets
-tasks set it, otherwise the task is refused: on any recipe `key`, `machines`, `res`, `device`, `out_gb`, `owner` (`schema.TASK_SETS`);
-the fields the recipe lists in `override` (such as `override=["vars", "inputs"]`); every field on an open recipe. The experiment
-table's `fields` and a smoke definition's `vars` reach the spec the same way, so the recipe lists them in `override`. `cmd` and
-`inputs_cmd` (code run on executors and the store, `schema.OPEN_ONLY`) cannot be listed: only an open recipe takes them from a task.
-On a closed recipe a value a task gives that `cmd` or `inputs_cmd` puts in as is (`{name}`, directly or through another param's
-default) may hold only letters, digits, spaces and `_@%+=:,./-`, so it cannot add shell syntax to the command; the recipe writes
-`{name:q}` where any value should pass as one word.
+parameters and defaults (`REQUIRED` = must be given, defaults may use `{other param}`); the other fields form the task spec (templates,
+`{param}` replaced by the value). A task param named after a field in the table below (and not in the recipe's `params`) sets that
+spec field (dicts merge, everything else is replaced); the experiment table's `fields` reach the spec the same way. Any other param
+the recipe does not list is an error.
 
 <!-- fields:RECIPE_FIELDS -->
 | field | type | default | description |
@@ -268,7 +262,6 @@ default) may hold only letters, digits, spaces and `_@%+=:,./-`, so it cannot ad
 | `progress` | `str?` | `None` | progress reader (spec.py PROGRESS, readers/ plugins); `None` or `progress_json`: out/PROGRESS.json if the command writes it |
 | `resume` | `strs?` | `None` | checkpoints under out (glob): any one means progress, kept there on release for the same machine to continue; None = none |
 | `res` | `dict` | `{}` | resources: gpus, cpus, mem, gpu_mem, wait_gpu (minutes), local_inputs (1 = copy to node-local disk after start) |
-| `owner` | `str?` | `None` | whose task (None = own) |
 | `info` | `str?` | `None` | training settings reader (ledger params column) |
 | `metrics` | `dict` | `{}` | ledger validation metrics: {column: (JSON file under out, key path)} |
 | `checkpoint` | `str?` | `None` | file under out whose checksum the ledger records |
@@ -784,8 +777,7 @@ On the signed-in machine (`sync/hubclient.py`):
 - Signed in, every command the hub has (Runs, above) typed here is run by the hub, except with `--here`, with `TASKQ_ROOT` set (a
   task on its executor's own queue; a task's command that drops it, as a project's helper asking for the hub queue does, goes to
   the hub), inside a run, or in a project on its own hub. The machine sends the command line, its stdin when the command reads
-  it (`note`, `notify` and `notice set` without text, `add --spec-stdin`), the content of each file a file option names
-  (`add --file`) and, inside a checkout of the hub's project (found here, or named with `--project` or `TASKQ_PROJECT`), its
+  it (`note`, `notify` and `notice set` without text, `add --spec-stdin`) and, inside a checkout of the hub's project (found here, or named with `--project` or `TASKQ_PROJECT`), its
   HEAD: changes not committed in the config dir or the experiment table are not used, and a line on stderr says so, as
   another does when the checkout is behind origin/main, or when its HEAD is not pushed and a read-only command ran in the hub's
   own project instead (one that changes something is refused until it is pushed). It prints what the command prints there as it comes
@@ -845,19 +837,6 @@ executor, a small smoke task runs there (key `_smoke/<executor>/...`, nice -1000
 `SMOKE = {recipe: dict(by=[param names], params=..., vars=...)}`; `params` and `vars` may be functions (real task params, store data dir)
 computed on the store. Records live in the hub database's `smoke` table, one row per executor (passed, failed, queued); a real task of that kind finishing
 there also counts as passed. `taskq smoke status`, `retry`, `adopt`.
-
-### Other people's tasks (task files)
-
-`taskq add --file <file.json>`: one `{field: value}` or a list. No `recipe` means `command`; `nice` is written in the file (several files
-must agree); all other fields are recipe params (`command` needs `key`, `cmd`, `env`, `out`, `done`). Example:
-
-```json
-{"key": "alice/tune-01", "cmd": "python3 train.py --out {data}/alice/tune-01", "env": "torch",
- "out": "alice/tune-01", "done": "DONE", "resume": "ckpt_*.pt", "res": {"gpu_mem": 20000}, "owner": "alice", "nice": 5}
-```
-
-The command must be able to resume: after a release another worker continues on another machine from the checkpoint under `resume`, so
-write checkpoints under `out`.
 
 ### Format cutovers
 

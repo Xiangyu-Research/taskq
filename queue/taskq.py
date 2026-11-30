@@ -932,7 +932,7 @@ def _insert(new, nice, update_only=False):
                     if was and (was["out"], was["done"]) != (s["out"], s["done"]):
                         old["added"] = time.time()  # outputs changed: older logs do not count as half-done for this run
                     print(f"spec replaced: {s['key']}")
-                elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):  # name clash with --recipe / --file
+                elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):  # name clash with --recipe
                     print(f"a task with this name and a different spec exists, not added: {s['key']} (existing {old.get('recipe')} {json.dumps(old.get('params'), ensure_ascii=False)})", file=sys.stderr)
                     clash += 1
                 else:
@@ -951,25 +951,6 @@ def _insert(new, nice, update_only=False):
 def _differs(a, b):
     drop = ("exp", "params", "names", "recipe")
     return a is None or {k: v for k, v in a.items() if k not in drop} != {k: v for k, v in b.items() if k not in drop}
-
-
-def read_sheets(path):
-    """Task sheet file (JSON: one {field: value} object or a list) -> ([dict(exp, recipe, params)], nice). No recipe = command;
-    nice goes in the sheet (all sheets must agree); every other field is a recipe param (see "other people's tasks" in queue/README.md)."""
-    try:
-        d = json.load(open(path, encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise S.SpecError(f"cannot read task sheet {path}: {e}") from None
-    sheets = d if isinstance(d, list) else [d]
-    if not sheets or not all(isinstance(x, dict) for x in sheets):
-        raise S.SpecError(f"task sheet {path} must be a JSON object or a list of objects")
-    nices = {x.get("nice") for x in sheets}
-    if len(nices) > 1:
-        raise S.SpecError(f"task sheet {path} has different nice values: {sorted(map(str, nices))}")
-    new = [dict(exp=None, recipe=x.get("recipe", "command"), params={k: v for k, v in x.items() if k not in ("recipe", "nice")})
-           for x in sheets]
-    nice = nices.pop()
-    return new, (int(nice) if nice is not None else None)
 
 
 def only_of(items):
@@ -1012,12 +993,8 @@ def cmd_add(a):
             new = [dict(exp=None, recipe=x.get("recipe"), params=x.get("params") or {}, spec=x) for x in got]
         elif a.recipe:
             new = [dict(exp=None, recipe=a.recipe, params=S.parse_kv(a.args))]
-        elif a.file:
-            new, nice = read_sheets(a.file)
-            if a.nice is None:
-                a.nice = nice
         else:
-            return _err("pass --exp, --recipe, --file or --spec-stdin", 2)
+            return _err("pass --exp, --recipe or --spec-stdin", 2)
         if a.nice is None:
             return _err("pass --nice", 2)
         if not a.spec_stdin and not a.update_only and here() == queue_host():
@@ -1394,7 +1371,6 @@ def main(argv):
     p.add_argument("--exp")
     p.add_argument("--only", action="append", default=[], metavar="PARAM=VALUE[,VALUE...]")
     p.add_argument("--recipe")
-    p.add_argument("--file", help="task sheet (JSON); recipe defaults to command when omitted")
     p.add_argument("--spec-stdin", action="store_true", help="read resolved specs from stdin (one or a list, the format of spec.py resolve; used by the hub's relay to send tasks)")
     p.add_argument("--update-only", action="store_true", help="only replace existing specs, do not add new ones (relay.py resend)")
     p.add_argument("args", nargs="*", help="--recipe k=v params")

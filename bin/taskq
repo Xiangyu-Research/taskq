@@ -250,7 +250,7 @@ RELAY_DOC = {"export": "relay plugin export: files to transfer, views, dirs to f
 
 TREE = {
     # queue
-    "add": Cmd("add a task: experiment table (--exp), recipe (--recipe) or task sheet (--file)", py("taskq", "add"), own_help=True),
+    "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", py("taskq", "add"), own_help=True),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
     "nice": Cmd("change nice (order); a task sent to an executor changes there too (-n: only show)", py("taskq", "nice"), own_help=True),
     "show": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step "

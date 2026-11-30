@@ -273,7 +273,6 @@ class Errors(unittest.TestCase):
         self.check(("set", "D1/V/0", "bad"), 2, "k=v")
         self.check(("add",), 2, "--exp")
         self.check(("add", "--exp", "NOPE"), GONE, "no NOPE in the experiment table")
-        self.check(("add", "--file", os.path.join(T, "no-such.json")), 2, "cannot read task sheet")
         self.check(("add", "--recipe", "toy", "ds=D1"), 2, "--nice")
         for args in (("nice", "--nice", "1", "nokey"), ("stop", "nokey"), ("rm", "nokey")):
             self.check(args, GONE, "not in queue: nokey")

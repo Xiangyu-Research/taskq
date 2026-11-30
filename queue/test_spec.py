@@ -55,55 +55,41 @@ ok("a param overrides a same-named field: env replaced, vars merged", s2["env"] 
 ok("a plan param goes into the model dir", S.resolve("toy", {"ds": "D101_alpha", "frag": "0", "plan": "PlanP"})["out"]
    == "results/D101_alpha/V_save__PlanP__full/frag_0")
 
-# ---------------- what a task may set on a closed recipe ----------------
+# ---------------- a task param named after a field sets it ----------------
 import recipes as RCP  # noqa: E402
-RCP.RECIPES["closed"] = dict(params=dict(name=RCP.REQUIRED, seed=RCP.REQUIRED, n="100"),
-                             key="closed/{name}/{seed}", env="base", cmd="bash bin/count.sh {n} {data}/closed/{name}/seed_{seed}",
-                             out="closed/{name}/seed_{seed}", done=["DONE"], resume=["ckpt.json"])
+RCP.RECIPES["fixed"] = dict(params=dict(name=RCP.REQUIRED, seed=RCP.REQUIRED, n="100"),
+                            key="fixed/{name}/{seed}", env="base", cmd="bash bin/count.sh {n} {data}/fixed/{name}/seed_{seed}",
+                            out="fixed/{name}/seed_{seed}", done=["DONE"], resume=["ckpt.json"])
 CL = dict(name="a", seed="0")
-ok("closed recipe: a task cannot set cmd, inputs_cmd, vars, resume, out, done, inputs, env (the recipe's override does not list them)",
-   all(raises(lambda f=f, v=v: S.resolve("closed", dict(CL, **{f: v}))) for f, v in
-       (("cmd", "echo pwned"), ("inputs_cmd", "echo x"), ("vars", {"BASH_ENV": "/tmp/x"}), ("resume", ["*"]), ("out", "x/y"),
-        ("done", ["x"]), ("inputs", ["raw"]), ("env", "alt"))))
-_cl = S.resolve("closed", dict(CL, key="closed/b/0", machines=["site-pueue"], res={"cpus": 2}, device="cpu", out_gb="3", owner="bob"))
-ok("closed recipe: a task may set key, machines, res, device, out_gb, owner (schema.TASK_SETS)",
-   (_cl["key"], _cl["machines"], _cl["res"], _cl["device"], _cl["out_gb"], _cl["owner"])
-   == ("closed/b/0", ["site-pueue"], {"cpus": 2}, "cpu", "3", "bob") and _cl["cmd"].startswith("bash bin/count.sh 100 "))
+_cl = S.resolve("fixed", dict(CL, key="fixed/b/0", machines=["site-pueue"], res={"cpus": 2}, device="cpu", cmd="echo hi; true",
+                              vars={"X": "1"}, done=["x"]))
+ok("any recipe: a task param named after a field sets that field (key, machines, res, device, cmd, vars, done)",
+   (_cl["key"], _cl["machines"], _cl["res"], _cl["device"], _cl["cmd"], _cl["vars"], _cl["done"])
+   == ("fixed/b/0", ["site-pueue"], {"cpus": 2}, "cpu", "echo hi; true", {"X": "1"}, ["x"]))
 try:
-    S.resolve("closed", dict(CL, cmd="echo pwned"))
+    S.resolve("fixed", dict(CL, nn="3"))
     _why = ""
 except S.SpecError as e:
     _why = str(e)
-ok("closed recipe: the refusal names the field and what the task may set", "cmd" in _why and "override" in _why and "machines" in _why)
-RCP.RECIPES["closed"]["override"] = ["vars", "resume"]
-_cv = S.resolve("closed", dict(CL, vars={"X": "1"}, resume=["last.ckpt"]))
-ok("override: the fields a recipe lists may be set by its tasks (vars, resume)", _cv["vars"] == {"X": "1"} and _cv["resume"] == ["last.ckpt"]
-   and raises(lambda: S.resolve("closed", dict(CL, done=["x"]))))
-for _bad in (["cmd"], ["vars", "inputs_cmd"], "vars", ["nope"]):
-    RCP.RECIPES["closed"]["override"] = _bad
-    ok(f"override {_bad!r}: the recipe is refused (cmd, inputs_cmd only on an open recipe; a list of field names)",
-       raises(lambda: S.resolve("closed", CL)))
-del RCP.RECIPES["closed"]
-ok("open recipe (command): a task sets any field, its command included", S.resolve("command", dict(
+ok("a param the recipe does not list and that names no field -> error naming it and the recipe's params", "nn" in _why and "seed" in _why)
+del RCP.RECIPES["fixed"]
+ok("command recipe: a task sets any field, its command included", S.resolve("command", dict(
     key="o/a", cmd="echo hi; true", env="base", out="o/a", done="DONE", resume="c*", inputs_cmd="echo x"))["inputs_cmd"] == "echo x")
-_r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "resolve", "toy", "ds=D1", "frag=0", "cmd=echo pwned"],
-                    capture_output=True, text=True)
-ok("spec.py resolve (as taskq add --recipe): cmd on the closed toy recipe -> exit 2, nothing printed",
-   _r.returncode == 2 and not _r.stdout and "does not let a task set cmd" in _r.stderr)
 
 # ---------------- command recipe ----------------
 c = S.resolve("command", {"key": "misc/a", "cmd": "python x.py --out {data}/misc/a", "env": "base", "out": "misc/a",
-                          "done": ["model.pt"], "inputs": ["other/stuff"], "extra": "1"})
-ok("command: task supplies key, cmd, out and done and may carry other params", c["key"] == "misc/a" and c["done"] == ["model.pt"]
+                          "done": ["model.pt"], "inputs": ["other/stuff"]})
+ok("command: task supplies key, cmd, out and done", c["key"] == "misc/a" and c["done"] == ["model.pt"]
    and c["inputs"] == ["other/stuff"] and "{data}" in c["cmd"] and c["archive"] is False)
+ok("command: a param that names no field -> error", raises(lambda: S.resolve("command", {"key": "misc/a", "cmd": "true", "env": "base",
+                                                                                         "out": "misc/a", "done": "D", "extra": "1"})))
 ok("command: missing cmd is an error", raises(lambda: S.resolve("command", {"key": "a", "env": "x", "out": "a", "done": "x"})))
 
 # ---------------- common spec fields ----------------
 G = dict(key="guest/x", cmd="python3 t.py", env="base", out="guest/x", done="DONE")
-g = S.resolve("command", dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16G"}, resume="ckpt_*.pt", owner="bob",
-                              progress="progress_json"))
-ok("spec: inputs (string becomes a list), res converted to numbers, resume becomes a list, owner", g["inputs"] == ["guest/in"]
-   and g["res"] == {"gpus": 1, "mem": "16G"} and g["resume"] == ["ckpt_*.pt"] and g["owner"] == "bob")
+g = S.resolve("command", dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
+ok("spec: inputs (string becomes a list), res converted to numbers, resume becomes a list", g["inputs"] == ["guest/in"]
+   and g["res"] == {"gpus": 1, "mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
 g0 = S.resolve("command", G)
 ok("spec: command defaults to inputs in inputs (relay=path), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["relay"] == "path" and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
@@ -268,35 +254,23 @@ ok("fill: {data:q} is kept at resolve and expanded quoted on the executor",
    S.fill("ls {data:q}", {}) == "ls {data:q}" and S.expand("ls {data:q} {data}", "/d d") == "ls '/d d' /d d")
 ok("fill: an unknown {name:q} is an error like {name}", raises(lambda: S.fill("x {nope:q}", {"a": "1"})))
 _pw = os.path.join(fixture.tmpdir(), "pwned")
-RCP.RECIPES["closed"] = dict(params=dict(x=RCP.REQUIRED, y="", model="{x}/m", qm="{x:q}"), key="closed/k", env="base",
-                             cmd="printf '%s|' {y:q} {model}", out="closed/k", done=["DONE"])
-ok("closed recipe: a value its command takes as is ({x}, here through the default of model) may not hold shell syntax",
-   all(raises(lambda v=v: S.resolve("closed", dict(x=v))) for v in (f"a; touch {_pw}", f"$(touch {_pw})", "`id`", "a|b", "a>b",
-                                                                   "a&b", "a\nb", "~", "*", "a'b", '"', "a#")))
-try:
-    S.resolve("closed", dict(x="a;b"))
-    _why = ""
-except S.SpecError as e:
-    _why = str(e)
-ok("closed recipe: the refusal names the param, the characters and {x:q}", "param x" in _why and "';'" in _why and "{x:q}" in _why)
-_cq = S.resolve("closed", dict(x="D1/a-b.c_d+e@f%g=h:i,j k", y=f"it's $(touch {_pw}); `id` \"q\""))
+RCP.RECIPES["quoted"] = dict(params=dict(x=RCP.REQUIRED, y="", model="{x}/m", qm="{x:q}"), key="quoted/k", env="base",
+                             cmd="printf '%s|' {y:q} {model}", out="quoted/k", done=["DONE"])
+_cq = S.resolve("quoted", dict(x="D1/a", y=f"it's $(touch {_pw}); `id` \"q\""))
 _out = subprocess.run(["bash", "-c", _cq["cmd"]], capture_output=True, text=True).stdout
-ok("closed recipe: plain values pass as is; {y:q} takes any value as one word, the shell runs none of it",
-   _out == f"it's $(touch {_pw}); `id` \"q\"|D1/a-b.c_d+e@f%g=h:i,j|k/m|" and not os.path.exists(_pw))
-RCP.RECIPES["closed"]["cmd"] = "printf '%s|' {qm}"
-_cq = S.resolve("closed", dict(x=f"a; touch {_pw}"))
-ok("closed recipe: a default that quotes ({x:q}) is safe to use as is",
+ok("{y:q} takes any value as one word, the shell runs none of it; {model} through a default goes in as is",
+   _out == f"it's $(touch {_pw}); `id` \"q\"|D1/a/m|" and not os.path.exists(_pw))
+RCP.RECIPES["quoted"]["cmd"] = "printf '%s|' {qm}"
+_cq = S.resolve("quoted", dict(x=f"a; touch {_pw}"))
+ok("a default that quotes ({x:q}) passes any value as one word",
    subprocess.run(["bash", "-c", _cq["cmd"]], capture_output=True, text=True).stdout == f"a; touch {_pw}|" and not os.path.exists(_pw))
-_cq = S.resolve("closed", dict(x="{y}", y=f"'; touch {_pw}; '"))
+_cq = S.resolve("quoted", dict(x="{y}", y=f"'; touch {_pw}; '"))
 ok("params are filled once: a value given as {y} takes y's value, and text filled in is not read as a template again (quoting holds)",
    _cq["names"]["x"] == f"'; touch {_pw}; '" and subprocess.run(["bash", "-c", _cq["cmd"]], capture_output=True, text=True).stdout
    == f"'; touch {_pw}; '|" and not os.path.exists(_pw))
-ok("params that refer to each other in a loop -> error", raises(lambda: S.resolve("closed", dict(x="{qm}"))))
-RCP.RECIPES["closed"]["cmd"], RCP.RECIPES["closed"]["out"] = "true", "closed/{x}"
-ok("closed recipe: params not in the command are not limited this way (out is checked as a path)",
-   S.resolve("closed", dict(x="a b"))["out"] == "closed/a b")
-del RCP.RECIPES["closed"]
-ok("open recipe (command): the task's own command is taken as is", S.resolve("command", dict(G, cmd="echo a; echo b | cat"))["cmd"]
+ok("params that refer to each other in a loop -> error", raises(lambda: S.resolve("quoted", dict(x="{qm}"))))
+del RCP.RECIPES["quoted"]
+ok("command recipe: the task's own command is taken as is", S.resolve("command", dict(G, cmd="echo a; echo b | cat"))["cmd"]
    == "echo a; echo b | cat")
 _bv = {"A; touch " + _pw + "; B": "1"}
 ok("vars names must be shell variable names: at resolve, in a sent spec, in shell lines",
