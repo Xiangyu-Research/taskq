@@ -15,8 +15,8 @@ Once a minute, one step:
   code    the scheduler code changed (taskq self update): this command starts itself again in place once the new code loads;
           the hub's jobs and the file server keep running
 and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
-Every second, the hub loop (monitor/hubloop.py): a scheduling pass when something changed, and the hub's timers; it starts
-with a full pass, and starts this command again in place after resetting the hub's project clone to its origin.
+Every second, the hub loop (monitor/hubloop.py): a scheduling pass when something woke it and every few minutes, and the hub's timers; it starts
+with a pass, and starts this command again in place after resetting the hub's project clone to its origin.
 Stop (SIGTERM, SIGINT): the file server stopped by its pid file, exit 0 (the hub's jobs keep running; a container stop ends
 them, and the next passes start the lost ones again). One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
 it runs with is not the hub's repo in the machine table.
