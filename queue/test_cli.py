@@ -260,7 +260,8 @@ class Errors(unittest.TestCase):
         self.assertEqual(taskq("machines", "get", "site-slurm", "root").stdout.strip(), "~/q")
 
     def test_queue(self):
-        for args in (("show", "nokey"), ("show", "--json", "nokey"), ("set", "nokey", "a=1")):
+        self.check(("show", "nokey"), GONE, "nokey: neither in the hub queue nor in the experiment table")
+        for args in (("show", "--spec", "nokey"), ("show", "--spec", "--json", "nokey"), ("set", "nokey", "a=1")):
             self.check(args, GONE, "no nokey in the queue")
         self.check(("set", "D1/V/0", "bad"), 2, "k=v")
         self.check(("add",), 2, "--exp")

@@ -108,9 +108,9 @@ class Cmd:
     """One subcommand. own_help: the module's own argparse handles -h (passed through); otherwise usage / doc is printed here and the module is not called.
     project: needs the project config. help_in: where to look for -h (default everything before "--")."""
 
-    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None):
+    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None, hidden=False):
         self.summary, self.fn, self.usage, self.doc = summary, fn, usage, doc
-        self.own_help, self.project, self.help_in = own_help, project, help_in
+        self.own_help, self.project, self.help_in, self.hidden = own_help, project, help_in, hidden
 
     def wants_help(self, argv):
         if self.own_help:
@@ -253,8 +253,10 @@ TREE = {
     "add": Cmd("add a task: experiment table (--exp), recipe (--recipe) or task sheet (--file)", py("taskq", "add"), own_help=True),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
     "nice": Cmd("change nice (order); a task sent to an executor changes there too (-n: only show)", py("taskq", "nice"), own_help=True),
-    "show": Cmd("one task's full spec and state", py("taskq", "show"), own_help=True),
-    "log": Cmd("one task's training parts (part log), event log rows about it, hub task records", py("tasklog", prog="taskq log"), own_help=True),
+    "show": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step "
+                "(--spec: its spec and state; --log: its training parts, events and hub task records)", py("show", prog="taskq show"), own_help=True),
+    "log": Cmd("one task's training parts, event log rows and hub task records for one data dir (<key> --data DIR [--json]; scripts read it)",
+               py("tasklog", prog="taskq log"), own_help=True, hidden=True),
     "status": Cmd("on the hub or a machine signed in to it: a one-screen summary (--all: every task by state; <machine>: one machine; <words>: matching tasks)", cmd_status,
                   "[--all] [--json] [--queue] [machine | words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last health check;\n"
@@ -279,8 +281,6 @@ TREE = {
                    py("intents", "intents"), own_help=True),
     "wait": Cmd("wait until tasks are running, done, failed or settled, then exit (reads only; exit code says which)", py("wait", prog="taskq wait"),
                 own_help=True),
-    "why": Cmd("one task on one page: its state, claim, marks, failures, why the last round sent it nowhere, switches, intents, events, next step",
-               py("why", prog="taskq why"), own_help=True),
     # scheduling
     "switches": Cmd("switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json])", py("switches", "switches"),
                     own_help=True),
@@ -357,10 +357,6 @@ TREE = {
                          "transfers through tunnel push; before it starts, puts an unfinished marker in each subdir there; at the end both sides md5 every file and compare, and only then removes the markers.\n"
                          "files already there with the same size and mtime are skipped; an interrupted run continues. Takes tens of minutes; run it in the background or tmux"),
     }),
-    "gpu": Group("GPU usage log", {
-        "usage": Cmd("who held each GPU by the hour, and other users' parts ([dir] [--me account] [--days N] [--json])",
-                     py("gpu_usage", prog="taskq gpu usage"), own_help=True, project=False),
-    }),
     "pad": Group("GPU pad inside a job", {
         "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
                    own_help=True),
@@ -424,14 +420,14 @@ TREE = {
     }, hidden=True),
 }
 
-SECTIONS = [("queue", ["add", "set", "nice", "show", "why", "log", "status", "stop", "resume", "retry", "rm", "wait"]),
+SECTIONS = [("queue", ["add", "set", "nice", "show", "status", "stop", "resume", "retry", "rm", "wait"]),
             ("one-step operations", ["move", "now", "after", "cancel", "intents"]),
             ("scheduling", ["tick", "plan", "boot", "problems", "notice", "events", "note", "progress", "notify"]),
             ("switches", ["switches", "queue", "drain", "pause", "hold"]),
             ("executors and experiments", ["site", "env", "smoke", "exp"]),
             ("dependencies", ["who", "dag"]),
             ("reading the hub from another machine", ["login", "logout", "device"]),
-            ("other", ["tunnel", "gpu", "pad", "pueue-add", "pueue-status", "check", "db", "path", "machines", "self"])]
+            ("other", ["tunnel", "pad", "pueue-add", "pueue-status", "check", "db", "path", "machines", "self"])]
 
 
 def top_help():
@@ -442,7 +438,7 @@ def top_help():
         lines.append(f"{title}:")
         lines += [f"  {n:{w}}{TREE[n].summary}" for n in names]
         lines.append("")
-    hidden = [n for n, c in TREE.items() if isinstance(c, Group) and c.hidden]
+    hidden = [n for n, c in TREE.items() if c.hidden]
     lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
               "  --here          read this checkout; without it, read-only commands run in another checkout of the hub's project",
               "                  (or outside any project) read the project the hub's health check runs; on a machine signed in to a hub",
@@ -458,7 +454,7 @@ def unknown(name, choices, prog):
     return USAGE
 
 
-READ_ONLY = {"status", "problems", "events", "show", "why", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
+READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "pueue-status", "site status", "notice list", "smoke status",
              "switches", "intents", "hub get", "device list"}
 LIVE = {"hub do"}  # not read-only, but like read-only commands run outside a project on the hub: in the hub's live project (the file service runs it)
 

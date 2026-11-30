@@ -1399,7 +1399,7 @@ def step_slurm_bundle_switch(oldbid, pending):
     kill_running()
     log = slurm_output(pending)
     step("a job submitted before the switch starts the new bundle: the worker log shows its id", f"code {nbid}" in log, log[-800:])
-    r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "tasklog.py"), K, "--json"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, os.path.join(CORE, "monitor", "show.py"), K, "--log", "--json"], capture_output=True, text=True)
     try:
         attempts = json.loads(r.stdout).get("attempts") or []
     except ValueError:

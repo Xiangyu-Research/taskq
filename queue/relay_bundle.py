@@ -97,7 +97,7 @@ RUNTIME = (
     "queue/site_ops.py", "queue/schema.py", "queue/inputs.py", "queue/worker.sbatch", "queue/cpu_worker.sbatch",
     "queue/on_boot.sh", "queue/setup.sh", "queue/install_pueue.sh", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/pueue.py", "sites/slurm.py", "sites/remote.py",
-    "monitor/gpu_log.sh", "monitor/gpu_usage.py", "queue/tasklog.py", "bin/taskq",
+    "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect, smoke, archive)
     "sites/names.py", "queue/relay_plugins.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
     "queue/archive_task.sh",

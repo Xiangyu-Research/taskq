@@ -107,7 +107,7 @@ ok("event text as stored", r["events"][0]["text"] == f"queued fetch: {KEY}", r["
 ok("task records only for this key, as stored", [x["id"] for x in r["records"]] == [5] and r["records"][0]["src"] == "site-pueue", r["records"])
 ok("top-level fields", tuple(r) == proto.TASKLOG_TOP, list(r))
 
-# command line: taskq log (--data, --json, text)
+# command line: taskq log --data (--json, text), taskq show --log
 env = dict(os.environ)
 tq = os.path.join(os.path.dirname(HERE), "bin", "taskq")
 p = subprocess.run([sys.executable, tq, "log", KEY, "--data", D, "--json"], capture_output=True, text=True, env=env)
@@ -115,7 +115,9 @@ j = json.loads(p.stdout) if p.returncode == 0 else {}
 ok("taskq log --json", p.returncode == 0 and len(j.get("attempts", [])) == 8 and j["data"] == D, p.stderr[-300:])
 env["TASKQ_DATA"] = D
 p = subprocess.run([sys.executable, tq, "log", KEY], capture_output=True, text=True, env=env)
-ok("taskq log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job gpu-host-202611030900 (pueue)" in p.stdout
+ok("taskq log without --data: refused (taskq show --log is the everyday form)", p.returncode == 2 and "--data" in p.stderr, p.stderr)
+p = subprocess.run([sys.executable, tq, "show", KEY, "--log"], capture_output=True, text=True, env=env)
+ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job gpu-host-202611030900 (pueue)" in p.stdout
    and "stopped by the worker as stalled" in p.stdout and "3 event log rows about it" in p.stdout, p.stdout + p.stderr)
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)

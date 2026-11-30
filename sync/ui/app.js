@@ -404,7 +404,7 @@
         document.title = "taskq · " + key.split("/").slice(-3).join("/");
         body.replaceChildren(d.task ? facts(d.task, d.now) : "",
           h("h2", null, "Why it is where it is"), h("pre", {class: "page"}, d.page),
-          h("p", {class: "muted small"}, "What ", h("code", null, "taskq why"), " prints, read at ", time(d.now, d.now), "."));
+          h("p", {class: "muted small"}, "What ", h("code", null, "taskq show"), " prints, read at ", time(d.now, d.now), "."));
       },
       refused(e) {
         if (e.kind !== "not_found") return false;

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """One task's history: each training part (run_task.sh's part logs), event log rows about it, and hub task records.
 
-    taskq log <key> [--data DIR] [--json]
+    taskq show <key> --log [--data DIR] [--json]
+    taskq log <key> --data DIR [--json]     the same for one data dir (a fixed form scripts read)
 
 Parts: each header line (proto.LOG_HEAD) in <data dir>/logs/tasks/<safe key>__<job>_part<part>.log is one part: job, machine
 (by job name), host, part number, env, code, start; later lines give the end (proto.TASKLOG_STATES): done, command ended and
@@ -9,7 +10,7 @@ exit code, not started, GPU never free, stopped as stalled; with none, a log upd
 otherwise it has no end record. path is the log's full path; other content in the log (the task's own output) is the user's
 to read.
 Data dir: --data, else cfg.data_dir(). On the hub, parts trained on executors appear only after the fetch (the fetch brings
-this task's part logs); for parts still on an executor see taskq status --all --json's parts, or taskq log --data
+this task's part logs); for parts still on an executor see taskq status --all --json's parts, or taskq log <key> --data
 <root>/data there.
 The event log (hub database) and task records (hubstate.records) exist only on the hub; elsewhere they are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
@@ -169,22 +170,27 @@ def show(r):
             print(f"  {when}  {x.get('machine')}  {x.get('step')}  {x.get('label')}  {json.dumps(rest, ensure_ascii=False)}")
 
 
-def main(argv):
-    ap = argparse.ArgumentParser(description="One task's training parts, event log rows about it, and hub task records")
-    ap.add_argument("key")
-    ap.add_argument("--data", help="data dir (default cfg.data_dir())")
-    ap.add_argument("--json", action="store_true", help="one JSON line (proto's TASKLOG_*)")
-    a = ap.parse_args(argv)
-    data = data_dir(a.data)
-    if a.data and not os.path.isdir(data):
-        print(f"taskq log: no data dir {data}", file=sys.stderr)
+def run(key, data=None, as_json=False, prog="taskq log"):
+    path = data_dir(data)
+    if data and not os.path.isdir(path):
+        print(f"{prog}: no data dir {path}", file=sys.stderr)
         return 2
-    r = collect(a.key, data)
-    if a.json:
+    r = collect(key, path)
+    if as_json:
         print(json.dumps(r, ensure_ascii=False))
     else:
         show(r)
     return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="One task's training parts, event log rows about it, and hub task records, for one data dir "
+                                 "(taskq show <key> --log: the same, by default for this machine's data dir)")
+    ap.add_argument("key")
+    ap.add_argument("--data", required=True, help="data dir")
+    ap.add_argument("--json", action="store_true", help="one JSON line (proto's TASKLOG_*)")
+    a = ap.parse_args(argv)
+    return run(a.key, a.data, a.json)
 
 
 if __name__ == "__main__":

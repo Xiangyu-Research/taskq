@@ -19,7 +19,6 @@ what they print there, faster:
 
     taskq status [--all | <machine> | <words>...]
     taskq problems
-    taskq why <key> [--json]
     taskq hub get <document> [<parameter>=<value> ...]
 
 bin/taskq decides when: never with --here, inside a task on its executor's queue (TASKQ_ROOT), inside a run, or on the hub
@@ -283,25 +282,6 @@ def problems(hub, argv):
     return 0
 
 
-def why(hub, argv):
-    ap = argparse.ArgumentParser(prog="taskq why", description="One task on one page, from the hub")
-    ap.add_argument("key")
-    ap.add_argument("--json", action="store_true")
-    a = ap.parse_args(argv)
-    try:
-        o = hub.get("task", [("key", a.key)])[0]
-    except Refused as e:
-        if e.kind != "not_found":
-            raise Failed(f"the hub refused task: {e.text} ({e.kind})")
-        print(f"{a.key}: neither in the hub queue nor in the experiment table", file=sys.stderr)
-        return P.EXIT["gone"]
-    if a.json:
-        print(P.JSON_MARK + json.dumps(dict(version=P.VERSION, why=o["why"]), ensure_ascii=False))
-    else:
-        print(o["page"])
-    return 0
-
-
 def hub_get(hub, argv):
     if not argv or argv[0] in ("-h", "--help"):
         print("\n".join(["usage: taskq hub get <document> [<parameter>=<value> ...]", "",
@@ -331,7 +311,7 @@ def hub_get(hub, argv):
     return rc
 
 
-FORMS = {"status": status, "problems": problems, "why": why, "hub get": hub_get}
+FORMS = {"status": status, "problems": problems, "hub get": hub_get}
 
 
 def answers(cmd, argv):

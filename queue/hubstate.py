@@ -64,7 +64,7 @@ def put_site(name, rec):
 
 def put_placement(rec):
     """What the last real round's assignment decided (relay.run_all): dict(t, keys={key: why it was not sent}, by_site={key:
-    [[executor, reason]]}, sites={executor: why it got nothing}); read by taskq why."""
+    [[executor, reason]]}, sites={executor: why it got nothing}); read by taskq show."""
     db = _write()
     try:
         with D.tx(db):

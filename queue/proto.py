@@ -677,7 +677,7 @@ def wheel(h):
     return f"{WHEELHOUSE}/{h[:2]}/{h}"
 
 
-# ---------------- one task's history (taskq log, queue/tasklog.py) ----------------
+# ---------------- one task's history (taskq show --log, queue/tasklog.py) ----------------
 # first line of each part in a part log (run_task.sh writes): job_part @ host, task=key, part N, env E, code C, start time
 LOG_HEAD_FMT = "job %s @ %s, task=%s, part %s, env %s, code %s, %s"  # printf format: job, host, key, part, env, code, start
 LOG_HEAD = r"job (\S+) @ ([^,]+), task=([^,]*), part (\d+), env ([^,]*), code ([^,]*), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
@@ -722,13 +722,6 @@ FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (olde
 FAIL_TAIL_READ = 64 * 1024  # bytes read from the end of the part log
 # queue edits that belong to the hub queue: refused inside a task's command (TASKQ_TASK) when the queue is the executor's own (TASKQ_ROOT)
 HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unskip", "retry")
-
-# ---------------- GPU usage summary (taskq gpu usage, monitor/gpu_usage.py) ----------------
-GPU_USAGE_TOP = ("version", "dir", "me", "days", "from", "to", "hours", "spans", "totals")  # hours: {weekday|weekend: [GPU_USAGE_HOUR]}
-GPU_USAGE_HOUR = ("gpu", "hour", "n", "other", "me", "idle")  # n: records at this hour; other, me, idle: how many had someone else, only me, idle
-GPU_USAGE_SPAN = ("gpu", "user", "start", "end", "hours", "max_mem_mib", "programs")  # each use by someone else
-GPU_USAGE_TOTAL = ("gpu", "user", "hours")
-
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
@@ -833,7 +826,7 @@ API_DOCS = dict(
     index=((), (), "the documents there are (API_INDEX)"),
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
-    task=(("key",), (), "one task: everything that decides where it is and why (what taskq why prints; API_TASK_PAGE)"),
+    task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
     ops=((), ("since",), "who changed what: the actions run on the hub queue since then (whole seconds since the epoch; default "
                          "API_OPS_BACK ago), newest first, at most API_OPS_MOST (API_OPS)"),
 )
@@ -927,7 +920,7 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 
 API_COMMANDS = {
-    **{w: _cmd("read") for w in ("status", "problems", "why", "show", "log", "progress", "pueue-status", "site status", "site envs",
+    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status", "site envs",
                                  "notice list", "smoke status", "switches", "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
@@ -946,7 +939,7 @@ API_COMMANDS = {
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
-API_HERE = ("exp", "tunnel", "worker", "spec", "check", "gpu usage", "pad room", "pueue-add", "path", "machines", "self update",
+API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "pueue-add", "path", "machines", "self update",
             "self version", "self test", "who", "dag", "login", "logout", "boot", "env lock", "hub run")
 API_BARE = ("site setup",)
 
@@ -1036,8 +1029,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK] (never smoke tasks): experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
-# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq why
-# --json (its own times are text); page: the text taskq why prints
+# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
+# --json (its own times are text); page: the text taskq show prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
 API_OPS = ("version", "now", "since", "ops")  # ops: [API_OP]
 # one action, or one run of scope operate or admin, on the hub (its EV_OP events): t: when; by, action, args, rc, run: OP_DATA
