@@ -48,7 +48,7 @@ class LockError(Exception):
 
 
 def glibc_floor():
-    return str((cfg.project_conf() or {}).get("glibc_floor") or GLIBC_FLOOR)
+    return str(cfg.setting("glibc_floor") or GLIBC_FLOOR)
 
 
 def pip_platforms(floor):

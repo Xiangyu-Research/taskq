@@ -242,7 +242,7 @@ def uncommitted(root):
     specs = []
     try:
         import cfg
-        g = cfg.outputs("experiments")
+        g = cfg.setting("experiments")
         for x, glob in [(cfg.config_dir(), False), *((y, True) for y in ([g] if isinstance(g, str) else g or []) if y)]:
             rel = os.path.relpath(os.path.join(root, os.path.expanduser(x)), root)
             if rel != ".." and not rel.startswith(".." + os.sep):

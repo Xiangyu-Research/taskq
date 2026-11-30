@@ -30,32 +30,32 @@ T0_ENS = "demo/analysis/D101_alpha/V_save__PlanM__full/" + ENS_TAG  # t0's ensem
 T18_ENS = "demo/analysis/D132_alpha_s18/V_save__PlanM__full/" + ENS_TAG
 
 # ---------------- per-part steps (after) ----------------
-INFER = dict(name="infer", nice=-100, env="base", verify="toy_infer", res=dict(wait_gpu=120), out_gb=75,
+INFER = dict(name="infer", place=["site-slurm", "site-pueue"], label="inference", quiet=True, nice=-100, env="base", verify="toy_infer", res=dict(wait_gpu=120), out_gb=75,
              cmd="bash " + QR + "/testdata/bin/infer_task.sh {data}/" + M + " {frag}",
              out="preds/{model}/frag_{frag}", done="MANIFEST.json", temp="*/*.prob",
              inputs=[M + "/frag_{frag}/final.ckpt", M + "/dataset.json", M + "/plans.json", "raw/holdout/A/inputs"],
              inputs_cmd=PE + " --stage needs:infer {data}/" + M + " {frag}")
-EVAL = dict(name="eval", nice=-100, env=["base", "stats"], device="cpu",
+EVAL = dict(name="eval", label="evaluation", nice=-100, env=["base", "stats"], device="cpu",
             cmd=PE + " --stage eval {data}/" + M + " {frag}",
             out=AN + "/frag_{frag}", done="report/report.md",
             inputs=["preds/{model}/frag_{frag}", M + "/frag_{frag}/check", "raw/labels/*/*-lab.dat"])
-LPROB = dict(name="lprob", nice=-100, env="base", device="cpu",
+LPROB = dict(name="lprob", label="probability summary", nice=-100, env="base", device="cpu",
              cmd=PY + "lprob.py {data}/" + M + " {frag} --workers 12 --out {data}/demo/lprob/{model}/frag_{frag}",
              out="demo/lprob/{model}/frag_{frag}", done="lprob.rec.json",
              inputs=["preds/{model}/frag_{frag}", M + "/dataset.json", M + "/frag_{frag}/check", AN + "/frag_{frag}/report",
                      "raw/ext/*/labels/*.dat"])
-EDIT = dict(name="edit", nice=-100, env="base",
+EDIT = dict(name="edit", label="rewrite", nice=-100, env="base",
             cmd=PY + "edit.py {data}/" + M + " {frag} --out {data}/demo/edit/{model}/frag_{frag}",
             out="demo/edit/{model}/frag_{frag}", done="edit.rec.json", inputs=[M + "/frag_{frag}/final.ckpt"])
 
 # ---------------- experiment-level steps (group_after): {frag} expands over every value in frag_list ----------------
-OOF = dict(name="oof", env="base", device="cpu",
+OOF = dict(name="oof", label="out-of-sample summary", env="base", device="cpu",
            cmd=PY + "oof.py {data}/" + M + " --out {data}/" + AN + "/oof",
            out=AN + "/oof", done=["oof.rec.json", "check.txt"], inputs=[M + "/frag_{frag}/check", AN + "/frag_{frag}/report"])
-PAIRED = dict(name="paired", env="base", device="cpu",
+PAIRED = dict(name="paired", label="paired comparison", env="base", device="cpu",
               cmd=PY + "paired.py --ref {data}/" + T0_ENS + " --cmp {exp}={data}/" + AN + "/oof --out {data}/" + AN + "/paired",
               out=AN + "/paired", done="paired.csv", inputs=[T0_ENS, AN + "/oof"])
-ENS = dict(name="ens", nice=-100, env=["base", "stats"], device="cpu", out_gb=90,
+ENS = dict(name="ens", label="ensemble evaluation", nice=-100, env=["base", "stats"], device="cpu", out_gb=90,
            cmd="ENSEMBLE_ONLY=1 " + PE + " --stage all {data}/" + M + " {frag_list:q}",
            out=[AN + "/" + ENS_TAG, "preds/{model}/" + ENS_TAG], done="report/report.md",
            inputs=["preds/{model}/frag_{frag}", "raw/labels/*/*-lab.dat"])
@@ -63,20 +63,20 @@ ENS = dict(name="ens", nice=-100, env=["base", "stats"], device="cpu", out_gb=90
 
 def _probe(p, inputs):
     out = "demo/probe/" + p + "_{probe}"
-    return dict(name=p, nice=-100, env="base", cmd="MODEL={data}/" + M + " TAG={probe} OUT={data}/" + out + " bash " + QR + "/testdata/bin/" + p + "_run.sh",
+    return dict(name=p, place=["site-slurm"], label=p.upper() + " probe", nice=-100, env="base", cmd="MODEL={data}/" + M + " TAG={probe} OUT={data}/" + out + " bash " + QR + "/testdata/bin/" + p + "_run.sh",
                 out=out, done="probe.rec.json",
                 inputs=inputs + [M + "/dataset.json", M + "/plans.json", M + "/frag_{frag}/final.ckpt", "prepared/{ds}/splits_final.json"])
 
 
 P1 = _probe("p1", ["demo/probe/p1/inputs", "demo/probe/p1/targets.csv"])
 P2 = _probe("p2", ["demo/probe/p2/inputs", "demo/probe/p2/items"])
-P2CMP = dict(name="p2cmp", env="base", device="cpu", cmd=PY + "p2_compare.py --tags {probe} --out {data}/demo/probe/p2_compare_{probe}",
+P2CMP = dict(name="p2cmp", label="P2 comparison", env="base", device="cpu", cmd=PY + "p2_compare.py --tags {probe} --out {data}/demo/probe/p2_compare_{probe}",
              out="demo/probe/p2_compare_{probe}", done="p2_compare.rec.json", inputs=["demo/probe/p2_{probe}"])
-T18CMP = dict(name="t18cmp", env="base", device="cpu", cmd=PY + "cmp18.py --a {data}/" + T18_ENS + " --b {data}/" + AN + "/" + ENS_TAG
+T18CMP = dict(name="t18cmp", label="follow-up comparison", env="base", device="cpu", cmd=PY + "cmp18.py --a {data}/" + T18_ENS + " --b {data}/" + AN + "/" + ENS_TAG
               + " --out {data}/" + AN + "/t18cmp", out=AN + "/t18cmp", done="cmp18.rec.json", inputs=[T18_ENS, AN + "/" + ENS_TAG])
 
 # ---------------- after all experiments: redo when an input is newer than the output ----------------
-FINAL = [dict(name="compare_all", env="base", device="cpu", rerun=True,
+FINAL = [dict(name="compare_all", label="comparison table", env="base", device="cpu", rerun=True,
               cmd=PY + "compare_all.py --out {data}/demo/analysis/compare/all",
               out="demo/analysis/compare/all", done="compare_all.rec.json",
               inputs=["demo/analysis/*/*/paired", "demo/analysis/*/*/" + ENS_TAG])]

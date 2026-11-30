@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Check a user's config: machine table, policy, plugins, experiment table (fields against schema.py's tables), order (dependencies),
+"""Check a user's config: machine table, project file, plugins, experiment table (fields against schema.py's tables), order (dependencies),
 that every task and step turns into a command to run, that a step's inputs_cmd lists its inputs, that raw data is on the store and
 that an executor bundle can be built. Changes nothing; only the raw group connects to the store (read-only).
 
     python3 queue/check.py [--quick] [--only group...]
 
   --quick  skip inputs, raw and bundle (the slowest groups, which need the store)
-  --only   only these groups (machines policy plugins experiments flow tasks steps inputs raw bundle)
+  --only   only these groups (machines project plugins experiments flow tasks steps inputs raw bundle)
 Exit code 0 = no problems, 1 = problems. Problems (and notes) go to stderr, each group's result to stdout.
 """
 import argparse
 import ast
-import datetime as dt
 import fnmatch
 import glob
 import json
@@ -41,7 +40,7 @@ except Exception as e:  # noqa: BLE001
     PLUGIN_ERR = e
 import schema  # noqa: E402
 
-GROUPS = ("machines", "policy", "plugins", "experiments", "flow", "tasks", "steps", "inputs", "raw", "bundle")
+GROUPS = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps", "inputs", "raw", "bundle")
 SLOW = ("inputs", "raw", "bundle")
 NEED_EXPS = ("flow", "tasks", "steps", "inputs", "raw")
 
@@ -81,14 +80,6 @@ def _strs(v):
     return isinstance(v, str) or _tup(v) and all(isinstance(x, str) for x in v)
 
 
-def _when(x):
-    try:
-        dt.datetime.strptime(x, "%Y-%m-%d %H:%M")
-        return True
-    except (TypeError, ValueError):
-        return False
-
-
 def _sched():
     """Executor types (sites/executors.py)."""
     return list(cfg.executors().types())
@@ -118,7 +109,7 @@ TYPES = {  # type name -> (check, how to write it)
     "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
     "num?": (lambda v: v is None or _num(v), "a number or None"),
     "bool": (lambda v: isinstance(v, bool), "True / False"),
-    "hours?": (lambda v: v is None or (_tup(v) and len(v) == 2 and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "(start hour, end hour) or None"),
+    "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
     "dict": (lambda v: isinstance(v, dict), "a dict"),
     "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
     "regex": (_regex, "a regex"),
@@ -127,12 +118,10 @@ TYPES = {  # type name -> (check, how to write it)
     "triple?": (lambda v: v is None or _tup(v, 3) and all(_num(x) for x in v), "a 3-number tuple or None"),
     "disk?": (lambda v: v is None or _tup(v, 3) and isinstance(v[0], str) and _num(v[1]) and (v[2] is None or _num(v[2])),
               "(dir, GB, GB or None) or None"),
-    "tunnel": (lambda v: _tup(v) and set(v) <= {"push", "pull"}, "a tuple of push, pull"),
     "roles": (lambda v: _tup(v) and set(v) <= {"hub", "store", "backup"}, "a tuple of hub, store, backup"),
     "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
     "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
     "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
-    "intmap": (lambda v: isinstance(v, dict) and all(isinstance(x, int) and x >= 0 for x in v.values()), "{machine: integer >= 0}"),
     "groups": (lambda v: isinstance(v, dict) and all(_tup(g, 3) and isinstance(g[0], int) and (g[1] is None or isinstance(g[1], str))
                                                      and isinstance(g[2], dict) for g in v.values()),
                "{group: (how many at once, GPU or None, {env vars})}"),
@@ -142,17 +131,12 @@ TYPES = {  # type name -> (check, how to write it)
              "{gpu|cpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
     "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
     "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
-    "auto": (lambda v: isinstance(v, dict), "a dict"),
-    "pause": (lambda v: isinstance(v, dict) and all(_tup(x, 2) and (x[0] is None or _when(x[0])) and isinstance(x[1], str) for x in v.values()),
-              "{machine: (\"YYYY-MM-DD HH:MM\" or None, reason)}"),
-    "place": (lambda v: isinstance(v, dict) and all(x == "any" or _tup(x) and x and all(isinstance(n, str) for n in x) for x in v.values()),
-              "{step or recipe: [executor, ...] or \"any\"}"),
-    "slurm": (lambda v: isinstance(v, dict), "{machine: dict(gpu=..., cpu=...)}"),
-    "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "((time, subcommand[, machine]), ...)"),
-    "outputs": (lambda v: isinstance(v, dict), "a dict (see OUTPUT_FIELDS)"),
+    "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),
+    "prebuild": (lambda v: _tup(v) and all(isinstance(x, str) or _tup(x) and 1 <= len(x) <= 2 and all(isinstance(y, str) for y in x) for x in v),
+                 "a list of env names or (env, variant)"),
+    "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "[[time, subcommand(, machine)], ...]"),
 }
-assert {t for tab in (schema.MACHINE_FIELDS, schema.WORKER_FIELDS, schema.POLICY_FIELDS, schema.OUTPUT_FIELDS,
-                      schema.EXP_FIELDS, schema.STEP_FIELDS, schema.RECIPE_FIELDS) for t, _, _ in tab.values()} <= set(TYPES)
+assert {t for tab in schema.TABLES for t, _, _ in getattr(schema, tab).values()} <= set(TYPES)
 
 
 def fields(r, g, where, d, table):
@@ -258,10 +242,16 @@ def check_machines(r):
             clash = sorted(set(m.get("manual_groups") or {}) & set(ids))
             if clash:
                 r.bad(g, f"{where}: manual_groups and worker groups have the same names: {clash}")
-            b = (m.get("budget") or (100, 50))[1]
-            for cap in ("cap", "blob_cap"):
-                if m.get(cap) and b >= m[cap]:
-                    r.bad(g, f"{where}: budget's second item {b} GB is not below {cap} {m[cap]} GB, nothing fits")
+            for x in m.get("prebuild") or () if TYPES["prebuild"][0](m.get("prebuild") or ()) else ():
+                e = x if isinstance(x, str) else x[0]
+                if M.spec_hash(e) is None:
+                    r.bad(g, f"{where}: prebuild {x!r} has no env description {e}.yml")
+            if TYPES["int"][0](m.get("ready", 1)) and m.get("ready", 1) < 0:
+                r.bad(g, f"{where}: ready must be 0 or more, got {m['ready']}")
+        else:
+            for k in ("prebuild", "ready"):
+                if m.get(k) not in (None, (), []):
+                    r.bad(g, f"{where}: {k} is for executors")
         for en, ev in (m.get("envs") or {}).items():
             if M.is_spec(ev):
                 if M.spec_hash(en) is None:
@@ -381,48 +371,37 @@ def check_locks(r, M, names):
             r.bad(g, f"lock {why}")
 
 
-# ---------------- policy ----------------
-def check_policy(r):
+# ---------------- project file ----------------
+def check_project(r):
     M = cfg.mtab()
-    import policy as P
-    g = "policy"
-    mine = {k: getattr(P, k) for k in dir(P) if k.isupper() and not k.startswith("_") and not callable(getattr(P, k))
-            and not isinstance(getattr(P, k), type(sys))}
-    extra = sorted(k for k in set(mine) - set(schema.POLICY_FIELDS) if not isinstance(mine[k], (str, int, float, tuple)))
-    for k in extra:  # only report uppercase names shaped like fields: constants such as strings or numbers (QR and the like) are config-local
-        r.bad(g, f"policy.py {k} is not a policy field (may write: {', '.join(schema.POLICY_FIELDS)})")
-    fields(r, g, "policy.py", {k: v for k, v in mine.items() if k in schema.POLICY_FIELDS}, schema.POLICY_FIELDS)
-    every, ex = set(M.MACHINES), set(M.executors())
-    auto = getattr(P, "AUTO", {}) or {}
-    for k, v in auto.items():
+    g = "project"
+    left = os.path.join(cfg.config_dir(), "policy.py")
+    if os.path.isfile(left):
+        r.bad(g, f"{left} is no longer read: settings go in .taskq.toml (taskq machines fields PROJECT_FIELDS), ready and Slurm QOS "
+                 f"in machines.py (ready, each jobs kind's qos), PLACE and labels in the experiment table (step place, label, quiet), "
+                 f"PAUSE and HOLD are switches (taskq pause, taskq hold); move what it holds there and delete it")
+    try:
+        conf = cfg.project_conf()
+    except Exception as e:  # noqa: BLE001
+        r.bad(g, f"cannot read the project file: {type(e).__name__}: {e}")
+        return
+    if conf is None:
+        r.note(g, f"no .taskq.toml in {cfg.project_dir()}: every setting is its default")
+        conf = {}
+    fields(r, g, ".taskq.toml", conf, schema.PROJECT_FIELDS)
+    auto = conf.get("auto")
+    for k, v in (auto if isinstance(auto, dict) else {}).items():
         if k not in PR.AUTO_SWITCHES:
-            r.bad(g, f"AUTO[{k!r}] is not a switch (may write: {', '.join(PR.AUTO_SWITCHES)}; pause a machine with PAUSE)")
-        elif not isinstance(v, bool) and not (k == "envs" and isinstance(v, dict)):
-            r.bad(g, f"AUTO[{k!r}] must be True / False (envs may also be {{machine: [env or (env, variant)]}})")
-    for mn, lst in (auto.get("envs") if isinstance(auto.get("envs"), dict) else {}).items():
-        if mn not in ex:
-            r.bad(g, f"AUTO['envs'] has {mn!r}, not an executor")
-        for x in lst if isinstance(lst, (list, tuple)) else [None]:
-            e = x if isinstance(x, str) else x[0] if isinstance(x, (list, tuple)) and 1 <= len(x) <= 2 else None
-            if e is None or M.spec_hash(e) is None:
-                r.bad(g, f"AUTO['envs'][{mn!r}] entry {x!r} must be an env name with a description or (env, variant)")
-    for name, ok in (("PAUSE", every), ("READY", ex), ("SLURM", set(M.names("slurm")))):
-        bad = sorted(set(getattr(P, name, {}) or {}) - ok)
-        if bad:
-            r.bad(g, f"{name} has {bad}, not {'machines' if name == 'PAUSE' else 'executors' if name == 'READY' else 'slurm executors'}")
-    for k, v in (getattr(P, "PLACE", {}) or {}).items():
-        bad = [] if v == "any" else [n for n in v if n not in ex]
-        if bad:
-            r.bad(g, f"PLACE[{k!r}] has {bad}, not executors (write executor names, or \"any\")")
-    out = getattr(P, "OUTPUTS", None)
-    if isinstance(out, dict):
-        fields(r, g, "policy.py OUTPUTS", out, schema.OUTPUT_FIELDS)
-        for e in out.get("cron") or ():
-            mn = e[2] if _tup(e) and len(e) > 2 else M.hub()
-            if mn not in every:
-                r.bad(g, f"OUTPUTS cron entry {tuple(e)!r} runs on {mn!r}, not a machine")
-            elif out.get("entry") and not M.MACHINES[mn].get("repo"):
-                r.bad(g, f"OUTPUTS cron entry {tuple(e)!r} runs on {mn}, which has no repo to run entry from")
+            r.bad(g, f".taskq.toml [auto] {k} is not an automatic part (may write: {', '.join(PR.AUTO_SWITCHES)})")
+        elif not isinstance(v, bool):
+            r.bad(g, f".taskq.toml [auto] {k} must be true or false, got {v!r}")
+    every = set(M.MACHINES)
+    for e in conf.get("cron") or () if TYPES["cron"][0](conf.get("cron") or ()) else ():
+        mn = e[2] if len(e) > 2 else M.hub()
+        if mn not in every:
+            r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn!r}, not a machine")
+        elif conf.get("entry") and not M.MACHINES[mn].get("repo"):
+            r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn}, which has no repo to run entry from")
 
 
 # ---------------- plugins ----------------
@@ -432,21 +411,20 @@ def core_modules():
 
 
 def check_labels(r):
-    """The labels plugin (push and progress report wording): table types, PLAN_TITLES() runs and returns {number: title}."""
+    """The labels plugin (progress report wording): PLAN_TITLES() runs and returns {number: title}."""
     g = "plugins"
-    ns = {"STEPS": {}, "QUIET": [], "PLAN_TITLES": None}
+    ns = {"PLAN_TITLES": None}
     try:
         cfg.extend(ns, "labels")
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"merging the labels plugin into the core failed: {e}")
         return
     r.checked(g)
-    bad = [k for k, v in ns["STEPS"].items() if not (isinstance(k, str) and isinstance(v, str) and v.strip())]
-    if bad:
-        r.bad(g, f"STEPS in the labels plugin has {bad} with a plain name that is not a non-empty string")
-    bad = [x for x in ns["QUIET"] if not isinstance(x, str)]
-    if bad:
-        r.bad(g, f"QUIET in the labels plugin has {bad}, which are not step names (strings)")
+    for m in cfg.plugins("labels"):
+        old = [k for k in ("STEPS", "QUIET") if k in vars(m)]
+        if old:
+            r.bad(g, f"{' and '.join(old)} in {m.__file__} are no longer read: step display names and steps left out of progress "
+                     f"reports are the experiment table's step fields label and quiet; move them there and delete {', '.join(old)}")
     if ns["PLAN_TITLES"]:
         try:
             got = ns["PLAN_TITLES"]()
@@ -515,7 +493,7 @@ def check_experiments(r):
     for x in E.errors():  # the later groups check what loaded
         r.bad(g, x)
     if not exps:
-        r.note(g, f"no experiments (OUTPUTS[\"experiments\"] = {cfg.outputs('experiments')!r})")
+        r.note(g, f"no experiments (.taskq.toml experiments = {cfg.setting('experiments')!r})")
     for e in exps:
         r.checked(g)
         for k, v in (e.get("each") or {}).items():
@@ -528,6 +506,14 @@ def check_experiments(r):
                 r.bad(g, f"step {st['name']}: {k} must be {TYPES[t][1]}, got {st[k]!r}")
         if len(st["out"]) < 1 or not st["done"]:
             r.bad(g, f"step {st['name']}: out and done each need at least one entry")
+    named = E.named_steps()
+    for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
+        first = named.get(st["name"])
+        diff = [k for k in ("place", "label", "quiet") if first is not None and st.get(k) != first.get(k)]
+        if diff:
+            r.bad(g, f"steps named {st['name']} differ in {', '.join(diff)} ({', '.join(f'{k} {first.get(k)!r} and {st.get(k)!r}' for k in diff)}): "
+                     f"steps with one name share them")
+            named = {**named, st["name"]: st}
     labels = {}
     for k, t in ts.items():
         labels.setdefault(E.label(E.experiment(t["exp"]), t), []).append(k)
@@ -550,9 +536,8 @@ def flow():
 
 def check_flow(r):
     """Instances and order: overlapping outputs, an input inside its own output, cycles, names a template cannot fill (errors from
-    flow/compile.py); a step or recipe named in PLACE exists and its executors have such a worker."""
+    flow/compile.py); a step's place names executors, one of which has a worker of its device."""
     M = cfg.mtab()
-    import policy as P
     import experiments as E
     g = "flow"
     f = flow()
@@ -562,18 +547,20 @@ def check_flow(r):
             r.bad(g, e)
     exps, final = E.load()
     steps = {st["name"]: st for e in exps for st in e["after"] + e["group_after"]} | {st["name"]: st for st in final}
-    trains = {e["recipe"] for e in exps}
-    for k, v in (getattr(P, "PLACE", {}) or {}).items():
-        if k not in steps and k not in trains:
-            r.bad(g, f"PLACE[{k!r}] is not any step or training recipe (steps: {', '.join(sorted(steps)) or 'none'})")
-            continue
-        dev = steps[k]["device"] if k in steps else "gpu"
-        cand = M.executors() if v == "any" else [n for n in v if n in M.MACHINES]
-        if cand and not any(M.workers(n, dev) for n in cand):
-            r.bad(g, f"none of PLACE[{k!r}]'s executors {cand} has a {dev} worker")
+    ex = M.executors()
     for k, st in steps.items():
-        if k not in (getattr(P, "PLACE", {}) or {}) and not any(M.workers(n, st["device"]) for n in M.executors()):
-            r.bad(g, f"step {k} needs a {st['device']} worker but no executor has one")
+        p, dev = st.get("place"), st["device"]
+        if p is None:
+            if not any(M.workers(n, dev) for n in ex):
+                r.bad(g, f"step {k} needs a {dev} worker but no executor has one")
+            continue
+        p = [p] if isinstance(p, str) else p
+        bad = [n for n in p if n not in ex]
+        if bad:
+            r.bad(g, f"step {k}: place has {bad}, not executors")
+        cand = [n for n in p if n in ex]
+        if cand and not any(M.workers(n, dev) for n in cand):
+            r.bad(g, f"step {k}: none of its place {cand} has a {dev} worker")
     for i in f.instances.values():
         if i.step and not i.inputs and not i.step.get("inputs_cmd"):
             r.note(g, f"{i.id} has no inputs: it only follows the previous step of the same task and gets no other inputs on the executor")
@@ -694,9 +681,9 @@ def check_bundle(r):
     finally:
         shutil.rmtree(out, ignore_errors=True)
     if tests:
-        r.note(g, f"the bundle has test files ({len(tests)}, e.g. {tests[0]}); add unwanted ones to OUTPUTS bundle_skip")
+        r.note(g, f"the bundle has test files ({len(tests)}, e.g. {tests[0]}); add unwanted ones to .taskq.toml bundle_skip")
     for f in missing_plugins(files):
-        r.bad(g, f"plugin {f} is left out of the bundle by OUTPUTS bundle_skip: executors and the store load plugins from their bundle")
+        r.bad(g, f"plugin {f} is not in the bundle (.taskq.toml bundle / bundle_skip): executors and the store load plugins from their bundle")
     for f, why, by in named_but_left_out(files, B.left_out(None)):
         r.bad(g, f"{f} is tracked and named in {by}, but the bundle leaves it out ({why}): executors would not have it; "
                  + ("give it a suffix the bundle takes (.txt, .json, …)" if why == "suffix" else f"keep it under {B.SMALL_MAX >> 20} MB"))
@@ -765,7 +752,7 @@ def missing_plugins(files):
     return out
 
 
-CHECKS = dict(machines=check_machines, policy=check_policy, plugins=check_plugins, experiments=check_experiments, flow=check_flow,
+CHECKS = dict(machines=check_machines, project=check_project, plugins=check_plugins, experiments=check_experiments, flow=check_flow,
               tasks=check_tasks, steps=check_steps, inputs=check_inputs, raw=check_raw, bundle=check_bundle)
 
 
@@ -789,7 +776,7 @@ def run(only=None, quick=False):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="check machine table, policy, plugins, experiment table, order, tasks, steps, raw data and bundle (read-only)")
+    ap = argparse.ArgumentParser(description="check machine table, project file, plugins, experiment table, order, tasks, steps, raw data and bundle (read-only)")
     ap.add_argument("--quick", action="store_true", help="do not run inputs, raw, bundle")
     ap.add_argument("--only", nargs="+", choices=GROUPS, metavar="group", help=" ".join(GROUPS))
     a = ap.parse_args(argv)

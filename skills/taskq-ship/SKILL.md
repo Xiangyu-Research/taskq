@@ -1,6 +1,6 @@
 ---
 name: taskq-ship
-description: Safely release changes to the taskq core or to a project's scheduler side (machine table, policy, plugins, experiment table, cron and monitor scripts): run the matching tests, avoid running scripts, run once in the cron environment, push, then verify every machine has the new code. Use after such changes, or when the user says 上线、部署、推上去、确保和在跑的作业兼容.
+description: Safely release changes to the taskq core or to a project's scheduler side (.taskq.toml, machine table, plugins, experiment table, cron and monitor scripts): run the matching tests, avoid running scripts, run once in the cron environment, push, then verify every machine has the new code. Use after such changes, or when the user says 上线、部署、推上去、确保和在跑的作业兼容.
 ---
 
 # Ship scheduler changes

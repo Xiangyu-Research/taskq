@@ -13,10 +13,10 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 
 ## Steps
 
-1. `git pull --rebase --autostash` in the project repo; read recent commits for changes to the experiment table, machine table and policy.
-2. Add the entry to the experiment table (`OUTPUTS["experiments"]` in the project config; fields in the core's `queue/schema.py`). Reuse an existing entry's shape; keep ids stable, they are the task keys.
+1. `git pull --rebase --autostash` in the project repo; read recent commits for changes to the experiment table, machine table and `.taskq.toml`.
+2. Add the entry to the experiment table (`experiments` in the project's `.taskq.toml`; fields: `taskq machines fields EXP_FIELDS STEP_FIELDS`). Reuse an existing entry's shape; keep ids stable, they are the task keys.
 3. Prepare what the entry needs, per the project notes (inputs on the hub, env spec, step scripts).
-4. Check: `taskq check` (table, recipes, plugins, policy), the project's own tests from the notes, and `taskq add --exp <id> -n` to see the tasks it would add.
+4. Check: `taskq check` (table, recipes, plugins, project settings), the project's own tests from the notes, and `taskq add --exp <id> -n` to see the tasks it would add.
 5. Smoke: run the project's smoke check for the new kind of task when it is new (a new script, env or input format), so a mistake shows in minutes, not after hours in the queue.
 6. Commit and push (pull first); the hub's git check picks up the push within a few minutes and starts a full pass on it.
 7. On the hub: `taskq add --exp <id>`; set priority with `taskq nice` if the project rules say so (later changes to the entry's `nice` follow into the queue by themselves). `add` refuses a spec that would only fail on an executor (a `{name}` left unfilled, a repo file the bundle leaves out or does not have, with the reason): fix the entry or commit and push the file, then add again. To jump the line: a lower nice with `taskq nice`; to send a task to one machine: `taskq move <key> --to <machine>`.

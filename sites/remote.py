@@ -11,7 +11,6 @@ import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
 import mtab as M  # noqa: E402
-import policy as P  # noqa: E402
 
 
 def conf(name):
@@ -20,8 +19,8 @@ def conf(name):
 
 
 def ready(name):
-    """How many unclaimed tasks to keep ready on the executor (per worker kind): policy.py's READY, default 1."""
-    return P.READY.get(name, 1)
+    """How many unclaimed tasks to keep ready on the executor (per worker kind): the machine's ready."""
+    return M.machine(name)["ready"]
 
 
 def q(path):

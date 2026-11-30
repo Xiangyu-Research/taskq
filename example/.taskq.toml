@@ -1,3 +1,12 @@
-# Example project: where config and plugins are (relative to this dir)
+# Example project: settings (fields: taskq machines fields PROJECT_FIELDS); dirs are relative to this dir
 config = "config"
 plugins = ["plugins"]
+experiments = "exps/*/experiments.py"
+bundle = ["bin", "exps", "plugins"]     # project dirs carried in executor bundles
+state = "~/.local/state/taskq-example/"  # hub queue and records live here, other projects untouched
+name = "Example"
+
+[auto]  # all automatic parts off: plan only prints what it would do
+advance = false
+envs = false
+revive = false

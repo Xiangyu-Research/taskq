@@ -151,18 +151,6 @@ def main():
         assert not exists(R, "dd1") and not os.path.exists(part), r
         ok("keep blobs pinned by a staging task and half-transferred temp files; stop honouring pins after 12 hours and temp files after a day")
 
-        # blobs on another disk with blob_cap: removing blobs looks only at blob_free, removing views at either side; removed blobs do not add to root free space
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        r = G.gc("x", keep, local_rpy(R), soft_gb=5000 / GB, free=200 * GB, blob_free=0)
-        assert r["removed_views"] == ["prepared/ds_old"] and not exists(R, "dd1"), r
-        assert r["free"] == 200 * GB + 2002 and r["blob_free"] == r["freed"] - 2002 and r["removed_blobs"] >= 1, r
-        assert exists(R, "aa1") and exists(R, "ee1") and exists(R, "cc1") and exists(R, "ff1"), r
-        ok("with blob_free: blob side below the soft limit → remove views and unreferenced blobs; root free space does not include removed blobs")
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        r = G.gc("x", keep, local_rpy(R), soft_gb=5000 / GB, free=0, blob_free=200 * GB)
-        assert r["removed_views"] == ["prepared/ds_old"] and r["removed_blobs"] == 0 and exists(R, "dd1"), r
-        ok("with blob_free: only root is below the soft limit → remove views, keep blobs (removing them would not free root space)")
-
         R, _ = build(fixture.tmpdir(dir=tmp))
         r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=0)
         assert exists(R, "aa1") and exists(R, "ee1") and exists(R, "cc1") and exists(R, "ff1")

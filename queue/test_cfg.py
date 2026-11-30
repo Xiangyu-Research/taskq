@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for cfg.py: TASKQ_CONFIG / TASKQ_PLUGINS / TASKQ_STATE / TASKQ_ROOT unset, empty, missing, relative; state(), data_dir(), outputs(),
-env(); cfg.py get / state / log; plugin merging (extend) duplicates. Temp files only, no machine connection.
+"""Tests for cfg.py: TASKQ_CONFIG / TASKQ_PLUGINS / TASKQ_STATE / TASKQ_ROOT unset, empty, missing, relative; state(), data_dir(),
+project settings (setting, auto), env(); cfg.py get / state / cron; plugin merging (extend) duplicates. Temp files only, no machine connection.
     python3 queue/test_cfg.py
 """
 import os
-import re
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -101,7 +99,7 @@ ok("cfg.rel: scripts/taskq/... when embedded, no prefix standalone (no ./)",
 
 # state dir
 os.makedirs(os.path.join(T, "c_none"))
-setenv(TASKQ_CONFIG=os.path.join(T, "c_none"), TASKQ_STATE=None)  # config dir without policy.py: the default state dir
+setenv(TASKQ_CONFIG=os.path.join(T, "c_none"), TASKQ_STATE=None)  # no .taskq.toml: the default state dir
 ok("TASKQ_STATE unset: taskq -> ~/.local/state/taskq/taskq", cfg.state("taskq") == os.path.join(HOME, ".local/state/taskq/taskq"))
 ok("TASKQ_STATE unset: a path under taskq", cfg.state("taskq", "claims", "k") == os.path.join(HOME, ".local/state/taskq/taskq/claims/k"))
 ok("TASKQ_STATE unset: other names under ~/.local/state/taskq/", cfg.state("tasks.json") == os.path.join(HOME, ".local/state/taskq/tasks.json"))
@@ -141,30 +139,51 @@ setenv(TASKQ_DATA=None)
 ok("env: unset -> the default", cfg.env("TASKQ_DATA", "d") == "d" and cfg.env("TASKQ_DATA") is None)
 
 
-# outputs(): importing policy is cached, so run each case in its own process
-def outputs_in(config, key):
-    code = f"import sys; sys.path.insert(0, {HERE!r}); import cfg; print(repr(cfg.outputs({key!r})))"
-    env = dict(os.environ, TASKQ_CONFIG=config)
-    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+# project settings (.taskq.toml in TASKQ_PROJECT, else the repo root): each case in its own process
+def project(name, text):
+    d = os.path.join(T, name)
+    write(os.path.join(d, ".taskq.toml"), text)
+    return d
+
+
+def setting_in(proj, code, **env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
+    e.update({"TASKQ_REPO": fixture.REPO, "TASKQ_CONFIG": fixture.CONFIG, **env})
+    if proj:
+        e["TASKQ_PROJECT"] = proj
+    r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import cfg; print(repr({code}))"],
+                       cwd=T, env=e, capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else "ERR " + r.stderr
 
 
-ok("outputs: name from the test config", outputs_in(fixture.CONFIG, "name") == "'Demo'")
-ok("outputs: key not in schema -> error (lists the keys)", "ERR" in (o := outputs_in(fixture.CONFIG, "no_such_key")) and "no_such_key" in o and "state" in o)
-c1 = os.path.join(T, "c_noout")
-write(os.path.join(c1, "policy.py"), "AUTO = {}\n")
-ok("outputs: policy.py without OUTPUTS -> schema default", outputs_in(c1, "name") == repr(schema.OUTPUT_FIELDS["name"][1]))
+ok("setting: name from the test project", setting_in(fixture.FIX, "cfg.setting('name')") == "'Demo'")
+ok("setting: key not in schema -> error (lists the keys)",
+   "ERR" in (o := setting_in(fixture.FIX, "cfg.setting('no_such_key')")) and "no_such_key" in o and "state" in o)
+c1 = project("c_noname", 'config = "."\n')
+ok("setting: .taskq.toml without it -> schema default", setting_in(c1, "cfg.setting('name')") == repr(schema.PROJECT_FIELDS["name"][1]))
+ok("setting: no .taskq.toml at the repo root and no TASKQ_PROJECT -> schema default",
+   setting_in(None, "cfg.setting('name')", TASKQ_REPO=T) == repr(schema.PROJECT_FIELDS["name"][1]))
 os.makedirs(os.path.join(T, "c_empty"))
-ok("outputs: config dir without policy.py -> schema default", outputs_in(os.path.join(T, "c_empty"), "name") == repr(schema.OUTPUT_FIELDS["name"][1]))
-ok("outputs: stated config dir missing -> error", "does not exist" in outputs_in(os.path.join(T, "c_missing"), "name"))
-c2 = os.path.join(T, "c_badimp")
-write(os.path.join(c2, "policy.py"), "import no_such_module_x\nOUTPUTS = {}\n")
-ok("outputs: import in policy.py fails -> error, no default", "no_such_module_x" in outputs_in(c2, "name"))
+ok("setting: TASKQ_PROJECT naming a dir without .taskq.toml -> error, no default",
+   "has no .taskq.toml" in setting_in(os.path.join(T, "c_empty"), "cfg.setting('name')"))
+c2 = project("c_bad", 'name = "x\n')
+ok("setting: a .taskq.toml that cannot be parsed -> error", "ERR" in setting_in(c2, "cfg.setting('name')"))
+cp = project(os.path.join("rr", "proj"), 'experiments = "exps/*.py"\nbundle = ["bin", "/abs/x"]\nenv_script = "env.sh"\n')
+ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
+   setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'), cfg.setting('env_script'))", TASKQ_REPO=os.path.join(T, "rr"))
+   == repr(("proj/exps/*.py", ["proj/bin", "/abs/x"], "proj/env.sh")))
+ca = project("c_auto", "[auto]\nrevive = false\n")
+ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, False]"
+   and setting_in(c1, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, True]")
+ok("settings: TASKQ_PROJECT changed after import -> that project's settings (read per project dir)",
+   setting_in(fixture.FIX, "(cfg.setting('name'), __import__('os').environ.update(TASKQ_PROJECT=%r), cfg.setting('name'))[::2]" % c1)
+   == repr(("Demo", schema.PROJECT_FIELDS["name"][1])))
 
 
-def cfg_get(config, *args):
-    env = dict(os.environ, TASKQ_CONFIG=config)
-    return subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), *args], env=env, capture_output=True, text=True)
+def cfg_get(proj, *args, **env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
+    e.update({"TASKQ_PROJECT": proj, "TASKQ_REPO": fixture.REPO, "TASKQ_CONFIG": fixture.CONFIG, **env})
+    return subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), *args], cwd=T, env=e, capture_output=True, text=True)
 
 
 # this machine's own state dir (boot log, GPU usage records) for processes started without TASKQ_ROOT (cron, boot, by hand)
@@ -198,41 +217,34 @@ ok("machine_state: run from a root's bundle (through code/current or code/<bundl
    all(cfg_at(c, "gpu-log-dir") == f"{BR}/state/gpu_usage" and cfg_at(c, "boot-log") == f"{BR}/state/logs/on_boot.log"
        for c in (BCORE, os.path.join(BR, "code", "current", proto.BUNDLE_CORE))))
 ok("machine_state: TASKQ_ROOT still wins", cfg_at(BCORE, "gpu-log-dir", TASKQ_ROOT=WS) == f"{WS}/state/gpu_usage")
-r = cfg_get(fixture.CONFIG, "get", "name")
+r = cfg_get(fixture.FIX, "get", "name")
 ok("cfg.py get: a string as-is", r.returncode == 0 and r.stdout == "Demo\n")
-r = cfg_get(fixture.CONFIG, "get", "code_dirs")
-ok("cfg.py get: a tuple joins with spaces", r.returncode == 0 and r.stdout == f"{QR} {QR}/testdata/code\n")
-r = cfg_get(fixture.CONFIG, "get", "no_such_key")
+r = cfg_get(fixture.FIX, "get", "code_dirs")
+ok("cfg.py get: a list joins with spaces", r.returncode == 0 and r.stdout == f"{QR} {QR}/testdata/code\n")
+r = cfg_get(fixture.FIX, "get", "no_such_key")
 ok("cfg.py get: key not in schema -> error, non-zero exit", r.returncode != 0 and "no_such_key" in r.stderr)
 r = cfg_get(c1, "get", "name")
-ok("cfg.py get: no OUTPUTS -> schema default", r.returncode == 0 and r.stdout == schema.OUTPUT_FIELDS["name"][1] + "\n")
-r = cfg_get(fixture.CONFIG, "get")
-r2 = cfg_get(fixture.CONFIG, "set", "name")
+ok("cfg.py get: not set -> schema default", r.returncode == 0 and r.stdout == schema.PROJECT_FIELDS["name"][1] + "\n")
+r = cfg_get(fixture.FIX, "get")
+r2 = cfg_get(fixture.FIX, "set", "name")
 ok("cfg.py: bad args -> usage, non-zero exit", r.returncode != 0 and r2.returncode != 0 and "cfg.py get" in r.stderr)
 
-# OUTPUTS["state"], OUTPUTS["logs"]: each case in its own process
-cs = os.path.join(T, "c_state")
-write(os.path.join(cs, "policy.py"), 'OUTPUTS = dict(state="~/st_o", logs="~/lg")\n')
+cs = project("c_state", 'state = "~/st_o"\n')
 r = cfg_get(cs, "state", "taskq")
-ok("cfg.py state: OUTPUTS[\"state\"] replaces the default", r.returncode == 0 and r.stdout == os.path.join(HOME, "st_o/taskq") + "\n")
+ok("cfg.py state: the state setting replaces the default", r.returncode == 0 and r.stdout == os.path.join(HOME, "st_o/taskq") + "\n")
 r = cfg_get(cs, "state")
 ok("cfg.py state: no name -> the dir itself, trailing /", r.returncode == 0 and r.stdout == os.path.join(HOME, "st_o") + "/\n")
-r = subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), "state", "taskq"], capture_output=True, text=True,
-                   env=dict(os.environ, TASKQ_CONFIG=cs, TASKQ_STATE=os.path.join(T, "st2")))
-ok("cfg.py state: TASKQ_STATE beats OUTPUTS[\"state\"]", r.stdout == os.path.join(T, "st2/taskq") + "\n")
+r = cfg_get(cs, "state", "taskq", TASKQ_STATE=os.path.join(T, "st2"))
+ok("cfg.py state: TASKQ_STATE beats the state setting", r.stdout == os.path.join(T, "st2/taskq") + "\n")
 r = cfg_get(c1, "state", "taskq")
-ok("cfg.py state: no OUTPUTS[\"state\"] -> the core default", r.stdout == os.path.join(HOME, ".local/state/taskq/taskq") + "\n")
-write(os.path.join(T, "c_cron", "policy.py"), 'OUTPUTS = dict(cron=(("5 * * * *", "a"), ("@daily", "b")), code_dirs=("x", "y"))\n')
-r, r2 = cfg_get(os.path.join(T, "c_cron"), "get", "cron"), cfg_get(os.path.join(T, "c_cron"), "get", "code_dirs")
-ok("cfg.py get: a tuple of tuples one per line, a flat tuple still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
-cc = os.path.join(T, "c_cron2")
-shutil.copytree(fixture.CONFIG, cc)
-write(os.path.join(cc, "policy.py"), re.sub(r"\n    cron=\(.*\),\n", '\n    cron=(("5 * * * *", "a"), ("30 8-20/2 * * *", "b", "site-pueue"), ("@daily", "c", "hub")),\n',
-                                             open(os.path.join(fixture.CONFIG, "policy.py")).read(), count=1))
+ok("cfg.py state: no state setting -> the core default", r.stdout == os.path.join(HOME, ".local/state/taskq/taskq") + "\n")
+ccr = project("c_cron", 'cron = [["5 * * * *", "a"], ["@daily", "b"]]\ncode_dirs = ["x", "y"]\n')
+r, r2 = cfg_get(ccr, "get", "cron"), cfg_get(ccr, "get", "code_dirs", TASKQ_REPO=ccr)
+ok("cfg.py get: a list of lists one per line, a flat list still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
+cc = project("c_cron2", 'cron = [["5 * * * *", "a"], ["30 8-20/2 * * *", "b", "site-pueue"], ["@daily", "c", "hub"]]\n')
 r, r2, r3 = cfg_get(cc, "cron"), cfg_get(cc, "cron", "site-pueue"), cfg_get(cc, "cron", "site-slurm")
 ok("cfg.py cron: entries without a machine and those naming the hub run on the hub; one naming a machine runs only there; "
    "time<TAB>subcommand", r.stdout == "5 * * * *\ta\n@daily\tc\n" and r2.stdout == "30 8-20/2 * * *\tb\n" and r3.stdout == "")
-
 
 # plugin merging
 NAME = "extmod"
@@ -344,8 +356,8 @@ e = merged_fn(plugdir("j", """
 """))
 ok("extend: a function given as something else -> error", isinstance(e, ValueError) and "FN" in str(e) and "function" in str(e))
 # names exported by each plugin kind: cfg.KINDS matches the core modules and test plugins
-ok("KINDS: recipes exports RECIPES, VERIFY, PICK; labels exports STEPS, QUIET, PLAN_TITLES",
-   cfg.KINDS == {"recipes": ("RECIPES", "VERIFY", "PICK"), "labels": ("STEPS", "QUIET", "PLAN_TITLES")})
+ok("KINDS: recipes exports RECIPES, VERIFY, PICK; labels exports PLAN_TITLES",
+   cfg.KINDS == {"recipes": ("RECIPES", "VERIFY", "PICK"), "labels": ("PLAN_TITLES",)})
 setenv(TASKQ_PLUGINS=fixture.PLUGINS)
 r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import recipes; "
                     "print(sorted(recipes.RECIPES), sorted(recipes.VERIFY), sorted(recipes.PICK), "
@@ -376,22 +388,29 @@ ok("project.load: no .taskq.toml -> {}", project.load(T) == {})
 ok("project.parse (without tomllib): strings, lists, empty lists, comments, blank lines",
    project.parse('# c\n\nconfig = "envs"  # comment\nplugins = ["a", "b/c"]\nx = []\ny = ["#not a comment"]\n')
    == {"config": "envs", "plugins": ["a", "b/c"], "x": [], "y": ["#not a comment"]})
-try:
-    project.parse("[table]\n")
-    ok("project.parse: an unparsable line is an error", False)
-except ValueError as e:
-    ok("project.parse: an unparsable line is an error (names the line)", "line 1" in str(e))
-ok("project.env_of: TASKQ_REPO, TASKQ_CONFIG, TASKQ_PLUGINS (: separated)",
-   project.env_of(PJ) == {"TASKQ_REPO": PJ, "TASKQ_CONFIG": os.path.join(PJ, "conf"),
+ok("project.parse: true / false, integers, nested arrays over several lines, [table] headers",
+   project.parse('a = true\nb = -3\nc = [["x", "y"],\n  ["z"]]\n[auto]\nrevive = false\n')
+   == {"a": True, "b": -3, "c": [["x", "y"], ["z"]], "auto": {"revive": False}})
+for bad in ("x = {a = 1}\n", "[auto]\n[auto]\n", "x = 1\nx = 2\n", 'x = "a" y\n'):
+    try:
+        project.parse(bad)
+        ok(f"project.parse: {bad!r} is an error", False)
+    except ValueError as e:
+        ok(f"project.parse: {bad!r} is an error (names the line)", "line " in str(e))
+ok("project.dump: loads back to the same", project.parse(project.dump({"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}}))
+   == {"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}})
+ok("project.env_of: TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS (: separated)",
+   project.env_of(PJ) == {"TASKQ_REPO": PJ, "TASKQ_PROJECT": PJ, "TASKQ_CONFIG": os.path.join(PJ, "conf"),
                           "TASKQ_PLUGINS": os.path.join(PJ, "p1") + ":" + os.path.join(PJ, "p/two")})
 write(os.path.join(T, "proj_s", ".taskq.toml"), 'plugins = "one"\n')
 ok("project.env_of: plugins may be one string; no config means no TASKQ_CONFIG",
-   project.env_of(os.path.join(T, "proj_s")) == {"TASKQ_REPO": os.path.join(T, "proj_s"), "TASKQ_PLUGINS": os.path.join(T, "proj_s", "one")})
+   project.env_of(os.path.join(T, "proj_s")) == {"TASKQ_REPO": os.path.join(T, "proj_s"), "TASKQ_PROJECT": os.path.join(T, "proj_s"),
+                                                 "TASKQ_PLUGINS": os.path.join(T, "proj_s", "one")})
 setenv(TASKQ_CONFIG="/keep")
 new = project.export(PJ)
 ok("project.export: already set vars are unchanged, the rest are set", os.environ["TASKQ_CONFIG"] == "/keep" and os.environ["TASKQ_REPO"] == PJ
    and "TASKQ_CONFIG" not in new and "TASKQ_PLUGINS" in new)
-setenv(TASKQ_CONFIG=None, TASKQ_REPO=None, TASKQ_PLUGINS=None)
+setenv(TASKQ_CONFIG=None, TASKQ_REPO=None, TASKQ_PROJECT=None, TASKQ_PLUGINS=None)
 
 
 def proj_sh(cwd, *args, **env):
@@ -402,7 +421,7 @@ def proj_sh(cwd, *args, **env):
 
 r = proj_sh(os.path.join(PJ, "a"))
 ok("project.py sh: finds the project upwards, prints exports", r.returncode == 0 and f"export TASKQ_REPO={PJ}\n" in r.stdout
-   and f"export TASKQ_CONFIG={PJ}/conf\n" in r.stdout and r.stdout.count("export ") == 3)
+   and f"export TASKQ_CONFIG={PJ}/conf\n" in r.stdout and r.stdout.count("export ") == 4)
 r = proj_sh(os.path.join(PJ, "a"), TASKQ_CONFIG="/x")
 ok("project.py sh: does not print ones already set", r.returncode == 0 and "TASKQ_CONFIG" not in r.stdout and "TASKQ_REPO" in r.stdout)
 r = proj_sh(T)

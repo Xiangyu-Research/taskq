@@ -380,7 +380,7 @@ def identify(machine, task, recs):
 
 
 def backup_down(ok=None):
-    """A backup machine (role backup in machines.py) is paused (policy.py's PAUSE) or unreachable this check (ok: the snapshot's
+    """A backup machine (role backup in machines.py) is paused (taskq pause) or unreachable this check (ok: the snapshot's
     s["ok"]) -> the reason; usable -> None. When unreachable, do not queue archives so queued ones do not all fail and stick."""
     M = _cfg().mtab()
     for b in M.backups():

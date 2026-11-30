@@ -53,6 +53,7 @@ os.environ.update(RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1
 import cfg  # noqa: E402
 
 cfg.use_config()
+AUTO = cfg.settings()["auto"]
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
@@ -120,6 +121,22 @@ def patched(obj, **kw):
             setattr(obj, k, v)
 
 
+def paused_as(*names):
+    """Machines names count as paused (taskq pause)."""
+    return patched(M, paused=lambda n, t=None: "test" if n in names else None)
+
+
+def jobs_qos(name, **qos):
+    """name's jobs with these kinds' qos replaced (None removes it)."""
+    j = {k: dict(v) for k, v in M.MACHINES[name]["jobs"].items()}
+    for k, q in qos.items():
+        if q is None:
+            j[k].pop("qos", None)
+        else:
+            j[k]["qos"] = q
+    return j
+
+
 @contextlib.contextmanager
 def mpatch(name, **kw):
     """Temporarily change machine table entry name (a None value removes that field)."""
@@ -136,7 +153,7 @@ def mpatch(name, **kw):
 
 @contextlib.contextmanager
 def pdict(d, **kw):
-    """Temporarily change a table in policy."""
+    """Temporarily change a dict (the auto setting)."""
     d0 = dict(d)
     d.update(kw)
     try:
@@ -193,8 +210,8 @@ def test_pueue_worker():
 def test_slurm_topup_ready():
     two = dict(enabled=True, tasks=[dict(key="a/x/0", state="free"), dict(key="a/x/1", state="free"), dict(key="a/x/2", state="claimed")])
     probe = lambda out: (lambda name, cmd: (0, out, ""))  # noqa: E731
-    q = next(iter(relay.P.SLURM[NAME]["gpu"]))
-    keep = relay.P.SLURM[NAME]["gpu"][q][1]
+    q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
+    keep = M.machine(NAME)["jobs"]["gpu"]["qos"][q][1]
     subs, _, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0|0\n"))
     assert [n for _, _, n, _ in subs] == [10 - keep] and subs[0][3] == "gpu", subs
     subs, why, _ = relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|{10 - keep}|2\n"))
@@ -206,25 +223,23 @@ def test_slurm_topup_ready():
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
     subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
-    slurm0 = relay.P.SLURM
-    with pdict(relay.P.SLURM, **{"site-slurm": dict(gpu={"long": ("3-00:00:00", 0)}, cpu=("normal", "08:00:00", 2)),
-                                 NAME: dict(slurm0[NAME], cpu=("normal", "08:00:00", 2))}):
+    with mpatch("site-slurm", jobs=jobs_qos("site-slurm", gpu={"long": ("3-00:00:00", 0)})):
         subs, why, _ = relay.topup("site-slurm", dict(taskq=cpu), run=probe("QOS|long|10|0|0\nCPU|0\nALL|10|3\n"))
         assert subs == [("normal", "08:00:00", 1, "cpu")], (subs, why)
         subs, why, _ = relay.topup("site-slurm", dict(taskq=dict(two, tasks=two["tasks"] + cpu["tasks"])), run=probe("QOS|long|10|0|0\nCPU|1\nALL|10|3\n"))
         assert subs == [("long", "3-00:00:00", 10, "gpu")] and "CPU: 1 already" in why, (subs, why)
-        subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0|0\nCPU|0\nALL|10|3\n"))
+    with mpatch("site-slurm", jobs=jobs_qos("site-slurm", cpu=None)):
+        subs, why, _ = relay.topup("site-slurm", dict(taskq=cpu), run=probe("QOS|long|10|0|0\n"))
         assert subs == [] and "CPU" not in why, (subs, why)
-    with pdict(relay.P.SLURM):
-        relay.P.SLURM.pop(NAME)
-        assert relay.topup(NAME, dict(taskq=two), run=probe("")) == ([], "not in policy.py SLURM", {})
-    ok("Slurm executor: one with cpu in jobs (site-slurm) submits CPU workers for pure CPU tasks; one without (site-slurm2) does not even with cpu in SLURM; "
-       "a machine not in SLURM submits nothing")
+    with mpatch(NAME, jobs=jobs_qos(NAME, gpu=None)):
+        assert relay.topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
+    ok("Slurm executor: a cpu jobs kind with a qos (site-slurm) submits CPU workers for pure CPU tasks; without that qos it does not; "
+       "a machine whose jobs kinds have no qos submits nothing")
 
 
 def mtask(key, state="claimed", worker=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
     return dict(dict(key=key, state=state, worker=worker, nice=nice, order=order, since=since, note="",
-                     spec=dict(env="base", inputs=inputs or [f"prepared/{key.split('/')[0]}"], device="gpu", machines=None),
+                     spec=dict(env="base", inputs=inputs or [f"prepared/{key.split('/')[0]}"], device="gpu", place=None),
                      skipped_by=[]), **kw)
 
 
@@ -618,7 +633,7 @@ def test_assign():
         stuck = {}
         out, why = relay.assign(s or S0(mt), {n: dict(rs=rs, st=c) for n, (rs, c) in ctxs.items()}, stuck, {})
         return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
-    with sites_as({}), patched(relay.RM, store_op=probe), pdict(relay.P.READY):
+    with sites_as({}), patched(relay.RM, store_op=probe):
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
         assert probed[-1] == ["prepared/D2_y", "prepared/D3_z"], probed  # do not measure what is already over there (D1_x)
@@ -634,7 +649,7 @@ def test_assign():
         berr["pueue"] = {M.hub(): {"error": "pueue not responding"}}
         out, why, _ = run(None, {NAME: (RS(rtask(K, "claimed", "1")), st)}, s=berr)
         assert out == {} and "pueue" in why[NAME], (out, why)
-        ok("assignment: claim up to READY by nice, only resolvable recipes; assign nothing when hub pueue is unreadable (staging is queued in hub pueue)")
+        ok("assignment: claim up to the machine's ready by nice, only resolvable recipes; assign nothing when hub pueue is unreadable (staging is queued in hub pueue)")
         out, why, _ = run([mtask(K), cands[0], dict(cands[1], nice=6)], {NAME: (RS(rtask(K, "free")), st)})
         assert out == {NAME: [("take", K2)]}, (out, why)
         out, why, _ = run([mtask(K), mtask(K5)] + [dict(t, nice=t["nice"] + 3) for t in cands], {NAME: (RS(rtask(K, "free")), st)})
@@ -644,13 +659,13 @@ def test_assign():
         assert out == {NAME: []} and "no room" in why[NAME], (out, why)
         out, why, _ = run([mtask(K), mtask(K2, "free", None, nice=3, inputs=["prepared/nowhere"])], {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: []} and "input not on the store: prepared/nowhere" in why[NAME], (out, why)
-        ok("assignment: claim only while fewer than READY are reserved over there (including not yet staged); do not assign when full, out of room or inputs are missing on the store; record the reason in why")
+        ok("assignment: claim only while fewer than ready are reserved over there (including not yet staged); do not assign when full, out of room or inputs are missing on the store; record the reason in why")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free")), st)})
         assert out == {NAME: [("take", K0)]}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
         assert out == {NAME: [("take", K0), ("take", K2)]}, out
-        ok("nice < 0 (post-training inference) takes no READY slot: claim it even when full, first")
+        ok("nice < 0 (post-training inference) takes no ready slot: claim it even when full, first")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
         out, why, _ = run([mtask(K), mtask(K5, nice=6)] + late, {NAME: (RS(rtask(K, "stopped"), rtask(K5, "free")), st2)})
@@ -680,7 +695,7 @@ def test_assign():
         assert out == {NAME: []} and "no task in the queue can go to it" in why[NAME], (out, why)
         out, why, _ = run([mtask(K), ctask(E1), ctask(E2, 4)] + cands, {NAME: (RS(rtask(K, "free")), st), "site-slurm": (RS(), {})})
         assert out == {NAME: [], "site-slurm": [("take", E1), ("take", K2), ("take", E2), ("take", K3)]}, out
-        ok("pure CPU tasks go only to machines with a CPU worker (site-slurm); GPU and CPU each reserve READY slots independently")
+        ok("pure CPU tasks go only to machines with a CPU worker (site-slurm); GPU and CPU each reserve ready slots independently")
 
         both = lambda a=None, b=None: {NAME: (a or RS(), {}), "site-slurm": (b or RS(), {})}  # noqa: E731
         out, _, _ = run(cands[:1], both())
@@ -693,16 +708,16 @@ def test_assign():
         assert out == {NAME: [("take", K2)], "site-slurm": []}, out
         out, why, stuck = run([dict(cands[0], skipped_by=["site-pueue", "site-slurm", NAME])], both())
         assert out == {NAME: [], "site-slurm": []} and list(stuck) == [f"tqblocked:{K2}"], (out, stuck)
-        ok("several machines can take it: follow PLACE preference (absent = machine table order); skip one without room; prefer the machine that already has the inputs; "
+        ok("several machines can take it: follow the step's place preference (absent = machine table order); skip one without room; prefer the machine that already has the inputs; "
            "never go to one that skipped it (skipped_by); if all possible ones skipped it → alert tqblocked and assign nothing")
 
-        with mpatch(NAME, cap=None, ssh="fake-shared"), mpatch("site-slurm", cap=None, ssh="fake-shared"):
+        with mpatch(NAME, ssh="fake-shared"), mpatch("site-slurm", ssh="fake-shared"):
             small = RS(free=(30 + 10 + 10 + 5) * 1e9, dev=7)  # one task (inputs 10 + outputs 10) fits, two do not
             out, why, _ = run(cands[:2], {NAME: (small, {}), "site-slurm": (dict(small), {})})
             assert out == {NAME: [], "site-slurm": [("take", K2)]} and K3 not in str(out), (out, why)
             out, _, _ = run(cands[:2], {NAME: (small, {}), "site-slurm": (dict(small, dev=8), {})})
             assert out == {NAME: [("take", K3)], "site-slurm": [("take", K2)]}, out
-        ok("machines on the same disk (same ssh, no cap, same disk id): deduct what this round already planned together; different disks count separately")
+        ok("machines on the same disk (same ssh, same disk id): deduct what this round already planned together; different disks count separately")
 
         on = (rtask(K, "claimed", "1"), rtask("D9_h/tr/0", "done"), rtask("D9_h/tr/1", "claimed", "2"))
         OUT = proto.OUT_GB
@@ -916,19 +931,19 @@ def test_log_site():
 
 
 def test_paused():
-    """Executors paused in policy.py PAUSE: do not read, assign or submit jobs this round; open their half-done tasks to other
+    """Executors paused (taskq pause): do not read, assign or submit jobs this round; open their half-done tasks to other
     executors."""
     seen = []
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
     ctx = lambda n: dict(rs={}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
-    with pdict(relay.P.PAUSE, **{NAME: (None, "test")}), \
+    with paused_as(NAME), \
             patched(relay, prepare=lambda s, n, dry: (seen.append(n), ctx(n))[1],
                     assign=lambda s, ctxs, stuck, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
                     finish=lambda s, n, c, more, why, dry: (seen.append(("finish", n)), ([], {}))[1]):
         relay.run_all(s, dry=True)
         assert NAME not in seen and ("assign", sorted(n for n in M.executors() if n != NAME)) in seen, seen
         assert ("finish", NAME) not in seen and ("finish", "site-pueue") in seen, seen
-    ok("paused executors (PAUSE): no read, assignment or job submission")
+    ok("paused executors (taskq pause): no read, assignment or job submission")
 
 
 def test_held_by():
@@ -940,7 +955,7 @@ def test_held_by():
         with patched(relay, site_view=lambda n, rs, st: {"h/me": {"ran": True}}):
             h = relay.held_all({NAME: dict(rs={}, st={})})
             assert h == {"h/x": [other], "h/me": [NAME]}, h
-            with pdict(relay.P.PAUSE, **{other: (None, "test")}):
+            with paused_as(other):
                 assert relay.held_all({NAME: dict(rs={}, st={})}) == {"h/me": [NAME]}
             assert relay.held_all({NAME: dict(rs=None, st={})}) == {"h/x": [other], "h/old": [NAME]}
     ok("half-done tasks return to their original machine: use this round's read (or the last one when unreadable); open them up when the machine is paused or gone from the table")
@@ -1125,7 +1140,7 @@ def test_e2e():
         up = RM.unreachable(NAME)
         open(os.path.join(T, "agent_silent"), "w").close()
         silent = RM.unreachable(NAME)
-        with pdict(relay.P.PAUSE, **{NAME: (None, "test")}):
+        with paused_as(NAME):
             paused = RM.unreachable(NAME)
     finally:
         RM.C.XSSH = xs
@@ -1183,8 +1198,8 @@ def test_e2e():
     recs = [json.loads(x) for x in open(rq) if x.strip()]
     want = S.sendable(S.resolve(sp["recipe"], sp["params"]))
     assert len(recs) == 1 and recs[0]["spec"] == want and recs[0]["recipe"] == sp["recipe"] and recs[0]["params"] == sp["params"], recs
-    assert not {"machines", "after", "names", "exp"} & set(recs[0]["spec"]), recs[0]["spec"]
-    ok("remote queue records carry the hub-resolved spec (without machines/after/names/exp), and keep the recipe and params")
+    assert not {"place", "after", "names", "exp"} & set(recs[0]["spec"]), recs[0]["spec"]
+    ok("remote queue records carry the hub-resolved spec (without place/after/names/exp), and keep the recipe and params")
 
     with open(rq + ".new", "w") as f:
         f.write(json.dumps(dict(recs[0], spec=dict(recs[0]["spec"], env="old")), ensure_ascii=False) + "\n")
@@ -1458,15 +1473,14 @@ def test_outputs_used():
     ok("status out_used: walks only the queued tasks' out dirs (hard links once, symlinks not counted); other results, missing and bad paths ignored")
 
 
-def test_status_blob_cap():
-    """Status: blobs on another disk with blob_cap → blob_free = min(free on that disk, blob_cap − blobs used); without it → free
-    on that disk."""
+def test_status_blob_disk():
+    """Status: blobs on another disk → blob_free is the free space on that disk."""
     B0 = os.path.join(RROOT, "blobs")
     shm = other_disk(RROOT)
     if not shm:
         print("SKIP: no other disk available (/dev/shm)")
         return
-    arg = dict(sched="pueue", pueue="/bin/false", cap=None)
+    arg = dict(sched="pueue", pueue="/bin/false")
     saved = B0 + ".save"
     os.rename(B0, saved)
     try:
@@ -1474,24 +1488,19 @@ def test_status_blob_cap():
         with open(os.path.join(shm, "xx", "xx1"), "wb") as f:
             f.write(b"x" * 3_000_000)
         os.symlink(shm, B0)
-        used_b = os.lstat(os.path.join(shm, "xx", "xx1")).st_blocks * 512
-        st = RM.op(NAME, "status", dict(arg, blob_cap=0.002))
-        assert st["blob_free"] == 0 and st["blob_dev"] != st["dev"] and st["sched_raw"] is None, st
-        st = RM.op(NAME, "status", dict(arg, blob_cap=1))
-        assert st["blob_free"] == min(shutil.disk_usage(shm).free, int(1e9) - used_b), (st["blob_free"], used_b)
         f0 = shutil.disk_usage(shm).free  # other processes write to /dev/shm too: bracket the reading
         st = RM.op(NAME, "status", arg)
         f1 = shutil.disk_usage(shm).free
-        assert min(f0, f1) - 1e6 < st["blob_free"] < max(f0, f1) + 1e6, (st["blob_free"], f0, f1)
+        assert min(f0, f1) - 1e6 < st["blob_free"] < max(f0, f1) + 1e6 and st["blob_dev"] != st["dev"] and st["sched_raw"] is None, (st, f0, f1)
     finally:
         os.remove(B0)
         os.rename(saved, B0)
         shutil.rmtree(shm)
-    ok("status: blobs on another disk with blob_cap → blob_free is blob_cap minus blobs used; without it → free on that disk")
+    ok("status: blobs on another disk → blob_free is the free space on that disk")
 
 
 def test_env_remote():
-    """End to end (fake ssh): status reads env marker files; a pre-build space check writes .building / .failed (by cap);
+    """End to end (fake ssh): status reads env marker files; a pre-build space check writes .building / .failed;
     ensure_blobs puts store files into blobs."""
     EV = relay.EV
     with mpatch(NAME, envs={"base": ("spec", "cu128")}):
@@ -1506,13 +1515,11 @@ def test_env_remote():
         r = EV.mark(NAME, "base", h, "reserve", need=10 ** 18)
         fl = open(os.path.join(sd, "base.failed")).read().split()
         assert not r["ok"] and fl[0] == h and fl[2] == "nospace" and not os.path.exists(os.path.join(sd, "base.building")), (r, fl)
-        with mpatch(NAME, cap=1e-9):
-            assert not EV.mark(NAME, "base", h, "reserve", need=10 ** 6)["ok"]
         rs = relay.remote_status(NAME)
         st = EV.classify(rs["envs_st"], {"base": "cu128"}, rs["now"])
         assert st == {"base": "no space"}, st
         os.remove(os.path.join(sd, "base.failed"))
-    ok("remote side: writes .building or .failed nospace based on required space (with cap, cap minus what is used); status reads it back")
+    ok("remote side: writes .building or .failed nospace based on required space; status reads it back")
     src = os.path.join(T, "envblob.bin")
     open(src, "wb").write(b"wheel-bytes")
     hh = SO.hashes(HROOT, [src])[src]
@@ -1538,7 +1545,7 @@ def test_env_auto():
     lab = lambda env: f"{proto.ENV_BUILD}:{NAME}:{env}"  # noqa: E731
     with patched(relay.refill, add=lambda host, lbl, step, k, args, **kw: adds.append((host, lbl, step, k, args, kw)) or 77), \
             patched(relay, log=lambda lines, name: logs.extend(lines)), mpatch(NAME, envs={"base": ("spec", "cu128"), "alt": "spec"}), \
-            pdict(relay.P.AUTO, envs=True):
+            pdict(AUTO, envs=True):
         st = {}
         msgs = relay.env_builds(s, NAME, {}, now, False, st)
         assert len(adds) == 1 and not st, (adds, st)
@@ -1566,21 +1573,21 @@ def test_env_auto():
         relay.env_builds(s, NAME, {"base": dict(failed=f"{hb} {now - 60} rc 1", log="...\npip broke\n")}, now, False, st)
         assert adds == [] and "pip broke" in st[f"site:{NAME}:env:base"]["msg"], st
         ok("no space or broken build: do not requeue, alert site:<machine>:env:<env> (with required/free space and the last log lines)")
-        relay.P.AUTO["envs"] = False
+        AUTO["envs"] = False
         st = {}
         relay.env_builds(s, NAME, {}, now, False, st)
         relay.env_builds(s, NAME, {}, now, False, st)
         assert adds == [] and not st and len([x for x in logs if "(switch off)" in x]) == 1, logs
         assert relay.env_builds(s, NAME, {}, now, True, {}) and adds == []
-        ok("AUTO['envs'] off: no queueing, no alerts, log once to the event log; dry only says what would be built")
-        relay.P.AUTO["envs"] = {NAME: ["alt"]}
-        M.MACHINES[NAME]["envs"] = {"base": ("conda", "x")}
+        ok("envs off in [auto]: no queueing, no alerts, log once to the event log; dry only says what would be built")
+        AUTO["envs"] = True
+        M.MACHINES[NAME].update(envs={"base": ("conda", "x")}, prebuild=["alt"])
         relay.env_builds(s, NAME, {}, now, False, {})
         assert [x[1] for x in adds] == [lab("base")] and "--variant default" in adds[0][4], adds
         adds.clear()
-        ok("AUTO['envs'] = {machine: [env]}: prebuild entries that are not spec-based too (their venv uses the spec-built base env, base first)")
+        ok("the machine's prebuild: prebuild entries that are not spec-based too (their venv uses the spec-built base env, base first)")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
-        relay.P.AUTO["envs"] = True
+        M.MACHINES[NAME].pop("prebuild")
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "pueue": {hub: {"tasks": []}}}
         with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), patched(ST, gc=lambda *a, **kw: None):
@@ -2100,7 +2107,7 @@ if __name__ == "__main__":
     test_err_tail()
     test_e2e_path(test_e2e())
     test_outputs_used()
-    test_status_blob_cap()
+    test_status_blob_disk()
     test_env_remote()
     test_env_auto()
     test_view_lock()

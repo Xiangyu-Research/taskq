@@ -268,7 +268,7 @@ class Worker:
         if top and top == os.path.realpath(self.repo):
             c = (out_of(["git", "-C", self.repo, "rev-parse", "--short", "HEAD"]) or "").strip() or "unknown"
             try:
-                d = cfg.outputs("code_dirs")
+                d = cfg.setting("code_dirs")
             except Exception:  # noqa: BLE001
                 d = None
             d = [d] if isinstance(d, str) else list(d or [])

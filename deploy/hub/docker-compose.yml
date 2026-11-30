@@ -18,6 +18,9 @@ services:
       TASKQ_PROJECT: ${HUB_PROJECT:?set HUB_PROJECT in .env}
       HUB_PROJECT_ORIGIN: ${HUB_PROJECT_ORIGIN:-}
       TASKQ_ORIGIN: ${HUB_TASKQ_ORIGIN:-}
+      TASKQ_PUSH_URL: ${HUB_PUSH_URL:-}
+      TASKQ_PUSH_DETAIL: ${HUB_PUSH_DETAIL:-}
+      TASKQ_HEARTBEAT: ${HUB_HEARTBEAT:-}
     volumes:
       - ./home:/home/${HUB_USER}
       - ${HUB_SSH_DIR:?set HUB_SSH_DIR in .env}:/home/${HUB_USER}/.ssh:ro

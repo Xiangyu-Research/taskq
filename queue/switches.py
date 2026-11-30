@@ -1,4 +1,4 @@
-"""Day-to-day switches in the hub database (table switch): each overrides a policy.py default until it is cleared or expires.
+"""Day-to-day switches in the hub database (table switch): each holds until it is cleared or expires.
 
     taskq drain <machine>[/<worker>] [--soft] [--for 4h | --until "YYYY-MM-DD HH:MM"] [--why TEXT] | --clear
     taskq pause <machine> [--for | --until] [--why] | --clear
@@ -9,7 +9,7 @@
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
 stops counting at once and the next pass removes it with an event. Reading never raises: no hub database (an executor, a
-test without TASKQ_DB) means the policy.py defaults. Executors get their part (drain, GPU pad) from relay.push_switches."""
+test without TASKQ_DB) means none is set. Executors get their part (drain, GPU pad) from relay.push_switches."""
 import argparse
 import getpass
 import json
@@ -256,7 +256,7 @@ def timing(p):
 
 def show(rs, now=None):
     if not rs:
-        return ["no switches set (policy.py defaults apply)"]
+        return ["no switches set"]
     return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}" for r in rs]
 
 
@@ -271,7 +271,7 @@ def push_now(name):
 
 
 CMDS = dict(drain="drain", pause="pause", hold="hold", queue="queue", off="gpu_pad")
-TARGET = dict(drain="machine[/worker]", pause="machine", hold="step pattern (fnmatch, as in policy.py HOLD)", gpu_pad="executor")
+TARGET = dict(drain="machine[/worker]", pause="machine", hold="step pattern (fnmatch)", gpu_pad="executor")
 
 
 def parser(cmd):
@@ -289,7 +289,7 @@ def parser(cmd):
     if name == "drain":
         p.add_argument("--soft", action="store_true", help="let running tasks finish; claim nothing new")
     timing(p)
-    p.add_argument("--clear", action="store_true", help="remove it (back to the policy.py default)")
+    p.add_argument("--clear", action="store_true", help="remove it")
     return p
 
 

@@ -1,7 +1,7 @@
-"""The READMEs match the code: README.md's command table matches bin/taskq's TREE; the field tables between markers match what
-queue/schema.py generates; the files in the "which files to test after a change" table exist and every test file is listed; core
-paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own files; runs sites/mtab.py fields --markdown with the fixed config in
-queue/testdata/.
+"""The READMEs match the code: README.md's command table matches bin/taskq's TREE; field tables are not pasted (taskq machines
+fields prints every schema.py table); the files in the "which files to test after a change" table exist and every test file is
+listed; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own
+files; runs sites/mtab.py fields with the fixed config in queue/testdata/.
 """
 import glob
 import importlib.machinery
@@ -48,7 +48,6 @@ def cli():
 
 READMES = ("README.md", "queue/README.md")
 TEXT = {r: read(r) for r in READMES}
-REGEN = "bin/taskq --project example machines fields --markdown {}"
 
 # ---------------- command table ----------------
 m = cli()
@@ -69,29 +68,32 @@ hidden = [n for n, c in m.TREE.items() if isinstance(c, m.Group) and c.hidden]
 ok(f"hidden groups ({', '.join(hidden)}) are listed in the command table too", hidden and all(any(r.startswith(h + " ") for r in rows) for h in hidden))
 
 # ---------------- field tables ----------------
-seen = set()
-for r in READMES:
-    for name, body in re.findall(r"<!-- fields:(\w+) -->\n(.*?)\n<!-- /fields -->", TEXT[r], re.S):
-        seen.add(name)
-        if name not in schema.TABLES:
-            ok(f"field table {name} in {r} is in schema.TABLES", False)
-            continue
-        ok(f"field table {name} in {r} matches what schema.py generates" + ("" if body == schema.markdown(name) else
-           f" (differs: regenerate with {REGEN.format(name)} and paste between the markers)"), body == schema.markdown(name))
-ok(f"all seven schema.py tables are pasted in the READMEs, missing: {sorted(set(schema.TABLES) - seen)}", set(schema.TABLES) <= seen)
-ok("schema.TABLES is seven field tables", len(schema.TABLES) == 7 and all(isinstance(getattr(schema, t), dict) for t in schema.TABLES))
-ok("markdown: | in descriptions escaped, required written as 'required'",
-   "\\|" in schema.markdown("POLICY_FIELDS") and "| `AUTO` | `auto` | required |" in schema.markdown("POLICY_FIELDS"))
+ok("schema.TABLES names field tables of schema.py", schema.TABLES and all(isinstance(getattr(schema, t, None), dict) for t in schema.TABLES))
+ok("no field table is pasted in the READMEs (taskq machines fields prints them)", not any("<!-- fields:" in TEXT[r] for r in READMES))
+ok("queue/README.md names every table taskq machines fields prints", all(t in TEXT["queue/README.md"] for t in schema.TABLES))
 
 env = dict(os.environ, TASKQ_CONFIG=fixture.CONFIG, TASKQ_PLUGINS=fixture.PLUGINS)
 mtab = os.path.join(CORE, "sites", "mtab.py")
-r = subprocess.run([sys.executable, mtab, "fields", "--markdown", "POLICY_FIELDS"], capture_output=True, text=True, env=env, timeout=60)
-ok("mtab.py fields --markdown <table>: schema.markdown output with markers",
-   r.returncode == 0 and r.stdout.strip() == f"<!-- fields:POLICY_FIELDS -->\n{schema.markdown('POLICY_FIELDS')}\n<!-- /fields -->")
-r = subprocess.run([sys.executable, mtab, "fields", "--markdown"], capture_output=True, text=True, env=env, timeout=60)
-ok("mtab.py fields --markdown: all seven tables", r.returncode == 0 and all(f"<!-- fields:{t} -->" in r.stdout for t in schema.TABLES))
-r = subprocess.run([sys.executable, mtab, "fields", "--markdown", "NO_SUCH"], capture_output=True, text=True, env=env, timeout=60)
-ok("mtab.py fields --markdown with an unknown table -> exit 2", r.returncode == 2)
+
+
+def fields(*a):
+    return subprocess.run([sys.executable, mtab, "fields", *a], capture_output=True, text=True, env=env, timeout=60)
+
+
+def listed(out, t):
+    return out.startswith(f"{t}: ") or f"\n{t}: " in out
+
+
+r = fields()
+ok("mtab.py fields: every table with its title, every field with its type, default and meaning", r.returncode == 0
+   and all(listed(r.stdout, t) and schema.TABLES[t] in r.stdout for t in schema.TABLES)
+   and all(re.search(rf"^  {re.escape(k)} +{re.escape(v[0])} ", r.stdout, re.M) for t in schema.TABLES for k, v in getattr(schema, t).items()))
+r = fields("STEP_FIELDS", "PROJECT_FIELDS")
+ok("mtab.py fields <table...>: only those", r.returncode == 0 and listed(r.stdout, "STEP_FIELDS") and listed(r.stdout, "PROJECT_FIELDS")
+   and not listed(r.stdout, "MACHINE_FIELDS"))
+r, r2 = fields("NO_SUCH"), fields("--markdown")
+ok("mtab.py fields with an unknown table (or the removed --markdown) -> exit 2, usage lists the tables",
+   r.returncode == 2 and r2.returncode == 2 and all(t in r.stderr for t in schema.TABLES))
 
 # ---------------- timings table ----------------
 import proto  # noqa: E402

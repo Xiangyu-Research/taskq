@@ -45,7 +45,7 @@ else:
     os.environ["HOME"] = os.path.join(T, "home")
     os.makedirs(os.environ["HOME"])
 HOME = os.environ["HOME"]
-STATE = os.path.join(HOME, ".local", "state", "taskq")  # testdata OUTPUTS["state"]
+STATE = os.path.join(HOME, ".local", "state", "taskq")  # testdata .taskq.toml state
 os.environ["TASKQ_DB"] = os.path.join(STATE, "taskq.db")
 os.environ.pop("TASKQ_STATE", None)
 sys.path.insert(0, HERE)

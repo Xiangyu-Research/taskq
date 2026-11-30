@@ -22,7 +22,7 @@ HOME, PROJ, DATA = (os.path.join(T, x) for x in ("home", "proj", "data"))
 for d in (HOME, PROJ, DATA):
     os.makedirs(d)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\n')
+    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\nexperiments = "{fixture.EXPS}/*/experiments.py"\n')
 os.environ.update(HOME=HOME, TASKQ_DATA=DATA, TASKQ_REPO=PROJ)  # paths in commands are relative to the project, as bin/taskq finds it
 fixture.use()
 sys.path.insert(0, HERE)

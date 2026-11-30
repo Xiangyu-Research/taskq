@@ -26,7 +26,7 @@ t/h base
 t/f base
 EOF
 bundle
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 3) TASKQ_SLOTS=1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=8 FAKE_FAIL=t/f \
+(unset TASKQ_REPO; WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 3) TASKQ_SLOTS=1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=8 FAKE_FAIL=t/f \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/wh.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "started" $T/wh.out) == 2 ]]'
@@ -48,7 +48,7 @@ t/s2 base
 EOF
 bundle
 printf 'raise RuntimeError("broken")\n' > "$T/code/b/scripts/taskq/queue/consumers/slurm.py"
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=3 \
+(unset TASKQ_REPO; WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=3 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/whs.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "started t/s (" $T/whs.out'
@@ -78,7 +78,7 @@ reset
 table < /dev/null
 bundle
 t0=$(date +%s)
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=14 \
+(unset TASKQ_REPO; WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=14 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/whi.out" 2>&1 &
 wpid=$!
 waitfor 10 '(( $(date +%s) - t0 >= 7 ))'

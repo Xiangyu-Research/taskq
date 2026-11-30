@@ -281,7 +281,7 @@ TREE = {
     "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                  py("switches", "drain"), own_help=True),
     "pause": Cmd("no connections or sends to a machine (--for / --until, --why; --clear)", py("switches", "pause"), own_help=True),
-    "hold": Cmd("do not queue downstream steps matching a pattern (added to policy.py HOLD; --for / --until, --why; --clear)",
+    "hold": Cmd("do not queue downstream steps matching a pattern (--for / --until, --why; --clear)",
                 py("switches", "hold"), own_help=True),
     "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) | --clear",
                  py("switches", "queue"), own_help=True),

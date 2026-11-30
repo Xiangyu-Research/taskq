@@ -107,7 +107,7 @@ echo "new bundle start $WORKER_ID"
 ' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 ln -sfn a "$T/code/current"
 touch -d "5 days ago" "$T/code/a"
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
+(unset TASKQ_REPO; WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "no claimable tasks" $T/w6e.out'
 ln -sfn b "$T/code/current"
@@ -128,7 +128,7 @@ cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/t
 printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
-(WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
+(unset TASKQ_REPO; WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
   FAKE_ESCAPE=t/z FAKE_ESCAPE_SECS=25 PATH=$T/binz:$PATH exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6z.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "unstoppable training" $T/w6z.out'

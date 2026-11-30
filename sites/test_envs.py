@@ -227,7 +227,7 @@ cpk = dict(put(WH, pkg), name="fake", version="1.0", build="0", channel="https:/
 wpk = dict(put(WH, whl), name="tinypkg", version="0.1", no_deps=True)
 write_lock(M.SPECS, "cbase", "default", conda=[cpk])
 write_lock(M.SPECS, "tiny", "default", pip=[wpk])
-M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="pueue", root="/r/l", cap=50,
+M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="pueue", root="/r/l",
                            conda=("/opt/c", "base"), envs={"cbase": "spec", "tiny": "spec", "sysbase": ("conda", "s")},
                            workers=[dict(cpus=4)], ssh_master=True)
 s_ = E.build_script("lsite", "cbase", store="/r/l/blobs")
@@ -310,7 +310,7 @@ free = [10 ** 12]
 
 
 def run_op(name, what, data):
-    calls.append(("mark", data["mode"], data["need"], data["cap"], what))
+    calls.append(("mark", data["mode"], data["need"], what))
     return dict(ok=free[0] >= data["need"], free=free[0], need=data["need"])
 
 
@@ -321,9 +321,9 @@ def run_cmd(name, cmd, timeout, input=None):
 
 RM.unreachable = lambda name: None
 rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
-ok("executor: check space (site_ops env_mark, by cap) → pin → put into blobs → run → unpin",
+ok("executor: check space (site_ops env_mark) → pin → put into blobs → run → unpin",
    rc == 0 and [c[0] for c in calls] == ["mark", "pin", "blobs", "run", "unpin"]
-   and calls[0][3] == 50 and calls[0][4] == "env_mark" and calls[1][2] == [wpk["sha256"]], calls)
+   and calls[0][3] == "env_mark" and calls[1][2] == [wpk["sha256"]], calls)
 ok("executor: packages come from the hub's wheelhouse (src = hub, {sha256: [None, bytes, wheelhouse path]})",
    calls[2][2] == M.hub() and calls[2][1] == {wpk["sha256"]: [None, wpk["size"], f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}"]}, calls)
 calls.clear()

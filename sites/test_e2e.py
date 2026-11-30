@@ -86,8 +86,9 @@ CONDA = os.path.join(T, "conda")  # fake conda: activate only puts bin on PATH (
 ORDER = os.path.join(T, "order")  # site_ops operations recorded by sitecustomize (which machine, which op) and the file order on fetch
 HOOK = os.path.join(T, "hook")
 CONF = os.path.join(T, "config")
-HS = os.path.join(T, "hs")  # the hub's state dir (policy's OUTPUTS["state"]): hub queue, relay records, bundles
-for d in (BIN, ORDER, HOOK, os.path.join(CONF, "specs"), os.path.join(HS, "taskq"), os.path.join(T, "tmp_hub")):
+HS = os.path.join(T, "hs")  # the hub's state dir (the state setting): hub queue, relay records, bundles
+PROJ = os.path.join(T, "proj")  # the project dir (TASKQ_PROJECT): its .taskq.toml
+for d in (BIN, ORDER, HOOK, PROJ, os.path.join(CONF, "specs"), os.path.join(HS, "taskq"), os.path.join(T, "tmp_hub")):
     os.makedirs(d)
 # fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like relay_remote.site_argv for ssh=None); each machine gets its own temp dir
 with open(FAKE, "w") as f:
@@ -143,7 +144,6 @@ NAME = "site-pueue"
 PQS = None
 SITE = None
 PQH = None
-SLURM_CONF = {}
 if LAYOUT == "slurm":
     NAME = "site-slurm"
     SR = os.path.join(T, "sr")  # the Slurm executor's root
@@ -154,32 +154,30 @@ if LAYOUT == "slurm":
         "hub": dict(label="hub", hostname=r"(?!)", ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
                     pueue=PQH["wrap"], transfer=TRANSFER, budget=(0, 0)),
         NAME: dict(label="slurm", hostname=r"node\d+", ssh="fake-slurm-host", scheduler="slurm", root=SR, conda=(CONDA, "base"), envs=ENVS,
-                   jobs=dict(gpu=dict(partition="gpu", gres="gpu:1", cpus=8, mem="8000M")), job_names="star",
-                   env_job="-p cpu -c 2", tunnel=("push", "pull"), budget=(0, 0)),
+                   jobs=dict(gpu=dict(partition="gpu", gres="gpu:1", cpus=8, mem="8000M",
+                                      qos={"gpu": ("02:00:00", 0)})),  # longer than MIN_LEFT, so a normal job may claim
+                   job_names="star", env_job="-p cpu -c 2", ready=3, budget=(0, 0)),
     }
-    READY = {NAME: 3}
     EXPS = None
     SD = HD
-    SLURM_CONF = {NAME: dict(gpu={"gpu": ("02:00:00", 0)})}  # longer than MIN_LEFT, so a normal job may claim
 elif LAYOUT == "together":
     PQS = pueue_home("site")
     SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-pueue-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
-                pueue=PQS["wrap"], workers=[dict(gpu="1")], tunnel=("push", "pull"), budget=(0, 0))
+                pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=5, budget=(0, 0))
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub's root, data dir (the hub is also the store)
     PQH = pueue_home("hub")
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
                     scheduler="pueue", pueue=PQH["wrap"], workers=[dict(gpu="1"), dict(gpu="0")],
-                    transfer=TRANSFER, budget=(0, 0)),
+                    transfer=TRANSFER, ready=1, budget=(0, 0)),
         NAME: SITE,
     }
-    READY = {NAME: 5, "hub": 1}
     EXPS = None
     SD = HD  # the store's data dir
 else:
     PQS = pueue_home("site")
     SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-pueue-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
-                pueue=PQS["wrap"], workers=[dict(gpu="1")], tunnel=("push", "pull"), budget=(0, 0))
+                pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=2, budget=(0, 0))
     SR, SD = os.path.join(T, "sr"), os.path.join(T, "sd")  # the store's root, data dir
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub",)),
@@ -187,15 +185,15 @@ else:
                       transfer=TRANSFER, budget=(0, 0)),
         NAME: SITE,
     }
-    READY = {NAME: 2}
     EXPS = os.path.join(T, "exps", "e2e", "experiments.py")
 with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(f'"""Machine table for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nMACHINES = {MACHINES!r}\n')
-with open(os.path.join(CONF, "policy.py"), "w") as f:
-    f.write(f'"""Policy for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nimport os\n\nimport cfg\n\n'
-            'AUTO = dict(advance=True, envs=False, revive=False)\nPAUSE = {}\nHOLD = []\nPLACE = {}\n'
-            f'READY = {READY!r}\nSLURM = {SLURM_CONF!r}\n'
-            f'OUTPUTS = dict(state={HS + "/"!r}, bundle=(os.path.dirname(cfg.CORE_REL) or ".",), experiments={EXPS!r}, name="e2e")\n')
+_core_rel = os.path.relpath(CORE, os.environ["TASKQ_REPO"])
+_bundle = os.path.relpath(os.path.join(os.environ["TASKQ_REPO"], os.path.dirname(_core_rel) or "."), PROJ)
+with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
+    f.write(f"state = {json.dumps(HS + '/')}\nbundle = {json.dumps([_bundle])}\n"
+            + (f"experiments = {json.dumps(EXPS)}\n" if EXPS else "")
+            + 'name = "e2e"\n\n[auto]\nadvance = true\nenvs = false\nrevive = false\n')
 # env spec: a venv on a base env that has numpy (pip has nothing to download)
 with open(os.path.join(CONF, "specs", "toy.yml"), "w") as f:
     f.write("# test\nbase: sys\npip:\n  - numpy\n")
@@ -203,7 +201,7 @@ with open(os.path.join(CONF, "specs", "toy.check.py"), "w") as f:
     f.write("import numpy\nprint('numpy', numpy.__version__)\n")
 
 os.environ.update(
-    TASKQ_CONFIG=CONF, PATH=BIN + ":" + os.environ["PATH"], RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
+    TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
@@ -475,13 +473,6 @@ def step_deploy(bid):
     rs = relay.remote_status(NAME)
     step("the executor's queue is enabled and empty, its own pueued is up, and the status shows this bundle",
          rs is not None and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [] and rs["jobs"] == [], rs)
-    used = int(subprocess.run(["du", "-sb", os.path.join(T, "r")], capture_output=True, text=True).stdout.split()[0])
-    M.MACHINES[NAME]["cap"] = 1
-    try:
-        rs2 = relay.remote_status(NAME)
-    finally:
-        M.MACHINES[NAME].pop("cap")
-    step("cap: free space is the cap minus what the root already uses, not the whole disk", rs2 is not None and 0 < rs2["free"] <= 1e9 - used * 0.5, (rs2 or {}).get("free"))
 
 
 # ======================================================================================================
@@ -492,9 +483,9 @@ SLOW = KEYS[0]
 RROOT = RLINK
 
 
-def sheet(key, inputs, cmd, out, machines):
+def sheet(key, inputs, cmd, out, place):
     return dict(key=key, env="toy", inputs=inputs, cmd=cmd, out=out, done=["DONE"], progress="progress_json",
-                resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, machines=machines, nice=50,
+                resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, place=place, nice=50,
                 out_gb=0.01)  # space left for outputs when choosing an executor: anything fits on the test disk
 
 
@@ -1323,7 +1314,7 @@ def step_slurm_bundle_switch(oldbid, pending):
     pend = [j for j in sjobs() if j["state"] == "PENDING"]
     step("a queued job from before and a task staged now: the QOS is full again", len(pend) == SL_LIMIT,
          [(j["id"], j["state"]) for j in pend])
-    with open(os.path.join(CONF, "policy.py"), "a") as f:  # harmless change: the bundle id changes
+    with open(os.path.join(CONF, "machines.py"), "a") as f:  # harmless change: the bundle id changes
         f.write("\n# bundle switch test\n")
     nbid, _ = RB.build(None)
     commit = subprocess.run(["git", "-C", REPO, "rev-parse", "origin/main"], capture_output=True, text=True).stdout.strip()

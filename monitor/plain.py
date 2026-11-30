@@ -15,10 +15,10 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import experiments as E  # noqa: E402
 
-# Display names of core steps; plugin labels.py adds more, steps without one use their name
+# Display names of core steps; experiment-table steps use their label, else their name
 STEPS = {"train": "training", "archive": "archive", "relay_fetch": "fetch results", "relay_stage": "stage data", "relay_archive": "archive",
          "relay_sweep": "orphan sweep", proto.ENV_BUILD: "build env"}
-QUIET = ["train", "archive"]  # intermediate steps: not listed in progress reports (plugin ones are appended)
+QUIET = ["train", "archive"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
 PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
 cfg.extend(globals(), "labels")
 _tasks = _plan = _steps = _model = None
@@ -35,9 +35,20 @@ def table_steps():
     return _steps
 
 
+def _table_step(step):
+    try:
+        return table_steps().get(step) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def step_name(step):
-    """Step name -> display name (plugin labels.py STEPS; the step name itself when missing)."""
-    return STEPS.get(step, step)
+    """Step name -> display name (core STEPS, else the table step's label, else the name itself)."""
+    return STEPS.get(step) or _table_step(step).get("label") or step
+
+
+def quiet(step):
+    return step in QUIET or bool(_table_step(step).get("quiet"))
 
 
 def known_step(step):
@@ -104,7 +115,7 @@ def label(lab):
     step, _, who = lab.partition(":")
     if not who:
         return ("All experiments", step_name(step), None) if final_step(step) else ("Other", lab, None)
-    if step in QUIET:
+    if quiet(step):
         return None
     if not known_step(step):
         what = plan_of(who)
@@ -120,7 +131,7 @@ def task(lab):
     step, _, who = lab.partition(":")
     if step == "train":
         return f"{key_name(who)} training"
-    if step in QUIET:
+    if quiet(step):
         e, t = E.parse_label(who)
         if not e:
             return f"{step_name(step)} task {who}"
@@ -188,8 +199,6 @@ def problem(pid, p):
             return f"GPU usage logging on {L(part[1])} stopped (does not affect jobs)"
         if kind == "boot":
             return f"{L(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}; interrupted tasks were put back in the queue, check that they resumed"
-        if kind == "advance" and part[1] == "policy":
-            return f"Downstream steps are stopped, nothing is queued: {msg.split('. Downstream steps')[0]}. Fix it, commit and push, and the next check recovers automatically"
         if kind == "advance" and part[1] == "error":
             return "The automatic scheduler failed: finished tasks will not queue their downstream steps"
         if kind == "site":  # executor (relay.py): site:<machine>:<sub>[:<key>]

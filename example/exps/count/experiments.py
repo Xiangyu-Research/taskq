@@ -1,7 +1,7 @@
 """Example experiment table: recipe count (plugins/recipes.py); each experiment expands by seed into several tasks, and each task
 writes a summary after counting (the summary step). Fields in queue/schema.py's EXP_FIELDS, STEP_FIELDS."""
 
-SUMMARY = dict(name="summary", env="base", device="cpu",
+SUMMARY = dict(name="summary", place=["gpubox"], env="base", device="cpu",
                cmd="bash bin/summary.sh {data}/results/{name}/seed_{seed} {data}/summaries/{name}/seed_{seed}",
                inputs=["results/{name}/seed_{seed}"], out="summaries/{name}/seed_{seed}", done="summary.txt")
 

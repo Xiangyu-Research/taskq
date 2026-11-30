@@ -24,7 +24,7 @@ Timers (last runs kept in hub-run.json): progress (a --progress pass every PROGR
 GIT_EVERY, between passes: taskq self update and skills/link.sh when the core's origin moved, the hub's project clone reset to
 its origin when that moved, then hub run starts again in place; pushed after GIT_ALERT of failures), eta (taskq site eta
 --record every ETA_EVERY, only with Slurm executors), housekeep (a --housekeep pass every HOUSEKEEP_EVERY), heartbeat
-(OUTPUTS heartbeat fetched every HEARTBEAT_EVERY while passes succeed). What the loop notices but only a pass can report
+(TASKQ_HEARTBEAT fetched every HEARTBEAT_EVERY while passes succeed). What the loop notices but only a pass can report
 (two agents, a stopped watch, a flood, failing git checks) goes into hub-run.json loop.alerts, which the pass raises.
 """
 import argparse
@@ -123,7 +123,7 @@ def git_sync(repo):
 
 
 def heartbeat():
-    url = cfg.outputs("heartbeat")
+    url = os.environ.get("TASKQ_HEARTBEAT")
     if url:
         urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "taskq"}), timeout=10).read()
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """How tasks are sent to executors (choose, Site) and how workers are topped up (pueue_plan; Slurm: topup_plan, cpu_plan, slurm_plan);
-queue/relay.py calls this each round. The rules are described in queue/README.md; policy comes from policy.py (PLACE, SLURM).
+queue/relay.py calls this each round. The rules are described in queue/README.md; places come from the experiment table's step
+place (read again every round), Slurm job limits from each jobs kind's qos in the machine table.
 """
 import os
 import re
@@ -19,7 +20,7 @@ cfg.use_config()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import policy as P  # noqa: E402
+import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
 import pueue as PQ  # noqa: E402
 import remote as R  # noqa: E402
@@ -56,12 +57,13 @@ def out_gb(sp):
 
 
 def places(recipe, sp):
-    """Executors this task may go to, in preference order: PLACE[step name or recipe] (missing or "any" = executors with
-    this worker kind, in machine-table order), intersected with the spec's machines (None = no limit)."""
+    """Executors this task may go to, in preference order: its step's place in the experiment table, read now (None = executors
+    with this worker kind, in machine-table order), intersected with the spec's place (None = no limit). A step missing from
+    tables with errors -> SpecError."""
     have = [n for n in M.executors() if kind_of(sp) in M.kinds(n)]
-    p = (P.PLACE or {}).get(sp.get("step") or recipe, "any")
-    out = have if p == "any" else [n for n in p if n in have]
-    lim = sp.get("machines")
+    p = E.place_of(sp["step"]) if sp.get("step") else None
+    out = have if p is None else [n for n in p if n in have]
+    lim = sp.get("place")
     return [n for n in out if lim is None or n in lim]
 
 
@@ -177,12 +179,12 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
         rec, sp = specs[t["key"]]
         opts = places(rec, sp)
         if not opts:
-            why[t["key"]] = f"no executor can take it (PLACE, machines and {kind_of(sp)} workers do not intersect)"
+            why[t["key"]] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
         o = only.get(t["key"])
         if o:
             if o["to"] not in opts:
-                why[t["key"]] = f"moved to {o['to']}, which cannot take it (PLACE, machines and {kind_of(sp)} workers allow {', '.join(opts)})"
+                why[t["key"]] = f"moved to {o['to']}, which cannot take it (its place and {kind_of(sp)} workers allow {', '.join(opts)})"
                 return
             opts = [o["to"]]
         skipped = set(t.get("skipped_by") or [])
@@ -273,7 +275,7 @@ def topup_plan(tq, counts, qos):
     """-> ([(QOS, time limit per part, parts to add)], why not). counts: {QOS: (queue cap or None, current parts, parts
     still queued)}. When this machine has GPU tasks (prepared but unclaimed, or running), fill each QOS quota so queued
     jobs keep accumulating queue time. How many run at once is up to the cluster QOS; extra jobs wait for running ones
-    to finish, by which time that side has READY tasks prepared; a worker that starts with no task waits IDLE_MAX and
+    to finish, by which time that side has its ready tasks prepared; a worker that starts with no task waits IDLE_MAX and
     ends (the slurm plugin in consume.py). If neither exists, add nothing."""
     if not tq:
         return [], "cannot read the task queue"
@@ -303,7 +305,7 @@ def cpu_plan(tq, have, conf, free=None):
 
 def slurm_plan(tq, st, conf):
     """Worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, worker kind)], why not). st: sites/slurm.py
-    status; conf: policy.py SLURM[machine] (gpu tops up GPU workers, cpu tops up CPU workers)."""
+    status; conf: sites/slurm.py's qos_of(machine) (gpu tops up GPU workers, cpu tops up CPU workers)."""
     subs, why = topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
     if conf.get("cpu"):
         csub, cwhy = cpu_plan(tq, st["cpu"], conf["cpu"], st["free"])

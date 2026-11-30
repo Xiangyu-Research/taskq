@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Code bundles for executors: one bundle for all executors, named by content hash.
-It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml, config dir and plugin dirs,
-and the code under the project's OUTPUTS["bundle"] (minus bundle_skip). Nothing is generated or rewritten: TASKQ_MACHINE and TASKQ_ROOT
+It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml and config dir, and the code
+under the project's bundle setting (minus bundle_skip). Nothing is generated or rewritten: TASKQ_MACHINE and TASKQ_ROOT
 tell it which machine and root to use (cfg.py). A bundle is checked by compiling, bash -n and a secret scan; building is
 content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_KEEP (prune).
 
@@ -28,19 +28,12 @@ REPO = cfg.REPO  # project repo root
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import policy as P  # noqa: E402
 
 OUT = cfg.state("relay", "bundles", expand=False)
 def conf_rel():
-    """Where the config dir sits in the bundle (relative to the bundle root): .taskq.toml's config; without .taskq.toml, the
-    config dir's location in the repo when it is inside it (included as is), otherwise config (config_files copies it in)."""
-    conf = cfg.project_conf()
-    if conf is not None:
-        rel = os.path.normpath(str(conf.get("config") or "."))
-    elif config_in_repo():
-        rel = os.path.relpath(os.path.realpath(cfg.config_dir()), os.path.realpath(REPO))
-    else:
-        rel = "config"
+    """Where the config dir sits in the bundle (relative to the bundle root): its place in the repo when it is inside it
+    (included as is), otherwise config (config_files copies it in)."""
+    rel = os.path.relpath(os.path.realpath(cfg.config_dir()), os.path.realpath(REPO)) if config_in_repo() else "config"
     return "" if rel == "." else rel
 
 
@@ -48,10 +41,10 @@ def conf_path(name):
     return f"{conf_rel()}/{name}" if conf_rel() else name
 
 
-def _tops(outputs):
-    """Dirs or files in the project repo that go into the bundle: policy.py's OUTPUTS["bundle"], plus the config dir and the plugin
-    dirs inside the repo when they are not already inside one of those."""
-    tops = list(outputs.get("bundle", ()) or ())
+def _tops(bundle):
+    """Dirs or files in the project repo that go into the bundle: the bundle setting, plus the config dir and the plugin dirs
+    inside the repo when they are not already inside one of those."""
+    tops = list(bundle or ())
     for c in ([conf_rel() or "."] if config_in_repo() else []) + plugin_tops():
         if not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
             tops.append(c)
@@ -73,24 +66,27 @@ def config_in_repo():
     return not (r == ".." or r.startswith("../"))
 
 
-TOPS = _tops(getattr(P, "OUTPUTS", {}) or {})
-SKIP = tuple(getattr(P, "OUTPUTS", {}).get("bundle_skip", ()))  # globs kept out of the bundle (fnmatch, * crosses dirs)
+TOPS = _tops(cfg.setting("bundle"))
+SKIP = tuple(cfg.setting("bundle_skip"))  # globs kept out of the bundle (fnmatch, * crosses dirs)
+
+
+def own_project():
+    """Is the project file the repo root's own (not one TASKQ_PROJECT names elsewhere, as tests do)."""
+    return os.path.realpath(cfg.project_dir()) == os.path.realpath(REPO)
 
 
 def rules(commit):
-    """(TOPS, SKIP) for a bundle of commit: read from policy.py as of that commit, so the dirs and skips always match the files
-    taken from it (a process that loaded an older policy.py still builds the right bundle). The loaded ones when commit is None
-    or the config dir is outside the repo (config_files then copies the loaded config)."""
-    if commit is None or not config_in_repo():
+    """(TOPS, SKIP) for a bundle of commit: read from .taskq.toml as of that commit, so the dirs and skips always match the files
+    taken from it (a process that loaded an older .taskq.toml still builds the right bundle). The loaded ones when commit is
+    None or the repo has no .taskq.toml of its own at commit."""
+    text = project_file(commit) if commit is not None and own_project() else None
+    if text is None:
         return TOPS, SKIP
-    path = conf_path("policy.py")
-    ns = {"__name__": "policy_at_commit", "__file__": os.path.join(cfg.config_dir(), "policy.py")}
     try:
-        exec(compile(read(commit, path), f"{commit}:{path}", "exec"), ns)
+        conf = cfg._project().loads(text)
     except Exception as err:
-        raise BundleError(f"cannot read OUTPUTS from {path} at {commit}: {type(err).__name__}: {err}") from None
-    out = ns.get("OUTPUTS") or {}
-    return _tops(out), tuple(out.get("bundle_skip", ()))
+        raise BundleError(f"cannot read {PROJECT_FILE} at {commit}: {type(err).__name__}: {err}") from None
+    return _tops(conf.get("bundle")), tuple(conf.get("bundle_skip") or ())
 BC = proto.BUNDLE_CORE  # where the core sits in the bundle (fixed, independent of where the local core lives)
 CORE_REF = "HEAD"  # core files come from this commit of the core repo (the installed checkout)
 # Scheduler files executors need (relative to the core root; placed under BC/ in the bundle): worker entry point and loop,
@@ -322,23 +318,28 @@ def config_files():
 
 
 def gen_project(tops=None):
-    """Generate .taskq.toml in the bundle when the project has none (config comes from TASKQ_CONFIG): config at conf_rel(),
-    plus the plugins that made it into the bundle."""
+    """Generate .taskq.toml in the bundle when the repo has none of its own (config from TASKQ_CONFIG, settings from the project
+    file TASKQ_PROJECT names): config at conf_rel(), the plugins that made it into the bundle, then every other setting that
+    is not its default (paths are relative to the repo root, which is the bundle root)."""
+    from schema import PROJECT_FIELDS
     plug = []
     for d in cfg.plugin_dirs():
         rel = os.path.relpath(os.path.realpath(d), os.path.realpath(REPO))
         if not rel.startswith("..") and any(t.rstrip("/") in ("", ".") or rel == t or rel.startswith(t.rstrip("/") + "/") for t in (TOPS if tops is None else tops)):
             plug.append(rel)
-    return f"config = {conf_rel() or '.'!r}\nplugins = {plug!r}\n".replace("'", '"')
+    out = dict(config=conf_rel() or ".", plugins=plug)
+    s = cfg.settings()
+    out.update({k: v for k, v in s.items() if k not in out and v != PROJECT_FIELDS[k][1]})
+    return cfg._project().dump(out)
 
 
 # ---------------- checks ----------------
 def check_python():
-    """python from the local OUTPUTS["bundle_check"] env (the same Python version as the remote conda env), used to check that
+    """python from the local bundle_check env (the same Python version as the remote conda env), used to check that
     the bundle compiles; None when not configured."""
     me = M.whoami()
     m = M.MACHINES.get(me) or {}
-    e = (m.get("envs") or {}).get(getattr(P, "OUTPUTS", {}).get("bundle_check"))
+    e = (m.get("envs") or {}).get(cfg.setting("bundle_check"))
     if not e or e[0] != "conda":
         return None
     p = os.path.join(M.expand(m["conda"][0]), "envs", e[1], "bin", "python")
@@ -380,10 +381,9 @@ def contents(commit="origin/main", core=CORE_REF):
         except UnicodeDecodeError as err:
             raise BundleError(f"{path} is not UTF-8: {err}") from None
         out[path] = (text, exe or path.endswith(".sh"))
-    for f in ("machines.py", "policy.py"):
-        if conf_path(f) not in out:
-            raise BundleError(f"the bundle has no config dir {f} ({conf_path(f)}): the config dir must be tracked by git")
-    toml = project_file(commit)
+    if conf_path("machines.py") not in out:
+        raise BundleError(f"the bundle has no config dir machines.py ({conf_path('machines.py')}): the config dir must be tracked by git")
+    toml = project_file(commit) if own_project() else None
     out[PROJECT_FILE] = (toml if toml is not None else gen_project(rules(commit)[0]), False)
     hits = secret_hits(out)
     if hits:

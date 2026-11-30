@@ -115,8 +115,12 @@ STALL_LINE = "STALLED"         # a part log line starting with it = stopped by t
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs; on_boot.sh checks the lock
+# ---------------- pushes to the phone (monitor/push.py; the hub's deployment sets TASKQ_PUSH_URL, TASKQ_PUSH_DETAIL) ----------------
+PUSH_URL = "https://ntfy.sh"
+PUSH_TOPIC = "~/.config/taskq/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
+PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
 # ---------------- the @reboot log (cfg.boot_log) ----------------
-LOGS = "logs"                    # in this machine's own state dir (policy.py's OUTPUTS["logs"] overrides)
+LOGS = "logs"                    # in this machine's own state dir
 BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS
 
 # ---------------- key -> filename ----------------
@@ -206,7 +210,7 @@ GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origi
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 ETA_EVERY = 30 * 60          # with Slurm executors, the queue snapshot for taskq site eta is recorded this often
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs
-HEARTBEAT_EVERY = 10 * 60    # OUTPUTS heartbeat is fetched this often while hub run is healthy
+HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
                              # back later it is a new problem (pushed again)
 PUEUE_LIVE = ("Running", "Queued", "Stashed", "Paused", "Locked")  # pueue task statuses that are not finished
@@ -545,11 +549,14 @@ ENV = dict(
     TASKQ_ROOT=("run", "process on an executor: this machine's root (set by pueue worker commands, worker.sbatch, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
-    TASKQ_CONFIG=("run", "config dir (machines.py, policy.py); when unset the user repo's .taskq.toml config, or <repo>/config without .taskq.toml (cfg.py)"),
-    TASKQ_PLUGINS=("run", "plugins dir; when unset the user repo's .taskq.toml plugins (cfg.py)"),
-    TASKQ_STATE=("run", "root of the state dir; when unset the one from config (cfg.py)"),
+    TASKQ_CONFIG=("run", "config dir (machines.py); when unset the project's .taskq.toml config, or <project>/config without .taskq.toml (cfg.py)"),
+    TASKQ_PLUGINS=("run", "plugins dir; when unset the project's .taskq.toml plugins (cfg.py)"),
+    TASKQ_STATE=("run", "root of the state dir; when unset the state setting in .taskq.toml (cfg.py)"),
     TASKQ_REPO=("run", "the user's repo root; when unset: <repo> if the core is embedded in <repo>/scripts/taskq, otherwise project.py finds the project, else the core itself"),
-    TASKQ_PROJECT=("run", "the user's project root (with .taskq.toml); when unset searches upward from the current dir (project.py)"),
+    TASKQ_PROJECT=("run", "the user's project root (with .taskq.toml, whose settings cfg.py reads); when unset searches upward from the current dir (project.py)"),
+    TASKQ_PUSH_URL=("run", "hub deployment: the push server (ntfy; default PUSH_URL); https only, except on this machine"),
+    TASKQ_PUSH_DETAIL=("run", "hub deployment: 0 = a push says only how many items need attention, never task names, paths or error text"),
+    TASKQ_HEARTBEAT=("run", "hub deployment: URL taskq hub run fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop"),
     TASKQ_HOME=("run", "where install.sh clones taskq (default ~/.local/share/taskq)"),
     TASKQ_ORIGIN=("run", "where install.sh clones from (default the GitHub repo)"),
     TASKQ_GPU_PAD=("run", "0 = no GPU pad for this job (set by inference and analysis scripts)"),
@@ -638,20 +645,20 @@ SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT"
 NOTICE_NAME = r"[A-Za-z0-9_-]+"
 NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was last posted (%Y-%m-%d %H:%M:%S); push: notice set --push
 ALERTS["notice"] = ("name",)
-AUTO_SWITCHES = {  # policy.AUTO switches
+AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
-    "envs": "build and switch executors' spec envs from lock files (True, or {machine: [env or (env, variant)]} for extra prebuilt ones, sites/envs.py)",
+    "envs": "build and switch executors' spec envs from lock files (plus each machine's prebuild, sites/envs.py)",
     "revive": "a pass restores pueued and agents when they are gone",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
-# switch overrides policy.py until it is cleared or expires; executors get theirs in ROOT["overrides"].
+# switch holds until it is cleared or expires; executors get theirs in ROOT["overrides"].
 SWITCHES = dict(
     queue=("", ("off",), "the hub queue's master switch: off = nothing is assigned or sent; running tasks keep running"),
     drain=("machine or machine/worker", ("on", "soft"), "on: stop the workers there now (running tasks are released and resume later or"
            " elsewhere) and start none; soft: running tasks finish, nothing new is claimed; a drained machine is sent no new tasks and"
            " a drained Slurm executor submits no jobs"),
-    pause=("machine", ("on",), "no connections or sends to that machine (as policy.py PAUSE)"),
-    hold=("step pattern", ("on",), "do not queue matching downstream steps (added to policy.py HOLD)"),
+    pause=("machine", ("on",), "no connections or sends to that machine"),
+    hold=("step pattern", ("on",), "do not queue matching downstream steps"),
     gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (sent there with its other switches; ends on time even when the hub cannot reach it)"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
@@ -755,7 +762,7 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unsk
 DB = "taskq.db"  # under the state dir
 DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one blob transfer (missing → ingest → push → view) at a time
-PASS = "pass"  # in the passes' state dir (OUTPUTS health, default <state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
+PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
 WATCH = "watch"  # in the state dir: watch.json, what each executor's watch runs (relay.put_watches, every pass; taskq hub run reads it)

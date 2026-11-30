@@ -212,8 +212,7 @@ def pass_lock():
     """Hold the pass lock (monitor/health.py pass_lock) until this process ends -> the open file; a pass is running -> Stop."""
     import fcntl
     import cfg
-    import policy
-    d = os.path.expanduser(getattr(policy, "OUTPUTS", {}).get("health") or cfg.state("health", expand=False))
+    d = cfg.state("health")
     os.makedirs(d, exist_ok=True)
     f = open(os.path.join(d, proto.PASS + ".lock"), "a+")
     try:

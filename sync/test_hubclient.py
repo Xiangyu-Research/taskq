@@ -62,8 +62,14 @@ os.makedirs(os.path.join(home, ".config", "taskq"))
 os.makedirs(proj)
 os.mkdir(E, 0o700)
 os.mkdir(ST, 0o700)
+_conf = web.project.load(fixture.FIX)
+for _k in ("config", "plugins", "experiments", "bundle", "code_dirs", "env_script"):
+    if isinstance(_conf.get(_k), str):
+        _conf[_k] = os.path.join(fixture.FIX, _conf[_k])
+    elif _conf.get(_k):
+        _conf[_k] = [os.path.normpath(os.path.join(fixture.FIX, x)) for x in _conf[_k]]
 with open(os.path.join(proj, web.project.NAME), "w") as f:
-    f.write(f"config = {json.dumps(fixture.CONFIG)}\nplugins = [{json.dumps(fixture.PLUGINS)}]\n")
+    f.write(web.project.dump(_conf))
 with open(os.path.join(home, os.path.relpath(os.path.expanduser(P.LIVE), os.path.expanduser("~"))), "w") as f:
     json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
 HUB = dict(os.environ, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", HOME=home, TASKQ_STATE=ST, TUNNEL_IDLE="1", PYTHONDONTWRITEBYTECODE="1")

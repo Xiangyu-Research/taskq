@@ -61,10 +61,10 @@ RCP.RECIPES["fixed"] = dict(params=dict(name=RCP.REQUIRED, seed=RCP.REQUIRED, n=
                             key="fixed/{name}/{seed}", env="base", cmd="bash bin/count.sh {n} {data}/fixed/{name}/seed_{seed}",
                             out="fixed/{name}/seed_{seed}", done=["DONE"], resume=["ckpt.json"])
 CL = dict(name="a", seed="0")
-_cl = S.resolve("fixed", dict(CL, key="fixed/b/0", machines=["site-pueue"], res={"cpus": 2}, device="cpu", cmd="echo hi; true",
+_cl = S.resolve("fixed", dict(CL, key="fixed/b/0", place=["site-pueue"], res={"cpus": 2}, device="cpu", cmd="echo hi; true",
                               vars={"X": "1"}, done=["x"]))
-ok("any recipe: a task param named after a field sets that field (key, machines, res, device, cmd, vars, done)",
-   (_cl["key"], _cl["machines"], _cl["res"], _cl["device"], _cl["cmd"], _cl["vars"], _cl["done"])
+ok("any recipe: a task param named after a field sets that field (key, place, res, device, cmd, vars, done)",
+   (_cl["key"], _cl["place"], _cl["res"], _cl["device"], _cl["cmd"], _cl["vars"], _cl["done"])
    == ("fixed/b/0", ["site-pueue"], {"cpus": 2}, "cpu", "echo hi; true", {"X": "1"}, ["x"]))
 try:
     S.resolve("fixed", dict(CL, nn="3"))
@@ -93,7 +93,7 @@ ok("spec: inputs (string becomes a list), res converted to numbers, resume becom
 g0 = S.resolve("command", G)
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
-   and g0["machines"] is None and g0["inputs"] == [])
+   and g0["place"] is None and g0["inputs"] == [])
 ok("res.gpus > 1 -> error (a worker gives one GPU)", raises(lambda: S.resolve("command", dict(G, res={"gpus": 2}))))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
    and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]

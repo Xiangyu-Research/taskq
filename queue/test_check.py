@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test check.py: the fixed config has no problems; broken copies (machine table, policy, env descriptions), broken plugins and
+"""Test check.py: the fixed config has no problems; broken copies (machine table, project file, env descriptions), broken plugins and
 broken experiment tables (edited in-process) are all reported; raw data is checked against the store's data dir (really runs
 site_ops probe).
 
@@ -46,14 +46,14 @@ ok("bundle: tracked files left out by suffix or size and named in bundled code a
    _named == [("a/big.json", "too large", "a/x.py"), ("a/model.digest", "suffix", "a/run.sh")])
 ok("bundle: left_out lists none of the bundle's files", not set(B.left_out(None)) & set(_files))
 
-FAST = ("machines", "policy", "plugins", "experiments", "flow", "tasks", "steps")
+FAST = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps")
 rc, out, err = run("--quick")
 ok("fixed config: exit 0, every --quick group checked, no ERROR", rc == 0 and "ERROR [" not in err and all(g in out for g in FAST))
 ok("--quick: does not run inputs, raw, bundle", not any(g in out for g in ("inputs ", "raw ", "bundle ")))
 rc, out, err = run("--only", "inputs")
 ok("inputs: every step with inputs_cmd really runs once (in an empty data dir) and lists inputs", rc == 0 and "inputs" in out and "ERROR [" not in err)
-rc, out, err = run("--only", "policy")
-ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("policy") and "machines" not in out)
+rc, out, err = run("--only", "project")
+ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("project") and "machines" not in out)
 
 # broken config copies
 bad = fixture.tmpdir()
@@ -68,15 +68,21 @@ def edit(name, old, new, d=cfgdir):
     open(p, "w", encoding="utf-8").write(t.replace(old, new, 1))
 
 
-edit("policy.py", '"p1": ["site-slurm"],', '"p1": ["nosuch"], "nostep": "any", "eval": ["site-slurm2"],')
-edit("policy.py", 'READY = {"site-slurm2": 2', 'READY = {"site-slurm2": -1, "hub": 1')
-edit("policy.py", "AUTO = dict(advance=True,", "AUTO = dict(advance=True, ledger=True, site_pueue=False,")
-edit("policy.py", '("30 8-20/2 * * *", "registry")', '("30 8-20/2 * * *", "registry", "nosuch"), ("0 * * * *", "x", "site-slurm")')
-edit("policy.py", "PAUSE = {\n}", 'PAUSE = {"site-pueue": ("11/8", "broken"), "gone": (None, "x")}\nOFFLINE = {"site-pueue"}')
+pdir = fixture.project_reading("exps/*/experiments.py")
+edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
+edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
+with open(os.path.join(cfgdir, "policy.py"), "w") as f:
+    f.write("AUTO = {}\n")
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
 edit("machines.py", '"http://127.0.0.1:20999"', '"127.0.0.1:20999/quicktunnel"')
-edit("machines.py", 'cap=90, budget=(15, 30)', 'cap=20, budget=(15, 30), workers=[dict(gpu="0")], job_names="nosuch"')
+edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30), conda=(FAKE_CONDA, "pt"), workers=[dict(gpu="0")], job_names="nosuch"')
+edit("machines.py", "quick_tunnel=True, ready=2,", "quick_tunnel=True, ready=-1,")
+edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
+edit("machines.py", 'qos=("normal", "08:00:00", 2)', 'qos=("normal", 2)')
+edit("machines.py", 'manual_groups={"gpu"', 'ready=1, prebuild=["alt"], manual_groups={"gpu"')
+edit("machines.py", "task_vars=WS_TASK_VARS, ready=2", 'task_vars=WS_TASK_VARS, ready=2, prebuild=["nosuch_env"]')
+edit("machines.py", "ssh_master=True, ready=2,\n", 'ssh_master=True, ready=2, prebuild=["alt", ("alt2", "v", "x")],\n')
 edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", group="gpu",')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="pueue", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
@@ -85,7 +91,7 @@ edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", sch
      '    "loc5": dict(label="L5", hostname=r"x5", ssh="loc2"),\n}\n')
 edit("specs/alt.yml", "pip: []", 'pip: ["pkg{bogus}"]')
 edit("specs/alt2.check.py", "import sys", "def (")
-rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir})
+rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir, "TASKQ_PROJECT": pdir})
 ok("broken config: exit 1", rc == 1)
 ok("unknown field: names the machine and field, suggests taskq machines fields",
    "MACHINES['site-slurm']: unknown field group" in err
@@ -93,7 +99,6 @@ ok("unknown field: names the machine and field, suggests taskq machines fields",
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
    and "job_names 'nosuch'" in err)
-ok("budget's second item is not below cap", "budget's second item 30 GB is not below cap 20 GB" in err)
 ok("at most one executor may have ssh=None (a root-only machine is not an executor)", "at most one executor may have ssh=None (same machine as the hub), now ['loc1', 'loc4']" in err)
 ok("machines other than the hub with neither ssh nor agent=True: reported (a root-only machine runs nothing)",
    "loc1, loc4 have neither ssh nor agent=True" in err)
@@ -105,18 +110,23 @@ ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) 
 ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is set but scheduler is not" in err
    and "root of MACHINES['hub']" not in err)
 ok("venv base not among envs", "nobase" in err)
-ok("OUTPUTS cron: an entry on a machine not in the table, or on one without a repo",
-   "OUTPUTS cron entry ('30 8-20/2 * * *', 'registry', 'nosuch') runs on 'nosuch', not a machine" in err
-   and "OUTPUTS cron entry ('0 * * * *', 'x', 'site-slurm') runs on site-slurm, which has no repo" in err)
+ok("cron setting: an entry on a machine not in the table, or on one without a repo",
+   ".taskq.toml cron entry ['30 8-20/2 * * *', 'registry', 'nosuch'] runs on 'nosuch', not a machine" in err
+   and ".taskq.toml cron entry ['0 * * * *', 'x', 'site-slurm'] runs on site-slurm, which has no repo" in err)
 ok("quick is not an address", "MACHINES['hub']: quick '127.0.0.1:20999/quicktunnel' is not an address" in err)
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
-ok("PLACE: not an executor, not a step or recipe, no executor has such a worker",
-   "PLACE['p1'] has ['nosuch'], not executors" in err and "PLACE['nostep'] is not any step" in err
-   and "none of PLACE['eval']'s executors ['site-slurm2'] has a cpu worker" in err)
-ok("READY negative, not an executor", "READY must be" in err and "READY has ['hub'], not executors" in err)
-ok("AUTO holds switches only (the old ledger and machine names are reported)", "AUTO['ledger'] is not a switch" in err and "AUTO['site_pueue'] is not a switch" in err and "PAUSE" in err)
-ok("PAUSE: time format, not a machine", "PAUSE must be" in err and "PAUSE has ['gone'], not machines" in err)
-ok("a table in policy that is not a field (the old OFFLINE) is reported", "policy.py OFFLINE is not a policy field" in err)
+ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHINES['site-slurm2']: ready must be 0 or more, got -1" in err
+   and "MACHINES['hub']: ready is for executors" in err)
+ok("Slurm qos: the wrong shape for gpu and for cpu", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
+   and "MACHINES['site-slurm']: jobs cpu: cpu qos must be (QOS, time limit, most jobs)" in err)
+ok("prebuild: an env without a description, the wrong shape, set on a machine that is no executor",
+   "MACHINES['site-pueue']: prebuild 'nosuch_env' has no env description nosuch_env.yml" in err
+   and "MACHINES['site-slurm']: prebuild must be a list of env names or (env, variant)" in err and "MACHINES['hub']: prebuild is for executors" in err)
+ok("a policy.py left in the config dir: says it is no longer read and where each part goes",
+   f"{os.path.join(cfgdir, 'policy.py')} is no longer read: settings go in .taskq.toml" in err and "taskq pause, taskq hold" in err)
+ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
+   ".taskq.toml: unknown field origin (taskq machines fields shows what may be written)" in err
+   and ".taskq.toml [auto] ledger is not an automatic part" in err and ".taskq.toml [auto] advance must be true or false, got 'yes'" in err)
 ok("problems on stderr, each group's result on stdout", "problems" in out and "ERROR [" not in out)
 
 # only one error: with no store the rest is still checked and the check itself does not fail
@@ -176,20 +186,19 @@ ok("ui_proxy items that are not plain IP addresses (a name, a leading zero, uppe
    and all(f"hub: ui_proxy {a!r} is not an IP address" in err for a in ("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8")))
 rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="proxy.example.org",'))
 ok("ui_proxy as one string that is not an IP address: reported", rc == 1 and "hub: ui_proxy 'proxy.example.org' is not an IP address" in err)
-rc, err = machines_err(('gpu_log=True, tunnel=("push", "pull"), budget=(100, 50),',
-                        'gpu_log=True, tunnel=("push", "pull"), budget=(100, 50), ui_proxy=("172.18.255.10",),'))
+rc, err = machines_err(('gpu_log=True, budget=(100, 50),', 'gpu_log=True, budget=(100, 50), ui_proxy=("172.18.255.10",),'))
 ok("ui_proxy on an executor: reported", rc == 1 and "site-pueue has ui_proxy" in err and "hub has ui_proxy" not in err)
 rc, err = machines_err((TRANSFER, 'ui_proxy=("172.18.255.10",),'))
 ok("ui_proxy on a hub without transfer: reported", rc == 1 and "hub has ui_proxy" in err)
 rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, 'ui_proxy=("172.18.255.10",),'), ST)
 ok("ui_proxy on a hub whose store is another machine: reported", rc == 1 and "hub has ui_proxy" in err and "must be the store too" in err)
 
-rc, err = machines_err(('jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1"), cpu=dict(partition="cpu-b"))',
-                        'jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", slots=0), cpu=dict(partition="cpu-b"))'))
-rc2, err2 = machines_err(('jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1"), cpu=dict(partition="cpu-b"))',
-                          'jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", slots=2), cpu=dict(partition="cpu-b"))'))
+rc, err = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres="gpu:a:1", slots=0, qos={"long": ("3-00:00:00", 4)}'))
+rc2, err2 = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres="gpu:a:1", slots=2, qos={"long": ("3-00:00:00", 4)}'))
 ok("a Slurm jobs entry's slots must be a positive int (0 reported, 2 fine)", rc == 1 and "slots=trainings at once" in err
    and rc2 == 0 and "slots" not in err2)
+rc, err = machines_err(("task_vars=WS_TASK_VARS, ready=2", 'task_vars=WS_TASK_VARS, ready=0, prebuild=["alt", ("alt2", "gpu")]'))
+ok(f"ready 0 and prebuild of described envs (a name or (env, variant)): fine ({err[-300:]})", rc == 0 and "ERROR [" not in err)
 
 # the store's data dir and an executor's data dir (<root>/data) on the same machine must not overlap either way: a worker's done
 # markers would make results count as already on the store, and the hub would delete the executor's copy (the only one)
@@ -223,14 +232,22 @@ rc, err = machines_err(('data="/data/others/DEMO_DATA"', f'data="{dd}/loc/data"'
 ok_err("another executor on the store's machine (both ssh=None) whose data dir is the store's: reported",
        rc == 1 and "MACHINES['loc']: its " + OVER.format(f"{dd}/loc/data", f"{dd}/loc/data") in err, err)
 
-# broken labels plugin: wrong value types, PLAN_TITLES() fails; --only plugins reports them
+# broken labels plugin: PLAN_TITLES() fails or returns the wrong thing; --only plugins reports them
 lab = os.path.join(fixture.tmpdir(), "plugins")
 os.makedirs(lab)
 with open(os.path.join(lab, "labels.py"), "w", encoding="utf-8") as f:
-    f.write('STEPS = {"zz": 3}\nQUIET = [1]\n\n\ndef PLAN_TITLES():\n    return 1 / 0\n')
+    f.write('def PLAN_TITLES():\n    return 1 / 0\n')
 rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": lab})
-ok("broken labels plugin: STEPS plain name, QUIET and PLAN_TITLES() errors are reported", rc == 1 and "['zz']" in err and "[1]" in err
-   and "ZeroDivisionError" in err)
+ok("broken labels plugin: PLAN_TITLES() failing is reported", rc == 1 and "ZeroDivisionError" in err)
+with open(os.path.join(lab, "labels.py"), "w", encoding="utf-8") as f:
+    f.write('def PLAN_TITLES():\n    return {"X1": 3}\n')
+rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": lab})
+ok("labels plugin: PLAN_TITLES() not returning {number: title} strings is reported", rc == 1 and "must return {number: title}" in err)
+with open(os.path.join(lab, "labels.py"), "w", encoding="utf-8") as f:
+    f.write('STEPS = {"eval": "evaluation"}\nQUIET = ["eval"]\n\n\ndef PLAN_TITLES():\n    return {}\n')
+rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": lab})
+ok("labels plugin still exporting STEPS / QUIET: reported, pointing at the step fields label and quiet",
+   rc == 1 and "STEPS and QUIET in" in err and "step fields label and quiet" in err)
 imp = os.path.join(fixture.tmpdir(), "plugins")
 os.makedirs(imp)
 with open(os.path.join(imp, "bad_import.py"), "w", encoding="utf-8") as f:
@@ -285,6 +302,7 @@ def problems(*groups):
 
 def restore():
     exps[:], final[:] = copy.deepcopy(saved[0]), copy.deepcopy(saved[1])
+    E._cache.pop("named", None)
     K._FLOW.clear()
 
 
@@ -323,6 +341,21 @@ for e in exps:
         if st["name"] == "eval":
             st["env"] = ["base", "nosuch_env"]
 ok("no executor with such a worker has all the envs a step needs", "nosuch_env" in problems("steps"))
+restore()
+
+for e in exps:
+    for st in e["after"]:
+        if st["name"] == "eval":
+            st["place"] = ["nosuch", "site-slurm2"]
+msgs = problems("flow")
+ok("step place: a name that is not an executor, executors none of which has a worker of the step's device",
+   "step eval: place has ['nosuch'], not executors" in msgs and "step eval: none of its place ['site-slurm2'] has a cpu worker" in msgs)
+restore()
+evals = [st for e in exps for st in e["after"] if st["name"] == "eval"]
+evals[-1]["label"], evals[-1]["quiet"], evals[-1]["place"] = "other words", True, ["site-pueue"]
+msgs = problems("experiments")
+ok("steps with one name that differ in place, label or quiet: reported (they share them)",
+   len(evals) > 1 and "steps named eval differ in place, label, quiet" in msgs and "label 'evaluation' and 'other words'" in msgs)
 restore()
 ok("after restoring there are no problems", not problems("experiments", "flow", "steps"))
 
