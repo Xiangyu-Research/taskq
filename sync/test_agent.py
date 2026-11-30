@@ -328,6 +328,16 @@ def main():
     # machines without agent=True still go through the real ssh
     r = x("fake-slurm-login", "echo via-ssh")
     ok("a machine without agent=True uses the real ssh", r.stdout == "via-ssh\n" and os.path.exists(os.path.join(HOME, "used_ssh")), repr(r))
+    rec, rcalls = os.path.join(T, "ssh_rec"), os.path.join(T, "ssh_rec_calls")
+    with open(rec, "w") as f:
+        f.write(f'#!/bin/bash\necho "$*" >> {rcalls}\n')
+    os.chmod(rec, 0o755)
+    for a in (["site-slurm", "true"], ["--machine", "site-slurm", "true"]):
+        subprocess.run([XSSH, "-o", "BatchMode=yes", *a], env=dict(ENV, TASKQ_REAL_SSH=rec), timeout=60)
+    r = x("site-pueue", "echo by-name")
+    seen = open(rcalls).read().splitlines() if os.path.exists(rcalls) else []
+    ok("machines by name: one with agent=True through its agent, another to the real ssh at its ssh entry (options kept)",
+       r.stdout == "by-name\n" and seen == ["-o BatchMode=yes fake-slurm-login true"] * 2, (repr(r), seen))
 
     # relay_remote.site_argv: a machine without ssh but with agent=True goes through its agent with --machine, except from itself
     sys.path.insert(0, os.path.join(CORE, "queue"))

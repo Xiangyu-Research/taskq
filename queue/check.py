@@ -226,6 +226,9 @@ def check_machines(r):
     if unreached:
         r.bad(g, f"{', '.join(unreached)} have neither ssh nor agent=True: nothing runs commands there (a machine without ssh shares "
                  f"the hub's files, not its processes)")
+    clash = [n for n in M.MACHINES if any(m.get("ssh") == n for k, m in M.MACHINES.items() if k != n)]
+    if clash:
+        r.bad(g, f"{', '.join(clash)}: also another machine's ssh name; xssh takes a machine name first, so rename one of them")
     if st:
         sm = M.MACHINES[st]
         for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles, the hashes cache and temp files go")):

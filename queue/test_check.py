@@ -81,7 +81,8 @@ edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("back
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="pueue", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
      '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="pueue", workers=[dict(gpu="0")]),\n'
-     '    "loc4": dict(label="L4", hostname=r"x4", scheduler="pueue", root="/tmp/loc4", workers=[dict(gpu="0")]),\n}\n')
+     '    "loc4": dict(label="L4", hostname=r"x4", scheduler="pueue", root="/tmp/loc4", workers=[dict(gpu="0")]),\n'
+     '    "loc5": dict(label="L5", hostname=r"x5", ssh="loc2"),\n}\n')
 edit("specs/alt.yml", "pip: []", 'pip: ["pkg{bogus}"]')
 edit("specs/alt2.check.py", "import sys", "def (")
 rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir})
@@ -96,6 +97,8 @@ ok("budget's second item is not below cap", "budget's second item 30 GB is not b
 ok("at most one executor may have ssh=None (a root-only machine is not an executor)", "at most one executor may have ssh=None (same machine as the hub), now ['loc1', 'loc4']" in err)
 ok("machines other than the hub with neither ssh nor agent=True: reported (a root-only machine runs nothing)",
    "loc1, loc4 have neither ssh nor agent=True" in err)
+ok("a machine name that is another machine's ssh name: reported (xssh takes machine names first)",
+   "loc2: also another machine's ssh name" in err)
 ok("an executor's root cannot be inside the store's data dir", "root of MACHINES['loc1'] is inside the store's data dir" in err
    and "root of MACHINES['loc4']" not in err)
 ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) needs root" in err)

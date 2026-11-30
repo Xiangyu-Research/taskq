@@ -8,9 +8,10 @@ Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to 
     inbox/<id>.json     a command waiting for the agent {id, cmd, ts, sig}; the agent's next poll moves it to run/
     run/<id>.json       claimed; run/<id>.in (+ .eof once the caller's stdin closed), .out, .err, .rc, .alive (touched by the
                         caller while it waits), .cancel
-xssh takes ssh's arguments: for a machine with agent=True in the machine table (matched by its ssh name, or --machine <name>)
-it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh (rsync -e works);
-for anything else it runs the real ssh. An agent not seen for STALE seconds is unreachable: exit 255 at once, like ssh.
+xssh takes ssh's arguments, the host being a machine name, --machine <name>, or an ssh name: for a machine with agent=True in
+the machine table it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh
+(rsync -e works); a machine named otherwise goes to the real ssh with its ssh entry; anything else runs the real ssh as given.
+An agent not seen for STALE seconds is unreachable: exit 255 at once, like ssh.
 """
 import json
 import os
@@ -322,20 +323,27 @@ def xssh_main(argv):
     opts, host, words = p
     try:
         M, ag = agent_machines()
-        name = opts.get("machine")
+        name = opts.get("machine") or (host if host in M.MACHINES else None)
+        mailbox_here = M.whoami() == M.store()  # agents call the file service on the store: only there can their mailbox be used
         if name is None:
             bare = host.split("@", 1)[-1]
             name = next((n for n, m in ag.items() if m.get("ssh") in (host, bare)), None)
-        if name is None or name not in ag:
-            if host is None:
-                sys.stderr.write(f"xssh: {opts.get('machine')} has no agent (agent=True in the machine table)\n")
+            if name is None or not mailbox_here:
+                real_ssh(argv)
+        elif name not in M.MACHINES:
+            sys.stderr.write(f"xssh: no {name} in the machine table\n")
+            return 255
+        elif name not in ag or not mailbox_here:
+            to = M.machine(name).get("ssh")
+            if not to:
+                if host is not None:
+                    real_ssh(argv)
+                sys.stderr.write(f"xssh: {name} has no ssh and is reached through its agent, which only the store ({M.store()}) can use\n"
+                                 if name in ag else f"xssh: {name} has neither ssh nor an agent (agent=True in the machine table)\n")
                 return 255
-            real_ssh(argv)
-        if M.whoami() != M.store():  # agents call the file service on the store: only there can their mailbox be used
-            if host is None:
-                sys.stderr.write(f"xssh: {name} is reached through its agent, which only the store ({M.store()}) can use\n")
-                return 255
-            real_ssh(argv)
+            pre = argv[:len(argv) - len(words) - (host is not None)]
+            k = pre.index("--machine") if "--machine" in pre else len(pre)
+            real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
         d, _ = server()
     except Exception as e:  # noqa: BLE001  no config, not the hub: ssh as before
         if host is None:

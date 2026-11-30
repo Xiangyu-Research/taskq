@@ -631,7 +631,8 @@ when the tunnel restarts, and the health check reports `quick:<store>` while it 
 says which direction this machine uses: `push` (store -> here, the other side downloads; on Slurm it may run on the `transfer_job` node),
 `pull` (here -> store, chunked upload). Transfers on the same machine (such as a store that is also an executor, or an executor with
 `ssh=None`) copy directly, hardlinking blobs, write to `.tunnelpart` and rename. `taskq tunnel rsync` is an rsync stand-in: transfer
-through the tunnel first, then run rsync unchanged.
+through the tunnel first, then run rsync unchanged (the remote side named by machine or ssh name; a machine name needs
+`RSYNC_RSH=xssh` for the rsync itself).
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid
 or sticky bits. One file server process on the listen address serves all sessions and exits when idle; before using it, a transfer
@@ -642,9 +643,12 @@ is stopped and replaced.
 #### Agents
 
 Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
-polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in. For a machine with `agent=True` in the machine table
-it goes to that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh unchanged.
-Only the store can use agents (they call its file service); elsewhere xssh to a machine without ssh exits 255.
+polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
+(`xssh <machine> <command>`, `rsync -e xssh <machine>:<path>`; `--machine <machine>` and plain ssh names work too; `taskq check`
+reports a machine name that is also another machine's ssh name). For a machine with `agent=True` in the machine table it goes to
+that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh at the machine's `ssh`.
+Only the store can use agents (they call its file service); elsewhere xssh goes to the machine's `ssh`, and to a machine without
+ssh exits 255.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs (so

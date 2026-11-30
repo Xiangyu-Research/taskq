@@ -38,7 +38,7 @@ cat > "$T/bin/rsync" << EOF
 mode=\$(cat "$T/fail" 2> /dev/null)
 dry=0
 for a in "\$@"; do [[ \$a == --dry-run || \$a =~ ^-[a-zA-Z]*n[a-zA-Z]*\$ ]] && dry=1; done
-if [[ -n \$mode && \${@: -1} == t-backup:* && \$dry == 0 ]]; then
+if [[ -n \$mode && \${@: -1} == site-slurm:* && \$dry == 0 ]]; then
     [[ \$mode == silent ]] && exit 0
     echo "fake rsync: transfer broke halfway" >&2; exit 12
 fi

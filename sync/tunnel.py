@@ -5,7 +5,8 @@ Cloudflare tunnel from here. The other side opens the connection and runs no ser
 (on Slurm a large transfer can download on a CPU node, see `transfer_job`); pull: it uploads in 90 MB chunks (Cloudflare
 caps one request at 100 MB). Transfers for one machine run one at a time; different machines share one file server process.
 
-  taskq tunnel rsync <rsync args> <source> <target>  drop-in rsync: transfer the files through the tunnel to a staging
+  taskq tunnel rsync <rsync args> <source> <target>  drop-in rsync (the remote side named by machine or ssh name; a machine
+                                                     name needs RSYNC_RSH=xssh): transfer the files through the tunnel to a staging
                                                      dir next to the target, run rsync as usual (with --link-dest, so
                                                      matching files do not go over ssh), then delete the staging dir
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
@@ -95,12 +96,12 @@ def account_state(*parts):
     return os.path.expanduser(os.path.join(base, *parts))
 
 
-def ssh(host, cmd, check=True, input=None, timeout=300):
-    """Run one short command on the other side, bounded there too so a hang in storage leaves no process."""
-    r = subprocess.run(SSH + [host, f"timeout -k 10 {timeout - 15} bash -c {shlex.quote(cmd)}"], input=input, capture_output=True, text=True,
+def ssh(name, cmd, check=True, input=None, timeout=300):
+    """Run one short command on machine name (xssh <name>), bounded there too so a hang in storage leaves no process."""
+    r = subprocess.run(SSH + [name, f"timeout -k 10 {timeout - 15} bash -c {shlex.quote(cmd)}"], input=input, capture_output=True, text=True,
                        timeout=timeout)
     if check and r.returncode:
-        raise RuntimeError(f"ssh {host} failed ({r.returncode}): {r.stderr.strip()[-300:]}")
+        raise RuntimeError(f"ssh {name} failed ({r.returncode}): {r.stderr.strip()[-300:]}")
     return r.stdout
 
 
@@ -604,12 +605,15 @@ class Session:
                 pass
 
 
-def entry(host, site=None):
-    """Machine entry for the other side: look up by name if site is given, else by ssh name; not in the machine table → {}."""
+def entry(name):
+    """Machine entry for the other side; not in the machine table → {}."""
     M = machines()
-    if site is not None:
-        return M.machine(site) if site in M.MACHINES else {}
-    return next((M.machine(n) for n, m in M.MACHINES.items() if m.get("ssh") == host), {})
+    return M.machine(name) if name in M.MACHINES else {}
+
+
+def local(name):
+    """Whether machine name shares this machine's files (itself, or one without ssh, which lives beside the hub): copy directly."""
+    return name == machines().whoami() or not entry(name).get("ssh")
 
 
 def here():
@@ -651,20 +655,20 @@ def quick_url(metrics=None, wait=QUICK_WAIT):
         time.sleep(2)
 
 
-def lock_path(host=None):
+def lock_path(name=None):
     base = os.path.expanduser(LOCK) if LOCK is not None else account_state("tunnel_push.lock")
-    return base if host is None else f"{base}.{re.sub(r'[^A-Za-z0-9_.-]', '_', host)}"
+    return base if name is None else f"{base}.{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}"
 
 
-def take_lock(host):
-    """Transfers for one machine (by ssh name) run one at a time; different machines run at once. → the held lock (released when the process exits)."""
-    path = lock_path(host)
+def take_lock(name):
+    """Transfers for one machine run one at a time; different machines run at once. → the held lock (released when the process exits)."""
+    path = lock_path(name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     f = open(path, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        log(f"another tunnel transfer to {host} is running, waiting for it")
+        log(f"another tunnel transfer to {name} is running, waiting for it")
         fcntl.flock(f, fcntl.LOCK_EX)
     return f
 
@@ -675,22 +679,22 @@ def status_cmd(wd):
             f"elif [ -e done ]; then echo done; else echo dead; fi; grep '^at ' log 2> /dev/null | tail -1")
 
 
-def run_remote(host, mode, plan, serve, total, site=None):
+def run_remote(name, mode, plan, serve, total):
     """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
     results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else in the state dir.
     Python: the machine's conda if it has one, else python3."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import proto
-    m = entry(host, site)
+    m = entry(name)
     pyx = m["conda"][0] + "/bin/python3" if m.get("conda") else "python3"
     with open(__file__) as f:
         src = f.read()
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else state("tunnel", expand=False)
     job = m.get("transfer_job") if mode == "_fetch" and total >= MIN_JOB else None
     script = "xfer.py"
-    wd = ssh(host, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
-    ssh(host, f"cat > {wd}/{script}", input=src)
-    ssh(host, f"cat > {wd}/plan.json", input=json.dumps(plan))
+    wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
+    ssh(name, f"cat > {wd}/{script}", input=src)
+    ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
     run = [f"cd {wd}"]
     if job:
         t = max(30, int(total / 5e6 / 60) + 10)
@@ -699,16 +703,16 @@ def run_remote(host, mode, plan, serve, total, site=None):
         run.append(f"srun -I{proto.JOB_WAIT} {job} -t {t} -J {slurm.jobname(m.get('job_names'))} {pyx} {script} {mode} plan.json >> log 2>&1")
     run.append(f"grep -q '^complete' log 2> /dev/null || {pyx} {script} {mode} plan.json >> log 2>&1")
     run.append("touch done")
-    ssh(host, f"cat > {wd}/run.sh", input="\n".join(run) + "\n")
+    ssh(name, f"cat > {wd}/run.sh", input="\n".join(run) + "\n")
     serve.ensure()
-    ssh(host, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
+    ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
     t0, seen, where, wait = time.time(), time.time(), "", 2
     try:
         while True:
             time.sleep(min(wait, POLL))
             wait *= 2
             try:
-                st = ssh(host, status_cmd(wd)).split("\n")
+                st = ssh(name, status_cmd(wd)).split("\n")
                 seen = time.time()
             except RuntimeError:
                 st = [""]
@@ -720,22 +724,22 @@ def run_remote(host, mode, plan, serve, total, site=None):
             if st[0] == "done":
                 break
             if st[0] == "dead":
-                raise RuntimeError("the transfer process on the other side is gone without writing done: " + ssh(host, f"tail -5 {wd}/log", check=False))
+                raise RuntimeError("the transfer process on the other side is gone without writing done: " + ssh(name, f"tail -5 {wd}/log", check=False))
             if time.time() - seen > STALL:
-                raise RuntimeError(f"cannot reach {host} for {STALL // 60} minutes")
+                raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
             if time.time() - serve.last > STALL:
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
             dt = time.time() - t0
             if wait < POLL:
                 continue
             log(f"transferred {serve.moved / 1e9:.1f} / {total / 1e9:.1f} GB, average {serve.moved / 1e6 / dt:.1f} MB/s")
-        out = ssh(host, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
+        out = ssh(name, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
         res, fails = out.split("===\n", 1)
         for ln in fails.splitlines():
             log(ln)
         return dict(ln.split("\t", 1) for ln in res.splitlines() if "\t" in ln)
     finally:
-        ssh(host, f"rm -rf {wd}", check=False)
+        ssh(name, f"rm -rf {wd}", check=False)
 
 
 def home_path(p):
@@ -793,10 +797,9 @@ def local_copy(src, dst, rels, link=False, sums=None, stat=None):
     return bad
 
 
-def push(host, src, dst, rels, site=None, sums=None, stat=None):
-    """This machine's src/<rel> → dst/<rel> on the other side (dst relative to its home, or absolute). Retry files that
-    did not arrive or do not match a few times (ROUNDS); return the ones still bad (already deleted). site: the machine
-    name there (entry). sums {rel: sha256}: the receiving side also computes each file's sha256 in the same read as its MD5;
+def push(name, src, dst, rels, sums=None, stat=None):
+    """This machine's src/<rel> → dst/<rel> on machine name (dst relative to its home, or absolute). Retry files that
+    did not arrive or do not match a few times (ROUNDS); return the ones still bad (already deleted). sums {rel: sha256}: the receiving side also computes each file's sha256 in the same read as its MD5;
     a file whose content is not its sha256 is bad and not sent again in this run (the source changed). stat (suffix, format):
     then it writes a record next to each file that matches (put_record), and a bad file's record is deleted with it."""
     files = {}
@@ -804,15 +807,15 @@ def push(host, src, dst, rels, site=None, sums=None, stat=None):
         st = os.stat(os.path.join(src, r))
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
     total = sum(v[0] for v in files.values())
-    if host is None:
+    if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
         return local_copy(src, home_path(dst), rels, link=True, sums=sums, stat=stat)
     sums = {r: sums[r] for r in files if r in (sums or {})}
-    lk = take_lock(host)
+    lk = take_lock(name)
     serve = Session(files, src=src)
     try:
-        url = serve.open(quick=bool(entry(host, site).get("quick_tunnel")))
-        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB to {host}:{dst}")
+        url = serve.open(quick=bool(entry(name).get("quick_tunnel")))
+        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB to {name}:{dst}")
         t0, bad, wrong = time.time(), list(files), []
         for k in range(ROUNDS + 1):
             if k:
@@ -823,7 +826,7 @@ def push(host, src, dst, rels, site=None, sums=None, stat=None):
             plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad],
                         sums={r: sums[r] for r in bad if r in sums}, stat=stat)
             try:
-                res, stop = run_remote(host, "_fetch", plan, serve, sum(files[r][0] for r in bad), site), False
+                res, stop = run_remote(name, "_fetch", plan, serve, sum(files[r][0] for r in bad)), False
             except RuntimeError as e:
                 if not k:
                     raise
@@ -833,7 +836,7 @@ def push(host, src, dst, rels, site=None, sums=None, stat=None):
             bad = [r for r in bad if res.get(r) != (serve.sent.get(r) or md5_of(os.path.join(src, r)))]
             if bad:
                 gone = bad + [r + stat[0] for r in bad] if stat else bad
-                ssh(host, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(r) for r in gone), check=False)
+                ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(r) for r in gone), check=False)
             for r in bad:
                 if (res.get(r) or "").startswith(SHA_BAD):
                     log(f"failed {r}: its content is not the sha256 it was sent as (changed at the source?), not sending it again")
@@ -850,19 +853,19 @@ def push(host, src, dst, rels, site=None, sums=None, stat=None):
     return bad
 
 
-def pull(host, src, dst, items, site=None):
-    """src/<rel> on the other side → dst/<rel> here. items: [(rel, bytes)]. Retry files that did not arrive a few times (ROUNDS); return the ones still missing."""
+def pull(name, src, dst, items):
+    """src/<rel> on machine name → dst/<rel> here. items: [(rel, bytes)]. Retry files that did not arrive a few times (ROUNDS); return the ones still missing."""
     files = {r: (int(n),) for r, n in items}
     total = sum(v[0] for v in files.values())
     os.makedirs(dst, exist_ok=True)
-    if host is None:
+    if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB from {src}")
         return local_copy(home_path(src), dst, list(files))
-    lk = take_lock(host)
+    lk = take_lock(name)
     serve = Session(files, dst=dst)
     try:
-        url = serve.open(quick=bool(entry(host, site).get("quick_tunnel")))
-        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB from {host}:{src}")
+        url = serve.open(quick=bool(entry(name).get("quick_tunnel")))
+        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB from {name}:{src}")
         t0, bad = time.time(), list(files)
         for k in range(ROUNDS + 1):
             if k:
@@ -872,7 +875,7 @@ def pull(host, src, dst, items, site=None):
                 serve.done.pop(r, None)
             plan = dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR, round=k, files=[[r, files[r][0]] for r in bad])
             try:
-                run_remote(host, "_send", plan, serve, sum(files[r][0] for r in bad), site)
+                run_remote(name, "_send", plan, serve, sum(files[r][0] for r in bad))
                 stop = False
             except RuntimeError as e:
                 if not k:
@@ -1076,13 +1079,13 @@ def wrap(args):
     me = M.whoami()
     if me is None or not M.machine(me).get("transfer"):  # no file server on this machine: run rsync as is
         plain(args)
-    hosts = {m["ssh"]: m for m in M.MACHINES.values() if m.get("ssh")}
     rs, rd = (re.match(r"^([^/:]+):(.*)$", x) for x in (src, dst))
     if bool(rs) == bool(rd):
         plain(args)
     host = (rs or rd).group(1)
+    name = host if host in M.MACHINES else next((n for n, m in M.MACHINES.items() if m.get("ssh") in (host, host.split("@", 1)[-1])), None)
     way = "pull" if rs else "push"
-    if host not in hosts or way not in (hosts[host].get("tunnel") or ()):
+    if name is None or local(name) or way not in (entry(name).get("tunnel") or ()):
         plain(args)
     r = subprocess.run(["rsync"] + opts + ["-n", "--out-format=%i\t%l\t%n", src, dst], capture_output=True, text=True)
     if r.returncode:
@@ -1100,24 +1103,24 @@ def wrap(args):
     dpath = (rd.group(2) if rd else dst).rstrip("/")
     if not dpath or dpath in (".", ".."):
         plain(args)
-    name = f".tunnel_stage_{secrets.token_hex(6)}"
-    stage = os.path.join(os.path.dirname(dpath), name)
+    sname = f".tunnel_stage_{secrets.token_hex(6)}"
+    stage = os.path.join(os.path.dirname(dpath), sname)
     try:
         if way == "pull":
-            pull(host, sroot, stage, items)
+            pull(name, sroot, stage, items)
         else:
-            ssh(host, "mkdir -p " + rq(stage))
-            push(host, sroot, stage, [i[0] for i in items])
+            ssh(name, "mkdir -p " + rq(stage))
+            push(name, sroot, stage, [i[0] for i in items])
     except Exception as e:
         log(f"tunnel transfer failed ({e}), sending everything with rsync over ssh")
     try:
-        rc = subprocess.run(["rsync"] + opts + [f"--link-dest=../{name}", src, dst]).returncode
+        rc = subprocess.run(["rsync"] + opts + [f"--link-dest=../{sname}", src, dst]).returncode
     finally:
         assert STAGE_RE.search(stage)
         if way == "pull":
             shutil.rmtree(stage, ignore_errors=True)
         else:
-            ssh(host, "rm -rf " + rq(stage), check=False)
+            ssh(name, "rm -rf " + rq(stage), check=False)
     return rc
 
 
@@ -1147,11 +1150,11 @@ def main(argv):
         from proto import EXIT
         prog = f"{os.path.basename(sys.argv[0])} {cmd}"
         try:
-            host, site = M.machine(a[0]).get("ssh"), (a[0] if M.MACHINES[a[0]].get("root") else None)
+            m = M.machine(a[0])
         except KeyError:
             print(f"{prog}: no {a[0]} in the machine table", file=sys.stderr)
             return EXIT["gone"]
-        if not host and not site:
+        if not m.get("ssh") and not m.get("root"):
             print(f"{prog}: {a[0]} has no ssh, cannot transfer", file=sys.stderr)
             return 2
         try:
@@ -1160,8 +1163,8 @@ def main(argv):
             print(f"{prog}: cannot read list {a[3]}: {e.strerror}", file=sys.stderr)
             return 2
         if cmd == "push":
-            return 1 if push(host, a[1], a[2], lines, site=site) else 0
-        return 1 if pull(host, a[1], a[2], [ln.split("\t") for ln in lines], site=site) else 0
+            return 1 if push(a[0], a[1], a[2], lines) else 0
+        return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
     print(__doc__, file=sys.stderr)
     return 2
 

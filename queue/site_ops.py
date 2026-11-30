@@ -684,15 +684,13 @@ def task_call(f, *a, **kw):
 
 
 def reach(name):
-    """From this machine to executor name: → (ssh name, None for local; its root). Machines with ssh=None all live on the hub
-    machine and see each other as local."""
+    """From this machine to executor name: → its root. Machines with ssh=None all live on the hub machine and see each other
+    as local (tunnel.local)."""
     M = mods()[0]
     m, me = M.machine(name), M.whoami()
-    if name == me or m["ssh"] is None:
-        if name != me and (me is None or M.machine(me)["ssh"] is not None):
-            raise Bad(f"{name} is on the hub machine (ssh is None); {me} cannot reach it")
-        return None, m["root"].rstrip("/")
-    return m["ssh"], m["root"].rstrip("/")
+    if name != me and m["ssh"] is None and (me is None or M.machine(me)["ssh"] is not None):
+        raise Bad(f"{name} is on the hub machine (ssh is None); {me} cannot reach it")
+    return m["root"].rstrip("/")
 
 
 def hashes(R, paths):
@@ -737,7 +735,7 @@ def op_push(A):
     view) compare size and mtime instead of reading hundreds of GB again within their timeout."""
     T = mods()[3]
     R = root()
-    host, troot = reach(A["to"])
+    troot = reach(A["to"])
     rels = {h: os.path.relpath(proto.blob(h), proto.ROOT["blobs"]) for h in A["files"]}
     os.makedirs(sub(R, "tmp"), exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="push_", dir=sub(R, "tmp"))
@@ -746,7 +744,7 @@ def op_push(A):
             q = os.path.join(tmp, rels[h])
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
-        bad = T.push(host, tmp, f"{troot}/{proto.ROOT['blobs']}", sorted(rels.values()), site=A["to"],
+        bad = T.push(A["to"], tmp, f"{troot}/{proto.ROOT['blobs']}", sorted(rels.values()),
                      sums={rels[h]: h for h in A["files"]}, stat=(proto.BLOB_STAT, proto.BLOB_STAMP))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -816,7 +814,7 @@ def op_pull(A):
     off = [i[0] for i in A["items"] if not S.owns(o, rel_ok(i[0]))]
     if off:
         raise Bad(f"files listed for {sp['key']} are not its results: {off[:3]}")
-    host, troot = reach(A["frm"])
+    troot = reach(A["frm"])
     inbox = os.path.join(D, proto.RELAY_INBOX, proto.safe(sp["key"]))
     out = inbox + ".real"
     shutil.rmtree(out, ignore_errors=True)
@@ -831,7 +829,7 @@ def op_pull(A):
             else:
                 os.remove(p)
     todo = [(r, v[0]) for r, v in want.items()]
-    bad = T.pull(host, f"{troot}/{proto.ROOT['data']}", inbox, todo, site=A["frm"]) if todo else []
+    bad = T.pull(A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, todo) if todo else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
     os.makedirs(inbox, exist_ok=True)

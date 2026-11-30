@@ -266,10 +266,9 @@ ok("status: done written just before exiting, after the done check but before th
 
 sys.path.insert(0, HERE)
 import tunnel  # noqa: E402
-ok("machine lookup by name (site-slurm and site-slurm2 share a hostname): with site, that machine; without, find by ssh name; not in the machine table → {}",
-   tunnel.entry("fake-slurm-login", site="site-slurm2") == tunnel.machines().machine("site-slurm2")
-   and tunnel.entry("fake-pueue-host") == tunnel.machines().machine("site-pueue")
-   and tunnel.entry("no-such-host") == {})
+ok("machines are named by machine name (not ssh name): not in the machine table → {}; local is this machine or one without ssh",
+   tunnel.entry("site-slurm2") == tunnel.machines().machine("site-slurm2") and tunnel.entry("fake-pueue-host") == {}
+   and tunnel.local("hub") and not tunnel.local("site-pueue"))
 
 # transfer log protocol: the remote side prints "at <host>: download|upload", "complete" and "failed <path>: ..."; the hub reads them back
 wdp = os.path.join(T, "proto_wd")
@@ -456,13 +455,13 @@ ok("a non-https address for the file server: the transfer refuses before making 
 lsrc, ldst = os.path.join(T, "lsrc"), os.path.join(T, "lhome_dst")
 make(lsrc, FILES)
 os.chmod(os.path.join(lsrc, "a/b/y.bin"), 0o600)
-bad = tunnel.push(None, lsrc, ldst, list(FILES))
+bad = tunnel.push("hub", lsrc, ldst, list(FILES))
 ok("local push: all match, mode kept, hard-linked on the same disk, no .tunnelpart", not bad and same(lsrc, ldst, FILES)
    and os.stat(os.path.join(ldst, "a/b/y.bin")).st_mode & 0o777 == 0o600
    and os.stat(os.path.join(ldst, "a/x.bin")).st_ino == os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
 lpull = os.path.join(T, "lpull")
-bad = tunnel.pull(None, lsrc, lpull, [(r, n) for r, n in FILES.items()])
+bad = tunnel.pull("hub", lsrc, lpull, [(r, n) for r, n in FILES.items()])
 ok("local pull: all match (copied, not hard-linked)", not bad and same(lsrc, lpull, FILES)
    and os.stat(os.path.join(lpull, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)
 
@@ -479,12 +478,12 @@ shutil.rmtree(lpull)
 os.makedirs(os.path.join(lpull, "a"))
 open(os.path.join(lpull, "a/x.bin.tunnelpart"), "wb").write(b"old")  # partial left by a previous kill
 tunnel.shutil.copy2 = half_copy
-bad = tunnel.pull(None, lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
+bad = tunnel.pull("hub", lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
 tunnel.shutil.copy2 = real_copy
 ok("local copy interrupted halfway: reported not copied (caller does not count it done), no partial at the target, .tunnelpart removed", sorted(bad) == ["a/x.bin", "top.pth"]
    and not os.path.exists(os.path.join(lpull, "a/x.bin")) and not os.path.exists(os.path.join(lpull, "top.pth"))
    and not any(p.endswith(".tunnelpart") for p in tree(lpull)))
-bad = tunnel.pull(None, lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
+bad = tunnel.pull("hub", lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
 ok("local copy after a half-copy: completed", not bad and same(lsrc, lpull, ["a/x.bin", "top.pth"]))
 
 events, real_fsync, real_replace = [], tunnel.os.fsync, tunnel.os.replace
@@ -492,7 +491,7 @@ tunnel.os.fsync = lambda fd: (events.append(("sync", os.readlink(f"/proc/self/fd
 tunnel.os.replace = lambda a, b: (events.append(("move", os.path.realpath(a))), real_replace(a, b))[1]
 try:
     shutil.rmtree(lpull)
-    bad = tunnel.pull(None, lsrc, lpull, [(r, n) for r, n in FILES.items()])
+    bad = tunnel.pull("hub", lsrc, lpull, [(r, n) for r, n in FILES.items()])
 finally:
     tunnel.os.fsync, tunnel.os.replace = real_fsync, real_replace
 moves = [a for k, a in events if k == "move" and a.endswith(".tunnelpart")]
@@ -553,7 +552,7 @@ ok("push with sums: a file that does not match its MD5 after every round is dele
    and recorded(sdst, [r for r in FILES if r != "top.pth"]))
 
 lb = os.path.join(T, "lblobs")
-bad = tunnel.push(None, src, lb, list(FILES), sums=SUMS, stat=STAT)
+bad = tunnel.push("hub", src, lb, list(FILES), sums=SUMS, stat=STAT)
 ok("local push with sums: hard-linked, checked and recorded", not bad and same(src, lb, FILES) and recorded(lb, FILES)
    and os.stat(os.path.join(lb, "a/x.bin")).st_ino == os.stat(os.path.join(src, "a/x.bin")).st_ino)
 shutil.rmtree(lb)
@@ -561,11 +560,11 @@ real_link = tunnel.os.link
 tunnel.os.link = lambda a, b: (_ for _ in ()).throw(OSError("test: another disk"))
 tunnel.shutil.copy2 = half_copy
 try:
-    bad = tunnel.push(None, src, lb, list(FILES), sums=SUMS, stat=STAT)
+    bad = tunnel.push("hub", src, lb, list(FILES), sums=SUMS, stat=STAT)
     ok("local push with sums, copy interrupted halfway: not placed, no record, no partial", sorted(bad) == sorted(FILES)
        and not [p for p in tree(lb) if not p.endswith("/")])
     tunnel.shutil.copy2 = real_copy
-    bad = tunnel.push(None, src, lb, list(FILES), sums=dict(SUMS, **{"top.pth": "0" * 64}), stat=STAT)
+    bad = tunnel.push("hub", src, lb, list(FILES), sums=dict(SUMS, **{"top.pth": "0" * 64}), stat=STAT)
     ok("local push with sums, copied: a file that is not its sha256 is not placed and has no record; the rest are recorded",
        bad == ["top.pth"] and not os.path.lexists(os.path.join(lb, "top.pth")) and not os.path.lexists(os.path.join(lb, "top.pth.st"))
        and recorded(lb, [r for r in FILES if r != "top.pth"]))
