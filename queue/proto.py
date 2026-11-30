@@ -169,7 +169,7 @@ CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before 
 # from the failure; any other class needs you at once (relay.plan)
 RETRY_CLASSES = ("killed", "oom")
 RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)  # a failure of a class in RETRY_CLASSES is run again on its executor after each wait
-WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a pueue worker whose task failed is started again after each wait (refill.pueue_plan)
+WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (refill.resident_plan)
 XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
 DRAIN_FAILS = 3              # this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last
@@ -214,7 +214,6 @@ HUB_LATE = 3 * HUB_STEP      # taskq hub run --check (the container's health che
 JOB_KEEP = 24 * 3600         # an ended job is pruned this long after it ended, unless it is the newest of its name and failed
 EVENTS_BACK = 24 * 3600      # taskq events without --since, -n or --key reaches back this far
 STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is tried again after this long
-HUB_WATCH = 5                # hub run reads the hub's own pueue (IO jobs ending) this often
 DEBOUNCE = 3                 # hub run starts a pass this long after the first change it has not handled (a burst of commands makes one pass)
 PASS_GAP = 20                # hub run starts a pass at least this long after the last one ended
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
@@ -229,11 +228,10 @@ HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bun
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
                              # back later it is a new problem (pushed again)
-PUEUE_LIVE = ("Running", "Queued", "Stashed", "Paused", "Locked")  # pueue task statuses that are not finished
 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
-TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "HUB_WATCH", "WATCH_EVERY", "WATCH_SCHED_EVERY",
+TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "WATCH_EVERY", "WATCH_SCHED_EVERY",
            "WATCH_STALL", "FLOOD_MAX", "FLOOD_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN", "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY",
            "GIT_ALERT", "ETA_EVERY", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS", "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP",
            "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "DEVICE_SKEW",
@@ -395,7 +393,7 @@ STATUS_DOC = (
         retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)")),
     ("taskq status --all --json: every task with its copies (overview.py)", dict(
         version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
-        sources="where state was read and when", machines="each machine: reachable, GPUs, pueue", tasks="one entry per task, fields below",
+        sources="where state was read and when", machines="each machine: reachable, GPUs, jobs", tasks="one entry per task, fields below",
         health="the last pass's problems (taskq problems --json fields)", code="code version")),
     ("each task (--all)", dict(
         key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="always null",
@@ -417,7 +415,7 @@ LOG_HEAD_CODE = r"code (\S+?),"  # how the code commit appears in the first part
 # experiments.py list --json / tasks --json: one JSON line, callable objects by name, other objects as {"type": class name, attributes…}
 EXP_LIST_TOP = ("version", "experiments", "final")      # experiments: loaded experiment table entries (schema.EXP_FIELDS, meta flattened, fields, rq); final: FINAL steps
 EXP_TASKS_TOP = ("version", "tasks")
-EXP_TASK_FIELDS = ("key", "exp", "recipe", "params", "each", "short", "label", "names", "spec")  # label: task name in the hub pueue label
+EXP_TASK_FIELDS = ("key", "exp", "recipe", "params", "each", "short", "label", "names", "spec")  # label: task name in hub job labels
 # cli_json.py (taskq exp steps): each task's steps in flow/compile.py instances (task), experiment level (group), FINAL (final), command filled from names
 EXP_STEPS_TOP = ("version", "data", "steps", "errors")  # errors: problems pushing the experiment table to instances (flow.errors)
 # id: instance id; out: outputs (the first is the main dir); inputs: declared inputs (expanded); done: with --done, whether done files are present under the first output;
@@ -426,9 +424,9 @@ EXP_STEP_FIELDS = ("level", "exp", "key", "id", "name", "cmd", "names", "out", "
 
 # cli_json.py (taskq machines show): values the core computes from the machine table
 MSHOW_TOP = ("version", "hub", "machines", "specs")
-MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "kinds", "workers", "worker_cmds", "groups", "root",
+MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "kinds", "workers", "worker_cmds", "root",
                  "root_q", "ready_envs", "activate", "task_sh")
-# workers: mtab.workers list; worker_cmds: {worker id: pueue add command to start it} (pueue executors); groups: {group: [slots, GPUs, env]};
+# workers: mtab.workers list; worker_cmds: {worker id: command that starts it} (resident executors);
 # paused: current pause reason in PAUSE or null; ready_envs: envs usable without a built marker; task_sh: statements spec shell adds on this machine
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
@@ -438,7 +436,7 @@ RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
 OVERVIEW_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "health", "code")
-OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "pueue")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]
+OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers)
 OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "owner", "out", "checkpoint", "queue", "copy", "total", "progress",
                  "eta", "parts", "commits", "word", "where", "since")  # word, where, since (start on the executor, seconds; null unless running): taskstate.py (as taskq status shows it)
 OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "host")  # rank: position among unfinished tasks in the hub queue (1-based)
@@ -468,7 +466,7 @@ TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have
 # id = kind:<args>…, args joined with ":" in the order below; a problem with the same id is pushed once
 ALERTS = dict(
     down=("machine",), unread=("machine",), readerr=("machine",), collect=("machine",), code=("machine",), taskq=("machine",),
-    tqoff=("machine",), tqblocked=("key",), tqroom=("key",), pueued=("machine",), pueue=("machine", "id", "end"),
+    tqoff=("machine",), tqblocked=("key",), tqroom=("key",),
     disk=("machine",), gpulog=("machine",), boot=("machine", "time"),
     site=("machine", "sub", "key"), topup=("machine", "qos", "kind"), advance=("step", "who"),
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
@@ -476,7 +474,7 @@ ALERTS = dict(
     relaytask=("key",),
     health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail; flood: a
     # machine's changes wake the hub too often; watch: a machine's watch stopped reporting)
-    revive=("sub",),  # automatic pueued recovery (AUTO["revive"]) failed
+    revive=("sub",),  # restarting agents that stopped calling (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
     agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
@@ -500,7 +498,6 @@ ALERT_RULES = dict(
     relayadd=dict(cause="relayadd:{machine}:{op}"),
     site=dict(cause="site:{machine}:{sub}"),
     advance=dict(cause="advance:{step}"),
-    pueue=dict(cause="pueue:{machine}:{step}"),
 )
 
 
@@ -564,7 +561,7 @@ ENV = dict(
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
     TASKQ_REAL_SSH=("test", "the ssh xssh runs for machines without an agent (default ssh; tests point it at a fake)"),
     TASKQ_DATA=("run", "this process's data dir (run_task.sh, worker_start.sh set it from cfg.data_dir for the task's command); when unset cfg.data_dir derives it from TASKQ_ROOT or the store's data"),
-    TASKQ_ROOT=("run", "process on an executor: this machine's root (set by pueue worker commands, worker.sbatch, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
+    TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, worker.sbatch, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
     TASKQ_CONFIG=("run", "config dir (machines.py); when unset the project's .taskq.toml config, or <project>/config without .taskq.toml (cfg.py)"),
@@ -585,7 +582,7 @@ ENV = dict(
     TASKQ_ENVS=("run", "envs a worker may claim (comma separated); when unset machines.py's envs"),
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq boot), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
-    TASKQ_MACHINE=("run", "which machine in the machine table this is (set by pueue worker commands, worker.sbatch, relay_remote.prefix, the boot step and revive); when unset the unique hostname match"),
+    TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, worker.sbatch, relay_remote.prefix and clock entries); when unset the unique hostname match"),
     TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
@@ -614,7 +611,7 @@ ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in what it cha
 ENV["TASKQ_RUN"] = ("run", "the run (RUN_ID) a command runs in on the hub for a signed-in machine (sync/runs.py sets it): recorded in its EV_OP events; a command in a run never goes to a hub itself")
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for READ_ONLY commands and by taskq plan): a hub database older than this code is migrated in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
-# sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/pueue.py worker commands strip them
+# sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/resident.py worker commands strip them
 HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
@@ -630,14 +627,14 @@ for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB", "CHUNK_MIB", "MIN_FREE_MIB", "
 # the task's command from run_task.sh. Python reads and sets them as RUN_VARS[role]; bash scripts write the names; queue/README.md
 # lists them; test_protocol.py checks every WORKER_* / TASK_* / RUN_TASK_* name in the core is here or in SHELL_VARS
 RUN_ENV = dict(
-    worker=("WORKER_ID", "run", "the worker's name: its machine table id <machine>-<worker> (its pueue worker command sets it, "
+    worker=("WORKER_ID", "run", "the worker's name: its machine table id <machine>-<worker> (its resident worker command sets it, "
                                 "sites/mtab.worker_env); a Slurm worker takes its job id instead"),
-    device=("WORKER_DEVICE", "run", "gpu or cpu: which tasks the worker claims (pueue worker command; cpu_worker.sbatch sets cpu); unset = gpu"),
+    device=("WORKER_DEVICE", "run", "gpu or cpu: which tasks the worker claims (resident worker command; cpu_worker.sbatch sets cpu); unset = gpu"),
     gpu_idle=("TASK_GPU_IDLE", "run", "minutes no one else may have used the worker's GPU in the GPU usage records before a task starts: "
-                                      "the machine table worker's idle (pueue worker command); the gpu_idle plugin checks it before "
+                                      "the machine table worker's idle (resident worker command); the gpu_idle plugin checks it before "
                                       "claiming, run_task.sh started by hand waits for it"),
     wait_gpu=("TASK_WAIT_GPU", "run", "most minutes run_task.sh waits for a busy GPU: spec.py shell sets it from the task's res.wait_gpu "
-                                      "(empty = wait forever); the pueue worker command sets the machine table worker's wait"),
+                                      "(empty = wait forever); the resident worker command sets the machine table worker's wait"),
     key=("TASK_KEY", "run", "the task's name: the worker sets it for run_task.sh (spec.py shell sets it there too)"),
     jobtag=("TASK_JOBTAG", "run", "the job name in the task's part log name and first line: the worker's name, plus -<start time> for a "
                                   "resident worker (the worker sets it); set = started by a worker: one try, and the training stops once "
@@ -666,7 +663,7 @@ ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
     "envs": "build and switch executors' spec envs from lock files (sites/envs.py)",
-    "revive": "a pass restores pueued and agents when they are gone",
+    "revive": "a pass restarts agents that stopped calling",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
 # switch holds until it is cleared or expires; executors get theirs in ROOT["overrides"].
@@ -681,10 +678,8 @@ SWITCHES = dict(
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
-PUEUE_SEEN = "pueue_seen.json"  # in the hub's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
 
-ENV_BUILD = "env_build"    # step name of a task that builds an env for an executor (task record, pueue label env_build:<machine>:<env>): queued in the hub core group (IO_GROUP), env built on that executor
-RELAY_OWNED = ("relay_stage", "relay_fetch", "relay_archive", ENV_BUILD)  # IO_GROUP steps relay.py watches and reports itself (relaystage, relayfetch, site:<machine>:env): the pass does not report their pueue failures again
+ENV_BUILD = "env_build"    # step name of a task that builds an env for an executor (a hub job named env_build:<machine>:<env>; relay.py reports its failure), env built on that executor
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py and monitor/plain.py compare; they reach status --json) ----------------
 ENV_STATE = dict(
@@ -706,7 +701,7 @@ ENV_BUILDING_FMT = "%s %d"            # .building: hash, start time (epoch secon
 ENV_FAILED_FMT = "%s %d rc %d"        # .failed after a build failed: hash, time, exit code
 ENV_NOSPACE = "nospace"               # third word of .failed when the build was skipped for lack of space
 ENV_NOSPACE_FMT = "%s %d " + ENV_NOSPACE + " %d %d"  # hash, time, bytes needed, bytes free
-ENV_BUILD_MIN = 60                    # time limit of one build over there (minutes): Slurm job limit, pueue timeout
+ENV_BUILD_MIN = 60                    # time limit of one build over there (minutes): Slurm job limit, else a timeout
 ENV_BUILD_TIMEOUT = 4 * 3600          # how long the hub waits for one build at most (seconds)
 ENV_STALE = ENV_BUILD_TIMEOUT         # .building untouched this long counts as stopped
 ENV_RETRY = 6 * 3600                  # a build skipped for lack of space is retried after this long
@@ -786,7 +781,7 @@ WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubs
 WATCH = "watch"  # in the state dir: watch.json, what each executor's watch runs (relay.put_watches, every pass; taskq hub run reads it)
 EVENT_FIELDS = ("id", "time", "t", "source", "kind", "level", "key", "site", "msg", "data")  # taskq events --json, one per line
 EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copied its failure record; data: why, cls)
-EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted pueue worker; site: the executor)
+EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_DEVICE = "device"  # event kind: a device key was made, replaced or revoked (taskq device; key: the device)
@@ -802,7 +797,7 @@ OP_DATA = ("by", "cmd", "args", "rc", "run")
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
 INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone)
-RETRY_WORKER = "worker:"  # key prefix of a pueue worker's retry events (then its id)
+RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
 PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM, each notice's in NOTICE_FIELDS (due ones; --all: every one)
@@ -924,7 +919,7 @@ def _cmd(scope, tree="commit", raises=None, follow=(), stdin=None):
 
 
 API_COMMANDS = {
-    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status", "switches",
+    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches",
                                  "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
@@ -943,8 +938,8 @@ API_COMMANDS = {
 }
 # commands (or whole groups) that run where they are typed, never on the hub; API_BARE: commands of API_COMMANDS that do when
 # given no arguments
-API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "pueue-add", "path", "machines", "self update",
-            "self version", "self test", "dag", "login", "logout", "boot", "env lock", "hub run", "internal digest")
+API_HERE = ("exp", "tunnel", "worker", "spec", "check", "pad room", "path", "machines", "self update",
+            "self version", "self test", "dag", "login", "logout", "env lock", "hub run", "internal digest")
 API_BARE = ("site setup",)
 
 
