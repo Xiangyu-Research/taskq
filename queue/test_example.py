@@ -37,7 +37,7 @@ try:
     ok("exp tasks: two experiments expand to 5 tasks", r.returncode == 0 and len(r.stdout.split("\n")) - 1 == 5)
     r = tq("add", "--exp", "small")
     ok("add --exp small: 2 added", r.returncode == 0 and r.stdout.count("added:") == 2)
-    ok("the queue lives in the example's own state dir", os.path.isfile(os.path.join(HOME, ".local", "state", "taskq-example", "taskq", "tasks.jsonl")))
+    ok("the queue lives in the example's own state dir", os.path.isfile(os.path.join(HOME, ".local", "state", "taskq-example", "taskq.db")))
     r = tq("status", "--queue")
     ok("status --queue: 2 tasks", r.returncode == 0 and "2 tasks" in r.stdout and "count/small/1" in r.stdout)
     r = tq("status")

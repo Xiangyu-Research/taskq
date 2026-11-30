@@ -22,7 +22,7 @@ mkdir -p ~/taskq-example/data                     # the store's data dir (hub's 
 taskq --project example check                     # check config, plugins, experiment table, every task and step, executor bundles
 taskq --project example exp list                  # experiments
 taskq --project example exp tasks                 # expanded tasks
-taskq --project example add --exp small           # add to the hub queue (~/.local/state/taskq-example/taskq)
+taskq --project example add --exp small           # add to the hub queue (~/.local/state/taskq-example/taskq.db)
 taskq --project example status                    # hub queue
 taskq --project example show count/small/0        # how one task would run
 taskq --project example site bundle hub           # push a bundle to the hub's root (~/taskq-example/root): store ops run from it
