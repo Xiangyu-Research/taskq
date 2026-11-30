@@ -1,7 +1,6 @@
 """Executor types: how a machine with `scheduler` set in the table runs workers. TYPES maps each scheduler value to the module
-that implements it: built in are pueue (sites/pueue.py, resident workers) and slurm (sites/slurm.py, worker jobs); a project adds
-types through a plugin executors.py exporting EXECUTORS = {type: module or namespace} (cfg.KINDS; a built-in name is an error).
-The core reaches a type only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
+that implements it: pueue (sites/pueue.py, resident workers) and slurm (sites/slurm.py, worker jobs). The core reaches a type
+only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
 
 Every type provides the names in INTERFACE (run: fn(command) -> (exit code, output), run on that machine; m: its table entry):
   RESIDENT                     True when its workers are resident, one per workers entry of the table (slots, hours windows);
@@ -35,15 +34,11 @@ import cfg  # noqa: E402
 BUILTIN = {"pueue": "pueue", "slurm": "slurm"}  # type -> module in sites/, imported when first used
 INTERFACE = ("RESIDENT", "check", "workers", "groups", "status_args", "read_status", "parse_status", "plan", "describe", "start",
              "bundles", "env_launch", "worker_cmd")
-TYPES = {}
+TYPES = dict(BUILTIN)
 
 
 def types():
-    """{type: module (or a built-in's module name until it is used)}: built-ins, then plugins' EXECUTORS; loaded once."""
-    if not TYPES:
-        ns = {"EXECUTORS": dict(BUILTIN)}
-        cfg.extend(ns, "executors")
-        TYPES.update({**BUILTIN, **ns["EXECUTORS"]})
+    """{type: module (or its module name until it is used)}."""
     return TYPES
 
 
@@ -61,11 +56,6 @@ def of(name):
     if t is not None and t not in types():
         raise LookupError(f"{name}: scheduler {t!r} is not an executor type ({', '.join(types())})")
     return get(t)
-
-
-def missing(mod):
-    """Names of INTERFACE that mod lacks."""
-    return [k for k in INTERFACE if not hasattr(mod, k)]
 
 
 def resident():

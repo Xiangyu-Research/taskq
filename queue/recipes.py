@@ -11,12 +11,12 @@ RECIPE_FIELDS (a recipe that omits a field takes the default); resolving is in q
              e.g. ["vars", "inputs"]; an experiment table's fields and a smoke definition's vars count as params too. cmd and
              inputs_cmd (schema.OPEN_ONLY) cannot be listed: a recipe whose tasks bring their own command is open.
 
-Domain-specific recipes live in each TASKQ_PLUGINS dir's recipes.py (exporting RECIPES and HOOKS; see the top of cfg.py) and are
-merged on load.
-
-Hooks (HOOKS, supplied by a plugin):
-  model_of   result dir (wherever it sits) -> the model param of the task that trained it (experiments.py env-of and name-of look
-             up the experiment table by it)
+Domain-specific recipes live in each TASKQ_PLUGINS dir's recipes.py (exporting RECIPES, VERIFY and PICK; see the top of cfg.py)
+and are merged on load. A recipe's (or step's) verify and pick name functions there:
+  VERIFY     name -> function(spec, src, root): checks results fetched from an executor (under src) against the store (root);
+             raises taskq_api.RelayError when they do not match
+  PICK       name -> function(spec, root) -> [paths relative to the data dir]: the files of the task's input dirs to send; each dir
+             stays one view; inputs no picked file falls under are sent whole
 """
 
 from taskq_api import REQUIRED  # noqa: E402
@@ -32,6 +32,7 @@ RECIPES = {
 
 import cfg  # noqa: E402
 
-HOOKS = {}
+VERIFY = {}
+PICK = {}
 
 cfg.extend(globals(), "recipes")

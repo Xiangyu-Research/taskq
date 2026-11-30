@@ -269,7 +269,7 @@ def test_in_bundle(T, bid, path):
     assert r.returncode == 0 and key in r.stdout, r
     st = status()
     assert st["version"] == proto.VERSION and [t["key"] for t in st["tasks"]] == [key] and st["tasks"][0]["state"] == "free", st
-    assert st["tasks"][0]["spec"]["relay"] == "toy" and st["tasks"][0]["exp"] is None
+    assert st["tasks"][0]["spec"]["verify"] == "toy" and st["tasks"][0]["exp"] is None
     r = run(tq + ["next", "--worker", "123", "--envs", "base", "--device", "gpu"], env)
     assert r.returncode == 0, r
     lines = r.stdout.strip().split("\n")

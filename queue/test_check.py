@@ -34,7 +34,7 @@ def run(*a, env=None):
 
 import check as C  # noqa: E402
 import relay_bundle as B  # noqa: E402
-PLUG = os.path.relpath(os.path.join(HERE, "testdata", "plugins", "relay_plugins.py"), B.REPO)
+PLUG = os.path.relpath(os.path.join(HERE, "testdata", "plugins", "recipes.py"), B.REPO)
 _files = B.contents(None)
 ok("bundle: plugin modules left out of the bundle (bundle_skip) are reported; the full bundle misses none",
    C.missing_plugins(_files) == [] and C.missing_plugins({k: v for k, v in _files.items() if k != PLUG}) == [PLUG])
@@ -237,6 +237,15 @@ with open(os.path.join(imp, "bad_import.py"), "w", encoding="utf-8") as f:
     f.write("import taskq_api\nimport refill\n")
 rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": os.environ["TASKQ_PLUGINS"] + os.pathsep + imp})
 ok("a plugin imports a core module directly: reported (import taskq_api only)", "bad_import.py imports core ['refill'] directly" in err)
+fn = os.path.join(fixture.tmpdir(), "plugins")
+os.makedirs(fn)
+with open(os.path.join(fn, "recipes.py"), "w", encoding="utf-8") as f:
+    f.write('RECIPES = {"odd": dict(params={}, key="odd", env="base", cmd="true", out="o/x", done="D", verify="nope", pick="toy")}\n'
+            'VERIFY = {"half": 1}\n')
+rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": os.environ["TASKQ_PLUGINS"] + os.pathsep + fn})
+ok("recipes plugin: a VERIFY entry that is not a function and a recipe verify naming no VERIFY function are reported; a known pick is fine",
+   rc == 1 and "VERIFY['half'] is not a function" in err and "recipe odd: verify nope is not in recipes.py VERIFY" in err
+   and "pick toy" not in err)
 
 # store operations really run: the store root's (~/demo_root) code/current is a hand-made bundle (fixture.store_bundle), conda's python3 is the one running the test
 STORE_ROOT = os.path.join(os.environ["HOME"], "demo_root")

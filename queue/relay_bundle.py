@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Code bundles for executors: one bundle for all executors, named by content hash.
-It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml and config dir, and the code
-under the project's OUTPUTS["bundle"] (minus bundle_skip). Nothing is generated or rewritten: TASKQ_MACHINE and TASKQ_ROOT
+It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml, config dir and plugin dirs,
+and the code under the project's OUTPUTS["bundle"] (minus bundle_skip). Nothing is generated or rewritten: TASKQ_MACHINE and TASKQ_ROOT
 tell it which machine and root to use (cfg.py). A bundle is checked by compiling, bash -n and a secret scan; building is
 content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_KEEP (prune).
 
@@ -49,13 +49,23 @@ def conf_path(name):
 
 
 def _tops(outputs):
-    """Dirs or files in the project repo that go into the bundle: policy.py's OUTPUTS["bundle"], plus the config dir when it is
-    not already inside it."""
+    """Dirs or files in the project repo that go into the bundle: policy.py's OUTPUTS["bundle"], plus the config dir and the plugin
+    dirs inside the repo when they are not already inside one of those."""
     tops = list(outputs.get("bundle", ()) or ())
-    c = conf_rel() or "."
-    if config_in_repo() and not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
-        tops.append(c)
+    for c in ([conf_rel() or "."] if config_in_repo() else []) + plugin_tops():
+        if not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
+            tops.append(c)
     return tuple(tops)
+
+
+def plugin_tops():
+    """Plugin dirs inside the project repo, relative to it."""
+    out = []
+    for d in cfg.plugin_dirs():
+        rel = os.path.relpath(os.path.realpath(d), os.path.realpath(REPO))
+        if rel != ".." and not rel.startswith("../"):
+            out.append(rel)
+    return out
 
 
 def config_in_repo():
@@ -99,7 +109,7 @@ RUNTIME = (
     "sites/executors.py", "sites/pueue.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect, smoke, archive)
-    "sites/names.py", "queue/relay_plugins.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
+    "sites/names.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
     "queue/archive_task.sh",
     # run over there by self migrate (migrate.py root, from the new bundle before it is switched)
     "queue/migrate.py")

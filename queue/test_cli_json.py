@@ -128,7 +128,7 @@ try:
     ens = next(s for s in st if s["exp"] == e0["id"] and s["name"] == "ens")
     oof_e = next(e for e in exps if any(x["name"] == "oof" for x in e["group_after"]))
     oof = next(s for s in st if s["exp"] == oof_e["id"] and s["name"] == "oof")
-    ok("exp steps: experiment-level commands use <param>_list_q, and {frag} in inputs expands over each value",
+    ok("exp steps: experiment-level commands use {<param>_list:q}, and {frag} in inputs expands over each value",
        shlex.quote(" ".join(e0["each"]["frag"])) in ens["cmd"] and ens["key"] is None
        and all(any(x.endswith(f"/frag_{f}/check") for x in oof["inputs"]) for f in oof_e["each"]["frag"]))
     fin = [s for s in st if s["level"] == "final"]
@@ -208,8 +208,8 @@ try:
     spj = json.dumps(sp)
     ex = js("spec", "export", "--spec", "-", "--root", ROOT, "--json", stdin=spj)
     want = N.export(sp, ROOT)
-    ok("spec export: one line, top-level fields = proto.RELAY_EXPORT_TOP, matches the plugin export, logs = part log prefix",
-       tuple(ex) == proto.RELAY_EXPORT_TOP and ex["version"] == proto.VERSION and ex["plugin"] == "toy"
+    ok("spec export: one line, top-level fields = proto.RELAY_EXPORT_TOP, matches names.export, logs = part log prefix",
+       tuple(ex) == proto.RELAY_EXPORT_TOP and ex["version"] == proto.VERSION
        and ex["files"] == [list(f) for f in want["files"]] and ex["views"] == want["views"] and ex["outs"] == want["outs"]
        and ex["cleanup"] == want["cleanup"] and ex["params"] == want["params"] and ex["logs"] == S.outputs(sp)["logs"])
     ok("spec export --spec takes JSON directly", js("spec", "export", "--spec", spj, "--root", ROOT) == ex)

@@ -105,8 +105,8 @@ g = S.resolve("command", dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16
 ok("spec: inputs (string becomes a list), res converted to numbers, resume becomes a list, owner", g["inputs"] == ["guest/in"]
    and g["res"] == {"gpus": 1, "mem": "16G"} and g["resume"] == ["ckpt_*.pt"] and g["owner"] == "bob")
 g0 = S.resolve("command", G)
-ok("spec: command defaults to inputs in inputs (relay=path), needs a GPU, empty res, no checkpoint, no archive, any machine",
-   g0["relay"] == "path" and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
+ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
+   g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
    and g0["machines"] is None and g0["inputs"] == [])
 ok("res.gpus > 1 -> error (a worker gives one GPU)", raises(lambda: S.resolve("command", dict(G, res={"gpus": 2}))))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
@@ -145,7 +145,8 @@ ok("params named data or repo (expanded at run time) -> error", raises(lambda: S
    and raises(lambda: S.resolve("command", dict(G, repo="r"))))
 ok("spec: unknown progress -> error", raises(lambda: S.resolve("command", dict(G, progress="tqdm"))))
 ok("toy: also resume, one GPU, inputs copied locally, progress read by the plugin's reader", s["resume"]
-   and s["res"] == {"gpus": 1, "local_inputs": 1} and s["progress"] == "toy_log" and s["relay"] == "toy")
+   and s["res"] == {"gpus": 1, "local_inputs": 1} and s["progress"] == "toy_log"
+   and s["pick"] == s["verify"] == "toy" and s["trained"] == [": Epoch time:"])
 sl = S.shell_lines(s, "/d").splitlines()
 ok("shell: TASK_INPUTS holds absolute input paths (array), TASK_LOCAL follows res.local_inputs", f"TASK_INPUTS=(/d/prepared/{s['params']['ds'] if 'params' in s else s['inputs'][0].split('/')[-1]})" in sl
    and "TASK_LOCAL=1" in sl and "TASK_LOCAL=0" in S.shell_lines(S.resolve("command", G), "/d").splitlines())
@@ -445,8 +446,9 @@ ok("each: only expands the given values; a param in only not in each -> error",
 ok("each: label = id + _<first letter><value> per param; no each -> id only",
    E.label(_ex, _t[1]) == "gx_s1_f1" and E.label(dict(id="gy"), E.expand(dict(id="gy", exp="GY", recipe="command", params={}))[0]) == "gy")
 _g = E.group_names(_ex)
-ok("each: experiment-wide names have <param>_list, <param>_list_q",
-   _g["frag_list"] == "0 1 2" and _g["frag_list_q"] == "'0 1 2'" and _g["seed_list"] == "1 2" and "frag" not in _g and _g["p"] == "1")
+ok("each: experiment-wide names have <param>_list; {<param>_list:q} quotes it",
+   _g["frag_list"] == "0 1 2" and S.fill("x {frag_list:q}", _g) == "x '0 1 2'" and _g["seed_list"] == "1 2" and "frag" not in _g
+   and _g["p"] == "1")
 E.resolve_task = _rt
 _lab = {E.label(E.experiment(t["exp"]), t) for t in ts.values()}
 ok("experiment table labels = <id>_f<part>",
@@ -525,8 +527,10 @@ _m = _field_err(_Mod([dict(_e, after=[{k: v for k, v in R.INFER.items() if k != 
 ok("field check: missing required done in a step -> error", bool(_m) and "done" in _m)
 _m = _field_err(_Mod([_e], [dict(R.FINAL[0], rerun_if_newr=["x"])]))
 ok("field check: misspelled field in a FINAL step -> error", bool(_m) and "rerun_if_newr" in _m)
-ok("field check: res, device, relay, out_gb, temp, rerun may be written directly in a step",
-   _field_err(_Mod([dict(_e, after=[dict(R.INFER, res={}, device="gpu", relay="path", out_gb=1, temp=["x"], rerun=True)])])) is None)
+ok("field check: res, device, verify, out_gb, temp, rerun may be written directly in a step",
+   _field_err(_Mod([dict(_e, after=[dict(R.INFER, res={}, device="gpu", verify="toy_infer", out_gb=1, temp=["x"], rerun=True)])])) is None)
+ok("field check: a step's verify that is not in recipes.py VERIFY -> error naming it",
+   "verify nope is not in recipes.py VERIFY" in (_field_err(_Mod([dict(_e, after=[dict(R.INFER, verify="nope")])])) or ""))
 
 ok("_x: steps expand into per-part and experiment-level steps (flat list, order from inputs)",
    [s["name"] for s in x["after"]] == ["infer", "eval"]
@@ -545,8 +549,7 @@ ok("_x: unknown step name, oof without splits, P1 without probe all error",
    bad(steps=["infer", "evl"]) and bad(steps=["oof"]) and bad(steps=["p1"]))
 
 # Model-specific readers live in the plugin's readers/: present in the tables after load
-ok("readers: toy_log, toy_debug loaded into PROGRESS, INFO; there is a one-epoch-done marker",
-   "toy_log" in S.PROGRESS and "toy_debug" in S.INFO and S.TRAINED)
+ok("readers: toy_log, toy_debug loaded into PROGRESS, INFO", "toy_log" in S.PROGRESS and "toy_debug" in S.INFO)
 ok("readers: duplicate names -> error", raises(lambda: S.load_readers({"a.py": "PROGRESS={'toy_log': None}"})))
 _dup = fixture.tmpdir()
 os.makedirs(os.path.join(_dup, "readers"))
@@ -580,7 +583,7 @@ os.remove(os.path.join(od, proto.PROGRESS_FILE))
 
 _cache = os.path.join(rr, proto.SEGLOG_CACHE)
 _cl = json.load(open(_cache))["logs"]
-ok("seg_logs: what was read from each part log is kept in SEGLOG_CACHE", _cl.get(os.path.basename(_lg), [0, 0, 0, 0])[2:] == ["job 123_1", True])
+ok("seg_logs: what was read from each part log is kept in SEGLOG_CACHE", _cl.get(os.path.basename(_lg), [0] * 5)[2:4] == ["job 123_1", True])
 _un = os.path.join(os.path.dirname(_lg), S.safe(ns["key"]) + proto.SAFE + "124_" + proto.LOG_PART + "1.log")
 open(_un, "w").write("job 124_1\n")
 _seg = lambda: {x["name"]: (x["first"], x["trained"]) for x in S.seg_logs(rr)}  # noqa: E731
@@ -598,11 +601,13 @@ ok("seg_logs: an untrained log that changed -> reread", _seg()[os.path.basename(
 os.remove(_un)
 ok("seg_logs: a removed log leaves the output and the cache",
    os.path.basename(_un) not in _seg() and os.path.basename(_un) not in json.load(open(_cache))["logs"])
-_c = json.load(open(_cache))
-_c["marks"] = ["something else"]
-_c["logs"][os.path.basename(_lg)][2] = "stale"
-json.dump(_c, open(_cache, "w"))
-ok("seg_logs: cache written with other TRAINED markers -> all reread", _seg()[os.path.basename(_lg)] == ("job 125_1", False))
+open(_lg, "w").write("job 126_1\nstep ok\n")
+ok("seg_logs: a log of no given task counts only DONE_LINE", _seg()[os.path.basename(_lg)] == ("job 126_1", False))
+_mk = lambda m: {x["name"]: x["trained"] for x in S.seg_logs(rr, [dict(key=ns["key"], trained=m)])}[os.path.basename(_lg)]  # noqa: E731
+ok("seg_logs: the same log read with its task's trained marks -> reread, a line holding one counts", _mk(["step ok"]) is True)
+ok("seg_logs: a trained log stays trained when listed again without its task or with other marks",
+   _seg()[os.path.basename(_lg)] == ("job 126_1", True) and _mk(["other"]) is True)
+open(_lg, "w").write("job 125_1\n")
 open(_cache, "w").write("{broken")
 ok("seg_logs: broken cache -> read everything, no error", _seg()[os.path.basename(_lg)] == ("job 125_1", False)
    and json.load(open(_cache))["logs"])

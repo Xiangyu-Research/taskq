@@ -14,7 +14,6 @@ import ast
 import datetime as dt
 import fnmatch
 import glob
-import importlib
 import json
 import os
 import re
@@ -34,11 +33,9 @@ import cfg  # noqa: E402
 import common as C  # noqa: E402
 import proto as PR  # noqa: E402
 cfg.use_config()
-# Import core modules first: a project's experiment table may add plugin dirs to sys.path with same-named recipes.py or relay_plugins.py
+# Import core modules first: a project's experiment table may add plugin dirs to sys.path with a same-named recipes.py
 try:  # wrong or duplicate plugin tables raise on import; report them as a plugins problem
     import recipes  # noqa: E402
-    import relay_plugins  # noqa: E402
-    assert relay_plugins
     import smoke_gate as SG  # noqa: E402
     PLUGIN_ERR = None
 except Exception as e:  # noqa: BLE001
@@ -102,23 +99,13 @@ def _when(x):
 
 
 def _sched():
-    """Executor types (sites/executors.py); plugins that cannot be merged are reported by check_plugins, so only built-ins here."""
-    X = cfg.executors()
-    try:
-        return list(X.types())
-    except Exception:  # noqa: BLE001
-        return list(X.BUILTIN)
+    """Executor types (sites/executors.py)."""
+    return list(cfg.executors().types())
 
 
 def _etype(t):
-    """Executor type t's module (as _sched: only built-ins when plugins cannot be merged); not one → None."""
-    X = cfg.executors()
-    if t not in _sched():
-        return None
-    try:
-        return X.get(t)
-    except Exception:  # noqa: BLE001
-        return importlib.import_module(X.BUILTIN[t])
+    """Executor type t's module; not one → None."""
+    return cfg.executors().get(t)
 
 
 class _Text:
@@ -480,27 +467,18 @@ def check_labels(r):
             r.bad(g, f"PLAN_TITLES() in the labels plugin must return {{number: title}} (all strings), got {type(got).__name__}")
 
 
-def check_executors(r):
-    """The executors plugin: merges with the built-in types, and every type provides the interface (sites/executors.py)."""
+def check_functions(r):
+    """recipes.py VERIFY and PICK hold functions, and every recipe's verify and pick name one of them."""
     g = "plugins"
-    X = cfg.executors()
-    try:
-        ts = X.types()
+    for what in ("verify", "pick"):
+        table = getattr(recipes, what.upper())
         r.checked(g)
-    except Exception as e:  # noqa: BLE001
-        r.bad(g, f"merging the executors plugin into the core failed: {e}")
-        return
-    for t in ts:
-        if t in X.BUILTIN:
-            continue
-        r.checked(g)
-        try:
-            lack = X.missing(X.get(t))
-        except Exception as e:  # noqa: BLE001
-            r.bad(g, f"executor type {t} from the executors plugin cannot be loaded: {type(e).__name__}: {e}")
-            continue
-        if lack:
-            r.bad(g, f"executor type {t} from the executors plugin lacks {', '.join(lack)} (sites/executors.py)")
+        for k, v in table.items():
+            if not callable(v):
+                r.bad(g, f"recipes plugin {what.upper()}[{k!r}] is not a function")
+        for name, rc in recipes.RECIPES.items():
+            if rc.get(what) is not None and rc[what] not in table:
+                r.bad(g, f"recipe {name}: {what} {rc[what]} is not in recipes.py {what.upper()} (have: {', '.join(table) or 'none'})")
 
 
 def check_plugins(r):
@@ -510,17 +488,13 @@ def check_plugins(r):
     if PLUGIN_ERR is not None:
         r.bad(g, f"merging plugins into the core failed: {PLUGIN_ERR}")
     else:
-        for k, v in recipes.HOOKS.items():
-            if not callable(v):
-                r.bad(g, f"recipes plugin HOOKS[{k!r}] is not a function")
+        check_functions(r)
     check_labels(r)
     try:
-        cfg.extend({"CONSUMERS": {}}, "consumers")
         cfg.extend({"SMOKE": {}}, "smoke")
-        r.checked(g, 2)
+        r.checked(g)
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"merging plugins into the core failed: {e}")
-    check_executors(r)
     for d in cfg.plugin_dirs():
         for p in sorted(glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "*", "*.py"))):
             if "/tests/" in p or os.path.basename(p).startswith("test_"):
@@ -782,7 +756,7 @@ def check_bundle(r):
     if tests:
         r.note(g, f"the bundle has test files ({len(tests)}, e.g. {tests[0]}); add unwanted ones to OUTPUTS bundle_skip")
     for f in missing_plugins(files):
-        r.bad(g, f"plugin {f} is not in the bundle (OUTPUTS bundle / bundle_skip): executors and the store load plugins from their bundle")
+        r.bad(g, f"plugin {f} is left out of the bundle by OUTPUTS bundle_skip: executors and the store load plugins from their bundle")
     for f, why, by in named_but_left_out(files, B.left_out(None)):
         r.bad(g, f"{f} is tracked and named in {by}, but the bundle leaves it out ({why}): executors would not have it; "
                  + ("give it a suffix the bundle takes (.txt, .json, …)" if why == "suffix" else f"keep it under {B.SMALL_MAX >> 20} MB"))

@@ -30,7 +30,7 @@ T0_ENS = "demo/analysis/D101_alpha/V_save__PlanM__full/" + ENS_TAG  # t0's ensem
 T18_ENS = "demo/analysis/D132_alpha_s18/V_save__PlanM__full/" + ENS_TAG
 
 # ---------------- per-part steps (after) ----------------
-INFER = dict(name="infer", nice=-100, env="base", relay="toy_infer", res=dict(wait_gpu=120), out_gb=75,
+INFER = dict(name="infer", nice=-100, env="base", verify="toy_infer", res=dict(wait_gpu=120), out_gb=75,
              cmd="bash " + QR + "/testdata/bin/infer_task.sh {data}/" + M + " {frag}",
              out="preds/{model}/frag_{frag}", done="MANIFEST.json", temp="*/*.prob",
              inputs=[M + "/frag_{frag}/final.ckpt", M + "/dataset.json", M + "/plans.json", "raw/holdout/A/inputs"],
@@ -56,7 +56,7 @@ PAIRED = dict(name="paired", env="base", device="cpu",
               cmd=PY + "paired.py --ref {data}/" + T0_ENS + " --cmp {exp}={data}/" + AN + "/oof --out {data}/" + AN + "/paired",
               out=AN + "/paired", done="paired.csv", inputs=[T0_ENS, AN + "/oof"])
 ENS = dict(name="ens", nice=-100, env=["base", "stats"], device="cpu", out_gb=90,
-           cmd="ENSEMBLE_ONLY=1 " + PE + " --stage all {data}/" + M + " {frag_list_q}",
+           cmd="ENSEMBLE_ONLY=1 " + PE + " --stage all {data}/" + M + " {frag_list:q}",
            out=[AN + "/" + ENS_TAG, "preds/{model}/" + ENS_TAG], done="report/report.md",
            inputs=["preds/{model}/frag_{frag}", "raw/labels/*/*-lab.dat"])
 
@@ -105,10 +105,10 @@ def _x(id, exp, label, model, ds, nice, steps=KEEP, variant="V_save", frags=F5, 
     params = dict(ds=ds, variant=variant, **({"env": env} if env else {}), **({"plan": plan} if plan else {}))
     after = [dict(STEPS[s], only=dict(frag=list(step_only[s]))) if s in (step_only or {}) else STEPS[s] for s in steps if s in FRAG_STEPS]
     names = dict(skip_ext=" ".join(skip_ext), only_ext=" ".join(only_ext), splits=splits or "", **({"probe": probe} if probe else {}))
-    return dict(id=id, exp=exp, label=label, model=model, hours=hours or HOURS[model], recipe="toy", params=params,
-                fields=dict(metrics=METRICS, **({"vars": vars} if vars else {})),
+    return dict(id=id, recipe="toy", params=dict(params, metrics=METRICS, **({"vars": vars} if vars else {})),
                 each=dict(frag=list(frags)), after=after, group_after=[STEPS[s] for s in steps if s not in FRAG_STEPS],
-                names=names, nice=nice, **({"design": design} if design else {}))
+                names=names, nice=nice,
+                meta=dict(exp=exp, label=label, model=model, hours=hours or HOURS[model], **({"design": design} if design else {})))
 
 
 OOF_T3 = dict(steps=OOF5E, splits="t3_splits.json")

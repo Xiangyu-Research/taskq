@@ -724,7 +724,8 @@ check("add --file: one task sheet -> a command task, nice from the sheet", rc ==
 sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
 check("add --file: inputs, res, resume, owner go into the spec", sf["inputs"] == ["guest/alice/in"]
       and sf["res"] == dict(gpus=1, cpus=8, mem="32G") and sf["resume"] == ["ckpt_*.pt"] and sf["owner"] == "alice")
-check("add --file: without relay in the sheet, inputs use the default path (not added to params)", sf["relay"] == "path" and "relay" not in tf[0]["params"])
+check("add --file: without verify or pick in the sheet, inputs go whole and only done markers are checked (not added to params)",
+      sf["verify"] is None and sf["pick"] is None and "verify" not in tf[0]["params"])
 json.dump([dict(sheet, key="guest/alice/b", out="guest/alice/b"), dict(sheet, key="guest/alice/c", out="guest/alice/c")], open(fn, "w"))
 rc, out, _ = tqf("add", "--nice", "7", "--file", fn)
 tf = {t["key"]: t for t in taskq.read_tasks(os.path.join(TQF, "tasks.jsonl"))}

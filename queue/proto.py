@@ -319,7 +319,7 @@ STATUS_DOC = (
         health="the last health check's problems (taskq problems --json fields)", code="code version")),
     ("each task (--all)", dict(
         key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="who added it",
-        out="output dir", checkpoint="checkpoint file", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
+        out="output dir", checkpoint="always null (recipes do not name a checkpoint file)", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
         copy="the best copy of its results: where, epochs, last, metrics", total="rounds in all", progress="fraction done (0-1)",
         eta="expected finish (seconds)", parts="training parts (part logs)", commits="code commits it ran with",
         word="where it is in plain words, as taskq status shows it", where="machine it runs on or waits at", since="started there (seconds; null unless running)")),
@@ -328,14 +328,14 @@ STATUS_DOC = (
         note="state in words", worker="claiming job", host="host")),
 )
 
-COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume")  # spec fields spec.collect wants
+COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained")  # spec fields spec.collect wants
 COLLECT_TOP = ("tasks", "seglogs", "stuck", "errors")  # result of spec.collect
 COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")  # per task
 SEGLOG_FIELDS = ("name", "first", "trained")
 LOG_HEAD_CODE = r"code (\S+?),"  # how the code commit appears in the first part log line (run_task.sh writes; regex)
 
 # experiments.py list --json / tasks --json: one JSON line, callable objects by name, other objects as {"type": class name, attributes…}
-EXP_LIST_TOP = ("version", "experiments", "final")      # experiments: experiment table entries (experiments.EXP_FIELDS); final: FINAL steps
+EXP_LIST_TOP = ("version", "experiments", "final")      # experiments: loaded experiment table entries (schema.EXP_FIELDS, meta flattened, fields, rq); final: FINAL steps
 EXP_TASKS_TOP = ("version", "tasks")
 EXP_TASK_FIELDS = ("key", "exp", "recipe", "params", "each", "short", "label", "names", "spec")  # label: task name in the hub pueue label
 # cli_json.py (taskq exp steps): each task's steps in flow/compile.py instances (task), experiment level (group), FINAL (final), command filled from names
@@ -353,7 +353,7 @@ MSHOW_MACHINE = ("name", "label", "scheduler", "roles", "executor", "paused", "k
 MSHOW_SPEC = ("hash", "base", "torch", "error")  # torch: {variant: index_url}; error: why the description is unreadable, null when fine
 
 # cli_json.py (taskq spec export / import): sent by relay plugins, checked on fetch
-RELAY_EXPORT_TOP = ("version", "plugin", "params", "files", "texts", "views", "outs", "cleanup", "logs")  # logs: part log filename prefixes
+RELAY_EXPORT_TOP = ("version", "params", "files", "texts", "views", "outs", "cleanup", "logs")  # logs: part log filename prefixes
 RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line

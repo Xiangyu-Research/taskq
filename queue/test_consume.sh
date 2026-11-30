@@ -186,29 +186,7 @@ check "Slurm: local staging dir (TASKQ_STAGE_ROOT) and TASKQ_ADMITTED handed to 
 check "Slurm: the job takes the slots of its machine table jobs entry (slots=2), not a TASKQ_SLOTS=1 in the environment" 'grep -q "job 900302 @ .*at most 2 at once" $T/wslurm2.out || { tail -5 $T/wslurm2.out; false; }'
 fi
 
-# plug. consumers.py (CONSUMERS) in the user's plugin dir: hooks are still called; no claims while admit blocks
-if want plug; then
-reset
-table << EOF
-t/p base
-EOF
-mkdir -p "$T/plug"; cp -r "$TASKQ_PLUGINS/." "$T/plug/"
-cat > "$T/plug/consumers.py" << 'EOT'
-import os
-CONSUMERS = {"demo": {"setup": lambda w: w.say("user plugin loaded"),
-                      "admit": lambda w: None if os.path.exists(os.environ["DEMO_OPEN"]) else "the door is closed"}}
-EOT
-(TASKQ_PLUGINS=$T/plug DEMO_OPEN=$T/open WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/wplug.out" 2>&1 &
-wpid=$!
-waitfor 20 'grep -q "user plugin loaded" $T/wplug.out'
-sleep 4
-check "user plugin: no claim while admit blocks (and no exit)" 'kill -0 $wpid && [[ ! -s $T/train.log ]]'
-touch "$T/open"
-waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "user plugin: claims and finishes once allowed" '[[ $rc == 0 ]] && grep -q "done t/p" $T/wplug.out'
-fi
-
-# hookerr. consumer plugin hooks that raise: logged with the plugin and hook name (the same error once), the worker goes on: a
+# hookerr. consumer plugin hooks that raise (a copy of the core with one more consumers/ plugin): logged with the plugin and hook name (the same error once), the worker goes on: a
 #   failing active keeps the plugin, a failing admit holds claims, a failing before_start starts anyway, a failing env hook leaves the
 #   env unchanged; an unexpected error in the main loop itself stops training, releases the claim, runs on_exit and exits 1
 if want hookerr; then
@@ -220,8 +198,9 @@ cmd = f'echo "${{DEMO_HALF:-unset}}" > {t}/envseen; mkdir -p "$TASKQ_DATA/runs/t
 open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/k", exp=None, recipe="command",
                                    params=dict(key="t/k", cmd=cmd, env="base", out="runs/t/k", done=["DONE"], device="gpu"))) + "\n")
 EOT
-mkdir -p "$T/plugk"; cp -r "$TASKQ_PLUGINS/." "$T/plugk/"
-cat > "$T/plugk/consumers.py" << 'EOT'
+K=$T/corek; mkdir -p "$K"; cp -r "$CORE/." "$K/"
+sed -i 's/^BUILTIN = (\(.*\))$/BUILTIN = (\1, "shaky")/' "$K/queue/consume.py"
+cat > "$K/queue/consumers/shaky.py" << 'EOT'
 import os
 def broken(*a):
     raise RuntimeError("broken on purpose")
@@ -238,11 +217,11 @@ def tick(w):
 def on_exit(w):
     open(os.environ["DEMO_EXITED"], "a").write("on_exit\n")
     raise RuntimeError("on_exit broken")
-CONSUMERS = {"shaky": {"active": broken, "setup": broken, "admit": admit, "before_start": broken, "env": env, "tick": tick, "on_exit": on_exit}}
+active = setup = before_start = broken
 EOT
 rm -f "$T/open" "$T/sabotage" "$T/exited" "$T/envseen"
-(export TASKQ_PLUGINS=$T/plugk DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/wk.out" 2>&1 &
+(export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
+ WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$K/queue/worker_start.sh") > "$T/wk.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "consumer plugin shaky: admit failed (RuntimeError: admit broken); not claiming now" $T/wk.out'
 sleep 4
@@ -257,8 +236,8 @@ table << EOF
 t/x base
 EOF
 rm -f "$T/sabotage" "$T/exited"
-(export TASKQ_PLUGINS=$T/plugk DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_SECS=60 exec bash "$HERE/worker_start.sh") > "$T/wk2.out" 2>&1 &
+(export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
+ WORKER_ID=site-pueue-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_SECS=60 exec bash "$K/queue/worker_start.sh") > "$T/wk2.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "^start .* t/x" $T/train.log'
 touch "$T/sabotage"
@@ -318,7 +297,7 @@ import consume
 w = consume.Worker.__new__(consume.Worker)
 def boom(*a):
     raise RuntimeError("no")
-w.plugins, w.hook_err, w.zomb, w.runs, w.slots = [("bad", {"admit": boom, "idle": boom})], {}, {}, {}, 1
+w.plugins, w.hook_err, w.zomb, w.runs, w.slots = [("bad", types.SimpleNamespace(admit=boom, idle=boom))], {}, {}, {}, 1
 w.POLL, w.IDLE_MAX, w.idle_since = 7, 100, 1000
 assert w.can_add() == (False, "consumer plugin bad: admit failed"), w.can_add()
 assert w.idle_wait("nothing", 1050, 0) == 7 and w.idle_wait("nothing", 1200, 0) is None

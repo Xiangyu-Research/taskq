@@ -1,4 +1,4 @@
-"""Test training variants (the toy recipe's variant): variants reading SPLITS_DIR need sample subsets from the repo, so the relay plugin does not send them (relay_plugins.repo_files)."""
+"""Test training variants (the toy recipe's variant)."""
 
 
 class V_save:

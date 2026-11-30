@@ -249,7 +249,7 @@ def test_assign(new, old):
         out, why = relay.assign(S0(mt), {NAME: dict(rs=rs, st={})}, {}, {})
         return [a["key"] for a in out.get(NAME, []) if a["op"] == "take"], why
 
-    with patched(relay.RM, store_op=probe), patched(relay, relayable=lambda i: True), \
+    with patched(relay.RM, store_op=probe), \
             patched(relay.SG, on=lambda: False), patched(relay.R, ready=lambda name: 2):
         took, why = run(cands, RS(new))
         assert took == [K2, K3], (took, why)

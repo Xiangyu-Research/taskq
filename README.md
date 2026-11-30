@@ -44,7 +44,7 @@ Put a `.taskq.toml` in the project root naming the config and plugins dirs (rela
 
 ```toml
 config = "config"        # the dir holding machines.py and policy.py
-plugins = ["plugins"]    # plugins dir (recipes.py, relay_plugins.py, consumers.py, smoke.py, labels.py, readers/)
+plugins = ["plugins"]    # plugins dir (recipes.py, smoke.py, labels.py, readers/)
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
@@ -192,8 +192,8 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq spec lookup` | find a task by key (the queue first, then the experiment table) and print its spec (JSON) |
 | `taskq spec outputs` | this task's outputs (JSON); --sh: shell statements for archive_task.sh |
 | `taskq spec collect` | training state on this machine (for cross-version reads): one @@JSON line |
-| `taskq spec export` | what a relay plugin sends: files, views, fetched dirs (JSON) |
-| `taskq spec import` | relay plugin fetch check, written under --dst (JSON) |
+| `taskq spec export` | what sending a task needs: files to transfer, views, dirs to fetch (JSON) |
+| `taskq spec import` | check fetched results (done markers, verify), place them in --dst (JSON) |
 | `taskq internal stage` | transfer data and add to the executor queue (exit 75 when it cannot fit this round) |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
@@ -253,7 +253,7 @@ and `bin/taskq` mean the full suite):
 | `queue/relay_store.py`, `queue/site_ops.py` | `test_relay_store.py`, `test_relay.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/bundle_gate.py` | `test_bundle_gate.py` |
-| `queue/relay_plugins.py`, `sites/names.py` | `test_relay_plugins.py` |
+| `sites/names.py` | `test_names.py` |
 | `queue/smoke_gate.py` | `test_smoke.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py` |

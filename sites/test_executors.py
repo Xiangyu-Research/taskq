@@ -5,8 +5,6 @@ project plugin adding a type through TASKQ_PLUGINS (picked up by the registry, m
 import json
 import os
 import shlex
-import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,10 +73,10 @@ def old_launch(name):
 
 
 def registry():
-    assert list(EX.BUILTIN) == ["pueue", "slurm"] and set(EX.types()) >= {"pueue", "slurm"}
+    assert list(EX.BUILTIN) == ["pueue", "slurm"] and set(EX.types()) == {"pueue", "slurm"}
     assert EX.get("pueue") is PQ and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
     assert EX.of("site-pueue") is PQ and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
-    assert EX.missing(PQ) == [] and EX.missing(SL) == [] and EX.resident() == ["pueue"]
+    assert [k for k in EX.INTERFACE for m in (PQ, SL) if not hasattr(m, k)] == [] and EX.resident() == ["pueue"]
     old = M.MACHINES["site-pueue"]["scheduler"]
     M.MACHINES["site-pueue"]["scheduler"] = "nope"
     try:
@@ -162,110 +160,6 @@ def read_status():
     ok("read_status: pueue status --json (a leading ~ in the path expanded there), squeue -u $USER -h -o '%i|%j|%T|%M|%q|%R'; failing → None")
 
 
-TOY = '''import sys
-
-RESIDENT = True
-
-
-def check(name, m):
-    return [] if m.get("workers") else ["a toy executor needs workers"]
-
-
-def workers(name, m):
-    return [dict(name=f"w{i}", id=f"{name}-w{i}", kind="cpu", group=None, gpu=None, cpus=1, slots=1, hours=(), idle=None, wait=None)
-            for i, _ in enumerate(m["workers"] or ())]
-
-
-def groups(name, ws):
-    return {"toyq": (2, None, {})}
-
-
-def status_args(name):
-    return {}
-
-
-def read_status(A):
-    return "toy"
-
-
-def parse_status(name, raw):
-    return dict(jobs=[])
-
-
-def plan(name, rs, run):
-    return [], "toy", {}
-
-
-def describe(sub):
-    return "toy"
-
-
-def start(name, subs, run):
-    return [], {}
-
-
-def bundles(cur, live):
-    return [cur]
-
-
-def env_launch(name, m, minutes):
-    return None
-
-
-def worker_cmd(name, w):
-    return None
-
-
-EXECUTORS = {"toy": sys.modules[__name__]}
-'''
-
-
-def plugin_type():
-    """A project plugin executors.py adds a type: the registry, mtab and taskq check see it; a type lacking interface names, a
-    built-in name, and a scheduler that is not a registered type are reported."""
-    base = fixture.tmpdir()
-    plug, conf = os.path.join(base, "plugins"), os.path.join(base, "config")
-    os.makedirs(plug)
-    shutil.copytree(fixture.CONFIG, conf, ignore=shutil.ignore_patterns("__pycache__"))
-    with open(os.path.join(conf, "machines.py"), "a") as f:
-        f.write('\nMACHINES["site-toy"] = dict(label="toy", hostname=r"toy-host", ssh="fake-toy", scheduler="toy", root="~/toy", workers=[dict(cpus=1)])\n')
-
-    def write(text):
-        with open(os.path.join(plug, "executors.py"), "w") as f:
-            f.write(text)
-
-    env = dict(os.environ, TASKQ_CONFIG=conf, TASKQ_PLUGINS=fixture.PLUGINS + os.pathsep + plug)
-
-    def py(code):
-        r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); {code}"], capture_output=True, text=True, env=env)
-        assert r.returncode == 0, r.stderr
-        return r.stdout.strip()
-
-    def check():
-        r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "check.py"), "--only", "machines", "plugins"],
-                           capture_output=True, text=True, env=env)
-        return r.returncode, r.stdout + r.stderr
-
-    write(TOY)
-    got = py("import executors as X, mtab as M; print(sorted(X.types()), X.of('site-toy').describe(None), M.workers('site-toy')[0]['id'], "
-             "sorted(M.groups('site-toy')), X.missing(X.of('site-toy')), X.resident())")
-    assert got == "['pueue', 'slurm', 'toy'] toy site-toy-w0 ['toyq'] [] ['pueue', 'toy']", got
-    rc, out = check()
-    assert "site-toy" not in out and "executors" not in out, out
-    ok("plugin type: EXECUTORS in the project's executors.py joins the registry; mtab takes its workers and groups; taskq check accepts the machine")
-
-    write(TOY.replace("def worker_cmd(name, w):\n    return None\n", ""))
-    rc, out = check()
-    assert rc == 1 and "executor type toy from the executors plugin lacks worker_cmd" in out, out
-    write(TOY.replace('EXECUTORS = {"toy"', 'EXECUTORS = {"pueue"'))
-    rc, out = check()
-    assert rc == 1 and "merging the executors plugin into the core failed" in out and "duplicate pueue" in out, out
-    write(TOY.replace('EXECUTORS = {"toy"', 'EXECUTORS = {"toy2"'))
-    rc, out = check()
-    assert rc == 1 and "MACHINES['site-toy']: scheduler must be pueue, slurm, toy2 or None, got 'toy'" in out, out
-    ok("plugin type: a type lacking interface names, one reusing a built-in name, and a scheduler no type registers are reported by taskq check")
-
-
 def via():
     saved, env = dict(M.MACHINES), os.environ.get("TASKQ_MACHINE")
     hub = M.hub()
@@ -292,7 +186,6 @@ def main():
     registry()
     same_as_before()
     read_status()
-    plugin_type()
     via()
     print("all passed")
 

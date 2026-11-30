@@ -72,7 +72,7 @@ ok("main(argv) is directly callable", E.main(["list"]) == 0)
 # which broke every hub task).
 shadow = fixture.tmpdir()
 with open(os.path.join(shadow, "recipes.py"), "w", encoding="utf-8") as f:
-    f.write("RECIPES = {'shadow': {}}\nHOOKS = {}\n")
+    f.write("RECIPES = {'shadow': {}}\nVERIFY = {}\nPICK = {}\n")
 code = f"""
 import sys
 sys.path.insert(0, {HERE!r})

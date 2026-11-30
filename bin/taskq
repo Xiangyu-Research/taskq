@@ -246,7 +246,7 @@ SPEC_DOC = {
     "collect": ("--json < input.json", "this machine's training state (for cross-version reads): prints one @@JSON line"),
 }
 
-RELAY_DOC = {"export": "relay plugin export: files to transfer, views, dirs to fetch (JSON)", "import": "relay plugin import check, places them in --dst (JSON)"}
+RELAY_DOC = {"export": "what sending a task needs: files to transfer, views, dirs to fetch (JSON)", "import": "check fetched results (done markers, verify), place them in --dst (JSON)"}
 
 TREE = {
     # queue

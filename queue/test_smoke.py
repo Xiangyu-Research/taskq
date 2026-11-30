@@ -89,7 +89,6 @@ def setup():
     os.makedirs(taskq.TQ, exist_ok=True)
     open(os.path.join(taskq.TQ, proto.QUEUE["enabled"]), "w").close()
     open(taskq.tasks_path(), "w").close()
-    relay.relayable = lambda i: True
     relay.refill.data_sizes = lambda paths, probe: {p: 1.0 for p in paths}
     relay.P.READY[NAME] = 2
     relay.P.AUTO["smoke"] = True

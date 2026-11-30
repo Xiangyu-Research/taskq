@@ -380,7 +380,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     except RM.NoSlot as e:
         mark(name, env, h, "clear", run_op=run_op)
         return proto.EXIT["stage_later"], f"{e}; not building this time, will retry on the next check"
-    except (RT.RN.RelayError, RuntimeError, OSError) as e:
+    except (RT.RelayError, RuntimeError, OSError) as e:
         mark(name, env, h, "clear", run_op=run_op)
         raise EnvError(f"packages were not put on {name}: {e}") from None
 

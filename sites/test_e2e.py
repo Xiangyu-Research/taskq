@@ -523,7 +523,7 @@ def setup_together():
 def step_env_gate():
     out = central(f"add --file {T}/sheets/job.json")
     bt = hub_tasks()
-    step("the sheet added 5 tasks, default relay=path", sorted(bt) == KEYS and all(t["spec"]["relay"] == "path" for t in bt.values()), out)
+    step("the sheet added 5 tasks, inputs sent whole (no pick)", sorted(bt) == KEYS and all(t["spec"]["pick"] is None for t in bt.values()), out)
     st = E.states(NAME, run=run_local)
     step("before the env is built: toy not built", st == {"sys": "not spec-built", "toy": "not built"}, st)
     check()

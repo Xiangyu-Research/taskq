@@ -1,7 +1,7 @@
 """Relay bookkeeping on the hub (in the hub database, hubstate.relay: paths placed per machine and task, views, bundles) and
 cleanup of executor roots.
-Cleanup below the soft limit removes views the hub queue no longer wants (registered per-task views plus dirs under the dirs
-where plugins build views, VIEW_ROOTS in sites/names.py; never half-built ones), then blobs with no symlink pointing at them,
+Cleanup below the soft limit removes views the hub queue no longer wants (registered per-task views plus dirs under the fixed
+part of recipe inputs written <dir>/{param}, names.view_roots; never half-built ones), then blobs with no symlink pointing at them,
 least recently used first (never ones hard-linked elsewhere or pinned by a running stage), until free space is back above the
 limit. Only touch things inside the root R, take the view lock when removing views, and compare real paths when R is reached
 through a symlink."""
@@ -18,7 +18,7 @@ cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
-import relay_plugins as RN  # noqa: E402
+from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
 
 DIR = cfg.state("relay")  # on the hub: bundles and stage locks
@@ -91,7 +91,7 @@ def safe_rel(rel):
     """A path relative to R/data: not absolute, no .., at least two levels (never remove the first level under data)."""
     r = os.path.normpath(rel)
     if r.startswith("/") or ".." in r.split("/") or len(r.split("/")) < 2:
-        raise RN.RelayError(f"bad path: {rel}")
+        raise RelayError(f"bad path: {rel}")
     return r
 
 
@@ -115,5 +115,5 @@ def gc(name, keep_dirs, op, soft_gb=None, free=None, views=(), blob_free=None, o
         soft_gb = b[0] if b else 0
     sys.path.insert(0, os.path.join(CORE, "sites"))
     import names as N
-    return op(name, "gc", dict(soft_gb=soft_gb, keep=sorted(keep_dirs), free=free, views=sorted(views), scan=N.VIEW_ROOTS, blob_free=blob_free,
+    return op(name, "gc", dict(soft_gb=soft_gb, keep=sorted(keep_dirs), free=free, views=sorted(views), scan=N.view_roots(), blob_free=blob_free,
                                 orphans=proto.ORPHAN_KEEP if orphans else None), **({"timeout": proto.ORPHAN_GC_TIMEOUT} if orphans else {}))
