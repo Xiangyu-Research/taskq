@@ -82,9 +82,8 @@ LITERALS = {
     "env marker suffix": r"""\$\w+\.(ok|failed|building)\b|['"]\.(ok|failed|building)['"]""",
     "nospace": r"""(?<![\[\w])['"]nospace['"]|\bnospace %""",
     "lock owner": r"""join\([^)]*['"]owner['"]""",
-    # time windows and status sets with one definition (proto.hours, proto.PUEUE_LIVE)
+    # time windows with one definition (proto.hours)
     "3 hours": r"\b3 hours\b",
-    "pueue live statuses": r"""['"]Running['"],\s*['"]Queued['"],\s*['"]Stashed['"]""",
     "boot id": r"/proc/sys/kernel/random/boot_id",
 }
 AGENT = "sync/agent.py"  # runs without the core: it keeps its own copies of these proto values (its name -> proto's), checked equal
@@ -175,7 +174,7 @@ class NoCopies(unittest.TestCase):
     def test_alert_rules(self):
         """ALERT_RULES only names alert types; a cause is filled from the id's parts and the data, else it is the id."""
         self.assertEqual(set(proto.ALERT_RULES) - set(proto.ALERTS), set())
-        self.assertEqual(proto.alert_parts("pueue:box:12:2026-11-14T17:24:27+08:00"), dict(machine="box", id="12", end="2026-11-14T17:24:27+08:00"))
+        self.assertEqual(proto.alert_parts("boot:box:2026-11-14 17:24:27"), dict(machine="box", time="2026-11-14 17:24:27"))
         self.assertEqual(proto.alert_parts("site:lab:fail"), dict(machine="lab", sub="fail"))
         self.assertEqual(proto.alert_cause("tqroom:a/b", dict(key="a/b", places=["lab", "dicc1"])), "tqroom:dicc1,lab")
         self.assertEqual(proto.alert_cause("site:lab:orphan:a/b"), "site:lab:orphan")

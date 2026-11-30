@@ -1,11 +1,11 @@
 # The hub in a container
 
-`taskq-hub` runs `taskq hub run` as its main process: the hub's pueue daemon (its own tasks: transfers, fetches, archives), its
-clock (the timed commands `taskq site setup` gives it, with `@reboot` once per start of the daemon) and the file server on the
-machine table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers). `taskq-quick` (profile `quick`) is the
+`taskq-hub` runs `taskq hub run` as its main process: the hub's jobs (transfers, fetches, archives, env builds), its clock (the
+timed commands `taskq site setup` gives it, with `@reboot` once per start of the container) and the file server on the machine
+table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers). `taskq-quick` (profile `quick`) is the
 standing temporary tunnel to that file server, for executors with `quick_tunnel`.
 
-The image holds the system, pueue and the start script only. The scheduler code is cloned into the home volume at the first start
+The image holds the system and the start script only. The scheduler code is cloned into the home volume at the first start
 (`HUB_TASKQ_ORIGIN`) and kept current by `taskq self update`; `taskq hub run` starts itself again in place when it changes. The project
 clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 
@@ -34,7 +34,7 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_HEARTBEAT` | URL `taskq hub run` fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop |
 
 The hub's machine table entry: `hostname` matching `HUB_HOSTNAME`, `ssh=None`, no `agent`, `roles=("hub", "store")`,
-`repo=HUB_PROJECT`, `pueue="/usr/local/bin/pueue"`, `transfer=(<public https address>, HUB_SERVE)`, `quick="http://" + HUB_QUICK_METRICS`
+`repo=HUB_PROJECT`, `transfer=(<public https address>, HUB_SERVE)`, `quick="http://" + HUB_QUICK_METRICS`
 with the quick profile. The container uses the host's network, so the bind and ssh jump hosts on the host's loopback work as
 they did on the host.
 
@@ -48,11 +48,10 @@ local copies.
 ## Running it
 
 - log: `docker logs taskq-hub` (each step that did something, setup's output, failures)
-- health: `docker exec taskq-hub taskq-hub check` (also the image's health check: the last step within `HUB_LATE`, see the timings in `queue/README.md`, and the pueue
-  daemon up)
+- health: `docker exec taskq-hub taskq-hub check` (also the image's health check: the last step within `HUB_LATE`, see the timings in `queue/README.md`)
 - commands: `docker exec -it taskq-hub taskq <command>`; a shell: `docker exec -it taskq-hub bash`
-- stop: `docker compose stop taskq-hub` shuts the pueue daemon down (its running tasks end) and stops the file server; the next
-  start puts back what was interrupted (its `@reboot` step)
+- stop: `docker compose stop taskq-hub` ends the hub's running jobs and stops the file server; after the next start the passes run
+  the lost jobs again
 - image: rebuild (`docker compose up -d --build`) only when this directory's files change
 
 ssh multiplexing masters kept by the host are not visible inside when their `ControlPath` contains `%C` or `%l` (both include the

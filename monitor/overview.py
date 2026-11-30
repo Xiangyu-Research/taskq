@@ -20,7 +20,6 @@ import proto  # noqa: E402
 import hubstate as HS  # noqa: E402
 import taskstate as TS  # noqa: E402
 import health as H  # noqa: E402
-import common as C  # noqa: E402
 import experiments as E  # noqa: E402
 import plain as PL  # noqa: E402
 import spec as S  # noqa: E402
@@ -78,18 +77,13 @@ def parts_of(seglogs, key, sp):
     return out
 
 
-def pueue_view(d):
-    if not d:
-        return None
-    if "error" in d:
-        return dict(groups={}, tasks=[], error=d["error"])
-    tasks = [dict(t, start_ts=C.pueue_time(t.get("start")), end_ts=C.pueue_time(t.get("end")), about=about(t.get("label")))
-             for t in d.get("tasks") or []]
-    return dict(groups=d.get("groups") or {}, tasks=tasks, error=None)
+def jobs_view(js):
+    """A machine's jobs (queue/jobs.py dicts; None when not read), each with about: plain.label of its label (a worker's: its name)."""
+    return None if js is None else [dict(j, about=about(j.get("label") or j["name"])) for j in js]
 
 
 def about(label):
-    """pueue label -> plain.label's [experiment, what, short] (intermediate step -> None); unknown -> ["Other", label, None]."""
+    """Job label -> plain.label's [experiment, what, short] (intermediate step -> None); unknown -> ["Other", label, None]."""
     try:
         r = PL.label(label or "")
     except Exception:  # noqa: BLE001
@@ -131,7 +125,7 @@ def build(s, relay=None):
         src_info.append(dict(name=r.get("name"), label=lab, kind="relay", time=r.get("time")))
     seglogs = list({x["name"]: x for src in sources.values() for x in src.get("seglogs") or []}.values())
     machines = [dict(name=n, label=L(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
-                     gpus=(s.get("gpus") or {}).get(n, []), pueue=pueue_view((s.get("pueue") or {}).get(n))) for n in seen]
+                     gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
     words = TS.compute(queue, HS.sites(), stored(), now)
     tasks = []
     for t in S.all_tasks(queue):

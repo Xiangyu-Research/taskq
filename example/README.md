@@ -5,7 +5,7 @@ A minimal user project: how to write `.taskq.toml`, a machine table, plugins and
 | file | contents |
 |---|---|
 | `.taskq.toml` | where config, plugins and experiment tables are, what goes in executor bundles; all automatic parts off; state in `~/.local/state/taskq-example/` so other projects are untouched |
-| `config/machines.py` | three machines: `hub` (this machine, also the store, whose file service the executors exchange files through), pueue executor `gpubox` (one GPU worker, one CPU worker), Slurm executor `cluster` (both executors have fake hostnames and cannot be reached) |
+| `config/machines.py` | three machines: `hub` (this machine, also the store, whose file service the executors exchange files through), resident executor `gpubox` (one GPU worker, one CPU worker), Slurm executor `cluster` (both executors have fake hostnames and cannot be reached) |
 | `plugins/recipes.py` | recipe `count`: count to `n`, with checkpoint, progress and a done marker (`bin/count.sh`) |
 | `exps/count/experiments.py` | two experiments expanded by `seed` into 5 tasks; each task runs a `summary` step afterwards (`bin/summary.sh`, pure CPU), which only goes to `gpubox` |
 

@@ -17,11 +17,11 @@ each part runs, where files live, and how to add things.
            hub queue (queue/taskq.py, under the hub's state dir)
                                │
         ┌──────────────────────┼─────────────────────────┐
-   store (role store)      executor (pueue)              executor (Slurm)
+   store (role store)      executor (resident)           executor (Slurm)
    data dir = home of results  root R: code/ queue/      root R: same
    site_ops: probe, export,    blobs/ data/ state/       sites/slurm.py submits worker jobs
    pull, collect, archive      worker (consume.py)       a worker (consume.py) runs in the job
-        │                      resident in a pueue group       │
+        │                      resident, run as a job          │
         └── data moves directly between the store and executors (sync/tunnel.py, or a local copy on the same machine), never through the hub's disk ──┘
    backup machine (role backup): results to archive are backed up from the store (queue/archive_task.sh)
 ```
@@ -53,12 +53,12 @@ with where each of its parts now goes).
 ### Machine table
 
 `MACHINES = {name: dict(...)}`, one entry per physical machine. Roles `roles`: `hub` (hub queue, scheduling), `store` (home of
-results), `backup` (archive). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in: pueue,
-slurm; see "Executor types"):
+results), `backup` (archive). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
+resident, slurm; see "Executor types"):
 
-- `scheduler="pueue"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The core names workers
-  in order: with a GPU it is `gpu<number>`, without it `cpu` (`cpu<number>` when several); the id is `<machine>-<name>` and the pueue group
-  has the same name.
+- `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The core names workers
+  in order: with a GPU it is `gpu<number>`, without it `cpu` (`cpu<number>` when several); the id is `<machine>-<name>`, also the
+  name of the job the worker runs as (see "Jobs").
 - `scheduler="slurm"`: write `jobs=dict(gpu=..., cpu=...)` (sbatch options, plus `qos` and `slots`). `qos` says how many jobs and
   how long: gpu `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus the reserve; cpu
   `(QOS, time limit, most jobs)` submits only while pure-CPU tasks wait. A kind without `qos` submits no jobs.
@@ -66,9 +66,7 @@ slurm; see "Executor types"):
   machine table when the job starts, so a change applies to jobs already queued); each
   task then gets its share of the job's cores and memory.
 
-Pueue executors, the hub and the store all have the core's own pueue group `taskq` (`proto.IO_GROUP`: transfer, fetch, archive, env build,
-unbounded concurrency). Manual groups are written in `manual_groups`; the core never queues into them (`taskq pueue-add` does). A `~` in
-local paths such as `conda`, `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
+A `~` in local paths such as `conda`, `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
 side to expand. An executor's `ready` (default 1) is how many unclaimed tasks with their data in place to keep there per worker kind.
 
 ### Project file
@@ -78,7 +76,7 @@ and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`,
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, and the `[auto]` table. Every command reads it again, so a pushed change applies from the next pass.
 
-- `[auto]`: `advance` (queue the next step after training), `envs` (build envs automatically), `revive` (restore pueued on a machine other than the hub when it stops responding). Each is on unless set to `false`;
+- `[auto]`: `advance` (queue the next step after training), `envs` (build envs automatically), `revive` (start a machine's agent again when it stops calling the hub). Each is on unless set to `false`;
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
 
@@ -102,7 +100,7 @@ force; `proto.SWITCHES` lists the kinds:
 | switch | target | what it does |
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
-| `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (pueue: SIGTERM to the worker's group; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
+| `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly |
 | `hold` (`taskq hold`) | step pattern | matching step instances (wildcards over instance names, e.g. `infer/*`) are not queued (`advance` skips them) |
 | `gpu_pad` (`taskq pad off`) | executor | `off`: that machine's Slurm jobs start no GPU pad, and a running pad releases its memory and exits |
@@ -160,23 +158,25 @@ ignores the file.
 | want to know | look at |
 |---|---|
 | what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id, then due notices; `--all` also lists info problems, ones not yet due for a push and every notice, including those waiting for `--at`) |
-| what happened | `taskq events` (the last `EVENTS_BACK` unless `--since`, `-n` or `--key`; `--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's `on_boot.log` (in `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
+| what happened | `taskq events` (the last `EVENTS_BACK` unless `--since`, `-n` or `--key`; `--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's @reboot output `on_boot.log` (in `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
 | a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
-| one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last pass sent it nowhere — each real pass stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
+| one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last pass sent it nowhere — each real pass stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, its hub jobs), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot of each pass all use it |
 | what a pass would do now | `taskq plan` (read-only: the problems, downstream steps and sending of one pass) |
 | what the hub loop is doing | `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, the next due time, failures; `last_pass`; `timers`); `taskq events --source health` (what passes pushed and revived, the daily upkeep) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs, then its pueue groups), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
-| the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `pueue log` on a pueue executor |
+| the hub's transfers, fetches, archives, env builds | `taskq jobs` (running, failed and lost ones, and those ended in the last hour; `--all`: every job kept), `taskq jobs log <id>` (its output) |
+| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs), `taskq jobs <machine>` (a resident executor's workers), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
+| the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `taskq jobs log <id> <machine>` for a resident worker |
 | training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
 | whether config is right | `taskq check` (`--quick` does not contact the store) |
 
 Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each problem is kept and listed on its own and disappears on its
 own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
-rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. pueue
-tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those steps, not again as `pueue:` problems. Notices
+rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
+job is reported by its owner (a transfer, fetch, archive or env build by that step, a resident worker by the pass that would restart
+it), naming `taskq jobs log <id> [<machine>]`. Notices
 (`taskq notice set`) are listed, not pushed, unless set with `--push` (the problem's data `push` overrides its kind's rule). A slow pass (`health:slow`, longer than `PASS_SLOW`) names its three slowest parts (the
 `pass_steps` meta row holds each part's seconds).
 
@@ -199,13 +199,14 @@ What makes a pass (each a reason, logged and given to the pass as `--why`):
 - **watch**: each executor's agent runs a short watch list and reports a hash of each command's output (see "Agents"): the queue
   digest (`taskq internal digest`: each task's state and worker, the time of each failure record, the master switch and pause, the bundle in use,
   whether free space is below the first `budget` item, the boot id) every `WATCH_EVERY`, and the scheduler digest from its executor
-  type's `digest_cmd` (pueue: its `pueue status`, every `WATCH_EVERY`; Slurm: its jobs by kind and state after sourcing `~/.bashrc`,
+  type's `digest_cmd` (resident: its jobs, `jobs.py digest`, every `WATCH_EVERY`; Slurm: its jobs by kind and state after sourcing `~/.bashrc`,
   every `WATCH_SCHED_EVERY`).
   A changed hash, or a new agent process, wakes the hub. Each pass records what each executor watches in `<state>/watch.json`
   (`relay.put_watches`) and gives an agent the current list when the one it reports differs; for an executor without an agent,
   `taskq hub run` runs the same commands itself over ssh (not while the machine is paused).
-- **the hub's own pueue**: read every `HUB_WATCH`, so a transfer, fetch, archive or env build ending on the hub starts a pass.
-- **due times**: a pass records when something it put off becomes due (`hubstate.later`): a retry wait (a failed task's, a pueue worker's restart, a failed transfer's), a stage
+- **hub jobs**: the loop checks the hub's jobs dir at every step, so a transfer, fetch, archive or env build starting or ending on the
+  hub starts a pass.
+- **due times**: a pass records when something it put off becomes due (`hubstate.later`): a retry wait (a failed task's, a resident worker's restart, a failed transfer's), a stage
   that found no slot (again `STAGE_RETRY` after it ended), a switch or an intent's deadline ending, an executor that could not be
   read (read again with a backoff; reported once unreadable for `SITE_FRESH` while it holds claimed tasks), a fetched task the hub queue does not show as done yet (`FETCH_LATE`), the end of the quiet hours.
   The earliest is the meta row `pass_due`, and the loop starts a pass when it comes.
@@ -249,7 +250,6 @@ table). This file and `../README.md` refer to them by name.
 | `PASS_SLOW` | 10 min | a pass longer than this is reported: events waited behind it |
 | `PASS_MAX` | 30 min | hub run kills a pass still running after this long |
 | `CRASH_BACKOFF` | 1 min, 30 min | a pass that failed is tried again after the first wait, doubled each time up to the second |
-| `HUB_WATCH` | 5 s | hub run reads the hub's own pueue (IO jobs ending) this often |
 | `WATCH_EVERY` | 30 s | an executor's agent runs the queue digest (taskq internal digest) this often (agent watch) |
 | `WATCH_SCHED_EVERY` | 2 min | an executor's agent runs the scheduler digest (the executor adapter's digest_cmd) this often on a Slurm executor |
 | `WATCH_STALL` | 3 | a watch entry that has not ended for this many of its intervals is reported, and that machine read |
@@ -265,7 +265,7 @@ table). This file and `../README.md` refer to them by name.
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
-| `WORKER_WAITS` | 0 s, 30 min, 1 h | a pueue worker whose task failed is started again after each wait (refill.pueue_plan) |
+| `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
 | `XFER_WAITS` | 0 s, 0 s | a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again) |
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
 | `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
@@ -295,7 +295,7 @@ table). This file and `../README.md` refer to them by name.
 | `HUB_STEP` | 1 min | hub run's own step (taskq site setup when needed, its clock, the file server, hub-run.json) runs this often |
 | `HUB_LATE` | 3 min | taskq hub run --check (the container's health check) fails when the last step is older than this |
 | `SAY_AGAIN` | 1 min | the file service logs the same refused request to serve.log at most this often |
-| `PUEUE_DONE_KEEP` | 24 h | taskq pueue-status and taskq site status list finished pueue tasks this recent |
+| `JOB_KEEP` | 24 h | an ended job is pruned this long after it ended, unless it is the newest of its name and failed |
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
 | `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone) |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
@@ -322,8 +322,9 @@ the task's line, and the hub's event and alert for the failure name it too.
 
 `taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`) and the failure record
 in the hub queue and in the queue of the executor holding the task (`relay_remote.push_forget`), and logs an `EV_RETRY_CLEAR` event
-from which automatic retries count again. `taskq retry worker <machine>/<worker>` does the same for a pueue worker whose restarts are
-used up: a worker whose pueue task failed is started again by a pass after each wait in `WORKER_WAITS`, then reported.
+from which automatic retries count again. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
+used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
+also removes that key's failed hub jobs, so the next pass queues its staging, fetch or archive again.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
@@ -353,6 +354,15 @@ is reported once (`intent:<id>`).
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
   must be one the step's `place`, the spec's `place` and its worker kind allow; that executor's skip record for it is cleared.
 
+### Jobs
+
+A job is a command a machine runs detached, with its own record in a jobs dir (`queue/jobs.py`): the hub runs its transfers,
+fetches, archives, orphan sweeps and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
+worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. A job ends done, failed or
+stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
+work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
+stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>] [--all]` lists them, `taskq jobs log <id> [<machine>]` prints one's output.
+
 ### Workers (consume.py) and consumers
 
 A worker is `queue/consume.py` (`queue/worker_start.sh` activates the worker env, the second item of the machine table's `conda`,
@@ -376,11 +386,11 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 
 | env var | set by | meaning |
 |---|---|---|
-| `WORKER_ID` | the pueue worker command (`sites/mtab.py` worker_env) | the worker's name, `<machine>-<worker>`; a Slurm worker takes its job id instead |
-| `WORKER_DEVICE` | the pueue worker command; `queue/cpu_worker.sbatch` sets `cpu` | which tasks the worker claims: `gpu` (unset) or `cpu` |
-| `CUDA_VISIBLE_DEVICES` | the pueue worker command | the worker's GPU (the machine table worker's `gpu`) |
-| `TASK_GPU_IDLE` | the pueue worker command | minutes no one else may have used the GPU in the GPU usage records before a task starts (the worker's `idle`): the `gpu_idle` plugin checks it before claiming, `run_task.sh` started by hand waits for it |
-| `TASK_WAIT_GPU` | `spec.py shell` in `run_task.sh` | most minutes `run_task.sh` waits for a busy GPU, from the task's `res.wait_gpu` (empty = wait forever); it replaces the worker's `wait` that the pueue worker command sets |
+| `WORKER_ID` | the resident worker command (`sites/mtab.py` worker_env) | the worker's name, `<machine>-<worker>`; a Slurm worker takes its job id instead |
+| `WORKER_DEVICE` | the resident worker command; `queue/cpu_worker.sbatch` sets `cpu` | which tasks the worker claims: `gpu` (unset) or `cpu` |
+| `CUDA_VISIBLE_DEVICES` | the resident worker command | the worker's GPU (the machine table worker's `gpu`) |
+| `TASK_GPU_IDLE` | the resident worker command | minutes no one else may have used the GPU in the GPU usage records before a task starts (the worker's `idle`): the `gpu_idle` plugin checks it before claiming, `run_task.sh` started by hand waits for it |
+| `TASK_WAIT_GPU` | `spec.py shell` in `run_task.sh` | most minutes `run_task.sh` waits for a busy GPU, from the task's `res.wait_gpu` (empty = wait forever); it replaces the worker's `wait` that the resident worker command sets |
 | `TASK_KEY` | the worker | the task's name |
 | `TASK_JOBTAG` | the worker | the job name in the part log name and first line: the worker's name, plus `-<start time>` for a resident worker; set means started by a worker (one try, and the training stops once the worker is gone); unset: `<hostname>-<time>` |
 | `TASK_PART` | the worker | the part number in the part log name (`1`; unset: `1`) |
@@ -422,7 +432,7 @@ of what has stopped, runs `on_exit` and exits 1.
 | plugin | what it does |
 |---|---|
 | `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), job time limit, node-local staging dir, exit after an idle period |
-| `resident` | resident worker in a pueue group: worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, the next pass starts it again) |
+| `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
 | `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs; an entry past its end time no longer counts |
 | `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there and the usage records show no one else in the last `idle` minutes; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free (`run_task.sh` waits the same way when started by hand) |
@@ -432,17 +442,17 @@ How many tasks share a GPU and when to top up follow only this live state, never
 
 #### Executor types
 
-A machine's `scheduler` names its executor type, a module registered in `sites/executors.py` (`TYPES`: built-in `pueue` ->
-`sites/pueue.py`, `slurm` -> `sites/slurm.py`). The core reaches a type only through `executors.of(name)` / `executors.get(type)`;
+A machine's `scheduler` names its executor type, a module registered in `sites/executors.py` (`TYPES`: built-in `resident` ->
+`sites/resident.py`, `slurm` -> `sites/slurm.py`). The core reaches a type only through `executors.of(name)` / `executors.get(type)`;
 `taskq check` accepts only registered types. Each type provides (full signatures in the `sites/executors.py` docstring):
 
 | name | used by | what |
 |---|---|---|
 | `RESIDENT` | `taskq check`, `taskq status` | workers are resident, one per `workers` entry (slots); only such types may write `workers` |
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
-| `workers(name, m)`, `groups(name, ws)` | `mtab.workers`, `mtab.groups` | worker list; the pueue groups it runs on the machine |
+| `workers(name, m)` | `mtab.workers` | worker list |
 | `status_args(name)`, `read_status(A)`, `parse_status(name, raw)` | `relay.remote_status`, `site_ops status` | extra status args; the raw read on the executor (inside the bundle); the hub's parse into the remote status (`jobs`, `squeue`) |
-| `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `refill.pueue_plan`, `refill.slurm_plan`) and their problems; start them |
+| `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `refill.resident_plan`, `refill.slurm_plan`) and their problems; start them |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
 | `digest_cmd(name)` | the watch (`relay.watch_spec`) | how often and with which command the machine's agent (or `taskq hub run`) reads its scheduler's state, one bash command run in a clean environment (it sources `~/.bashrc` itself when it needs it): stdout a stable digest, no times or progress; or None |
@@ -467,7 +477,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    (`site_ops status`, one `@@JSON` line); when its bundle differs from the hub's, push the new one first and read again. When space is
    below the first `budget` item, clean up (see "Data").
 2. **Per-machine actions** (`plan`): for each task assigned to this machine in the hub queue --
-   - not yet in its queue -> `stage` (queue `taskq internal stage` in the core group: the store sends missing data, builds the view, adds it
+   - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends missing data, builds the view, adds it
      to that queue; exit 75 = no slot now: staged again `STAGE_RETRY` after it ended);
    - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
    - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
@@ -502,8 +512,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains; blobs on another
    disk are counted there), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
-4. **Do** (`finish`): carry it out, then top up workers: on a pueue machine start a worker when none is alive, the
-   previous one did not fail, and there is a ready unclaimed task of that kind there; on a Slurm machine submit jobs by the rules above.
+4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
+   not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
    How many to start is computed only here; adapters in `sites/` only read state and follow instructions.
 
 #### Failures
@@ -659,8 +669,8 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   next regular call. The agent does not interpret the commands: the hub compares hashes to learn that something on that machine
   changed. Removing an entry drops its state and stops its run, and watch commands never delay the agent's self-update.
 - Clock: the agent also runs the machine's timed commands, so crontab holds only the agent's own line. `taskq site setup` writes
-  them into `~/.config/taskq/agent-<machine>.clock.json`: on every pueue machine the boot step (`@reboot`: `on_boot.sh` or
-  `taskq boot`, output to the boot log), and each `cron` entry of `.taskq.toml` for that machine (`python3 queue/cfg.py cron <machine>`:
+  them into `~/.config/taskq/agent-<machine>.clock.json`: on a machine with `gpu_log`, the GPU usage log at `@reboot`
+  (`monitor/gpu_log.sh`), and each `cron` entry of `.taskq.toml` for that machine (`python3 queue/cfg.py cron <machine>`:
   an entry names its machine third, by default the hub) calling the `entry` setting in that machine's repo. Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
   Minutes missed while the agent was down are made up for at most `AGENT_CATCHUP` back, each command once; commands run detached and
   log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
@@ -668,14 +678,12 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   with `taskq site setup`.
 - The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock and the hub loop ("The hub loop"), in the foreground,
   as the main process of its container (`deploy/hub/`) or of a service on a bare host. Every `HUB_STEP` it runs `taskq site setup` when
-  needed (the first step, after one that failed, the pueue daemon gone), steps the clock (`@reboot` once per start of its pueue daemon, since
-  that is when the hub's tasks were interrupted), starts the file server again when it does not answer on the transfer bind, and
+  needed (the first step, after one that failed), steps the clock (`@reboot` once per boot of its host or start of its container),
+  starts the file server again when it does not answer on the transfer bind, and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`). When `taskq self update`
-  brings new code it starts itself again in place, once the new code loads; the daemon and the file server keep running. SIGTERM
-  stops the daemon (`pueue shutdown`; the next start's boot step puts back what it interrupted) and the file server. While it is up,
-  only it starts or replaces these two on the hub: `taskq site setup` and the boot step leave a missing daemon to it, transfers and
-  dry runs do not start the file server, and the file server does not exit when idle. A pass only reports them (`pueued:<hub>`,
-  `agent:<hub>`, after a few minutes) and starts neither. `taskq check` reports a
+  brings new code it starts itself again in place, once the new code loads; the file server and the hub's jobs keep running. SIGTERM
+  stops the file server. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
+  it, and it does not exit when idle. A pass only reports it (`agent:<hub>`, after a few minutes) and does not start it. `taskq check` reports a
   hub with `agent=True`.
 
 #### Hub API: the web console and other machines
@@ -807,7 +815,7 @@ Each machine's `envs` in the machine table says how to activate an env name: `('
 The description is `<config>/specs/<env>.yml` (`python`, `channels`, `conda`, `base`, `torch: {variant: {index_url, packages}}`, `pip`,
 `pip_no_deps`), and the check is the same-named `.check.py`. With `AUTO["envs"]` on, each pass looks at each machine's needed envs (those
 written as `'spec'` in the machine table's `envs`, their base envs, plus those listed in `AUTO["envs"][machine]`): missing, description
-changed, or build interrupted means queue a `taskq site env <machine> <env>` in the hub's core group (one at a time per machine); it
+changed, or build interrupted means start `taskq site env <machine> <env>` as a hub job (one at a time per machine); it
 generates a bash snippet and runs it on that machine's CPU (Slurm uses `env_job`'s srun). A new version is built in `<name>-<hash>/` and
 only after a passing check does the `<name>` symlink switch and `.ok` get written; running tasks are unaffected. Broken builds and lack of
 space report `site:<machine>:env:<env>`. Executors whose env is not ready are not chosen when assigning tasks.
@@ -858,14 +866,14 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | `queue/` | this machine's task queue |
 | `blobs/<first two>/<sha256>` | data files (may be symlinks to another disk) |
 | `data/` | data dir: task views and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
-| `state/` | `pins/`, `envs/` (env `.ok`), `hashes.db`, `view.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
+| `state/` | `jobs/` (a resident executor's workers), `pins/`, `envs/` (env `.ok`), `hashes.db`, `view.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
 | `tmp/` | half-transferred files |
 | `envs/` | envs built on this machine |
 
-Hub state dir: `relay/` (bundles and stage locks), `health/` (`proto.PUEUE_SEEN`, the pass lock `proto.PASS`), `hub-run.json` (`taskq
+Hub state dir: `relay/` (bundles and stage locks), `health/` (the pass lock `proto.PASS`), `jobs/` (the hub's jobs), `hub-run.json` (`taskq
 hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `watch.json` (what each
 executor's watch runs), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
-what relay last read on each executor, the task records of pueue tasks the core added, relay's placement record per staged task and
+what relay last read on each executor, relay's placement record per staged task and
 each distinct set of staged input links once; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
 `snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc.
 
@@ -877,7 +885,7 @@ Core source:
 | `queue/` | queue, worker, task specs, scheduling (advance, feed, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
 | `queue/flow/` | experiment table -> instances and order |
 | `queue/consumers/` | consumer plugins |
-| `sites/` | machine table (`mtab.py`), executor types (`executors.py`; pueue / Slurm: `pueue.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
+| `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
 | `sync/` | tunnel transfer |
 | `monitor/` | `taskq hub run` and its loop, the scheduling pass, pushes, GPU usage records, state summaries |
 
