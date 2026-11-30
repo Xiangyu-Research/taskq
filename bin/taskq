@@ -302,7 +302,7 @@ TREE = {
                      own_help=True),
         "eta": Cmd("Slurm executors: when each gets its next GPU (simulated from a snapshot of the whole partition; --record, --backtest, --replay)",
                    py("slurm_eta", prog="taskq site eta"), own_help=True),
-        "setup": Cmd("that machine's timed commands (no name: this machine)", sh("queue/setup.sh"), "[name]",
+        "setup": Cmd("write a machine's clock (gpu_log boot entry, cron entries) and its agent's crontab line (no name: this machine)", sh("queue/setup.sh"), "[name]",
                      "on this machine, or from the hub over ssh for another one; safe to run again"),
     }),
     "env": Group("env locks", {
