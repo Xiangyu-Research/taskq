@@ -504,9 +504,9 @@ for kind in ("now", "after", "move"):
     c.execute("INSERT INTO intent(kind, key, args, state, t) VALUES(?, 'D1/V/0', '{}', 'done', 0)", (kind,))
 c.close()
 OLD_HUB = ["logs/feed.log", "health/tick.lock", "last/advance.json", "relay/stage_toff.lock"]
-OLD_HUB5 = ["health/pueue_seen.json"]
+OLD_HUB5 = ["health/pueue_seen.json", "pueue-add"]
 KEPT_HUB = [f"{proto.JOBS}/1.log", "relay/" + proto.STAGE_LOCK.format("site-res")]
-for f in OLD_HUB + OLD_HUB5 + KEPT_HUB:
+for f in OLD_HUB + ["health/pueue_seen.json", "pueue-add/20261128-180618-1.sh"] + KEPT_HUB:
     write(os.path.join(STATE, f), "")
 for f in ("ENABLED", "gpu_pad_DISABLED", "failures/x", Q["released"] + "/" + sf(SM)):
     write(os.path.join(Q1, f), "x")
@@ -522,7 +522,7 @@ ok(f"step 4 listed: what the hub part changes, nothing changed ({diff(t5, tree()
    and "params of 4 task(s) rewritten" in out and "1 skip line(s)" in out and "1 failure line(s)" in out
    and "2 now/after intent(s), 1 stop(s) made by taskq now" in out and "queue_store, switches_pushed:site-res, tick_took" in out
    and "orphans_at" in out and "held" in out and all(f in out for f in OLD_HUB))
-ok(f"step 5 listed: the hub's record of seen pueue tasks ({out[out.find('step 5'):][:300]})",
+ok(f"step 5 listed: the hub's record of seen pueue tasks and its pueue-add scripts ({out[out.find('step 5'):][:300]})",
    "step 5: " in out and all(f in out[out.find("step 5"):] for f in OLD_HUB5))
 rc, out, err = run("--apply", real=True)
 ok(f"steps 4 and 5 --apply: exit 0, every place in format {F} ({(err or out).strip()[-600:]})",
@@ -546,7 +546,7 @@ ok("hub: retired meta and relay rows gone, the others kept",
    and c.execute("SELECT 1 FROM meta WHERE k='checked'").fetchone()
    and [n for (n,) in c.execute("SELECT name FROM relay")] == ["last_ok"])
 c.close()
-ok("hub state dir: retired logs, locks and the pueue record gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
+ok("hub state dir: retired logs, locks, the pueue record and the pueue-add scripts gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
    not any(os.path.lexists(os.path.join(STATE, f)) for f in OLD_HUB + OLD_HUB5) and not os.path.isdir(os.path.join(STATE, "last"))
    and all(os.path.exists(os.path.join(STATE, f)) for f in KEPT_HUB))
 ok(f"executor: switch files, failures/, the smoke task and its records, the data dir's smoke/ gone; other tasks and claims kept ({out[out.find('== '):][:500]})",

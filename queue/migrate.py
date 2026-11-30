@@ -86,7 +86,7 @@ OLD_QUEUE_FILES = ("ENABLED", "gpu_pad_DISABLED")
 OLD_FAILURES = "failures"
 OLD_HUB_FILES = ("logs/advance.log", "logs/feed.log", "logs/health.log", "logs/ledger.log", "logs/refill.log", "logs/relay.log",
                  "health/tick.lock", "last/advance.json", "gpu_pad/DISABLED", "ENABLED")
-OLD_HUB_FILES5 = ("health/pueue_seen.json",)
+OLD_HUB_FILES5 = ("health/pueue_seen.json", "pueue-add")
 OLD_META = ("queue_store", "tick_steps", "tick_took")
 OLD_META_PREFIX = "switches_pushed:"
 OLD_RELAY_ROWS = ("orphans_at", "held")
@@ -192,11 +192,15 @@ def hub4(ctx, say, dry):
 
 
 def remove_hub_files(home, files, dry):
-    """Remove these paths under the hub state dir and the dirs they leave empty (when not dry)."""
+    """Remove these paths under the hub state dir (a dir with its contents) and the dirs they leave empty (when not dry)."""
     if dry:
         return
     for f in files:
-        os.remove(os.path.join(home, f))
+        p = os.path.join(home, f)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        else:
+            os.remove(p)
     for d in {os.path.dirname(f) for f in files if os.path.dirname(f)}:
         with contextlib.suppress(OSError):
             os.rmdir(os.path.join(home, d))
@@ -205,7 +209,7 @@ def remove_hub_files(home, files, dry):
 def hub5(ctx, say, dry):
     files = [f for f in OLD_HUB_FILES5 if os.path.lexists(os.path.join(ctx["home"], f))]
     remove_hub_files(ctx["home"], files, dry)
-    say(f"hub state dir: files removed: {', '.join(files) or 'none'}")
+    say(f"hub state dir: removed: {', '.join(files) or 'none'}")
 
 
 def root4(ctx, say, dry):
@@ -238,7 +242,7 @@ def root4(ctx, say, dry):
 
 STEPS = [Step(4, "release 2: smoke tasks, executor switch files, per-machine failure records, retired logs and locks removed; "
                  "task params relay -> verify, machines -> place", hub=hub4, root=root4),
-         Step(5, "hub jobs and resident workers: the hub's record of seen pueue tasks removed", hub=hub5)]
+         Step(5, "hub jobs and resident workers: the hub's record of seen pueue tasks and its pueue-add scripts removed", hub=hub5)]
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
 
 
