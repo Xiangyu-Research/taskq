@@ -31,7 +31,7 @@ HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_B
 
 def compute(queue, sites, stored, now):
     M = cfg.mtab()
-    qt = {t["key"]: t for t in queue or [] if not P.is_smoke(t["key"])}
+    qt = {t["key"]: t for t in queue or []}
     tasks = {}
     for t in S.all_tasks(list(qt.values())):
         k, sp = t["key"], t["spec"]

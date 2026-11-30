@@ -123,7 +123,7 @@ Each worker of a pueue executor (each entry in `workers`):
 <!-- fields:POLICY_FIELDS -->
 | field | type | default | description |
 |---|---|---|---|
-| `AUTO` | `auto` | required | which automatic parts are on: advance, envs, revive, smoke |
+| `AUTO` | `auto` | required | which automatic parts are on: advance, envs, revive |
 | `PAUSE` | `pause` | `{}` | {machine: (until 'YYYY-MM-DD HH:MM' or None, reason)}: while paused no connections or sends; resumes automatically |
 | `HOLD` | `strs` | `()` | held steps (wildcard over step instance names, e.g. 'infer/*') |
 | `PLACE` | `place` | `{}` | {step or training recipe: [executor, ...] \| 'any'}: allowed executors in preference order; absent = 'any' (any executor with such a worker) |
@@ -133,7 +133,7 @@ Each worker of a pueue executor (each entry in `workers`):
 <!-- /fields -->
 
 - `AUTO`: `advance` (queue the next step after training), `envs` (build envs automatically; may also be `{machine: [extra prebuilt envs...]}`),
-  `revive` (restore pueued on a machine other than the hub when it stops responding), `smoke` (smoke gate). A disabled part only records "what it would do" and changes nothing.
+  `revive` (restore pueued on a machine other than the hub when it stops responding). A disabled part only records "what it would do" and changes nothing.
 - `PAUSE`: paused machines are not contacted and get no tasks; they resume automatically at the deadline (hub local time), `None` means
   paused until the entry is removed. When the backup machine is paused, results that need archiving are released directly.
 - `HOLD`: matching step instances are not queued (`advance` skips them).
@@ -286,7 +286,6 @@ Plugins are found by filename in the plugins dir (`.taskq.toml`'s `plugins`); on
 | `recipes.py` | `RECIPES`, `HOOKS` | recipes; hook `model_of` (result dir -> the model param of the task that trained it) |
 | `relay_plugins.py` | `PLUGINS`, `ACCEPTS`, `VIEW_ROOTS` | how to list inputs, build views and check results when sending to an executor (`queue/relay_plugins.py`, `sites/names.py`) |
 | `consumers.py` | `CONSUMERS` | consumer plugins (see "Consumers") |
-| `smoke.py` | `SMOKE` | smoke definitions (see "Smoke") |
 | `labels.py` | `STEPS`, `QUIET`, `PLAN_TITLES` | plain words for pushes and progress reports (`monitor/plain.py`) |
 | `executors.py` | `EXECUTORS` | more executor types `{scheduler value: module}` (see "Executor types") |
 | `readers/*.py` | `PROGRESS`, `INFO`, `TRAINED` | how to read progress, training settings and whether a round finished (`queue/spec.py` reads them, standard library only) |
@@ -310,7 +309,7 @@ ignores the file.
 | what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot each health round all use it |
 | what this round would do | `taskq plan` (read-only: the problems, downstream steps and sending of one health check) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend`, `env` and `taskq smoke` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs, then its pueue groups), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
+| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs, then its pueue groups), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
 | the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `pueue log` on a pueue executor |
 | training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
 | whether config is right | `taskq check` (`--quick` does not contact the store) |
@@ -330,7 +329,7 @@ tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those step
 The hub queue and each executor queue are the same kind of queue (`queue/taskq.py`): `tasks.jsonl` has one task per line (nice `nice`,
 arrival `order`, key, recipe, params), `claims/<key>/` is a claim (heartbeat every 5 minutes, stale after 20 minutes without one), and
 there are records for failures, skips, missing inputs, releases and stops. Task states are in `proto.STATES`. The hub keeps the same
-records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `line`, `smoke`, `switch`, `intent`), each
+records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `line`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. The hub queue has no `ENABLED` file: its master switch is the `queue` row of `switch`.
 
 A failure keeps the end of its own log: `release --failed` also writes `failtail/<key>`, the last 50 lines of the run's part log (each
@@ -510,7 +509,7 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
      `taskq nice` set meanwhile is not set back to the one the round read;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
      and again before placing and adding), and the claim is released only once its staging has ended;
-   - blocked by the bundle gate or smoke gate -> `hold`; unblocked -> `unhold`.
+   - blocked by the bundle gate -> `hold`; unblocked -> `unhold`.
    - in that queue but no longer assigned to this machine in the hub queue (released, assigned elsewhere, removed): running -> reported;
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again at the next
@@ -520,12 +519,12 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
      stagings sharing files do not send the same blob twice.
 3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
    first -> arrival order. Each task's possible executors = intersection of `PLACE[step or recipe]` and the spec's `machines`, limited to
-   machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move` or `now --on`; drop machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`, unless a
+   machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`, unless a
    failure skip expires later: `retry_at`, then it waits); a half-done task only goes
    to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
    worker kind, env ready, free slot (ready unclaimed below `READY[machine]`, negative nice does not count; when full it may swap out one
    without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains; with `blob_cap`
-   the blobs disk is counted separately), plugin accepts, bundle gate and smoke gate do not block. Input sizes are measured on the store
+   the blobs disk is counted separately), plugin accepts, bundle gate does not block. Input sizes are measured on the store
    (`site_ops probe`).
 4. **Do** (`finish`): carry it out, then top up workers: on a pueue machine start a worker when it is in its hours, none is alive, the
    previous one did not fail, and there is a ready unclaimed task of that kind there; on a Slurm machine submit jobs by the rules above.
@@ -582,7 +581,7 @@ it to an executor already holding the task). A nice set by hand differs from the
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
 operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `missing`, `pin`, `ingest`, `view`, `list`, `drop`,
-`gc`, `env_mark`; for the store, `done`, `probe`, `rm`, `export`, `pull`, `collect`, `smoke`, `archive`; and `push` for sending files.
+`gc`, `env_mark`; for the store, `done`, `probe`, `rm`, `export`, `pull`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: blobs, views, fetching
 
@@ -823,14 +822,6 @@ sends the locked files as blobs into that root, and the machine runs `conda crea
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.
-
-### Smoke
-
-With `AUTO["smoke"]` on, before a kind of task (recipe + params listed in `by` in the plugin's `smoke.py` + env) is first sent to an
-executor, a small smoke task runs there (key `_smoke/<executor>/...`, nice -1000); only after it passes are real tasks sent. Definition:
-`SMOKE = {recipe: dict(by=[param names], params=..., vars=...)}`; `params` and `vars` may be functions (real task params, store data dir)
-computed on the store. Records live in the hub database's `smoke` table, one row per executor (passed, failed, queued); a real task of that kind finishing
-there also counts as passed. `taskq smoke status`, `retry`, `adopt`.
 
 ### Format cutovers
 

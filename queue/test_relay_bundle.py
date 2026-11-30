@@ -311,11 +311,10 @@ def test_in_bundle(T, bid, path):
     assert op("done", dict(data=D, items={key: dict(out=sp["out"], done=o["done"])}), **sto)[:2] == (0, {key: []})
     rc, got, err = op("collect", dict(data=D, specs=[sp]), **sto)
     assert rc == 0 and "tasks" in got, (rc, got, err[-2000:])
-    assert op("smoke", dict(data=D, recipe="toy", names={}), **sto)[:2] == (0, {})
     rc, got, err = op("export", dict(data=D, spec=sp), **sto)
     assert rc != 0 and "dataset.json" in err and not re.search(r"ModuleNotFoundError|ImportError", err), err[-2000:]
     ok("site_ops.py in the bundle: executor status (the bundle name is this bundle) and states; store done (checks each done item on disk), collect, "
-       "smoke, export (reaches the plugin; what is missing is data, not modules)")
+       "export (reaches the plugin; what is missing is data, not modules)")
 
 
 def test_scope_and_id(T):
@@ -358,7 +357,7 @@ def test_scope_and_id(T):
     ok("bundle name: content only (16 chars); changing run_task.sh used by executors, a project file, config or the executable bit changes it; changing the core commit (VERSION) does not")
 
 
-SMOKE = {"test_worker.sh": "1", "test_worker_stop.sh": "3 4b", "test_worker_code.sh": "6e"}
+WORKER_CASES = {"test_worker.sh": "1", "test_worker_stop.sh": "3 4b", "test_worker_code.sh": "6e"}
 KEEP_FIXTURE = ("test_worker_code.sh",)  # 6e builds two more bundles from the core (without .taskq.toml) and finds config and plugins through TASKQ_CONFIG and TASKQ_PLUGINS set by fixture.sh
 
 
@@ -381,7 +380,7 @@ def test_worker_in_bundle(T):
     fx ='source "$HERE/testdata/fixture.sh"'
     bare = 'PATH=$(python3 "$HERE/testdata/fixture.py" path "$PATH") || exit 1; export PATH'  # no TASKQ_CONFIG or TASKQ_PLUGINS
     procs = {}
-    for name, ids in SMOKE.items():
+    for name, ids in WORKER_CASES.items():
         test = open(os.path.join(HERE, name)).read()
         assert fx in test, name
         dst = os.path.join(path, BQ, "in_bundle_" + name)
@@ -397,7 +396,7 @@ def test_worker_in_bundle(T):
         assert p.returncode == 0 and "all passed" in out and not [ln for ln in out.splitlines() if ln.startswith("FAIL:")] and got == want, \
             f"{name}: {got}/{want}\n" + out[-3000:] + err[-2000:]
         total += got
-    ok(f"the bundled worker ran a few test_worker*.sh cases ({', '.join(f'{n} {i}' for n, i in SMOKE.items())}): all {total} passed")
+    ok(f"the bundled worker ran a few test_worker*.sh cases ({', '.join(f'{n} {i}' for n, i in WORKER_CASES.items())}): all {total} passed")
 
 
 def test_prune(T):

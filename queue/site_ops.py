@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, missing, pin, ingest,
-                                view, list, drop, gc, env_mark, done, probe, rm, export, pull, collect, facts, smoke, archive, push
+                                view, list, drop, gc, env_mark, done, probe, rm, export, pull, collect, facts, archive, push
 """
 import base64
 import fcntl
@@ -336,7 +336,7 @@ def versioned(args, inp=None):
 
 
 def local_status():
-    return versioned(["taskq.py", "status", "--json", "--internal"])
+    return versioned(["taskq.py", "status", "--json"])
 
 
 def op_states(A):
@@ -851,23 +851,6 @@ def op_facts(A):
     executor queue computes locally); the hub queue uses it to decide state."""
     S = mods()[2]
     return S.facts(A["items"], store_dir(A))
-
-
-def op_smoke(A):
-    """recipe, names: params and vars that are functions in the smoke definition (SMOKE in the plugin's smoke.py), evaluated on
-    the store data dir → {field: value}; failing fields → {"error": {field: reason}}."""
-    mods()
-    import cfg
-    ns = dict(SMOKE={})
-    cfg.extend(ns, "smoke")
-    d, out, err = ns["SMOKE"].get(A["recipe"]) or {}, {}, {}
-    for f in ("params", "vars"):
-        if callable(d.get(f)):
-            try:
-                out[f] = d[f](dict(A.get("names") or {}), store_dir(A))
-            except Exception as e:  # noqa: BLE001
-                err[f] = f"{type(e).__name__}: {e}"
-    return dict(out, error=err) if err else out
 
 
 def op_archive(A):

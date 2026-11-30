@@ -222,11 +222,6 @@ def problem(pid, p):
             return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next check retries"
         if kind == "bundlegate":
             return f"The bundle in use on {L(part[1])} cannot run the task spec for {key_name(d.get('key', ''))}; not sending it there until a new bundle arrives"
-        if kind == "smoke":
-            k = (d.get("kind") or "").split("|")
-            what = " ".join([k[0]] + [x.split("=", 1)[1] for x in k[1:] if "=" in x and not x.startswith("env=")])
-            why = (d.get("why") or "").splitlines()[0][:120] if d.get("why") else "see taskq smoke status"
-            return f"The {what} smoke test on {L(part[1])} did not pass: {why}; such tasks are not sent there"
         if kind == "topup":
             return f"Submitting more jobs to {L(part[1])} failed; its queue will slowly drain"
         if kind == "advance":

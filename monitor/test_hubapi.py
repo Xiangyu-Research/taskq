@@ -82,8 +82,7 @@ def q(key, state, assigned=None, nice=0, note=""):
 
 
 queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-pueue", 5, "assigned to site-pueue"), q(LATE, "claimed", "site-slurm"),
-                                  q(WAIT, "claimed", "site-pueue"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed"), q(FREE, "free", nice=9),
-                                  q("_smoke/site-pueue/x", "claimed", "site-pueue")])
+                                  q(WAIT, "claimed", "site-pueue"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
 relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
@@ -138,7 +137,7 @@ ok("an unreadable hub queue: queue_ok false, the documents are still made",
 
 t = HA.tasks(NOW, d)
 T = {x["key"]: x for x in t["tasks"]}
-ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment table once, smoke tasks left out",
+ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment table once",
    tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
 ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE, keys[20], keys[21])]

@@ -54,7 +54,6 @@ import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import bundle_gate as BG  # noqa: E402
-import smoke_gate as SG  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import names as N  # noqa: E402
@@ -276,31 +275,6 @@ def again(s, step, key, since=0, code=0):
     return bool(ts) and failed(ts[-1]) and sum(map(failed, io_tasks(s, step, key, max(since, code)))) < proto.XFER_TRIES
 
 
-def smoke_step(name, mtq, t, a, k, now):
-    """Smoke task (proto.SMOKE_PREFIX): done or failed over there, or a result was recorded → record it, drop the remote task and
-    remove it from the hub queue (no fetch or archive); otherwise → None (stage and beat as usual)."""
-    key = t["key"]
-    over = SG.finished(name, key)
-    res = None
-    if a is not None:
-        if a["state"] == "done" and not proto.worker_holds(a, now):
-            res = (True, "")
-        elif a["state"] in (proto.S_FAILED, proto.S_BAD):
-            res = (False, f"{a['state']}: {a.get('note') or ''}")
-    if res is None and t["state"] == "done":
-        res = (True, "")
-    if res is None and not over:
-        return None
-    ops = [dict(op="beat", key=key)]
-    if res is not None and not over:
-        ops.append(dict(op="smoke_rec", key=key, rkey=key, ok=res[0], why=res[1]))
-    if k:
-        sp = refill.info(mtq, key)["spec"]
-        ops.append(dict(op="drop", key=key, rkey=key, cleanup=SG.smoke_dirs(sp, SG.sid_of(key)) if sp else []))
-    ops.append(dict(op="smoke_end", key=key))
-    return ops
-
-
 def plan(s, name, rs, st, now=None):
     """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state().
     An action is dict(op=beat|release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|archive|hold|unhold|failtail, key, ...); rkey: the key
@@ -357,11 +331,6 @@ def plan(s, name, rs, st, now=None):
                 owned.add(a["key"])
                 if newer_tail(a.get("fail_tail"), t.get("fail_tail")):
                     acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name)))
-            if proto.is_smoke(key):
-                sm = smoke_step(name, mtq, t, a, k, now)
-                if sm is not None:
-                    acts += sm
-                    continue
             if t["state"] == "done":
                 ft = io_task(s, "relay_fetch", key, t.get("since") or 0)
                 at = io_task(s, "relay_archive", key, t.get("since") or 0)
@@ -395,12 +364,6 @@ def plan(s, name, rs, st, now=None):
                             acts.append(dict(op="archive", key=key))
                         continue
                 acts.append(dict(op="release", key=key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)")))
-                sp = refill.info(mtq, key)["spec"]
-                try:
-                    if sp and sp.get("recipe") and SG.on():
-                        acts.append(dict(op="smoke_real", key=key, mark=SG.mark(name, sp)))
-                except ValueError:
-                    pass
                 continue
             acts.append(dict(op="beat", key=key))
             if t["state"] == "stopped" and not (a and a["state"] == "done"):
@@ -504,7 +467,7 @@ def plan(s, name, rs, st, now=None):
             elif a["state"] in ("claimed", "busy"):
                 stuck[alert_id("site", name, "orphan", real)] = alert(f"{L} is running {real}, but the hub queue does not have it claimed there; compare the hub queue and the {L} queue",
                                                                       unknown=False, state=a["state"], assigned=(m or {}).get("worker"))
-            elif a["state"] == "done" and not (m and m["state"] == "done") and not proto.is_smoke(real):
+            elif a["state"] == "done" and not (m and m["state"] == "done"):
                 # finished here, but the hub queue no longer has it on this machine (released, assigned elsewhere or removed) and does
                 # not show it as done: its results exist only here, so fetch them first; they are dropped once the store has them
                 if not proto.worker_holds(a, now):  # a worker still holding it is still writing results
@@ -534,7 +497,7 @@ def plan(s, name, rs, st, now=None):
 
 
 def site_for(name, rs, st, mtq):
-    """This machine's room this round → (refill.Site, smoke gate) or (None, reason not to assign).
+    """This machine's room this round → (refill.Site, None) or (None, reason not to assign).
     Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count READY per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
     staged) and add back what they have already written (out_used)."""
@@ -571,15 +534,13 @@ def site_for(name, rs, st, mtq):
     idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=refill.out_gb(spec[t["key"]]))
                    for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
                for k in kinds}
-    sg = SG.Gate(name, rs, mtq)
-
     def block(key, sp):
         g = gate(name, rs, mtq, key)
-        return f"the bundle {g[0]} in use cannot run this spec ({g[1]})" if g else sg.verdict(key, sp)
+        return f"the bundle {g[0]} in use cannot run this spec ({g[1]})" if g else None
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
                        M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), (blobk, rs.get("blob_free", rs.get("free", 0)) / 1e9),
-                       c["budget"][1], block=block, took=sg.took, idle=idle_by, busy=bool(on))
-    return site, sg
+                       c["budget"][1], block=block, idle=idle_by, busy=bool(on))
+    return site, None
 
 
 def held_all(ctxs):
@@ -591,11 +552,11 @@ def held_all(ctxs):
     return refill.holders(views, lambda n: M.is_exec(n) and not M.paused(n))
 
 
-def assign(s, ctxs, stuck=None, notes=None, placed=None):
+def assign(s, ctxs, stuck=None, placed=None):
     """Assign every unclaimed task in the hub queue to executors in one pass (refill.choose). ctxs {executor: dict(rs=remote
-    state or None, st=load_state())}. → ({executor: [actions]} (take, drop + release when yielding to make room, smoke_add
-    from the smoke gate, ...), {executor: why it got nothing}). Tasks skipped by every possible executor alert tqblocked; smoke
-    gate alerts go to stuck and its shadow-mode notes to notes; placed (a dict) gets refill.choose's why and by_site."""
+    state or None, st=load_state())}. → ({executor: [actions]} (take, drop + release when yielding to make room),
+    {executor: why it got nothing}). Tasks skipped by every possible executor alert tqblocked; placed (a dict) gets
+    refill.choose's why and by_site."""
     stuck = {} if stuck is None else stuck
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     if not mtq or not mtq.get("enabled") or mtq.get("paused"):
@@ -613,24 +574,16 @@ def assign(s, ctxs, stuck=None, notes=None, placed=None):
         except Exception as e:  # noqa: BLE001
             bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
     specs = {t["key"]: (t.get("recipe"), t["spec"]) for t in tasks}
-    sites, gates, why = {}, {}, {}
+    sites, why = {}, {}
     for n, c in ctxs.items():
         if c.get("rs") is None:
             why[n] = "unreachable"
             continue
-        site, sg = site_for(n, c["rs"], c["st"], mtq)
+        site, no = site_for(n, c["rs"], c["st"], mtq)
         if site is None:
-            why[n] = sg
+            why[n] = no
             continue
-        sites[n], gates[n] = site, sg
-        for t in tasks:  # smoke gate: for tasks this machine can take with a matching kind and envs, queue a smoke and alert if not past it (whether or not there is room this round)
-            rec, sp = specs[t["key"]]
-            try:
-                if n in refill.places(rec, sp) and n not in (t.get("skipped_by") or []) and refill.kind_of(sp) in site.room \
-                        and set(S.envs_of(sp)) <= site.envs:
-                    sg.verdict(t["key"], sp)
-            except Exception as e:  # noqa: BLE001
-                bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
+        sites[n] = site
     need = {p for t in tasks for p in specs[t["key"]][1].get("inputs") or [] if any(p not in x.ready for x in sites.values())}
     try:
         sizes = refill.data_sizes(need, lambda pats: RM.store_op("probe", dict(pats=pats, size=True)))
@@ -657,11 +610,7 @@ def assign(s, ctxs, stuck=None, notes=None, placed=None):
             ops += [dict(op="drop", key=w["key"], rkey=w["key"]),
                     dict(op="release", key=w["key"], why=f"yielded to higher-priority {t['key']} (nice {t['nice']} < {w['nice']})")]
         ops += [dict(op="take", key=t["key"], nice=t["nice"]) for t in site.take]
-        sg = gates[n]
-        stuck.update(sg.alerts)
-        if notes is not None:
-            notes.setdefault(n, []).extend(sg.notes)
-        out[n] = ops + sg.ops()
+        out[n] = ops
         if not out[n]:
             mine = sorted({r for pairs in res["by_site"].values() for site, r in pairs if site == n})
             why[n] = ", ".join(mine[:3]) or "no task in the queue can go to it"
@@ -687,20 +636,6 @@ def newer_tail(remote, hub):
 
 def label(op, key):
     return f"{op}:{key}"
-
-
-def smoke_tail(name, rkey, n=20):
-    """Why a smoke task failed: the last lines of the remote failure record and the last n lines of the newest part log;
-    cannot read → ""."""
-    r, sk = R.q(RM.root(name)), shlex.quote(proto.safe(rkey))
-    cmd = (f"tail -n 3 {r}/{ROOT['queue']}/{proto.QUEUE['failures']}/{sk} 2>/dev/null; "
-           f"f=$(ls -t {r}/{ROOT['data']}/{proto.TASK_LOGS}/{sk}{proto.SAFE}* 2>/dev/null | head -1); "
-           f'[ -n "$f" ] && tail -n {n} "$f"')
-    try:
-        rc, out, _ = RM.rsh(name, cmd, timeout=60)
-    except Exception:  # noqa: BLE001
-        return ""
-    return out.strip()
 
 
 def hub_nice(key):
@@ -746,31 +681,8 @@ def execute(name, acts, s, run_add=None, stuck=None):
         if k in lost:
             continue
         try:
-            if a["op"] == "smoke_add":  # add to the hub queue, then claim it (take → stage)
-                ok, m = SG.enqueue(name, a)
-                msgs.append(m)
-                if ok is None:  # one is already queued
-                    continue
-                if not ok:
-                    stuck[alert_id("smoke", name, a["mark"]["kid"])] = alert(m, machine=name, kind=a["mark"]["kind"], why=m, key=k)
-                    continue
-                a = dict(op="take", key=k, nice=proto.SMOKE_NICE)
-            if a["op"] in ("release", "smoke_end") and k in kept:
+            if a["op"] == "release" and k in kept:
                 msgs.append(f"{k} was not removed from {L}; not releasing yet")
-            elif a["op"] == "smoke_fail":
-                SG.record(name, a["mark"], state="failed", src="smoke", key=None, bundle=None, why=a["why"][-600:])
-                msgs.append(f"smoke for {a['mark']['kind']} on {L} did not pass: {a['why'][-200:]}")
-            elif a["op"] == "smoke_rec":
-                why = a["why"] if a["ok"] else (a["why"] + "\n" + smoke_tail(name, a["rkey"])).strip()
-                SG.finish(name, k, a["ok"], why)
-                msgs.append(f"smoke {k} on {L} {'passed' if a['ok'] else 'did not pass: ' + why[-200:]}")
-            elif a["op"] == "smoke_end":
-                master(f"release --worker {name} -- {shlex.quote(k)}")
-                r = master(f"remove -- {shlex.quote(k)}")
-                msgs.append(f"smoke {k} removed from the hub queue for {L}" if r[0] in (0, proto.EXIT["gone"]) else f"could not remove smoke {k} for {L}: {RM.err_tail(r[1], 150)}")
-            elif a["op"] == "smoke_real":
-                if SG.real_done(name, a["mark"]):
-                    msgs.append(f"the real {a['mark']['kind']} task {k} on {L} is done; recorded as passing smoke")
             elif a["op"] == "release":
                 r = master(f"release --worker {name}" + (f" --skip {shlex.quote(a['skip'])}" if a.get("skip") else "") + f" -- {shlex.quote(k)}")
                 msgs.append(f"{L} released {k}: {a['why']}" if r and r[0] == 0 else f"{L} failed to release {k}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
@@ -962,9 +874,9 @@ def run_all(s, dry=False, times=None):
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
         lap(f"prepare:{name}")
-    snotes, placed = {}, {}
+    placed = {}
     try:
-        more, why = assign(s, ctxs, stuck, snotes, placed)
+        more, why = assign(s, ctxs, stuck, placed)
     except Exception as e:  # noqa: BLE001
         more, why = {}, {n: "assignment failed" for n in ctxs}
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
@@ -976,7 +888,7 @@ def run_all(s, dry=False, times=None):
     lap("assign")
     for name, c in ctxs.items():
         try:
-            ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), snotes.get(name) or [], dry)
+            ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), dry)
         except Exception as e:  # noqa: BLE001
             ev, st_ = [], {alert_id("relay", name): f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]}
         events += ev
@@ -1118,11 +1030,9 @@ def push_switches(name, rs, dry, now=False, run=None):
     return msgs, stuck
 
 
-def finish(s, name, c, more, why, snotes, dry):
+def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
     L, rs, acts, stuck, notes = RM.conf(name)["label"], c["rs"], c["acts"], c["stuck"], c["notes"]
-    if snotes and not dry and C.changed(f"smoke_{name}", snotes):
-        log(snotes, name)
     sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
     stuck.update(sst)
     notes = notes + sw

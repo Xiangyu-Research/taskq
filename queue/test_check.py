@@ -262,41 +262,6 @@ for d in ("D101_alpha", "D103_alpha_one", "D111_beta", "D116_gamma"):
 rc, out, err = run("--only", "raw", env={"TASKQ_CONFIG": rawc})
 ok("raw: all there -> pass", rc == 0 and "ERROR [" not in err)
 
-# a store whose bundle is older than this core (no site_ops.py): a note, not a problem; a store whose site_ops.py raises: a problem
-def old_store(script=None):
-    root = os.path.join(fixture.tmpdir(), "oldroot")
-    conda = fixture.store_bundle(root)
-    cur = os.path.join(root, "code", "current")
-    old = os.path.join(root, "code", "old0000000000000")
-    shutil.copytree(cur, old, symlinks=True)
-    os.remove(os.path.join(old, "scripts", "taskq"))
-    os.makedirs(os.path.join(old, "scripts", "taskq", "queue"))
-    if script is not None:
-        with open(os.path.join(old, "scripts", "taskq", "queue", "site_ops.py"), "w", encoding="utf-8") as f:
-            f.write(script)
-    shutil.rmtree(cur)
-    os.symlink(old, cur)
-    data = fixture.tmpdir()
-    conf = os.path.join(fixture.tmpdir(), "config")
-    shutil.copytree(os.environ["TASKQ_CONFIG"], conf, ignore=shutil.ignore_patterns("__pycache__"))
-    edit("machines.py", 'root="~/demo_root", data="/data/others/DEMO_DATA", conda=(FAKE_CONDA, "base0")',
-         f'root={root!r}, data={data!r}, conda=({conda!r}, "base0")', d=conf)
-    plug = os.path.join(fixture.tmpdir(), "plugins")
-    shutil.copytree(os.environ["TASKQ_PLUGINS"], plug, ignore=shutil.ignore_patterns("__pycache__"))
-    with open(os.path.join(plug, "smoke.py"), "w", encoding="utf-8") as f:
-        f.write('SMOKE = {"toy": dict(by=["variant"], params=lambda tp, data: dict(ds="SMOKE", frag="0"))}\n')
-    return run("--quick", env={"TASKQ_CONFIG": conf, "TASKQ_PLUGINS": plug})
-
-
-rc, out, err = old_store()
-notes = [ln for ln in err.splitlines() if "older than this core" in ln]
-ok("a store bundle older than the core: a note once per check run, no problem, exit 0",
-   rc == 0 and "ERROR [" not in err and len(notes) == 1 and "NOTE  [tasks]" in notes[0]
-   and "store-side smoke evaluation skipped" in notes[0])
-rc, out, err = old_store('def op_smoke(A):\n    raise RuntimeError("store side failed")\n\n\nop_smoke(None)\n')
-ok("the same store with a site_ops.py that raises: still a problem",
-   rc == 1 and "ERROR [tasks]" in err and "was not checked to the end" in err and "store side failed" in err)
-
 # broken experiment tables (edit cached experiments and order in-process)
 import check as K  # noqa: E402
 import experiments as E  # noqa: E402
@@ -351,34 +316,6 @@ for e in exps:
 ok("no executor with such a worker has all the envs a step needs", "nosuch_env" in problems("steps"))
 restore()
 ok("after restoring there are no problems", not problems("experiments", "flow", "steps"))
-
-# smoke definition: function fails, env param not in by, output not under {smoke} -> reported per task
-DEF = dict(by=["variant", "env"], params=dict(ds="SMOKE", frag="0", model="smoke/{smoke}"), vars={})
-smk = lambda: "\n".join(m for _, m in K.run(only=["tasks"]).problems if "smoke" in m)  # noqa: E731
-try:
-    K.SG.SMOKE["toy"] = DEF
-    ok("smoke definition fine: nothing reported", not smk())
-    # params that are functions are computed on the store: really run the store's site_ops smoke; the plugin there (the bundle's .taskq.toml) has the same definition
-    bad_smoke = fixture.tmpdir()
-    with open(os.path.join(bad_smoke, "smoke.py"), "w", encoding="utf-8") as f:
-        f.write('SMOKE = {"toy": dict(by=["variant", "env"], params=lambda tp, data: 1 / 0)}\n')
-    fixture.store_bundle(STORE_ROOT, [bad_smoke])
-    py, K.SG.RM.py = K.SG.RM.py, lambda name: os.path.join(conda, "bin", "python3")
-    try:
-        K.SG.SMOKE["toy"] = dict(DEF, params=lambda tp, data: 1 / 0)
-        ok("params() fails (computed on the store): smoke definition failed reported", "smoke definition failed" in smk() and "ZeroDivisionError" in smk())
-        K.SG.RM.py = lambda name: os.path.join(bad_smoke, "no_python3")
-        lines = smk().splitlines()
-        ok(f"store-side error (unrelated to the task): reported once per recipe ({lines})", len(lines) == 1 and "was not checked to the end" in lines[0])
-    finally:
-        K.SG.RM.py = py
-        fixture.store_bundle(STORE_ROOT)
-    K.SG.SMOKE["toy"] = dict(DEF, by=["variant"], params=dict(DEF["params"], env="alt"))
-    ok("smoke task uses another env: env differs reported", "env" in smk())
-    K.SG.SMOKE["toy"] = dict(DEF, params=dict(ds="SMOKE", frag="0"))
-    ok("output not under a {smoke} dir: reported", "{smoke}" in smk())
-finally:
-    K.SG.SMOKE.pop("toy", None)
 
 # tables with errors next to the test table (fixture.BAD_TABLES; last: experiments' cache is replaced): each entry left out is
 # reported once under experiments, the later groups check what loaded

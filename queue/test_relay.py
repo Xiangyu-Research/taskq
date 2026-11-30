@@ -586,7 +586,7 @@ def test_assign():
         stuck = {}
         out, why = relay.assign(s or S0(mt), {n: dict(rs=rs, st=c) for n, (rs, c) in ctxs.items()}, stuck, {})
         return {n: [(a["op"], a["key"]) for a in v] for n, v in out.items()}, why, stuck
-    with sites_as({}), patched(relay.RM, store_op=probe), pdict(relay.P.AUTO, smoke=False), pdict(relay.P.READY):
+    with sites_as({}), patched(relay.RM, store_op=probe), pdict(relay.P.READY):
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
         assert probed[-1] == ["prepared/D2_y", "prepared/D3_z"], probed  # do not measure what is already over there (D1_x)
@@ -840,7 +840,7 @@ def test_log_site():
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
             patched(relay, topup=lambda n, rs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
-        relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", [], False)
+        relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
     with patched(relay, remote_status=lambda n: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
@@ -864,8 +864,8 @@ def test_paused():
     ctx = lambda n: dict(rs={}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
     with pdict(relay.P.PAUSE, **{NAME: (None, "test")}), \
             patched(relay, prepare=lambda s, n, dry: (seen.append(n), ctx(n))[1],
-                    assign=lambda s, ctxs, stuck, notes, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
-                    finish=lambda s, n, c, more, why, sn, dry: (seen.append(("finish", n)), ([], {}))[1]):
+                    assign=lambda s, ctxs, stuck, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
+                    finish=lambda s, n, c, more, why, dry: (seen.append(("finish", n)), ([], {}))[1]):
         relay.run_all(s, dry=True)
         assert NAME not in seen and ("assign", sorted(n for n in M.executors() if n != NAME)) in seen, seen
         assert ("finish", NAME) not in seen and ("finish", "site-pueue") in seen, seen
@@ -1993,8 +1993,7 @@ def test_site_status_format():
     import taskq
     sp = dict(env="e1")
     rs = dict(taskq=dict(enabled=True, tasks=[dict(key="a/b", nice=3, state="claimed", note="", spec=sp),
-                                             dict(key="a/c", nice=0, state="done", note="", spec=sp),
-                                             dict(key=proto.SMOKE_PREFIX + "x/y", nice=0, state="free", note="", spec=sp)]),
+                                             dict(key="a/c", nice=0, state="done", note="", spec=sp)]),
               free=5e9, bundle="b1", squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"],
                                              ["3", "c", "PENDING", "0:00", "q", "(Priority)"]])
     saved = relay.remote_status
@@ -2009,9 +2008,8 @@ def test_site_status_format():
     assert out.startswith(taskq.queue_text(rs["taskq"]) + "\n"), out
     lines = taskq.queue_text(rs["taskq"]).splitlines()
     assert lines[0] == "master switch: on; 2 tasks" and len(lines) == 3 and "a/b" in lines[1] and "a/c" not in out, lines
-    assert lines[2] == "claimed 1; done 1; 1 smoke (taskq smoke status)", lines
+    assert lines[2] == "claimed 1; done 1", lines
     assert "5 GB free; code b1; jobs 1 running, 2 queued (Priority 2)" in out, out
-    assert len(taskq.queue_text(rs["taskq"], internal=True).splitlines()) == 4
 
 
 if __name__ == "__main__":

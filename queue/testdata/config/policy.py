@@ -6,7 +6,7 @@ import cfg  # the core module reads config; the core's queue/ is already on sys.
 
 QR = cfg.rel("queue")  # scheduler code's queue/ under the repo root (scripts/taskq/queue when embedded, queue in a standalone checkout)
 
-AUTO = dict(advance=True, envs=True, revive=True, smoke=True)
+AUTO = dict(advance=True, envs=True, revive=True)
 
 PAUSE = {
 }

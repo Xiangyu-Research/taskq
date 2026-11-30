@@ -1,7 +1,7 @@
 """Example "how to use it" (fields in queue/schema.py, taskq machines fields): all automatic parts off, plan only prints what it
 would do. The full form is in queue/testdata/config/policy.py.
 """
-AUTO = dict(advance=False, envs=False, revive=False, smoke=False)
+AUTO = dict(advance=False, envs=False, revive=False)
 
 PAUSE = {}
 

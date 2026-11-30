@@ -62,7 +62,7 @@ def head(now):
 
 def rower(d):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
-    queue = [t for t in (d["queue"] or {}).get("tasks") or [] if not P.is_smoke(t["key"])]
+    queue = list((d["queue"] or {}).get("tasks") or [])
     qt = {t["key"]: t for t in queue}
     rank = {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
 

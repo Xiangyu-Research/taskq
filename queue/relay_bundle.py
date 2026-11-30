@@ -98,7 +98,7 @@ RUNTIME = (
     "queue/on_boot.sh", "queue/setup.sh", "queue/install_pueue.sh", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/pueue.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
-    # used by store operations (site_ops export, push, pull, collect, smoke, archive)
+    # used by store operations (site_ops export, push, pull, collect, archive)
     "sites/names.py", "queue/relay_plugins.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
     "queue/archive_task.sh",
     # run over there by self migrate (migrate.py root, from the new bundle before it is switched)

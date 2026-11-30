@@ -140,7 +140,7 @@ def push_nice(name, keys, nice, dry=False):
     why = unreachable(name)
     if why:
         return [f"{L}: not contacted ({why}); {later}"]
-    r = rtq(name, "status --json --internal")
+    r = rtq(name, "status --json")
     q = S.json_in(r[1]) if r and r[0] == 0 else None
     if not isinstance(q, dict):
         return [f"{L}: cannot read its queue ({err_tail((r or [0, 'ssh unreachable'])[1], 150)}); {later}"]

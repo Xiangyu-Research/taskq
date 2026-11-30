@@ -159,7 +159,7 @@ ok("half-done, that executor full: wait for it, do not start over elsewhere", go
 got, res = pick([ctq("h/4")], [site("site-pueue", dict(gpu=1))], held={"h/4": ["site-slurm"]})
 ok("half-done, that executor unreachable this round: not sent, name it", got == {} and "site-slurm" in res["why"]["h/4"])
 got, _ = pick([ctq("o/1")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1))], only={"o/1": dict(to="site-slurm", restart=False)})
-ok("only (taskq move / now --on): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
+ok("only (taskq move): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
 got, res = pick([ctq("o/2")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
 ok("only, that executor full: waits for it", got == {} and "site-slurm: full" in res["why"]["o/2"])
 got, res = pick([ctq("o/3", step="p1")], [site("site-pueue", dict(gpu=1))], only={"o/3": dict(to="site-pueue", restart=False)})
@@ -207,10 +207,8 @@ got, res = pick([ctq("e/1", env="stats")], [site("site-pueue", dict(gpu=1), envs
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})
 got, _ = pick([ctq("k/c", device="cpu")], [site("site-pueue", dict(gpu=1)), site("site-slurm", dict(gpu=1, cpu=1))])
 ok("executor without this worker kind is not used", got == {"k/c": "site-slurm"})
-told = []
-got, res = pick([ctq("b/1")], [site("site-pueue", dict(gpu=1), block=lambda k, sp: "bundle cannot run it"),
-                               site("site-slurm", dict(gpu=1), took=lambda k, sp: told.append(k))])
-ok("blocked executor is not used; taking tells took", got == {"b/1": "site-slurm"} and told == ["b/1"])
+got, res = pick([ctq("b/1")], [site("site-pueue", dict(gpu=1), block=lambda k, sp: "bundle cannot read it"), site("site-slurm", dict(gpu=1))])
+ok("blocked executor is not used", got == {"b/1": "site-slurm"})
 ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-pueue", dict(gpu=1))],
                                      held={"o/1": ["site-pueue"]})[0]) == ["o/2"])
 ok("data_sizes: bytes measured on the store -> GB; missing or no match -> None",

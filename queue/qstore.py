@@ -180,27 +180,6 @@ class FileStore:
     def enabled(self):
         return os.path.exists(self.path(Q["enabled"]))
 
-    # ---- smoke records (hub; smoke_gate.py) ----
-    def smoke_get(self, site):
-        try:
-            with open(self.path(proto.SMOKE_DIR, f"{site}.json")) as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
-
-    def smoke_put(self, site, recs):
-        os.makedirs(self.path(proto.SMOKE_DIR), exist_ok=True)
-        write_json(self.path(proto.SMOKE_DIR, f"{site}.json"), recs)
-
-    def smoke_sites(self):
-        return sorted(f[:-5] for f in self.names_in(proto.SMOKE_DIR) if f.endswith(".json"))
-
-    def names_in(self, sub):
-        try:
-            return os.listdir(self.path(sub))
-        except OSError:
-            return []
-
 
 class DbStore:
     db = True
@@ -343,20 +322,6 @@ class DbStore:
     def enabled(self):
         return self.q("SELECT 1 FROM switch WHERE name='queue' AND target='' AND value='off' AND (until IS NULL OR until > ?)",
                       (time.time(),)).fetchone() is None
-
-    # ---- smoke records ----
-    def smoke_get(self, site):
-        r = self.q("SELECT body FROM smoke WHERE site=?", (site,)).fetchone()
-        try:
-            return json.loads(r[0]) if r else {}
-        except ValueError:
-            return {}
-
-    def smoke_put(self, site, recs):
-        self.q("INSERT OR REPLACE INTO smoke(site, body) VALUES(?,?)", (site, json.dumps(recs, ensure_ascii=False, indent=1)))
-
-    def smoke_sites(self):
-        return sorted(r[0] for r in self.q("SELECT site FROM smoke"))
 
 
 def hub_db():

@@ -44,7 +44,7 @@ Put a `.taskq.toml` in the project root naming the config and plugins dirs (rela
 
 ```toml
 config = "config"        # the dir holding machines.py and policy.py
-plugins = ["plugins"]    # plugins dir (recipes.py, relay_plugins.py, consumers.py, smoke.py, labels.py, readers/)
+plugins = ["plugins"]    # plugins dir (recipes.py, relay_plugins.py, consumers.py, labels.py, readers/)
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
@@ -129,9 +129,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--record` for a periodic job, `--backtest`, `--replay`) |
 | `taskq site setup` | pueue daemon, groups, agent clock (no name: this machine; takes the table name only; another machine's bundle is brought up to date first) |
 | `taskq env lock` | resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere) |
-| `taskq smoke status` | each machine's records ([executor] [--json]) |
-| `taskq smoke retry` | queue failed kinds again (<executor> [kind]) |
-| `taskq smoke adopt` | mark kinds of assigned tasks that finished and were released as passed ([--dry-run]) |
 | `taskq exp list` | list experiments |
 | `taskq exp tasks` | expanded tasks (--json) |
 | `taskq exp env-of` | model dir -> the env used to train it |
@@ -243,7 +240,7 @@ and `bin/taskq` mean the full suite):
 | `queue/spec.py`, `queue/recipes.py` | `test_spec.py` |
 | `queue/experiments.py` | `test_experiments_cli.py`, `test_example.py` |
 | `queue/flow/` | `test_flow_compile.py`, `test_advance.py` |
-| `queue/advance.py` | `test_advance.py`, `test_smoke.py` |
+| `queue/advance.py` | `test_advance.py` |
 | `queue/feed.py` | `test_feed.py` |
 | `queue/refill.py` | `test_refill.py`, `test_relay.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_races.py`, `test_bundle_paths.py` |
@@ -251,7 +248,6 @@ and `bin/taskq` mean the full suite):
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `queue/bundle_gate.py` | `test_bundle_gate.py` |
 | `queue/relay_plugins.py`, `sites/names.py` | `test_relay_plugins.py` |
-| `queue/smoke_gate.py` | `test_smoke.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py` |
 | `queue/archive_task.sh` | `test_archive_task.sh` |

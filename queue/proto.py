@@ -297,7 +297,7 @@ RELEASE_WHY = dict(back="back",        # normal release: stopped, time limit, st
 STATUS_DOC = (
     ("taskq status --json: the hub queue", dict(
         enabled="the hub queue's master switch is on (tasks are sent out)",
-        tasks="one entry per task (smoke tasks left out), fields below",
+        tasks="one entry per task, fields below",
         recent_failures=f"failures recorded in the last {PAUSE_WINDOW // 3600} h; paused is true at {PAUSE_N} or more",
         paused="claiming is paused after too many recent failures",
         recent_skips="{executor: how many tasks it released as unable to run in the last 24 h}")),
@@ -419,7 +419,6 @@ ALERT_RULES = dict(
     relaystage=dict(cause="relaystage:{machine}:{step}"),
     relayadd=dict(cause="relayadd:{machine}:{op}"),
     site=dict(cause="site:{machine}:{sub}"),
-    smoke=dict(cause="smoke:{machine}"),
     bundlegate=dict(cause="bundlegate:{machine}"),
     advance=dict(cause="advance:{step}"),
     pueue=dict(cause="pueue:{machine}:{step}"),
@@ -587,7 +586,6 @@ AUTO_SWITCHES = {  # policy.AUTO switches
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
     "envs": "build and switch executors' spec envs from lock files (True, or {machine: [env or (env, variant)]} for extra prebuilt ones, sites/envs.py)",
     "revive": "health check restores pueued when it is gone",
-    "smoke": "run a smoke task the first time an executor trains a kind, and after an env switch",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
 # switch overrides policy.py until it is cleared or expires; executors get theirs in ROOT["overrides"] and the GPU pad file.
@@ -604,16 +602,6 @@ SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq 
 SWITCH_TOP = ("version", "switches")
 PUEUE_SEEN = "pueue_seen.json"  # in the health check's state dir: {pueue machine: {t: last time pueued was seen, running: [groups running then]}} (for revive)
 
-# ---------------- smoke (smoke_gate.py) ----------------
-SMOKE_PREFIX = "_smoke/"   # smoke task key: _smoke/<executor>/<kind id>-<time>-<random> ({smoke} = <executor>-<kind id>-<time>-<random>)
-SMOKE_DIR = "smoke"        # in the hub queue: smoke/<executor>.json, whether each kind passed on that machine
-SMOKE = ("ok", "failed", "queued")  # recorded state
-SMOKE_NICE = -1000         # smoke task nice (runs first)
-ALERTS["smoke"] = ("machine", "kind")  # smoke failed (kind = kind id)
-
-
-def is_smoke(key):
-    return str(key or "").startswith(SMOKE_PREFIX)
 ENV_BUILD = "env_build"    # step name of a task that builds an env for an executor (task record, pueue label env_build:<machine>:<env>): queued in the hub core group (IO_GROUP), env built on that executor
 RELAY_OWNED = ("relay_stage", "relay_fetch", "relay_archive", ENV_BUILD)  # IO_GROUP steps relay.py watches and reports itself (relaystage, relayfetch, site:<machine>:env): the health check does not report their pueue failures again
 
@@ -963,7 +951,7 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
-# hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK] (never smoke tasks): experiment table order, then tasks only in the queue
+# hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
 # --json (its own times are text); page: the text taskq show prints

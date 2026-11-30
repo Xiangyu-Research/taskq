@@ -92,7 +92,7 @@ def build(d, now):
     [dict(id, text, since, more)]; notices: names; machines: [dict(name, label, paused, read, age, stale, count, slots, later,
     windows, jobs, held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
-    qt = {t["key"]: t for t in (q or {}).get("tasks") or [] if not P.is_smoke(t["key"])}
+    qt = {t["key"]: t for t in (q or {}).get("tasks") or []}
     relay = d["relay"]
     tasks = TS.compute(list(qt.values()), relay, d.get("stored", ()), now)
     machines = []
@@ -139,8 +139,8 @@ def build(d, now):
         s[t["word"]] += 1
     soon = sorted((t for t in tasks.values() if t["eta"] and 0 <= t["eta"].timestamp() - now.timestamp() <= P.SUMMARY_WINDOW),
                   key=lambda t: t["eta"])
-    ch = [c for c in d["changes"] if not P.is_smoke(c["key"])]
-    failed = {c["key"] for c in d.get("failed") or [] if not P.is_smoke(c["key"])}
+    ch = d["changes"]
+    failed = {c["key"] for c in d.get("failed") or []}
     return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, notices=sorted(d["notices"]), machines=machines,
                 tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed))
 

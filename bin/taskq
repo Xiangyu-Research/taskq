@@ -148,7 +148,7 @@ def cmd_status(argv, prog):
     hub = tq.here() == tq.queue_host()
     if "--all" in argv and ("--json" in argv or not hub):
         return call("overview", [a for a in argv if a != "--all"], prog)
-    if hub and not {"--json", "--queue", "--internal"} & set(argv):
+    if hub and not {"--json", "--queue"} & set(argv):
         return call("summary", argv, prog)
     return call("taskq", ["status", *[a for a in argv if a != "--queue"]], "taskq")
 
@@ -322,12 +322,6 @@ TREE = {
         "set": Cmd("post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text)", py("notice", "set", prog="taskq notice"), own_help=True),
         "clear": Cmd("remove (<name>...)", py("notice", "clear", prog="taskq notice"), own_help=True),
     }),
-    "smoke": Group("smoke gate: the first time a kind of task is sent to an executor, run a smoke test", {
-        "status": Cmd("each machine's records ([executor] [--json])", py("smoke_gate", "status", prog="taskq smoke"), own_help=True),
-        "retry": Cmd("queue failed kinds again (<executor> [kind])", py("smoke_gate", "retry", prog="taskq smoke"), own_help=True),
-        "adopt": Cmd("mark kinds of assigned tasks that finished and were released as passed ([--dry-run])", py("smoke_gate", "adopt", prog="taskq smoke"),
-                     own_help=True),
-    }),
     # experiments
     "exp": Group("experiment table", {
         "list": Cmd("list experiments", cmd_exp("list"), own_help=True),
@@ -402,7 +396,7 @@ SECTIONS = [("queue", ["add", "set", "nice", "show", "status", "stop", "resume",
             ("one-step operations", ["move", "intents"]),
             ("scheduling", ["tick", "plan", "problems", "notice", "events", "note", "progress", "notify"]),
             ("switches", ["switches", "queue", "drain", "pause", "hold"]),
-            ("executors and experiments", ["site", "env", "smoke", "exp"]),
+            ("executors and experiments", ["site", "env", "exp"]),
             ("dependencies", ["dag"]),
             ("reading the hub from another machine", ["login", "logout", "device"]),
             ("other", ["tunnel", "pad", "pueue-add", "check", "path", "machines", "self"])]
@@ -431,7 +425,7 @@ def unknown(name, choices, prog):
     return USAGE
 
 
-READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "pueue-status", "site status", "smoke status",
+READ_ONLY = {"status", "problems", "events", "show", "log", "progress", "wait", "pueue-status", "site status",
              "switches", "intents", "hub get", "device list"}
 
 

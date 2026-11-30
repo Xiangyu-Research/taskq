@@ -1234,7 +1234,7 @@ def local_status(full=None):
 
 def run(args):
     """taskq.py <args> in this process (argument list or a shell string) -> (exit code, stdout, stderr): the hub's own rounds
-    edit the hub queue this way (relay, smoke_gate, advance)."""
+    edit the hub queue this way (relay, advance)."""
     import contextlib
     import io
     argv = shlex.split(args) if isinstance(args, str) else [str(x) for x in args]
@@ -1285,22 +1285,18 @@ def cmd_status(a):
         print(f"cannot read queue state: {e}", file=sys.stderr)
         return 1
     if a.json:
-        if not a.internal:
-            s["tasks"] = [t for t in s["tasks"] if not proto.is_smoke(t["key"])]
         S.json_out({"version": proto.VERSION, **s})
         return 0
-    print(queue_text(s, internal=a.internal))
+    print(queue_text(s))
     if bad_lines():
         print(bad_lines(), file=sys.stderr)
     return 0
 
 
-def queue_text(s, internal=False):
+def queue_text(s):
     """A queue's status (local_status(), or an executor's read over ssh) as text, the one format of taskq status --queue and
-    taskq site status: the head, one line per task not done (nice, key, env, state, note), counts per state; smoke tasks
-    (taskq smoke status) are only counted unless internal."""
-    tasks = [t for t in s["tasks"] if internal or not proto.is_smoke(t["key"])]
-    smoke = len(s["tasks"]) - len(tasks)
+    taskq site status: the head, one line per task not done (nice, key, env, state, note), counts per state."""
+    tasks = s["tasks"]
     out = [f"master switch: {'on' if s.get('enabled') else 'off'}; {len(tasks)} tasks"
            + (f"; {s.get('recent_failures')} failures in the last {proto.hours(proto.PAUSE_WINDOW)}, claiming paused" if s.get("paused") else "")]
     n = {}
@@ -1311,7 +1307,7 @@ def queue_text(s, internal=False):
             why = tail_reason(t.get("fail_tail"))
             out.append((f"  {t['nice']:>5} {t['key']:60} {env:10} {t['state']} {t['note']}".rstrip()
                         + (f"; last failure: {why}" if why else "")))
-    out.append("; ".join(f"{k} {v}" for k, v in sorted(n.items())) + (f"; {smoke} smoke (taskq smoke status)" if smoke else ""))
+    out.append("; ".join(f"{k} {v}" for k, v in sorted(n.items())))
     return "\n".join(out)
 
 
@@ -1393,7 +1389,6 @@ def main(argv):
     p.add_argument("key")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true", help="one line of JSON (prefix proto.JSON_MARK): {version, enabled, tasks, ...} (proto.STATUS_TOP, STATUS_FIELDS; for cross-version reads)")
-    p.add_argument("--internal", action="store_true", help="also list smoke tasks (keys starting with proto.SMOKE_PREFIX; the hub uses this when reading executor queues)")
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")

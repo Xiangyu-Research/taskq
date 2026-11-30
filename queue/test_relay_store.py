@@ -279,9 +279,9 @@ def sweep_last():
     fm = types.SimpleNamespace(executors=lambda: ["store", "b"], paused=lambda n: False, hub=lambda: "h", store=lambda: "store")
     stub = dict(M=fm, taskq=types.SimpleNamespace(queue_host=lambda: "q"), prune_bundles=lambda b: None,
                 wanted_bundle=lambda: ("bid", "path"), log=lambda lines, n: None,
-                assign=lambda s, c, stuck, sn, placed=None: (placed.update(keys={"k": "b: full"}, by_site={"k": [("b", "full")]}), ({}, {"b": "full"}))[1],
+                assign=lambda s, c, stuck, placed=None: (placed.update(keys={"k": "b: full"}, by_site={"k": [("b", "full")]}), ({}, {"b": "full"}))[1],
                 prepare=lambda s, n, dry: (order.append(("prepare", n)), dict(rs={}))[1],
-                finish=lambda s, n, c, more, why, sn, dry: (order.append(("finish", n)), ([f"{n} sent"], {}))[1],
+                finish=lambda s, n, c, more, why, dry: (order.append(("finish", n)), ([f"{n} sent"], {}))[1],
                 cleanup=lambda n, rs, orphans=False: (order.append(("sweep", n, orphans)), ([f"{n} swept"], True))[1])
     saved = {k: getattr(R, k) for k in stub}
     sst = (R.ST.load_state, R.ST.update_state)

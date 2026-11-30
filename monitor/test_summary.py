@@ -53,7 +53,7 @@ def q(key, state, assigned=None):
 
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-pueue"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-pueue"),
                                   q(SEND, "claimed", "site-pueue"), q(HELD, "claimed", "site-slurm"), q(BACK, "claimed", "site-slurm"),
-                                  q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done"), q("_smoke/site-pueue/x", "claimed", "site-pueue")])
+                                  q(FAIL, "failed"), q(FREE, "free"), q(DONE, "done")])
 relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
@@ -65,8 +65,8 @@ probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kin
 GATE = dict(id=proto.alert_id("bundlegate", "site-slurm", HELD), msg="g", plain="held by the bundle", level="normal", kind="state",
             first=1, active=True, notified=None)  # relay records it as info (not here) while only an older bundle in use holds it
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35", notices=["board"],
-         changes=[dict(t=0, key=DONE, state="done"), dict(t=0, key="_smoke/a/b", state="done")],
-         failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm"), dict(t=0, key="_smoke/a/b", site="site-pueue")],
+         changes=[dict(t=0, key=DONE, state="done")],
+         failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")],
          stored={keys[21]})
 o = SU.build(d, NOW)
 T = o["tasks"]
@@ -80,7 +80,6 @@ _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hub
 _T2 = SU.build(dict(d, queue=_q2), NOW)["tasks"]
 ok("claimed by a worker on the hub itself, or unclaimed with its log still changing (busy): running",
    (_T2[keys[22]]["word"], _T2[keys[22]]["where"], _T2[keys[23]]["word"]) == (TS.RUNNING, "hubhost", TS.RUNNING))
-ok("smoke tasks are left out", not any(proto.is_smoke(k) for k in T))
 ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW)
 ok("a training past its estimated finish by over an hour is overdue and listed under Needs you",
    T[LATE]["word"] == TS.OVERDUE and any(LATE in a and "past its estimated finish" in a for a in AT))
@@ -110,7 +109,7 @@ ok("pueue machine: free slots = worker slots - running", Mx["site-pueue"]["slots
    and Mx["site-pueue"]["later"] == 0)
 ok("Slurm machine: jobs running / queued from squeue, no slots", Mx["site-slurm"]["jobs"] == (1, 1) and Mx["site-slurm"]["slots"] is None)
 ok("due in the next 24 hours: only running tasks with a future estimate", [t["key"] for t in o["soon"]] == [RUN])
-ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task), smoke left out",
+ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",
    (o["done"], o["failed"]) == (1, 1))
 steps = o["steps"]["toy"]
 ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 2)

@@ -289,10 +289,10 @@ rc, out = tq2("take", "--worker", "pueue-host", "--assign", "D116_gamma/V_save/4
 check("take on a done task: cannot claim", rc == 10 and "done" in out)
 rc, out = tq2("next", "--worker", "502", "--envs", ALL)
 check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
-s2 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=ENV2, capture_output=True, text=True).stdout)
+s2 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row = next(t for t in s2["tasks"] if t["key"] == UM)
 rc, _ = tq2("release", "--worker", "pueue-host", SWK, "--skip", "training job 5 Failed (1)")
-s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=ENV2, capture_output=True, text=True).stdout)
+s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2, capture_output=True, text=True).stdout)
 row3 = next(t for t in s3["tasks"] if t["key"] == SWK)
 check("release --skip: recorded in skips/, not a failure; status --json has skipped_by and the 24-hour count",
       rc == 0 and row3["skipped_by"] == ["pueue-host"] and row3["failures"] == 0
@@ -314,7 +314,7 @@ tq2("release", "--worker", "other-host", SWK, "--skip", "does not fit")
 
 
 def skipped_by(k):
-    s = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=ENV2,
+    s = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2,
                                        capture_output=True, text=True).stdout)
     return next(t for t in s["tasks"] if t["key"] == k)["skipped_by"]
 
@@ -337,7 +337,7 @@ for _ in range(taskq.proto.RETRY["skip"][3] - 1):
     tq2("release", "--worker", "site-a", SWK, "--skip", taskq.proto.FAIL_SKIP + "A: boom")
 sk3, at3 = taskq.skip_state(SWK, t0 + 10 ** 6)
 check("after RETRY skip tries in a row the failure skip no longer expires (until taskq retry)", sk3 == {"site-a", "site-b"} and at3 == {})
-row = next(t for t in taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=ENV2,
+row = next(t for t in taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV2,
                                                       capture_output=True, text=True).stdout)["tasks"] if t["key"] == SWK)
 check("status --json: skipped_by and retry_at fields", row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {})
 rc, out = tq2("retry", "--site", "site-a", SWK)
@@ -462,7 +462,7 @@ check("show: spec, state, run_task.sh form", rc == 0 and "claimed" in out and "r
 d = os.path.join(DATA, "toy", "a")
 os.makedirs(d)
 open(os.path.join(d, "DONE"), "w").close()
-s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=ENV3, capture_output=True, text=True).stdout)
+s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV3, capture_output=True, text=True).stdout)
 st3 = {t["key"]: t for t in s3["tasks"]}
 check("status --json: includes the spec; a command task is done by its done files", st3["toy/a"]["state"] == "done" and st3["toy/a"]["spec"]["recipe"] == "command"
       and st3["D111_beta/V_save_n470/2"]["spec"]["out"].startswith("results/D111_beta/"))
@@ -607,7 +607,7 @@ def tq6(*args):
 
 
 def st6():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=dict(ENV, TASKQ_DIR=TQ6, TASKQ_DATA=DATA),
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQ6, TASKQ_DATA=DATA),
                        capture_output=True, text=True)
     return {t["key"]: (t["state"], t["note"]) for t in taskq.S.json_in(r.stdout)["tasks"]}
 
@@ -644,7 +644,7 @@ def tq7(*args, env=None, stdin=None):
 
 
 def st7(d=TQ7):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=dict(ENV, TASKQ_DIR=d, TASKQ_DATA=DATA),
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=d, TASKQ_DATA=DATA),
                        capture_output=True, text=True)
     return {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
 
@@ -764,7 +764,7 @@ def tqr(*args):
 
 
 def strl():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA),
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA),
                        capture_output=True, text=True)
     return {t["key"]: (t["state"], t["note"]) for t in taskq.S.json_in(r.stdout)["tasks"]}
 
@@ -1060,7 +1060,7 @@ def tqx(*args, stdin=None):
 
 
 def sx():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json", "--internal"], env=dict(ENV, TASKQ_DIR=TQX, TASKQ_DATA=DATA),
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQX, TASKQ_DATA=DATA),
                        capture_output=True, text=True)
     return {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
 

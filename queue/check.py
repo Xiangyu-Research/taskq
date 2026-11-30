@@ -39,7 +39,6 @@ try:  # wrong or duplicate plugin tables raise on import; report them as a plugi
     import recipes  # noqa: E402
     import relay_plugins  # noqa: E402
     assert relay_plugins
-    import smoke_gate as SG  # noqa: E402
     PLUGIN_ERR = None
 except Exception as e:  # noqa: BLE001
     PLUGIN_ERR = e
@@ -516,8 +515,7 @@ def check_plugins(r):
     check_labels(r)
     try:
         cfg.extend({"CONSUMERS": {}}, "consumers")
-        cfg.extend({"SMOKE": {}}, "smoke")
-        r.checked(g, 2)
+        r.checked(g)
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"merging plugins into the core failed: {e}")
     check_executors(r)
@@ -626,7 +624,6 @@ def check_tasks(r):
     import experiments as E
     import spec as S
     g = "tasks"
-    seen = {}
     for k, t in E.tasks().items():
         r.checked(g)
         sp = t["spec"]
@@ -641,50 +638,6 @@ def check_tasks(r):
             S.outputs(sp)
         except Exception as e:  # noqa: BLE001
             r.bad(g, f"{k}: outputs failed: {e}")
-        check_smoke(r, k, sp, seen)
-
-
-def check_smoke(r, k, sp, seen):
-    """The task's smoke task (smoke.py definition) resolves, uses the same env as the real task and has a smoke dir; the same smoke
-    is checked once. A store-side error (unrelated to the task) is reported once per recipe and later tasks of that recipe skip the
-    store."""
-    import spec as S
-    if ("store", sp["recipe"]) in seen:
-        return
-    try:
-        d = SG.definition(sp["recipe"], SG.real_params(sp))
-    except SG.StoreOldBundle as e:
-        if "store-old-bundle" not in seen:  # one note per check run, not one per recipe
-            seen["store-old-bundle"] = True
-            r.note("tasks", str(e))
-        return
-    except SG.StoreError as e:
-        seen["store", sp["recipe"]] = True
-        r.bad("tasks", f"smoke definition for recipe {sp['recipe']} was not checked to the end (from {k}): {e}")
-        return
-    except Exception as e:  # noqa: BLE001
-        r.bad("tasks", f"{k}: smoke definition failed: {e}")
-        return
-    if d is None:
-        return
-    names = sp.get("names") or {}
-    params = {p: names[p] for p in d["by"] if p in names}
-    params.update(SG.subst(d["params"], "SID"))
-    if d["vars"]:
-        params["vars"] = SG.subst(d["vars"], "SID")
-    sig = json.dumps([sp["recipe"], params], sort_keys=True, default=str)
-    if sig in seen:
-        return
-    seen[sig] = True
-    try:
-        sm = S.resolve(sp["recipe"], dict(params, key="_smoke/x/SID"))
-        S.shell_lines(sm, "/d")
-        if S.envs_of(sm) != S.envs_of(sp):
-            r.bad("tasks", f"{k}: smoke task env {S.envs_of(sm)} differs from the real task's {S.envs_of(sp)} (write env params into by)")
-        if not SG.smoke_dirs(sm, "SID"):
-            r.bad("tasks", f"{k}: smoke task outputs are not under a dir named {{smoke}} (out or vars' {{data}}/...)")
-    except Exception as e:  # noqa: BLE001
-        r.bad("tasks", f"{k}: cannot resolve the smoke task: {type(e).__name__}: {e}")
 
 
 # ---------------- each step ----------------

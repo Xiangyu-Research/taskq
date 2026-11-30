@@ -21,7 +21,6 @@ the core, never other core modules.
                      ACCEPTS  {plugin name: function(params) -> can it be sent} (optional)
                      VIEW_ROOTS  [dirs to build views from] (optional)
   consumers.py       CONSUMERS  {plugin name: consumer plugin} (hooks in consume.py, "Consumers" in queue/README.md)
-  smoke.py           SMOKE  {recipe name: dict(by=[param names], params={...}, vars={...})} (smoke gate, see smoke_gate.py)
   labels.py          STEPS  {step name: plain name} (pushes, progress report wording, monitor/plain.py)
                      QUIET  [steps not listed in the progress report] (optional)
                      PLAN_TITLES  function() -> {analysis number: title} (optional; a pueue label <number> or <number>_... becomes "analysis <number> <title>")
@@ -290,7 +289,6 @@ KINDS = {
     "recipes": ("RECIPES", "HOOKS"),
     "relay_plugins": ("PLUGINS", "ACCEPTS", "VIEW_ROOTS"),
     "consumers": ("CONSUMERS",),
-    "smoke": ("SMOKE",),
     "labels": ("STEPS", "QUIET", "PLAN_TITLES"),
     "executors": ("EXECUTORS",),
 }

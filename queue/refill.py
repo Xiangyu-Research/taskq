@@ -107,17 +107,16 @@ class Site:
     envs: built envs; root, blob: (disk id, GB free) for the root (outputs) and blobs (inputs), the same id when on
     one disk, and executors on one disk share the budget; root's free space already has each task's out_gb deducted
     and the outputs it has written added back; keep: GB that must stay free after inputs and outputs (the second
-    item of machines.py budget); block(key, spec) -> why this executor will not take it this round (bundle cannot
-    run it, smoke gate); took(key, spec): tell the gate it was taken; idle {kind: [dict(key, nice, out=its out_gb)]}:
+    item of machines.py budget); block(key, spec) -> why this executor will not take it this round; idle {kind: [dict(key, nice, out=its out_gb)]}:
     prepared but unclaimed tasks with no progress, the one most worth yielding first; when full, yield one per kind
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help)."""
 
-    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), blob=None, keep=0, block=None, took=None, idle=None,
+    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), blob=None, keep=0, block=None, idle=None,
                  busy=False):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.root, self.blob, self.keep, self.busy = root, blob or root, keep, busy
-        self.block, self._took, self.idle = block, took, {k: list(v) for k, v in (idle or {}).items()}
+        self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.take, self.swaps = [], []  # tasks taken this round; [(yielded, swapped in)]
 
     def fit(self, t, sp, sizes, planned):
@@ -158,15 +157,13 @@ class Site:
             self.room[k] -= 1
         self.ready |= set(send)
         self.take.append(t)
-        if self._took:
-            self._took(t["key"], sp)
         return None
 
 
 def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     """Tasks in the queue that can be sent (unclaimed, parseable, accepted by the plugin) -> pick an executor for each
     and record it in sites[name].take / swaps. specs {key: (recipe, spec)}; held: holders() result; sizes: {input: GB
-    or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move / now --on (intents.only):
+    or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
     queue order.
     -> dict(why={key: why it was not sent this round} (text for display),

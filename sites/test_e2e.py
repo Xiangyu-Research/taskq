@@ -199,7 +199,7 @@ with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(f'"""Machine table for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nMACHINES = {MACHINES!r}\n')
 with open(os.path.join(CONF, "policy.py"), "w") as f:
     f.write(f'"""Policy for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nimport os\n\nimport cfg\n\n'
-            'AUTO = dict(advance=True, envs=False, revive=False, smoke=False)\nPAUSE = {}\nHOLD = []\nPLACE = {}\n'
+            'AUTO = dict(advance=True, envs=False, revive=False)\nPAUSE = {}\nHOLD = []\nPLACE = {}\n'
             f'READY = {READY!r}\nSLURM = {SLURM_CONF!r}\n'
             f'OUTPUTS = dict(state={HS + "/"!r}, bundle=(os.path.dirname(cfg.CORE_REL) or ".",), experiments={EXPS!r}, name="e2e")\n')
 # env spec: a venv on a base env that has numpy (pip has nothing to download)
