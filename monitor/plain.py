@@ -220,8 +220,6 @@ def problem(pid, p):
         if kind == "relayadd":
             what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive", env_build="build env").get(d.get("step"), "next step")
             return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next check retries"
-        if kind == "bundlegate":
-            return f"The bundle in use on {L(part[1])} cannot run the task spec for {key_name(d.get('key', ''))}; not sending it there until a new bundle arrives"
         if kind == "topup":
             return f"Submitting more jobs to {L(part[1])} failed; its queue will slowly drain"
         if kind == "advance":

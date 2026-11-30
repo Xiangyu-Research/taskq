@@ -87,7 +87,7 @@ since = (NOW - timedelta(hours=3)).timestamp()
 relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
-                            bundle="b2", held={HELD: dict(why="bundle-incompatible", bundle="b1", since=since)}),
+                            bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=since)}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first="2026-10-16 09:00:00", active=True, notified=None,
               cause="c"),
@@ -111,15 +111,15 @@ ok("notices: name, text and since", s["notices"] == [dict(name="board", text="lo
 M = {m["name"]: m for m in s["machines"]}
 pu, sl = M["site-pueue"], M["site-slurm"]
 ok("machines: every executor with the fields of API_MACHINE", all(tuple(m) == P.API_MACHINE for m in s["machines"]) and "site-slurm2" in M)
-ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, waiting=1) and sl["count"] == dict(overdue=1, held=1), (pu, sl))
+ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, waiting=1) and sl["count"] == dict(overdue=1, sending=1), (pu, sl))
 ok("resident workers: slots, none later; a scheduler: jobs running and queued, no slots; when relay last read it",
    pu["slots"] == 3 and pu["later"] == 0 and pu["windows"] is None and pu["jobs"] is None and sl["slots"] is None
    and sl["jobs"] == dict(running=1, queued=1) and pu["read"] == int(NOW.timestamp()) - 600 and pu["stale"] is False, (pu, sl))
 ok("a machine not read for long is stale; one never read has no read time and is stale too",
    M["site-slurm2"]["read"] == int(NOW.timestamp()) - 5 * 3600 and M["site-slurm2"]["stale"] is True
    and [(m["read"], m["stale"]) for m in HA.summary(NOW, dict(d, relay={}))["machines"]] == [(None, True)] * len(M))
-ok("held by the send gate: the task, why in words and since", [tuple(h) for h in sl["held"]] == [P.API_HELD]
-   and sl["held"][0]["key"] == HELD and "older bundle b1" in sl["held"][0]["why"] and sl["held"][0]["since"] == int(since), sl["held"])
+ok("held (tasks its queue refused): the task, why in words and since", [tuple(h) for h in sl["held"]] == [P.API_HELD]
+   and sl["held"][0]["key"] == HELD and "bundle b2 cannot read the spec" in sl["held"][0]["why"] and sl["held"][0]["since"] == int(since), sl["held"])
 r = pu["running"][0]
 ok("a running task: the fields of API_TASK, word by name, progress, times in seconds, its nice, rank and note from the hub queue",
    tuple(r) == P.API_TASK and r["key"] == RUN and r["word"] == "running" and r["where"] == "site-pueue" and r["frac"] == 0.5
@@ -141,7 +141,7 @@ ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment tab
    tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
 ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE, keys[20], keys[21])]
-   == ["running", "overdue", "waiting", "held", "failed", "not_sent", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])
+   == ["running", "overdue", "waiting", "sending", "failed", "not_sent", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])
 ok("rank counts the unfinished tasks of the hub queue in its order; a task not in the queue has no nice, rank or note",
    [T[k]["rank"] for k in (DONE, RUN, LATE, FREE)] == [None, 1, 2, 6] and T[FREE]["nice"] == 9 and T[FREE]["note"] is None
    and (T[keys[21]]["nice"], T[keys[21]]["rank"], T[keys[21]]["note"]) == (None, None, None), [T[k]["rank"] for k in keys[:7]])

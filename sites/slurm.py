@@ -165,11 +165,6 @@ def describe(sub):
     return f"submit {sub[2]} {R.wname(sub[3])} to {sub[0]}"
 
 
-def bundles(cur, live):
-    """A running worker keeps the bundle it started with until it claims a new task: current plus live."""
-    return [cur] + list(live or ())
-
-
 def env_launch(name, m, minutes):
     """The entry's env_job (else transfer_job; minutes is added when it has no time limit) in a CPU-partition srun (queue and
     wait, no -I: giving up and resubmitting resets the wait time and schedules worse)."""

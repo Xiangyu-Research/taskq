@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # full history: test_compat.py and test_bundle_gate.py build old bundles from older commits
+          fetch-depth: 0  # full history: test_compat.py builds old bundles from older commits
       - name: full history
         run: test "$(git rev-parse --is-shallow-repository)" = false
       - uses: actions/setup-python@v5

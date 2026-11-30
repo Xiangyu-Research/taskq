@@ -58,12 +58,10 @@ relay = {"site-pueue": dict(time=NOW.timestamp() - 600, label="pueue", tasks={RU
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
                             squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
-                            bundle="b2", held={HELD: dict(why="bundle-incompatible", bundle="b1", since=(NOW - timedelta(hours=3)).timestamp())}),
+                            bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=(NOW - timedelta(hours=3)).timestamp())}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),
          dict(id="notice:board", msg="n", plain="a note", level="normal", kind="state", first=1, active=True, notified=None)]  # as health.check records it
-GATE = dict(id=proto.alert_id("bundlegate", "site-slurm", HELD), msg="g", plain="held by the bundle", level="normal", kind="state",
-            first=1, active=True, notified=None)  # relay records it as info (not here) while only an older bundle in use holds it
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35", notices=["board"],
          changes=[dict(t=0, key=DONE, state="done")],
          failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")],
@@ -71,9 +69,9 @@ d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35", n
 o = SU.build(d, NOW)
 T = o["tasks"]
 AT = [a["text"] for a in o["attention"]]
-ok("words: running / being sent / held / waiting there / done, coming back / failed / not sent yet / done",
-   [T[k]["word"] for k in (RUN, SEND, HELD, WAIT, BACK, FAIL, FREE, DONE)]
-   == [TS.RUNNING, TS.SENDING, TS.HELD, TS.WAITING, TS.BACK, TS.FAILED, TS.NOT_SENT, TS.DONE])
+ok("words: running / being sent / waiting there / done, coming back / failed / not sent yet / done",
+   [T[k]["word"] for k in (RUN, SEND, WAIT, BACK, FAIL, FREE, DONE)]
+   == [TS.RUNNING, TS.SENDING, TS.WAITING, TS.BACK, TS.FAILED, TS.NOT_SENT, TS.DONE])
 ok("a task in the experiment table but not in the hub queue: not queued yet; done when its results are on the store",
    T[keys[20]]["word"] == TS.NOT_QUEUED and T[keys[21]]["word"] == TS.DONE)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])
@@ -118,16 +116,12 @@ ok("summary text: head counts what needs you, machines, due list, progress, note
    txt.splitlines()[0].endswith("3 things need you") and txt.splitlines()[1] == "as of the health check at 2026-10-16 11:35"
    and "Machines" in txt and "Due in the next 24 hours (1)" in txt and "Progress (done / all)" in txt
    and "Notes (1): board   (taskq problems)" in txt and "taskq status --all" in txt, txt)
-ok("machine heads: free slots on pueue, jobs on Slurm, held tasks listed, a running task with its share and finish",
-   "free 2/3" in txt and "more slot" not in txt and "jobs 1 running, 1 queued" in txt and f"held: {HELD} (bundle-incompatible: waits for" in txt
+ok("machine heads: free slots on pueue, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
+   "free 2/3" in txt and "more slot" not in txt and "jobs 1 running, 1 queued" in txt
+   and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and "1 running, 1 overdue, 1 failed" in x
                                                              for x in txt.splitlines()), txt)
-cur = dict(relay, **{"site-slurm": dict(relay["site-slurm"], held={HELD: dict(why="bundle-incompatible", bundle="b2", since=NOW.timestamp())})})
-o3 = SU.build(dict(d, relay=cur, problems=probs + [GATE]), NOW)
-ok("a hold by the current bundle needs a new bundle: under Needs you at once, said on the held line",
-   "held by the bundle" in [a["text"] for a in o3["attention"]]
-   and "the current bundle b2 cannot run it; needs a new bundle" in V.summary(HA.summary(NOW, dict(d, relay=cur, problems=probs + [GATE]))))
 _workers = SU.M.workers
 SU.M.workers = lambda n, kind=None: [dict(w, hours=[("21:00", "09:00", None, None)]) if w.get("gpu") == "0" else w for w in _workers(n, kind)]
 try:

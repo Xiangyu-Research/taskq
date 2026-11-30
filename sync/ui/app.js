@@ -145,12 +145,12 @@
     }
 
     function card(m, now) {
-      const n = w => m.count[w] || 0, run = n("running") + n("overdue"), wait = n("waiting") + n("sending") + n("held");
+      const n = w => m.count[w] || 0, run = n("running") + n("overdue"), wait = n("waiting") + n("sending");
       const facts = [["Running", run]];
       if (m.slots != null) facts.push(["Free", `${Math.max(0, m.slots - run)} of ${m.slots}`]);
       if (m.later) facts.push(["Later", `${plural(m.later, "more slot")} ${m.windows || ""}`]);
       if (m.jobs) facts.push(["Jobs", `${m.jobs.running} running, ${m.jobs.queued} queued`]);
-      if (wait) facts.push(["Waiting", [wait, n("sending") ? `, ${n("sending")} being sent` : "", n("held") ? `, ${n("held")} held` : ""].join("")]);
+      if (wait) facts.push(["Waiting", [wait, n("sending") ? `, ${n("sending")} being sent` : ""].join("")]);
       if (n("back")) facts.push(["Coming back", n("back")]);
       const flags = [];
       if (m.paused) flags.push(h("span", {class: "state off"}, "paused: " + m.paused));
@@ -162,7 +162,7 @@
           h("a", {class: "key", href: taskLink(t.key)}, keyText(t.key)), t.exp ? h("span", {class: "exp"}, t.exp) : null,
           h("div", {class: t.frac != null ? "line" : "line plain"}, t.frac != null ? meter(t.frac) : null, h("span", {class: "figure"},
             t.word === "overdue" ? state("overdue", progress(t, now)) : progress(t, now)))))) : h("p", {class: "muted empty"}, "Nothing running"),
-        m.held.length ? h("ul", {class: "held"}, m.held.map(x => h("li", null, state("held"), " ",
+        m.held.length ? h("ul", {class: "held"}, m.held.map(x => h("li", null, state("held", "refused"), " ",
           h("a", {class: "key", href: taskLink(x.key)}, keyText(x.key)), h("span", {class: "muted"}, ` ${x.why}`)))) : null,
         m.read != null && !m.stale ? h("p", {class: "muted small read"}, "read ", time(m.read, now)) : null);
     }

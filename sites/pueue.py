@@ -97,11 +97,6 @@ def describe(w):
     return f"start {w['id']}"
 
 
-def bundles(cur, live):
-    """A pueue worker stops claiming new tasks when its code changes: only current."""
-    return [cur]
-
-
 def env_launch(name, m, minutes):
     return None
 

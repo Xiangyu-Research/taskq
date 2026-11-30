@@ -255,8 +255,6 @@ S_FREE, S_CLAIMED, S_BUSY, S_STALE = "free", "claimed", "busy", "stale"
 S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE = "failed", "input", "stopped", "bad", "done"
 assert {S_FREE, S_CLAIMED, S_BUSY, S_STALE, S_FAILED, S_INPUT, S_STOPPED, S_BAD, S_DONE} == set(STATES)
 UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
-# why the hub holds a task assigned to an executor (the relay state's held why; queue/bundle_gate.py)
-HELD = dict(bundle="bundle-incompatible")  # the bundle in use there cannot run this spec
 
 # ---------------- exit codes ----------------
 EXIT = dict(
@@ -264,6 +262,7 @@ EXIT = dict(
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
     refused=3, gone=4,                                   # remove
     no_queue=2,                                          # not on the hub and no local queue
+    spec_refused=2,                                      # add: a spec it cannot read (add --update-only: lines REPLACE_REFUSED)
     # run_task.sh
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
     # spec.py done
@@ -278,6 +277,8 @@ EXIT = dict(
     # common.run: timeout, failed to start
     timeout=124,
 )
+
+REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, then "<key>: <why>", for each spec it cannot read
 
 # ---------------- field tables ----------------
 # taskq.local_status() per task (beyond a line of tasks.jsonl)
@@ -379,10 +380,9 @@ SUMMARY_WINDOW = 24 * 3600  # taskq status (monitor/summary.py): "due in the nex
 SUMMARY_OVERDUE = 3600  # a running task this far past its estimated finish is listed under "Needs you"
 # where a task is, in plain words (queue/taskstate.py, the one rule; taskq status, taskq status --all --json word, the progress
 # snapshot); in this order on the screen
-TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", held="held", waiting="waiting there",
+TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", waiting="waiting there",
                   back="done, coming back", failed="failed", missing="missing inputs", stopped="stopped", bad="spec unreadable",
                   not_sent="not sent yet", not_queued="not queued yet", done="done")
-HELD_PATIENCE = 2 * 86400  # a task held only by an older bundle still used by running workers (it clears when they switch at their next claim) is reported (not just recorded) after this long
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -394,7 +394,7 @@ ALERTS = dict(
     site=("machine", "sub", "key"), topup=("machine", "qos", "kind"), advance=("step", "who"),
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
     relayadd=("machine", "op", "key"),
-    bundlegate=("machine", "key"), relaytask=("key",),
+    relaytask=("key",),
     health=("sub",),  # the health check itself (slow: the last round took longer than TICK_SLOW)
     revive=("sub",),  # automatic pueued recovery (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
@@ -419,7 +419,6 @@ ALERT_RULES = dict(
     relaystage=dict(cause="relaystage:{machine}:{step}"),
     relayadd=dict(cause="relayadd:{machine}:{op}"),
     site=dict(cause="site:{machine}:{sub}"),
-    bundlegate=dict(cause="bundlegate:{machine}"),
     advance=dict(cause="advance:{step}"),
     pueue=dict(cause="pueue:{machine}:{step}"),
 )
@@ -943,7 +942,8 @@ API_ATTENTION = ("id", "text", "since", "more")
 # an executor. paused: why (null: not paused); read: when relay last read it (null: never); stale: not read within SITE_FRESH;
 # count: {word: tasks there} without zeros; slots: slots of resident workers inside their hours now (null: it has none),
 # later: slots outside their hours, windows: those hours as written; jobs: {running, queued} at its scheduler (null: it has
-# none); held: [API_HELD] kept back by the send gate; running: [API_TASK] running or overdue there
+# none); held: [API_HELD] tasks its queue refused (its bundle cannot read their spec), handed back until it switches bundles;
+# running: [API_TASK] running or overdue there
 API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "later", "windows", "jobs", "held", "running")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first

@@ -16,8 +16,6 @@ Every type provides the names in INTERFACE (run: fn(command) -> (exit code, outp
                                how many (relay.topup); the alerts are for earlier workers that failed
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit)
-  bundles(cur, live)           -> bundles in use a sent spec must run on: cur is code/current, live those touched by running
-                               workers (bundle_gate.in_use)
   env_launch(name, m, minutes) -> command prefix that runs an env build on a CPU there, or None for the local form (nice, no
                                GPUs, minutes limit); a bad entry raises ValueError (envs.runner)
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
@@ -34,7 +32,7 @@ import cfg  # noqa: E402
 
 BUILTIN = {"pueue": "pueue", "slurm": "slurm"}  # type -> module in sites/, imported when first used
 INTERFACE = ("RESIDENT", "check", "workers", "groups", "status_args", "read_status", "parse_status", "plan", "describe", "start",
-             "bundles", "env_launch", "worker_cmd")
+             "env_launch", "worker_cmd")
 TYPES = {}
 
 

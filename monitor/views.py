@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto as P  # noqa: E402
 
 ACTIVE = ("running", "overdue")  # TASK_WORDS keys of a task that is running
-WAITS = ("waiting", "sending", "held")  # on an executor, not started yet
+WAITS = ("waiting", "sending")  # on an executor, not started yet
 
 
 def when(ts, now):
@@ -79,7 +79,7 @@ def machine_head(doc, m):
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
     wait = sum(c(w, 0) for w in WAITS)
     if wait:
-        bits.append(f"waiting {wait}" + (f" ({c('sending')} being sent)" if c("sending") else "") + (f" ({c('held')} held)" if c("held") else ""))
+        bits.append(f"waiting {wait}" + (f" ({c('sending')} being sent)" if c("sending") else ""))
     if c("back"):
         bits.append(f"coming back {c('back')}")
     if m["paused"]:

@@ -88,6 +88,15 @@ def unreachable(name):
     return why if subprocess.run(argv, capture_output=True, timeout=30).returncode else None
 
 
+def current_bundle(name):
+    """Remote code/current → bundle name; no bundle yet (first time on a new machine) → ""; unreachable → None."""
+    if unreachable(name):
+        return None
+    cur = f"{R.q(root(name))}/{proto.ROOT['current']}"
+    rc, out, _ = rsh(name, f'if [ -e {cur} ]; then basename "$(readlink -f {cur})"; fi', timeout=30)
+    return out.strip() if rc == 0 else None
+
+
 def site_argv(name, cmd, timeout=300):
     """Argument list for running one shell command on an executor, the way mtab.via says (common.argv_on): here in the home dir
     with hub-only variables removed (proto.HUB_ONLY_ENV), the same as when logging in over ssh; through its resident agent

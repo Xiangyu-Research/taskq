@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for sites/executors.py: the registry of executor types, the built-in pueue and slurm types giving what the core computed
-before types were pluggable (workers, groups, status read and parse, bundles in use, env build launch, table checks), and a
+before types were pluggable (workers, groups, status read and parse, env build launch, table checks), and a
 project plugin adding a type through TASKQ_PLUGINS (picked up by the registry, mtab and taskq check)."""
 import json
 import os
@@ -107,12 +107,11 @@ def same_as_before():
         and PQ.parse_status("site-pueue", raw)["jobs"] == [[3, lab, "Done", "Success"]]
     assert SL.parse_status("site-slurm", "101|w|RUNNING|1:00|long|n1\n") == dict(squeue=[["101", "w", "RUNNING", "1:00", "long", "n1"]])
     ok("status: pueue sends its pueue path and parses jobs of its worker groups; Slurm sends nothing more and parses squeue rows")
-    assert PQ.bundles("b1", ["b0"]) == ["b1"] and SL.bundles("b1", ["b0", "b2"]) == ["b1", "b0", "b2"] and SL.bundles("b1", None) == ["b1"]
     assert PQ.describe(M.workers("site-pueue")[0]) == "start site-pueue-gpu1"
     assert SL.describe(("long", "1:00:00", 3, "gpu")) == "submit 3 worker to long" and SL.describe(("normal", "1", 1, "cpu")) == "submit 1 CPU worker to normal"
     assert PQ.worker_cmd("site-pueue", M.workers("site-pueue")[0]).startswith(M.machine("site-pueue")["pueue"] + " add -g gpu1 ")
     assert SL.worker_cmd("site-slurm", M.workers("site-slurm")[0]) is None
-    ok("bundles in use (pueue: current; Slurm: current plus live), plan descriptions, worker start commands")
+    ok("plan descriptions, worker start commands")
     with_gpu = dict(M.MACHINES["site-slurm"], env_job="-p gpu-part --gres=gpu:1")
     for m, want in ((dict(M.MACHINES["site-slurm"], env_job=None, transfer_job=None), "site-slurm's entry has no env_job (the CPU partition's srun options)"),
                     (with_gpu, "site-slurm's env_job asks for a GPU: -p gpu-part --gres=gpu:1")):
@@ -202,10 +201,6 @@ def describe(sub):
 
 def start(name, subs, run):
     return [], {}
-
-
-def bundles(cur, live):
-    return [cur]
 
 
 def env_launch(name, m, minutes):

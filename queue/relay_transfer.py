@@ -24,7 +24,6 @@ import taskq  # noqa: E402
 import relay_plugins as RN  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
-import bundle_gate as BG  # noqa: E402
 
 PIN_EVERY = 3600  # rewrite the pin this often while staging (remote cleanup only honours pins younger than 12 hours)
 MOVE_TIMEOUT = 3 * 86400  # max run time for one stage, fetch or archive (the tunnel stops after STALL seconds without progress)
@@ -58,12 +57,6 @@ def stage(name, key, nice=None, add=True, say=print):
         return None
     real = lookup(key)
     ex = RM.store_op("export", dict(spec=real), timeout=MOVE_TIMEOUT)  # first export of new inputs hashes them all (can be tens of GB)
-    ids = in_use(name) if add else []
-    g = ids and BG.check_all(S.sendable(S.resolve(real["recipe"], ex["params"])), ids)
-    if g:  # the bundle in use over there cannot run the spec to send: do not stage or add, keep the claim (queue/bundle_gate.py)
-        BG.hold(name, key, *g)
-        say(f"the bundle {g[0]} in use on {RM.conf(name)['label']} cannot run the spec for {key}, not sending yet: {g[1]}")
-        return None
     links = layout(ex)["links"]
     with pinned(name, key, links.values(), say):  # remote cleanup will not remove these blobs before the view is built
         return _stage(name, key, nice, add, say, real, ex, links)
@@ -154,10 +147,24 @@ def _ensure_blobs(name, files, say, src, what, n):
     return {h: f"{RM.root(name)}/{proto.blob(h)}" for h in files}
 
 
-def in_use(name):
-    """The bundle in use over there (queue/bundle_gate.py); unreachable → []."""
-    u = BG.current(name)
-    return BG.in_use(name, *u) if u else []
+def refused(st, name):
+    """Tasks whose spec the executor's queue refused at staging → {key: dict(bundle in use there then, err, since)}."""
+    return ((st or {}).get("refused") or {}).get(name) or {}
+
+
+def keep_refused(st, name, bundle):
+    """Forget the executor's refusals made with a bundle other than the one now in use (it reads specs anew)."""
+    if refused(st, name):
+        st["refused"][name] = {k: r for k, r in st["refused"][name].items() if r.get("bundle") == bundle}
+
+
+def refuse(name, key, err, say=print):
+    """The executor's queue refused key's spec (its bundle cannot read it): record it with the bundle in use there; the relay
+    hands the task back and does not send it there again until that executor switches bundles."""
+    bid = RM.current_bundle(name)
+    ST.update_state(lambda st: (keep_refused(st, name, bid), st.setdefault("refused", {}).setdefault(name, {}).update(
+        {key: dict(bundle=bid, err=err, since=time.time())})))
+    say(f"the {RM.conf(name)['label']} queue (bundle {bid}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
 def check_overlap(name, key, paths):
@@ -217,6 +224,9 @@ def _stage(name, key, nice, add, say, real, ex, links):
     ST.update_state(rec)
     if add:
         r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
+        if r is not None and r[0] == proto.EXIT["spec_refused"]:
+            refuse(name, key, RM.err_tail(r[1]), say)
+            return None
         if r is None or r[0]:
             raise RuntimeError(f"could not add to the {RM.conf(name)['label']} queue: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
         say(r[1])
@@ -232,10 +242,10 @@ def resend(name, say=print):
     """Replace the specs of tasks staged to this machine in the remote queue (only existing ones, add nothing) with what staging
     would send now: the hub's current recipe and params (same lookup as stage, so taskq set on the hub reaches the executor);
     the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose inputs changed since staging
-    (the view over there is old; stage them again), and specs the bundle in use cannot run. The recorded params follow what was
-    sent."""
+    (the view over there is old; stage them again), and specs that queue refuses (it keeps the old one). The recorded params
+    follow what was sent."""
     keys = ST.keys_of(ST.load_state(), name)
-    specs, sent, ids = [], {}, in_use(name) if keys else []
+    specs, sent = [], {}
     for key, k in keys.items():
         try:
             real = lookup(key)
@@ -252,19 +262,17 @@ def resend(name, say=print):
                 say(f"{key} not updated: its inputs changed since staging ({', '.join(moved)}); stage it again")
                 continue
             rec, params = real["recipe"], ex["params"]
-        sp = S.sendable(S.resolve(rec, params))
-        g = BG.check_all(sp, ids)
-        if g:  # the bundle in use cannot run the new spec: keep the remote one
-            say(f"{key} not updated: the bundle {g[0]} in use cannot run the new spec ({g[1]})")
-        else:
-            specs.append(sp)
-            sent[key] = dict(recipe=rec, params=params)
+        specs.append(S.sendable(S.resolve(rec, params)))
+        sent[key] = dict(recipe=rec, params=params)
     if not specs:
         say("no staged tasks to update")
         return
     r = RM.rtq(name, "add --nice 0 --spec-stdin --update-only", input=json.dumps(specs))
-    if r is None or r[0]:
+    if r is None or r[0] not in (0, proto.EXIT["spec_refused"]):
         raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
+    for ln in r[1].splitlines():
+        if ln.startswith(proto.REPLACE_REFUSED):
+            sent.pop(ln[len(proto.REPLACE_REFUSED):].partition(": ")[0], None)
 
     def rec_sent(st):
         have = ST.keys_of(st, name)

@@ -471,9 +471,9 @@ def blob_files(root):
 
 
 def step_deploy(bid):
-    assert relay.current_bundle(M.store()) == ""
+    assert relay.RM.current_bundle(M.store()) == ""
     _, s = check()
-    cur = relay.current_bundle(M.store())
+    cur = relay.RM.current_bundle(M.store())
     step("the first check pushes the store's bundle before reading through it: the hub queue and job status on the store are read in that same round",
          cur == bid and not s["why"] and not s["collect"] and all(s["ok"].values()), (cur, s["why"], s["collect"], s["ok"]))
     roots = [m["root"] for m in M.MACHINES.values() if m.get("root")]

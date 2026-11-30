@@ -381,7 +381,7 @@ from the spec, sets env vars and runs the command at the project root inside the
 command must resume from its checkpoint (after a release another worker continues from it). A spec may hold tokens in `vars`, so it
 never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the task's arguments
 on stdin (from a file only its account can read, already unlinked), `run_task.sh` hands them to `spec.py` on stdin, the store's
-`archive_task.sh` and the bundle gate get the spec the same way, and the worker log records only the task name. Training never outlives its task: the
+`archive_task.sh` gets the spec the same way, and the worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
 for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal or hours window, stall
@@ -464,7 +464,6 @@ missing part of the interface. Each type provides (full signatures in the `sites
 | `workers(name, m)`, `groups(name, ws)` | `mtab.workers`, `mtab.groups` | worker list; the pueue groups it runs on the machine |
 | `status_args(name)`, `read_status(A)`, `parse_status(name, raw)` | `relay.remote_status`, `site_ops status` | extra status args; the raw read on the executor (inside the bundle); the hub's parse into the remote status (`jobs`, `squeue`) |
 | `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this round (built-ins: `refill.pueue_plan`, `refill.slurm_plan`) and their problems; start them |
-| `bundles(cur, live)` | bundle gate | bundles in use a sent spec must run on |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
 
@@ -509,7 +508,10 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
      `taskq nice` set meanwhile is not set back to the one the round read;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
      and again before placing and adding), and the claim is released only once its staging has ended;
-   - blocked by the bundle gate -> `hold`; unblocked -> `unhold`.
+   - its spec refused by that queue at staging (`add` exits `EXIT["spec_refused"]`: its bundle cannot read it) -> the staged inputs are
+     dropped and the claim is released without counting a failure; that executor does not take it again until it switches bundles
+     (relay state `refused`, also listed as `held` per machine in `taskq status`); bad there (its bundle cannot read the queued spec)
+     -> released without counting a failure and dropped there, to be sent again with a fresh spec;
    - in that queue but no longer assigned to this machine in the hub queue (released, assigned elsewhere, removed): running -> reported;
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again at the next
@@ -524,7 +526,7 @@ There is one entry point for sending tasks: the health check calls `run_all` in 
    to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
    worker kind, env ready, free slot (ready unclaimed below `READY[machine]`, negative nice does not count; when full it may swap out one
    without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains; with `blob_cap`
-   the blobs disk is counted separately), plugin accepts, bundle gate does not block. Input sizes are measured on the store
+   the blobs disk is counted separately), plugin accepts, and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
 4. **Do** (`finish`): carry it out, then top up workers: on a pueue machine start a worker when it is in its hours, none is alive, the
    previous one did not fail, and there is a ready unclaimed task of that kind there; on a Slurm machine submit jobs by the rules above.
@@ -538,11 +540,6 @@ name that is not an executor are reported by `feed.py`.
 `taskq add` on the hub already refuses a spec that could only fail on an executor (`check.preflight`): a `{name}` left unfilled in
 `cmd` or `inputs_cmd` (`{data}` and `{repo}` are filled there), or a repo file named there that the bundle built from `origin/main`
 leaves out (its suffix, size or `bundle_skip`, with the reason) or does not have (not committed and pushed, or outside the bundle's dirs).
-
-Before sending a spec, run what the executor does with the spec on the hub using the bundle in use there (`queue/bundle_gate.py`); if it
-fails, do not send (`hold`, report `bundlegate`) and check again after that machine switches bundles. When only an older bundle that
-running workers still use cannot run it (they switch at their next claim), the report is recorded as info for `proto.HELD_PATIENCE`
-before it is pushed.
 
 ### After training: advance and flow
 

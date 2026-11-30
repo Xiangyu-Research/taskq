@@ -53,7 +53,6 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-import bundle_gate as BG  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import names as N  # noqa: E402
@@ -76,13 +75,6 @@ def relayable(i):
     return N.accepts(relay, params)
 
 
-def gate(name, rs, mtq, key):
-    """The bundle in use cannot run key's spec → (bundle, reason); fine or unknown → None (queue/bundle_gate.py; checked again
-    when stage sends it)."""
-    ids = BG.in_use(name, rs.get("bundle"), rs.get("live"))
-    return BG.check_all(S.sendable(refill.info(mtq, key)["spec"]), ids) if ids else None
-
-
 # ---------------- remote state ----------------
 def remote_status(name):
     """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None."""
@@ -95,16 +87,6 @@ def remote_status(name):
     except RuntimeError:
         return None
     return parse_sched(name, rs)
-
-
-def current_bundle(name):
-    """When status cannot be read, look at remote code/current → bundle name; no bundle yet (first time on a new machine) → "";
-    unreachable → None."""
-    if RM.unreachable(name):
-        return None
-    cur = f"{R.q(RM.root(name))}/{ROOT['current']}"
-    rc, out, _ = RM.rsh(name, f'if [ -e {cur} ]; then basename "$(readlink -f {cur})"; fi', timeout=30)
-    return out.strip() if rc == 0 else None
 
 
 def parse_sched(name, rs):
@@ -225,7 +207,7 @@ def update_code(stuck):
         if M.paused(name):
             continue
         try:
-            cur = current_bundle(name)
+            cur = RM.current_bundle(name)
             if cur is None:
                 stuck[alert_id("code", name)] = f"cannot reach {RM.conf(name)['label']} to read its bundle"
                 continue
@@ -241,11 +223,9 @@ def update_code(stuck):
 
 
 def prune_bundles(bid):
-    """Keep on the hub only the wanted bundle, the ones executors use (bundle and live of each executor's hubstate.sites
-    row), ones held by the send gate, and the newest few (relay_bundle.prune)."""
-    keep = {bid}
-    for d in HS.sites().values():
-        keep |= {d.get("bundle")} | set(d.get("live") or ()) | {h.get("bundle") for h in (d.get("held") or {}).values()}
+    """Keep on the hub only the wanted bundle, the ones executors use (bundle of each executor's hubstate.sites row) and the
+    newest few (relay_bundle.prune)."""
+    keep = {bid} | {d.get("bundle") for d in HS.sites().values()}
     return RB.prune(keep - {None})
 
 
@@ -299,7 +279,7 @@ def plan(s, name, rs, st, now=None):
         return acts, stuck
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
     view = site_view(name, rs, st)  # half-done is judged on these entries (they carry ran), never on raw rs["tasks"]
-    owned, holds, gated = set(), BG.held(st, name), set()
+    owned, refused = set(), RT.refused(st, name)
 
     def fetched(key, since, kept):
         """A task finished over there whose results the store does not have: queue its fetch, wait while it runs, report a failed
@@ -381,19 +361,11 @@ def plan(s, name, rs, st, now=None):
             if a is None:
                 sg = io_task(s, "relay_stage", key, since)
                 noslot = sg is not None and sg["status"] not in LIVE and sg.get("code") == NOSLOT_RC
-                if sg is None or sg["status"] == "Success" or noslot or again(s, "relay_stage", key, since, code):
-                    g, h = gate(name, rs, mtq, key), holds.get(key) or {}
-                    if not g and h.get("bundle") in BG.in_use(name, rs.get("bundle"), rs.get("live")):
-                        g = (h["bundle"], h.get("err"))  # held by stage for this spec: do not queue again while the same bundle is still in use
-                    if g:  # the bundle in use cannot run this spec: do not send yet, keep the claim, recheck after it switches bundles
-                        gated.add(key)
-                        if h.get("bundle") != g[0]:
-                            acts.append(dict(op="hold", key=key, bundle=g[0], err=g[1]))
-                        older = bool(rs.get("bundle")) and g[0] != rs["bundle"] and now - (h.get("since") or now) < proto.HELD_PATIENCE
-                        stuck[alert_id("bundlegate", name, key)] = alert(  # only an older bundle still used by running workers: it clears when they switch, so only record it for a while
-                            f"the bundle {g[0]} in use on {L} cannot run the spec for {key} ({g[1]}); not sending yet and keeping the claim until it switches bundles",
-                            level="info" if older else None, machine=name, key=key, bundle=g[0], err=g[1])
-                        continue
+                rf = refused.get(key)
+                if rf and rf.get("bundle") == rs.get("bundle"):
+                    acts[-1:] = ([dict(op="drop", key=key, rkey=key, gone=True)] if key in keys else []) + [dict(
+                        op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
+                elif sg is None or sg["status"] == "Success" or noslot or again(s, "relay_stage", key, since, code):
                     acts.append(dict(op="stage", key=key, nice=t["nice"]))
                     if noslot and now - since > proto.NOSLOT_ALERT:
                         stuck[alert_id("site", name, "stage")] = alert(
@@ -445,8 +417,8 @@ def plan(s, name, rs, st, now=None):
                                     why=f"failed on {L} with no progress ({cls}); released, {L} takes it again only after a wait (taskq show {key})")
                     acts.append(dict(op="drop", key=key, rkey=a["key"]))
             elif ast == proto.S_BAD:
-                stuck[alert_id("site", name, "fail", key)] = alert(f"{a['key']} ({key}) in the {L} queue is {ast}: {a.get('note')}",
-                                                                   state=ast, progress=False, failures=a.get("failures"))
+                acts[-1] = dict(op="release", key=key, why=f"the {L} queue cannot read its spec ({a.get('note')}); handed back to be sent again")
+                acts.append(dict(op="drop", key=key, rkey=a["key"]))
         except Exception as e:  # noqa: BLE001  one task's error stays with it: its claim is kept (beat), the other tasks go on
             del acts[n0:]
             acts.append(dict(op="beat", key=t["key"]))
@@ -489,7 +461,6 @@ def plan(s, name, rs, st, now=None):
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real not in mk and real not in rt and k.get("dropped"):
             acts.append(dict(op="drop", key=real, rkey=real, gone=True))
-    acts += [dict(op="unhold", key=k) for k in holds if k not in gated]
     if rs["taskq"].get("paused"):
         stuck[alert_id("site", name, "fail")] = alert(f"the {L} task queue failed {rs['taskq'].get('recent_failures')} times in {proto.hours(proto.PAUSE_WINDOW)}; claiming is paused",
                                                       paused=True, failures=rs["taskq"].get("recent_failures"))
@@ -534,9 +505,13 @@ def site_for(name, rs, st, mtq):
     idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=refill.out_gb(spec[t["key"]]))
                    for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
                for k in kinds}
+    refused = RT.refused(st, name)
+
     def block(key, sp):
-        g = gate(name, rs, mtq, key)
-        return f"the bundle {g[0]} in use cannot run this spec ({g[1]})" if g else None
+        rf = refused.get(key)
+        if rf and rf.get("bundle") == rs.get("bundle"):
+            return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
+        return None
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
                        M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), (blobk, rs.get("blob_free", rs.get("free", 0)) / 1e9),
                        c["budget"][1], block=block, idle=idle_by, busy=bool(on))
@@ -735,12 +710,6 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     kept.add(k)
                 else:
                     msgs.append(f"dropped the task and results for {k} on {L}")
-            elif a["op"] == "hold":
-                BG.hold(name, k, a["bundle"], a["err"])
-                msgs.append(f"the bundle {a['bundle']} in use on {L} cannot run the spec for {k}; not sending yet: {a['err']}")
-            elif a["op"] == "unhold":
-                BG.unhold(name, k)
-                msgs.append(f"{k} is no longer held on {L} (the bundle changed or the task no longer waits to be sent)")
             elif a["op"] == "rnice":
                 now_nice = hub_nice(k)
                 if now_nice not in (None, a["nice"]):
@@ -792,7 +761,8 @@ def write_status(name, rs, st):
     mine = tuple(proto.safe(k) + proto.SAFE for k in out)  # part logs of the tasks recorded here (taskq log, taskq status --all --json parts)
     segs = [x for x in rs.get("seglogs") or [] if mine and x.get("name", "").startswith(mine)]
     HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, squeue=rs.get("squeue"),
-                           free=rs.get("free"), bundle=rs.get("bundle"), live=rs.get("live"), held=BG.held(st, name),
+                           free=rs.get("free"), bundle=rs.get("bundle"),
+                           held={k: r for k, r in RT.refused(st, name).items() if r.get("bundle") == rs.get("bundle")},
                            envs_ok=rs.get("envs_ok")))
 
 
@@ -914,7 +884,7 @@ def prepare(s, name, dry):
     rs = remote_status(name)
     notes = []
     # status unreadable but reachable: no bundle yet (new machine) or the old remote bundle cannot run the new status script → deploy first, then read again
-    cur = current_bundle(name) if rs is None and not dry else None
+    cur = RM.current_bundle(name) if rs is None and not dry else None
     ph = {"bundle": cur or None} if cur is not None else None
     if ph is not None:
         rs = ph
@@ -935,7 +905,7 @@ def prepare(s, name, dry):
     if ph is not None and rs is ph:  # no deploy (same bundle) or still unreadable after deploying
         rs = None
     if rs is not None and not dry:
-        ST.update_state(lambda x: x.setdefault("last_ok", {}).update({name: time.time()}))
+        ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))))
         write_status(name, rs, ST.load_state())
     if rs is not None and not dry:
         msg, freed = cleanup(name, rs)
@@ -1086,7 +1056,7 @@ def main(argv):
             return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
         return 0
     if a.cmd == "bundle" and a.name in code_only():
-        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, current_bundle(a.name), claims=[]))
+        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
     if a.cmd == "status":
         return status_cmd(ap.prog, a.name)
     if not M.is_exec(a.name):

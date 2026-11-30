@@ -59,16 +59,10 @@ def read_local(now, full=()):
 
 
 # ---------------- building ----------------
-def held_why(h, r, now):
-    """One entry of what the send gate holds on an executor (r: that executor's record) -> why, in words."""
-    why = h.get("why")
-    if why == P.HELD["bundle"] and h.get("bundle"):
-        since = f", since {when(h['since'], now)}" if h.get("since") else ""
-        if h["bundle"] == r.get("bundle"):
-            why = f"{why}: the current bundle {h['bundle']} cannot run it; needs a new bundle{since}"
-        else:
-            why = f"{why}: waits for the workers still on the older bundle {h['bundle']} to switch at their next claim{since}"
-    return why
+def held_why(h, now):
+    """A task an executor's queue refused (relay_transfer.refuse) -> why, in words."""
+    since = f", since {when(h['since'], now)}" if h.get("since") else ""
+    return f"its bundle {h.get('bundle')} cannot read the spec ({h.get('err')}); waits for its next bundle{since}"
 
 
 def slot_plan(n, now):
@@ -127,7 +121,7 @@ def build(d, now):
                              stale=not r or age >= proto.SITE_FRESH,
                              count=count, slots=slots, later=later, windows=wins,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
-                             held=[dict(key=k, why=held_why(h, r, now), since=h.get("since")) for k, h in sorted(held.items())],
+                             held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
         if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (policy.py PAUSE)
             attention.append(dict(id=f"stale:{n}", since=None,

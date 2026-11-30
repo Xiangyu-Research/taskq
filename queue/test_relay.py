@@ -398,10 +398,11 @@ def test_plan():
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed"), tasks={A: dict(final=False, runs=[dict(epochs_done=3)])}), st)
     assert ops(acts) == [("beat", K)] and f"site:{NAME}:fail:{K}" in stuck, acts
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "bad")), st)
-    assert ops(acts) == [("beat", K)] and f"site:{NAME}:fail:{K}" in stuck, stuck
+    rel = [a for a in acts if a["op"] == "release"]
+    assert ops(acts) == [("drop", K), ("release", K)] and not rel[0].get("skip") and not rel[0].get("failed") and not stuck, (acts, stuck)
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123"), paused=True), st)
     assert f"site:{NAME}:fail" in stuck, stuck
-    ok("remote FAIL: no progress → release (--skip, recorded as a failure event) and drop; progress or bad → keep and alert site:<name>:fail:<key>; remote paused → site:<name>:fail")
+    ok("remote FAIL: no progress → release (--skip, recorded as a failure event) and drop; progress → keep and alert site:<name>:fail:<key>; bad (its queue cannot read the spec) → hand back without a failure and drop; remote paused → site:<name>:fail")
 
     assert [a for a in relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "failed")), st)[0] if a["op"] == "release"][0]["skip"].startswith(proto.FAIL_SKIP)
     prog = dict(final=False, runs=[dict(epochs_done=3)])
@@ -765,15 +766,44 @@ def test_drop_refused():
 
 
 def test_plan_task_error():
-    """One task raising while planning (a plugin, the bundle gate, a bad record) only affects that task: its actions are
-    rolled back, it keeps its claim (beat) and gets its own alert; the other tasks are planned as usual."""
+    """One task raising while planning (a plugin, a bad record) only affects that task: its actions are rolled back, it keeps
+    its claim (beat) and gets its own alert; the other tasks are planned as usual."""
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
-    real_gate = relay.gate
-    with patched(relay, gate=lambda name, rs, mtq, key: 1 / 0 if key == K else real_gate(name, rs, mtq, key)):
+    real_io = relay.io_task
+    with patched(relay, io_task=lambda s, step, key, since=0: 1 / 0 if key == K else real_io(s, step, key, since)):
         acts, stuck = relay.plan(S0([mtask(K), mtask(K2)]), NAME, RS(), {})
     assert ops(acts) == [("beat", K), ("beat", K2), ("stage", K2)], acts
     assert "ZeroDivisionError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
     ok("plan: a task raising keeps its claim (beat only) with its own alert site:<machine>:error:<key>; the others are planned as usual")
+
+
+def test_refused():
+    """A spec the executor's queue refuses (add exits 2: the bundle it runs cannot read it): the task is handed back without
+    counting a failure, and that executor does not take it again until it runs another bundle."""
+    K, K2 = "D1_x/tr/0", "D2_y/tr/0"
+    rf = {NAME: {K: dict(bundle="b1", err="the spec is missing fields res", since=1000.0)}}
+    st = dict(keymap(K), refused=rf)
+    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(bundle="b1"), st)
+    rel = [a for a in acts if a["op"] == "release"]
+    assert [(a["op"], a["key"], a.get("gone")) for a in acts] == [("drop", K, True), ("release", K, None)] and not stuck, (acts, stuck)
+    assert not rel[0].get("skip") and not rel[0].get("failed") and "refused its spec" in rel[0]["why"], rel
+    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(bundle="b1"), dict(refused=rf))
+    assert ops(acts) == [("release", K)], acts
+    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(bundle="b2"), st)
+    assert ops(acts) == [("beat", K), ("stage", K)], acts
+    ok("plan: refused by the bundle it runs now → drop what was staged and release with no failure; it runs another bundle now → stage again")
+
+    site, why = relay.site_for(NAME, RS(bundle="b1"), st, dict(tasks=[]))
+    assert why is None and "refused this spec" in site.block(K, {}) and site.block(K2, {}) is None, why
+    site, _ = relay.site_for(NAME, RS(bundle="b2"), st, dict(tasks=[]))
+    assert site.block(K, {}) is None
+    ok("assign: an executor does not take a task its queue refused while it runs the same bundle")
+
+    st2 = dict(refused={NAME: {K: dict(bundle="b1"), K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}})
+    RT.keep_refused(st2, NAME, "b2")
+    RT.keep_refused({}, NAME, "b2")
+    assert st2["refused"] == {NAME: {K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}}, st2
+    ok("a bundle switch forgets that executor's refusals made with other bundles")
 
 
 def test_beat_lost():
@@ -820,7 +850,8 @@ def test_fresh_site():
             if fail == "timeout":
                 raise subprocess.TimeoutExpired("ssh", 600)
             calls.append(("deploy", n, b))
-        with patched(relay, remote_status=lambda n: seq.pop(0) if seq else None, current_bundle=lambda n: calls.append(("cur",)) or cur,
+        with patched(relay.RM, current_bundle=lambda n: calls.append(("cur",)) or cur), \
+                patched(relay, remote_status=lambda n: seq.pop(0) if seq else None,
                      wanted_bundle=wanted, deploy=dep, write_status=lambda n, rs, st: calls.append(("status", rs.get("bundle"))),
                      plan=lambda s, n, rs, st: calls.append(("plan", rs and rs.get("bundle"))) or ([], {})), \
                 patched(ST, update_state=lambda fn: None, load_state=lambda: {}, gc=lambda *a, **kw: None):
@@ -1044,7 +1075,7 @@ def test_e2e():
     after = lacks()
     assert before[0] is None and "no bundle in use yet" in before[1] and after[0] == bid and f"bundle {bid} " in after[1], (before, after)
     ok("an operation before any bundle is pushed says there is no bundle yet; one the bundle lacks names that bundle")
-    assert relay.current_bundle(Q) == bid
+    assert relay.RM.current_bundle(Q) == bid
     rs = relay.remote_status(NAME)
     assert rs and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [], rs
     ok(f"bundle {bid} pushed to the store (hub root) and the executor, current switched; the remote queue is enabled and empty")
@@ -1174,6 +1205,28 @@ def test_e2e():
     recs = [json.loads(x) for x in open(rq) if x.strip()]
     assert len(recs) == 1, recs
     ok("staging again: no retransfer and no duplicate add")
+
+    sp3 = S.resolve("toy", dict(ds=TN.DS, frag="1"))
+    relay.taskq.ST().claim_new(sp3["key"], dict(worker=NAME))
+    RT.lookup = lambda k: sp3 if k == sp3["key"] else sp
+    real_sendable = S.sendable
+    try:
+        with patched(S, sendable=lambda x: {k: v for k, v in real_sendable(x).items() if k != "res"}):
+            assert RT.stage(NAME, sp3["key"], nice=5, say=said.append) is None
+        rf = RT.refused(ST.load_state(), NAME)
+        assert list(rf) == [sp3["key"]] and rf[sp3["key"]]["bundle"] == bid and "res" in rf[sp3["key"]]["err"], rf
+        assert [json.loads(x)["key"] for x in open(rq) if x.strip()] == [sp["key"]]
+        rs = relay.remote_status(NAME)
+        acts, stuck = relay.plan(S0([mtask(sp3["key"])]), NAME, rs, ST.load_state())
+        assert [(a["op"], a.get("gone")) for a in acts if a["key"] == sp3["key"]] == [("drop", True), ("release", None)] and not stuck, (acts, stuck)
+        relay.write_status(NAME, rs, ST.load_state())
+        assert list(HS.sites()[NAME]["held"]) == [sp3["key"]], HS.sites()[NAME]["held"]
+    finally:
+        RT.lookup = lambda k: sp
+        ST.update_state(lambda st: (st["keys"][NAME].pop(sp3["key"], None), st.pop("refused", None)))
+        relay.taskq.ST().claim_drop(sp3["key"])
+    ok("a spec the executor's queue cannot read (add exits 2): staging records the refusal with the bundle it runs and succeeds; "
+       "plan hands the task back (drop what was staged, release without a failure); the machine's held list shows it")
 
     def rnice():
         return {r["key"]: r["nice"] for r in (json.loads(x) for x in open(rq) if x.strip())}
@@ -1887,7 +1940,7 @@ def test_pin_refresh():
     pins = []
     done = threading.Event()
     ex = dict(params={}, views=[], outs=[], cleanup=[], texts={}, files=[["a/b.dat", "h1", 1, "a/b.dat", "/x/b.dat"]])
-    with patched(RT, PIN_EVERY=0.05, lookup=lambda key: {}, in_use=lambda name: [], unwanted=lambda *a: False,
+    with patched(RT, PIN_EVERY=0.05, lookup=lambda key: {}, unwanted=lambda *a: False,
                  _stage=lambda *a: (time.sleep(0.4), done.set(), "k")[2]), \
             patched(RM, op=lambda name, what, data=None, **kw: pins.append(data["hashes"]) if what == "pin" else None,
                     store_op=lambda what, data, **kw: ex if what == "export" else None):
@@ -2022,6 +2075,7 @@ if __name__ == "__main__":
     test_held_by()
     test_plan()
     test_plan_task_error()
+    test_refused()
     test_assign()
     test_pueue_worker()
     test_slurm_topup_ready()

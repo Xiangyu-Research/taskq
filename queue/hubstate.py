@@ -4,7 +4,7 @@
                status --all --json, bundle pruning and refill read it
     records    the core's own pueue tasks (common.update_records: refill.add writes, health syncs with pueue)
     relay      relay's placement records per executor and task, input link sets and the rest of relay's bookkeeping
-               (relay_store.update_state; relay, relay_transfer and bundle_gate change it through there)
+               (relay_store.update_state; relay and relay_transfer change it through there)
 
 Only on the hub. Writers create or migrate the database (connect(create=True)) and raise when it cannot be used (network
 file system, newer schema); readers return empty values when it is absent.
@@ -43,7 +43,7 @@ def _write():
 
 # ---------------- sites ----------------
 def sites():
-    """-> {executor: what relay last read there (time, label, tasks, seglogs, squeue, free, bundle, live, held, envs_ok)}."""
+    """-> {executor: what relay last read there (time, label, tasks, seglogs, squeue, free, bundle, held, envs_ok)}."""
     db = _read()
     if db is None:
         return {}
@@ -128,7 +128,7 @@ def _rows(st):
 
 
 def relay():
-    """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, views, held, bundle_since,
+    """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, views, refused, bundle_since,
     bundle_for."""
     db = _read()
     if db is None:

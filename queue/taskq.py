@@ -944,8 +944,8 @@ def _insert(new, nice, update_only=False):
             print(f"added: {nice:>5} {s['key']} ({t['recipe']}, env {','.join(S.envs_of(s))})")
         write_tasks(tasks)
     for e in errs:
-        print(f"cannot replace: {e}", file=sys.stderr)
-    return 2 if errs or clash else 0
+        print(proto.REPLACE_REFUSED + e, file=sys.stderr)
+    return proto.EXIT["spec_refused"] if errs or clash else 0
 
 
 def _differs(a, b):
@@ -1006,7 +1006,7 @@ def cmd_add(a):
         return _insert(new, a.nice, update_only=a.update_only)
     except S.SpecError as e:
         print(f"cannot add: {e}", file=sys.stderr)
-        return 2
+        return proto.EXIT["spec_refused"]
 
 
 def _preflight(new):

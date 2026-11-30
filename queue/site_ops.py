@@ -408,9 +408,6 @@ def op_status(A):
     oks, envs_st = env_states(R, A)
     free = capped_free(R, A.get("cap"))
     out_used = outputs_used(sub(R, "data"), sp)
-    cdir = sub(R, "code")
-    live = [d for d in (os.listdir(cdir) if os.path.isdir(cdir) else []) if ".tmp" not in d and os.path.isdir(os.path.join(cdir, d))
-            and time.time() - os.stat(os.path.join(cdir, d)).st_mtime < proto.STALE_BEAT]
     B = os.path.realpath(sub(R, "blobs"))
     dev = os.stat(R).st_dev
     bdev = os.stat(B).st_dev if os.path.isdir(B) else dev
@@ -419,7 +416,7 @@ def op_status(A):
         bfree = capped_free(B, A.get("blob_cap"))
     return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=dev, envs_ok=oks, envs_st=envs_st, now=int(time.time()),
                 out_used=out_used, blob_dev=bdev, blob_free=bfree,
-                bundle=os.path.basename(os.path.realpath(sub(R, "current"))), live=live)
+                bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
 # ---------------- cleanup ----------------
