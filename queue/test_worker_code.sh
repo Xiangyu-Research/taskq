@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm (pueue), code updates, bundles, gpu_stats / pad_now
+# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm, code updates, bundles, gpu_stats / pad_now
 #   bash queue/test_worker_code.sh        WORKER_TEST_ONLY="6 6e" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -8,11 +8,11 @@ REPO=${TASKQ_REPO:-$CORE}; [[ -z ${TASKQ_REPO:-} && $CORE == */scripts/taskq ]] 
 source "$HERE/testdata/fixture.sh"
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
-export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a pueue executor (the worker is resident in a pueue group)
+export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor
 source "$HERE/testdata/worker_harness.sh"
 HEADCMD="cat $T/head"
 
-# 6. outside Slurm (resident in site-res's pueue group, worker on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
+# 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
 #    idle less than IDLE_EXIT (default 30 minutes), queue errors and too many failures do not exit (RUN_TASK_TRIES=1: outside Slurm run_task.sh retries 3 times itself); exit 0 when the commit changes with nothing running, and wait for training to finish when it changes while running
 if want 6; then
 mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,memory.used* ]] && echo "1, 0"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
@@ -82,7 +82,7 @@ check "outside Slurm: two failures shortly after start; claims no more and does 
 kill -TERM $wpid; wait $wpid 2> /dev/null
 fi
 
-# CPU worker outside Slurm (pueue cpu_worker): uses at most its machine table worker's cpus cores, not an old TASKQ_CPUS in the environment
+# CPU worker outside Slurm (site-res's resident CPU worker): uses at most its machine table worker's cpus cores, not an old TASKQ_CPUS in the environment
 if want 6f; then
 reset
 table << EOF
@@ -145,7 +145,7 @@ if want ws; then
 mkdir -p "$T/ws" "$T/wscfg" "$T/wsconda/etc/profile.d"
 cp -r "$HERE" "$T/ws/queue"; cp -r "$HERE/../sites" "$T/ws/sites"
 printf 'print("worker start")\n' > "$T/ws/queue/consume.py"
-printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="pueue", root="%s", conda=("%s", "env0"))}\n' "$T/wsroot" "$T/wsconda" > "$T/wscfg/machines.py"
+printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s", conda=("%s", "env0"))}\n' "$T/wsroot" "$T/wsconda" > "$T/wscfg/machines.py"
 printf 'conda() { return 1; }\n' > "$T/wsconda/etc/profile.d/conda.sh"
 TASKQ_CONFIG=$T/wscfg TASKQ_MACHINE=ws bash "$T/ws/queue/worker_start.sh" > "$T/ws.out" 2>&1; rc=$?
 check "worker_start: conda activate fails, logs !!, worker still starts" '[[ $rc == 0 ]] && grep -q "!! activating the worker env env0 failed" $T/ws.out && grep -q "worker start" $T/ws.out'
@@ -153,7 +153,7 @@ check "worker_start: conda activate fails, logs !!, worker still starts" '[[ $rc
 mkdir -p "$T/wsroot/envs/wenv"
 printf 'export WS_WORKER_ENV=wenv\n' > "$T/wsroot/envs/wenv/.activate"
 printf 'import os\nprint("worker start in", os.environ.get("WS_WORKER_ENV"))\n' > "$T/ws/queue/consume.py"
-printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="pueue", root="%s", conda=("%s", "wenv"), envs={"wenv": "spec"})}\n' "$T/wsroot" "$T/wsconda" > "$T/wscfg/machines.py"
+printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s", conda=("%s", "wenv"), envs={"wenv": "spec"})}\n' "$T/wsroot" "$T/wsconda" > "$T/wscfg/machines.py"
 TASKQ_CONFIG=$T/wscfg TASKQ_MACHINE=ws bash "$T/ws/queue/worker_start.sh" > "$T/ws2.out" 2>&1; rc=$?
 check "worker_start: a worker env named in envs is activated through its .activate" '[[ $rc == 0 ]] && grep -q "worker start in wenv" $T/ws2.out && ! grep -q "!!" $T/ws2.out'
 rm -r "$T/wsroot/envs/wenv"

@@ -7,7 +7,7 @@ CORE=$(cd "$HERE/.." && pwd)
 source "$HERE/testdata/fixture.sh"
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
-export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a pueue executor (the Slurm cases set site-slurm instead)
+export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor (the Slurm cases set site-slurm instead)
 source "$HERE/testdata/worker_harness.sh"
 unset TASKQ_GPU_PAD_BASE   # the resident worker has no GPU pad
 bundle() {  # bundles a and b (the full core); b's worker_start.sh only prints a line and hands over to consume.py (no conda)

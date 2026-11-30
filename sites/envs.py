@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(CORE, "monitor"))
 import mtab as M  # noqa: E402
 
 DEACT = 'if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi'
-BUILD_MIN = proto.ENV_BUILD_MIN  # time limit for one build over there (minutes): on Slurm the job's limit (short jobs schedule sooner; a build takes a few minutes), on pueue a timeout
+BUILD_MIN = proto.ENV_BUILD_MIN  # time limit for one build over there (minutes): on Slurm the job's limit (short jobs schedule sooner; a build takes a few minutes), elsewhere a timeout
 BUILD_TIMEOUT = proto.ENV_BUILD_TIMEOUT  # how long the hub waits for one build at most
 STALE_S = proto.ENV_STALE  # .building untouched this long counts as stopped
 RETRY_S = proto.ENV_RETRY  # a build skipped for lack of space is retried after this long

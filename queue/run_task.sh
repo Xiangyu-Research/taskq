@@ -9,10 +9,10 @@
 # run the command at the repo root. Command output goes to the part log <data dir>/logs/tasks/<key>__<job>_part<part>.log (part number
 # TASK_PART); the first line records job, machine, task and code version (read by taskq log and the user's ledger). Job = TASK_JOBTAG
 # (worker sets it: the job id in Slurm, "worker id-time" for a resident worker), else "hostname-time".
-# Outside Slurm, with CUDA_VISIBLE_DEVICES set (pueue GPU group), wait while any GPU in it is busy (or nvidia-smi cannot tell: missing,
+# Outside Slurm, with CUDA_VISIBLE_DEVICES set (a resident GPU worker), wait while any GPU in it is busy (or nvidia-smi cannot tell: missing,
 # failing, timing out, unreadable output), checking every minute; with the task's
 # res.wait_gpu minutes, wait at most that long and then fail (exit 1), otherwise wait forever; with TASKQ_ADMITTED=1 set by the worker,
-# do not wait (it checked the GPU before claiming); with TASK_GPU_IDLE (minutes, a group env var in machines.py), also require that the
+# do not wait (it checked the GPU before claiming); with TASK_GPU_IDLE (minutes, a worker's idle in machines.py), also require that the
 # GPU usage records (monitor/gpu_log.sh, in cfg.gpu_log_dir) show no one else on this GPU for that long.
 # Retry a failed training after 5 minutes, up to 3 times (a worker runs it once and releases the task to the queue).
 # Exit codes (README.md's "conventions"): 0 done; 3 command exited normally but training did not finish; 2 bad spec or env; 1 training
@@ -20,7 +20,7 @@
 # cannot tell whether training finished (spec.py done exits 5); >=128 stopped by a signal (SIGTERM to itself is 143, the training
 # command's kill propagates as is).
 # A spec or env problem (exit 2) also writes the reason to the part log (key from the worker's TASK_KEY or the arguments).
-# Stop the task with SIGTERM (pueue kill -s SIGTERM): stop training first (force after 8 seconds) and then exit; next time it resumes from the checkpoint.
+# Stop the task with SIGTERM: stop training first (force after 8 seconds) and then exit; next time it resumes from the checkpoint.
 # Training never outlives its task: whatever the command leaves in its session when it exits is stopped too, and when a worker
 # started this script (TASK_JOBTAG set), a watcher stops the training once the worker is gone (killed) or this script was killed.
 set -u

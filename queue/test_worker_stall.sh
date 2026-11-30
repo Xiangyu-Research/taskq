@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stall detection outside Slurm (resident pueue worker, worker_start.sh → consume.py): the log name is host-time, not WORKER_ID;
+# Stall detection outside Slurm (resident worker, worker_start.sh → consume.py): the log name is host-time, not WORKER_ID;
 # fake training hangs: the worker stops it, releases it and trains the next; no Slurm, no GPU.
 #   bash queue/test_worker_stall.sh
 set -u
@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/testdata/fixture.sh"
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
-export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res WORKER_ID=site-res-gpu1   # this machine is a pueue executor, worker on GPU 1
+export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res WORKER_ID=site-res-gpu1   # this machine is a resident executor, worker on GPU 1
 source "$HERE/testdata/worker_harness.sh"
 reset
 table << EOT
@@ -15,8 +15,8 @@ t/a base
 t/b base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 FAKE_HANG=t/a timeout 40 bash "$HERE/worker_start.sh") > "$T/w.out" 2>&1
-check "pueue worker: stalled t/a is stopped and released" 'grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
-check "pueue worker: trains t/b after the stall" 'grep -q "end .* t/b" $T/train.log'
+check "resident worker: stalled t/a is stopped and released" 'grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
+check "resident worker: trains t/b after the stall" 'grep -q "end .* t/b" $T/train.log'
 check "first stall: release only, no failure" '[[ ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "^STALLED" $TASKQ_DATA/logs/tasks/t__a__*_part1.log'
 
 # unstoppable (run_task.sh exited, training still running): free the slot for other tasks, keep heartbeating, release only once it really stops; do not exit while it runs

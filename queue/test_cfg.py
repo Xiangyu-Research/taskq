@@ -168,10 +168,10 @@ ok("setting: TASKQ_PROJECT naming a dir without .taskq.toml -> error, no default
    "has no .taskq.toml" in setting_in(os.path.join(T, "c_empty"), "cfg.setting('name')"))
 c2 = project("c_bad", 'name = "x\n')
 ok("setting: a .taskq.toml that cannot be parsed -> error", "ERR" in setting_in(c2, "cfg.setting('name')"))
-cp = project(os.path.join("rr", "proj"), 'experiments = "exps/*.py"\nbundle = ["bin", "/abs/x"]\nenv_script = "env.sh"\n')
+cp = project(os.path.join("rr", "proj"), 'experiments = "exps/*.py"\nbundle = ["bin", "/abs/x"]\n')
 ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
-   setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'), cfg.setting('env_script'))", TASKQ_REPO=os.path.join(T, "rr"))
-   == repr(("proj/exps/*.py", ["proj/bin", "/abs/x"], "proj/env.sh")))
+   setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'))", TASKQ_REPO=os.path.join(T, "rr"))
+   == repr(("proj/exps/*.py", ["proj/bin", "/abs/x"])))
 ca = project("c_auto", "[auto]\nrevive = false\n")
 ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, False]"
    and setting_in(c1, "[cfg.auto(k) for k in ('advance', 'envs', 'revive')]") == "[True, True, True]")
@@ -186,7 +186,7 @@ def cfg_get(proj, *args, **env):
     return subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), *args], cwd=T, env=e, capture_output=True, text=True)
 
 
-# this machine's own state dir (boot log, GPU usage records) for processes started without TASKQ_ROOT (cron, boot, by hand)
+# this machine's own state dir (GPU usage records) for processes started without TASKQ_ROOT (the clock, by hand)
 MENV = {k: v for k, v in os.environ.items() if k not in ("TASKQ_STATE", "TASKQ_ROOT", "TASKQ_MACHINE", "GPU_LOG_DIR")}
 
 
@@ -207,14 +207,13 @@ TROOT = ("import sys; sys.path.insert(0, sys.argv[1]); import os, cfg; cfg.use_c
 WS, HUBR = (subprocess.run([sys.executable, "-c", TROOT, HERE, n], capture_output=True, text=True,
                            env=dict(MENV, TASKQ_CONFIG=fixture.CONFIG)).stdout.strip() for n in ("site-res", "hub"))
 ok("machine_state: no root env, machine named (TASKQ_MACHINE) -> its table root's state/",
-   cfg_at(CORE, "gpu-log-dir", TASKQ_MACHINE="site-res") == f"{WS}/state/gpu_usage"
-   and cfg_at(CORE, "boot-log", TASKQ_MACHINE="site-res") == f"{WS}/state/logs/on_boot.log")
+   cfg_at(CORE, "gpu-log-dir", TASKQ_MACHINE="site-res") == f"{WS}/state/gpu_usage")
 ok("machine_state: a bundle in a dir without a root's machine file -> not taken for a root (the table root by hostname: the fixture hub matches whichever machine runs the tests)",
    cfg_at(os.path.join(BR, "code", "current", proto.BUNDLE_CORE), "gpu-log-dir") == f"{HUBR}/state/gpu_usage")
 with open(os.path.join(BR, proto.ROOT["machine"]), "w") as f:
     f.write("site-res\n")
 ok("machine_state: run from a root's bundle (through code/current or code/<bundle>), hostname matching no machine -> that root's state/",
-   all(cfg_at(c, "gpu-log-dir") == f"{BR}/state/gpu_usage" and cfg_at(c, "boot-log") == f"{BR}/state/logs/on_boot.log"
+   all(cfg_at(c, "gpu-log-dir") == f"{BR}/state/gpu_usage"
        for c in (BCORE, os.path.join(BR, "code", "current", proto.BUNDLE_CORE))))
 ok("machine_state: TASKQ_ROOT still wins", cfg_at(BCORE, "gpu-log-dir", TASKQ_ROOT=WS) == f"{WS}/state/gpu_usage")
 r = cfg_get(fixture.FIX, "get", "name")
@@ -469,7 +468,7 @@ os.remove(os.path.join(EMB, ".taskq.toml"))
 ok("cfg: embedded, no .taskq.toml at the repo root -> <repo>/config",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, os.path.join(EMB, "config"))))
 
-# pueue-add: when the caller is a temporary worktree, the task's paths move under the working dir; paths outside the repo stay
+# project.rebase: when the caller is a temporary worktree, the task's paths move under the working dir; paths outside the repo stay
 _wt, _snap = os.path.join(T, "wt"), os.path.join(T, "snap")
 os.makedirs(os.path.join(_wt, "envs"), exist_ok=True)
 os.symlink(_wt, os.path.join(T, "wt_link"))

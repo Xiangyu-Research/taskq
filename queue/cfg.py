@@ -6,7 +6,6 @@ machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root)
     cfg.py get <key>                 one project setting (for bash; a list joins with spaces, a list of lists one per line; empty when absent)
     cfg.py state [name...]           this machine's state dir (or a path in it, ~ expanded)
     cfg.py data                      this process's data dir (data_dir; empty when absent)
-    cfg.py boot-log                  where this machine's @reboot output goes (boot_log)
     cfg.py cron [machine]            the cron setting's entries that run on that machine (default the hub): "time<TAB>subcommand" per line
     cfg.py gpu-log-dir               this machine's GPU usage records dir (gpu_log_dir)
     cfg.py repo                      the project's root (REPO)
@@ -17,7 +16,7 @@ the core, never other core modules.
   recipes.py         RECIPES  {recipe name: recipe} (fields at the top of recipes.py)
                      VERIFY   {name: function(spec, src, root)} checks fetched results (a recipe's or step's verify; optional)
                      PICK     {name: function(spec, root) -> [files]} which files of the input dirs to send (a recipe's pick; optional)
-  labels.py          PLAN_TITLES  function() -> {analysis number: title} (a pueue label <number> or <number>_... becomes "analysis <number> <title>")
+  labels.py          PLAN_TITLES  function() -> {analysis number: title} (a hub job label <number> or <number>_... becomes "analysis <number> <title>")
   readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, sent to other machines over ssh)
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
 """
@@ -58,7 +57,7 @@ CORE_REL = os.path.relpath(CORE, REPO)  # where the scheduler code sits in the u
 def rel(*parts):
     """Path of a scheduler file relative to the user's repo root: scripts/taskq/... when embedded, ... when a standalone checkout
     (with .. when the core is outside the repo). Only for commands run at this machine's repo root; use bundle_rel for executors
-    and bundles, and local for commands queued in pueue on the hub."""
+    and bundles, and local for commands run as jobs on the hub."""
     return os.path.normpath(os.path.join(CORE_REL, *parts))
 
 
@@ -263,10 +262,10 @@ def bundle_root():
 
 
 def machine_state(*parts):
-    """A path in this machine's own state dir, for files of the machine rather than of a process (boot log, GPU usage
-    records): TASKQ_STATE / TASKQ_ROOT when set (as state()), else the state/ of the root whose bundle this core runs from
-    (the clock and boot start these without TASKQ_ROOT; the hostname need not match the table), else of the root the machine
-    table gives this machine, else the state dir."""
+    """A path in this machine's own state dir, for files of the machine rather than of a process (GPU usage records):
+    TASKQ_STATE / TASKQ_ROOT when set (as state()), else the state/ of the root whose bundle this core runs from (the clock
+    starts these without TASKQ_ROOT; the hostname need not match the table), else of the root the machine table gives this
+    machine, else the state dir."""
     if not os.environ.get("TASKQ_STATE") and not os.environ.get("TASKQ_ROOT"):
         r = bundle_root()
         try:
@@ -286,13 +285,6 @@ def cron(machine=None):
     or runs on the hub."""
     hub = mtab().hub()
     return [(e[0], e[1]) for e in setting("cron") if (e[2] if len(e) > 2 else hub) == (machine or hub)]
-
-
-def boot_log():
-    """This machine's @reboot output (setup.sh's agent clock entry; the pass reads its last line): logs/ in this machine's
-    own state dir (machine_state)."""
-    P = _proto()
-    return machine_state(P.LOGS, P.BOOT_LOG + ".log")
 
 
 def gpu_log_dir():
@@ -388,8 +380,6 @@ if __name__ == "__main__":
         print(state(*a[1:]))
     elif a == ["data"]:
         print(data_dir())
-    elif a == ["boot-log"]:
-        print(boot_log())
     elif a[:1] == ["cron"] and len(a) <= 2:
         for t, sub in cron(*a[1:]):
             print(f"{t}\t{sub}")
@@ -397,8 +387,6 @@ if __name__ == "__main__":
         print(gpu_log_dir())
     elif a == ["repo"]:
         print(REPO)
-    elif a == ["hub-run"]:
-        print(hub_run() or "")
     elif a[:1] == ["get"] and len(a) == 2:
         try:
             v = setting(a[1])

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Record GPU usage on this machine once a minute: which shared card is busy and who uses it, to plan your own jobs.
 # At least one row per card per minute; one row per process on a card. Only account and program name, not the full command line.
-# Started at boot by queue/on_boot.sh --gpu-log (not in tmux); run it by hand with:
+# Started at boot by the machine's clock (@reboot entry written by taskq site setup); run it by hand with:
 #   setsid -f bash <core>/monitor/gpu_log.sh > /dev/null 2>&1 < /dev/null
 # If records stop (no new row for 10 minutes) a pass on the hub reports it. Which machines run it is gpu_log in the machine table.
 # Writes GPU_LOG_FILE (proto.py) in cfg.gpu_log_dir (gpu_usage/ in this machine's own state dir, override with GPU_LOG_DIR);
@@ -14,7 +14,6 @@ eval "$(python3 "$CORE/queue/proto.py" sh)" || exit 1
 OUT=$(python3 "$CORE/queue/cfg.py" gpu-log-dir) && [[ -n $OUT ]] || exit 1
 INTERVAL=${GPU_LOG_INTERVAL:-60}
 mkdir -p "$OUT"
-# One per account: holds $OUT/gpu_log.pid (proto.py's GPU_LOG_PID) while running; exit if another is running
 exec 9>> "$OUT/$TQ_GPU_LOG_PID"
 flock -n 9 || exit 0
 echo $$ > "$OUT/$TQ_GPU_LOG_PID"

@@ -253,7 +253,7 @@ def short(t):
 
 
 def label(e, t):
-    """The task name in a hub pueue job label: experiment id + every item of the short name prefixed with "_" (e.g. small_s1)."""
+    """The task name in a hub job label (<step>:<this>): experiment id + every item of the short name prefixed with "_" (e.g. small_s1)."""
     return e["id"] + "".join("_" + x for x in short(t).split())
 
 

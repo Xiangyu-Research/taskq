@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Where the core sits and paths in commands: commands sent to executors and the store (taskq.py there, site_ops.py ops, the
-sbatch and worker_start.sh for Slurm jobs, the pueue worker) use only the bundle's fixed location proto.BUNDLE_CORE and no ..;
-commands queued on the hub (relay.py stage / fetch / archive, the local q) use the core's absolute path with the same filenames.
+sbatch and worker_start.sh for Slurm jobs, the resident worker's job) use only the bundle's fixed location proto.BUNDLE_CORE and
+no ..; the hub's jobs (relay.py stage / fetch / archive) use the core's absolute path with the same filenames.
 Run once per install layout:
   embedded (<repo>/scripts/taskq, this layout built from a symlink), a standalone checkout (the repo is the core), and the core
   outside the repo (TASKQ_REPO points elsewhere).
@@ -22,12 +22,11 @@ def child():
     import cfg
     cfg.use_config()
     import proto
-    import refill
     import relay
     import relay_remote as RM
     sys.path.insert(0, os.path.join(cfg.CORE, "sites"))
-    import pueue as PQ
     import mtab as M
+    import resident as RS
     assert os.path.dirname(cfg.__file__) == HERE, (cfg.__file__, HERE)
     BC = proto.BUNDLE_CORE
     remote = {}
@@ -65,8 +64,8 @@ def child():
     cur = f'"$R"/{proto.ROOT["current"]}'
     assert f"{cur}/{BC}/queue/worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[0], got
     assert f"{cur}/{BC}/queue/cpu_worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[1], got
-    remote["pueue worker"] = PQ.worker_cmd("site-res", M.workers("site-res")[0])
-    assert f"{BC}/queue/worker_start.sh" in remote["pueue worker"]
+    remote["resident worker"] = RS.worker_cmd("site-res", M.workers("site-res")[0])
+    assert f"{BC}/queue/worker_start.sh" in remote["resident worker"] and f"{BC}/queue/jobs.py start" in remote["resident worker"]
     for what, text in remote.items():
         assert ".." not in text, (what, text)
 
@@ -77,12 +76,8 @@ def child():
     assert len(hubq) == 3 and f"python3 {rp} stage site-res" in hubq[0] and f"python3 {rp} fetch site-res" in hubq[1] \
         and f"python3 {rp} archive " in hubq[2], hubq
     assert os.path.isabs(rp) and os.path.isfile(rp) and ".." not in rp, rp
-    got = []
-    refill.q("hub", f"-g {proto.IO_GROUP} -- true", run=lambda c, ssh: got.append(c) or (0, "1"))
-    qp = cfg.local("queue", "q")
-    assert f" && {qp} -g {proto.IO_GROUP}" in got[0] and os.path.isfile(qp), got
-    print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (taskq.py, site_ops.py, job submission, pueue worker) use only {BC}/... and no ..; "
-          "hub commands use the core's absolute path")
+    print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (taskq.py, site_ops.py, job submission, resident worker) use only {BC}/... and no ..; "
+          "hub jobs use the core's absolute path")
 
 
 def main():

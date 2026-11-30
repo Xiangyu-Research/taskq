@@ -243,9 +243,9 @@ ok("spec.py done: data dir unreadable -> one line, exit 5 (check again later)", 
 import refill as RF  # noqa: E402
 ok("refill.site_progress: a checkpoint alone (no epochs) counts as progress", RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=True))
    and not RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=False)))
-src = {"src": {"pueue-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=0, end=None)], resumable=True)}},
+src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=0, end=None)], resumable=True)}},
                "slurm-login": {"tasks": {}}}}
-ok("refill.progress: a checkpoint alone counts as progress, per machine", RF.progress(src, "guest/x", "pueue-host") and not RF.progress(src, "guest/x", "slurm-login"))
+ok("refill.progress: a checkpoint alone counts as progress, per machine", RF.progress(src, "guest/x", "res-host") and not RF.progress(src, "guest/x", "slurm-login"))
 
 # ---------------- template values in commands, env var names ----------------
 ok("fill: {name} as is, {name:q} shell-quoted (one word); ${X} left to the shell; a plain word is not quoted",

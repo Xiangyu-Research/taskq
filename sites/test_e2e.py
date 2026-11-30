@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end test: add tasks → send to an executor → transfer data → train → fetch back → decide done → next step.
-Three layouts (together: the hub is also the store and a pueue executor; store: separate hub, store and executor; slurm: a
-Slurm executor driven by fake sbatch/squeue commands) each run in their own subprocess. Everything (roots, data dirs, queue,
-machine table) lives in a temp dir; ssh is a local bash -c and pueue is a private pueued, so no real machine or state is
-touched.
+Three layouts (together: the hub is also the store and a resident executor; store: separate hub, store and executor; slurm:
+a Slurm executor driven by fake sbatch/squeue commands) each run in their own subprocess. Everything (roots, data dirs, queue,
+machine table) lives in a temp dir; ssh is a local bash -c and resident workers run as jobs under their root, so no real machine
+or state is touched; the hub's own jobs (staging, fetches) run in-process.
 
     python3 sites/test_e2e.py (E2E_LAYOUT=together|store|slurm runs one layout; E2E_TMP dir; E2E_KEEP=1 keeps it)"""
 import glob
@@ -26,8 +26,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of this scheduler code
 LAYOUTS = ("together", "store", "slurm")
 LAYOUT = os.environ.get("E2E_LAYOUT")
-PUEUE = shutil.which("pueue") or os.path.expanduser("~/.local/bin/pueue")
-PUEUED = shutil.which("pueued") or os.path.expanduser("~/.local/bin/pueued")
 
 
 def numpy_python():
@@ -37,21 +35,10 @@ def numpy_python():
                  and subprocess.run([p, "-c", "import numpy, venv"], capture_output=True).returncode == 0), None)
 
 
-def missing():
-    """Why it cannot run (no pueue, no Python with numpy) → explanation; all present → None."""
-    lack = [b for b in (PUEUE, PUEUED) if not os.access(b, os.X_OK)]
-    if lack:
-        return "no pueue on this machine (" + ", ".join(map(os.path.basename, lack)) + "), see queue/install_pueue.sh"
-    if not numpy_python():
-        return "no Python with numpy on this machine (a miniforge env)"
-    return None
-
-
 def runner():
     """Start one subprocess per layout at the same time and print each layout's output when done."""
-    why = missing()
-    if why:
-        print(f"SKIP:{why}")
+    if not numpy_python():
+        print("SKIP:no Python with numpy on this machine (a miniforge env)")
         return 77  # run_tests.py: skip
     ps = {n: subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=dict(os.environ, E2E_LAYOUT=n),
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for n in LAYOUTS}
@@ -118,41 +105,20 @@ TRANSFER = (f"http://127.0.0.1:{PORT}", f"127.0.0.1:{PORT}")
 ENVS = {"sys": ("conda", "base"), "toy": "spec"}
 
 
-def pueue_home(tag):
-    """The private pueued's dir, config and a pueue pointing at it (outside the roots)."""
-    d = os.path.join(T, f"pq_{tag}")
-    os.makedirs(d)
-    cfgf = os.path.join(d, "c.yml")
-    wrap = os.path.join(T, f"pw_{tag}", "pueue")
-    os.makedirs(os.path.dirname(wrap))
-    with open(wrap, "w") as f:
-        f.write(f'#!/bin/bash\nexec {PUEUE} -c {cfgf} "$@"\n')
-    os.chmod(wrap, 0o755)
-    with open(cfgf, "w") as f:
-        f.write(f"shared:\n  pueue_directory: {d}\n  runtime_directory: {d}\n  unix_socket_path: {SHORT}/{tag}.sock\n"
-                f"  use_unix_socket: true\ndaemon:\n  callback: null\n")
-    return dict(dir=d, cfg=cfgf, wrap=wrap)
-
-
-# A short dir in the system temp dir (removed at the end): pueued's socket (path length is limited); the site-res
-# executor's root is really T/r, used through a symlink here (so a root reached through a symlink is tested too)
-SHORT = tempfile.mkdtemp(prefix="e2e_", dir="/tmp")
+# the site-res executor's root is really T/r, used through a symlink (so a root reached through a symlink is tested too)
 os.makedirs(os.path.join(T, "r"))
-RLINK = os.path.join(SHORT, "r")
+RLINK = os.path.join(T, "rlink")
 os.symlink(os.path.join(T, "r"), RLINK)
 NAME = "site-res"
-PQS = None
 SITE = None
-PQH = None
 if LAYOUT == "slurm":
     NAME = "site-slurm"
     SR = os.path.join(T, "sr")  # the Slurm executor's root
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub is also the store
-    PQH = pueue_home("hub")
     MACHINES = {
         # the hub's hostname matches nothing: jobs run on this host but model a compute node, which is in no machine table
         "hub": dict(label="hub", hostname=r"(?!)", ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
-                    pueue=PQH["wrap"], transfer=TRANSFER, budget=(0, 0)),
+                    transfer=TRANSFER, budget=(0, 0)),
         NAME: dict(label="slurm", hostname=r"node\d+", ssh="fake-slurm-host", scheduler="slurm", root=SR, conda=(CONDA, "base"), envs=ENVS,
                    jobs=dict(gpu=dict(partition="gpu", gres="gpu:1", cpus=8, mem="8000M",
                                       qos={"gpu": ("02:00:00", 0)})),  # longer than MIN_LEFT, so a normal job may claim
@@ -161,23 +127,19 @@ if LAYOUT == "slurm":
     EXPS = None
     SD = HD
 elif LAYOUT == "together":
-    PQS = pueue_home("site")
-    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-res-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
-                pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=5, budget=(0, 0))
+    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+                workers=[dict(gpu="1")], ready=5, budget=(0, 0))
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub's root, data dir (the hub is also the store)
-    PQH = pueue_home("hub")
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
-                    scheduler="pueue", pueue=PQH["wrap"], workers=[dict(gpu="1"), dict(gpu="0")],
-                    transfer=TRANSFER, ready=1, budget=(0, 0)),
+                    scheduler="resident", workers=[dict(gpu="1"), dict(gpu="0")], transfer=TRANSFER, ready=1, budget=(0, 0)),
         NAME: SITE,
     }
     EXPS = None
     SD = HD  # the store's data dir
 else:
-    PQS = pueue_home("site")
-    SITE = dict(label="pueue", hostname=r"(?!)", ssh="fake-res-host", scheduler="pueue", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
-                pueue=PQS["wrap"], workers=[dict(gpu="1")], ready=2, budget=(0, 0))
+    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+                workers=[dict(gpu="1")], ready=2, budget=(0, 0))
     SR, SD = os.path.join(T, "sr"), os.path.join(T, "sd")  # the store's root, data dir
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub",)),
@@ -229,11 +191,11 @@ import relay_store as ST  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import relay_bundle as RB  # noqa: E402
 import envs as E  # noqa: E402
-import pueue as PQ  # noqa: E402
+import jobs as J  # noqa: E402
 import slurm as SL  # noqa: E402
 
 HUB = M.hub()
-LOG, FAILS, DAEMONS = [], [], []
+LOG, FAILS = [], []
 TOY = r'''import argparse, glob, json, os, time
 import numpy as np
 p = argparse.ArgumentParser()
@@ -283,28 +245,13 @@ def text_of(i):
     return f"data {i}\n" * i
 
 
-def pq(home, *args):
-    r = subprocess.run([PUEUE, "-c", home["cfg"], *args], capture_output=True, text=True, timeout=60)
-    return r.returncode, r.stdout + r.stderr
+def jobs_dir(root):
+    return os.path.join(root, proto.ROOT["jobs"])
 
 
-def jobs(home):
-    """The tasks in the private pueued → [[id, label, state, result], ...] (sites/pueue.py's parser); unreadable → None."""
-    rc, out = pq(home, "status", "--json")
-    return PQ.parse(out, list(json.loads(out).get("groups") or {})) if rc == 0 else None
-
-
-def start_pueued(home, groups):
-    p = subprocess.Popen([PUEUED, "-c", home["cfg"]], stdout=open(os.path.join(home["dir"], "daemon.log"), "w"),
-                         stderr=subprocess.STDOUT, start_new_session=True)
-    DAEMONS.append((home, p))
-    for _ in range(50):
-        if pq(home, "status", "--json")[0] == 0:
-            break
-        time.sleep(0.2)
-    for g in groups:
-        rc, out = pq(home, "group", "add", g)
-        assert rc == 0, out
+def worker_jobs(root):
+    """The worker jobs in an executor root (queue/jobs.py dicts), oldest first."""
+    return J.jobs(jobs_dir(root))
 
 
 def run_local(name, cmd, timeout, input=None):
@@ -318,11 +265,7 @@ def setup_common():
         os.symlink(py, os.path.join(CONDA, "bin", n))
     wb(os.path.join(CONDA, "etc/profile.d/conda.sh"),
        f'conda() {{ if [[ ${{1:-}} == activate ]]; then export PATH="{CONDA}/bin:$PATH"; fi; }}\n')
-    if PQS:
-        start_pueued(PQS, ["gpu1"])
-    if PQH:
-        start_pueued(PQH, ["gpu1", "gpu0"] if LAYOUT == "together" else [proto.IO_GROUP])
-    relay.refill.add = fake_add
+    J.start = hub_start
     # the bundle: this worktree's code (new files not in git yet go in through a temporary index, the real index is untouched); each machine gets it deployed by the check
     idx = os.path.join(T, "index")
     shutil.copy(os.path.join(REPO, subprocess.run(["git", "-C", REPO, "rev-parse", "--git-path", "index"], capture_output=True,
@@ -341,26 +284,29 @@ def setup_common():
     return bid
 
 
-# ---------------- the hub's IO group: done in-process ----------------
-ADDED = []
+# ---------------- the hub's jobs: staging and fetches run in-process ----------------
+START = J.start
 
 
-def fake_add(host, lbl, step_, key, args, run=None, **rec):
-    ADDED.append((step_, key, rec.get("to")))
-    if step_ == "relay_stage":
-        RT.stage(rec["to"], key, nice=int(re.search(r"--nice (-?\d+)", args).group(1)), say=LOG.append)
-    elif step_ == "relay_fetch":
-        RT.fetch(rec["to"], key, say=LOG.append)
+def hub_start(d, name, cmd, cwd=None, env=None, **meta):
+    """jobs.start: a job in the hub's jobs dir (refill.add) runs its step here and now, leaving no record; any other dir starts
+    for real."""
+    if os.path.realpath(d) != os.path.realpath(cfg.state(proto.JOBS)):
+        return START(d, name, cmd, cwd=cwd, env=env, **meta)
+    if meta["step"] == "relay_stage":
+        RT.stage(meta["to"], meta["key"], nice=int(re.search(r"--nice (-?\d+)", cmd).group(1)), say=LOG.append)
+    elif meta["step"] == "relay_fetch":
+        RT.fetch(meta["to"], meta["key"], say=LOG.append)
     else:
-        raise AssertionError(f"unexpected hub task {step_} {key}")
-    LOG.append(f"hub task {step_} {key}")
+        raise AssertionError(f"unexpected hub job {name}")
+    LOG.append(f"hub job {name}")
     return len(LOG)
 
 
 def snapshot():
     """The parts of health.gather the scheduling needs (error handling as there): hub queue (unreadable → None, reason in
-    why), remote task state on the store (errors → reason in collect, not treated as the store being down)."""
-    s = dict(taskq={}, pueue={HUB: dict(tasks=[])}, records=[], ok={HUB: True}, why={}, src={}, collect={})
+    why), the hub's jobs, remote task state on the store (errors → reason in collect, not treated as the store being down)."""
+    s = dict(taskq={}, jobs={HUB: J.jobs(cfg.state(proto.JOBS))}, ok={HUB: True}, why={}, src={}, collect={})
     try:
         q = s["taskq"][HUB] = taskq.local_status()
     except taskq.DiskError as e:
@@ -471,7 +417,7 @@ def step_deploy(bid):
     cur = {r: os.path.basename(os.path.realpath(os.path.join(r, proto.ROOT["current"]))) for r in roots}
     step(f"first check: bundle {bid} deployed to every machine with a root (store, executors; this machine too)", all(v == bid for v in cur.values()), cur)
     rs = relay.remote_status(NAME)
-    step("the executor's queue is enabled and empty, its own pueued is up, and the status shows this bundle",
+    step("the executor's queue is enabled and empty, no worker job yet, and the status shows this bundle",
          rs is not None and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [] and rs["jobs"] == [], rs)
 
 
@@ -521,7 +467,7 @@ def step_env_gate():
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
     step("no .ok: nothing is claimed or sent, the remote queue is empty, no worker is started",
-         all(t["state"] == "free" and not t["worker"] for t in bt.values()) and rs["taskq"]["tasks"] == [] and jobs(PQS) == [],
+         all(t["state"] == "free" and not t["worker"] for t in bt.values()) and rs["taskq"]["tasks"] == [] and worker_jobs(RROOT) == [],
          [(t["key"], t["state"], t["worker"]) for t in bt.values()])
     rc, out = E.build(NAME, "toy", run=run_local)
     okf = os.path.join(RROOT, "state/envs/toy.ok")
@@ -556,7 +502,7 @@ def step_stage():
     step("same paths as the store: views are the input dirs, results stay at out, the remote keys are the hub queue keys",
          k1["views"] == ["guest/e2e/code", "guest/e2e/d1"] and k1["params"]["out"] == "guest/e2e/r/t1" and k1["outs"] == ["guest/e2e/r/t1"]
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
-    step("no worker started over there yet (nothing was ready when this pass began)", jobs(PQS) == [], jobs(PQS))
+    step("no worker started over there yet (nothing was ready when this pass began)", worker_jobs(RROOT) == [], worker_jobs(RROOT))
     # views of two tasks at the same time: restaging one clears only its own views
     k2 = keys()[KEYS[1]]
     own2 = [v for v in k2["views"] if v not in k1["views"]][0]
@@ -575,8 +521,9 @@ def step_stage():
     os.remove(os.path.join(D, own2, "stray2.txt"))
     os.remove(os.path.join(D, "guest/e2e/code", "stray0.txt"))
     check()
-    js = jobs(PQS)
-    step("next pass: tasks are ready, so one worker is started", len(js) == 1 and js[0][1] == f"{proto.WORKER_LABEL}{NAME}-gpu1", js)
+    js = worker_jobs(RROOT)
+    step("next pass: tasks are ready, so one worker is started, as a job named by its worker id",
+         len(js) == 1 and js[0]["name"] == f"{NAME}-gpu1" and js[0]["state"] == "running", js)
 
 
 def remote_out(key):
@@ -1534,8 +1481,8 @@ def main_store():
     left = sorted(os.path.relpath(p, SD) for p in files_under(SD))
     extra = [p for p in left if not p.startswith(("e2e/code/", "e2e/d1/", "e2e/r/s1/", "e2e/mid/", "e2e/use/", proto.TASK_LOGS + "/", proto.SEGLOG_CACHE, proto.PROGRESS_CACHE))]
     step("the store's data dir has only inputs, results, part logs and what was read from them", not extra, extra)
-    # the hub's disk: everything under T except the other machines (the store's and executor's root and data dir, their temp dirs, the executor's pueued)
-    other = {os.path.join(T, x) for x in ("sr", "sd", "r", "pq_site")} | set(glob.glob(os.path.join(T, "tmp_fake-*")))
+    # the hub's disk: everything under T except the other machines (the store's and executor's root and data dir, their temp dirs)
+    other = {os.path.join(T, x) for x in ("sr", "sd", "r")} | set(glob.glob(os.path.join(T, "tmp_fake-*")))
     datas = {sha(p): os.path.relpath(p, SD) for p in files_under(SD) if os.path.getsize(p) >= 16}
     mine = [p for p in files_under(T, skip=other | {ORDER}) if os.path.isfile(p) and not os.path.islink(p)]
     copies = [(os.path.relpath(p, T), datas[sha(p)]) for p in mine if os.path.getsize(p) >= 16 and sha(p) in datas]
@@ -1546,15 +1493,19 @@ def main_store():
 
 # ======================================================================================================
 def cleanup():
-    for home, p in DAEMONS:
-        pq(home, "kill", "--all")
-    time.sleep(1)
-    for home, p in DAEMONS:
-        pq(home, "shutdown")
-        try:
-            p.wait(10)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
+    # resident workers: stopped through their jobs (a worker stops its trainings), killed if still there after a while
+    dirs = [jobs_dir(m["root"]) for m in M.MACHINES.values() if m.get("scheduler") == "resident"]
+    for d in dirs:
+        for j in J.jobs(d):
+            if j["state"] == "running":
+                J.stop(d, j["id"])
+    t0 = time.time()
+    while time.time() - t0 < 15 and any(j["state"] == "running" for d in dirs for j in J.jobs(d)):
+        time.sleep(0.5)
+    for d in dirs:
+        for j in J.jobs(d):
+            if j["state"] == "running":
+                J.stop(d, j["id"], "KILL")
     # jobs the fake Slurm started: only the process groups it recorded
     for pgid in SL_PGIDS:
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -1570,15 +1521,13 @@ def cleanup():
             pass
     # stop only processes started from this temp dir (workers, training, tunnel servers)
     pids = set()
-    for pat in (T, SHORT):
-        pids |= set(subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True).stdout.split())
+    pids |= set(subprocess.run(["pgrep", "-f", T], capture_output=True, text=True).stdout.split())
     for pid in pids:
         if int(pid) != os.getpid():
             try:
                 os.kill(int(pid), signal.SIGTERM)
             except ProcessLookupError:
                 pass
-    shutil.rmtree(SHORT, ignore_errors=True)
 
 
 def main():

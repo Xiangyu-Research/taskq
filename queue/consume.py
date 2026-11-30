@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Task queue consumer (worker): claim tasks from the queue, start run_task.sh, collect exit codes, heartbeat, stop and release.
-Differences between executors (Slurm, resident pueue, GPU pad, several per GPU, waiting for a free GPU) live in the plugins under queue/consumers/; see the consumer section in queue/README.md.
+Differences between executors (Slurm, resident, GPU pad, several per GPU, waiting for a free GPU) live in the plugins under queue/consumers/; see the consumer section in queue/README.md.
 
     python3 consume.py              (worker_start.sh → here)
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
@@ -169,7 +169,7 @@ class Worker:
         self.nvsel = []
         self.tag_each = False
         self.restart_on_change = False
-        self.term_rc, self.term_why = 0, "pueue kill"
+        self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_now = lambda: 0
         self.ADD_AFTER = num("TASKQ_ADD_AFTER", 900)
         self.UTIL_MAX = num("TASKQ_UTIL_MAX", 90)
@@ -240,7 +240,7 @@ class Worker:
 
     # ---------- machine table, code ----------
     def table_worker(self, pick):
-        """This machine's machine table worker that pick(item) selects (mtab.workers: a pueue worker by id, a Slurm jobs entry
+        """This machine's machine table worker that pick(item) selects (mtab.workers: a resident worker by id, a Slurm jobs entry
         by kind), read when the worker starts → its dict (slots, cpus, ...); unreadable or not in the table → {} (1 at once,
         no core limit), said in the log."""
         try:

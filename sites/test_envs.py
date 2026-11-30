@@ -70,7 +70,7 @@ ok("no such spec → hash None", M.spec_hash("no-such-spec") is None)
 
 # ---------- fake machines ----------
 SAVE_M = copy.deepcopy(M.MACHINES)
-M.MACHINES["tsite"] = dict(label="test", hostname=r"tsite-host", ssh="tsite", scheduler="pueue", root="/r/x1",
+M.MACHINES["tsite"] = dict(label="test", hostname=r"tsite-host", ssh="tsite", scheduler="resident", root="/r/x1",
                            conda=("/opt/c", "base"), envs={"base": ("spec", "cu128"), "alt": "spec", "old": ("conda", "o")},
                            workers=[dict(gpu="0")])
 M.MACHINES["tslurm"] = dict(label="test slurm", hostname=r"tslurm-host", ssh="tslurm", scheduler="slurm", root="/s/y",
@@ -125,7 +125,7 @@ ok("conda: install torch per variant (cu128)", "whl/cu128" in s_ and "torch==2.7
 ok("conda: built as <name>-<hash> under the root", 'P="$ROOT/$N-${H:0:12}"' in s_ and "ROOT=/r/x1/envs" in s_)
 ok("the check gets the code dir", "python3 - /r/x1/code/current" in s_)
 cmd, host = E.runner("tsite")
-ok("pueue kind: nice, no GPUs visible, runs on that machine", host == "tsite" and "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
+ok("resident executor: nice, no GPUs visible, runs on that machine", host == "tsite" and "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
 cmd, host = E.runner("tslurm")
 ok("Slurm: srun in the CPU partition, queue and wait (no -I)", cmd.count("srun -p cpu-x") == 1 and "gres" not in cmd and " -I" not in cmd)
 M.MACHINES["tslurm"]["env_job"] = "-p gpu-a --gres=gpu:1"
@@ -227,7 +227,7 @@ cpk = dict(put(WH, pkg), name="fake", version="1.0", build="0", channel="https:/
 wpk = dict(put(WH, whl), name="tinypkg", version="0.1", no_deps=True)
 write_lock(M.SPECS, "cbase", "default", conda=[cpk])
 write_lock(M.SPECS, "tiny", "default", pip=[wpk])
-M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="pueue", root="/r/l",
+M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="resident", root="/r/l",
                            conda=("/opt/c", "base"), envs={"cbase": "spec", "tiny": "spec", "sysbase": ("conda", "s")},
                            workers=[dict(cpus=4)], ssh_master=True)
 s_ = E.build_script("lsite", "cbase", store="/r/l/blobs")
@@ -397,7 +397,7 @@ if pyd is None:  # the local builds below need a Python that can make venvs with
     sys.exit(1 if fails else 77)
 E.base_activation = lambda name, base: f'export PATH={pyd}:"$PATH"'
 open(f"{LD}/specs/tiny.check.py", "w").write("import tinypkg, sys\nprint('tinypkg', tinypkg.VERSION, sys.prefix)\n")
-M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="pueue", root=f"{LD}/root", conda=None,
+M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="resident", root=f"{LD}/root", conda=None,
                           envs={"sysbase": ("conda", "unused"), "tiny": "spec"}, workers=[dict(cpus=2)])
 SAVE_ME = os.environ.get("TASKQ_MACHINE")
 os.environ["TASKQ_MACHINE"] = "toff"
@@ -465,7 +465,7 @@ if "--real" in sys.argv:
     open(f"{d}/specs/tiny.yml", "w").write("# test\nbase: sysbase\npip:\n  - numpy\n")
     open(f"{d}/specs/tiny.check.py", "w").write("import numpy\nprint('numpy', numpy.__version__)\n")
     M.SPECS = f"{d}/specs"
-    M.MACHINES["treal"] = dict(label="local test", hostname=r"treal-host", ssh=None, scheduler="pueue", root=f"{d}/root",
+    M.MACHINES["treal"] = dict(label="local test", hostname=r"treal-host", ssh=None, scheduler="resident", root=f"{d}/root",
                                conda=None, envs={"sysbase": ("conda", "unused"), "tiny": "spec"}, workers=[dict(cpus=2)])
     # base env: a local python with venv and without numpy (the hub uses miniforge's base)
     pyd = next(p for p in (os.path.expanduser("~/miniforge3/bin"), os.path.dirname(sys.executable))
@@ -516,7 +516,7 @@ if "--real" in sys.argv:
     w2 = w2l
     write_lock(M.SPECS, "creal", "default", conda=cpks, pip=[dict(put(wh, w2), name="tinypkg", version="0.1", no_deps=True)])
     shutil.rmtree(dl)
-    M.MACHINES["creal"] = dict(label="local", hostname=r"creal-host", ssh=None, scheduler="pueue", root=f"{d}/root", conda=(cd_, "base"),
+    M.MACHINES["creal"] = dict(label="local", hostname=r"creal-host", ssh=None, scheduler="resident", root=f"{d}/root", conda=(cd_, "base"),
                                envs={"creal": "spec"}, workers=[dict(cpus=2)])
     os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
                       HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple", CONDA_OFFLINE="1")

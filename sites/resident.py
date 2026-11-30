@@ -66,11 +66,10 @@ def env_launch(name, m, minutes):
     return None
 
 
-def jobs_cmd(name, *args):
-    """Shell form of queue/jobs.py <args> on that machine, from its bundle in use, on its jobs dir (args after the dir)."""
+def jobs_cmd(name, sub, *args):
+    """Shell form of queue/jobs.py <sub> <its jobs dir> <args> on that machine, from its bundle in use (args already quoted)."""
     r = R.q(M.machine(name)["root"].rstrip("/"))
-    return (f"{R.py(name)} {r}/{ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')} {args[0]} {r}/{ROOT['jobs']}"
-            + "".join(f" {a}" for a in args[1:]))
+    return " ".join((R.py(name), f"{r}/{ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')}", sub, f"{r}/{ROOT['jobs']}") + args)
 
 
 def worker_cmd(name, w):
@@ -97,8 +96,8 @@ def start_worker(name, run, w):
 
 
 def stop_worker(name, run, w):
-    """Stop worker w the way a drain does: SIGTERM to the worker, which stops its trainings, releases its tasks and exits 0
-    → (ok, output)."""
+    """Stop worker w for a drain: SIGTERM to its job's main process (the worker), which stops its trainings, releases its tasks
+    and exits 0 → (ok, output)."""
     rc, out = run(jobs_cmd(name, "stop", shlex.quote(w["id"])))
     return rc == 0, out.strip()[-200:]
 

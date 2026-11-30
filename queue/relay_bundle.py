@@ -91,9 +91,8 @@ BC = proto.BUNDLE_CORE  # where the core sits in the bundle (fixed, independent 
 CORE_REF = "HEAD"  # core files come from this commit of the core repo (the installed checkout)
 # Scheduler files executors need (relative to the core root; placed under BC/ in the bundle): worker entry point and loop,
 # task runner, queue, task specs, experiment table, GPU pad, local copies of inputs; the machine table and executor types (workers,
-# groups, the status op's scheduler read); machine-level pieces (boot, pueue setup,
-# group setup, GPU usage log and summary; pueue executors also use the bundle, not a repo clone); bin/taskq (if present) and
-# the taskq log it uses over there; the rest (hub planning, staging, passes, sync) does not go in.
+# the status op's scheduler read, the jobs resident workers run as); machine-level pieces (clock setup, GPU usage log and summary);
+# bin/taskq (if present) and the taskq log it uses over there; the rest (hub planning, staging, passes, sync) does not go in.
 RUNTIME = (
     "queue/worker_start.sh", "queue/run_task.sh", "queue/gpu_pad_start.sh", "queue/gpu_pad.py",
     "queue/consume.py", "queue/consumers/__init__.py", "queue/consumers/slurm.py", "queue/consumers/resident.py",
@@ -101,8 +100,8 @@ RUNTIME = (
     "queue/consumers/drain.py",
     "queue/taskq.py", "queue/qstore.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py", "queue/recipes.py", "queue/experiments.py",
     "queue/site_ops.py", "queue/schema.py", "queue/inputs.py", "queue/worker.sbatch", "queue/cpu_worker.sbatch",
-    "queue/on_boot.sh", "queue/setup.sh", "queue/install_pueue.sh", "queue/proto.py", "queue/project.py", "sites/mtab.py",
-    "sites/executors.py", "sites/pueue.py", "sites/slurm.py", "sites/remote.py",
+    "queue/setup.sh", "queue/jobs.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
+    "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect, archive)
     "sites/names.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",

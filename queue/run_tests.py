@@ -10,7 +10,7 @@ TQTEST_* settings for optional tests (TQTEST_SSH_HOST: an sshd reaching this mac
 The temp HOME links this machine's conda (miniforge3 etc.), ~/envs/* and .gitconfig.
 Patterns: a file path or name, with * and ?, or part of a path (relay -> test_relay*.py).
 
-  Skip: files whose first lines say "# needs-gpu" (only with --gpu); a test exiting 77 (missing numpy, pueue, rsync etc.;
+  Skip: files whose first lines say "# needs-gpu" (only with --gpu); a test exiting 77 (missing numpy, rsync etc.;
         the reason is its "SKIP:" line). A test that runs but leaves out some checks (a missing tool, a shallow clone)
         passes and prints a "SKIP:" line for each part; those reasons go in its note.
   Result: one line per file (test, result, seconds, count: lines starting "PASS:" plus unittest's Ran N tests, note:
@@ -84,16 +84,8 @@ def short_base():
 
 
 def env_path():
-    """This Python's dir first (child python3 is the one running tests), then the system dirs, then pueue's."""
-    parts = [os.path.dirname(sys.executable), "/usr/local/bin", "/usr/bin", "/bin"]
-    pq = shutil.which("pueue") or (os.path.expanduser("~/.local/bin/pueue") if os.access(os.path.expanduser("~/.local/bin/pueue"), os.X_OK) else None)
-    if pq:
-        parts.append(os.path.dirname(pq))
-    seen = []
-    for p in parts:
-        if p not in seen:
-            seen.append(p)
-    return ":".join(seen)
+    """This Python's dir first (child python3 is the one running tests), then the system dirs."""
+    return ":".join(dict.fromkeys([os.path.dirname(sys.executable), "/usr/local/bin", "/usr/bin", "/bin"]))
 
 
 def child_env():

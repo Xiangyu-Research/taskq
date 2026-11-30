@@ -28,8 +28,6 @@ jobs:
       - name: dependencies
         run: |
           python -m pip install numpy pyyaml
-          bash queue/install_pueue.sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           git config --global user.name ci
           git config --global user.email ci@example.invalid
       - name: lint

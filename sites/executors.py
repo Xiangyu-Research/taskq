@@ -21,7 +21,7 @@ Every type provides the names in INTERFACE (run: fn(command) -> (exit code, outp
   digest_cmd(name)             -> (every seconds, one bash command whose stdout is a stable digest of that machine's scheduler
                                state: no times or progress) the agent's watch runs there in a clean environment (the
                                command sources ~/.bashrc itself when it needs it), or None
-A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w the way a drain does (relay.deploy).
+A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches).
 """
 import importlib
 import os

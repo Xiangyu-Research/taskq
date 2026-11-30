@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for sites/pueue.py, slurm.py, remote.py, mtab.py (workers and groups) and queue/setup.sh (taskq site setup):
-fake outputs, checking the parsing and the start / top-up commands; setup.sh really runs with fake pueue, crontab and ssh."""
+"""Tests for sites/resident.py, slurm.py, remote.py, mtab.py (workers) and queue/setup.sh (taskq site setup): resident workers
+really start, stop and get lost as jobs; Slurm parsing and submit commands from fake outputs; setup.sh and gpu_log.sh's single
+instance really run with fake crontab, ssh and nvidia-smi."""
 import inspect
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -17,12 +20,13 @@ import fixture  # noqa: E402
 
 fixture.use()
 import remote as R  # noqa: E402
-import pueue as PQ  # noqa: E402
+import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
 import executors as EX  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
+import jobs as J  # noqa: E402
 QR = cfg.bundle_rel("queue")  # queue/ of the scheduler code in the bundle (always scripts/taskq/queue)
 CORE = os.path.dirname(HERE)
 
@@ -45,17 +49,13 @@ class Fake:
         return 0, ""
 
 
-def pueue_json(*tasks):
-    return json.dumps(dict(tasks={str(i): dict(group=g, label=lbl, status=st) for i, g, lbl, st in tasks}))
+def wait_for(cond, what, t=15):
+    t0 = time.time()
+    while not cond():
+        assert time.time() - t0 < t, f"timed out waiting for {what}"
+        time.sleep(0.05)
 
 
-FAKE_PUEUE = """#!/bin/bash
-echo "$*" >> "$HOME/pueue.log"
-case "$1 ${2:-}" in
-    "group --json") cat "$HOME/groups.json" ;;
-    "status --json") echo '{"tasks": {}}' ;;
-esac
-"""
 FAKE_CRONTAB = """#!/bin/bash
 f=$HOME/crontab.txt
 if [[ $1 == -l ]]; then [[ -f $f ]] && cat "$f"; elif [[ $1 == - ]]; then cat > "$f.new" && mv "$f.new" "$f"; fi
@@ -74,55 +74,67 @@ echo "$1 switched to code b2"
 """
 
 
+FAKE_NVIDIA_SMI = """#!/bin/bash
+[[ $* == *--query-gpu=* ]] && echo "0, GPU-a, 7, 100, 1000"
+exit 0
+"""
+
+
 def setup():
-    """taskq site setup (queue/setup.sh): create all groups for the whole machine, set the concurrency, leave other groups
-    alone; also set up the hub (core group, manual_groups); with a name, ssh over and run setup.sh from that bundle with
-    TASKQ_MACHINE and the computed groups."""
+    """taskq site setup (queue/setup.sh): this machine's clock gets an @reboot entry starting gpu_log.sh when gpu_log is set, and
+    the cron setting's entries for it; crontab keeps only the agent's line; with a name, ssh over and run setup.sh from that bundle
+    with TASKQ_MACHINE and the table's gpu_log. The @reboot entry really runs, twice: gpu_log.sh's lock keeps one instance."""
     home = fixture.tmpdir()
     fb = os.path.join(home, "fakebin")
-    os.makedirs(os.path.join(home, ".local", "bin"))
     os.makedirs(fb)
     os.makedirs(os.path.join(home, "auto", "demo", ".git"))  # the hub's repo: already cloned
-    for path, text in ((os.path.join(home, ".local", "bin", "pueue"), FAKE_PUEUE), (os.path.join(fb, "crontab"), FAKE_CRONTAB),
-                       (os.path.join(fb, "ssh"), FAKE_SSH), (os.path.join(fb, "fake-bundle"), FAKE_BUNDLE)):
-        with open(path, "w") as f:
+    for name, text in (("crontab", FAKE_CRONTAB), ("ssh", FAKE_SSH), ("fake-bundle", FAKE_BUNDLE), ("nvidia-smi", FAKE_NVIDIA_SMI)):
+        with open(os.path.join(fb, name), "w") as f:
             f.write(text)
-        os.chmod(path, 0o755)
+        os.chmod(os.path.join(fb, name), 0o755)
+    base = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_REPO=CORE,
+                SETUP_CODE=M.code("site-res") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"))
 
-    def run(me, *args, crontab=None, config=None, project=None):
-        for x in ("pueue.log", "crontab.txt", "ssh.argv", "bundle.argv"):
+    def run(me, *args, crontab=None, config=None, project=None, **env):
+        for x in ("crontab.txt", "ssh.argv", "bundle.argv"):
             if os.path.exists(os.path.join(home, x)):
                 os.remove(os.path.join(home, x))
         if crontab is not None:
             with open(os.path.join(home, "crontab.txt"), "w") as f:
                 f.write(crontab)
-        with open(os.path.join(home, "groups.json"), "w") as f:
-            json.dump({"default": {}, "gpu1": {}, "other": {}}, f)  # gpu1 exists already; other was made by hand
-        env = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_MACHINE=me, TASKQ_REPO=CORE,
-                   TASKQ_STATE=os.path.join(home, "state"),  # the boot log goes here, not under the table's root (not writable on a test machine)
-                   SETUP_CODE=M.code("site-res") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"),
-                   **({"TASKQ_CONFIG": config} if config else {}), **({"TASKQ_PROJECT": project} if project else {}))
-        r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=env, capture_output=True, text=True, timeout=120)
-        log = open(os.path.join(home, "pueue.log")).read().splitlines() if os.path.exists(os.path.join(home, "pueue.log")) else []
+        e = dict(base, TASKQ_MACHINE=me, **({"TASKQ_CONFIG": config} if config else {}), **({"TASKQ_PROJECT": project} if project else {}), **env)
+        r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=e, capture_output=True, text=True, timeout=120)
         cron = open(os.path.join(home, "crontab.txt")).read() if os.path.exists(os.path.join(home, "crontab.txt")) else ""
-        return r, log, cron
+        return r, cron
 
     def clock(me):
         with open(os.path.join(home, ".config", "taskq", f"agent-{me}.clock.json")) as f:
             return json.load(f)
 
-    r, log, cron = run("site-res")
+    r, cron = run("site-res")
     assert r.returncode == 0, r.stdout + r.stderr
-    par = [x for x in log if x.startswith("parallel ")]
-    assert par == ["parallel -g gpu1 1", "parallel -g gpu0 1", "parallel -g cpu 1", f"parallel -g {proto.IO_GROUP} 0"], log
-    assert [x for x in log if x.startswith("group add")] == ["group add gpu0", "group add cpu", f"group add {proto.IO_GROUP}"], log
-    assert not any("remove" in x for x in log), log
     c = clock("site-res")
-    assert len(c) == 1 and c[0][0] == "@reboot" and "--gpu-log" in c[0][1] and not cron.strip(), (c, cron)
-    assert c[0][1].startswith("TASKQ_MACHINE=site-res "), c
+    assert len(c) == 1 and c[0][0] == "@reboot" and c[0][1].startswith("TASKQ_MACHINE=site-res ") \
+        and c[0][1].endswith(f"bash {CORE}/monitor/gpu_log.sh") and not cron.strip(), (c, cron)
     assert "no agent installed" in r.stderr, r.stderr
-    ok("site setup (this machine): all worker groups plus the core group, existing ones only get their concurrency; other groups (other) "
-       "are left alone; the boot step (with --gpu-log, naming its machine) goes into the agent clock, not crontab; says when no agent is installed")
+    ok("site setup (this machine, gpu_log): the clock gets an @reboot entry starting gpu_log.sh, naming its machine, not crontab; "
+       "says when no agent is installed")
+
+    gd = os.path.join(home, "gpu")
+    env = dict(base, GPU_LOG_DIR=gd, GPU_LOG_INTERVAL="1")
+    first = subprocess.Popen(["bash", "-c", c[0][1]], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        wait_for(lambda: any(n.endswith(".csv") and open(os.path.join(gd, n)).read().count("\n") >= 2 for n in os.listdir(gd))
+                 if os.path.isdir(gd) else False, "gpu_log.sh's first row")
+        again = subprocess.run(["bash", "-c", c[0][1]], env=env, capture_output=True, text=True, timeout=30)
+        assert again.returncode == 0 and first.poll() is None, (again, first.poll())
+        assert open(os.path.join(gd, proto.GPU_LOG_PID)).read().strip() == str(first.pid)
+    finally:
+        os.killpg(first.pid, signal.SIGTERM)
+        first.wait(timeout=10)
+    ok("gpu_log.sh from the clock's @reboot entry: records rows; started again while it runs (a second boot entry, a manual start) "
+       "it exits at once and the first keeps the lock")
 
     ag = os.path.join(home, ".local", "share", "taskq", "agent.py")  # an installed agent (ensure: already running)
     os.makedirs(os.path.dirname(ag))
@@ -132,41 +144,42 @@ def setup():
                 "@reboot /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n"
                 "*/10 * * * * /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n")  # the agent's lines + someone else's
 
-    r, log, cron = run("hub", crontab=old_cron)
+    r, cron = run("hub", crontab=old_cron)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert [x for x in log if x.startswith("parallel ")] == [f"parallel -g {proto.IO_GROUP} 0", "parallel -g gpu 1"], log
-    assert not any("remove" in x for x in log), log
     c = clock("hub")
-    assert c[0][0] == "@reboot" and "--gpu-log" not in c[0][1] and c[1:] == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"]
-                                                                            for t, sub in cfg.setting("cron")], c
+    assert c == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"] for t, sub in cfg.setting("cron")], c
     assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
-    ok("site setup (the hub, no scheduler): creates the core group and manual_groups; the boot step and the cron setting go into its "
-       "clock (run by taskq hub run), no agent is started there; crontab loses the agent's lines, keeps others")
+    ok("site setup (the hub, no gpu_log): the cron setting goes into its clock (run by taskq hub run), no @reboot entry, no agent "
+       "is started there; crontab loses the agent's lines, keeps others")
 
-    r, _, cron = run("site-res", crontab="MAILTO=x\n")
+    r, cron = run("site-res", crontab="MAILTO=x\n")
     lines = cron.splitlines()
     assert r.returncode == 0 and lines[0] == "MAILTO=x" and len(lines) == 2 and lines[1].startswith("* * * * * ") \
         and f"{ag} ensure site-res" in lines[1] and lines[1].endswith("# taskq-agent site-res"), (r.stderr, lines)
     ok("site setup (an executor with the agent installed, without agent in the table): crontab gets the agent's one line every minute, "
        "which runs its clock")
 
-    r, log, cron = run("hub", "site-res")
+    os.remove(os.path.join(home, ".config", "taskq", "agent-site-res.clock.json"))
+    r, cron = run("hub", "site-res")
     assert r.returncode == 0, r.stdout + r.stderr
     a = open(os.path.join(home, "ssh.argv")).read().splitlines()
-    assert a[0] == "fake-res-host" and "TASKQ_MACHINE='site-res'" in a[1] \
-        and f"SETUP_GROUPS='gpu1:1 gpu0:1 cpu:1 {proto.IO_GROUP}:0 '" in a[1] and f"{M.code('site-res')}/{QR}/setup.sh" in a[1], a
-    assert [x for x in log if x.startswith("parallel ")][-1] == f"parallel -g {proto.IO_GROUP} 0" and not any("remove" in x for x in log), log
-    ok("site setup <name>: ssh over and run setup.sh from that bundle with TASKQ_MACHINE and the groups the hub computed; groups are not removed there either")
+    assert a[0] == "fake-res-host" and "TASKQ_MACHINE='site-res'" in a[1] and "SETUP_GPU_LOG='1'" in a[1] \
+        and f"{M.code('site-res')}/{QR}/setup.sh" in a[1], a
+    assert [x[0] for x in clock("site-res")] == ["@reboot"], clock("site-res")
     bundled = open(os.path.join(home, "bundle.argv")).read().split()
     assert bundled == ["site-res"] and "site-res switched to code b2" in r.stdout, (bundled, r.stdout)
+    r, _ = run("site-res", SETUP_GPU_LOG="")
+    assert r.returncode == 0 and clock("site-res") == [] and "(empty)" in r.stdout, (r.stdout, clock("site-res"))
+    ok("site setup <name>: ssh over and run setup.sh from that bundle with TASKQ_MACHINE and the table's gpu_log as the hub reads it "
+       "(the hub's table wins over the one there)")
     open(os.path.join(home, "bundle.same"), "w").close()
-    r, _, _ = run("hub", "site-res")
+    r, _ = run("hub", "site-res")
     assert r.returncode == 0 and "unchanged" not in r.stdout and os.path.exists(os.path.join(home, "ssh.argv")), r.stdout + r.stderr
     os.remove(os.path.join(home, "bundle.same"))
     ok("site setup <name>: brings that machine's bundle up to date before running setup.sh there and says when it switched "
-       "(so the clock and groups come from this core and the current settings)")
+       "(so the clock comes from this core and the current settings)")
     open(os.path.join(home, "bundle.fail"), "w").close()
-    r, _, _ = run("hub", "site-res")
+    r, _ = run("hub", "site-res")
     os.remove(os.path.join(home, "bundle.fail"))
     assert r.returncode == 1 and not os.path.exists(os.path.join(home, "ssh.argv")) and "unreachable" in r.stderr \
         and "site-res not set up" in r.stderr, r.stdout + r.stderr
@@ -175,7 +188,8 @@ def setup():
     cc = os.path.join(home, "config2")
     shutil.copytree(fixture.CONFIG, cc)
     with open(os.path.join(cc, "machines.py")) as f:
-        mt = f.read().replace('scheduler="pueue", root=WS1_ROOT,', 'scheduler="pueue", root=WS1_ROOT, repo="~/auto/demo",', 1)
+        mt = f.read().replace('scheduler="resident", root=WS1_ROOT,', 'scheduler="resident", root=WS1_ROOT, repo="~/auto/demo",', 1)
+    assert 'repo="~/auto/demo",' in mt.split('"site-res"')[1]
     with open(os.path.join(cc, "machines.py"), "w") as f:
         f.write(mt)
     pd = os.path.join(home, "project")
@@ -187,19 +201,19 @@ def setup():
         pt = re.sub(r"^cron = \[(.*)\]$", r'cron = [\1, ["0 * * * *", "reg", "site-res"]]', f.read(), count=1, flags=re.M)
     with open(os.path.join(pd, ".taskq.toml"), "w") as f:
         f.write(pt)
-    r, _, _ = run("site-res", config=cc, project=pd)
+    r, _ = run("site-res", config=cc, project=pd)
     assert r.returncode == 0, r.stdout + r.stderr
     c = clock("site-res")
     assert c[0][0] == "@reboot" and c[1:] == [["0 * * * *", f"bash {home}/auto/demo/bin/loop.sh reg"]], c
-    r, _, _ = run("hub", config=cc, project=pd)
-    assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == 1 + len(cfg.setting("cron")), clock("hub")
+    r, _ = run("hub", config=cc, project=pd)
+    assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == len(cfg.setting("cron")), clock("hub")
     ok("site setup: a cron entry naming a machine goes into that machine's clock, calling entry in its repo, and not into the hub's")
 
-    r, log, _ = run("site-slurm")
-    assert r.returncode == 1 and "has no pueue groups" in r.stderr and not log, (r.returncode, r.stderr, log)
-    r, _, _ = run("hub", "NOPE")
+    r, _ = run("site-slurm")
+    assert r.returncode == 0 and clock("site-slurm") == [] and "(empty)" in r.stdout, (r.returncode, r.stdout + r.stderr)
+    r, _ = run("hub", "NOPE")
     assert r.returncode == proto.EXIT["gone"] and "no NOPE in the machine table" in r.stderr, r
-    ok("site setup: a machine with no pueue groups (Slurm) → exit 1 and pueue untouched; a name not in the table → exit EXIT['gone']")
+    ok("site setup: a machine without gpu_log or cron entries (Slurm) gets an empty clock; a name not in the table → exit EXIT['gone']")
 
 
 def machine_names():
@@ -216,49 +230,157 @@ def machine_names():
     ok("machine_name.key: a key stays, a label (any case) gives the key; an unknown or ambiguous label comes back as typed")
 
 
-FAKE_SCHED = """#!/bin/bash
+FAKE_SQUEUE = """#!/bin/bash
 [[ -n ${FAKE_FAIL:-} ]] && { echo down >&2; exit 1; }
-n=$(cat "$HOME/n" 2> /dev/null || echo 0); echo $((n + 1)) > "$HOME/n"
-[[ $(basename "$0") == squeue ]] && { echo "$*" > "$HOME/squeue.argv"; cat "$HOME/squeue.txt"; exit 0; }
-python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); n = int(sys.argv[2])
-for t in d["tasks"].values():
-    t["envs"] = dict(sorted(t["envs"].items(), reverse=n % 2 == 1))
-print(json.dumps(d))' "$HOME/status.json" "$n"
+echo "$*" > "$HOME/squeue.argv"
+cat "$HOME/squeue.txt"
+"""
+# a worker_start.sh in a fake bundle: records what it got, then runs until SIGTERM and exits 0 as a drained worker does
+FAKE_WORKER = """trap 'echo stopped >> "$HOME/$WORKER_ID.log"; exit 0' TERM
+printf "%s\\n" "$0" "$TASKQ_ROOT" "$TASKQ_MACHINE" "$WORKER_ID" "$WORKER_DEVICE" "${CUDA_VISIBLE_DEVICES-unset}" "${TASKQ_CONFIG-unset}" "$$" > "$HOME/$WORKER_ID.env"
+while :; do sleep 0.1; done
 """
 
 
-def digests():
-    """digest_cmd: the pueue status and the squeue counts the agent's watch hashes stay the same while nothing changes (pueue
-    writes its maps in a new order on each call) and change with a task or job; run for real in bash with fake pueue and squeue."""
+def fake_root(root):
+    """A root whose bundle in use has the real jobs.py (and proto.py) and a fake worker_start.sh."""
+    q = os.path.join(root, proto.ROOT["code"], "v1", QR)
+    os.makedirs(q)
+    for n in ("jobs.py", "proto.py"):
+        os.symlink(os.path.join(CORE, "queue", n), os.path.join(q, n))
+    with open(os.path.join(q, "worker_start.sh"), "w") as f:
+        f.write(FAKE_WORKER)
+    os.symlink(os.path.join(root, proto.ROOT["code"], "v1"), os.path.join(root, proto.ROOT["current"]))
+    return q
+
+
+class AtRoot:
+    """site-res with its root at shown (a leading ~ as written in the table) and python3 from PATH, for the adapter's commands."""
+
+    def __init__(self, shown):
+        self.shown, self.old = shown, M.machine
+
+    def __enter__(self):
+        M.machine = lambda name: dict(self.old(name), root=self.shown + "/", conda=None) if name == "site-res" else self.old(name)
+
+    def __exit__(self, *_):
+        M.machine = self.old
+
+
+def resident():
+    """A resident worker for real: started as a job through worker_cmd, run by bash as the other side does, with a fake
+    worker_start.sh; read back with read_status / parse_status; stopped with stop_worker; lost; started twice; the digest."""
+    ws = {w["name"]: w for w in M.workers("site-res")}
+    w, cw = ws["gpu1"], ws["cpu"]
     home = fixture.tmpdir()
-    os.makedirs(os.path.join(home, ".local", "bin"))
+    root = os.path.join(home, "r o'ot")
+    q = fake_root(root)
+    jd = os.path.join(root, proto.ROOT["jobs"])
+    env = dict(os.environ, HOME=home)
+
+    def run(cmd):
+        r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def status():
+        old = {k: os.environ.get(k) for k in ("TASKQ_ROOT", "TASKQ_STATE")}
+        os.environ["TASKQ_ROOT"] = root
+        os.environ.pop("TASKQ_STATE", None)
+        try:
+            return RS.parse_status("site-res", RS.read_status({}))["jobs"]
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+
+    def got(wid):
+        p = os.path.join(home, f"{wid}.env")
+        wait_for(lambda: os.path.exists(p) and open(p).read().endswith("\n"), f"{wid} to start")
+        return open(p).read().splitlines()
+
+    try:
+        with AtRoot(root):
+            good, out = RS.start_worker("site-res", run, w)
+            assert good and out == "1", out
+            g = got(w["id"])
+            assert g[:7] == [os.path.join(os.path.realpath(q), "worker_start.sh"), root, "site-res", w["id"], "gpu", "1", "unset"], g
+            js = status()
+            assert [(j["id"], j["name"], j["state"], j["pid"]) for j in js] == [(1, w["id"], "running", int(g[7]))], js
+            ok("resident.start_worker: the worker runs as job <worker id> in the root's jobs dir (bundle's jobs.py), with TASKQ_ROOT, "
+               "TASKQ_MACHINE, its card and kind, without the hub's own variables; exec all the way, so the job's main process is the "
+               "worker itself; read_status / parse_status give the job, running")
+
+            every, dig = RS.digest_cmd("site-res")
+            d1, d2 = run(dig), run(dig)
+            assert every == proto.WATCH_EVERY and d1 == d2 == (0, f"1 {w['id']} running\n"), (d1, d2)
+
+            good, out = RS.start_worker("site-res", run, w)
+            assert good and "already running" in out and len(status()) == 1, (good, out, status())
+            ok("resident.start_worker: a worker already running counts as started, and no second job is made")
+
+            good, out = RS.start_worker("site-res", run, cw)
+            gc = got(cw["id"])
+            assert good and out == "2" and gc[3:7] == [cw["id"], "cpu", "", "unset"], (out, gc)
+            ok("resident: a CPU worker sees no GPUs (CUDA_VISIBLE_DEVICES empty), WORKER_DEVICE=cpu")
+
+            assert RS.stop_worker("site-res", run, w) == (True, "")
+            wait_for(lambda: status()[0]["state"] != "running", f"{w['id']} to stop")
+            j = status()[0]
+            assert j["state"] == "stopped" and j["rc"] == 0 and j["stop"], j
+            assert open(os.path.join(home, f"{w['id']}.log")).read() == "stopped\n"
+            assert RS.stop_worker("site-res", run, w) == (False, f"jobs.py: nothing running for {w['id']}")
+            d3 = run(dig)
+            assert d3[0] == 0 and d3 != d1 and f"1 {w['id']} stopped\n" in d3[1], d3
+            ok("resident.stop_worker: SIGTERM reaches the worker, which exits 0, and its job is stopped; stopping again is not ok "
+               "(nothing runs); the digest changes when a job ends and stays the same while nothing changes")
+
+            pids = json.load(open(J.path(jd, 2, "pid")))
+            for k in ("wrapper", "main"):
+                os.kill(pids[k][0], signal.SIGKILL)
+            wait_for(lambda: status()[1]["state"] == "lost", f"{cw['id']} to be lost")
+            assert status()[1]["rc"] is None
+            ok("resident: a worker whose job wrapper and process are both gone without an exit code (reboot, kill -9) reads as lost")
+
+            msgs, stuck = RS.start("site-res", [w], run)
+            assert msgs == [f"{M.machine('site-res')['label']} started {w['id']} (job 3)"] and stuck == {}, (msgs, stuck)
+            msgs, stuck = RS.start("site-res", [cw], lambda c: (1, "boom\n"))
+            assert msgs == [] and list(stuck) == [proto.alert_id("site", "site-res", "worker", cw["id"])] \
+                and "boom" in stuck[proto.alert_id("site", "site-res", "worker", cw["id"])]["msg"], stuck
+            ok("resident.start: a started worker's message names its job; a failed start is an alert for that worker with the output")
+    finally:
+        for j in J.jobs(jd):
+            if j["state"] == "running":
+                J.stop(jd, j["id"], "KILL")
+
+    real = os.path.join(home, "a b")
+    fake_root(real)
+    os.remove(os.path.join(home, f"{w['id']}.env"))
+    try:
+        with AtRoot("~/a b"):
+            good, out = RS.start_worker("site-res", run, w)
+            g = got(w["id"]) if good else out
+            assert good and g[1] == real and g[2] == "site-res", (out, g)
+            assert RS.stop_worker("site-res", run, w)[0]
+    finally:
+        for j in J.jobs(os.path.join(real, proto.ROOT["jobs"])):
+            if j["state"] == "running":
+                J.stop(os.path.join(real, proto.ROOT["jobs"]), j["id"], "KILL")
+    ok("resident.worker_cmd: a root with spaces and a quote, or with a leading ~/ (expanded over there), still starts the worker with that root")
+
+
+def digests():
+    """digest_cmd: the squeue counts the agent's watch hashes stay the same while nothing changes and change with a job; run for
+    real in bash with a fake squeue (the resident one runs in resident())."""
+    home = fixture.tmpdir()
     os.makedirs(os.path.join(home, "sbin"))
     with open(os.path.join(home, ".bashrc"), "w") as f:
         f.write('export PATH="$HOME/sbin:$PATH"\n')
-    for path in (os.path.join(home, ".local", "bin", "pueue"), os.path.join(home, "sbin", "squeue")):
-        with open(path, "w") as f:
-            f.write(FAKE_SCHED)
-        os.chmod(path, 0o755)
+    with open(os.path.join(home, "sbin", "squeue"), "w") as f:
+        f.write(FAKE_SQUEUE)
+    os.chmod(os.path.join(home, "sbin", "squeue"), 0o755)
 
     def run(cmd, **env):
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, HOME=home, USER="u1", **env))
         return r.returncode, r.stdout
-
-    every, cmd = PQ.digest_cmd("site-res")
-    assert every == proto.WATCH_EVERY and cmd.startswith("~/.local/bin/pueue status --json")
-    task = dict(id=0, group="gpu1", label="worker:site-res-gpu1", envs={"A": "1", "B": "2", "C": "3"},
-                status={"Running": {"enqueued_at": "t0", "start": "t1"}})
-    with open(os.path.join(home, "status.json"), "w") as f:
-        json.dump(dict(tasks={"0": task}, groups={"gpu1": dict(status="Running", parallel_tasks=1)}), f)
-    a, b = run(cmd), run(cmd)
-    assert a[0] == 0 and a == b and json.loads(a[1])["tasks"]["0"]["status"] == task["status"] and "envs" not in a[1], (a, b)
-    task["status"] = {"Done": {"enqueued_at": "t0", "start": "t1", "end": "t2", "result": "Success"}}
-    with open(os.path.join(home, "status.json"), "w") as f:
-        json.dump(dict(tasks={"0": task}, groups={"gpu1": dict(status="Running", parallel_tasks=1)}), f)
-    c = run(cmd)
-    assert c[0] == 0 and c != a and run(cmd, FAKE_FAIL="1")[0] != 0, c
-    ok("pueue.digest_cmd: every WATCH_EVERY, the table's pueue (a leading ~ left to the shell) status --json, keys sorted and envs dropped: "
-       "the same output while nothing changes, another when a task ends, non-zero exit when pueue fails")
 
     every, cmd = SL.digest_cmd("site-slurm")
     assert every == proto.WATCH_SCHED_EVERY and cmd.count("squeue ") == 1 and "%o" in cmd
@@ -281,88 +403,36 @@ def digests():
 def main():
     ws = {w["name"]: w for w in M.workers("site-res")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
-    wl = f"worker:{w['id']}"
 
-    # ---- machine table → workers, groups ----
+    # ---- machine table → workers ----
     assert list(ws) == ["gpu1", "gpu0", "cpu"] and [x["id"] for x in ws.values()] == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
-    assert [x["group"] for x in ws.values()] == ["gpu1", "gpu0", "cpu"] and [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"]
-    assert w0["idle"] == 60 and cw["cpus"] == 8
-    ok("mtab.workers: one worker per workers entry on a pueue machine, named gpu<card> / cpu, id = <machine>-<name>, group of the same name (computed, not written by hand)")
+    assert [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"] and w0["idle"] == 60 and cw["cpus"] == 8
+    ok("mtab.workers: one worker per workers entry on a resident machine, named gpu<card> / cpu, id = <machine>-<name>")
     lab = M.MACHINES["site-res"]["label"]
     assert M.machine_of_jobtag(f"{w['id']}-20261107120001") == lab and M.machine_of_jobtag(cw["id"]) == lab
     ok("mtab.machine_of_jobtag: a resident worker's job name (worker id-time) and the worker id itself → that machine")
-    assert M.groups("site-res") == {"gpu1": (1, "1", {}), "gpu0": (1, "0", {}), "cpu": (1, None, {}), proto.IO_GROUP: (0, None, {})}
-    assert M.groups("hub") == {proto.IO_GROUP: (0, None, {}), "gpu": (1, "0", {"TASK_WAIT_GPU": "600"})}
-    assert M.groups("site-slurm") == {} and M.groups("site-slurm2") == {}
-    ok("mtab.groups: all groups of a machine = one per worker, the core group on pueue machines / hub / store, manual_groups; Slurm machines have none")
     sl = M.workers("site-slurm")
-    assert [(x["id"], x["kind"], x["group"]) for x in sl] == [("site-slurm-gpu", "gpu", None), ("site-slurm-cpu", "cpu", None)]
+    assert [(x["id"], x["kind"]) for x in sl] == [("site-slurm-gpu", "gpu"), ("site-slurm-cpu", "cpu")]
     assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu", "cpu") and M.kinds("site-slurm2") == ("gpu",) \
         and M.kinds("hub") == () and M.workers("site-res", "cpu") == [cw]
     assert M.executors() == ["site-res", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
-    ok("mtab.kinds / executors: pueue reads workers, Slurm reads jobs; an executor has root and scheduler")
+    ok("mtab.kinds / executors: resident reads workers, Slurm reads jobs; an executor has root and scheduler")
 
-    # ---- pueue ----
-    raw = pueue_json((3, w["group"], wl, {"Done": {"result": "Success"}}), (5, "gpu0", "train:x", "Running"),
-                     (7, w["group"], wl, "Running"), (8, w["group"], "other", {"Done": {"result": {"Failed": 1}}}))
-    jobs = PQ.parse(raw, w["group"])
-    assert [j[0] for j in jobs] == [3, 7, 8] and jobs[0][3] == "Success" and jobs[1][2] == "Running" and jobs[2][3] == "{'Failed': 1}"
-    assert PQ.parse(json.loads(raw), w["group"]) == jobs
-    assert PQ.parse("not json", w["group"]) is None and PQ.parse(None, w["group"]) is None
-    ok("pueue.parse: only the worker's group, the Done result is read out; unreadable → None")
-    assert [j[0] for j in PQ.tasks_of(w, jobs)] == [3, 7]
-    ok("pueue.workers: only the label worker:<id> counts")
-
-    fake = Fake([("add -g", (0, "New task added (id 9).\n"))])
-    good, out = PQ.start_worker("site-res", fake, w)
-    assert good and out == "New task added (id 9)." and len(fake.calls) == 1
-    argv = shlex.split(fake.calls[0])
+    # ---- resident ----
+    argv = shlex.split(RS.worker_cmd("site-res", w))
     i = argv.index("--")
-    assert len(argv) == i + 2, "only one argument after -- in pueue add"
-    inner = shlex.split(argv[i + 1])[1:]
-    assert shlex.split(argv[i + 1])[0] == "exec" and inner[:2] == ["bash", "-c"] and len(inner) == 3
-    assert f"WORKER_ID={w['id']}" in inner[2] and "CUDA_VISIBLE_DEVICES=1" in inner[2] and "TASKQ_MACHINE=site-res" in inner[2]
-    assert argv[argv.index("-g") + 1] == w["group"] and argv[argv.index("-l") + 1] == wl
-    ok("pueue.start_worker: the whole bash -c as one argument; group, label, card and TASKQ_MACHINE come from mtab.workers")
-    assert PQ.start_worker("site-res", Fake([("add -g", (1, "boom"))]), w) == (False, "boom")
-    ok("pueue.start_worker: failure → (False, output)")
-    c0 = PQ.worker_cmd("site-res", w0)
-    assert "CUDA_VISIBLE_DEVICES=0" in c0 and w0["id"] in c0 and " TASK_GPU_IDLE=60" in c0 and "-g gpu0 " in c0
-    ok("pueue: the card 0 worker carries its own rules (wait until idle if someone used it)")
-    fake = Fake([("add -g", (0, "New task added (id 10).\n"))])
-    assert PQ.start_worker("site-res", fake, cw) == (True, "New task added (id 10).")
-    argv = shlex.split(fake.calls[0])
-    run = shlex.split(argv[argv.index("--") + 1])[3]
-    assert argv[argv.index("-g") + 1] == cw["group"] and argv[argv.index("-l") + 1] == f"worker:{cw['id']}"
-    assert f"WORKER_ID={cw['id']} WORKER_DEVICE=cpu CUDA_VISIBLE_DEVICES='';" in run, run
-    assert "TASKQ_SLOTS" not in run and "TASKQ_CPUS" not in run  # the worker reads its slots and cpus from the table
-    assert run.endswith(f'exec bash "$REPO/{QR}/worker_start.sh"') and "WORKER_DEVICE=gpu" in PQ.worker_cmd("site-res", w)
-    ok("pueue: a CPU worker in its own group, WORKER_DEVICE=cpu, no GPUs (no slots or cpus: the worker reads them from the table), entry point worker_start.sh")
-    raw2 = pueue_json((3, w["group"], wl, "Running"), (4, cw["group"], f"worker:{cw['id']}", "Queued"), (5, "gpu0", "x", "Running"))
-    jobs2 = PQ.parse(raw2, [w["group"], cw["group"]])
-    assert [j[0] for j in jobs2] == [3, 4] and [j[0] for j in PQ.tasks_of(cw, jobs2)] == [4]
-    assert [j[0] for j in PQ.tasks_of(w, jobs2)] == [3]
-    ok("pueue.parse reads several groups; workers matches labels per worker")
-
-    home = fixture.tmpdir()
-    for root, shown in ((os.path.join(home, "r o'ot"), None), (os.path.join(home, "a b"), "~/a b")):
-        code = os.path.join(root, "code", "v1", QR)
-        os.makedirs(code)
-        os.symlink(os.path.join(root, "code", "v1"), os.path.join(root, "code", "current"))
-        with open(os.path.join(code, "worker_start.sh"), "w") as f:
-            f.write('printf "%s\\n" "$0" "$TASKQ_ROOT" "$TASKQ_MACHINE" "$WORKER_ID" "$$" "$@" > "$HOME/argv"\n')
-        old_machine = PQ.M.machine
-        PQ.M.machine = lambda name: dict(old_machine(name), root=(shown or root) + "/")
-        try:
-            argv = shlex.split(PQ.worker_cmd("site-res", w))
-        finally:
-            PQ.M.machine = old_machine
-        p = subprocess.Popen(["sh", "-c", argv[argv.index("--") + 1]], env=dict(PATH=os.environ["PATH"], HOME=home))  # how pueue runs it
-        assert p.wait(timeout=30) == 0
-        got = open(os.path.join(home, "argv")).read().splitlines()
-        assert got == [os.path.join(code, "worker_start.sh"), root, "site-res", w["id"], str(p.pid)], got
-    ok("pueue.worker_cmd: with a root that has spaces, a quote or starts with ~/ the worker still starts (all paths quoted), gets TASKQ_ROOT and TASKQ_MACHINE; "
-       "sh execs all the way to worker_start.sh, so pueue waits for the worker to finish when stopping the task")
+    assert len(argv) == i + 2 and argv[argv.index("--name") + 1] == w["id"], argv
+    run = argv[i + 1]
+    assert run.startswith(f"unset {' '.join(proto.HUB_ONLY_ENV)}; ") and run.endswith(f'exec bash "$REPO/{QR}/worker_start.sh"'), run
+    assert f"TASKQ_MACHINE=site-res WORKER_ID={w['id']} WORKER_DEVICE=gpu CUDA_VISIBLE_DEVICES=1;" in run, run
+    r0, rc = (shlex.split(RS.worker_cmd("site-res", x))[-1] for x in (w0, cw))
+    assert "CUDA_VISIBLE_DEVICES=0 TASK_GPU_IDLE=60;" in r0 and f"WORKER_ID={cw['id']} WORKER_DEVICE=cpu CUDA_VISIBLE_DEVICES='';" in rc, (r0, rc)
+    assert not any(x in r0 + rc for x in ("TASKQ_SLOTS", "TASKQ_CPUS"))
+    ok("resident.worker_cmd: the whole run as one argument after --, job named by worker id; the card 0 worker carries its own GPU "
+       "rules; no slots or cpus (the worker reads them from the table); entry point worker_start.sh")
+    assert RS.start_worker("site-res", Fake([("jobs.py start", (1, "boom\n"))]), w) == (False, "boom")
+    ok("resident.start_worker: failure → (False, output)")
+    resident()
 
     setup()
     machine_names()
@@ -453,9 +523,8 @@ def main():
         assert [r["ids"] for r in res] == [[], []] and res[0]["err"] == "QOSMaxSubmitJobPerUserLimit" and len(fake.calls) == 2
         ok("slurm.start_workers: a submit error stops that QOS and moves on to the next")
         assert not any(hasattr(SL, f) for f in ("ensure_workers", "jobs", "sbatch_cmd"))
-        assert not any(hasattr(PQ, f) for f in ("ensure_workers", "status"))
-        assert "refill.slurm_plan(" in inspect.getsource(SL.plan) and "refill.pueue_plan(" in inspect.getsource(PQ.plan)
-        ok("how many to start is computed only in refill (pueue_plan, slurm_plan); the types' plan reads state and calls it")
+        assert "refill.slurm_plan(" in inspect.getsource(SL.plan) and "refill.resident_plan(" in inspect.getsource(RS.plan)
+        ok("how many to start is computed only in refill (resident_plan, slurm_plan); the types' plan reads state and calls it")
     finally:
         M.MACHINES["site-slurm2"]["jobs"] = old
 
@@ -464,7 +533,7 @@ def main():
     r = M.MACHINES["site-slurm"]["root"]
     assert R.q(r).startswith("~/") and os.path.basename(os.path.expanduser("~")) not in R.q(r)
     ok("remote.q: a leading ~ is left for the other side to expand, no user name in the command")
-    assert all(R.conf(n) == M.machine(n) and R.conf(n)["pueue"] for n in M.MACHINES)
+    assert all(R.conf(n) == M.machine(n) and R.conf(n)["ready"] is not None for n in M.MACHINES)
     ok("remote.conf: every machine in the table is found, defaults filled in")
     print("all passed")
 
