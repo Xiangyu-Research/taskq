@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for show.py (taskq show) on a temp hub database with the fixture config; no machine contacted.
   1. unknown key: exit 4; a task in the queue with no assignment recorded yet says so;
-  2. the last round's reasons per executor; all full: suggests taskq now; --json carries the same;
+  2. the last round's reasons per executor; all full: suggests a lower nice; --json carries the same;
   3. stopped: the stop and taskq resume; claimed: who holds it; an intent on it and a drain of a machine it can go to are listed;
   4. not queued and matching a hold switch: held, and the command that clears it;
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
@@ -67,11 +67,11 @@ HS.put_placement(dict(t=1.8e9, keys={k0: "site-pueue: full; site-slurm: full"}, 
 rc, out = why(k0)
 ok("the last round's reasons, one line per executor, and executors that got nothing that round",
    "site-pueue: full" in out and "    site-slurm: full" in out and "site-slurm2 got nothing that round: unreachable" in out, out)
-ok("every executor full: suggests taskq now", f"next: taskq now {k0}" in out, out)
+ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
 ok("--json: word, placement and next", d["word"] == "not_sent" and d["placement"]["by_site"][0] == ["site-pueue", "full"]
-   and d["next"].startswith("taskq now"), d)
+   and d["next"].startswith("taskq nice"), d)
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])

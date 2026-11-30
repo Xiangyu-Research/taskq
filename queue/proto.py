@@ -401,7 +401,7 @@ ALERTS = dict(
     agent=("machine",),  # a machine's resident agent has not called the hub, or the file service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     quick=("machine",),  # the store's standing temporary tunnel (quick) is not ready while an executor transfers over it
-    intent=("id",),  # taskq rm / move / now / after failed or gave up this round, or its step raised (queue/intents.py)
+    intent=("id",),  # taskq rm / move failed or gave up this round, or its step raised (queue/intents.py)
 )
 
 
@@ -730,11 +730,7 @@ OP_DATA = ("by", "cmd", "args", "rc", "run")
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
-INTENT_KEEP = 24 * 3600  # rm, move and now give up after this long (a stop they made is undone)
-AFTER_KEEP = 7 * 86400  # taskq after: default --within
-AFTER_CMDS = ("resume", "stop", "nice", "now", "move", "rm", "retry", "add")
-NOW_NICE = -1000  # taskq now: lower than any nice the tables use, so it is sent first and yielded to
-NOW_WAIT = 600  # taskq now: seconds waiting on an executor before one task there is stopped to make room
+INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made is undone)
 RETRY_WORKER = "worker:"  # key prefix of a pueue worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
@@ -859,13 +855,13 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 
 API_COMMANDS = {
-    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status",
-                                 "smoke status", "switches", "hub get")},
+    **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status", "switches",
+                                 "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
     "wait": _cmd("read", follow="always"),
-    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "pause",
-                                    "hold", "pad off", "notice clear", "smoke retry", "smoke adopt")},
+    **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause", "hold", "pad off",
+                                    "notice clear")},
     "add": _cmd("operate", raises={"--spec-stdin": "admin"}, stdin="--spec-stdin"),
     "note": _cmd("operate", stdin="text:0"),
     "notify": _cmd("operate", stdin="text:0"),

@@ -363,21 +363,15 @@ params (a way to resend a not-yet-started task with changed params).
 
 Operations that need more than one round are rows of the hub database's `intent` table (`queue/intents.py`), advanced by every health
 check round before sending (rm intents again after it) and each change of state logged as an `EV_INTENT` event; `taskq intents` lists
-them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (24 h; `after`: `--within`, default
-7 days) expires, undoes its stop and is reported once (`intent:<id>`).
+them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (24 h) expires, undoes its stop and
+is reported once (`intent:<id>`).
 - `taskq rm` of a task in use: stopped at once (and the stop pushed to its executor, `relay_remote.push_stop`), removed once released;
-  resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once as before.
+  resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...] [--hold]`
+  does this for the experiment's tasks in the hub queue; `--hold` adds a `hold` switch per task label so `advance` queues none of their
+  later steps; `-n` only shows what would be done.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
   must be one `PLACE`, the machines and its worker kind allow; that executor's skip record for it is cleared.
-- `taskq now <key> [--on <executor>] [--no-preempt]`: nice `proto.NOW_NICE`. When it has waited `proto.NOW_WAIT` on an executor, one
-  running task there of the same worker kind and worse nice is stopped (no progress first, then the worst nice, then the least done;
-  never a smoke), and resumed once the task runs (or the intent ends).
-- `taskq after <key> running|done|failed [--within 7d] -- <command>`: runs one of `proto.AFTER_CMDS` once the task reaches that state;
-  the keys and `--exp` in the command are checked against the hub queue and the experiment table when it is set and again when it
-  fires. A task that settles in another state, or leaves the queue first, fails the intent without running the command.
-- `taskq cancel --exp E [--only PARAM=VALUE...] [--hold] [-n]`: removes the experiment's tasks from the hub queue (those in use through rm
-  intents); `--hold` adds a `hold` switch per task label so `advance` queues none of their later steps.
 
 ### Workers (consume.py) and consumers
 

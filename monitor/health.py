@@ -760,8 +760,8 @@ def one_round(a):
     lap("advance")
     intent_lines = []
     try:
-        import intents  # queue/intents.py: taskq rm / move / now / after under way
-        intent_lines, edited, st = intents.run(s, dry=a.dry_run)
+        import intents  # queue/intents.py: taskq rm / move under way
+        intent_lines, edited, st = intents.run(dry=a.dry_run)
         stuck2.update(st)
         if edited:
             s["taskq"][M.hub()] = taskq.local_status()
@@ -778,7 +778,7 @@ def one_round(a):
         stuck["feed:error"] = f"queue/feed.py failed: {type(e).__name__}: {e}"[:300]
     lap("feed")
     try:
-        stuck2.update(intents.run(s, dry=a.dry_run, kinds=("rm",))[2])
+        stuck2.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
     except Exception as e:  # noqa: BLE001
         stuck2[alert_id("intent", "error")] = f"queue/intents.py failed: {type(e).__name__}: {e}"[:300]
     steps.update({f"relay {k}": v for k, v in relay_t.items()})

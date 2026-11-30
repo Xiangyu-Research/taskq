@@ -83,7 +83,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq stop` | stop a task (not claimed again; running in this queue: stops within 30 seconds; sent to an executor: at the hub's next check) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, failures and the failure tail here and on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed pueue worker) |
-| `taskq rm` | remove tasks; one in use is stopped now and removed once its executor releases it |
+| `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped now and removed once its executor releases it (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
 **One-step operations** (kept in the hub database and carried on by each health check round; `taskq intents` lists them)
@@ -91,9 +91,6 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | command | what it does |
 |---|---|
 | `taskq move` | send a task to one executor (`--to`; stops it where it is first; `--restart`: start over though half-done elsewhere) |
-| `taskq now` | put a task first in line; after 10 min waiting on an executor, one lower-priority task there makes room and resumes once this one runs (`--on`, `--no-preempt`) |
-| `taskq after` | run one taskq command once a task is running, done or failed (`<key> <when> [--within 7d] -- <command>`); the experiment table is checked again first |
-| `taskq cancel` | remove an experiment's tasks (`--exp`, `--only`; in use: stop, remove once released; `--hold`: hold their downstream steps) |
 | `taskq intents` | operations under way and what each is waiting for (`--all`, `--json`, `--drop ID`) |
 
 **Scheduling**

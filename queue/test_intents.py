@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for intents.py: taskq rm of a task in use, move, now, after, cancel and taskq intents, advanced round by round, on a temp
-hub database with the fixture config; pushes to executors and the command an after intent runs are faked (no machine contacted).
+"""Tests for intents.py: taskq rm of a task in use, rm --exp, move and taskq intents, advanced round by round, on a temp hub database
+with the fixture config; pushes to executors are faked (no machine contacted).
   1. rm: unclaimed removed at once; in use stopped (pushed to its executor), removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
-  3. now: first in line; after NOW_WAIT waiting, one victim (no progress first) stopped, resumed once the task runs;
-  4. after: runs the command once the state is reached, rechecked against the queue; settled otherwise or past the deadline: fails;
-  5. cancel: dry run lists, --hold holds the downstream steps; dry rounds change nothing.
+  3. dry rounds change nothing; a move past its deadline expires; rm --exp: -n lists, --only, --hold holds the downstream steps.
     python3 queue/test_intents.py
 """
 import os
@@ -28,11 +26,9 @@ import switches  # noqa: E402
 import taskq  # noqa: E402
 
 fails = 0
-pushed, ran, WORDS = [], [], {}
+pushed = []
 sys.modules["relay_remote"] = types.SimpleNamespace(push_stop=lambda name, keys, why: pushed.append((name, list(keys), why)) or [],
                                                     push_nice=lambda name, keys, nice, dry=False: [])
-I.run_cmd = lambda cmd, it: ran.append(list(cmd)) or (0, "ok")
-I.Round.words = lambda self: WORDS
 
 
 def ok(what, cond, extra=""):
@@ -97,7 +93,6 @@ ok("move: stopped where it is, the stop pushed", cli("move", k, "--to", "site-sl
    and pushed == [("site-pueue", [k], "taskq move to site-slurm")])
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
-ok("now while a move is under way: refused", cli("now", k) == taskq.REFUSED)
 I.run()
 ok("round while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-pueue", k)
@@ -118,66 +113,16 @@ cli("intents", "--drop", str(it_of(k3, "move")["id"]))
 ok("drop of a move that stopped it: the stop is undone", not taskq.stopped_info(k3))
 tq("release", "--worker", "site-pueue", k3)
 
-# ---- 3. now ----
-kn, v1, v2 = K[4], K[2], K[3]
-tq("take", "--worker", "site-pueue", "--assign", v1)
-tq("take", "--worker", "site-pueue", "--assign", v2)
-tq("take", "--worker", "site-pueue", "--assign", kn)
-ok("now: nice set to NOW_NICE", cli("now", kn) == 0 and next(t for t in taskq.read_tasks() if t["key"] == kn)["nice"] == proto.NOW_NICE)
-WORDS.update({kn: dict(word="waiting", where="site-pueue"), v1: dict(word="running", where="site-pueue", frac=0.4),
-              v2: dict(word="running", where="site-pueue", frac=0.0)})
-I.run()
-ok("now, waiting under NOW_WAIT: nothing stopped", not taskq.stopped_info(v1) and not taskq.stopped_info(v2))
-backdate(it_of(kn, "now"), proto.NOW_WAIT + 60)
-pushed.clear()
-I.run()
-ok("now, waiting past NOW_WAIT: the victim without progress is stopped (not pushed: the round's relay does that)",
-   taskq.stopped_info(v2) and not taskq.stopped_info(v1) and it_of(kn, "now")["args"]["victim"] == v2 and pushed == [])
-I.run()
-ok("next round: no second victim", not taskq.stopped_info(v1))
-WORDS[kn] = dict(word="running", where="site-pueue")
-I.run()
-ok("now runs: the victim resumed, intent done", not taskq.stopped_info(v2) and it_of(kn, "now")["state"] == "done")
-WORDS.clear()
-
-# ---- 4. after ----
-ka, kb = K[2], K[3]
-ok("after: a command outside the list is refused", cli("after", ka, "running", "--", "drain", "site-pueue") == 2)
-ok("after: naming a key not in the queue is refused", cli("after", ka, "running", "--", "resume", "nope/x/0") == taskq.REFUSED)
-ok("after: --within after the positionals and the command after --",
-   cli("after", ka, "done", "--within", "2h", "--", "nice", "--nice", "7", "--", kb) == 0
-   and it_of(ka, "after")["args"]["cmd"] == ["nice", "--nice", "7", "--", kb])
-WORDS[ka] = dict(word="running", where="site-pueue")
-I.run()
-ok("not done yet: not run", ran == [] and it_of(ka, "after")["state"] == I.ACTIVE)
-WORDS[ka] = dict(word="done", where="site-pueue")
-I.run()
-ok("done: the command runs once, intent done", ran == [["nice", "--nice", "7", "--", kb]] and it_of(ka, "after")["state"] == "done")
-I.run()
-ok("not run twice", len(ran) == 1)
-cli("after", kb, "done", "--", "resume", ka)
-WORDS[kb] = dict(word="failed", where="site-pueue")
+# ---- 3. dry rounds, deadline, rm --exp ----
+kd = K[4]
+tq("take", "--worker", "site-pueue", "--assign", kd)
+cli("move", kd, "--to", "site-slurm")
+backdate(it_of(kd, "move"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
-it = it_of(kb, "after")
-ok("settled otherwise (failed, waiting for done): failed, alerted, not run",
-   it["state"] == "failed" and len(ran) == 1 and proto.alert_id("intent", it["id"]) in stuck)
-cli("after", kb, "running", "--", "resume", ka)
-backdate(it_of(kb, "after"), 8 * 86400)
-WORDS[kb] = dict(word="waiting", where="site-pueue")
-_, _, stuck = I.run()
-ok("past its deadline: expired and alerted", it_of(kb, "after")["state"] == "expired"
-   and any(x.startswith("intent:") for x in stuck))
-cli("after", kb, "running", "--", "resume", ka)
-tq("release", "--worker", "site-pueue", ka)
-tq("rm", ka)
-WORDS[kb] = dict(word="running", where="site-pueue")
-I.run()
-last = it_of(kb, "after")
-ok("rechecked when it fires: a key gone from the queue meanwhile fails it", last["state"] == "failed" and "no longer in the hub queue" in last["note"]
-   and len(ran) == 1)
-WORDS.clear()
-
-# ---- 5. dry rounds, cancel ----
+ok("a move past its deadline: expired, alerted, its stop undone", it_of(kd, "move")["state"] == "expired"
+   and proto.alert_id("intent", it_of(kd, "move")["id"]) in stuck and not taskq.stopped_info(kd))
+tq("release", "--worker", "site-pueue", kd)
+v1, v2, kn = K[2], K[3], K[4]
 for k in (v1, v2, kn):
     tq("release", "--worker", "site-pueue", k)
 tq("take", "--worker", "site-pueue", "--assign", kn)
@@ -192,13 +137,15 @@ ok("... and done when their kind's turn comes", kn not in keys())
 tq("add", "--nice", "50", "--exp", "arch_m")
 before = keys()
 f0, f1 = "D101_alpha/V_m/0", "D101_alpha/V_m/1"
-ok("cancel -n: nothing removed", cli("cancel", "--exp", "arch_m", "-n") == 0 and keys() == before and f0 in before)
+ok("rm --exp -n: nothing removed", cli("rm", "--exp", "arch_m", "-n") == 0 and keys() == before and f0 in before)
+ok("rm: keys and --exp together, or --hold without --exp: refused", cli("rm", "--exp", "arch_m", f0) == 2 and cli("rm", "--hold", f0) == 2
+   and keys() == before)
 tq("take", "--worker", "site-pueue", "--assign", f0)
-rc = cli("cancel", "--exp", "arch_m", "--only", "frag=0,1", "--hold")
+rc = cli("rm", "--exp", "arch_m", "--only", "frag=0,1", "--hold")
 rest = keys()
-ok("cancel --only: free ones of those params removed, the one in use left for an rm intent, the others stay",
-   f0 in rest and f1 not in rest and sorted(rest) == sorted(k for k in before if k != f1) and it_of(f0, "rm")["state"] == I.ACTIVE, rest)
-ok("cancel --hold: the downstream steps of those tasks are held (one HOLD pattern per label)",
+ok("rm --exp --only: free ones of those params removed, the one in use left for an rm intent, the others stay",
+   rc == 0 and f0 in rest and f1 not in rest and sorted(rest) == sorted(k for k in before if k != f1) and it_of(f0, "rm")["state"] == I.ACTIVE, rest)
+ok("rm --exp --hold: the downstream steps of those tasks are held (one HOLD pattern per label)",
    {r["target"] for r in switches.rows() if r["name"] == "hold"} == {"*/arch_m_f0", "*/arch_m_f1"}, switches.rows())
 ok("taskq intents --json lists the active ones", I.rows() and all(r["state"] == I.ACTIVE for r in I.rows()))
 

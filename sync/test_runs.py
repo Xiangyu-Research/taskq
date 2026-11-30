@@ -202,7 +202,6 @@ ok("every command of taskq is classified once: run by the hub (API_COMMANDS) or 
    len(ALL) > 60 and all(len(set(w)) == 1 for w in where.values()), {c: w for c, w in where.items() if len(set(w)) != 1})
 ok("the table names no command taskq does not have", not (set(P.API_COMMANDS) | set(P.API_HERE)) - set(ALL) - {c.split()[0] for c in ALL},
    (set(P.API_COMMANDS) | set(P.API_HERE)) - set(ALL) - {c.split()[0] for c in ALL})
-ok("taskq after schedules only commands of scope operate (it is of scope operate)", all(P.API_COMMANDS[c][0] == "operate" for c in P.AFTER_CMDS + ("after",)))
 ok("runs is not a document", P.API_RUNS not in P.API_DOCS)
 ok("the scopes: read < operate < admin", list(P.API_SCOPES) == ["read", "operate", "admin"] and P.covers("admin", "operate") and not P.covers("operate", "admin"))
 c = dict(zip(P.API_COMMAND, P.API_COMMANDS["add"]))

@@ -80,8 +80,7 @@ def gather(key, q=None):
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]
-    out["intents"] = [dict(id=r["id"], kind=r["kind"], key=r["key"], note=r["note"]) for r in I.rows()
-                      if r["key"] == key or r["args"].get("victim") == key]
+    out["intents"] = [dict(id=r["id"], kind=r["kind"], key=r["key"], note=r["note"]) for r in I.rows(key=key)]
     out["events"] = [events.fmt(d).splitlines()[0][:240] for d in events.query(db, key=key, limit=10)] if db else []
     out["next"] = suggest(out)
     return out
@@ -111,7 +110,7 @@ def suggest(o):
             return f"every executor it can go to failed it: fix the cause, then taskq retry {k}"
         p = o.get("placement") or {}
         if p.get("by_site") and all(r == "full" for _, r in p["by_site"]):
-            return f"taskq now {k} runs it first (making room after {P.NOW_WAIT // 60} minutes)"
+            return f"taskq nice --nice <N> {k} with N below the tasks ahead sends it first once an executor has room"
         return "it is sent at the next round once an executor it can go to has room" if p.get("why") else None
     return None
 
