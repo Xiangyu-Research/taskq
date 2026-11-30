@@ -45,6 +45,7 @@ else:
     os.environ["HOME"] = os.path.join(T, "home")
     os.makedirs(os.environ["HOME"])
 HOME = os.environ["HOME"]
+os.environ.pop("TASKQ_AGENT_HOME", None)
 STATE = os.path.join(HOME, ".local", "state", "taskq")  # testdata .taskq.toml state
 os.environ["TASKQ_DB"] = os.path.join(STATE, "taskq.db")
 os.environ.pop("TASKQ_STATE", None)
@@ -476,7 +477,7 @@ for x in ("-wal", "-shm"):
         os.remove(DBP + x)
 os.replace(DBP + ".keep", DBP)
 
-# ---------------- 7b. steps 4 (release 2) and 5 (no pueue) on state left by format 3 ----------------
+# ---------------- 7b. steps 4 (release 2), 5 (no pueue) and 6 (no watch) on state left by format 3 ----------------
 SM, SM2 = "_smoke/site-res/k1-1-a", "_smoke/site-slurm/k1-2-b"
 c = sqlite3.connect(DBP, isolation_level=None)
 tasks = [(SM, dict(key=SM, machines=["site-res"])), ("infer/a", dict(key="infer/a", relay="path", cmd="x")),
@@ -496,7 +497,7 @@ for kind, name, body in (("skips", sf("D1/V/0"), "2026-11-20 21:37:07\tsite-res\
 c.execute("INSERT INTO placed(site, key, body) VALUES('site-res', ?, ?)", (SM, json.dumps(dict(recipe="toy", params=dict(key=SM)))))
 c.execute("INSERT INTO placed(site, key, body) VALUES('site-res', 'infer/b', ?)",
           (json.dumps(dict(recipe="toy", params=dict(key="infer/b", relay="toy_check"), staged=1)),))
-for k in ("queue_store", "tick_took", "switches_pushed:site-res", "checked"):
+for k in ("queue_store", "tick_took", "switches_pushed:site-res", "checked", "pass_due", "pass_running"):
     c.execute("INSERT INTO meta(k, v) VALUES(?, '1') ON CONFLICT(k) DO NOTHING", (k,))
 for name in ("orphans_at", "held", "last_ok"):
     c.execute("INSERT INTO relay(name, body) VALUES(?, '{}')", (name,))
@@ -506,8 +507,14 @@ c.close()
 OLD_HUB = ["logs/feed.log", "health/tick.lock", "last/advance.json", "relay/stage_toff.lock"]
 OLD_HUB5 = ["health/pueue_seen.json", "pueue-add"]
 KEPT_HUB = [f"{proto.JOBS}/1.log", "relay/" + proto.STAGE_LOCK.format("site-res")]
-for f in OLD_HUB + ["health/pueue_seen.json", "pueue-add/20261128-180618-1.sh"] + KEPT_HUB:
+OLD_HUB6 = ["watch.json", f"{proto.WAKE}/full.1a2b", f"{proto.WAKE}/missed.site-res.3c4d"]
+KEPT_HUB += [f"{proto.WAKE}/cmd.add.5e6f", "agent-hub.log"]
+for f in OLD_HUB + ["health/pueue_seen.json", "pueue-add/20261128-180618-1.sh"] + OLD_HUB6 + KEPT_HUB:
     write(os.path.join(STATE, f), "")
+AGENT_DIRS = [STATE] + [os.path.join(T, "home_" + M.MACHINES[n]["ssh"], ".local", "state", "taskq") for n in EXECS if M.MACHINES[n].get("ssh")]
+for d in AGENT_DIRS:
+    for f in ("agent-x.watch.json", "agent-x.log"):
+        write(os.path.join(d, f), "x")
 for f in ("ENABLED", "gpu_pad_DISABLED", "failures/x", Q["released"] + "/" + sf(SM)):
     write(os.path.join(Q1, f), "x")
 write(os.path.join(R1, proto.ROOT["data"], "smoke", "site-res-k1", "out"), "x")
@@ -524,8 +531,10 @@ ok(f"step 4 listed: what the hub part changes, nothing changed ({diff(t5, tree()
    and "orphans_at" in out and "held" in out and all(f in out for f in OLD_HUB))
 ok(f"step 5 listed: the hub's record of seen pueue tasks and its pueue-add scripts ({out[out.find('step 5'):][:300]})",
    "step 5: " in out and all(f in out[out.find("step 5"):] for f in OLD_HUB5))
+ok(f"step 6 listed: the hub's watch.json, old wake files and meta pass_due ({out[out.find('step 6'):][:300]})",
+   "step 6: " in out and all(f in out[out.find("step 6"):] for f in OLD_HUB6 + ["pass_due"]))
 rc, out, err = run("--apply", real=True)
-ok(f"steps 4 and 5 --apply: exit 0, every place in format {F} ({(err or out).strip()[-600:]})",
+ok(f"steps 4 to 6 --apply: exit 0, every place in format {F} ({(err or out).strip()[-600:]})",
    rc == 0 and stamp(HUB_STAMP) == F and all(stamp(p) == F for p in ROOT_STAMP.values()))
 c = sqlite3.connect(DBP)
 P = dict((k, json.loads(p)) for k, p in c.execute("SELECT key, params FROM task WHERE key IN (?, ?, ?, ?, ?, ?)", [k for k, _ in tasks]))
@@ -542,21 +551,23 @@ ok("hub: 'failed on' skip lines and failure lines gone, other skips kept; taskq 
    and c.execute("SELECT kind, name FROM mark WHERE kind='stopped'").fetchall() == [("stopped", sf("D3/V/0"))]
    and [k for (k,) in c.execute("SELECT kind FROM intent")] == ["move"])
 ok("hub: retired meta and relay rows gone, the others kept",
-   {"queue_store", "tick_took", "switches_pushed:site-res"}.isdisjoint(k for (k,) in c.execute("SELECT k FROM meta"))
-   and c.execute("SELECT 1 FROM meta WHERE k='checked'").fetchone()
+   {"queue_store", "tick_took", "switches_pushed:site-res", "pass_due"}.isdisjoint(k for (k,) in c.execute("SELECT k FROM meta"))
+   and c.execute("SELECT 1 FROM meta WHERE k='checked'").fetchone() and c.execute("SELECT 1 FROM meta WHERE k='pass_running'").fetchone()
    and [n for (n,) in c.execute("SELECT name FROM relay")] == ["last_ok"])
 c.close()
-ok("hub state dir: retired logs, locks, the pueue record and the pueue-add scripts gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
-   not any(os.path.lexists(os.path.join(STATE, f)) for f in OLD_HUB + OLD_HUB5) and not os.path.isdir(os.path.join(STATE, "last"))
+ok("hub state dir: retired logs, locks, the pueue record and the pueue-add scripts, watch.json and old wake files gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
+   not any(os.path.lexists(os.path.join(STATE, f)) for f in OLD_HUB + OLD_HUB5 + OLD_HUB6) and not os.path.isdir(os.path.join(STATE, "last"))
    and all(os.path.exists(os.path.join(STATE, f)) for f in KEPT_HUB))
 ok(f"executor: switch files, failures/, the smoke task and its records, the data dir's smoke/ gone; other tasks and claims kept ({out[out.find('== '):][:500]})",
    not any(os.path.lexists(os.path.join(Q1, f)) for f in ("ENABLED", "gpu_pad_DISABLED", "failures", Q["released"] + "/" + sf(SM)))
    and SM not in read(tp1) and A in read(tp1) and BUSY in read(tp1) and os.path.exists(BUSY_CLAIM)
    and not os.path.exists(os.path.join(R1, proto.ROOT["data"], "smoke"))
    and os.readlink(os.path.join(R1, proto.ROOT["current"])) == NEWB_REAL)
+ok(f"each root's machine: the agents' watch files gone, their logs kept ({AGENT_DIRS})",
+   all(not os.path.exists(os.path.join(d, "agent-x.watch.json")) and os.path.exists(os.path.join(d, "agent-x.log")) for d in AGENT_DIRS))
 t6 = tree()
 rc, out, err = run("--apply", real=True)
-ok(f"steps 4 and 5 --apply again: nothing to do, nothing changes ({diff(t6, tree())[:5]} {out.strip()[-200:]})",
+ok(f"steps 4 to 6 --apply again: nothing to do, nothing changes ({diff(t6, tree())[:5]} {out.strip()[-200:]})",
    rc == 0 and "nothing to do" in out and diff(t6, tree()) == [])
 
 # ---------------- 8. the stamp binds this code: workers claim nothing, passes and relay steps refuse; new roots stamped ----------------

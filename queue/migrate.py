@@ -87,6 +87,10 @@ OLD_FAILURES = "failures"
 OLD_HUB_FILES = ("logs/advance.log", "logs/feed.log", "logs/health.log", "logs/ledger.log", "logs/refill.log", "logs/relay.log",
                  "health/tick.lock", "last/advance.json", "gpu_pad/DISABLED", "ENABLED")
 OLD_HUB_FILES5 = ("health/pueue_seen.json", "pueue-add")
+OLD_HUB_FILES6 = ("watch.json",)
+OLD_WAKES6 = ("full.", "missed.")
+OLD_META6 = ("pass_due",)
+OLD_AGENT_WATCH = ("agent-", ".watch.json")
 OLD_META = ("queue_store", "tick_steps", "tick_took")
 OLD_META_PREFIX = "switches_pushed:"
 OLD_RELAY_ROWS = ("orphans_at", "held")
@@ -212,6 +216,42 @@ def hub5(ctx, say, dry):
     say(f"hub state dir: removed: {', '.join(files) or 'none'}")
 
 
+def hub6(ctx, say, dry):
+    import db as D
+    home = ctx["home"]
+    wd = os.path.join(home, proto.WAKE)
+    files = [f for f in OLD_HUB_FILES6 if os.path.lexists(os.path.join(home, f))]
+    files += [os.path.join(proto.WAKE, f) for f in sorted(os.listdir(wd) if os.path.isdir(wd) else []) if f.startswith(OLD_WAKES6)]
+    remove_hub_files(home, files, dry)
+    meta = []
+    db = D.connect(ro=dry)
+    if db is not None:
+        try:
+            with D.tx(db) if not dry else contextlib.nullcontext():
+                for (k,) in db.execute("SELECT k FROM meta").fetchall():
+                    if k in OLD_META6:
+                        meta.append(k)
+                        if not dry:
+                            db.execute("DELETE FROM meta WHERE k=?", (k,))
+        finally:
+            db.close()
+    say(f"hub database: meta rows removed: {', '.join(meta) or 'none'}")
+    say(f"hub state dir: removed: {', '.join(files) or 'none'}")
+
+
+def root6(ctx, say, dry):
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sync"))
+    import agent
+    d = os.path.dirname(agent.log_path("x"))
+    pre, post = OLD_AGENT_WATCH
+    files = sorted(f for f in (os.listdir(d) if os.path.isdir(d) else []) if f.startswith(pre) and f.endswith(post))
+    if not dry:
+        for f in files:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(d, f))
+    say(f"agent watch files removed: {', '.join(files) or 'none'}")
+
+
 def root4(ctx, say, dry):
     Q = ctx["queue"]
     if not Q:
@@ -242,7 +282,9 @@ def root4(ctx, say, dry):
 
 STEPS = [Step(4, "release 2: smoke tasks, executor switch files, per-machine failure records, retired logs and locks removed; "
                  "task params relay -> verify, machines -> place", hub=hub4, root=root4),
-         Step(5, "hub jobs and resident workers: the hub's record of seen pueue tasks and its pueue-add scripts removed", hub=hub5)]
+         Step(5, "hub jobs and resident workers: the hub's record of seen pueue tasks and its pueue-add scripts removed", hub=hub5),
+         Step(6, "hub loop without watches or due times: the hub's watch.json, its meta pass_due and old wake files, the agents' "
+                 "watch files removed", hub=hub6, root=root6)]
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
 
 
