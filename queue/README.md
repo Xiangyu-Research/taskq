@@ -310,7 +310,7 @@ ignores the file.
 
 | want to know | look at |
 |---|---|
-| what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id for `taskq notice ack`, then due notices; `--all` also lists info problems and ones not yet due for a push) |
+| what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id, then due notices; `--all` also lists info problems, ones not yet due for a push and every notice, including those waiting for `--at`) |
 | what happened | `taskq events` (`--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `relay`, `feed`, `advance` and `health` also write a plain text log (`OUTPUTS`'s `logs` dir, default `logs/` in the state dir: `relay.log` etc.; each machine's `on_boot.log` and GPU usage records are in its own state dir: its root's `state/` when it has one) |
 | a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
 | one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last round sent it nowhere — each real round stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, hub task records), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
@@ -326,8 +326,8 @@ Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each pro
 own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per round ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. pueue
-tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those steps, not again as `pueue:` problems. "Things that
-happened" such as a reboot are acknowledged with `taskq notice ack`. A slow round (`health:slow`) names its three slowest parts (the
+tasks of transfer and env steps (`proto.RELAY_OWNED`) are reported by those steps, not again as `pueue:` problems. Notices
+(`taskq notice set`) are listed, not pushed, unless set with `--push` (the problem's data `push` overrides its kind's rule). A slow round (`health:slow`) names its three slowest parts (the
 `tick_steps` meta row holds each part's seconds).
 
 ## How it runs
@@ -353,7 +353,7 @@ worker whose restarts are used up: a worker whose pueue task failed is started a
 (at once, then 30 min, 1 h), three times, then reported.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
-database (`note`, `notify`, `notice set` / `clear` / `ack`) refuse to run inside a task's command when what they would write is the
+database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
 `taskq add` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
 on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (relay, `taskq nice`) run outside task

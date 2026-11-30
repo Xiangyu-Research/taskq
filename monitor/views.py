@@ -41,8 +41,8 @@ def word(doc, w):
 
 
 def attention_lines(doc, ids=False):
-    """The "Needs you" section of taskq status and taskq problems; ids=True adds each item's id (for taskq notice ack) and
-    since when."""
+    """The "Needs you" section of taskq status and taskq problems; ids=True adds each item's id and since
+    when."""
     out = []
     for a in doc["attention"]:
         out.append(f"  ! {a['text']}")

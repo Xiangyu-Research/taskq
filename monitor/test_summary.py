@@ -96,7 +96,7 @@ _P.PAUSE.clear()
 _P.PAUSE.update(_pause)
 S = HA.summary(NOW, d)
 _ids = V.attention_lines(S, ids=True)
-ok("attention_lines: the same items for taskq status and taskq problems; with ids for notice ack",
+ok("attention_lines: the same items for taskq status and taskq problems; with ids",
    V.attention_lines(S)[:3] == ["", "Needs you", "  ! something broke"] and _ids[3] == f"      site:x (since {V.when(1, S['now'])})"
    and len(_ids) == 2 + 2 * len(AT) and V.attention_lines(dict(S, attention=[])) == [])
 _same = [dict(probs[0], id=f"tqroom:k{i}", plain=f"k{i}: no room", cause="tqroom:a") for i in range(5)]

@@ -413,7 +413,8 @@ ALERTS = dict(
 )
 
 
-# how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems.
+# how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems
+# (a problem's data push overrides it: alert_push).
 # cause: a template over the id's parts (named as in ALERTS) and the problem's data; problems with the same cause go out as one
 # line, pushed again only when their number doubles or their level rises (a cause unseen for PROBLEM_KEEP starts over);
 # a template whose fields are missing falls back to the id
@@ -440,7 +441,7 @@ def alert_id(kind, *args):
 
 def alert_type(pid):
     """A problem id -> its type (the first part, alert_id's kind): the only way to tell problems apart by what they are about.
-    A problem's kind field says something else: event (happened once, can be acknowledged) or state (lasts until solved)."""
+    A problem's kind field says something else: event (happened once) or state (lasts until solved)."""
     return str(pid).split(":", 1)[0]
 
 
@@ -463,8 +464,10 @@ def alert_cause(pid, data=None):
         return str(pid)
 
 
-def alert_push(pid):
-    """Whether problems of this type are pushed at all (ALERT_RULES push)."""
+def alert_push(pid, data=None):
+    """Whether this problem is pushed at all: its data's push when set (a notice set with --push), else its type's ALERT_RULES push."""
+    if (data or {}).get("push") is not None:
+        return bool(data["push"])
     return ALERT_RULES.get(alert_type(pid), {}).get("push", True)
 
 
@@ -594,8 +597,7 @@ SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT"
 
 # project notices (taskq notice, monitor/notice.py): in the hub database; each reports one problem notice:<name>
 NOTICE_NAME = r"[A-Za-z0-9_-]+"
-NOTICE_TOP = ("version", "notices")  # taskq notice list --json
-NOTICE_FIELDS = ("name", "text", "since", "at")  # since: when it was last posted (%Y-%m-%d %H:%M:%S)
+NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was last posted (%Y-%m-%d %H:%M:%S); push: notice set --push
 ALERTS["notice"] = ("name",)
 AUTO_SWITCHES = {  # policy.AUTO switches
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
@@ -769,7 +771,7 @@ RETRY_WORKER = "worker:"  # key prefix of a pueue worker's retry events (then it
 TEXT_LOGS = {"relay": "relay", "feed": "feed", "advance": "advance", "health": "health"}
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
-PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
+PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM, each notice's in NOTICE_FIELDS (due ones; --all: every one)
 
 
 # ---------------- hub API and web console ----------------
@@ -910,8 +912,8 @@ RUN_TREES_DIR = "trees"
 # command words -> API_COMMAND, for every command of bin/taskq a signed-in machine has the hub run; the others are in API_HERE.
 # scope: what it needs (a key of API_SCOPES); raises: {option: scope} options that need more; files: options whose value names a
 # file whose content travels (RUN_FILE); follow: "always", or options that make it run until stopped; stdin: when it reads stdin,
-# so that the machine sends it: None (never), "always", "--<option>" (when given), "text:<n>" (when given no text after its first n
-# arguments; each of its options takes a value); tree: "commit" (the caller's commit when it sends one) or "live" (the hub's live project)
+# so that the machine sends it: None (never), "always", "--<option>" (when given), "text:<n>[:<option>,...]" (when given no text after
+# its first n arguments; each of its options takes a value except those listed); tree: "commit" (the caller's commit when it sends one) or "live" (the hub's live project)
 API_COMMAND = ("scope", "raises", "files", "follow", "stdin", "tree")
 
 
@@ -921,16 +923,16 @@ def _cmd(scope, tree="commit", raises=None, files=(), follow=(), stdin=None):
 
 API_COMMANDS = {
     **{w: _cmd("read") for w in ("status", "problems", "show", "log", "progress", "pueue-status", "site status", "site envs",
-                                 "notice list", "smoke status", "switches", "hub get")},
+                                 "smoke status", "switches", "hub get")},
     "events": _cmd("read", follow=("-f", "--follow")),
     "intents": _cmd("read", raises={"--drop": "operate"}),
     "wait": _cmd("read", follow="always"),
     **{w: _cmd("operate") for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "now", "after", "cancel", "drain", "pause",
-                                    "hold", "pad off", "notice clear", "notice ack", "smoke retry", "smoke adopt")},
+                                    "hold", "pad off", "notice clear", "smoke retry", "smoke adopt")},
     "add": _cmd("operate", raises={"--spec-stdin": "admin"}, files=("--file",), stdin="--spec-stdin"),
     "note": _cmd("operate", stdin="text:0"),
     "notify": _cmd("operate", stdin="text:0"),
-    "notice set": _cmd("operate", stdin="text:1"),
+    "notice set": _cmd("operate", stdin="text:1:--push"),
     "plan": _cmd("admin"),
     **{w: _cmd("admin", "live") for w in ("queue", "tick", "site bundle", "site resend", "site env", "site agent", "site eta", "site setup",
                                           "db migrate", "db path", "db version", "device add", "device list", "device rm", "self migrate",
@@ -996,14 +998,15 @@ def command_reads_stdin(c, rest):
         return s == "always"
     if s.startswith("--"):
         return bool(_given(rest, (s,)))
-    n, i, plain = int(s.split(":")[1]), 0, 0
+    _, n, *bare = s.split(":")
+    n, bare, i, plain = int(n), set(",".join(bare).split(",")), 0, 0
     while i < len(rest):
         a = rest[i]
         if a == "--":
             plain += len(rest) - i - 1
             break
         if a.startswith("-") and a != "-":
-            i += 1 if "=" in a else 2
+            i += 1 if "=" in a or a in bare else 2
             continue
         plain, i = plain + 1, i + 1
     return plain <= n

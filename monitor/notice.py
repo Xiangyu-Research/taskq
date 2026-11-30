@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Problems, notices and acknowledgements from the health check, stored in the hub database (queue/db.py).
+"""Problems and notices from the health check, stored in the hub database (queue/db.py).
 
-    taskq problems [--all] [--json]           what needs you (the same list as taskq status) and due notices
-    taskq notice set <name> [--at T] [text...]  add a notice (reads stdin when no text); --at: start reporting then
-    taskq notice clear <name>...              remove notices (a missing one is not an error)
-    taskq notice list [--json]                active notices, including those still waiting for --at
-    taskq notice ack <problem id or prefix>...  acknowledge event problems (kind=event, e.g. boot:<machine>)
+    taskq problems [--all] [--json]                    what needs you (the same list as taskq status) and due notices;
+                                                       --all: also info problems, those not reported yet and notices still waiting for --at
+    taskq notice set <name> [--push] [--at T] [text...]  add a notice (reads stdin when no text); --at: start reporting then;
+                                                       --push: push it to the phone like other problems (notices are only listed otherwise)
+    taskq notice clear <name>...                       remove notices (a missing one is not an error)
 
-The health check reports each due notice as problem notice:<name> until it is cleared. Ongoing problems (disk full,
-unreachable) cannot be acknowledged; they disappear once solved. Names use only letters, digits, _ and -.
+The health check reports each due notice as problem notice:<name> until it is cleared. Problems disappear once solved.
+Names use only letters, digits, _ and -.
 """
 import argparse
 import json
@@ -40,39 +40,11 @@ def problems(db):
 
 
 def save_problems(db, cur, checked):
-    """Replace the problem list (acknowledged ones already removed)."""
+    """Replace the problem list."""
     with D.tx(db):
         db.execute("DELETE FROM problem")
         db.executemany("INSERT INTO problem(id, body) VALUES(?, ?)", [(k, json.dumps(v, ensure_ascii=False)) for k, v in cur.items()])
         D.set_meta(db, "checked", checked)
-
-
-def prune_acks(db, raised):
-    """Drop acks of problems no longer raised (an acked problem still raised is just not listed)."""
-    with D.tx(db):
-        for pid in [k for k in acked(db) if k not in raised]:
-            db.execute("DELETE FROM ack WHERE id=?", (pid,))
-
-
-def acked(db):
-    return dict(db.execute("SELECT id, t FROM ack")) if D.has(db, "ack") else {}
-
-
-def ack(db, prefixes):
-    """Of the last check's problems, ack those whose id starts with one of prefixes and kind=event. -> (acked ids, rejected)."""
-    probs, _ = problems(db)
-    got, bad = [], []
-    now = time.strftime(TF)
-    with D.tx(db):
-        for pre in prefixes:
-            hit = [k for k in probs if k.startswith(pre)]
-            ev = [k for k in hit if probs[k].get("kind") == "event"]
-            if not ev:
-                bad.append(pre + (" (ongoing problem: it goes away when solved)" if hit else " (no such problem)"))
-            for k in ev:
-                db.execute("INSERT INTO ack(id, t) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET t=excluded.t", (k, now))
-                got.append(k)
-    return got, bad
 
 
 # ---------------- notices ----------------
@@ -81,19 +53,20 @@ def valid(name):
 
 
 def notices(db, due_only=True, now=None):
-    """-> {name: dict(text, since, at)} sorted by name; due_only drops those whose --at is not here yet."""
+    """-> {name: dict(text, since, at, push)} sorted by name; due_only drops those whose --at is not here yet."""
     if not D.has(db, "notice"):
         return {}
     now = now or time.strftime(TF)
-    return {name: dict(text=text, since=since, at=at)
-            for name, text, since, at in db.execute("SELECT name, text, since, at FROM notice ORDER BY name")
+    return {name: dict(text=text, since=since, at=at, push=bool(push))
+            for name, text, since, at, push in db.execute("SELECT name, text, since, at, push FROM notice ORDER BY name")
             if not (due_only and at and at > now)}
 
 
-def put(db, name, text, at=None):
+def put(db, name, text, at=None, push=False):
     with D.tx(db):
-        db.execute("INSERT INTO notice(name, text, since, at) VALUES(?, ?, ?, ?) ON CONFLICT(name) DO UPDATE "
-                   "SET text=excluded.text, since=excluded.since, at=excluded.at", (name, text.strip(), time.strftime(TF), at))
+        db.execute("INSERT INTO notice(name, text, since, at, push) VALUES(?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE "
+                   "SET text=excluded.text, since=excluded.since, at=excluded.at, push=excluded.push",
+                   (name, text.strip(), time.strftime(TF), at, int(push)))
 
 
 def drop(db, name):
@@ -119,21 +92,26 @@ def problem_rows(probs, everything=False):
             pl = p.get("msg")
         r = dict(p, id=pid, plain=pl, type=proto.alert_type(pid))
         if r.get("cause") is None:  # saved by a health check before causes
-            r.update(cause=proto.alert_cause(pid, p.get("data")), push=proto.alert_push(pid) and p.get("level") != "info", members=1)
+            r.update(cause=proto.alert_cause(pid, p.get("data")), push=proto.alert_push(pid, p.get("data")) and p.get("level") != "info",
+                     members=1)
         rows.append({k: r.get(k) for k in proto.OVERVIEW_PROBLEM})
     return rows
 
 
 def cmd_problems(argv):
-    ap = argparse.ArgumentParser(prog="taskq problems", description="Problems found by the last health check")
-    ap.add_argument("--all", action="store_true", help="also list info problems and those not reported yet (waiting for after)")
-    ap.add_argument("--json", action="store_true", help="one line of JSON (proto.PROBLEMS_TOP; each problem proto.OVERVIEW_PROBLEM)")
+    ap = argparse.ArgumentParser(prog="taskq problems", description="Problems found by the last health check, and notices")
+    ap.add_argument("--all", action="store_true", help="also list info problems, those not reported yet (waiting for after) and notices "
+                    "still waiting for their --at")
+    ap.add_argument("--json", action="store_true", help="one line of JSON (proto.PROBLEMS_TOP; each problem proto.OVERVIEW_PROBLEM, "
+                    "each notice proto.NOTICE_FIELDS)")
     a = ap.parse_args(argv)
     db = open_db(write=False)
     probs, checked = problems(db) if db else ({}, None)
     rows = problem_rows(probs, a.all)
+    every = notices(db, due_only=not a.all) if db else {}
     if a.json:
-        print(json.dumps(dict(version=proto.VERSION, checked=checked, problems=rows), ensure_ascii=False))
+        print(json.dumps(dict(version=proto.VERSION, checked=checked, problems=rows,
+                              notices=[{k: dict(v, name=n)[k] for k in proto.NOTICE_FIELDS} for n, v in every.items()]), ensure_ascii=False))
         return 0
     sys.path.insert(0, HERE)
     import hubapi  # the same "Needs you" list as taskq status (problems, overdue tasks, executors with no news)
@@ -146,6 +124,8 @@ def cmd_problems(argv):
         rest = [r for r in rows if r["id"] not in seen]
         out += ["", f"Info and not reported yet ({len(rest)})"] + [f"  [{r['level']}] {r['plain'] or r['msg']}\n      {r['id']} (since {r['first']})"
                                                                 for r in rest] if rest else []
+        out += ["", f"All notices ({len(every)})"] + [f"  {n} (set {v['since']}{', reported from ' + v['at'] if v['at'] else ''}"
+                                                     f"{', pushed' if v['push'] else ''}): {v['text']}" for n, v in every.items()] if every else []
     print("\n".join(out))
     return 0
 
@@ -153,38 +133,24 @@ def cmd_problems(argv):
 def main(argv):
     if argv[:1] == ["problems"]:
         return cmd_problems(argv[1:])
-    ap = argparse.ArgumentParser(prog="taskq notice", description="Notices reported by the health check")
+    ap = argparse.ArgumentParser(prog="taskq notice", description="Notices reported by the health check (taskq problems --all lists them)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("set", help="add a notice or change its text")
+    p = sub.add_parser("set", help="add a notice or change it")
     p.add_argument("name")
     p.add_argument("text", nargs="*", help="text (reads stdin when omitted)")
     p.add_argument("--at", help="start reporting then (YYYY-MM-DD[ HH:MM], or in 2h / 3d)")
+    p.add_argument("--push", action="store_true", help="push it to the phone like other problems (otherwise only listed)")
     p = sub.add_parser("clear", help="remove notices")
     p.add_argument("names", nargs="+")
-    p = sub.add_parser("ack", help='acknowledge event problems (such as a reboot); they are not listed after that')
-    p.add_argument("ids", nargs="+", metavar="ID", help="problem id or prefix (e.g. boot:hub)")
-    p = sub.add_parser("list", help="active notices")
-    p.add_argument("--json", action="store_true", help="one line of JSON (proto.NOTICE_TOP, NOTICE_FIELDS)")
     a, rest = ap.parse_known_args(argv)
     if rest and (a.cmd != "set" or any(x.startswith("-") for x in rest)):
         ap.error(f"unrecognized arguments: {' '.join(rest)}")
     if rest:  # set's text after --at (before Python 3.13 argparse stops filling text at the first option)
         a.text += rest
-    bad = [n for n in ([a.name] if a.cmd == "set" else a.names if a.cmd == "clear" else []) if not valid(n)]
+    bad = [n for n in ([a.name] if a.cmd == "set" else a.names) if not valid(n)]
     if bad:
         print(f"Names may use only letters, digits, _ and -: {', '.join(bad)}", file=sys.stderr)
         return 2
-    if a.cmd == "list":
-        db = open_db(write=False)
-        got = notices(db, due_only=False) if db else {}
-        if a.json:
-            print(json.dumps(dict(version=proto.VERSION, notices=[dict(name=n, **v) for n, v in got.items()]), ensure_ascii=False))
-            return 0
-        for n, v in got.items():
-            print(f"{n} ({v['since']}{', from ' + v['at'] if v['at'] else ''}): {v['text']}")
-        if not got:
-            print("No notices")
-        return 0
     if a.cmd == "set":
         text = " ".join(a.text).strip()
         if not a.text and not sys.stdin.isatty():
@@ -207,16 +173,9 @@ def main(argv):
         print(f"taskq: cannot write the database at {D.path()} (on a network file system, or created by a newer taskq)", file=sys.stderr)
         return 1
     if a.cmd == "set":
-        put(db, a.name, text, at)
-        print(f"Set {a.name}{', from ' + at if at else ''}: {text}")
+        put(db, a.name, text, at, a.push)
+        print(f"Set {a.name}{', from ' + at if at else ''}{', pushed' if a.push else ''}: {text}")
         return 0
-    if a.cmd == "ack":
-        got, rej = ack(db, a.ids)
-        for k in got:
-            print(f"Acknowledged {k} (not listed from the next health check on)")
-        for b in rej:
-            print(f"Not acknowledged: {b}", file=sys.stderr)
-        return 0 if got else 1
     for n in a.names:
         print(f"Cleared {n}" if drop(db, n) else f"No such notice: {n}")
     return 0

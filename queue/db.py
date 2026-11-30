@@ -1,4 +1,4 @@
-"""Hub database (proto.DB under the state dir): event log, health problems, notices, acks, progress snapshots, results on the
+"""Hub database (proto.DB under the state dir): event log, health problems, notices, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, task records, relay's placement records).
 
 Only exists on the hub. Only create=True calls (a real tick, `taskq db migrate`) create or migrate; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only. Under TASKQ_DRY (read-only commands, taskq plan) one older than this code is migrated in a private copy, never in place (dry_path).
@@ -68,6 +68,10 @@ SCHEMA = [
     CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args TEXT NOT NULL, state TEXT NOT NULL, t REAL NOT NULL,
                         deadline REAL, note TEXT, by TEXT);
     CREATE INDEX intent_state ON intent(state);
+    """,
+    # 7: a notice can ask to be pushed (taskq notice set --push)
+    """
+    ALTER TABLE notice ADD COLUMN push INTEGER NOT NULL DEFAULT 0;
     """,
 ]
 VERSION = len(SCHEMA)

@@ -183,6 +183,8 @@ class NoCopies(unittest.TestCase):
         self.assertEqual(proto.alert_cause("disk:box"), "disk:box")
         self.assertFalse(proto.alert_push("notice:x"))
         self.assertTrue(proto.alert_push("disk:box"))
+        self.assertTrue(proto.alert_push("notice:x", dict(name="x", push=True)))
+        self.assertFalse(proto.alert_push("disk:box", dict(push=False)))
 
     def test_run_env_registered(self):
         """Env vars of workers and tasks: every WORKER_* / TASK_* / RUN_TASK_* name in the core is in proto.RUN_ENV, or a shell

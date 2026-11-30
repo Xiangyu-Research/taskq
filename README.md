@@ -104,11 +104,9 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq tick` | one health check (really does it: push, queue downstream steps, send tasks; -n is taskq plan) |
 | `taskq plan` | dry run of one health check: problems it would find, what it would queue downstream, which tasks it would send |
 | `taskq boot` | boot (the clock's @reboot): start pueued, put interrupted tasks back |
-| `taskq problems` | what needs you (the same list as taskq status, with ids for notice ack) and due notices ([--all] [--json]) |
-| `taskq notice set` | post or edit text (<name> [text...]; reads stdin without text) |
+| `taskq problems` | what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json]) |
+| `taskq notice set` | post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text) |
 | `taskq notice clear` | remove (<name>...) |
-| `taskq notice list` | every posted notice, also those waiting for --at (due ones are under Notes in taskq problems; [--json]) |
-| `taskq notice ack` | acknowledge "things that happened" reported by the health check (such as a reboot; <problem id or prefix>...), not listed again |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |
 | `taskq progress` | task progress over time ([--key K] [--since T] [--json]) |
