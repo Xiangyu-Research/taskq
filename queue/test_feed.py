@@ -9,8 +9,6 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
 import fixture  # noqa: E402
-T = fixture.tmpdir()
-os.environ.update(FEED_LOG=os.path.join(T, "feed.log"))
 sys.path.insert(0, HERE)
 
 fixture.use()
@@ -46,12 +44,10 @@ rl.run_all = lambda s, dry=False, times=None: (rcalls.append(dry), (["site-pueue
 sys.modules["relay"] = rl
 hub = F.M.hub()
 ev, st = F.run_all(dict(taskq={hub: q_}, ok={}), dry=False)
-ok("hands off to relay.run_all, merges messages and problems, adds feed:nobody, writes one line in feed.log pointing at relay.log",
-   rcalls == [False] and ev == ["site-pueue claimed a/x/0"] and set(st) == {"site:site-pueue:x", "feed:nobody:pueue-host"}
-   and f"see {F.cfg.log('relay')}" in open(os.environ["FEED_LOG"]).read())
-n0 = len(open(os.environ["FEED_LOG"]).read())
+ok("hands off to relay.run_all, merges messages and problems, adds feed:nobody",
+   rcalls == [False] and ev == ["site-pueue claimed a/x/0"] and set(st) == {"site:site-pueue:x", "feed:nobody:pueue-host"})
 ev, st = F.run_all(dict(taskq={}, ok={}), dry=True)
-ok("dry: asks relay as usual (with dry), writes no feed.log", rcalls == [False, True] and len(open(os.environ["FEED_LOG"]).read()) == n0)
+ok("dry: asks relay as usual (with dry)", rcalls == [False, True])
 rl.run_all = lambda s, dry=False, times=None: 1 / 0
 ev, st = F.run_all(dict(taskq={}, ok={}), dry=True)
 ok("relay.py fails: reports relay:error", list(st) == ["relay:error"] and "ZeroDivisionError" in st["relay:error"])

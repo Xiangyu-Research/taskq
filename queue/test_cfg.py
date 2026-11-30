@@ -224,13 +224,6 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), "state", "task
 ok("cfg.py state: TASKQ_STATE beats OUTPUTS[\"state\"]", r.stdout == os.path.join(T, "st2/taskq") + "\n")
 r = cfg_get(c1, "state", "taskq")
 ok("cfg.py state: no OUTPUTS[\"state\"] -> the core default", r.stdout == os.path.join(HOME, ".local/state/taskq/taskq") + "\n")
-r = cfg_get(cs, "log", "feed")
-ok("cfg.py log: <name>.log under OUTPUTS[\"logs\"]", r.returncode == 0 and r.stdout == os.path.join(HOME, "lg/feed.log") + "\n")
-r = cfg_get(c1, "log", "feed")
-ok("cfg.py log: no OUTPUTS[\"logs\"] -> logs/<name>.log in the state dir", r.stdout == os.path.join(HOME, ".local/state/taskq/logs/feed.log") + "\n")
-r = subprocess.run([sys.executable, os.path.join(HERE, "cfg.py"), "log", "feed"], capture_output=True, text=True,
-                   env=dict(os.environ, TASKQ_CONFIG=cs, FEED_LOG="~/x.log"))
-ok("cfg.py log: <NAME>_LOG wins", r.stdout == os.path.join(HOME, "x.log") + "\n")
 write(os.path.join(T, "c_cron", "policy.py"), 'OUTPUTS = dict(cron=(("5 * * * *", "a"), ("@daily", "b")), code_dirs=("x", "y"))\n')
 r, r2 = cfg_get(os.path.join(T, "c_cron"), "get", "cron"), cfg_get(os.path.join(T, "c_cron"), "get", "code_dirs")
 ok("cfg.py get: a tuple of tuples one per line, a flat tuple still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")

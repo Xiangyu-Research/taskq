@@ -124,9 +124,9 @@ STALL_LINE = "STALLED"         # a part log line starting with it = stopped by t
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs; on_boot.sh checks the lock
-# ---------------- plain text logs (cfg.log, cfg.boot_log) ----------------
-LOGS = "logs"                    # in the state dir (policy.py's OUTPUTS["logs"] overrides): <name>.log of the hub's relay, feed, advance, health
-BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS of this machine's own state dir
+# ---------------- the @reboot log (cfg.boot_log) ----------------
+LOGS = "logs"                    # in this machine's own state dir (policy.py's OUTPUTS["logs"] overrides)
+BOOT_LOG = "on_boot"             # the machine's @reboot output (agent clock from setup.sh), in LOGS
 
 # ---------------- key -> filename ----------------
 SAFE = "__"
@@ -767,8 +767,6 @@ AFTER_CMDS = ("resume", "stop", "nice", "now", "move", "rm", "retry", "add")
 NOW_NICE = -1000  # taskq now: lower than any nice the tables use, so it is sent first and yielded to
 NOW_WAIT = 600  # taskq now: seconds waiting on an executor before one task there is stopped to make room
 RETRY_WORKER = "worker:"  # key prefix of a pueue worker's retry events (then its id)
-# source -> plain text log name (cfg.log; "health" is health.log): events from these sources also write a line there for tailing
-TEXT_LOGS = {"relay": "relay", "feed": "feed", "advance": "advance", "health": "health"}
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
 PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM, each notice's in NOTICE_FIELDS (due ones; --all: every one)

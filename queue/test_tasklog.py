@@ -14,8 +14,6 @@ sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir()
-for n in ("relay", "feed", "advance", "health"):
-    os.environ[n.upper() + "_LOG"] = os.path.join(T, n + ".log")
 os.environ.pop("TASKQ_DATA", None)
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
