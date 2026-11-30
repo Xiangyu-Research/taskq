@@ -203,7 +203,6 @@ except RuntimeError:
 ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"} and HS.links("L2") == {"q": "h"})
 HS.update_relay(lambda st: st["keys"]["a"].pop("k2"))
 ok("update_relay: a dropped record goes, and so does the link set only it named", set(HS.relay()["keys"]["a"]) == {"k1"} and HS.links("L2") == {})
-ok("records: read-modify-write -> the new list", HS.update_records(lambda r: r + [dict(id=1)]) == [dict(id=1)] and HS.records() == [dict(id=1)])
 
 # newer schema → read-only
 db.execute(f"PRAGMA user_version={D.VERSION + 1}")

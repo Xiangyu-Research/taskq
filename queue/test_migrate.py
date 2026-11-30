@@ -57,7 +57,7 @@ import proto  # noqa: E402
 
 CONDA = os.path.join(T, "conda")
 DATA = os.path.join(T, "data")
-ROOTS = {"hub": os.path.join(HOME, "demo_root"), "site-res": os.path.join(T, "roots", "pueue"),
+ROOTS = {"hub": os.path.join(HOME, "demo_root"), "site-res": os.path.join(T, "roots", "res"),
          "site-slurm": os.path.join(T, "roots", "slurm"), "site-slurm2": os.path.join(T, "roots", "slurm2")}
 EXECS = ("site-res", "site-slurm", "site-slurm2")
 FAKE_SSH = os.path.join(T, "fake_ssh")
@@ -418,7 +418,7 @@ ok(f"--apply again: exit code 0, nothing to do, nothing on disk changes (no snap
 write(ROOT_STAMP["site-slurm2"], f"{F}\n")  # say it was unreachable at the cutover and came back behind
 rc, out, err = run()
 ok("listing: only that root still needs the step", rc == 0 and f"Slurm2: format {F}\n" in out and f"hub {STATE}: format {FAKE}, nothing to do" in out
-   and f"pueue: format {FAKE}, nothing to do" in out)
+   and f"{LABEL['site-res']}: format {FAKE}, nothing to do" in out)
 t3 = tree()
 rc, out, err = run("--apply")
 d = diff(t3, tree())
@@ -459,6 +459,13 @@ ok(f"a hub database older than this code: listed with the schema --apply brings 
 rc, out, err = run("--apply", real=True)
 ok(f"... --apply migrates it, alone ({out.strip()[-300:]} {err.strip()[-300:]})",
    rc == 0 and f"hub database {DBP}: schema {D.VERSION}" in out and dbv() == D.VERSION)
+c = sqlite3.connect(DBP, isolation_level=None)
+c.execute("CREATE TABLE record(seq INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+c.execute("PRAGMA user_version=8")
+c.close()
+rc, out, err = run("--apply", real=True)
+ok(f"... a schema-8 one with a record table: --apply brings it to schema {D.VERSION} without that table ({out.strip()[-300:]} {err.strip()[-300:]})",
+   rc == 0 and dbv() == D.VERSION and not sqlite3.connect(DBP).execute("SELECT 1 FROM sqlite_master WHERE name='record'").fetchone())
 sqlite3.connect(DBP, isolation_level=None).execute(f"PRAGMA user_version={D.VERSION + 1}")
 n = len(os.listdir(SNAPS))
 rc, out, err = run("--apply", real=True)
@@ -469,7 +476,7 @@ for x in ("-wal", "-shm"):
         os.remove(DBP + x)
 os.replace(DBP + ".keep", DBP)
 
-# ---------------- 7b. step 4 (release 2) on state left by format 3 ----------------
+# ---------------- 7b. steps 4 (release 2) and 5 (no pueue) on state left by format 3 ----------------
 SM, SM2 = "_smoke/site-res/k1-1-a", "_smoke/site-slurm/k1-2-b"
 c = sqlite3.connect(DBP, isolation_level=None)
 tasks = [(SM, dict(key=SM, machines=["site-res"])), ("infer/a", dict(key="infer/a", relay="path", cmd="x")),
@@ -489,8 +496,6 @@ for kind, name, body in (("skips", sf("D1/V/0"), "2026-11-20 21:37:07\tsite-res\
 c.execute("INSERT INTO placed(site, key, body) VALUES('site-res', ?, ?)", (SM, json.dumps(dict(recipe="toy", params=dict(key=SM)))))
 c.execute("INSERT INTO placed(site, key, body) VALUES('site-res', 'infer/b', ?)",
           (json.dumps(dict(recipe="toy", params=dict(key="infer/b", relay="toy_check"), staged=1)),))
-c.execute("INSERT INTO record(body) VALUES(?)", (json.dumps(dict(machine="hub", key=SM, step="relay_stage")),))
-c.execute("INSERT INTO record(body) VALUES(?)", (json.dumps(dict(machine="hub", key="D3/V/0", step="relay_fetch")),))
 for k in ("queue_store", "tick_took", "switches_pushed:site-res", "checked"):
     c.execute("INSERT INTO meta(k, v) VALUES(?, '1') ON CONFLICT(k) DO NOTHING", (k,))
 for name in ("orphans_at", "held", "last_ok"):
@@ -499,8 +504,9 @@ for kind in ("now", "after", "move"):
     c.execute("INSERT INTO intent(kind, key, args, state, t) VALUES(?, 'D1/V/0', '{}', 'done', 0)", (kind,))
 c.close()
 OLD_HUB = ["logs/feed.log", "health/tick.lock", "last/advance.json", "relay/stage_toff.lock"]
-KEPT_HUB = ["logs/on_boot.log", "health/pueue_seen.json", "relay/" + proto.STAGE_LOCK.format("site-res")]
-for f in OLD_HUB + KEPT_HUB:
+OLD_HUB5 = ["health/pueue_seen.json"]
+KEPT_HUB = [f"{proto.JOBS}/1.log", "relay/" + proto.STAGE_LOCK.format("site-res")]
+for f in OLD_HUB + OLD_HUB5 + KEPT_HUB:
     write(os.path.join(STATE, f), "")
 for f in ("ENABLED", "gpu_pad_DISABLED", "failures/x", Q["released"] + "/" + sf(SM)):
     write(os.path.join(Q1, f), "x")
@@ -508,7 +514,7 @@ write(os.path.join(R1, proto.ROOT["data"], "smoke", "site-res-k1", "out"), "x")
 tp1 = os.path.join(Q1, Q["tasks"])
 write(tp1, read(tp1) + jl([dict(order=9, nice=-1000, key=SM, exp=None, recipe="command", params=dict(cmd="s"), added=0)]))
 for p in [HUB_STAMP, *ROOT_STAMP.values()]:
-    write(p, f"{F - 1}\n")
+    write(p, f"{MG.MIN_FORMAT}\n")
 t5 = tree()
 rc, out, err = run(real=True)
 ok(f"step 4 listed: what the hub part changes, nothing changed ({diff(t5, tree())[:5]} {out[out.find('step 4'):][:900]} {err.strip()[-300:]})",
@@ -516,16 +522,17 @@ ok(f"step 4 listed: what the hub part changes, nothing changed ({diff(t5, tree()
    and "params of 4 task(s) rewritten" in out and "1 skip line(s)" in out and "1 failure line(s)" in out
    and "2 now/after intent(s), 1 stop(s) made by taskq now" in out and "queue_store, switches_pushed:site-res, tick_took" in out
    and "orphans_at" in out and "held" in out and all(f in out for f in OLD_HUB))
+ok(f"step 5 listed: the hub's record of seen pueue tasks ({out[out.find('step 5'):][:300]})",
+   "step 5: " in out and all(f in out[out.find("step 5"):] for f in OLD_HUB5))
 rc, out, err = run("--apply", real=True)
-ok(f"step 4 --apply: exit 0, every place in format {F} ({(err or out).strip()[-600:]})",
+ok(f"steps 4 and 5 --apply: exit 0, every place in format {F} ({(err or out).strip()[-600:]})",
    rc == 0 and stamp(HUB_STAMP) == F and all(stamp(p) == F for p in ROOT_STAMP.values()))
 c = sqlite3.connect(DBP)
 P = dict((k, json.loads(p)) for k, p in c.execute("SELECT key, params FROM task WHERE key IN (?, ?, ?, ?, ?, ?)", [k for k, _ in tasks]))
-ok(f"hub: the smoke task gone with its claim, marks, placement record and job record; the others kept ({sorted(P)})",
+ok(f"hub: the smoke task gone with its claim, marks and placement record; the others kept ({sorted(P)})",
    SM not in P and len(P) == 5 and c.execute("SELECT name FROM claim").fetchall() == [(sf("D3/V/0"),)]
    and not c.execute("SELECT 1 FROM mark WHERE name=?", (sf(SM),)).fetchone()
-   and c.execute("SELECT key FROM placed").fetchall() == [("infer/b",)]
-   and [json.loads(b)["key"] for (b,) in c.execute("SELECT body FROM record")] == ["D3/V/0"])
+   and c.execute("SELECT key FROM placed").fetchall() == [("infer/b",)])
 ok(f"hub: params relay -> verify (path dropped), machines -> place without a step, dropped on a step task ({P})",
    P["infer/a"] == dict(key="infer/a", cmd="x") and P["infer/b"] == dict(key="infer/b", verify="toy_check", cmd="x")
    and P["D1/V/0"] == dict(ds="D1", place=["site-slurm"]) and P["D2/V/0"] == dict(ds="D2", step="train") and P["D3/V/0"] == dict(ds="D3")
@@ -539,8 +546,8 @@ ok("hub: retired meta and relay rows gone, the others kept",
    and c.execute("SELECT 1 FROM meta WHERE k='checked'").fetchone()
    and [n for (n,) in c.execute("SELECT name FROM relay")] == ["last_ok"])
 c.close()
-ok("hub state dir: retired logs and locks gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
-   not any(os.path.lexists(os.path.join(STATE, f)) for f in OLD_HUB) and not os.path.isdir(os.path.join(STATE, "last"))
+ok("hub state dir: retired logs, locks and the pueue record gone (an emptied dir too), a stage lock of a machine in the table and live files kept",
+   not any(os.path.lexists(os.path.join(STATE, f)) for f in OLD_HUB + OLD_HUB5) and not os.path.isdir(os.path.join(STATE, "last"))
    and all(os.path.exists(os.path.join(STATE, f)) for f in KEPT_HUB))
 ok(f"executor: switch files, failures/, the smoke task and its records, the data dir's smoke/ gone; other tasks and claims kept ({out[out.find('== '):][:500]})",
    not any(os.path.lexists(os.path.join(Q1, f)) for f in ("ENABLED", "gpu_pad_DISABLED", "failures", Q["released"] + "/" + sf(SM)))
@@ -549,7 +556,7 @@ ok(f"executor: switch files, failures/, the smoke task and its records, the data
    and os.readlink(os.path.join(R1, proto.ROOT["current"])) == NEWB_REAL)
 t6 = tree()
 rc, out, err = run("--apply", real=True)
-ok(f"step 4 --apply again: nothing to do, nothing changes ({diff(t6, tree())[:5]} {out.strip()[-200:]})",
+ok(f"steps 4 and 5 --apply again: nothing to do, nothing changes ({diff(t6, tree())[:5]} {out.strip()[-200:]})",
    rc == 0 and "nothing to do" in out and diff(t6, tree()) == [])
 
 # ---------------- 8. the stamp binds this code: workers claim nothing, passes and relay steps refuse; new roots stamped ----------------
