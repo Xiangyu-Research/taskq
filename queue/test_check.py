@@ -141,7 +141,7 @@ def machines_err(*edits):
 
 
 rc, err = machines_err(('ssh=None, roles=("hub", "store")', 'ssh="fake-hub", roles=("hub", "store")'))
-ok("hub ssh is not None: reported", rc == 1 and "hub (hub) has ssh None" in err and "the check of this group failed" not in err)
+ok("hub ssh is not None: reported", rc == 1 and "hub (hub) must have ssh None" in err and "the check of this group failed" not in err)
 rc, err = machines_err((HUB, 'roles=("hub", "store"), repo="~/auto/demo",'), (TRANSFER, ""))
 ok("store without data, root; store without transfer when executors use a tunnel: all reported", rc == 1 and "store (hub) needs data" in err
    and "store (hub) needs root" in err and "store (hub) needs transfer: site-pueue" in err and "the check of this group failed" not in err)

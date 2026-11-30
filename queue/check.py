@@ -218,7 +218,7 @@ def check_machines(r):
     remote = [n for n in M.executors() if M.MACHINES[n].get("ssh") and n != st]
     locked = [n for n in M.executors() if any(M.is_spec(ev) for ev in (M.MACHINES[n].get("envs") or {}).values())]
     if hub and M.MACHINES[hub].get("ssh") is not None:
-        r.bad(g, f"hub ({hub}) has ssh None: the hub is the machine that runs the scheduler")
+        r.bad(g, f"hub ({hub}) must have ssh None: the hub is the machine that runs the scheduler")
     if hub and M.MACHINES[hub].get("agent"):
         r.bad(g, f"hub ({hub}) has agent=True: taskq hub run runs the hub's own clock and services; agents are for other machines")
     unreached = [n for n, m in M.MACHINES.items() if n != hub and m.get("ssh") is None and not m.get("agent")
