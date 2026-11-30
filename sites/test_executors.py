@@ -266,11 +266,34 @@ def plugin_type():
     ok("plugin type: a type lacking interface names, one reusing a built-in name, and a scheduler no type registers are reported by taskq check")
 
 
+def via():
+    saved, env = dict(M.MACHINES), os.environ.get("TASKQ_MACHINE")
+    hub = M.hub()
+    M.MACHINES.update(cohost=dict(M.MACHINES[hub], ssh=None, agent=True, roles=()), far=dict(M.MACHINES[hub], ssh="far-host", agent=False, roles=()))
+    try:
+        os.environ["TASKQ_MACHINE"] = "cohost"
+        assert M.via(hub) == ("here", None) and M.via("cohost") == ("here", None) and M.via("far") == ("ssh", "far-host"), M.via(hub)
+        os.environ["TASKQ_MACHINE"] = "far"
+        try:
+            M.via(hub)
+            raise AssertionError("far reached the hub")
+        except M.Unreachable as e:
+            assert "neither ssh nor an agent" in str(e), e
+        os.environ["TASKQ_MACHINE"] = hub
+        assert M.via("cohost") == ("agent", "cohost"), M.via("cohost")
+    finally:
+        M.MACHINES.clear()
+        M.MACHINES.update(saved)
+        os.environ.pop("TASKQ_MACHINE", None) if env is None else os.environ.update(TASKQ_MACHINE=env)
+    ok("via: a machine without ssh on the hub's host runs the hub's commands here; one with ssh cannot reach the hub; the hub reaches the other through its agent")
+
+
 def main():
     registry()
     same_as_before()
     read_status()
     plugin_type()
+    via()
     print("all passed")
 
 

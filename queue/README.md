@@ -30,8 +30,8 @@ each part runs, where files live, and how to add things.
   when the hub sees it finished, it fetches the results to the store. Executors do not talk to each other.
 - One machine can hold several roles. A machine with `ssh=None` shares the hub's files: its paths are reached directly and
   transfers copy locally. Where the hub runs a command on a machine (`python3 sites/mtab.py via <machine>` prints it): here when it
-  is this machine; through its agent with `agent=True`; over ssh when it has one; nowhere else (`taskq check` reports a machine
-  other than the hub with neither). The hub (`taskq hub run`, in a container or as a bare host's service) names itself as its own
+  is this machine; through its agent with `agent=True`; over ssh when it has one; for the hub (neither ssh nor agent), here when this machine has
+  `ssh=None` too (same host, files shared); nowhere else (`taskq check` reports a machine other than the hub with neither). The hub (`taskq hub run`, in a container or as a bare host's service) names itself as its own
   entry with `ssh=None`, and another machine on the same host that runs work as an executor with `ssh=None` and `agent=True`: files
   shared (through the container's mounts), commands through that machine's agent. An executor that sees the store's files keeps its data dir (`R/data`) apart from the
   store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
