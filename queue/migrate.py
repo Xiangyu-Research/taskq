@@ -457,8 +457,8 @@ def root7(ctx, say, dry):
     say(f"{OLD_BLOBS}: {s['blobs']} blob files no data path uses {w}removed ({size7(s['bytes'])}), {s['records']} records "
         f"({OLD_BLOB_STAT}) and {s['temps']} temp files {w}removed"
         + (f"; stopped after {SWEEP7_S} s, the rest goes with {B}" if s["cut"] else ""))
-    say(f"{OLD_BLOBS}: {s['kept']} files ({size7(s['kept_bytes'])}) {'would stay' if dry else 'stay'}: hard links of data files; "
-        f"remove {B} by hand once the trainings started before the cutover have ended")
+    left = "" if s["cut"] else f"{s['kept']} files ({size7(s['kept_bytes'])}) {'would stay' if dry else 'stay'}: hard links of data files; "
+    say(f"{OLD_BLOBS}: {left}remove {B} by hand once the trainings started before the cutover have ended")
 
 
 def hub7(ctx, say, dry):
@@ -509,8 +509,8 @@ def hub7(ctx, say, dry):
         finally:
             db.close()
     w = "would be " if dry else ""
-    say(f"hub database: {n['sets']} input link sets {w}rewritten to their sorted paths, {n['recs']} key records {w}given "
-        f"files for {OLD_LINKSET} (same id)")
+    say(f"hub database: {n['sets']} input link sets {w}rewritten to their sorted paths, {n['recs']} key records "
+        f"{'would have' if dry else 'had'} {OLD_LINKSET} renamed to files (same id)")
     say("hub database: view registry " + (f"{w}removed: {n['cold']} views no key record uses {w}moved to cold (time kept), "
                                            f"{n['used']} still used by a key record dropped" if n["views"] else "already gone"))
 

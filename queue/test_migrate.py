@@ -762,7 +762,8 @@ finally:
     MG.SWEEP7_S = keep_s
 ok(f"step 7 with no time left for the blobs: links converted, pins and cache gone, the sweep stops and says so ({out})",
    converted(R7) == {r: True for r in CONV} and os.path.exists(blob7(R7, "c"))
-   and not os.path.lexists(os.path.join(R7, proto.ROOT["state"], MG.OLD_PINS)) and f"stopped after 0 s, the rest goes with {R7}/blobs" in out)
+   and not os.path.lexists(os.path.join(R7, proto.ROOT["state"], MG.OLD_PINS)) and f"stopped after 0 s, the rest goes with {R7}/blobs" in out
+   and "stay:" not in out)
 out = root7(R7)
 ok(f"... run again: the sweep finishes ({out})", not os.path.exists(blob7(R7, "c")) and left7(R7) and "1 blob files" in out)
 
@@ -844,7 +845,7 @@ def hub7(dry=False):
 h0 = hub_rows()
 out = hub7(dry=True)
 ok(f"hub step 7 dry: nothing changes; counts the link sets, records and views ({out})",
-   hub_rows() == h0 and "2 input link sets would be rewritten to their sorted paths, 3 key records would be given files for linkset" in out
+   hub_rows() == h0 and "2 input link sets would be rewritten to their sorted paths, 3 key records would have linkset renamed to files" in out
    and "view registry would be removed: 3 views no key record uses would be moved to cold (time kept), 6 still used by a key record dropped" in out)
 out = hub7()
 h1 = hub_rows()
