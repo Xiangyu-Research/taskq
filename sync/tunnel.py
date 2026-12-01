@@ -12,7 +12,6 @@ machine run one at a time; different machines share one file server process.
   tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
   tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 """
-import fcntl
 import fnmatch
 import hashlib
 import hmac
@@ -72,6 +71,13 @@ MODE_BITS = 0o777  # modes a received file may get: never setuid, setgid or stic
 
 def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
+
+
+def core():
+    """queue/common.py, imported on first use: the other side runs this file alone."""
+    sys.path.insert(0, os.path.join(CORE, "queue"))
+    import common
+    return common
 
 
 def machines():
@@ -475,9 +481,7 @@ def serve_main(bind, d):
 
 def srv_dir():
     d = os.path.join(os.path.dirname(os.path.expanduser(LOCK)), "tunnel_srv") if LOCK is not None else account_state("tunnel_srv")
-    sys.path.insert(0, os.path.join(CORE, "queue"))
-    import common
-    if not common.private_dir(d):
+    if not core().private_dir(d):
         raise RuntimeError(f"{d} is not a private dir of this account; not using the file server")
     return d
 
@@ -632,15 +636,7 @@ def lock_path(name=None):
 
 def take_lock(name):
     """Transfers for one machine run one at a time; different machines run at once. → the held lock (released when the process exits)."""
-    path = lock_path(name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    f = open(path, "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log(f"another tunnel transfer to {name} is running, waiting for it")
-        fcntl.flock(f, fcntl.LOCK_EX)
-    return f
+    return core().flock(lock_path(name), waiting=lambda: log(f"another tunnel transfer to {name} is running, waiting for it"))
 
 
 def status_cmd(wd):

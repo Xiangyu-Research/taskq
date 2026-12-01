@@ -431,17 +431,12 @@ def slowest(steps, n=3):
 
 
 def pass_lock():
-    """Take the pass lock (flock on <health dir>/pass.lock, held until this process exits; self migrate takes it too) -> the
-    open file; None when another pass holds it (say so)."""
-    import fcntl
-    os.makedirs(HDIR, exist_ok=True)
-    f = open(os.path.join(HDIR, proto.PASS + ".lock"), "a+")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.seek(0)
-        pid, t0 = (f.read().split() + ["?", ""])[:2]
-        f.close()
+    """Take the pass lock (common.pass_lock_path, held until this process exits; self migrate takes it too) -> the open file;
+    None when another pass holds it (say so)."""
+    f = C.flock(C.pass_lock_path(), wait=False)
+    if f is None:
+        with open(C.pass_lock_path()) as g:
+            pid, t0 = (g.read().split() + ["?", ""])[:2]
         age = int(time.time()) - int(t0) if t0.isdigit() else 0
         print(f"another pass (pid {pid}) has been running for {age // 60} min; not starting one", file=sys.stderr)
         return None

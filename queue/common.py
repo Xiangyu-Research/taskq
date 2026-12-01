@@ -88,6 +88,31 @@ def atomic_copy(src, dst, link=False):
     return bool(linked)
 
 
+def flock(path, wait=True, waiting=None):
+    """Open path (made, with its dir, when missing) and take an exclusive flock on it -> the open file; the lock goes when it is
+    closed or the process ends. Held by another: wait=False -> None at once; else waiting() when given, then wait for it."""
+    import fcntl
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not wait:
+            f.close()
+            return None
+        if waiting:
+            waiting()
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def pass_lock_path():
+    """The scheduling pass lock (proto.PASS): passes and taskq self migrate hold it (flock), one at a time."""
+    return os.path.join(_cfg().state("health"), _proto().PASS + ".lock")
+
+
 def write_json(path, obj, indent=1):
     atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=indent))
 

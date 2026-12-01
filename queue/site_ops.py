@@ -8,7 +8,6 @@ only what they need, and progress goes to stderr.
                                 drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive, push
 """
 import base64
-import fcntl
 import fnmatch
 import glob
 import json
@@ -65,11 +64,7 @@ def done_missing(D, out, done):
 
 
 def lock(R):
-    p = os.path.join(R, proto.ROOT["data_lock"])
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    f = open(p, "w")
-    fcntl.flock(f, fcntl.LOCK_EX)
-    return f
+    return C.flock(os.path.join(R, proto.ROOT["data_lock"]))
 
 
 # ---------------- inputs ----------------
