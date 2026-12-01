@@ -100,18 +100,17 @@ def holders(views, usable):
 class Site:
     """One executor's remaining room for this pass (relay.py builds it from that side's state).
     room {kind: free slots} (nice < 0 does not take one); ready: inputs already there (relative to the data dir);
-    envs: built envs; root, blob: (disk id, GB free) for the root (outputs) and blobs (inputs), the same id when on
-    one disk, and executors on one disk share the budget; root's free space already has each task's out_gb deducted
+    envs: built envs; root: (disk id, GB free) of the root, which holds inputs and outputs (executors on one disk share
+    the budget); its free space already has each task's out_gb deducted
     and the outputs it has written added back; keep: GB that must stay free after inputs and outputs (the second
     item of machines.py budget); block(key, spec) -> why this executor will not take it this pass; idle {kind: [dict(key, nice, out=its out_gb)]}:
     prepared but unclaimed tasks with no progress, the one most worth yielding first; when full, yield one per kind
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help)."""
 
-    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), blob=None, keep=0, block=None, idle=None,
-                 busy=False):
+    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
-        self.root, self.blob, self.keep, self.busy = root, blob or root, keep, busy
+        self.root, self.keep, self.busy = root, keep, busy
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.take, self.swaps = [], []  # tasks taken this pass; [(yielded, swapped in)]
 
@@ -134,18 +133,14 @@ class Site:
             return Why("input", f"input not on the store: {next(p for p in send if sizes.get(p) is None)}")
         gb, out = sum(sizes[p] for p in send), out_gb(sp)
         back = swap["out"] if swap else 0.0
-        same = self.blob[0] == self.root[0]
-        left = self.root[1] - planned.get(self.root[0], 0.0) + back - out - (gb if same else 0.0)
-        bleft = left if same else self.blob[1] - planned.get(self.blob[0], 0.0) - gb
-        if min(left, bleft) < self.keep:
-            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {min(left, bleft) + self.keep:.0f} GB left, "
+        left = self.root[1] - planned.get(self.root[0], 0.0) + back - out - gb
+        if left < self.keep:
+            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left + self.keep:.0f} GB left, "
                                   f"need to keep {self.keep:.0f} GB)")
         why = self.block(t["key"], sp) if self.block else None
         if why:
             return Why("block", why)
-        planned[self.root[0]] = planned.get(self.root[0], 0.0) - back + out + (gb if same else 0.0)
-        if not same:
-            planned[self.blob[0]] = planned.get(self.blob[0], 0.0) + gb
+        planned[self.root[0]] = planned.get(self.root[0], 0.0) - back + out + gb
         if swap:
             self.idle[k] = []  # one swap per kind per pass
             self.swaps.append((swap, t))

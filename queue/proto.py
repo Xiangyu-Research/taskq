@@ -18,14 +18,12 @@ ROOT = dict(
     code="code",                 # bundle code/<bundle> (relay_bundle.py, the name is a content hash)
     current="code/current",      # bundle in use (symlink; resolved when a queued job starts)
     queue="queue",               # the executor's task queue (TASKQ_DIR)
-    blobs="blobs",               # data files, stored by sha256
-    data="data",                 # views of each task (TASKQ_DATA)
+    data="data",                 # task inputs and outputs at the store data dir's relative paths (TASKQ_DATA)
+    pkgs="pkgs",                 # env packages <first 2 of sha256>/<sha256>, the hub wheelhouse's layout (sites/envs.py)
     state="state",               # relay bookkeeping
     jobs="state/jobs",           # a resident executor's workers, run as jobs (queue/jobs.py, sites/resident.py)
-    pins="state/pins",           # blobs pinned by tasks being transferred or whose view is not ready (relay.py stage writes, relay_store.py gc keeps)
     envs_ok="state/envs",        # marker that an env is built <env>.ok (sites/envs.py)
-    hashes="state/hashes.db",    # sha256 cache of data files on the store (by path, size, mtime; site_ops.hashes)
-    view_lock="state/view.lock",  # lock for creating and removing views
+    data_lock="state/data.lock",  # lock for placing and removing inputs (site_ops.lock)
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
     tmp="tmp",                   # temp files for half-transferred files
     envs="envs",                 # envs installed on the executor (conda, venv)
@@ -41,7 +39,7 @@ JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc")  
 JOB_NEXT = ".next"  # a jobs dir's id counter
 JOB_LOCK = ".lock"  # a jobs dir's lock (ids, one running job per name)
 JOB_STATES = ("running", "done", "failed", "stopped", "lost")  # queue/jobs.py get
-MKDIRS = ("code", "queue", "blobs", "tmp", "state", "data/logs/tasks", "data/logs/workers")  # created when relay.py first makes the root
+MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers")  # created when relay.py first makes the root
 
 # ---------------- on-disk format version (taskq self migrate, queue/migrate.py) ----------------
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
@@ -56,15 +54,6 @@ SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of 
 SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
-def blob(h):
-    """sha256 -> relative path under the root (one blob layout: executor blobs and node-local caches alike)."""
-    return f"blobs/{h[:2]}/{h}"
-
-
-BLOB_STAT = ".st"       # blobs/<h2>/<h>.st: "size mtime(ns)" of a blob when ingested or received and sha256-checked; mismatch (hardlink source changed in place) -> drop and ingest again
-BLOB_STAMP = "{size} {mtime_ns}"  # what a .st record holds (site_ops.stamp; the tunnel's receiving side fills it after checking a pushed blob's sha256)
-PIN_TTL = 12 * 3600     # a pinned blob (state/pins/<key>.json) no longer counts as pinned after this long without an update
-TMP_KEEP = 24 * 3600    # temp files with a dot in blobs (half-transferred) are kept this long
 TMP = ".tmp"            # suffix of half-written files (common.tmp_of: <name>.<pid>.tmp), renamed when done
 OUT_GB = 10             # GB reserved for a task's outputs (archive, results) when choosing an executor and the spec has no out_gb (refill.choose)
 
@@ -90,7 +79,6 @@ CLAIM_FIELDS = ("worker", "host", "since", "beat", "token", "log")  # log: job n
 STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
 
 # ---------------- marker files ----------------
-INCOMPLETE = ".incomplete"     # a dir half created (relay making a view); any level means missing
 MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
 RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
 STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
@@ -189,13 +177,7 @@ def fail_class(tail):
 # hub side
 SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported
 FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported
-NOSLOT_ALERT = 3 * 3600      # a claim this old that still cannot be staged (no CPU job slot) is reported
-VIEW_KEEP = 6 * 3600         # input views built this recently are kept (a task just staged, not added yet, or just released)
-ORPHAN_KEEP = 24 * 3600      # an orphan blob on the store is removed once its last change (ctime: its other link went away) is this old
-ORPHAN_GC_TIMEOUT = 1500     # the orphan sweep (a hub IO job the daily upkeep queues) walks the store's whole data and blob dirs (cold metadata: 10+ minutes)
-MISSING_TIMEOUT = (600, 0.05)  # site_ops missing before staging: seconds, plus this many per file (one stat each, slow on cold metadata)
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
-JOB_WAIT = 600               # srun -I: most a command run in a CPU job (machines.py transfer_job) waits to be scheduled
 HOME_DIR = "~/.local/share/taskq"  # where install.sh clones taskq unless TASKQ_HOME says otherwise; bin/taskq forwards to the hub's container only from there
 LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents there (sync/web.py)
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
@@ -210,7 +192,6 @@ HUB_STEP = 60                # hub run's own step (taskq site setup when needed,
 HUB_LATE = 3 * HUB_STEP      # taskq hub run --check (the container's health check) fails when the last step is older than this
 JOB_KEEP = 24 * 3600         # an ended job is pruned this long after it ended, unless it is the newest of its name and failed
 EVENTS_BACK = 24 * 3600      # taskq events without --since, -n or --key reaches back this far
-STAGE_RETRY = 10 * 60        # a stage that found no slot (exit stage_later) is tried again after this long
 DEBOUNCE = 3                 # hub run starts a pass this long after the first wake it has not handled (a burst of commands makes one pass)
 PASS_GAP = 20                # hub run starts a pass at least this long after the last one ended
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
@@ -218,7 +199,7 @@ PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last on
 PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
 GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
-HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs
+HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
                              # back later it is a new problem (pushed again)
@@ -226,7 +207,7 @@ PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "STAGE_RETRY", "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
@@ -335,8 +316,6 @@ EXIT = dict(
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
     # spec.py done
     done_yes=0, done_no=1, done_bad=2, done_unreadable=5,
-    # relay.py stage
-    stage_later=75,
     # taskq internal pass: another pass holds the pass lock (taskq hub run tries again shortly)
     pass_busy=76,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
@@ -468,8 +447,7 @@ ALERTS = dict(
     relaystage=("key",), relayfetch=("key",), relay=("machine",), feed=("sub", "machine"),
     relayadd=("machine", "op", "key"),
     relaytask=("key",),
-    health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail;
-    # sweep: the store's orphan sweep, a hub job, failed or was stopped)
+    health=("sub", "machine"),  # scheduling itself (slow: the last pass took longer than PASS_SLOW; git: the hub's origin checks fail)
     revive=("sub",),  # restarting agents that stopped calling (AUTO["revive"]) failed
     db=("machine",),  # the hub database cannot be written
     agent=("machine",),  # a machine's resident agent has not called the hub, two agents of one machine take turns calling it, or the file
@@ -769,7 +747,7 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unsk
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
 DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
-STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one blob transfer (missing → ingest → push → view) at a time
+STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (have → push → place) at a time
 PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
 HUB_RUN = "hub-run"  # in the state dir: hub-run.json (taskq hub run's heartbeat and loop state), hub-run.lock (one per account)
 WAKE = "wake"  # in the state dir: one empty file per reason to run a pass (hubstate.poke), consumed by taskq hub run
@@ -869,7 +847,7 @@ HUB_COMMANDS = {
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause", "hold", "pad off",
                              "notice clear", "add", "note", "notify", "notice set", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
-                             "internal stage", "internal fetch", "internal archive", "internal pass", "internal sweep")},
+                             "internal stage", "internal fetch", "internal archive", "internal pass")},
 }
 HUB_RAISES = {"intents": ("--drop",)}  # options that make a read command change something
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
@@ -893,7 +871,7 @@ def hub_command(words, rest):
 def sh_vars():
     out = {"TQ_SAFE": SAFE, "TQ_STAGE_DIR_PREFIX": STAGE_DIR_PREFIX, "TQ_TASK_LOGS": TASK_LOGS,
            "TQ_WORKER_LOGS": WORKER_LOGS, "TQ_STALL_LINE": STALL_LINE, "TQ_DONE_LINE": DONE_LINE, "TQ_JSON_MARK": JSON_MARK,
-           "TQ_INCOMPLETE": INCOMPLETE, "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
+           "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
            "TQ_GPU_LOG_FILE": GPU_LOG_FILE, "TQ_GPU_LOG_PID": GPU_LOG_PID, "TQ_PROGRESS_FILE": PROGRESS_FILE,
            "TQ_LOG_HEAD_FMT": LOG_HEAD_FMT, "TQ_LOG_ENDED_FMT": LOG_ENDED_FMT, "TQ_LOG_NOT_STARTED_FMT": LOG_NOT_STARTED_FMT,
            "TQ_LOG_GPU_BUSY_FMT": LOG_GPU_BUSY_FMT, "TQ_LOG_UNREADABLE": LOG_UNREADABLE}

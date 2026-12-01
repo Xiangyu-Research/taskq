@@ -182,9 +182,9 @@ ok("space: the first fits (50-20-10>=15), the second on the same disk fits nowhe
 got, _ = pick([ctq("g/3", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=5)],
               sizes={"in/c": 20.0})
 ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
-got, res = pick([ctq("g/4", inputs=["in/c"], out_gb=1)],
-                [site("site-res", dict(gpu=1), root=(("a", 1), 100.0), blob=(("a", 2), 10.0), keep=5)], sizes={"in/c": 20.0})
-ok("space: when blobs are on another disk, inputs are charged to blobs", got == {} and "no room" in res["why"]["g/4"])
+got, res = pick([ctq("g/4", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 25.0), keep=5)],
+                sizes={"in/c": 20.0})
+ok("space: inputs and outputs are both charged to the root (25-20-1 < 5)", got == {} and "no room" in res["why"]["g/4"])
 got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)],
                 sizes={"in/c": 20.0})
 ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",

@@ -182,11 +182,10 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 | `taskq spec collect` | training state on this machine (for cross-version reads): one @@JSON line |
 | `taskq spec export` | what sending a task needs: files to transfer, views, dirs to fetch (JSON) |
 | `taskq spec import` | check fetched results (done markers, verify), place them in --dst (JSON) |
-| `taskq internal stage` | transfer data and add to the executor queue (exit 75 when no slot) |
+| `taskq internal stage` | transfer data and add to the executor queue |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
 | `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--progress`: observe only, `--housekeep`: daily upkeep) |
-| `taskq internal sweep` | the store's orphan sweep (queued by the daily upkeep) |
 
 <!-- /commands -->
 
@@ -309,7 +308,6 @@ Exit codes (`proto.EXIT`):
 | `taskq worker missing` | 1 not claimed by us |
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
 | `taskq spec done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
-| `taskq internal stage` | 75 no slot now, staged again `STAGE_RETRY` later (not reported) |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |
 | `taskq hub poke --wait` | 0 the pass ran and succeeded; 1 it failed, `taskq hub run` is not up or stopped, or no pass ran in time |
 | external commands the scheduler runs | 124 timeout or failed to start |

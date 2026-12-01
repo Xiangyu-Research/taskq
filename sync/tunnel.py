@@ -874,7 +874,7 @@ def push(name, src, dst, rels, sums=None, stat=None):
 
 def pull(name, src, dst, items):
     """src/<rel> on machine name → dst/<rel> here. items: [(rel, bytes)]. Retry files that did not arrive a few times (ROUNDS); return the ones still missing."""
-    files = {r: (int(n),) for r, n in items}
+    files = {i[0]: (int(i[1]),) for i in items}
     total = sum(v[0] for v in files.values())
     os.makedirs(dst, exist_ok=True)
     if local(name):

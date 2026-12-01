@@ -15,7 +15,7 @@ executors; finally execute the plan and top up worker jobs. See queue/README.md 
     taskq internal archive <key>                   back up this task's store results to the backup machine and verify
     taskq site bundle <name> [--commit C]          build a bundle, push it and switch current
     taskq site status <name>                       remote queue (the format of taskq status --queue), disk, code and jobs
-    taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, archive, sweep, env build) or an executor's workers
+    taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, archive, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
 """
@@ -58,7 +58,6 @@ import events  # noqa: E402
 import envs as EV  # noqa: E402
 import jobs  # noqa: E402
 
-NOSLOT_RC = proto.EXIT["stage_later"]  # relay.py stage could not get a CPU job this time (or the checkpoint source is still claimed): retry next pass without alerting
 
 
 # ---------------- remote state ----------------
@@ -232,14 +231,9 @@ def running(j):
     return j is not None and j["state"] == "running"
 
 
-def noslot(j):
-    """Ended without a slot (exit stage_later): tried again after STAGE_RETRY without counting as a failure."""
-    return j is not None and j["state"] == "failed" and j["rc"] == NOSLOT_RC
-
-
 def failed(j):
-    """Ended without success: failed (not for lack of a slot) or stopped by hand (reported, not run again automatically)."""
-    return j is not None and (j["state"] == "stopped" or j["state"] == "failed" and j["rc"] != NOSLOT_RC)
+    """Ended without success: failed or stopped by hand (reported, not run again automatically)."""
+    return j is not None and j["state"] in ("failed", "stopped")
 
 
 def again(s, step, key, since=0, code=0, now=None):
@@ -252,11 +246,6 @@ def again(s, step, key, since=0, code=0, now=None):
         return False
     due = js[-1]["ended"] + proto.XFER_WAITS[max(n, 1) - 1]
     return True if (now or time.time()) >= due else None
-
-
-def stage_retry(sg, now):
-    """A stage that found no slot is tried again STAGE_RETRY after it ended: whether that time has come."""
-    return now >= sg["ended"] + proto.STAGE_RETRY
 
 
 def job_failed(j, doing, key, kept, machine, step):
@@ -373,13 +362,8 @@ def plan(s, name, rs, st, now=None):
                 if rf and rf.get("bundle") == rs.get("bundle"):
                     acts[-1:] = ([dict(op="drop", key=key, rkey=key, gone=True)] if key in keys else []) + [dict(
                         op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
-                elif sg is None or sg["state"] == "done" or noslot(sg) or retry:
-                    if not noslot(sg) or stage_retry(sg, now):
-                        acts.append(dict(op="stage", key=key, nice=t["nice"]))
-                    if noslot(sg) and now - since > proto.NOSLOT_ALERT:
-                        stuck[alert_id("site", name, "stage")] = alert(
-                            f"{key} for {L} has not been staged for {(now - since) / 3600:.0f} h (no CPU job slot, or the checkpoint source is still claimed)"
-                            f" ({M.hub()} job {sg['id']}, tried again every so often)", key=key, hours=round((now - since) / 3600, 1), job=sg["id"])
+                elif sg is None or sg["state"] == "done" or retry:
+                    acts.append(dict(op="stage", key=key, nice=t["nice"]))
                 elif failed(sg) and retry is False:
                     stuck[alert_id("relaystage", key)] = job_failed(sg, f"staging {key} to {L}", key, "claim kept", name, "stage")
                 continue
@@ -392,12 +376,11 @@ def plan(s, name, rs, st, now=None):
                     late(key, ft)
             elif ast == "stopped":
                 acts.append(dict(op="rresume", key=key, rkey=a["key"]))
-            elif ast == "input":  # remote side found missing inputs before starting (taskq.py missing): restage only the missing ones, rebuild views, then clear the marker
+            elif ast == "input":  # remote side found missing inputs before starting (taskq.py missing): send what is not there, then clear the marker
                 sg = io_job(s, "relay_stage", key, a.get("input_since") or since)
                 retry = again(s, "relay_stage", key, a.get("input_since") or since, code, now)
-                if sg is None or sg["state"] == "done" or noslot(sg) or retry:
-                    if not noslot(sg) or stage_retry(sg, now):
-                        acts.append(dict(op="restage", key=key))
+                if sg is None or sg["state"] == "done" or retry:
+                    acts.append(dict(op="restage", key=key))
                 elif failed(sg) and retry is False:
                     stuck[alert_id("relaystage", key)] = job_failed(sg, f"restaging missing inputs for {key} to {L}", key, "claim kept", name, "restage")
             elif ast == "failed" and asked:
@@ -511,9 +494,7 @@ def site_for(name, rs, st, mtq):
             mine.append(t)
     on = set(rt) | {t["key"] for t in mine if remote(t) is None}
     root_gb = (rs.get("free", 0) + (rs.get("out_used") or 0)) / 1e9 - sum(refill.out_gb(spec.get(k) or {}) for k in on)
-    dev, bdev = rs.get("dev"), rs.get("blob_dev", rs.get("dev"))
-    rootk = (c["ssh"], dev)  # machines on the same disk share one deduction
-    blobk = rootk if bdev == dev else (c["ssh"], bdev)
+    rootk = (c["ssh"], rs.get("dev"))  # machines on the same disk share one deduction
     idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=refill.out_gb(spec[t["key"]]))
                    for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
                for k in kinds}
@@ -525,8 +506,7 @@ def site_for(name, rs, st, mtq):
             return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
         return None
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
-                       M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), (blobk, rs.get("blob_free", rs.get("free", 0)) / 1e9),
-                       c["budget"][1], block=block, idle=idle_by, busy=bool(on))
+                       M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on))
     return site, None
 
 
@@ -860,20 +840,6 @@ def observe(s):
     return read
 
 
-def sweep():
-    """The store's orphan sweep (taskq internal sweep, a hub IO job the daily upkeep queues): it walks the store's whole data and
-    blob dirs (minutes on cold metadata) → exit code."""
-    name = M.store()
-    rs = remote_status(name)
-    if rs is None:
-        print(f"relay.py sweep: cannot read {name}'s status", file=sys.stderr)
-        return 1
-    msgs, _ = cleanup(name, rs, orphans=True)
-    log(msgs, name)
-    print("\n".join(msgs) or "nothing to remove")
-    return 0
-
-
 def prepare(s, name, dry):
     """Read remote state (deploy first when unreadable or the bundle differs, then read again), clean up and plan this
     machine's actions → dict(rs, st, acts, stuck, notes)."""
@@ -916,24 +882,26 @@ def prepare(s, name, dry):
     return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes)
 
 
-def cleanup(name, rs, orphans=False):
-    """Remove data views and blobs nothing needs on name (relay_store.gc; orphans: also the store's orphan sweep) → (notes,
-    whether anything was removed)."""
+def cleanup(name, rs):
+    """When name has a budget and less free space than its soft limit: remove its cold input paths, oldest first, until the
+    soft limit is free again (relay_store.gc, under target_lock; skipped while a staging holds it). Paths a record uses never
+    go. Removed paths leave cold → (notes, whether anything was removed)."""
     L = RM.conf(name)["label"]
     try:
-        st = ST.load_state()
-        reg = (st.get("views") or {}).get(name) or {}
-        keep = {v for k in ST.keys_of(st, name).values() for v in ST.paths_of(k)}
-        keep |= {v for v, t in reg.items() if time.time() - t < proto.VIEW_KEEP}
-        g = ST.gc(name, keep, RM.op, views=reg, orphans=orphans)
-        if g and g["removed_views"]:
-            ST.update_state(lambda x: [((x.get("views") or {}).get(name) or {}).pop(v, None) for v in g["removed_views"]])
-        if g and (g["removed_views"] or g["removed_blobs"]):
-            return [f"{L} cleanup: removed {len(g['removed_views'])} data views and {g['removed_blobs']} blobs,"
-                    f" freed {g['freed'] / 1e9:.0f} GB, {g['free'] / 1e9:.0f} GB left"], True
+        with RT.target_lock(name, wait=False) as held:
+            if not held:
+                return [], False
+            st = ST.load_state()
+            used = set().union(*[ST.paths_of(k) for k in ST.keys_of(st, name).values()])
+            anc = ST.ancestors(used)
+            cold = [p for p, _ in sorted(ST.cold_of(st, name).items(), key=lambda x: x[1]) if not ST.overlaps(p, used, anc)]
+            g = ST.gc(name, cold, RM.op, rs.get("free"))
+            if not g or not g["removed"]:
+                return [], False
+            ST.update_state(lambda x: [((x.get("cold") or {}).get(name) or {}).pop(p, None) for p in g["removed"]])
     except Exception as e:  # noqa: BLE001
         return [f"{L} cleanup failed: {e}"], False
-    return [], False
+    return [f"{L} cleanup: removed {len(g['removed'])} unused input paths, freed {g['freed'] / 1e9:.0f} GB, {g['free'] / 1e9:.0f} GB free"], True
 
 
 def push_switches(name, rs, dry, now=False, run=None):
@@ -1021,11 +989,10 @@ def main(argv):
     p.add_argument("name")
     p = sub.add_parser("resend", help="replace staged tasks' specs in the remote queue with the hub's current ones")
     p.add_argument("name")
-    sub.add_parser("sweep", help="the store's orphan sweep: remove blobs and data no task uses")
     a = ap.parse_args(argv)
     if getattr(a, "name", None):
         a.name = machine_name.key(a.name)
-    why = C.format_problem() if a.cmd in ("stage", "fetch", "archive", "sweep") else None
+    why = C.format_problem() if a.cmd in ("stage", "fetch", "archive") else None
     if why:  # hub IO jobs: not on state in another format (taskq self migrate first)
         print(f"{ap.prog} {a.cmd}: not run: {why}", file=sys.stderr)
         return 1
@@ -1040,8 +1007,6 @@ def main(argv):
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
     if a.cmd == "status":
         return status_cmd(ap.prog, a.name)
-    if a.cmd == "sweep":
-        return sweep()
     if not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return 2 if a.cmd == "stage" else proto.EXIT["gone"]
@@ -1051,8 +1016,8 @@ def main(argv):
         try:
             if a.cmd == "fetch":
                 RT.fetch(a.name, a.key)
-            elif RT.stage(a.name, a.key, a.nice, add=not a.no_add) is None:
-                return NOSLOT_RC
+            else:
+                RT.stage(a.name, a.key, a.nice, add=not a.no_add)
         except (RelayError, S.SpecError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             if a.cmd == "stage":
                 print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -1108,7 +1073,7 @@ def job_lines(js, now):
 
 
 def jobs_main(prog, argv):
-    """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, archive, sweep, env build) or a resident executor's worker
+    """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, archive, env build) or a resident executor's worker
     jobs, oldest first: running, failed and lost ones and those ended in the last hour (--all: every job kept).
     taskq jobs log <id> [<machine>] [-n N]: the end of that job's output."""
     ap = argparse.ArgumentParser(prog=prog, description=jobs_main.__doc__)

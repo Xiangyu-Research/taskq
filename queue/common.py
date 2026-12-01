@@ -156,7 +156,7 @@ def under(p, d):
 
 def du(paths, skip_top=(), follow=False):
     """Disk used (bytes) by paths (files or dirs): hardlinks count once -> (total, the part outside skip_top).
-    skip_top: top-level names under the first path (the root's blobs, code) are not counted in the second number.
+    skip_top: top-level names under the first path (such as the root's code) are not counted in the second number.
     follow: symlinks count as their target's content (how much to transfer: the content is transferred); otherwise not."""
     used, rest, seen = 0, 0, set()
     for top in paths:

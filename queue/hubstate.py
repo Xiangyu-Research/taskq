@@ -2,7 +2,7 @@
 
     sites      what relay last read from each executor (relay.write_status, one row per executor); taskq status, taskq
                status --all --json, bundle pruning and refill read it
-    relay      relay's placement records per executor and task, input link sets and the rest of relay's bookkeeping
+    relay      relay's placement records per executor and task, input file lists and the rest of relay's bookkeeping
                (relay_store.update_state; relay and relay_transfer change it through there)
 
 and poke, the hub loop's one input outside the database (a wake file for taskq hub run).
@@ -20,7 +20,7 @@ sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 
 TABLES = ("site", "placed", "linkset", "relay")  # db.SCHEMA 4
-_TX = threading.local()  # the connection of the update_relay running in this thread (put_links writes through it)
+_TX = threading.local()  # the connection of the update_relay running in this thread (put_files writes through it)
 
 
 # ---------------- the hub loop ----------------
@@ -116,7 +116,7 @@ def _rows(st):
 
 
 def relay():
-    """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, views, refused, bundle_since,
+    """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, cold, refused, bundle_since,
     bundle_for."""
     db = _read()
     if db is None:
@@ -128,8 +128,8 @@ def relay():
 
 
 def update_relay(fn):
-    """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written, and link
-    sets no record names are removed -> what fn returned."""
+    """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written, and file
+    lists no record names are removed -> what fn returned."""
     db = _write()
     try:
         with D.tx(db):
@@ -154,7 +154,7 @@ def update_relay(fn):
                 else:
                     db.execute("INSERT INTO placed(site, key, body) VALUES(?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET body=excluded.body",
                                (a, b, v))
-            used = {r.get("linkset") for recs in (st.get("keys") or {}).values() for r in recs.values()}
+            used = {r.get("files") for recs in (st.get("keys") or {}).values() for r in recs.values()}
             for (i,) in db.execute("SELECT id FROM linkset").fetchall():
                 if i not in used:
                     db.execute("DELETE FROM linkset WHERE id=?", (i,))
@@ -163,28 +163,28 @@ def update_relay(fn):
         db.close()
 
 
-def put_links(i, links):
-    """Store link set i (inside update_relay's fn, through its transaction; elsewhere in one of its own)."""
+def put_files(i, rels):
+    """Store input file list i (inside update_relay's fn, through its transaction; elsewhere in one of its own)."""
     db = getattr(_TX, "db", None)
     if db is not None:
-        db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(links)))
+        db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(rels)))
         return
     db = _write()
     try:
         with D.tx(db):
-            db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(links)))
+            db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(rels)))
     finally:
         db.close()
 
 
-def links(i):
-    """Link set i -> {relative path: sha256}; unknown -> {}."""
+def files(i):
+    """Input file list i -> [relative path]; unknown -> []."""
     db = getattr(_TX, "db", None) or _read()
     if db is None:
-        return {}
+        return []
     try:
         r = db.execute("SELECT links FROM linkset WHERE id=?", (i,)).fetchone()
-        return json.loads(r[0]) if r else {}
+        return json.loads(r[0]) if r else []
     finally:
         if db is not getattr(_TX, "db", None):
             db.close()

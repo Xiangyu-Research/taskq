@@ -17,7 +17,7 @@ import experiments as E  # noqa: E402
 
 # Display names of core steps; experiment-table steps use their label, else their name
 STEPS = {"train": "training", "archive": "archive", "relay_fetch": "fetch results", "relay_stage": "stage data", "relay_archive": "archive",
-         "relay_sweep": "orphan sweep", proto.ENV_BUILD: "build env"}
+         proto.ENV_BUILD: "build env"}
 QUIET = ["train", "archive"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
 PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
 cfg.extend(globals(), "labels")

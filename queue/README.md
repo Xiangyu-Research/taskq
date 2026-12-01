@@ -19,7 +19,7 @@ each part runs, where files live, and how to add things.
         ┌──────────────────────┼─────────────────────────┐
    store (role store)      executor (resident)           executor (Slurm)
    data dir = home of results  root R: code/ queue/      root R: same
-   site_ops: probe, export,    blobs/ data/ state/       sites/slurm.py submits worker jobs
+   site_ops: probe, export,    data/ pkgs/ state/        sites/slurm.py submits worker jobs
    pull, collect, archive      worker (consume.py)       a worker (consume.py) runs in the job
         │                      resident, run as a job          │
         └── data moves directly between the store and executors (sync/tunnel.py, or a local copy on the same machine), never through the hub's disk ──┘
@@ -195,13 +195,12 @@ Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `
 
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
   `TASKQ_PASS`), run on the hub, writes one when it ends (`hubstate.poke`); so does `taskq hub poke`.
-- **hub jobs**: a hub job started by a pass (a transfer, fetch, archive or the store's orphan sweep: `refill.add`) writes one when it
+- **hub jobs**: a hub job started by a pass (a transfer, fetch or archive: `refill.add`) writes one when it
   ends (`jobs.py`).
 - A wake of kind `git` (a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git step due now.
 
 Everything else is found by the next pass, at most `PASS_EVERY` later: what changed on an executor (each pass reads them), a
-retry wait ending (a failed task's, a resident worker's restart, a failed transfer's), a stage that found no slot (again
-`STAGE_RETRY` after it ended), a switch or an intent's deadline ending, an executor that could not be read (reported once
+retry wait ending (a failed task's, a resident worker's restart, a failed transfer's), a switch or an intent's deadline ending, an executor that could not be read (reported once
 unreadable for `SITE_FRESH` while it holds claimed tasks), a fetched task the hub queue does not show as done yet (`FETCH_LATE`),
 the end of the quiet hours. Each pass also checks how long ago each agent called: silent for `AGENT_REVIVE`, the pass starts it
 again (`AUTO["revive"]`); silent for `AGENT_DOWN`, it is reported (`agent:<machine>`). Two agents of one machine taking turns (a
@@ -220,8 +219,7 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 - **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; when
   the origin of the hub's project clone moved, fetch, reset the clone hard to `origin/main` and start `taskq hub run` again in place.
   Checks that keep failing are reported after `GIT_ALERT` (`health:git`).
-- **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass compacts the hub database, prunes old bundles on the hub and queues the
-  store's orphan sweep (`taskq internal sweep`) as a hub IO job.
+- **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
 
 What the loop notices but only a pass can report (failing git checks) goes into `hub-run.json` (`loop.alerts`), and the next pass
@@ -244,11 +242,10 @@ table). This file and `../README.md` refer to them by name.
 | `CRASH_BACKOFF` | 1 min, 30 min | a pass that failed is tried again after the first wait, doubled each time up to the second |
 | `AGENT_REVIVE` | 5 min | an agent silent this long is restarted by the next pass |
 | `AGENT_DOWN` | 30 min | an agent silent this long is reported |
-| `STAGE_RETRY` | 10 min | a stage that found no slot (exit stage_later) is tried again after this long |
 | `PROGRESS_EVERY` | 30 min | while tasks run, a progress pass (observation only) runs this often |
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
-| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: compact the hub database, prune bundles, sweep the store's orphan blobs |
+| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: compact the hub database, prune bundles |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
@@ -336,7 +333,7 @@ is reported once (`intent:<id>`).
 ### Jobs
 
 A job is a command a machine runs detached, with its own record in a jobs dir (`queue/jobs.py`): the hub runs its transfers,
-fetches, archives, orphan sweeps and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
+fetches, archives and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
 worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
 work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
@@ -444,8 +441,9 @@ The job's argument is `R/code/current/.../worker_start.sh`; `current` is resolve
 moment; a worker switches to a new `current` only when claiming a new task.
 When inputs must be copied to node-local disk (`res.local_inputs`), the copy runs in the background after training starts
 (`queue/inputs.py`). The node-local dir must be a private dir of this account (created 0700; one made by another account, or a link,
-means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up, and a local blob
-is used only while its sha256 is known to match (its `.st` record, else checked again by the copy).
+means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up. A local copy sits at
+the input's path relative to `R/data` and is used only while it is a regular file of this account, closed to others, with the original's
+size and mtime; a fresh copy is checked by MD5 before it is renamed into place.
 
 ### Sending tasks: feed -> relay -> refill.choose
 
@@ -453,10 +451,10 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
 
 1. **Read** (`prepare`): one ssh per unpaused executor reads its queue, each task's progress, jobs, free space, envs and bundle
    (`site_ops status`, one `@@JSON` line); when its bundle differs from the hub's, push the new one first and read again. When space is
-   below the first `budget` item, clean up (see "Data").
+   below the first `budget` item, remove cold inputs (see "Data").
 2. **Per-machine actions** (`plan`): for each task assigned to this machine in the hub queue --
-   - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends missing data, builds the view, adds it
-     to that queue; exit 75 = no slot now: staged again `STAGE_RETRY` after it ended);
+   - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends the input files not there yet, then
+     the hub checks they are all there and adds the task to that queue);
    - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
    - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
      backup machine; release only after success);
@@ -478,17 +476,16 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      finished -> `fetch` first, and `drop` only once the store has the results; otherwise stopped or dropped there;
    - a failed `stage` / `fetch` / `restage` (mostly not the task's fault: tunnel down, busy disk timing out) is queued again by a pass
      after each wait in `XFER_WAITS` (from the failed run's end), and reported once those are used up, counting failures
-     within one claim since the bundle last changed (a new bundle gets fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by a pass. Blob work
-     for one executor (`missing` -> `ingest` -> `push` -> `view`) runs one transfer at a time (a lock per executor on the hub), so
-     stagings sharing files do not send the same blob twice.
+     within one claim since the bundle last changed (a new bundle gets fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by a pass. Input work
+     for one executor (`have` -> `push` -> `place`, and cleanup's `gc`) runs one at a time (a lock per executor on the hub), so
+     stagings sharing files do not send the same file twice and cleanup never removes a file a staging has just found there.
 3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
    first -> arrival order. Each task's possible executors = its step's `place` (read from the experiment table; training: any) intersected
    with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop
    machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
    to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
    worker kind, env ready, free slot (ready unclaimed below the machine's `ready`, negative nice does not count; when full it may swap out one
-   without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains; blobs on another
-   disk are counted there), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
+   without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
    not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
@@ -558,27 +555,24 @@ it to an executor already holding the task). A nice set by hand differs from the
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `missing`, `pin`, `ingest`, `view`, `list`, `drop`,
-`gc`, `env_mark`; for the store, `done`, `probe`, `rm`, `export`, `pull`, `collect`, `archive`; and `push` for sending files.
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`;
+for the store, `done`, `probe`, `rm`, `export`, `pull`, `collect`, `archive`; and `push` for sending files.
 
-### Data: blobs, views, fetching
+### Data: inputs, cleanup, fetching
 
-- **blob**: data files on an executor are stored by sha256 at `R/blobs/<first two>/<sha256>` (`proto.blob`); the adjacent `.st` records size
-  and mtime once the sha256 is checked (when ingested, or by the receiving side of `push` in the same read that checks the MD5, after the
-  file is in place), so later operations compare those instead of reading the file again; a mismatch means drop and ingest again. A blob
-  without a record counts as missing for `missing` (no hashing under its short timeout); `ingest` then checks its sha256 and records it. A pushed
-  file whose content is not its sha256 is not placed and not sent again in that run. The store's `export` lists the files and sha256 for a task (cached in
-  `R/state/hashes.db`), and `push` sends only what is missing there; existing files on the same disk are hardlinked in (`ingest`).
-- **views**: each task's inputs under `R/data` are built as symlinks to blobs following the store data dir's relative paths (`view`, never
-  overwriting real files; a half-built dir contains `.incomplete`), and commands read paths under `{data}` as usual. A task being
-  transferred or whose view is not ready pins its blobs (`R/state/pins/`).
-- **cleanup** (`gc`, `queue/relay_store.py`): when free space is below the first `budget` item, delete views the hub queue no longer wants
-  first, then blobs with no links by least recently used; pinned and half-transferred ones are left alone. On the store, whose blobs
-  are hard links of its data dir, a blob left with one link (its data-dir file was deleted or
-  replaced) holds space for nothing: the daily upkeep (every `HOUSEKEEP_EVERY`) queues `taskq internal sweep` as a hub IO job, which has
-  the store remove such blobs whose last change is at least `ORPHAN_KEEP` old (not used by a view, not pinned), whatever the free space.
-  This sweep walks the store's whole data and blob dirs, so it runs as a job of its own, never inside a pass, with its own timeout
-  (`ORPHAN_GC_TIMEOUT`).
+- **inputs**: a task's input files sit on an executor as plain files at the same path relative to `R/data` as in the store data dir,
+  and commands read paths under `{data}` as usual. Tasks on one executor share them by path. The store's `export` lists each file with
+  its size and mtime (no hashing); a file counts as there when it is a regular file with the same size and mtime (`have`, stat only).
+  Staging asks `have`, has the store `push` the rest (the receiving side checks each file's MD5 and renames it into place), then
+  `place` writes the task's small text inputs and checks every file again under the executor's lock (`R/state/data.lock`); anything
+  still missing fails the stage, which is retried, and the task is added to that queue only after that check. A stage interrupted
+  halfway sends only what is not there yet when it runs again. A task's `views` are the input dirs it reads whole, `placed` its input
+  files outside them; the hub keeps both, and the list of input files, in its record of the task.
+- **cleanup** (`gc`, `queue/relay_store.py`): dropping a task removes its outputs and cleanup paths at once (those no other task uses);
+  its input paths no other task uses go cold (relay state `cold`, with the time). When a machine with a `budget` has less free space than
+  the first item, each pass removes its cold paths oldest first until that much is free again; paths a staged task uses are never
+  removed, and cleanup waits while a staging to that machine holds its lock. Staging a task whose inputs are cold takes them out of cold
+  first and reuses whatever is still there.
 - **fetch** (`fetch` -> the store's `pull`): that side lists outputs (`list`, same rule as "done") and fetches them to `.relay_in/<key>` under
   the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
@@ -759,7 +753,8 @@ built from an old description or on an old base.
 
 `taskq env lock <name> [--variant V]` (or `--all`) resolves a description into `<name>.<variant>.lock.json`: exact versions, URLs and sha256
 of every conda and pip package, with files downloaded into the hub state dir's `wheelhouse/`. With a lock, executors build offline: the hub
-sends the locked files as blobs into that root, and the machine runs `conda create --offline` and `pip install --no-index --require-hashes`.
+pushes the locked files into that root's `pkgs/` (`<first two>/<sha256>`), and the build checks each file's sha256 before it runs
+`conda create --offline` and `pip install --no-index --require-hashes`.
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.
@@ -769,7 +764,7 @@ use them without the flag.
 The on-disk format has a version, `proto.FORMAT`. Each place records the version its state is in, one line in a stamp file: the hub state
 dir (`format`) and each executor and store root (`state/format`); no stamp is format 0. Code runs only on state in its own format: on
 another, a scheduling pass does nothing but say (and push once) that `taskq self migrate` is needed, `taskq internal
-stage/fetch/archive/sweep` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
+stage/fetch/archive` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
@@ -793,16 +788,16 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 |---|---|
 | `code/<bundle>/`, `code/current` | bundles; `current` points at the one in use |
 | `queue/` | this machine's task queue |
-| `blobs/<first two>/<sha256>` | data files (may be symlinks to another disk) |
-| `data/` | data dir: task views and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
-| `state/` | `jobs/` (a resident executor's workers), `pins/`, `envs/` (env `.ok`), `hashes.db`, `view.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
+| `data/` | data dir: task inputs (at the store data dir's relative paths) and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
+| `pkgs/<first two>/<sha256>` | env packages pushed from the hub's wheelhouse |
+| `state/` | `jobs/` (a resident executor's workers), `envs/` (env `.ok`), `data.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
 | `tmp/` | half-transferred files |
 | `envs/` | envs built on this machine |
 
 Hub state dir: `relay/` (bundles and stage locks), `health/` (the pass lock `proto.PASS`), `jobs/` (the hub's jobs), `hub-run.json` (`taskq
 hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
-what relay last read on each executor, relay's placement record per staged task and
-each distinct set of staged input links once; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
+what relay last read on each executor, relay's placement record per staged task, each
+distinct list of staged input files once, and each executor's cold input paths; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
 `snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc.
 
 Core source:
@@ -829,7 +824,7 @@ Core source:
 - `taskq worker`, `taskq spec` and `taskq internal` are for workers, programs on executors and the scheduler itself. Changes that go live
   without a cutover do not change `worker next/beat/release` arguments and exit codes, the versioned `status --json` and `spec collect --json`
   (fields add-only), or the launcher path inside a bundle (queued Slurm jobs find it at the same path under `code/current` when they start).
-- Half-written files end in `.tmp` and are renamed when done; a half-built dir contains `.incomplete`.
+- Half-written files end in `.tmp` and are renamed when done.
 
 ## Adding things
 

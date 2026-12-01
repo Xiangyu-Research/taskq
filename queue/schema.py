@@ -36,7 +36,7 @@ MACHINE_FIELDS = {
     "quick": ("str?", None, "store: metrics address of the standing temporary tunnel to its file service (a cloudflared quick tunnel started with --metrics, such as http://127.0.0.1:20999); executors with quick_tunnel get the address it reports"),
     "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each pass hands them to it); empty = neither"),
     # execution
-    "root": ("str?", None, "root (blobs, data, code, queue, state, tmp); executors and the store need it"),
+    "root": ("str?", None, "root (data, pkgs, code, queue, state, tmp); executors and the store need it"),
     "scheduler": ("sched?", None, "executor type: resident (workers that stay up, each a job under the root), slurm (submit worker jobs) or one from the executors plugin"),
     "workers": ("workers", (), "resident executor: this machine's workers, each see WORKER_FIELDS"),
     "jobs": ("jobs", {}, "slurm executor: {gpu|cpu: sbatch options dict(partition, gres, cpus, mem), plus two that are not sbatch options: slots, how many trainings one job runs at once (default 1), and qos, gpu {QOS: (time limit per job, jobs left for others)}, cpu (QOS, time limit, most jobs); a kind without qos submits no jobs}"),

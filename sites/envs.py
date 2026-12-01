@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build an env from <config dir>/specs/<name>.yml on a machine's CPU only (a Slurm CPU-partition srun, or a nice process
 that cannot see the GPUs), then run <name>.check.py in it. Locks from envlock.py make the build offline from the hub's
-wheelhouse (blobs on executors), otherwise it installs from the network. The env goes into <root>/<name>-<hash>/, with
-<name> a symlink, and <name>.ok / .failed / .building / .log in the state dir; a new hash leaves the old env alone.
+wheelhouse (pushed first into an executor's package dir, <root>/pkgs), each package checked against its sha256 in the
+lock; otherwise it installs from the network. The env goes into <root>/<name>-<hash>/, with <name> a symlink, and
+<name>.ok / .failed / .building / .log in the state dir; a new hash leaves the old env alone.
 """
 import json
 import os
@@ -177,11 +178,16 @@ def wheelhouse():
 
 def lock_files(lk, wh=None):
     """The lock's packages → {sha256: path in the wheelhouse (proto.wheel)}; missing → EnvError. wh: another wheelhouse (tests)."""
-    out = {x["sha256"]: os.path.join(wh, x["sha256"][:2], x["sha256"]) if wh else cfg.state(proto.wheel(x["sha256"])) for x in lock_items(lk)}
+    out = {x["sha256"]: os.path.join(wh, pkg_rel(x["sha256"])) if wh else cfg.state(proto.wheel(x["sha256"])) for x in lock_items(lk)}
     miss = [x["fn"] for x in lock_items(lk) if not os.path.isfile(out[x["sha256"]])]
     if miss:
         raise EnvError(f"wheelhouse ({wh or wheelhouse()}) is missing {len(miss)} packages: {', '.join(miss[:5])}")
     return out
+
+
+def pkg_rel(h):
+    """Path of a package under the wheelhouse and an executor's package dir: <first two of sha256>/<sha256>."""
+    return os.path.relpath(proto.wheel(h), proto.WHEELHOUSE)
 
 
 def lock_need(lk):
@@ -206,9 +212,9 @@ def wheel_name(x):
 
 def build_script(name, env, v=None, store=None):
     """→ the bash that builds env on that machine (it carries the check and the marker files). v: variant (default from
-    the table entry); store: where the packages are over there when there is a lock (<first two>/<sha256>: the
-    executor's blobs, the hub's wheelhouse). Also builds entries not yet "spec" in the table (by hand, before switching
-    the entry; sending is unaffected)."""
+    the table entry); store: where the packages are over there when there is a lock (pkg_rel layout: the executor's
+    package dir, the hub's wheelhouse); the build checks each package's sha256 before using it. Also builds entries not
+    yet "spec" in the table (by hand, before switching the entry; sending is unaffected)."""
     m = M.machine(name)
     v = v or variant_of(name, env)
     sp, h = load(env), vhash(env, v)
@@ -238,6 +244,8 @@ def build_script(name, env, v=None, store=None):
               "while read -r k h fn md5; do\n"
               '  s="$BL/${h:0:2}/$h"\n'
               '  if [[ ! -f $s ]]; then echo "missing package $fn ($s)"; exit 1; fi\n'
+              '  c=$(sha256sum < "$s")\n'
+              '  if [[ ${c%% *} != "$h" ]]; then echo "package $fn does not match its sha256 ($s)"; exit 1; fi\n'
               '  ln -f "$s" "$T/$k/$fn" 2>/dev/null || ln -sf "$s" "$T/$k/$fn"\n'
               '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
               "done " + heredoc("FILES_EOF", "\n".join(rows) or "#"),
@@ -336,9 +344,10 @@ def mark(name, env, h, mode, need=0, run_op=None):
 def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=print, run_op=None):
     """Build env on that machine → (exit code, the last lines of output). dry: return the command and script only. v:
     variant (default from the table entry). With a lock: check the space first (not enough → no build, write .failed,
-    exit 1), and an executor first gets the packages into its blobs (pinned until the build ends; no CPU job slot →
-    EXIT["stage_later"]). A machine not reachable now (relay_remote.unreachable) → EnvError (no fresh connection). run(machine, command,
-    timeout, input=) → (rc, out, err) runs the build there (default common.run_on)."""
+    exit 1); for an executor the hub first pushes the packages from its wheelhouse into the executor's package dir
+    (site_ops push into pkgs); any not put there → EnvError, no build. A machine not reachable now
+    (relay_remote.unreachable) → EnvError (no fresh connection). run(machine, command, timeout, input=) → (rc, out, err)
+    runs the build there (default common.run_on); run_op replaces relay_remote.op (tests)."""
     import relay_remote as RM
     m = M.machine(name)
     v = v or variant_of(name, env)
@@ -346,12 +355,12 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     relay = M.is_exec(name)
     if lk and m.get("ssh") and not relay:
         raise EnvError(f"{env} has a lock file, so it only builds on the hub and on executors; {name} is neither")
-    store = (RM.root(name) + "/" + ROOT["blobs"] if relay else wheelhouse()) if lk else None
+    store = (RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()) if lk else None
     files = lock_files(lk) if lk else {}
     script = build_script(name, env, v, store)
     cmd, where = runner(name)
     if dry:
-        pre = f"first put {len(files)} packages into {store}\n" if lk and relay else ""
+        pre = f"first put {len(files)} packages into {store} from {M.hub()}'s wheelhouse\n" if lk and relay else ""
         return 0, pre + f"run on {where}: {cmd}\n" + script
     why = RM.unreachable(name)
     if why:
@@ -372,15 +381,15 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
         return go()
     import relay_transfer as RT
     try:
-        with RT.pinned(name, f"env.{env}", files, say):
-            RT.ensure_blobs(name, {h: [None, os.path.getsize(p), p] for h, p in files.items()}, say, src=M.hub(), what=f"{name}'s env {env}")
-            return go()
-    except RM.NoSlot as e:
-        mark(name, env, h, "clear", run_op=run_op)
-        return proto.EXIT["stage_later"], f"{e}; not building this time, run taskq site env {name} {env} again later"
-    except (RT.RelayError, RuntimeError, OSError) as e:
+        bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
+                                timeout=RT.MOVE_TIMEOUT, say=say)
+        if bad:
+            fns = {pkg_rel(x["sha256"]): x["fn"] for x in lock_items(lk)}
+            raise RuntimeError(f"{len(bad)} of {len(files)} not transferred: {', '.join(sorted(fns.get(r, r) for r in bad)[:5])}")
+    except (RuntimeError, OSError) as e:
         mark(name, env, h, "clear", run_op=run_op)
         raise EnvError(f"packages were not put on {name}: {e}") from None
+    return go()
 
 
 # ---------------- states ----------------

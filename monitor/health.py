@@ -341,12 +341,6 @@ def check(s):
         if now - t < timedelta(hours=24):
             add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (proto.REBOOT_RESIDENT if M.resident(name) else ""),
                 kind="event", data=dict(time=boot))
-    sweep = [j for j in s.get("jobs", {}).get(hub) or [] if j["name"] == f"relay_sweep:{M.store()}"]
-    if sweep and sweep[-1]["state"] in ("failed", "stopped"):
-        j = sweep[-1]
-        add(alert_id("health", "sweep", M.store()), f"The store's orphan sweep failed ({L(hub)} job {j['id']}, "
-            f"{'stopped by hand' if j['state'] == 'stopped' else 'exit ' + str(j['rc'])}); its output: taskq jobs log {j['id']}."
-            " The daily upkeep runs it again", data=dict(job=j["id"], rc=j["rc"]))
     for name, v in (s.get("notices") or {}).items():
         add(alert_id("notice", name), v["text"], data=dict(name=name, push=True) if v["push"] else dict(name=name))
     for pid, text in (s.get("loop_alerts") or {}).items():
@@ -489,7 +483,7 @@ def main(argv=None):
     ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use; act on nothing, push nothing")
-    g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles, queue the store's orphan sweep")
+    g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles")
     g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
                    "push nothing, change no file")
     a = ap.parse_args(argv)
@@ -574,12 +568,9 @@ def loop_alerts():
 
 
 def housekeep(db):
-    """The daily upkeep pass: compact the hub database, prune old bundles on the hub, start the store's orphan sweep as a hub job
-    (taskq internal sweep; a pass never waits for it; a failed one is reported by check) -> messages."""
+    """The daily upkeep pass: compact the hub database, prune old bundles on the hub -> messages."""
     import events
     import relay
-    import refill
-    import shlex
     out = []
     try:
         n = NT.D.compact(db)
@@ -591,15 +582,6 @@ def housekeep(db):
         relay.prune_bundles(relay.wanted_bundle()[0])
     except Exception as e:  # noqa: BLE001
         out.append(f"failed to clean up old bundles on the hub: {e}")
-    if M.store() in M.executors():
-        cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} sweep"
-        try:
-            jid = refill.add("relay_sweep", M.store(), cmd, M.store(), "the store's orphan sweep")
-            out.append(f"started the store's orphan sweep ({M.hub()} job {jid})")
-        except JB.Busy:
-            out.append("the store's orphan sweep is still running")
-        except Exception as e:  # noqa: BLE001
-            out.append(f"could not start the store's orphan sweep: {e}")
     events.lines("health", out, db=db)
     return out
 

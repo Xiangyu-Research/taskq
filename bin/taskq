@@ -288,7 +288,7 @@ TREE = {
     "plan": Cmd("dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send",
                 lambda argv, prog: script(os.path.join("monitor", "health.py"), ["-n", *[x for x in argv if x not in ("-n", "--dry-run")]], prog),
                 own_help=True),
-    "jobs": Cmd("the hub's jobs (stage, fetch, archive, sweep, env build) or an executor's worker jobs ([<machine>] [--all]; "
+    "jobs": Cmd("the hub's jobs (stage, fetch, archive, env build) or an executor's worker jobs ([<machine>] [--all]; "
                 "log <id> [<machine>]: one job's output)", py("relay", "jobs", prog="taskq"), own_help=True),
     # executor
     "site": Group("executors", {
@@ -373,12 +373,11 @@ TREE = {
                     py("hubloop", prog="taskq hub poke"), own_help=True),
     }, hidden=True),
     "internal": Group("steps the scheduler runs itself", {
-        "stage": Cmd("transfer data, add to the executor queue (exit code 75 when no slot)", py("relay", "stage", prog="taskq internal"), own_help=True),
+        "stage": Cmd("transfer data, add to the executor queue", py("relay", "stage", prog="taskq internal"), own_help=True),
         "fetch": Cmd("fetch finished tasks (into the store)", py("relay", "fetch", prog="taskq internal"), own_help=True),
         "archive": Cmd("back up finished results from the store to the backup machine", py("relay", "archive", prog="taskq internal"), own_help=True),
         "pass": Cmd("one scheduling pass (taskq hub run starts these; --progress, --housekeep)",
                     lambda argv, prog: script(os.path.join("monitor", "health.py"), argv, prog), own_help=True),
-        "sweep": Cmd("the store's orphan sweep (started by the daily upkeep)", py("relay", "sweep", prog="taskq internal"), own_help=True),
     }, hidden=True),
 }
 

@@ -4,8 +4,8 @@ machine's root (local machines too). Root R is TASKQ_ROOT; store operations also
 only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
-                                on failure: non-zero exit, error on stderr. Operations: status, states, missing, pin, ingest,
-                                view, list, drop, gc, env_mark, done, probe, rm, export, pull, collect, facts, archive, push
+                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place, list,
+                                drop, gc, env_mark, done, probe, rm, export, pull, collect, facts, archive, push
 """
 import base64
 import fcntl
@@ -13,7 +13,6 @@ import fnmatch
 import glob
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -25,9 +24,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import common as C  # noqa: E402
-
-HASH_RE = re.compile(r"[0-9a-f]{64}")
-
 
 class Bad(Exception):
     """Bad arguments or state: report to the hub instead of treating it as unreachable."""
@@ -69,162 +65,46 @@ def done_missing(D, out, done):
 
 
 def lock(R):
-    p = os.path.join(R, proto.ROOT["view_lock"])
+    p = os.path.join(R, proto.ROOT["data_lock"])
     os.makedirs(os.path.dirname(p), exist_ok=True)
     f = open(p, "w")
     fcntl.flock(f, fcntl.LOCK_EX)
     return f
 
 
-# ---------------- blob ----------------
-def blob_path(R, h):
-    return os.path.join(R, proto.blob(h))
-
-
-def stamp(p):
-    x = os.stat(p)
-    return proto.BLOB_STAMP.format(size=x.st_size, mtime_ns=x.st_mtime_ns)
-
-
-def record(R, h):
-    """Record the blob's current size and mtime (its sha256 was just verified)."""
-    C.atomic_write(blob_path(R, h) + proto.BLOB_STAT, stamp(blob_path(R, h)))
-
-
-def blob_ok(R, h, verify=True):
-    """The blob exists and still matches h: size and mtime equal the recorded values (ingest and push record them once the
-    sha256 is checked, push while receiving); without a record compute sha256 once and record it (verify=False: report it
-    as not ok and leave it, so the hashing happens in ingest with its long timeout). On a mismatch (a hard-link source was
-    modified in place, or a bad transfer) remove the blob and its record (the source is left alone) and return False."""
-    p = blob_path(R, h)
-    if not os.path.isfile(p):
-        return False
-    try:
-        rec = open(p + proto.BLOB_STAT).read().strip()
-    except OSError:
-        rec = None
-    if rec is not None and rec == stamp(p):
-        return True
-    if rec is None and not verify:
-        return False
-    if rec is None and C.sha256(p) == h:
-        record(R, h)
-        return True
-    for x in (p, p + proto.BLOB_STAT):
-        if os.path.lexists(x):
-            os.remove(x)
-    print(f"blob {h[:12]} changed since ingest, dropping it to re-ingest", file=sys.stderr)
-    return False
-
-
-def op_missing(A):
-    """Blobs not present with a matching record. No hashing here (short timeout); unrecorded blobs are checked by ingest."""
-    R = root()
-    return [h for h in A if not blob_ok(R, h, verify=False)]
-
-
-def op_pin(A):
-    p = os.path.join(sub(root(), "pins"), A["key"] + ".json")
-    if A.get("hashes") is None:
-        if os.path.exists(p):
-            os.remove(p)
-    else:
-        C.atomic_write(p, json.dumps(A["hashes"]))
-    return 1
-
-
-def op_ingest(A):
-    """files {h: [relative path, size]}, srcs: data dirs to look in. A blob already there without a record is sha256-checked
-    and recorded (dropped on a mismatch). Otherwise same disk (st_dev), matching size and sha256 → hard link into blobs and
-    record it."""
-    R = root()
-    B = sub(R, "blobs")
-    bdev = os.stat(B if os.path.isdir(B) else R).st_dev
-    got = []
-    for h, (rel, size) in A["files"].items():
-        if blob_ok(R, h):
-            got.append(h)
+# ---------------- inputs ----------------
+def absent(D, files):
+    """files [[relative path, bytes, mtime ns]] → the relative paths not present under data dir D as a regular file (not a
+    link) with that size and mtime (stat only)."""
+    out = []
+    for rel, size, mtime in files:
+        try:
+            x = os.lstat(os.path.join(D, rel_ok(rel)))
+        except OSError:
+            out.append(rel)
             continue
-        if not rel:
-            continue
-        t = blob_path(R, h)
-        for base in A["srcs"]:
-            p = os.path.join(os.path.expanduser(base), rel)
-            try:
-                x = os.stat(p)
-            except OSError:
-                continue
-            if x.st_size != size or x.st_dev != bdev or C.sha256(p) != h:
-                continue
-            os.makedirs(os.path.dirname(t), exist_ok=True)
-            if not os.path.exists(t):
-                try:
-                    os.link(os.path.realpath(p), t)
-                except OSError:
-                    continue
-            record(R, h)
-            got.append(h)
-            break
-    return got
+        if not stat.S_ISREG(x.st_mode) or x.st_size != size or x.st_mtime_ns != mtime:
+            out.append(rel)
+    return out
 
 
-# ---------------- views ----------------
+def op_have(A):
+    """files [[relative path, bytes, mtime ns]] → the ones not there yet (absent)."""
+    return absent(sub(root(), "data"), A["files"])
 
 
-def op_view(A):
-    """views: this task's view dirs; links {relative path: h}; texts {relative path: base64}; clean: dirs whose stale links
-    should be removed (default views). When the input path already holds a real file: if it is the blob itself (same inode,
-    output of a previous step ingested on the same disk) or has the same content (a file another task wrote over there, such
-    as a training's copy of a shared input) leave it; otherwise fail without overwriting: that view keeps
-    .incomplete (not built; cleanup will not remove real files under it), while other views build as usual and lose .incomplete."""
+def op_place(A):
+    """texts {relative path: base64}, files [[relative path, bytes, mtime ns]]: under the lock write the texts (temp file and
+    rename), then check every file is there (absent) → dict(missing=[relative paths])."""
     R = root()
     D = sub(R, "data")
     L = lock(R)
-    views = [rel_ok(v, 2) for v in A["views"]]
-    for h in A["links"].values():
-        if not blob_ok(R, h):
-            raise Bad(f"missing blob {h}")
-    incs = []
-    for v in views:
-        os.makedirs(os.path.join(D, v), exist_ok=True)
-        inc = os.path.join(D, v, proto.INCOMPLETE)
-        open(inc, "w").close()
-        incs.append(inc)
-    want, clash = set(incs), []
-    for rel, h in A["links"].items():
-        p = os.path.join(D, rel_ok(rel))
-        t = blob_path(R, h)
-        want.add(p)
-        if os.path.islink(p):
-            if os.readlink(p) != t:
-                C.atomic_link(t, p)
-        elif os.path.lexists(p):
-            if not os.path.samefile(p, t) and not (os.path.isfile(p) and os.path.getsize(p) == os.path.getsize(t) and C.sha256(p) == h):
-                clash.append(rel)
-        else:
-            C.atomic_link(t, p)
-    for rel, b in A["texts"].items():
-        p = os.path.join(D, rel_ok(rel))
-        want.add(p)
-
-        def w(x, b=b):
-            with open(x, "wb") as f:
-                f.write(base64.b64decode(b))
-        C.atomic_put(p, w)
-    B = os.path.realpath(sub(R, "blobs")) + "/"
-    for v in A.get("clean", views):
-        for dp, _, fs in os.walk(os.path.join(D, rel_ok(v))):
-            for f in fs:
-                p = os.path.join(dp, f)
-                if p not in want and os.path.islink(p) and os.path.realpath(p).startswith(B):
-                    os.remove(p)
-    for v, inc in zip(views, incs):
-        if not any(C.under(os.path.normpath(c), v) for c in clash):
-            os.remove(inc)
-    if clash:
+    try:
+        for rel, b in A["texts"].items():
+            C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
+        return dict(missing=absent(D, A["files"]))
+    finally:
         L.close()
-        raise Bad("a view path already holds another real file, not overwriting: " + ", ".join(clash[:5]))
-    return len(want) - len(incs)
 
 
 # ---------------- fetch ----------------
@@ -234,17 +114,17 @@ def raise_(e):
 
 def op_list(A):
     """out: the main dir; outs: dirs to fetch (out and the rest); done; exclude: file names not to fetch; extra: files in out's
-    parent to fetch too; key: part logs; links: this task's views {relative path: sha256} (recorded at stage time).
+    parent to fetch too; key: part logs; inputs: this task's input files (relative paths, recorded at stage time).
     → dict(done, missing, items=[[relative path, size, mtime ns]], links=[[relative path, target relative to the data dir]], bad=[relative path]).
-    Every symlink in the outputs becomes the logical path it points at (relative to the data dir): paths into the data dir
-    (outputs, inputs in views) by path; links to a blob (an unpacked input) map back through this task's views to that input's
-    path; links elsewhere or impossible to map → bad."""
+    Every symlink in the outputs becomes the logical path it points at (relative to the data dir): a target inside the data dir
+    (by path or real path) by path; a target elsewhere ending in one of this task's inputs (a link made through another view of
+    the inputs, such as a node-local copy) as that input; anything else → bad."""
     R = root()
     D = sub(R, "data")
-    Bdir = os.path.realpath(sub(R, "blobs"))
+    Dr = os.path.realpath(D)
     os.stat(D)
     outs = [rel_ok(o) for o in A["outs"]]
-    by_hash = {h: r for r, h in sorted((A.get("links") or {}).items(), reverse=True)}
+    ins = sorted({rel_ok(r) for r in A.get("inputs") or []}, key=len, reverse=True)
     items, links, bad = [], [], []
 
     def add(p):
@@ -255,13 +135,12 @@ def op_list(A):
         t = os.readlink(p)
         a = os.path.normpath(t if t.startswith("/") else os.path.join(os.path.dirname(p), t))
         rel = os.path.relpath(p, D)
-        if a.startswith(Bdir + "/") and HASH_RE.fullmatch(os.path.basename(a)):
-            to = by_hash.get(os.path.basename(a))
-            (links.append([rel, to]) if to else bad.append(rel))
-        elif a == D or a.startswith(D + "/"):
-            links.append([rel, os.path.relpath(a, D)])
-        else:
-            bad.append(rel)
+        for base in (D, Dr):
+            if a.startswith(base + "/"):
+                links.append([rel, os.path.relpath(a, base)])
+                return
+        to = next((r for r in ins if a.endswith("/" + r)), None)
+        (links.append([rel, to]) if to else bad.append(rel))
 
     for o in outs:
         top = os.path.join(D, o)
@@ -288,6 +167,41 @@ def op_list(A):
     return dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
 
 
+def remove(D, rel):
+    """Remove D/rel (a file, link or dir; at least two levels; never through a link out of D) and then its empty parents →
+    bytes freed (regular files with no other link), or None when it was not there."""
+    p = os.path.join(D, rel_ok(rel, 2))
+    if not os.path.lexists(p):
+        return None
+    if not C.inside(os.path.dirname(p), D):
+        raise Bad(f"{rel} is reached through a link out of the data dir")
+    freed = 0
+    if os.path.isdir(p) and not os.path.islink(p):
+        for dp, dns, fns in os.walk(p, topdown=False):
+            for f in fns + [n for n in dns if os.path.islink(os.path.join(dp, n))]:
+                q = os.path.join(dp, f)
+                x = os.lstat(q)
+                os.remove(q)
+                freed += x.st_blocks * 512 if stat.S_ISREG(x.st_mode) and x.st_nlink == 1 else 0
+            for n in dns:
+                q = os.path.join(dp, n)
+                if os.path.isdir(q) and not os.path.islink(q):
+                    os.rmdir(q)
+        os.rmdir(p)
+    else:
+        x = os.lstat(p)
+        os.remove(p)
+        freed = x.st_blocks * 512 if stat.S_ISREG(x.st_mode) and x.st_nlink == 1 else 0
+    d = os.path.dirname(p)
+    while len(os.path.relpath(d, D).split("/")) >= 2:
+        try:
+            os.rmdir(d)
+        except OSError:
+            break
+        d = os.path.dirname(d)
+    return freed
+
+
 def op_drop(A):
     """paths: paths to remove (relative to the data dir, at least two levels); remove empty parents too. logs: prefix of part
     log names (safe key)."""
@@ -295,24 +209,10 @@ def op_drop(A):
     n = 0
     for rel in A["paths"]:
         try:
-            r = rel_ok(rel, 2)
+            if remove(D, rel) is not None:
+                n += 1
         except Bad:
             continue
-        p = os.path.join(D, r)
-        if os.path.islink(p) or os.path.isfile(p):
-            os.remove(p)
-        elif os.path.isdir(p):
-            shutil.rmtree(p)
-        else:
-            continue
-        n += 1
-        d = os.path.dirname(p)
-        while len(os.path.relpath(d, D).split("/")) >= 2:
-            try:
-                os.rmdir(d)
-            except OSError:
-                break
-            d = os.path.dirname(d)
     pre = A["logs"] + proto.SAFE
     for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(pre) + "*")):
         if proto.SAFE not in os.path.basename(p)[len(pre):]:
@@ -395,148 +295,35 @@ def op_status(A):
     oks, envs_st = env_states(R, A)
     free = shutil.disk_usage(R).free
     out_used = outputs_used(sub(R, "data"), sp)
-    B = os.path.realpath(sub(R, "blobs"))
-    dev = os.stat(R).st_dev
-    bdev = os.stat(B).st_dev if os.path.isdir(B) else dev
-    bfree = free
-    if bdev != dev:
-        bfree = shutil.disk_usage(B).free
-    return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=dev, envs_ok=oks, envs_st=envs_st, now=int(time.time()),
-                out_used=out_used, blob_dev=bdev, blob_free=bfree,
+    return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
+                envs_ok=oks, envs_st=envs_st, now=int(time.time()), out_used=out_used,
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
 # ---------------- cleanup ----------------
-_PINS = [None, set()]  # (pins dir, inode, mtime ns) and what was read: do not reread when unchanged (cleanup is slow with hundreds of blobs and dozens of pins)
-
-
-def pins(R):
-    """Pinned blobs (pins/*.json written within PIN_TTL). Always reread when the dir changed in the last 2 seconds (writes may
-    still be landing in the same mtime tick)."""
-    d, s = sub(R, "pins"), set()
-    try:
-        x = os.stat(d)
-    except OSError:
-        return s
-    k = (d, x.st_ino, x.st_mtime_ns)
-    if _PINS[0] == k and time.time() - x.st_mtime > 2:
-        return _PINS[1]
-    for f in os.listdir(d):
-        p = os.path.join(d, f)
-        try:
-            if f.endswith(".json") and time.time() - os.path.getmtime(p) < proto.PIN_TTL:
-                s |= set(json.load(open(p)))
-        except (OSError, ValueError):
-            continue
-    _PINS[:] = [k, s]
-    return s
-
-
 def op_gc(A):
-    """When free space (free, measured if absent) is below soft_gb: first remove views in views and under scan that
-    are not in keep, then remove blobs least recently used first (not referenced by a view, not pinned, only one link).
-    orphans (seconds, the store only, whose blobs are hard links of its data dir): whatever the free space, also remove such
-    blobs whose ctime (when their other link went away) is at least this old.
-    → dict(freed, removed_views, removed_blobs, free)."""
+    """soft_gb; free (bytes, measured when absent); cold: input paths no staged task uses, oldest first. Under the lock remove
+    them in that order while free space is below soft_gb → dict(freed, removed (also ones already gone), free)."""
     R = root()
+    D = sub(R, "data")
     soft = int(A["soft_gb"] * 1e9)
-    D, B = sub(R, "data"), sub(R, "blobs")
-    blobs_ok = os.path.isdir(B) and (C.inside(B, R) or os.path.islink(B) and not C.inside(R, B))
     free0 = A["free"] if A.get("free") is not None else shutil.disk_usage(R).free
-    out = dict(freed=0, removed_views=[], removed_blobs=0, free=free0)
-
-    def free():
-        return free0 + out["freed"]
-
-    def rmtree(d):
-        if os.path.islink(d):
-            os.remove(d)
-            return
-        if not C.inside(d, D):
-            return
-        for dp, dns, fns in os.walk(d, topdown=False):
-            for f in fns:
-                p = os.path.join(dp, f)
-                x = os.lstat(p)
-                os.remove(p)
-                if stat.S_ISREG(x.st_mode) and x.st_nlink == 1:
-                    out["freed"] += x.st_size
-            for n in dns:
-                p = os.path.join(dp, n)
-                os.remove(p) if os.path.islink(p) else os.rmdir(p)
-        os.rmdir(d)
-
-    if free() < soft:
-        L = lock(R)
-        keep = {os.path.normpath(k) for k in A.get("keep") or []}
-        cand = set()
-        for v in A.get("views") or []:
+    out = dict(freed=0, removed=[], free=free0)
+    L = lock(R)
+    try:
+        for rel in A["cold"]:
+            if free0 + out["freed"] >= soft:
+                break
             try:
-                cand.add(rel_ok(v, 2))
-            except Bad:
-                pass
-        for sc in A.get("scan") or []:
-            P = os.path.join(D, sc)
-            if os.path.isdir(P) and C.inside(P, D):
-                cand |= {os.path.relpath(os.path.join(P, n), D) for n in os.listdir(P)}
-        for rel in sorted(cand):
-            d = os.path.join(D, rel)
-            if rel in keep or any(k.startswith(rel + "/") or rel.startswith(k + "/") for k in keep):
+                n = remove(D, rel)
+            except Bad as e:
+                print(f"gc: not removing {rel}: {e}", file=sys.stderr)
                 continue
-            if not os.path.lexists(d):
-                out["removed_views"].append(rel)
-                continue
-            if os.path.exists(os.path.join(d, proto.INCOMPLETE)) or not C.inside(d, D):
-                continue
-            rmtree(d)
-            out["removed_views"].append(rel)
+            out["freed"] += n or 0
+            out["removed"].append(rel)
+    finally:
         L.close()
-    orphans = A.get("orphans")
-    if (free() < soft or orphans is not None) and blobs_ok:
-        now = time.time()
-        used = set()
-        for dp, dns, fns in os.walk(D):
-            for f in fns + dns:
-                p = os.path.join(dp, f)
-                if os.path.islink(p):
-                    used.add(os.path.realpath(p))
-        pinned = pins(R)
-        cand = []
-        for dp, _, fns in os.walk(B):
-            for f in fns:
-                p = os.path.normpath(os.path.join(dp, f))
-                if f.endswith(proto.BLOB_STAT) and not os.path.exists(p[:-len(proto.BLOB_STAT)]):
-                    os.remove(p)  # record for a blob that is already gone
-                    continue
-                if not HASH_RE.fullmatch(f) or os.path.dirname(p) != os.path.dirname(blob_path(R, f)):
-                    h = f.split(".", 1)[0]
-                    if "." in f and HASH_RE.fullmatch(h) and os.path.dirname(p) == os.path.dirname(blob_path(R, h)) \
-                            and time.time() - os.lstat(p).st_mtime > proto.TMP_KEEP and not f.endswith(proto.BLOB_STAT):
-                        os.remove(p)  # left behind by a half-done transfer (<h2>/<h>.<suffix>); touch nothing outside the blob dirs or not named by hash
-                    continue
-                if os.path.realpath(p) in used or os.path.islink(p) or f in pinned:
-                    continue
-                try:
-                    x = os.lstat(p)
-                except OSError:
-                    continue
-                if x.st_nlink != 1:
-                    continue
-                cand.append((max(x.st_atime, x.st_mtime), p, x.st_size, f, x.st_ctime))
-        for _, p, sz, h, ct in sorted(cand):
-            if free() >= soft and (orphans is None or now - ct < orphans):
-                continue
-            if not C.inside(p, B) or h in pins(R):
-                continue
-            try:
-                os.remove(p)
-            except OSError:
-                continue
-            if os.path.exists(p + proto.BLOB_STAT):
-                os.remove(p + proto.BLOB_STAT)
-            out["freed"] += sz
-            out["removed_blobs"] += 1
-    out["free"] = free()
+    out["free"] = free0 + out["freed"]
     return out
 
 
@@ -668,63 +455,42 @@ def reach(name):
     return m["root"].rstrip("/")
 
 
-def hashes(R, paths):
-    """Real paths → sha256; cached by (path, size, mtime) in state/hashes.db under the root: unchanged files are not read again."""
-    import sqlite3
-    p = sub(R, "hashes")
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    db = sqlite3.connect(p, timeout=600)
-    try:
-        db.execute("CREATE TABLE IF NOT EXISTS hash(k TEXT PRIMARY KEY, sha TEXT NOT NULL)")
-        out = {}
-        for x in paths:
-            st = os.stat(x)
-            k = f"{x}|{st.st_size}|{st.st_mtime_ns}"
-            r = db.execute("SELECT sha FROM hash WHERE k=?", (k,)).fetchone()
-            out[x] = r[0] if r else C.sha256(x)
-            if not r:
-                with db:
-                    db.execute("INSERT OR REPLACE INTO hash(k, sha) VALUES(?, ?)", (k, out[x]))
-        return out
-    finally:
-        db.close()
-
-
 def op_export(A):
     """spec: a resolved spec → what sending this task needs (sites/names.py export, on the store data dir):
-    dict(params, views, outs, cleanup, texts={relative path: base64},
-         files=[[relative path, sha256, bytes, path relative to the data dir (None if outside), real path on the store]]))."""
+    dict(params, views, outs, cleanup, texts={relative path: base64}, files=[[relative path, bytes, mtime ns, real path on the store]])."""
     N = mods()[1]
     D = store_dir(A)
     ex = task_call(N.export, A["spec"], D)
-    hs = hashes(root(), sorted({p for _, p in ex["files"]}))
-    files = [[rel, hs[p], os.path.getsize(p), os.path.relpath(p, D) if C.inside(p, D) else None, p] for rel, p in ex["files"]]
+    files = []
+    for rel, p in ex["files"]:
+        x = os.stat(p)
+        files.append([rel, x.st_size, x.st_mtime_ns, p])
     texts = {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in ex["texts"].items()}
     return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files)
 
 
 def op_push(A):
-    """to: executor; files {sha256: local path} → put them in the remote blobs (copy locally on the same machine, hard link when
-    possible, otherwise over the tunnel) → sha256s not transferred or mismatched (already removed). The receiving side checks
-    each file's sha256 in the read that checks its MD5 and records it (proto.BLOB_STAT), so later operations there (missing,
-    view) compare size and mtime instead of reading hundreds of GB again within their timeout."""
+    """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
+    executor's R/<into> (tunnel.push: a file already there with the same size and mtime is skipped; same host: hard link when
+    possible) → relative paths not transferred."""
     T = mods()[3]
     R = root()
     troot = reach(A["to"])
-    rels = {h: os.path.relpath(proto.blob(h), proto.ROOT["blobs"]) for h in A["files"]}
+    if A["into"] not in ("data", "pkgs"):
+        raise Bad(f"cannot push into {A['into']}")
     os.makedirs(sub(R, "tmp"), exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="push_", dir=sub(R, "tmp"))
     try:
-        for h, p in A["files"].items():
-            q = os.path.join(tmp, rels[h])
+        rels = []
+        for rel, p in A["files"]:
+            r = rel_ok(rel)
+            q = os.path.join(tmp, r)
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
-        bad = T.push(A["to"], tmp, f"{troot}/{proto.ROOT['blobs']}", sorted(rels.values()),
-                     sums={rels[h]: h for h in A["files"]}, stat=(proto.BLOB_STAT, proto.BLOB_STAMP))
+            rels.append(r)
+        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    back = {v: k for k, v in rels.items()}
-    return [back[r] for r in bad]
 
 
 def place(src, D, written, sp, links=()):
@@ -803,7 +569,7 @@ def op_pull(A):
                 want.pop(rel)
             else:
                 os.remove(p)
-    todo = [(r, v[0]) for r, v in want.items()]
+    todo = [(r, *v) for r, v in want.items()]
     bad = T.pull(A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, todo) if todo else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")

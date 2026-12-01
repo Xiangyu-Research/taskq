@@ -1,7 +1,8 @@
 """Relay: stage data from the store to an executor, fetch finished results back to the store, archive them to the backup
 machine, and drop a remote task and its results. The hub only coordinates: everything that reads or writes data runs on the
 store or the executor (relay_remote.op / store_op, queue/site_ops.py), and data moves directly between them, never through the
-hub's disk. Remote paths match the store's data dir; data is stored as blobs by sha256 (see relay_remote.py)."""
+hub's disk. Inputs are plain files at the store data dir's relative paths under R/data, shared by path between the tasks
+on one executor; a file counts as there when it has the store's size and mtime."""
 import contextlib
 import fcntl
 import json
@@ -18,14 +19,13 @@ import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
-import mtab as M  # noqa: E402
+import common as C  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 
-PIN_EVERY = 3600  # rewrite the pin this often while staging (remote cleanup only honours pins younger than proto.PIN_TTL)
 MOVE_TIMEOUT = 3 * 86400  # max run time for one stage, fetch or archive (the tunnel stops after STALL seconds without progress)
 
 
@@ -50,101 +50,84 @@ def unwanted(name, key, say=print):
 
 
 def stage(name, key, nice=None, add=True, say=print):
-    """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue. → key.
-    A task the hub queue no longer wants there (unwanted) is not sent: asked before the transfer and again once the data is over
-    there, before anything is placed or added (None, as when there is no job slot: the next pass decides what happens to it)."""
+    """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue → key.
+    Its input paths leave cold first (cleanup no longer removes them); under target_lock the files not there yet (have) are
+    pushed by the store, the texts written and every file checked (place): anything still missing → RelayError (the stage is
+    retried). A task the hub queue no longer wants there (unwanted) is not sent: asked before the transfer and again once the
+    data is over there, before anything is placed or added (→ None: the next pass decides what happens to it)."""
     if add and unwanted(name, key, say):
         return None
     real = lookup(key)
-    ex = RM.store_op("export", dict(spec=real), timeout=MOVE_TIMEOUT)  # first export of new inputs hashes them all (can be tens of GB)
-    links = layout(ex)["links"]
-    with pinned(name, key, links.values(), say):  # remote cleanup will not remove these blobs before the view is built
-        return _stage(name, key, nice, add, say, real, ex, links)
+    ex = RM.store_op("export", dict(spec=real), timeout=MOVE_TIMEOUT)
+    lay = layout(ex)
+    views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
+    ST.update_state(lambda st: ST.warm(st, name, views + placed))
+    check_overlap(name, key, views + placed)
+    want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
+    src = {rel: p for rel, _, _, p in ex["files"]}
+    with target_lock(name, say):
+        miss = RM.op(name, "have", dict(files=want), timeout=MOVE_TIMEOUT)
+        say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
+        if miss:
+            bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data"), timeout=MOVE_TIMEOUT, say=say)
+            if bad:
+                raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
+        if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
+            return None
+        left = RM.op(name, "place", dict(texts=ex["texts"], files=want), timeout=MOVE_TIMEOUT)["missing"]
+        if left:
+            raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
+        say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
 
-
-@contextlib.contextmanager
-def pinned(name, key, hashes, say=print):
-    """Remote cleanup will not remove these blobs while this runs (R/state/pins/<key>.json); refresh it periodically so it does
-    not expire, and clear it on exit."""
-    pin = proto.safe(key)
-    want = dict(key=pin, hashes=sorted(set(hashes)))
-    RM.op(name, "pin", want)
-    stop = threading.Event()
-
-    def refresh():
-        while not stop.wait(PIN_EVERY):
-            try:
-                RM.op(name, "pin", want)
-            except Exception:  # noqa: BLE001
-                pass
-    th = threading.Thread(target=refresh, daemon=True)
-    th.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        th.join()
-        try:
-            RM.op(name, "pin", dict(key=pin, hashes=None))
-        except RuntimeError as e:
-            say(f"could not clear the pin for {key} ({e}); cleanup stops honouring it after {proto.span(proto.PIN_TTL)}")
+        def rec(st):
+            ST.warm(st, name, views + placed)
+            st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
+                recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
+                placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src))
+        ST.update_state(rec)
+    if add:
+        r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
+        if r is not None and r[0] == proto.EXIT["spec_refused"]:
+            refuse(name, key, RM.err_tail(r[1]), say)
+            return None
+        if r is None or r[0]:
+            raise RuntimeError(f"could not add to the {RM.conf(name)['label']} queue: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
+        say(r[1])
+    else:  # restage (the remote side reported missing inputs): clear the marker so it can claim again
+        r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
+        if r is None or r[0]:
+            raise RuntimeError(f"could not clear the missing-input marker on {RM.conf(name)['label']}: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
+        say(r[1] or "no missing-input marker over there")
+    return key
 
 
 _tl = threading.local()  # .held: executors whose target_lock this thread holds
 
 
 @contextlib.contextmanager
-def target_lock(name, say=print):
-    """Blob work for one executor (missing → ingest → push → view) runs one at a time across hub processes: two stagings
-    sharing files would otherwise both send the same blob and one replaces it under the other's check or view. Nested use in
-    one thread does not lock again."""
+def target_lock(name, say=print, wait=True):
+    """Input work for one executor (have → push → place → record, and cleanup's gc) runs one at a time across hub processes:
+    cleanup never removes a file a staging has just found there. Yields True once held; wait=False yields False at once when
+    another holds it. Nested use in one thread does not lock again."""
     held = _tl.__dict__.setdefault("held", set())
     if name in held:
-        yield
+        yield True
         return
     os.makedirs(ST.DIR, exist_ok=True)
     with open(os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name))), "a") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if not wait:
+                yield False
+                return
             say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it")
             fcntl.flock(f, fcntl.LOCK_EX)
         held.add(name)
         try:
-            yield
+            yield True
         finally:
             held.discard(name)
-
-
-def ensure_blobs(name, files, say=print, src=None, what=None, n=None):
-    """Files on src (default the store) as {sha256: [path relative to src's data dir or None, bytes, path on src]} → they all
-    exist in the remote blobs → {sha256: remote path (R/blobs/<first two>/<sha256>, ~ not expanded)}. First ask what is
-    missing; for those, try data dirs already on that machine (relay_remote.same_disk_srcs: by relative path, matching size and
-    sha256, hard link on the same disk); the rest is sent by src (site_ops push). Caller pins first so cleanup leaves them alone.
-    No CPU job slot → RM.NoSlot; not transferred → RelayError. Holds target_lock."""
-    with target_lock(name, say):
-        return _ensure_blobs(name, files, say, src, what, n)
-
-
-def missing_timeout(n):
-    """Seconds for site_ops missing over n files (proto.MISSING_TIMEOUT)."""
-    return int(proto.MISSING_TIMEOUT[0] + proto.MISSING_TIMEOUT[1] * n)
-
-
-def _ensure_blobs(name, files, say, src, what, n):
-    miss = RM.op(name, "missing", sorted(files), timeout=missing_timeout(len(files)))
-    say(f"{what or name}: {len(files) if n is None else n} files, {len(miss)} missing over there")
-    if miss:
-        got = set(RM.op(name, "ingest", dict(srcs=RM.same_disk_srcs(name), files={h: files[h][:2] for h in miss}),
-                        timeout=3 * 3600, job=RM.conf(name).get("transfer_job")))
-        miss = [h for h in miss if h not in got]
-        say(f"ingested {len(got)} from data already over there, {len(miss)} still missing")
-    if miss:
-        src = src or M.store()
-        bad = RM.op(src, "push", dict(to=name, files={h: files[h][2] for h in miss}), timeout=MOVE_TIMEOUT, say=say)
-        if bad:
-            raise RelayError(f"{len(bad)} files were not transferred or do not match (will retry)")
-    return {h: f"{RM.root(name)}/{proto.blob(h)}" for h in files}
 
 
 def refused(st, name):
@@ -188,62 +171,20 @@ def check_overlap(name, key, paths):
 
 
 def layout(ex):
-    """export result → where its inputs sit over there: dict(links={relative path: sha256}, views, placed (files outside views),
-    outs, cleanup), all relative to R/data."""
-    links = {rel: h for rel, h, *_ in ex["files"]}
+    """export result → where its inputs sit over there: dict(views, placed (files and texts outside views), outs, cleanup), all
+    relative to R/data."""
     views = [ST.safe_rel(v) for v in ex["views"]]
-    placed = sorted({ST.safe_rel(r) for r in list(links) + list(ex["texts"])} - {r for r in links if any(r.startswith(v + "/") for v in views)})
-    return dict(links=links, views=views, placed=placed, outs=[ST.safe_rel(o) for o in ex["outs"]],
-                cleanup=[ST.safe_rel(c) for c in ex["cleanup"]])
-
-
-def _stage(name, key, nice, add, say, real, ex, links):
-    lay = layout(ex)
-    views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
-    check_overlap(name, key, views + placed)
-    with target_lock(name, say):  # the blobs stay as checked until the view links them
-        try:
-            ensure_blobs(name, {h: [inner, size, path] for _, h, size, inner, path in ex["files"]}, say, what=key, n=len(links))
-        except RM.NoSlot as e:
-            say(f"{e}; not staging this time, will retry on the next pass")
-            return None
-        if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
-            return None
-        now = time.time()
-        ST.update_state(lambda st: st.setdefault("views", {}).setdefault(name, {}).update({v: now for v in views}))
-        others = [k for r, k in ST.keys_of(ST.load_state(), name).items() if r != key]
-        used = set().union(*[ST.paths_of(k) for k in others]) if others else set()
-        clean = [v for v in views if not ST.overlaps(v, used, ST.ancestors(used))]  # extra old links in a view go only when no other task uses that view
-        n = RM.op(name, "view", dict(views=views, clean=clean, links=links, texts=ex["texts"]))
-    say(f"inputs placed over there ({n} files, views {', '.join(views) or 'none'})")
-
-    def rec(st):
-        st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
-            recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
-            placed=placed, outs=outs, cleanup=cleanup, linkset=ST.put_links(links))
-    ST.update_state(rec)
-    if add:
-        r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
-        if r is not None and r[0] == proto.EXIT["spec_refused"]:
-            refuse(name, key, RM.err_tail(r[1]), say)
-            return None
-        if r is None or r[0]:
-            raise RuntimeError(f"could not add to the {RM.conf(name)['label']} queue: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
-        say(r[1])
-    else:  # restage (the remote side reported missing inputs): clear the marker so it can claim again
-        r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
-        if r is None or r[0]:
-            raise RuntimeError(f"could not clear the missing-input marker on {RM.conf(name)['label']}: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
-        say(r[1] or "no missing-input marker over there")
-    return key
+    rels = [f[0] for f in ex["files"]] + list(ex["texts"])
+    placed = sorted({ST.safe_rel(r) for r in rels} - {r for r in rels if any(r.startswith(v + "/") for v in views)})
+    return dict(views=views, placed=placed, outs=[ST.safe_rel(o) for o in ex["outs"]], cleanup=[ST.safe_rel(c) for c in ex["cleanup"]])
 
 
 def resend(name, say=print):
     """Replace the specs of tasks staged to this machine in the remote queue (only existing ones, add nothing) with what staging
     would send now: the hub's current recipe and params (same lookup as stage, so taskq set on the hub reaches the executor);
-    the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose inputs changed since staging
-    (the view over there is old; stage them again), and specs that queue refuses (it keeps the old one). The recorded params
-    follow what was sent."""
+    the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views or
+    placed paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
+    params follow what was sent."""
     keys = ST.keys_of(ST.load_state(), name)
     specs, sent = [], {}
     for key, k in keys.items():
@@ -257,7 +198,7 @@ def resend(name, say=print):
             continue
         else:
             lay = layout(ex)
-            moved = (["links"] if ST.links_id(lay["links"]) != k.get("linkset") else []) + [f for f in ("views", "placed") if lay[f] != k.get(f)]
+            moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [f for f in ("views", "placed") if lay[f] != k.get(f)]
             if moved:
                 say(f"{key} not updated: its inputs changed since staging ({', '.join(moved)}); stage it again")
                 continue
@@ -300,7 +241,7 @@ def fetch(name, key, say=print):
     o = S.outputs(real)
     try:
         res = RM.op(name, "list", dict(out=real["out"], done=o["done"], exclude=o["exclude"], extra=o["extra"],
-                                       outs=k.get("outs") or o["outs"], key=key, links=ST.links_of(k)))
+                                       outs=k.get("outs") or o["outs"], key=key, inputs=ST.files_of(k)))
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"]:
@@ -326,20 +267,31 @@ class PathsLeft(Exception):
 
 
 def drop_remote(name, key, rk, gone=False):
-    """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove paths and logs this
-    task occupied that no other task uses, and finally its record → error text or None."""
+    """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
+    paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
+    low; staging reuses them). Finally its record goes → error text or None."""
     if not gone:
         r = RM.rtq(name, f"remove -- {shlex.quote(rk)}")
         if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
             return f"task not removed, paths left: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}"
         ST.update_state(lambda st: ((st.get("keys") or {}).get(name, {}).get(key) or {}).update(dropped=time.time()))
     keys = ST.keys_of(ST.load_state(), name)
-    paths = ST.droppable(keys, key, ST.paths_of(keys.get(key) or {}))
+    k = keys.get(key) or {}
+    ins = ST.inputs_of(k)
+    paths = ST.droppable(keys, key, ST.paths_of(k) - ins)
     try:
         RM.op(name, "drop", dict(paths=paths, logs=proto.safe(rk)))
     except (RuntimeError, OSError) as e:
         if not gone:
             raise PathsLeft(str(e)[-150:]) from e
         raise
-    ST.update_state(lambda st: (st.get("keys") or {}).get(name, {}).pop(key, None))
+
+    def fin(st):
+        ks = ST.keys_of(st, name)
+        ks.pop(key, None)
+        cold = ST.droppable(ks, None, {p for p in ins if not any(C.under(p, x) for x in paths)})
+        if cold:
+            now = time.time()
+            st.setdefault("cold", {}).setdefault(name, {}).update({p: now for p in cold})
+    ST.update_state(fin)
     return None

@@ -1,4 +1,4 @@
-"""Sending a task to an executor: the files it needs are placed at the same relative paths there (symlinks to blobs), params are
+"""Sending a task to an executor: the files it needs are placed at the same relative paths there (plain files), params are
 sent as is and results come back at the same paths. Inputs are the spec's inputs plus what its inputs_cmd prints on the store; a
 dir becomes a view. A recipe's pick (recipes.py PICK) sends only the listed files of the input dirs they fall under; its verify
 (recipes.py VERIFY) checks fetched results on the store. An absolute input outside the store data dir goes under abs/<path> over
@@ -17,24 +17,11 @@ import spec as S  # noqa: E402
 from taskq_api import RelayError, expand, listed_inputs, walk  # noqa: E402
 
 ABS = "abs"  # where inputs outside the store data dir go over there
-_VIEW_INPUT = re.compile(r"([^{}*?\[\]]+)/\{\w+\}/?")
 
 
 def outs(spec):
     """Output dirs to fetch back (relative to the data dir): spec.outputs' outs (out plus fetch.also)."""
     return S.outputs(spec)["outs"]
-
-
-def view_roots():
-    """Dirs whose children are views (relative to the data dir): the fixed part of every recipe input written <dir>/{param}; gc also
-    removes unused views under them."""
-    out = []
-    for r in R.RECIPES.values():
-        for i in r.get("inputs") or []:
-            m = _VIEW_INPUT.fullmatch(i)
-            if m and m.group(1).strip("/") not in out:
-                out.append(m.group(1).strip("/"))
-    return out
 
 
 def _sub(v, table):

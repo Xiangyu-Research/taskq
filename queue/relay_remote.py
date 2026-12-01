@@ -1,7 +1,7 @@
 """Remote operations for executors and the store: rsh (one shell command), rtq (remote taskq.py), op (one site_ops.py
 operation) and store_op. Hub-side bookkeeping is in relay_store.py, staging and fetching in relay_transfer.py, planning in
 relay.py.
-The remote root R layout, marker files and timing constants are in proto.py (ROOT, MKDIRS, blob, QUEUE, claim_alive); operations
+The remote root R layout, marker files and timing constants are in proto.py (ROOT, MKDIRS, QUEUE, claim_alive); operations
 run inside the bundle in use (code/current), local machines too (ssh=None)."""
 import json
 import os
@@ -20,11 +20,6 @@ import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import remote as R  # noqa: E402
-import slurm as SL  # noqa: E402
-
-
-class NoSlot(RuntimeError):
-    """The CPU job could not be scheduled this time."""
 
 
 class OldBundle(RuntimeError):
@@ -170,15 +165,13 @@ def run_lines(argv, input, timeout, say):
     return rc, "".join(out), "".join(err)
 
 
-def op(name, what, data=None, timeout=600, job=None, say=None, script="site_ops.py", bundle=None):
+def op(name, what, data=None, timeout=600, say=None, script="site_ops.py", bundle=None):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
     Failure → RuntimeError; the bundle there has no such script or operation, or there is none → OldBundle. Local machines
     (ssh=None) run the bundle in their own root too, same as remote ones.
-    job: Slurm srun args (machines.py transfer_job) to run on a CPU node; no slot → NoSlot.
     say: if given, pass remote progress (stderr) to it line by line while running.
     script: another script under queue/ in the bundle with the same calling convention (migrate.py root).
     bundle: run in code/<bundle> instead of the bundle in use (prefix)."""
-    m = conf(name)
     sh = cfg.bundle_rel("queue", script)
     check_op = ("import ast, sys\n"
                 "p, op = sys.argv[1], 'op_' + sys.argv[2]\n"
@@ -190,18 +183,13 @@ def op(name, what, data=None, timeout=600, job=None, say=None, script="site_ops.
     cd = code_dir(name, bundle)
     guard += f" || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard, bundle)} {py(name)} {sh} {what}"
-    if job:
-        cmd = f"srun -I{proto.JOB_WAIT} {job} -J {SL.jobname(m.get('job_names'))} bash -c {shlex.quote(cmd)}"
-        timeout += proto.JOB_WAIT
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, script, what)
-    if job and rc and S.json_in(out) is None and any(x in err for x in ("Unable to allocate", "Immediate", "revoked")):
-        raise NoSlot(f"no CPU job slot on {m['label']}: {err_tail(err, 200)}")
     res = S.json_in(out)
     if rc or res is None:
-        raise RuntimeError(f"{what} failed on {m['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}")
+        raise RuntimeError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}")
     return res
 
 
@@ -209,10 +197,3 @@ def store_op(what, data, timeout=600, say=None):
     """Run one site_ops.py store operation on the store machine, with the store's data dir (machines.py data)."""
     return op(M.store(), what, dict(data, data=M.data()), timeout, say=say)
 
-
-def same_disk_srcs(name):
-    """Data dirs on this machine to look in first when ingesting into blobs (hard links to matching content on the same disk,
-    no retransfer): its own data dir, plus the store's data dir when it is the store or shares the store's files (both
-    ssh None: the hub's machine)."""
-    st = M.store()
-    return [f"{root(name)}/{proto.ROOT['data']}"] + ([M.data()] if name == st or (M.local(name) and M.local(st)) else [])

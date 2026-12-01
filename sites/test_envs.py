@@ -241,7 +241,6 @@ import base64  # noqa: E402
 import json  # noqa: E402
 import zipfile  # noqa: E402
 import relay_remote as RM  # noqa: E402
-import relay_transfer as RT  # noqa: E402
 
 
 def sha(p):
@@ -303,17 +302,17 @@ write_lock(M.SPECS, "tiny", "default", pip=[wpk])
 M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="resident", root="/r/l",
                            conda=("/opt/c", "base"), envs={"cbase": "spec", "tiny": "spec", "sysbase": ("conda", "s")},
                            workers=[dict(cpus=4)], ssh_master=True)
-s_ = E.build_script("lsite", "cbase", store="/r/l/blobs")
+s_ = E.build_script("lsite", "cbase", store="/r/l/pkgs")
 ok("lock: conda builds offline (--offline, explicit file, temp package dir)", 'conda create --offline -y -p "$P" --file "$T/explicit.txt"' in s_
    and 'CONDA_PKGS_DIRS="$T/pkgs"' in s_ and "CONDA_OFFLINE=1" in s_ and "conda-forge" not in s_)
-ok("lock: each package is hard-linked from blobs by sha256 under its original name, with md5 in explicit",
-   f"pkgs {cpk['sha256']} {cpk['fn']} {cpk['md5']}" in s_ and "BL=/r/l/blobs" in s_
+ok("lock: each package is hard-linked from the package dir by sha256 under its original name, with md5 in explicit, after its sha256 check",
+   f"pkgs {cpk['sha256']} {cpk['fn']} {cpk['md5']}" in s_ and "BL=/r/l/pkgs" in s_ and s_.index("sha256sum") < s_.index('ln -f "$s"')
    and 'file://$T/pkgs/$fn#$md5' in s_ and 'ln -f "$s"' in s_)
-s_ = E.build_script("lsite", "tiny", store="/r/l/blobs")
+s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
 ok("lock: pip installs from local files only, by hash, without deps", "--no-index --no-deps --require-hashes" in s_ and '--find-links "$T/wheels"' in s_
    and f"tinypkg==0.1 --hash=sha256:{wpk['sha256']}" in s_ and "pip install --index-url" not in s_)
 ok("lock: the temp dir is removed in the trap, .built is written before the symlink switch", 'rm -rf "$T"' in s_ and s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T"))
-ok("lock: passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("lsite", n, store="~/q/blobs"), text=True).returncode == 0
+ok("lock: passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("lsite", n, store="~/q/pkgs"), text=True).returncode == 0
                        for n in ("cbase", "tiny")))
 try:
     E.build_script("lsite", "cbase")
@@ -335,7 +334,7 @@ ok("no lock for that variant → None (builds from the network as before)", E.lo
 M.MACHINES["lsite"]["envs"]["tiny"] = ("venv", "/old/tiny", "sysbase")
 open(f"{LD}/specs/sysbase.yml", "w").write("python: '3.12'\n")
 open(f"{LD}/specs/sysbase.check.py", "w").write("print('ok')\n")
-s_ = E.build_script("lsite", "tiny", store="/r/l/blobs")
+s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
 ok("an entry still venv can be built by hand, with the spec-built base under env_root", "source /r/l/envs/sysbase/.activate" in s_)
 M.MACHINES["lsite"]["envs"].update(tiny="spec", sysbase="spec")
 ok("a spec entry's base env comes first", list(E.wanted("lsite")) == ["cbase", "sysbase", "tiny"])
@@ -354,60 +353,63 @@ ok("states: rc → check failed, nospace → no space", st == {"cbase": "check f
 ok("not ready: every needed env whose state is not ok", E.not_ready("lsite", rows, now) == {"cbase": "check failed", "tiny": "no space"}
    and E.not_ready("lsite", {"cbase": dict(ok=hc, active=True), "tiny": dict(ok=ht, active=True)}, now) == {})
 
-# build(): the executor checks the space first, pins, the hub sends the wheelhouse packages into blobs, then it runs; no run without space; not reachable means no connection
+# build(): the executor checks the space first, the hub pushes the wheelhouse packages into its package dir, then it runs; no run
+# without space or with packages not put there; not reachable means no connection
 calls = []
-
-
-class Pin:
-    def __init__(self, name, key, hashes, say=print):
-        calls.append(("pin", key, sorted(hashes)))
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        calls.append(("unpin",))
-
-
-SAVE_RT, SAVE_UR = (RT.pinned, RT.ensure_blobs), RM.unreachable
-RT.pinned = Pin
-RT.ensure_blobs = lambda name, files, say=print, **kw: calls.append(("blobs", files, kw.get("src"))) or {h: f"/r/l/blobs/{h[:2]}/{h}" for h in files}
 free = [10 ** 12]
+pushed = [[]]  # what the push returns (rels still bad) or raises
 
 
-def run_op(name, what, data):
+def run_op(name, what, data, timeout=None, say=None):
+    if what == "push":
+        calls.append(("push", name, data))
+        if isinstance(pushed[0], Exception):
+            raise pushed[0]
+        return pushed[0]
     calls.append(("mark", data["mode"], data["need"], what))
     return dict(ok=free[0] >= data["need"], free=free[0], need=data["need"])
 
 
 def run_cmd(name, cmd, timeout, input=None):
-    calls.append(("run", name))
+    calls.append(("run", name, input))
     return 0, "built", ""
 
 
+SAVE_UR = RM.unreachable
 RM.unreachable = lambda name: None
+rel = f"{wpk['sha256'][:2]}/{wpk['sha256']}"
+PK = f"/r/l/{proto.ROOT['pkgs']}"
 rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
-ok("executor: check space (site_ops env_mark) → pin → put into blobs → run → unpin",
-   rc == 0 and [c[0] for c in calls] == ["mark", "pin", "blobs", "run", "unpin"]
-   and calls[0][3] == "env_mark" and calls[1][2] == [wpk["sha256"]], calls)
-ok("executor: packages come from the hub's wheelhouse (src = hub, {sha256: [None, bytes, wheelhouse path]})",
-   calls[2][2] == M.hub() and calls[2][1] == {wpk["sha256"]: [None, wpk["size"], f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}"]}, calls)
+ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "push", "run"]
+   and calls[0][3] == "env_mark", calls)
+ok("executor: the hub pushes each package from its wheelhouse into the executor's pkgs as <first two>/<sha256>",
+   calls[1][1] == M.hub() and calls[1][2] == dict(to="lsite", files=[[rel, f"{WH}/{rel}"]], into="pkgs"), calls)
+ok("executor: the build reads the packages from <root>/pkgs", f"BL={PK}\n" in calls[2][2], calls[2][2][:2000])
+rc, out = E.build("lsite", "tiny", dry=True)
+ok("dry run: says how many packages go where, from the hub's wheelhouse", rc == 0
+   and out.startswith(f"first put 1 packages into {PK} from {M.hub()}'s wheelhouse\n") and f"BL={PK}" in out, out[:300])
+for what, ret in (("rels still bad", [rel]), ("an error", RuntimeError("push failed on hub: tunnel down"))):
+    calls.clear()
+    pushed[0] = ret
+    try:
+        rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+    except E.EnvError as e:
+        rc, out = None, str(e)
+    ok(f"executor: push gives {what} → EnvError (naming the packages left), .building cleared, no run", rc is None
+       and "packages were not put on lsite" in out and (wpk["fn"] in out or what == "an error")
+       and [c[:2] for c in calls] == [("mark", "reserve"), ("push", M.hub()), ("mark", "clear")], (calls, out))
+pushed[0] = []
 calls.clear()
 free[0] = 10
 rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
 ok("executor: no space → no transfer, no run, exit 1", rc == 1 and [c[0] for c in calls] == ["mark"] and "no space" in out, (calls, out))
 calls.clear()
 free[0] = 10 ** 12
-
-
-def noslot(*a, **k):
-    raise RM.NoSlot("no slot")
-
-
-RT.ensure_blobs = noslot
-rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
-ok("executor: no CPU job slot → stage_later, .building removed, no run", rc == proto.EXIT["stage_later"]
-   and [c[:2] for c in calls] == [("mark", "reserve"), ("pin", "env.tiny"), ("unpin",), ("mark", "clear")], calls)
+M.MACHINES["lhubx"] = dict(label="like the hub", hostname=r"lh-host", ssh=None, root="/h/x", conda=("/opt/c", "base"), envs={"tiny": "spec", "sysbase": ("conda", "s")})
+rc, out = E.build("lhubx", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+ok("not an executor (the hub): builds straight from its wheelhouse, no push", rc == 0 and [c[0] for c in calls] == ["mark", "run"]
+   and f"BL={WH}\n" in calls[1][2], calls)
+del M.MACHINES["lhubx"]
 calls.clear()
 RM.unreachable = lambda name: "its persistent ssh connection is down"
 try:
@@ -416,7 +418,25 @@ try:
 except E.EnvError:
     ok("not reachable now (persistent ssh connection down) → error, no connection", calls == [])
 RM.unreachable = SAVE_UR
-RT.pinned, RT.ensure_blobs = SAVE_RT
+
+# the build script checks each package's sha256 before using it (runs the generated script up to the conda step, which fails
+# here: no conda)
+M.MACHINES["lpk"] = dict(label="pkg check", hostname=r"lpk-host", ssh=None, scheduler="resident", root=f"{LD}/pkroot",
+                         conda=(f"{LD}/noconda", "base"), envs={"cbase": "spec"}, workers=[dict(cpus=1)])
+cr = f"{cpk['sha256'][:2]}/{cpk['sha256']}"
+BADS = f"{LD}/badpkgs"
+os.makedirs(f"{BADS}/{cpk['sha256'][:2]}")
+open(f"{BADS}/{cr}", "wb").write(b"other bytes")
+fl_ = f"{LD}/pkroot/{proto.ROOT['envs_ok']}/cbase"
+for store, bad in ((WH, False), (BADS, True)):
+    r = subprocess.run(["bash"], input=E.build_script("lpk", "cbase", store=store), capture_output=True, text=True)
+    msg = f"package {cpk['fn']} does not match its sha256"
+    ok("build script: a package that does not match its sha256 → stops there, .failed written, .building removed, nothing installed" if bad
+       else "build script: matching packages pass the check (stops later, at conda)",
+       r.returncode != 0 and (msg in r.stdout) == bad and "missing package" not in r.stdout
+       and os.path.isfile(fl_ + proto.ENV_MARK["failed"]) and not os.path.exists(fl_ + proto.ENV_MARK["building"])
+       and not glob.glob(f"{LD}/pkroot/envs/cbase-*") and not glob.glob(f"{LD}/pkroot/envs/.tmp-*"), r.stdout + r.stderr)
+del M.MACHINES["lpk"]
 M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", conda=None, envs={"tiny": "spec"})
 try:
     E.build("lremote", "tiny", run=run_cmd)
@@ -427,9 +447,9 @@ del M.MACHINES["lremote"]
 del M.MACHINES["lsite"]
 
 # A real build on this machine as executor (offline; the test runs as that machine, TASKQ_MACHINE): the venv builds on an
-# existing Python, pip packages go from the hub's wheelhouse into this machine's blobs (same machine as the hub: hard links). The site_ops operations (env_mark,
-# pin, missing, ingest, push on the hub) run in this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes
-# (the local entry exists only in this process's machine table, not in the config the child reads)
+# existing Python, pip packages go from the hub's wheelhouse into this machine's pkgs (same machine as the hub: hard links). The site_ops operations (env_mark
+# here, push on the hub) run in this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes (the local entry
+# exists only in this process's machine table, not in the config the child reads)
 import site_ops as SO  # noqa: E402
 ops_run = []
 
@@ -471,11 +491,8 @@ os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1
                   HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple")
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
-ok("a local executor takes the executor path: env_mark, pin, missing here, push on the hub, unpin after the build",
-   [w for n, w in ops_run if n == "toff"][:3] == ["env_mark", "pin", "missing"] and ("hub", "push") in ops_run
-   and ops_run[-1] == ("toff", "pin") and not os.listdir(f"{LD}/root/{proto.ROOT['pins']}"), ops_run)
-ok("local executor: packages are hard-linked into this machine's blobs", os.path.samefile(f"{LD}/root/{proto.blob(wpk['sha256'])}",
-                                                      f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}"))
+ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push")], ops_run)
+ok("local executor: packages are hard-linked into this machine's pkgs", os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
 okf = f"{LD}/root/state/envs/tiny.ok"
 ok("offline build on this machine: .ok holds the hash, state ok, no temp dir left", os.path.isfile(okf) and open(okf).read().strip() == E.vhash("tiny", "default")
    and E.states("toff")["tiny"] == "ok" and not glob.glob(f"{LD}/root/envs/.tmp-*"))
@@ -499,14 +516,11 @@ os.makedirs(f"{WH}/00", exist_ok=True)
 shutil.copy(whl, f"{WH}/00/{hb}")
 open(f"{LD}/specs/tiny.yml", "a").write("# changed\n")
 write_lock(M.SPECS, "tiny", "default", pip=[dict(wpk, sha256=hb)])
-try:
-    rc, out = E.build("toff", "tiny")
-except E.EnvError as e:
-    rc, out = None, str(e)
+rc, out = E.build("toff", "tiny")
 st = E.states("toff")["tiny"]
-ok("package hash mismatch → not put into the blobs (the push checks each file's sha256), nothing built or installed, the old env "
-   "stays in use", rc is None and "do not match" in out and not os.path.exists(f"{LD}/root/{proto.blob(hb)}")
-   and st == proto.ENV_STATE["changed"] and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
+ok("package hash mismatch → the build stops at that package's sha256 check, nothing built or installed, the old env stays in use",
+   rc == 1 and f"package {wpk['fn']} does not match its sha256" in out and st == proto.ENV_STATE["failed"]
+   and not glob.glob(f"{LD}/root/envs/tiny-{E.vhash('tiny', 'default')[:12]}") and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
 for k, v in PX.items():
     if v is None:
         os.environ.pop(k, None)

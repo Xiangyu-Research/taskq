@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """Task inputs: check they are all present before starting; when the executor allows it, build a task-private view on the
-node's local disk and copy blobs there in the background.
+node's local disk and copy the input files there in the background.
 
     inputs.py prepare <data dir> <task name> <local root or empty> <input>...
-        Check every input (file or dir; .incomplete at any level = half-built, unreadable counts as missing) and print the data
-        dir, or build a links-only private view under <root>/views/<task name>/ plus <root>/views/<task name>.todo.json and print
-        the view root. Missing inputs → exit 4 with a count and examples on stderr.
+        Check every input (file, dir walked, or glob; unreadable counts as missing) and print the data dir, or build a links-only
+        private view under <root>/views/<task name>/ plus <root>/views/<task name>.todo.json and print the view root. Each view
+        link points at the local copy <root>/data/<rel> when it is usable, else at the original. Missing inputs → exit 4 with a
+        count and examples on stderr.
     inputs.py copy <local root> <task name>
-        Copy the listed blobs under <root>/blobs/, verify sha256, and repoint the view at the local copies, keeping at least
-        STAGE_KEEP_GB (default 300) GB free (hard links from other jobs on this node do not count). Copies on one node are
-        serialized by a lock; a mismatch or failure keeps reading the original.
-Only blobs are copied; other files are read in place. Exit codes: 0 ok; 4 missing inputs; anything else = error (run_task.sh
-reads in place in that case).
+        Copy each listed file to <root>/data/<rel> and repoint the view at it, keeping at least STAGE_KEEP_GB (default 300) GB
+        free. Copies on one node are serialized by a lock; a failure keeps reading the original.
+A local copy is usable when it is a regular file of this account, writable by nobody else, with the original's size and mtime
+(stat only). A missing one is hard-linked from another job of this account on this node whose copy is usable, else copied from
+the original: MD5 of the bytes read and of the written temp file compared, fsync, rename, mtime set to the original's.
+Exit codes: 0 ok; 4 missing inputs; anything else = error (run_task.sh reads in place in that case).
 The local root and other jobs' dirs sit in a shared temp dir with predictable names: the root must be a private dir of this
-account (created 0700; one made by another account or a planted link means reading in place), only this account's dirs are
-reused or removed, and a local blob is used only while its sha256 is known to match: its record (<blob>.st, size and mtime,
-written right after the check) still holds, or its sha256 is computed again (in the background copy, never before the start).
+account (created 0700; one made by another account or a planted link means reading in place), and only this account's dirs are
+reused or removed.
 """
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -31,11 +33,11 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proto  # noqa: E402
 import common as C  # noqa: E402
-import site_ops as SO  # noqa: E402
 
 MISSING = proto.EXIT["run_missing"]
 PAR = int(os.environ.get("STAGE_PAR", 16))
 KEEP_GB = float(os.environ.get("STAGE_KEEP_GB", 300))
+CHUNK = 1 << 22
 
 
 def entries(data, inp):
@@ -56,9 +58,7 @@ def entries(data, inp):
         return out, miss
     if os.path.isdir(inp):
         out, bad = [], []
-        for d, ds, fs in os.walk(inp, onerror=lambda e: bad.append(f"{os.path.relpath(e.filename, data)} (unreadable)"), followlinks=True):
-            if proto.INCOMPLETE in fs or proto.INCOMPLETE in ds:  # half-built at some level
-                return [], [f"{os.path.relpath(d, data)} (half-built)"]
+        for d, _, fs in os.walk(inp, onerror=lambda e: bad.append(f"{os.path.relpath(e.filename, data)} (unreadable)"), followlinks=True):
             for f in fs:
                 p = os.path.join(d, f)
                 out.append((os.path.relpath(p, data), p))
@@ -69,18 +69,27 @@ def entries(data, inp):
 
 
 def look(p):
-    """→ (size, real path, sha256 or None); does not resolve to a file → None. sha256: h when the real path is a blob
-    (<h2>/<h>)."""
+    """→ (size, mtime_ns) of the readable regular file p resolves to, else None."""
     try:
         st = os.stat(p)
     except OSError:
         return None
-    if not os.path.isfile(p):
+    if not stat.S_ISREG(st.st_mode) or not os.access(p, os.R_OK):
         return None
-    real = os.path.realpath(p)
-    h = os.path.basename(real)
-    is_blob = SO.HASH_RE.fullmatch(h) and os.path.basename(os.path.dirname(real)) == h[:2]
-    return st.st_size, real, h if is_blob else None
+    return st.st_size, st.st_mtime_ns
+
+
+def usable(p, size, mtime_ns):
+    """p is a regular file of this account (not a link), writable by nobody else, of size bytes and mtime mtime_ns → its stat,
+    else None."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
+            or st.st_size != size or st.st_mtime_ns != mtime_ns):
+        return None
+    return st
 
 
 def live_jobs():
@@ -122,39 +131,6 @@ def clean_old(root):
             shutil.rmtree(d, ignore_errors=True)
 
 
-def _record(p):
-    """The record next to blob p (proto.BLOB_STAT: size and mtime when its sha256 was checked), when it is a file of this account."""
-    try:
-        fd = os.open(p + proto.BLOB_STAT, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
-        return os.read(fd, 256).decode(errors="replace").strip() if os.fstat(fd).st_uid == os.getuid() else None
-    finally:
-        os.close(fd)
-
-
-def usable(p, h, size, check):
-    """Blob p can stand for content h: a regular file of this account (not a link) of size bytes, writable by nobody else, whose
-    sha256 is known to match: its record holds its current size and mtime, or (check) its sha256 is h now → its stamp (size and
-    mtime, proto.BLOB_STAMP), else None. A file of ours that others could write is closed first when checking (a record from
-    before does not count)."""
-    try:
-        st = os.lstat(p)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != size:
-        return None
-    stamp = proto.BLOB_STAMP.format(size=st.st_size, mtime_ns=st.st_mtime_ns)
-    if st.st_mode & 0o022:
-        if not check:
-            return None
-        os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o022)
-    elif _record(p) == stamp:
-        return stamp
-    return stamp if check and C.sha256(p) == h else None
-
-
 def private_root(root):
     """The local root is a private dir of this account → True; else say so (inputs are read in place) → False."""
     if C.private_dir(root):
@@ -164,16 +140,21 @@ def private_root(root):
     return False
 
 
+def local(root, rel):
+    return os.path.join(root, proto.ROOT["data"], rel)
+
+
 def prepare(data, key, root, inputs):
     data = os.path.abspath(data)
-    found, miss = [], []
+    found, miss = {}, []
     for inp in inputs:
         e, m = entries(data, os.path.abspath(inp))
-        found += e
+        for rel, p in e:
+            found.setdefault(rel, p)
         miss += m
     with ThreadPoolExecutor(PAR) as ex:
-        info = list(ex.map(lambda e: look(e[1]), found))
-    miss += [f"{r} (does not resolve to a file)" for (r, _), x in zip(found, info) if x is None]
+        info = dict(zip(found, ex.map(look, found.values())))
+    miss += [f"{r} (not a readable file)" for r, x in info.items() if x is None]
     if miss:
         print(f"missing inputs: {len(miss)} ({'; '.join(miss[:5])}{' …' if len(miss) > 5 else ''})", file=sys.stderr)
         return MISSING
@@ -185,16 +166,15 @@ def prepare(data, key, root, inputs):
     view = os.path.join(root, "views", key)
     shutil.rmtree(view, ignore_errors=True)
     todo = []
-    for (rel, _), (size, real, h) in zip(found, info):
+    for rel, src in found.items():
+        size, mtime_ns = info[rel]
         p = os.path.join(view, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        local = os.path.join(root, proto.blob(h)) if h else None
-        if local and usable(local, h, size, check=False):  # checked earlier (record holds); otherwise the copy checks it
-            os.symlink(local, p)
+        if usable(local(root, rel), size, mtime_ns):
+            os.symlink(local(root, rel), p)
         else:
-            os.symlink(real, p)
-            if h:
-                todo.append([rel, real, size, h])
+            os.symlink(src, p)
+            todo.append([rel, src, size, mtime_ns])
     C.atomic_write(view + ".todo.json", json.dumps(todo))
     print(view)
     return 0
@@ -210,22 +190,27 @@ def alive(pid):
     return True
 
 
+def drop_stale_tmp(d):
+    """Remove temp files left by stopped copies (<name>.<pid>.tmp, pid dead) under d."""
+    for top, _, fs in os.walk(d):
+        for f in fs:
+            pid = f[:-len(proto.TMP)].rsplit(".", 1)[-1] if f.endswith(proto.TMP) else ""
+            if pid.isdigit() and not alive(int(pid)):
+                try:
+                    os.remove(os.path.join(top, f))
+                except OSError:
+                    pass
+
+
 def copy(root, key):
     t0 = time.time()
     root = os.path.abspath(root)
     if not private_root(root):
         return 0
     view = os.path.join(root, "views", key)
-    todo = json.load(open(view + ".todo.json"))
-    for p in glob.glob(os.path.join(root, "blobs", "*", "*" + proto.TMP)):  # left by a stopped copy (<h>.<pid>.tmp)
-        try:
-            if not alive(int(p.rsplit(".", 2)[1])):
-                os.remove(p)
-        except (ValueError, IndexError, OSError):
-            pass
-    by = {}
-    for rel, real, size, h in todo:
-        by.setdefault(h, [real, size, []])[2].append(rel)
+    with open(view + ".todo.json") as f:
+        todo = json.load(f)
+    drop_stale_tmp(os.path.join(root, proto.ROOT["data"]))
     others = [d for d in jobs_dirs(root).values() if d != root]
     lock = os.path.join(os.path.dirname(root), f".{proto.STAGE_DIR_PREFIX}{os.getuid()}.lock")
     try:
@@ -238,54 +223,88 @@ def copy(root, key):
             print(f"the copy lock {lock} belongs to another account; not copying, reading in place")
             return 0
         fcntl.flock(lk, fcntl.LOCK_EX)  # one copy at a time on this node: no other copy between the space check and the copy
-        need = sum(size for h, (_, size, _) in by.items()
-                   if not usable(os.path.join(root, proto.blob(h)), h, size, check=False)
-                   and not any(usable(os.path.join(o, proto.blob(h)), h, size, check=False) for o in others))
+        need = sum(size for rel, _, size, mt in todo
+                   if not usable(local(root, rel), size, mt) and not any(usable(local(o, rel), size, mt) for o in others))
         free = shutil.disk_usage(root).free
         if free - need < KEEP_GB * 1024 ** 3:
             print(f"local disk has {free / 1024 ** 3:.0f} GB; copying {need / 1024 ** 3:.0f} GB would leave less than {KEEP_GB:.0f} GB, not copying, reading in place")
             return 0
-        return _copy(root, view, by, others, t0)
+        return _copy(root, view, todo, others, t0)
     finally:
         os.close(lk)
 
 
-def _copy(root, view, by, others, t0):
-    """Each blob: already here and known to match (record, else sha256 now), else hard-linked from another job of ours whose copy
-    is known to match (the linked file must still have the size and mtime checked), else copied from the original with its sha256
-    checked while copying; then closed to others, recorded, and the view repointed. A blob whose content does not match is not used."""
-    n = dict(copied=0, linked=0, had=0, bytes=0)
-    bad = []
+def md5_of(f):
+    """MD5 of the open file f, read from the start."""
+    f.seek(0)
+    h = hashlib.md5()
+    for b in iter(lambda: f.read(CHUNK), b""):
+        h.update(b)
+    return h.hexdigest()
 
+
+def put_copy(src, dst, size, mtime_ns):
+    """Copy src to dst (temp + rename): MD5 of the bytes read and of the temp file must match, size must be size; closed to
+    group and others, mtime set to mtime_ns, fsynced. Mismatch → OSError, dst untouched."""
+    def make(tmp):
+        h = hashlib.md5()
+        with open(src, "rb") as fi, open(os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "w+b") as fo:
+            for b in iter(lambda: fi.read(CHUNK), b""):
+                h.update(b)
+                fo.write(b)
+            fo.flush()
+            if md5_of(fo) != h.hexdigest():
+                raise OSError(f"{src}: the written copy does not match the bytes read (MD5)")
+            got = os.fstat(fo.fileno()).st_size
+            if got != size:
+                raise OSError(f"{src}: size {got}, expected {size}")
+            os.fchmod(fo.fileno(), stat.S_IMODE(os.fstat(fi.fileno()).st_mode) & ~0o022)
+            os.utime(fo.fileno(), ns=(mtime_ns, mtime_ns))
+            os.fsync(fo.fileno())
+    C.atomic_put(dst, make)
+
+
+def put_link(q, st, dst, size, mtime_ns):
+    """Hard-link q (lstat st) to dst (temp + rename) when the link is still that file and usable → True; else dst untouched → False."""
+    def make(tmp):
+        os.link(q, tmp, follow_symlinks=False)
+        t = usable(tmp, size, mtime_ns)
+        if not t or (t.st_dev, t.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(f"{q} changed while linking")
+    try:
+        C.atomic_put(dst, make)
+        return True
+    except OSError:
+        return False
+
+
+def _copy(root, view, todo, others, t0):
+    """Each file: its local copy is usable, else hard-linked from another job's usable copy, else copied from the original; then the
+    view link is repointed at it. The original must still have the size and mtime from the check."""
     def one(item):
-        h, (real, size, rels) = item
-        dst = os.path.join(root, proto.blob(h))
+        rel, src, size, mtime_ns = item
+        dst = local(root, rel)
         try:
-            if usable(dst, h, size, check=True):
-                n["had"] += 1
+            if look(src) != (size, mtime_ns):
+                raise OSError("changed since the check")
+            if usable(dst, size, mtime_ns):
+                how = "had"
+            elif any((st := usable(local(o, rel), size, mtime_ns)) and put_link(local(o, rel), st, dst, size, mtime_ns) for o in others):
+                how = "linked"
             else:
-                src, stamp = next(((q, s) for q in (os.path.join(o, proto.blob(h)) for o in others)
-                                   if (s := usable(q, h, size, check=True))), (None, None))
-                if src and C.atomic_copy(src, dst, link=True, size=size) and SO.stamp(dst) == stamp:
-                    n["linked"] += 1
-                else:
-                    C.atomic_copy(real, dst, size=size, sha=h)
-                    n["copied"] += 1
-                    n["bytes"] += size
-                    mode = stat.S_IMODE(os.lstat(dst).st_mode)
-                    if mode & 0o022:  # copied with the original's mode: nobody else may write a blob we rely on
-                        os.chmod(dst, mode & ~0o022)
-            if _record(dst) != SO.stamp(dst):
-                SO.record(root, h)
-        except OSError as e:
-            bad.append(f"{os.path.basename(rels[0])}: {e}")
-            return
-        for rel in rels:
+                put_copy(src, dst, size, mtime_ns)
+                how = "copied"
             C.atomic_link(dst, os.path.join(view, rel))
+        except OSError as e:
+            return "bad", f"{os.path.basename(rel)}: {e}"
+        return how, size
     with ThreadPoolExecutor(min(PAR, 8)) as ex:
-        list(ex.map(one, sorted(by.items(), key=lambda x: x[1][2][0])))
-    print(f"{time.strftime('%F %T')} inputs copied to local {view}: {len(by) - len(bad)}/{len(by)} files (new {n['copied']} "
-          f"{n['bytes'] / 1024 ** 3:.1f} GB, hard-linked {n['linked']}, already present {n['had']}), {time.time() - t0:.0f} s"
+        res = list(ex.map(one, sorted(todo)))
+    n = {k: sum(1 for h, _ in res if h == k) for k in ("copied", "linked", "had")}
+    gb = sum(x for h, x in res if h == "copied") / 1024 ** 3
+    bad = [x for h, x in res if h == "bad"]
+    print(f"{time.strftime('%F %T')} inputs copied to local {view}: {len(res) - len(bad)}/{len(res)} files (new {n['copied']} "
+          f"{gb:.1f} GB, hard-linked {n['linked']}, already present {n['had']}), {time.time() - t0:.0f} s"
           + (f"; {len(bad)} were not copied, reading in place ({'; '.join(bad[:3])})" if bad else ""))
     return 0
 

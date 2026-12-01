@@ -329,7 +329,7 @@ def check_specs(r, M):
             M.MACHINES[fake] = dict(label=fake, hostname=r"\A\Z", ssh="-", scheduler="resident", root="/check/root",
                                     conda=("/check/conda", "base"), envs=envs, workers=[dict(cpus=1)])
             try:
-                EV.build_script(fake, n, store="/check/root/blobs")
+                EV.build_script(fake, n, store="/check/root/pkgs")
             except Exception as e:  # noqa: BLE001
                 r.bad(g, f"env description {n} (torch variant {v}) cannot generate an env build script: {type(e).__name__}: {e}")
             finally:
