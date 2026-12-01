@@ -11,7 +11,7 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
                    rtq (taskq.py add --spec-stdin and status --json in that bundle, the way the hub sends tasks)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
-Uses the production ssh command lines (common.SSH; RELAY_SSH and TUNNEL_SSH unset), not test options. Writes only
+Uses the production ssh command line (common.ssh_argv; TASKQ_SSH unset), not test options. Writes only
 temp dirs on this machine (also reached through ssh); kills nothing.
     TQTEST_SSH_HOST=<destination> python3 queue/test_real_ssh.py
 """
@@ -36,8 +36,7 @@ import fixture  # noqa: E402
 fixture.use()
 # fixture.use() puts noremote/ (ssh that always fails) before the real ssh; this test is the one place that wants the real one
 os.environ["PATH"] = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != fixture.NOREMOTE)
-for v in ("RELAY_SSH", "TUNNEL_SSH"):
-    os.environ.pop(v, None)
+os.environ.pop("TASKQ_SSH", None)
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 
@@ -66,7 +65,7 @@ if rc != 0 or out != token:
     print(f"FAIL:TQTEST_SSH_HOST={HOST} must log into this machine as this user without a prompt "
           f"(exit {rc}: {(err or out).strip()[-300:]})")
     sys.exit(1)
-ok(f"{HOST} reaches this machine (reads a file just written here) with the production ssh options {C.SSH[1:]}", True)
+ok(f"{HOST} reaches this machine (reads a file just written here) with the production ssh options {C.SSH_OPTS}", True)
 
 # ---------------- common.run ----------------
 tricky = "x='a b'; printf '%s|' \"$x\" '$HOME' \"it's\" \"$((6*7))\"\necho\necho line2"
@@ -135,11 +134,6 @@ ok("relay_remote.rtq: taskq.py add --spec-stdin over ssh (spec on stdin), status
 sys.path.insert(0, os.path.join(CORE, "sync"))
 import tunnel  # noqa: E402
 
-wrap = os.path.join(T, "ssh_to_host")
-with open(wrap, "w") as f:
-    f.write(f"#!/bin/sh\nshift\nexec {shlex.join(C.SSH)} {shlex.quote(HOST)} \"$@\"\n")
-os.chmod(wrap, 0o755)
-tunnel.SSH = [wrap]
 src = os.path.join(T, "src dir")
 files = {"a/b c.bin": os.urandom(3000), "top's.txt": b"top\n", "d e/f.txt": b"x" * 10}
 for p, b in files.items():

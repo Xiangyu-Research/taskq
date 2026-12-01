@@ -549,6 +549,7 @@ ENV = dict(
     TASKQ_AGENT_CODE=("test", "the agent.py the hub serves instead of sync/agent.py (tests only)"),
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
     TASKQ_REAL_SSH=("test", "the ssh xssh runs for machines without an agent (default ssh; tests point it at a fake)"),
+    TASKQ_SSH=("test", "replaces xssh as the ssh command for machines without an agent (common.ssh_argv; tests point it at a fake ssh)"),
     TASKQ_DATA=("run", "this process's data dir (run_task.sh, worker_start.sh set it from cfg.data_dir for the task's command); when unset cfg.data_dir derives it from TASKQ_ROOT or the store's data"),
     TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, Slurm job submission, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),

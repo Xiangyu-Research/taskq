@@ -46,7 +46,7 @@ FAKE = os.path.join(T, "fake_ssh")
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
-os.environ.update(RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
+os.environ.update(TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
                   TUNNEL_POLL="0.1", TUNNEL_LOCK=os.path.join(T, "lock"),
                   TASKQ_LAST=os.path.join(T, "last"),
                   PATH=BIN + ":" + os.environ["PATH"])
@@ -1979,14 +1979,14 @@ def test_deploy_safety():
     r = fixture.tmpdir(dir=T, prefix="ds_")
     with mpatch(NAME, root=r):
         relay.deploy(NAME, "good", src)
-        os.environ["RELAY_SSH"] = cut
+        os.environ["TASKQ_SSH"] = cut
         try:
             relay.deploy(NAME, "half", src)
             raise AssertionError("a partial transfer should fail")
         except RuntimeError:
             pass
         finally:
-            os.environ["RELAY_SSH"] = FAKE
+            os.environ["TASKQ_SSH"] = FAKE
         assert os.readlink(os.path.join(r, "code", "current")) == "good" and not os.path.exists(os.path.join(r, "code", "half")), \
             os.listdir(os.path.join(r, "code"))
         ok("push bundle: partial transfer → fail, install nothing, leave current alone")

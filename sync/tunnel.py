@@ -42,7 +42,6 @@ STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
 RETRY = float(os.environ.get("TUNNEL_RETRY", 10))
-SSH = shlex.split(os.environ.get("TUNNEL_SSH", os.path.join(HERE, "xssh")))
 LOCK = os.environ.get("TUNNEL_LOCK")
 IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
 EXITING = 3  # seconds our server that is exiting (idle) may still hold bind without answering; "other" only if it lasts
@@ -105,12 +104,12 @@ def account_state(*parts):
 
 
 def ssh(name, cmd, check=True, input=None, timeout=300):
-    """Run one short command on machine name (xssh <name>), bounded there too so a hang in storage leaves no process."""
-    r = subprocess.run(SSH + [name, f"timeout -k 10 {timeout - 15} bash -c {shlex.quote(cmd)}"], input=input, capture_output=True, text=True,
-                       timeout=timeout)
-    if check and r.returncode:
-        raise RuntimeError(f"ssh {name} failed ({r.returncode}): {r.stderr.strip()[-300:]}")
-    return r.stdout
+    """Run one short command on machine name (common.run_on, bounded there too) → its output; it fails → RuntimeError with
+    check, else the output it gave ("" on a timeout)."""
+    rc, out, err = core().run_on(name, cmd, timeout, input=input)
+    if check and rc:
+        raise RuntimeError(f"ssh {name} failed ({rc}): {err.strip()[-300:]}")
+    return out
 
 
 def md5_of(path):

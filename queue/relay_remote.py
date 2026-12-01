@@ -55,10 +55,6 @@ def root(name):
 
 
 
-def ssh_argv():
-    return shlex.split(os.environ.get("RELAY_SSH", C.XSSH)) + C.SSH[1:]  # RELAY_SSH is for tests only
-
-
 def unreachable(name):
     """Why not to contact that machine now, None to go ahead: paused (taskq pause); its agent has not called lately (agent=True);
     its persistent ssh connection is down (ssh_master: opening another could fail its sign-in, and repeated failures lock the
@@ -71,7 +67,7 @@ def unreachable(name):
     if m.get("agent"):
         argv, why = [C.XSSH, "--machine", name, "-O", "check"], "its agent has not called lately"
     elif m.get("ssh_master") and m.get("ssh"):
-        argv, why = ssh_argv()[:1] + ["-O", "check", m["ssh"]], "its persistent ssh connection is down"
+        argv, why = C.ssh_argv()[:1] + ["-O", "check", m["ssh"]], "its persistent ssh connection is down"
     else:
         return None
     import subprocess
@@ -91,15 +87,11 @@ def site_argv(name, cmd, timeout=300):
     """Argument list for running one shell command on an executor, the way mtab.via says (common.argv_on): here in the home dir
     with hub-only variables removed (proto.HUB_ONLY_ENV), the same as when logging in over ssh; through its resident agent
     (agent=True, xssh, sync/agent_box.py); or over ssh, with a remote timeout too. No way there: mtab.Unreachable."""
-    return C.argv_on(name, cmd, timeout, ssh=ssh_argv())
+    return C.argv_on(name, cmd, timeout)
 
 
 def rsh(name, cmd, input=None, timeout=300):
-    try:
-        argv = site_argv(name, cmd, timeout)
-    except LookupError as e:
-        return 255, "", str(e)
-    return C.run(argv, None, timeout, input=input)
+    return C.run_on(name, cmd, timeout, input=input)
 
 
 def prefix(name, guard=None, bundle=None):

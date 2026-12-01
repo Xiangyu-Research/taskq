@@ -225,7 +225,12 @@ def du(paths, skip_top=(), follow=False):
 # ---------------- Run commands (locally or over ssh) ----------------
 # ssh stand-in: machines with agent=True go through their resident agent, the rest through ssh (sync/agent_box.py)
 XSSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync", "xssh")
-SSH = [XSSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+
+def ssh_argv():
+    """The ssh command line for machines reached over ssh: xssh, or the fake ssh TASKQ_SSH names (tests only)."""
+    return [os.environ.get("TASKQ_SSH") or XSSH, *SSH_OPTS]
 
 
 def remote_timeout(cmd, timeout):
@@ -233,14 +238,14 @@ def remote_timeout(cmd, timeout):
     return f"timeout -k 10 {max(int(timeout) - 15, 10)} {cmd}"
 
 
-def run(cmd, host=None, timeout=120, input=None, ssh=None):
+def run(cmd, host=None, timeout=120, input=None):
     """Run a command -> (exit code, stdout, stderr). A list runs locally; a string runs via bash -c locally, or on host (ssh name)
     when given. Timeout or failed to start -> (124, "", reason). A broken ssh returns 255. Remote commands are also limited there
     (remote_timeout), so no stuck process is left behind."""
     import shlex
     import subprocess
     if isinstance(cmd, str):
-        cmd = ["bash", "-c", cmd] if host is None else (ssh or SSH) + [host, remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
+        cmd = ["bash", "-c", cmd] if host is None else ssh_argv() + [host, remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
     elif host is not None:
         raise ValueError("list commands run locally only")
     try:
@@ -250,22 +255,22 @@ def run(cmd, host=None, timeout=120, input=None, ssh=None):
         return _proto().EXIT["timeout"], "", str(e)
 
 
-def argv_on(name, cmd, timeout=300, ssh=None):
+def argv_on(name, cmd, timeout=300):
     """Argument list that runs one shell command on machine name, as mtab.via says: here in the home dir with the hub-only
-    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh: the ssh argument
-    list, default SSH). Away from here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
+    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh_argv). Away from
+    here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
     import shlex
     how, to = _cfg().mtab().via(name)
     if how == "here":
         return ["env", *[a for v in _proto().HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
     wrapped = remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
-    return [XSSH, "--machine", to, wrapped] if how == "agent" else (ssh or SSH) + [to, wrapped]
+    return [XSSH, "--machine", to, wrapped] if how == "agent" else ssh_argv() + [to, wrapped]
 
 
-def run_on(name, cmd, timeout=120, input=None, ssh=None):
+def run_on(name, cmd, timeout=120, input=None):
     """Run one shell command on machine name (argv_on) -> (exit code, stdout, stderr) as run(); no way there -> (255, "", why)."""
     try:
-        argv = argv_on(name, cmd, timeout, ssh)
+        argv = argv_on(name, cmd, timeout)
     except LookupError as e:
         return 255, "", str(e)
     return run(argv, None, timeout, input=input)

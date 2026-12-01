@@ -46,7 +46,7 @@ RWD = os.path.join(HOME, ".local/state/taskq/tunnel")  # work dir on the other s
 os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
-    f.write('#!/bin/bash\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\ncd "$HOME" && exec bash -c "$*"\n')
+    f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\ncd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
 os.makedirs(os.path.join(T, "bin"))
 with open(os.path.join(T, "bin", "curl"), "w") as f:
@@ -58,7 +58,7 @@ with open(os.path.join(T, "sitecustomize.py"), "w") as f:
             f"for h in ({HOST!r}, {HOST2!r}):\n"
             "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h)\n")
 PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_port
-ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
+ENV = dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
            TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="1.5", TUNNEL_RETRY="0.2", PATH=os.path.join(T, "bin") + ":" + os.environ["PATH"], PYTHONPATH=T)
 

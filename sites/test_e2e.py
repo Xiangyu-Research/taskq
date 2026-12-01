@@ -78,7 +78,7 @@ HS = os.path.join(T, "hs")  # the hub's state dir (the state setting): hub queue
 PROJ = os.path.join(T, "proj")  # the project dir (TASKQ_PROJECT): its .taskq.toml
 for d in (BIN, ORDER, HOOK, PROJ, os.path.join(CONF, "specs"), os.path.join(HS, "taskq"), os.path.join(T, "tmp_hub")):
     os.makedirs(d)
-# fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like relay_remote.site_argv for ssh=None); each machine gets its own temp dir
+# fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like common.argv_on for ssh=None); each machine gets its own temp dir
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nhost=$1; shift\n'
             f'export TMPDIR={T}/tmp_$host; mkdir -p "$TMPDIR"\n'
@@ -162,7 +162,7 @@ with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
             + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
 
 os.environ.update(
-    TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
+    TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], TASKQ_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
@@ -281,7 +281,7 @@ def worker_jobs(root):
 
 
 def run_local(name, cmd, timeout, input=None):
-    return C.run_on(name, cmd, timeout, input=input, ssh=[FAKE])
+    return C.run_on(name, cmd, timeout, input=input)
 
 
 def setup_common():

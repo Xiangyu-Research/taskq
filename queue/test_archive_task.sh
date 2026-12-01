@@ -45,7 +45,7 @@ chmod +x "$T/bin/ssh"
 PORT=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fixture; print(fixture.free_port(12000, 14000))' "$HERE/testdata")
 export TASKQ_CONFIG=$T/config HOME=$T/home PATH=$T/bin:$PATH TASKQ_DATA=$T/hub TASKQ_STATE=$T/state TASKQ_DIR=$T/taskq \
        TUNNEL_URL=http://127.0.0.1:$PORT TUNNEL_BIND=127.0.0.1:$PORT TUNNEL_LOCK=$T/lock TUNNEL_IDLE=3 TUNNEL_POLL=0.1 \
-       TUNNEL_SSH=$T/bin/ssh
+       TASKQ_SSH=$T/bin/ssh
 
 KEY=D101_alpha/V_save/0 OUT=results/D101_alpha/V_save__PlanM__full/frag_0 SAFE=D101_alpha__V_save__0
 echo "$OUT/final.ckpt" > "$T/badrel"

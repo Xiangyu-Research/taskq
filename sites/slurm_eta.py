@@ -68,19 +68,13 @@ def reachable(name):
     return not RR.unreachable(name)
 
 
-def rsh(name, cmd):
-    import relay_remote as RR
-    rc, out, err = RR.rsh(name, cmd, timeout=FETCH_TIMEOUT)
-    return rc, out, err
-
-
 def site_users(sites):
     """{machine: Slurm user name}, cached in users.json; read once per machine with `echo $USER`."""
     d = home()
     cache = load_json(d, "users", {})
     for name in sites:
         if name not in cache and reachable(name):
-            rc, out, _ = rsh(name, "echo $USER")
+            rc, out, _ = C.run_on(name, "echo $USER", FETCH_TIMEOUT)
             if rc == 0 and out.strip():
                 cache[name] = out.strip().splitlines()[-1]
     save_json(d, "users", cache)
@@ -97,7 +91,7 @@ def fetch_cmd(partition):
 
 
 def fetch(name, partition):
-    rc, out, err = rsh(name, fetch_cmd(partition))
+    rc, out, err = C.run_on(name, fetch_cmd(partition), FETCH_TIMEOUT)
     if rc != 0 or "@@CONF" not in out:
         sys.exit(f"taskq site eta: reading {partition} through {name} failed: {(err or out).strip()[-500:]}")
     return out

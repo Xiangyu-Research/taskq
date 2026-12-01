@@ -109,12 +109,12 @@ shutil.rmtree(os.path.join(TMP, proto.ETA))
 calls = []
 
 
-def fake_rsh(name, cmd):
+def fake_run_on(name, cmd, timeout=120, input=None):
     calls.append(name)
     return (0, "me\n", "") if cmd == "echo $USER" else (0, RAW, "")
 
 
-E.rsh, E.reachable = fake_rsh, (lambda name: name == "site-slurm2")
+E.C.run_on, E.reachable = fake_run_on, (lambda name: name == "site-slurm2")
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
     rc = E.main([])
