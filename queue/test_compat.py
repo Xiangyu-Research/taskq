@@ -39,7 +39,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
-OLD = "bc2dbda"  # the format 3 cutover (11-28): self migrate --apply moved every executor to a bundle at least this new
+OLD = "f2abd7a"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
 VERSION = 1
@@ -65,7 +65,6 @@ MACHINE = "site-slurm"  # the queue is this executor's own queue (R/queue); the 
 RUN_TASK = os.path.join(T, "run_task_stub.sh")  # stands in for run_task.sh: the worker starts it, it exits at once
 with open(RUN_TASK, "w") as f:
     f.write("#!/bin/bash\nexit 0\n")
-fails = 0
 
 # A worker without its main loop: the given core's consume.Worker, its queue methods called step by step. argv: queue dir of that
 # core, the taskq.py its tq / claim call, steps (JSON). Prints one line "@@RESULT <JSON>": one result per step.
@@ -118,10 +117,7 @@ with open(DRIVER_PY, "w") as f:
     f.write(DRIVER)
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def env_for(core, q, data, **kw):
@@ -418,4 +414,4 @@ if have(OLD):
 else:
     print(f"SKIP:commit {OLD} is not in the git history (shallow clone): old worker / old core checks not run")
 
-sys.exit(1 if fails else 0)
+fixture.finish()
