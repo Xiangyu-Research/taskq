@@ -1562,7 +1562,13 @@ def test_ws():
             sp = specs[WS.key_of(os.path.realpath(ws), n)]
             key = sp["key"]
             relay.taskq.ST().claim_new(key, dict(worker=NAME))
-            assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
+            pushes, real_op = [], RM.store_op
+            RM.store_op = lambda op, a, **kw: (pushes.append(a) if op == "push" else None) or real_op(op, a, **kw)
+            try:
+                assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
+            finally:
+                RM.store_op = real_op
+            assert pushes and all(p.get("copy") for p in pushes), "a workspace copy is pushed as a copy, never hard-linked"
             sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
             copy = os.path.join(D, sp["out"])
             assert sent["step"] == n and sent["to"] == NAME and sorted(f[0] for f in sent["files"]) == sorted(
@@ -1589,7 +1595,7 @@ def test_ws():
             assert not os.path.exists(copy) and all(C.under(p, sp["out"]) or S.safe(key) in p for p in gone), gone
             assert not os.path.exists(os.path.join(D, proto.ABS)) or not os.listdir(os.path.join(D, proto.ABS)), "empty parents go"
             relay.taskq.ST().claim_drop(key)
-    ok("workspace steps (inside the store data dir and outside it): staged as a copy without taskq's own dir, the sent list recorded; "
+    ok("workspace steps (inside the store data dir and outside it): staged as a copy (pushed with copy: no hard link on the same disk) without taskq's own dir, the sent list recorded; "
        "the command runs in the copy; fetched back and merged (a file the task deleted is deleted, a local file stays), done marker "
        "last, part logs in both log dirs; done on the store by facts, done and collect; drop removes the copy over there, its "
        "logs and the dirs it leaves empty, nothing else; the second step sees the first step's results and the deleted file stays deleted")

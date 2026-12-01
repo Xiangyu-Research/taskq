@@ -784,10 +784,10 @@ def rounds(name, mode, serve, files, plan, got, still):
     return bad
 
 
-def push(name, src, dst, rels):
+def push(name, src, dst, rels, link=True):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
-    match a few times (ROUNDS); return the ones still bad (deleted there)."""
+    match a few times (ROUNDS); return the ones still bad (deleted there). link: on the same machine, hard links where possible."""
     files = {}
     for r in rels:
         st = os.stat(os.path.join(src, r))
@@ -795,7 +795,7 @@ def push(name, src, dst, rels):
     total = sum(v[0] for v in files.values())
     if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
-        return local_copy(src, home_path(dst), files, link=True)
+        return local_copy(src, home_path(dst), files, link=link)
     lk = take_lock(name)
     serve = Session(files, src=src)
     try:

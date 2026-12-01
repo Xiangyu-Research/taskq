@@ -473,7 +473,7 @@ def op_export(A):
 def op_push(A):
     """to: executor; files [[relative path, path here]]; into: "data" or "pkgs" → put each file at that relative path under the
     executor's R/<into> (tunnel.push: a file already there with the same size and mtime is skipped; same host: hard link when
-    possible) → relative paths not transferred."""
+    possible, unless copy: a workspace copy, whose step may change its files in place) → relative paths not transferred."""
     T = mods()[3]
     R = root()
     troot = reach(A["to"])
@@ -489,7 +489,7 @@ def op_push(A):
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
             rels.append(r)
-        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels))
+        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
