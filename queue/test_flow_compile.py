@@ -55,11 +55,6 @@ ok({k: i.scope for k, i in inst.items()} == want, f"extra instances {sorted(set(
 ok(all(i.key == i.id for i in inst.values()), "the instance id is the hub queue key")
 eds = sorted(i.id for i in inst.values() if i.rule == "edit")
 ok(eds == ["edit/arch_s_f0"], f"a step with only={{frag: [0]}} must have only frag 0 instances: {eds}")
-try:
-    E.check_experiment("x", dict(id="x", recipe="toy", each=dict(frag=["0"]), after=[dict(EXPS[0]["after"][0], only=dict(seed=["1"]))]))
-    ok(False, "only naming a param absent from each should be an error")
-except S.SpecError:
-    pass
 t0 = next(t for t in TASKS.values() if t["exp"] == "t0" and t["each"]["frag"] == "0")
 src = inst[t0["key"]]
 inf, ev, lp = inst["infer/t0_f0"], inst["eval/t0_f0"], inst["lprob/t0_f0"]

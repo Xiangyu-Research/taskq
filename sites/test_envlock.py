@@ -460,7 +460,7 @@ again = open(p).read()
 strip = lambda t: re.sub(r'"created": "[^"]*"', "", t)  # noqa: E731
 ok("locking the same input again: the file is the same except created, the hash does not change", strip(first) == strip(again) and M.spec_hash("base") == sha(yml + canon))
 ok("the second run builds no wheel (it uses the record in wheelhouse/built)", not any(c[0] == "wheel" for c in CALLS))
-ok("the helper Python is unpacked once", sum("unpacking Python 3.11.18" in m for m in LOG) <= 1)
+ok("the helper Python is unpacked once", sum(m.startswith("unpacking Python") for m in LOG) <= 1)
 CALLS.clear()
 lk0.lock("base")
 ok("without --build-sdist a wheel built earlier is still used: same lock, nothing of the source package fetched or run",

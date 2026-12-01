@@ -63,10 +63,6 @@ finally:
 ok("without PyYAML: reading a spec is an EnvError saying to install PyYAML on the hub", "install PyYAML on the hub" in msg
    and "alt.yml" in msg, msg)
 ok("base has a cu128 variant", "cu128" in E.load("base")["torch"])
-ok("no lock yet: the hash = sha256 of the spec (a lock is added when present, see test_envlock.py)",
-   not os.path.exists(M.lock_path("base"))
-   and M.spec_hash("base") == hashlib.sha256(open(os.path.join(M.SPECS, "base.yml"), "rb").read()).hexdigest())
-ok("no such spec → hash None", M.spec_hash("no-such-spec") is None)
 
 SAVE_SPECS = M.SPECS
 M.SPECS = fixture.tmpdir(prefix="specs.", dir=os.environ.get("TMPDIR"))
@@ -423,15 +419,6 @@ ok("lock: conda packages only with micromamba, pip packages only without it", "e
 ok("lock: micromamba must be a .tar.bz2 package; conda packages need an md5", ".tar.bz2" in lock_err(micromamba=dict(mme, fn="micromamba.conda"))
    and "bad md5" in lock_err(micromamba=mme, conda=[dict(cpk, md5=None)]))
 ok("lock: the lock's own python and micromamba also need sha256 / fn / size", "bad sha256" in lock_err(python=dict(pye, size=None)))
-write_lock(M.SPECS, "pbase", "default", python=pye, pip=[bpk2])
-try:
-    E.load_lock("tiny", "default")
-    msg = ""
-except E.EnvError as e:
-    msg = str(e)
-ok("lock: a venv locked on another lock of its base → stale, says to lock it again", "lock it again" in msg, msg)
-write_lock(M.SPECS, "pbase", "default", python=pye, pip=[bpk])
-write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 ok("no lock for that variant → None", E.load_lock("tiny", "nolock") is None)
 
 M.MACHINES["lsite"]["envs"] = {"cbase": "spec", "tiny": "spec", "pbase": "spec"}

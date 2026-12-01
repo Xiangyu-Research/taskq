@@ -83,13 +83,6 @@ def have_place(tmp):
         assert "bad path" in str(e), e
     ok("have: a path through .. is refused")
 
-    import base64
-    texts = {"ds/x/params.json": base64.b64encode(b"{}").decode(), "ds/y/note.txt": base64.b64encode(b"hi").decode()}
-    r = rpy("x", "place", dict(texts=texts, files=[a, ["ds/x/late.bin", 5, 0]]))
-    assert r == dict(missing=["ds/x/late.bin"]), r
-    assert open(os.path.join(D, "ds/x/params.json")).read() == "{}" and open(os.path.join(D, "ds/y/note.txt")).read() == "hi"
-    assert not [f for dp, _, fs in os.walk(D) for f in fs if f.endswith(".tmp")]
-    ok("place: writes the texts (no temp file left) and reports the files still not there")
     late = put(os.path.join(tmp, "src"), "ds/x/late.bin", 5)
     os.makedirs(os.path.join(D, "ds/x"), exist_ok=True)
     shutil.copy2(os.path.join(tmp, "src", "ds/x/late.bin"), os.path.join(D, "ds/x/late.bin"))

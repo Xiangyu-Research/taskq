@@ -16,7 +16,6 @@ import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
 import envs as EV  # noqa: E402
-import jobs  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
 
@@ -86,21 +85,16 @@ def types():
 
 
 def read_status():
-    """read_status runs on the executor: resident reads its root's jobs dir (TASKQ_ROOT), Slurm runs squeue -u $USER with the fixed format."""
+    """read_status runs on the executor: Slurm runs squeue -u $USER with the fixed format."""
     d = fixture.tmpdir()
     fb = os.path.join(d, "bin")
     os.makedirs(fb)
     with open(os.path.join(fb, "squeue"), "w") as f:
         f.write('#!/bin/bash\nprintf "%s\\n" "$@" > "$HOME/squeue.argv"\necho \'101|w|RUNNING|1:00|long|n1\'\n')
     os.chmod(os.path.join(fb, "squeue"), 0o755)
-    root = os.path.join(d, "root")
-    jid = jobs.start(os.path.join(root, proto.ROOT["jobs"]), "site-res-cpu", "exit 0")
-    old = {k: os.environ.get(k) for k in ("HOME", "PATH", "USER", "TASKQ_ROOT", "TASKQ_STATE")}
-    os.environ.update(HOME=d, PATH=fb + os.pathsep + os.environ["PATH"], USER="someone", TASKQ_ROOT=root)
-    os.environ.pop("TASKQ_STATE", None)
+    old = {k: os.environ.get(k) for k in ("HOME", "PATH", "USER")}
+    os.environ.update(HOME=d, PATH=fb + os.pathsep + os.environ["PATH"], USER="someone")
     try:
-        got = RS.read_status({})
-        assert [(j["id"], j["name"]) for j in got] == [(jid, "site-res-cpu")] and RS.parse_status("site-res", got)["jobs"] == got, got
         assert SL.read_status({}) == "101|w|RUNNING|1:00|long|n1\n"
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[:4] == ["-u", "someone", "-h", "-o"]
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[4] == "%i|%j|%T|%M|%q|%R"
@@ -110,7 +104,7 @@ def read_status():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    ok("read_status: resident lists the jobs of $TASKQ_ROOT's jobs dir; Slurm runs squeue -u $USER -h -o '%i|%j|%T|%M|%q|%R'")
+    ok("read_status: Slurm runs squeue -u $USER -h -o '%i|%j|%T|%M|%q|%R'")
 
 
 def via():

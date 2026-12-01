@@ -347,8 +347,8 @@ NOWHERE = os.path.join(T, "no_queue_here")
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "add", "--nice", "100", "--recipe", "toy",
                     "ds=D113_delta", "variant=V_save", "frag=0"],
                    env=dict(os.environ, TASKQ_DIR=NOWHERE, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
-check("not on the hub and no local queue: add exits 2, says (on stderr) that it runs on the hub, creates no dir", r.returncode == 2 and "runs on the hub (hub)" in r.stderr
-      and not os.path.exists(NOWHERE))
+check("not on the hub and no local queue: add exits 2, says (on stderr) that it runs on the hub, creates no dir", r.returncode == 2 and "taskq add: runs on the hub (hub)" in r.stderr
+      and "hub's container" in r.stderr and r.stdout == "" and not os.path.exists(NOWHERE))
 J = '{"tasks": [], "enabled": true}'
 check("other output around the @@JSON line: only that line is read", taskq.S.json_in(f"warning: x {{1}}\n@@JSON {J}\n{{other}}\n") == json.loads(J))
 check("no @@JSON line: not read (does not look for the first {)", taskq.S.json_in(f"x\n{J}\n") is None)

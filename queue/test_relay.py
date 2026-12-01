@@ -1773,7 +1773,7 @@ def test_place_lock():
     x = os.stat(os.path.join(R, "data", "prepared/D1/a.dat"))
     lk = open(os.path.join(R, proto.ROOT["data_lock"]), "w")
     fcntl.flock(lk, fcntl.LOCK_EX)
-    p = run_op("place", R, dict(texts={"prepared/D1/a.json": "e30="}, files=[["prepared/D1/a.dat", x.st_size, x.st_mtime_ns], ["prepared/D1/b.dat", 1, 1]]), wait=False)
+    p = run_op("place", R, dict(texts={"prepared/D1/a.json": "e30=", "prepared/D2/note.txt": "aGk="}, files=[["prepared/D1/a.dat", x.st_size, x.st_mtime_ns], ["prepared/D1/b.dat", 1, 1]]), wait=False)
     t0 = time.time()
     while p.poll() is None and time.time() - t0 < 30 and not blocked_on_lock(p.pid):
         time.sleep(0.05)
@@ -1783,8 +1783,9 @@ def test_place_lock():
     out = S.json_in(p.stdout.read())
     p.wait(timeout=30)
     assert waited and p.returncode == 0 and out == dict(missing=["prepared/D1/b.dat"]), (waited, p.returncode, out)
-    assert open(os.path.join(R, "data", "prepared/D1/a.json")).read() == "{}"
-    ok("place: waits for the data lock while another holds it, then writes the texts and reports the files not there")
+    assert open(os.path.join(R, "data", "prepared/D1/a.json")).read() == "{}" and open(os.path.join(R, "data", "prepared/D2/note.txt")).read() == "hi"
+    assert not [f for dp, _, fs in os.walk(os.path.join(R, "data")) for f in fs if f.endswith(".tmp")]
+    ok("place: waits for the data lock while another holds it, then writes the texts (no temp file left) and reports the files not there")
 
 
 def test_export_plugin_error():
