@@ -32,7 +32,7 @@ check = fixture.ok
 
 
 def tq(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=ENV, capture_output=True, text=True)
+    r = fixture.run(os.path.join(HERE, "taskq.py"), *args, env=ENV)
     return r.returncode, (r.stdout + r.stderr).strip()  # messages go to stderr
 
 

@@ -1747,15 +1747,13 @@ def test_err_tail():
 # ---------------- 4. single site_ops operations ----------------
 def run_op(what, R, data, wait=True):
     """Run one site_ops.py operation locally (root R) → (exit code, result, stderr); wait=False → the process."""
-    argv = [sys.executable, os.path.join(HERE, "site_ops.py"), what]
-    env = dict(os.environ, TASKQ_ROOT=R)
-    if not wait:
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p.stdin.write(json.dumps(data))
-        p.stdin.close()
-        return p
-    r = subprocess.run(argv, input=json.dumps(data), capture_output=True, text=True, env=env)
-    return r.returncode, S.json_in(r.stdout), r.stderr
+    if wait:
+        return fixture.site_op(what, R, data)
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, "site_ops.py"), what], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=dict(os.environ, TASKQ_ROOT=R))
+    p.stdin.write(json.dumps(data))
+    p.stdin.close()
+    return p
 
 
 def blocked_on_lock(pid):

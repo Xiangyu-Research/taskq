@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 
@@ -22,7 +21,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import agent as A  # noqa: E402
 
-T = tempfile.mkdtemp(prefix="test_agent_")
+T = fixture.tmpdir(prefix="test_agent_")
 os.chmod(T, 0o700)
 HOME = os.path.join(T, "home")
 os.makedirs(HOME)
@@ -52,7 +51,7 @@ def pid_of(path):
         return None
 
 
-def cleanup():  # stop the agent and the server this test started (only these pids), remove the temp dir
+def cleanup():  # stop the agent and the server this test started (only these pids)
     for p in (os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"), os.path.join(SRV, "serve.pid")):
         pid = pid_of(p)
         if pid:
@@ -60,7 +59,6 @@ def cleanup():  # stop the agent and the server this test started (only these pi
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-    shutil.rmtree(T, ignore_errors=True)
 
 
 atexit.register(cleanup)

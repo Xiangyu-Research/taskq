@@ -42,12 +42,11 @@ def seed():
 
 
 def taskq(*args, cwd=PROJ, env=None, exe=BIN):
-    return subprocess.run([sys.executable, exe, *args], cwd=cwd, env=env or ENV, capture_output=True, text=True, timeout=120)
+    return fixture.run(exe, *args, cwd=cwd, env=env or ENV, timeout=120)
 
 
 def old(script, *args):
-    return subprocess.run([sys.executable, os.path.join(CORE, script), *args], cwd=CORE, env=OLD_ENV,
-                          capture_output=True, text=True, timeout=120)
+    return fixture.run(os.path.join(CORE, script), *args, cwd=CORE, env=OLD_ENV, timeout=120)
 
 
 def tree(root):

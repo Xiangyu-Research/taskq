@@ -4,10 +4,8 @@ relay_remote.op calls them; free space faked with the free argument), and the hu
 lists). Also the store's pull: it takes only the task's own results from the executor's listing.
     python3 queue/test_relay_store.py
 """
-import json
 import os
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,17 +27,12 @@ GB = 10 ** 9
 ok = fixture.passed
 
 
-SITE_OPS = os.path.join(HERE, "site_ops.py")
-
-
 def local_rpy(root):
     """Run a site_ops.py operation locally with root as the root (same as relay_remote.op)."""
     def rpy(name, what, data=None, timeout=600):
-        r = subprocess.run([sys.executable, SITE_OPS, what], input=json.dumps(data), capture_output=True, text=True,
-                           cwd=REPO, timeout=timeout, env=dict(os.environ, TASKQ_ROOT=root))
-        res = S.json_in(r.stdout)
-        if r.returncode or res is None:
-            raise RuntimeError(r.stderr[-500:])
+        rc, res, err = fixture.site_op(what, root, data, cwd=REPO, timeout=timeout)
+        if rc or res is None:
+            raise RuntimeError(err[-500:])
         return res
     return rpy
 
@@ -184,10 +177,8 @@ def push_local(tmp):
     files = [[a[0], os.path.join(srcd, a[0])], [b[0], os.path.join(srcd, b[0])]]
 
     def push(fs, into="data"):
-        r = subprocess.run([sys.executable, SITE_OPS, "push"], capture_output=True, text=True, cwd=REPO, timeout=120,
-                           env=dict(os.environ, TASKQ_ROOT=os.path.join(tmp, "push_root"), HOME=home),
-                           input=json.dumps(dict(to=M.hub(), files=fs, into=into)))
-        return r.returncode, S.json_in(r.stdout), r.stderr
+        return fixture.site_op("push", os.path.join(tmp, "push_root"), dict(to=M.hub(), files=fs, into=into), env=dict(HOME=home),
+                               cwd=REPO, timeout=120)
     put(os.path.join(troot, "data"), "ds/p/b.bin", 17)
     rc, res, err = push(files)
     assert rc == 0 and res == [], (rc, res, err[-300:])
@@ -236,10 +227,8 @@ def pull_listing(tmp):
         return rel
 
     def pull(items):
-        r = subprocess.run([sys.executable, SITE_OPS, "pull"], capture_output=True, text=True, cwd=REPO, timeout=120,
-                           env=dict(os.environ, TASKQ_ROOT=os.path.join(tmp, "pull_root"), HOME=home),
-                           input=json.dumps(dict(data=D, frm=M.hub(), spec=sp, items=items, links=[])))
-        return r.returncode, S.json_in(r.stdout), r.stderr
+        return fixture.site_op("pull", os.path.join(tmp, "pull_root"), dict(data=D, frm=M.hub(), spec=sp, items=items, links=[]),
+                               env=dict(HOME=home), cwd=REPO, timeout=120)
 
     good = [put("proj/a/run1/r.csv"), put("proj/a/run1/sub/DONE.txt"), put("proj/a/run1/DONE"), put("proj/a/plans.json")]
     for rel in ("proj/a/run2/r.csv", "proj/a/notes.txt", "other.txt"):

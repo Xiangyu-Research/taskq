@@ -131,7 +131,7 @@ def env_for(core, q, data, **kw):
 
 
 def run(argv, env, stdin=None, cwd=None):
-    return subprocess.run(argv, env=env, input=stdin, capture_output=True, text=True, timeout=300, cwd=cwd or T)
+    return fixture.run(*argv, env=env, input=stdin, timeout=300, cwd=cwd or T)
 
 
 def marked(out):
@@ -151,16 +151,16 @@ def add(core, q, data, *keys):
     """Add command tasks (device cpu, env base) with core's spec.py resolve and taskq.py add --spec-stdin, as the hub sends them."""
     env = env_for(core, q, data)
     for k in keys:
-        r = run([sys.executable, os.path.join(core, "queue", "spec.py"), "resolve", "command", f"key={k}", "cmd=true", "env=base",
+        r = run([os.path.join(core, "queue", "spec.py"), "resolve", "command", f"key={k}", "cmd=true", "env=base",
                  f"out=out/{k}", "done=ok.txt", "device=cpu"], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
-        a = run([sys.executable, os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", "--spec-stdin"], env, stdin=r.stdout)
+        a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", "--spec-stdin"], env, stdin=r.stdout)
         assert a.returncode == 0, (core, a.stdout[-300:], a.stderr[-500:])
 
 
 def status(core, q, data):
     """core's taskq.py status --json -> (whole object, {key: task})."""
-    r = run([sys.executable, os.path.join(core, "queue", "taskq.py"), "status", "--json"], env_for(core, q, data))
+    r = run([os.path.join(core, "queue", "taskq.py"), "status", "--json"], env_for(core, q, data))
     js = marked(r.stdout)
     assert r.returncode == 0 and len(js) == 1, (core, r.returncode, r.stdout[-300:], r.stderr[-500:])
     return js[0], {t["key"]: t for t in js[0]["tasks"]}
@@ -168,7 +168,7 @@ def status(core, q, data):
 
 def drive(core, taskq_core, q, data, worker, steps):
     """core's consume.Worker runs steps, its queue calls going to taskq_core's taskq.py -> one result per step."""
-    r = run([sys.executable, DRIVER_PY, os.path.join(core, "queue"), os.path.join(taskq_core, "queue", "taskq.py"), json.dumps(steps)],
+    r = run([DRIVER_PY, os.path.join(core, "queue"), os.path.join(taskq_core, "queue", "taskq.py"), json.dumps(steps)],
             env_for(core, q, data, COMPAT_WORKER=worker))
     res = [json.loads(ln[len("@@RESULT "):]) for ln in r.stdout.splitlines() if ln.startswith("@@RESULT ")]
     assert r.returncode == 0 and len(res) == 1, (core, r.returncode, r.stdout[-1500:], r.stderr[-1500:])
@@ -202,7 +202,7 @@ ENVP = env_for(CORE, QP, DP)
 
 
 def worker(*args, **kw):
-    return run([sys.executable, BIN, "worker", *args], dict(ENVP, **kw), cwd=PROJ)
+    return run([BIN, "worker", *args], dict(ENVP, **kw), cwd=PROJ)
 
 
 def claimed(r):
@@ -266,7 +266,7 @@ ok(f"worker next when the data dir cannot be read: exit {WORKER_RC['paused']} (p
    r.returncode == WORKER_RC["paused"] and top["paused"] is False and top["recent_failures"] == 3)
 
 # taskq status --json / taskq spec collect --json: pinned fields present
-r = run([sys.executable, BIN, "status", "--json"], ENVP, cwd=PROJ)
+r = run([BIN, "status", "--json"], ENVP, cwd=PROJ)
 js = marked(r.stdout)
 s = js[0] if len(js) == 1 else {}
 ok("taskq status --json: exit 0, one @@JSON line, version 1, every pinned top-level field",
@@ -285,7 +285,7 @@ SPECS = [dict(key="pin/a", out="out/pin/a", done=["ok.txt"], log="*.log", progre
          dict(key="pin/bad", out=5, done=["ok.txt"], log="*.log", progress=None, info=None, metrics={}, resume=None)]
 ok("the collect input holds only the pinned spec fields", all(tuple(x) == COLLECT_IN for x in SPECS))
 CIN = json.dumps(dict(specs=SPECS, root=DP))
-r = run([sys.executable, BIN, "spec", "collect", "--json"], ENVP, stdin=CIN, cwd=PROJ)
+r = run([BIN, "spec", "collect", "--json"], ENVP, stdin=CIN, cwd=PROJ)
 js = marked(r.stdout)
 c = js[0] if len(js) == 1 else {}
 ta_ = (c.get("tasks") or {}).get("pin/a") or {}
@@ -313,7 +313,7 @@ def unpack(commit):
 
 def old_core_tests(OLDC):
     # the old proto's tables are kept (field names add-only, worker exit codes and handoff version unchanged)
-    r = run([sys.executable, os.path.join(OLDC, "queue", "proto.py"), "json"], dict(os.environ))
+    r = run([os.path.join(OLDC, "queue", "proto.py"), "json"], dict(os.environ))
     op = json.loads(r.stdout)
     lost = {t: sorted(set(op[t]) - set(getattr(proto, t))) for t in ("STATUS_TOP", "STATUS_FIELDS", "TASK_FIELDS", "COLLECT_FIELDS",
                                                                      "COLLECT_TOP", "COLLECT_TASK", "SEGLOG_FIELDS", "HANDOFF_TOP",
@@ -338,7 +338,7 @@ def old_core_tests(OLDC):
        and st["ow/b"]["input_since"] is not None and res[7][:2] == [0, "ow/c"] and st["ow/c"]["worker"] == "ow"
        and st["ow/c"]["state"] == "claimed")
     tok_c = res[7][2]
-    r = run([sys.executable, BIN, "worker", "next", "--worker", "nw", "--envs", "base", "--device", "cpu", "--exclude", "ow/a", "ow/b",
+    r = run([BIN, "worker", "next", "--worker", "nw", "--envs", "base", "--device", "cpu", "--exclude", "ow/a", "ow/b",
              "ow/d"], env_for(CORE, q, d, TASKQ_STALE_BEAT="0"), cwd=PROJ)
     res = drive(OLDC, CORE, q, d, "ow", [["token", "ow/c", tok_c], ["tq", "beat", "ow/c", "--strict"]] +
                 [["exclude", k] for k in ("ow/a", "ow/b", "ow/c", "ow/d")] + [["claim", "ow-5"]])
@@ -351,7 +351,7 @@ def old_core_tests(OLDC):
     add(CORE, q, d, "ob/a", "ob/b", "ob/c", "ob/d")
     res = drive(OLDC, OLDC, q, d, "ob", [["claim", "ob-1"], ["tq", "beat", "ob/a", "--strict"]])
     _, st = status(CORE, q, d)
-    r = run([sys.executable, BIN, "worker", "next", "--worker", "nw", "--envs", "base", "--device", "cpu", "--exclude", "ob/b", "ob/c",
+    r = run([BIN, "worker", "next", "--worker", "nw", "--envs", "base", "--device", "cpu", "--exclude", "ob/b", "ob/c",
              "ob/d"], env_for(CORE, q, d), cwd=PROJ)
     ok("old taskq.py claims a task the current taskq.py added; the current status --json shows its claim, the current next leaves it",
        res[0][:2] == [0, "ob/a"] and res[1] == 0 and st["ob/a"]["state"] == "claimed" and st["ob/a"]["worker"] == "ob"
@@ -398,8 +398,8 @@ def old_core_tests(OLDC):
 
     # --- collect --json, old vs current on the same input
     env_o, env_n = env_for(OLDC, QP, DP), env_for(CORE, QP, DP)
-    ro = run([sys.executable, os.path.join(OLDC, "queue", "spec.py"), "collect", "--json"], env_o, stdin=CIN)
-    rn = run([sys.executable, os.path.join(CORE, "queue", "spec.py"), "collect", "--json"], env_n, stdin=CIN)
+    ro = run([os.path.join(OLDC, "queue", "spec.py"), "collect", "--json"], env_o, stdin=CIN)
+    rn = run([os.path.join(CORE, "queue", "spec.py"), "collect", "--json"], env_n, stdin=CIN)
     jo, jn = marked(ro.stdout), marked(rn.stdout)
     gone = missing(jo[0], jn[0]) if len(jo) == len(jn) == 1 else ["(no @@JSON line)"]
     ok(f"collect --json, old vs current on the same input (finished task, part log, unreadable spec): no field lost, missing: {gone}",

@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -21,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
 import fixture  # noqa: E402
 
 fixture.use()
-T = tempfile.mkdtemp(prefix="test_tunnel_")
+T = fixture.tmpdir(prefix="test_tunnel_")
 SRV = os.path.join(T, "tunnel_srv")  # shared file server dir (next to TUNNEL_LOCK)
 
 
@@ -32,14 +31,13 @@ def server_pid():
         return None
 
 
-def cleanup():  # stop the server this test started and remove the temp dir even if the test fails midway
+def cleanup():  # stop the server this test started even if the test fails midway
     pid = server_pid()
     if pid:
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    shutil.rmtree(T, ignore_errors=True)
 
 
 atexit.register(cleanup)
@@ -69,7 +67,7 @@ ok = fixture.ok
 
 
 def run(*args, env=None):
-    return subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=env or ENV, capture_output=True, text=True)
+    return fixture.run(os.path.join(HERE, "tunnel.py"), *args, env=env or ENV)
 
 
 MT = 1_700_000_000_123_456_789

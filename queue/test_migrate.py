@@ -282,8 +282,7 @@ def taskq_cli(*args):
 
 
 def run(*args, real=False):
-    r = subprocess.run([sys.executable, os.path.abspath(__file__), "--run-real" if real else "--run", *args],
-                       capture_output=True, text=True, timeout=900)
+    r = fixture.run(os.path.abspath(__file__), "--run-real" if real else "--run", *args, timeout=900)
     return r.returncode, r.stdout, r.stderr
 
 

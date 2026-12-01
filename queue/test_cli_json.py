@@ -8,7 +8,6 @@ import json
 import os
 import shlex
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,8 +45,7 @@ ok = fixture.ok
 
 
 def taskq(*args, stdin=None, env=None):
-    return subprocess.run([sys.executable, BIN, *args], cwd=PROJ, env=env or ENV, input=stdin, capture_output=True, text=True,
-                          timeout=300)
+    return fixture.run(BIN, *args, cwd=PROJ, env=env or ENV, input=stdin, timeout=300)
 
 
 def js(*args, **kw):
