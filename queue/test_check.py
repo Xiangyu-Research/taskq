@@ -76,7 +76,7 @@ edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("
 edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30), conda=(FAKE_CONDA, "pt"), workers=[dict(gpu="0")], job_names="nosuch"')
 edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n                        env_job=')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
-edit("machines.py", 'qos=("normal", "08:00:00", 2)', 'qos=("normal", 2)')
+edit("machines.py", 'qos={"long": ("3-00:00:00", 4)})),', 'qos={"long": ("3-00:00:00", 4)}), cpu=dict(partition="cpu-b")),')
 edit("machines.py", 'disk=("/data/others/DEMO_DATA", 100, None),', 'disk=("/data/others/DEMO_DATA", 100, None), ready=1,')
 edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", partition="gpu",')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
@@ -111,8 +111,8 @@ ok("cron setting: an entry on a machine not in the table, or on one without a re
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
 ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHINES['site-slurm2']: ready must be 0 or more, got -1" in err
    and "MACHINES['hub']: ready is for executors" in err)
-ok("Slurm qos: the wrong shape for gpu and for cpu", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
-   and "MACHINES['site-slurm']: jobs cpu: cpu qos must be (QOS, time limit, most jobs)" in err)
+ok("Slurm jobs: the wrong qos shape; a kind other than gpu (Slurm runs only GPU worker jobs)", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
+   and "MACHINES['site-slurm']: jobs must be {gpu: dict(" in err)
 ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
    ".taskq.toml: unknown field origin (taskq machines fields shows what may be written)" in err
    and ".taskq.toml [auto] ledger is not an automatic part" in err and ".taskq.toml [auto] advance must be true or false, got 'yes'" in err)

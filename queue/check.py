@@ -123,9 +123,9 @@ TYPES = {  # type name -> (check, how to write it)
     "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
     "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
     "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
-    "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu", "cpu"} and all(isinstance(o, dict) for o in v.values())
+    "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu"} and all(isinstance(o, dict) for o in v.values())
              and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
-             "{gpu|cpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
+             "{gpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
     "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
     "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
     "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),

@@ -13,7 +13,7 @@ source "$HERE/testdata/worker_harness.sh"
 HEADCMD="cat $T/head"
 
 # 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
-#    idle less than IDLE_EXIT (default 30 minutes), queue errors and too many failures do not exit (RUN_TASK_TRIES=1: outside Slurm run_task.sh retries 3 times itself); exit 0 when the commit changes with nothing running, and wait for training to finish when it changes while running
+#    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming (RUN_TASK_TRIES=1: outside Slurm run_task.sh retries 3 times itself); exit 0 when the commit changes with nothing running, and wait for training to finish when it changes while running
 if want 6; then
 mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,memory.used* ]] && echo "1, 0"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
 echo a > "$T/head"
@@ -76,9 +76,8 @@ echo a > "$T/head"
 (WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 RUN_TASK_TRIES=1 FAKE_FAIL="t/a t/b" TASKQ_HEAD_CMD=$HEADCMD exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "^fail" $T/train.log) == 2 ]]'
-waitfor 20 'grep -q "not claiming until the window passes" $T/w6c.out'
-sleep 2
-check "outside Slurm: two failures shortly after start; claims no more and does not exit" 'kill -0 $wpid 2> /dev/null && ! grep -q "start .* t/c" $T/train.log && grep -q "not claiming until the window passes" $T/w6c.out'
+waitfor 30 'grep -q "^end .* t/c" $T/train.log'
+check "outside Slurm: two failures shortly after start; keeps claiming (the hub drains a machine whose tasks keep failing) and does not exit" 'kill -0 $wpid 2> /dev/null && grep -q "^end .* t/c" $T/train.log && ! grep -q "failed shortly after starting" $T/w6c.out'
 kill -TERM $wpid; wait $wpid 2> /dev/null
 fi
 

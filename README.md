@@ -238,7 +238,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py` |
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
-| `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh`, `queue/worker.sbatch`, `queue/cpu_worker.sbatch` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain) |
+| `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain) |
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |

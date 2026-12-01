@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How tasks are sent to executors (choose, Site) and how workers are topped up (resident_plan; Slurm: topup_plan, cpu_plan, slurm_plan);
+"""How tasks are sent to executors (choose, Site) and how workers are topped up (resident_plan; Slurm: topup_plan, slurm_plan);
 queue/relay.py calls this each pass. The rules are described in queue/README.md; places come from the experiment table's step
 place (read again every pass), Slurm job limits from each jobs kind's qos in the machine table.
 """
@@ -262,29 +262,10 @@ def topup_plan(tq, counts, qos):
     return out, "" if out else "all QOS full"
 
 
-def cpu_plan(tq, have, conf, free=None):
-    """Worker jobs for CPU-only tasks -> ([(QOS, time limit, how many, "cpu")], why not). have: our queued and running
-    CPU worker jobs; free: submit slots left (None = cannot read, add none)."""
-    q, t, most = conf
-    if not tq or tq.get("paused"):
-        return [], "task queue unreadable or refusing claims"
-    if have is None or free is None:
-        return [], "cannot read job counts"
-    if not unclaimed(tq, "cpu"):
-        return [], "no unclaimed CPU-only tasks"
-    n = min(min(unclaimed(tq, "cpu"), most) - have, free)
-    return ([(q, t, n, "cpu")], "") if n > 0 else ([], f"{have} already" if free > 0 else "no submit slots left")
-
-
 def slurm_plan(tq, st, conf):
-    """Worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, worker kind)], why not). st: sites/slurm.py
-    status; conf: sites/slurm.py's qos_of(machine) (gpu tops up GPU workers, cpu tops up CPU workers)."""
-    subs, why = topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
-    if conf.get("cpu"):
-        csub, cwhy = cpu_plan(tq, st["cpu"], conf["cpu"], st["free"])
-        subs += csub
-        why = why if csub else "; ".join(x for x in (why, f"CPU: {cwhy}") if x)
-    return subs, why
+    """GPU worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, "gpu")], why not). st: sites/slurm.py
+    status; conf: sites/slurm.py's qos_of(machine)."""
+    return topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
 
 
 def resident_plan(name, rs):

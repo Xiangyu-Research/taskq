@@ -1,5 +1,6 @@
 """Resident worker (a job on its machine, not in Slurm): WORKER_ID is the name; its machine table worker (read at start) gives how many trainings run at once (slots) and at most how many cores it uses (cpus); a job name per start for the part log.
-No claims, errors or too many failures do not exit at once; it exits 0 only after IDLE_EXIT seconds with nothing running."""
+No claims or errors do not exit at once; it exits 0 only after IDLE_EXIT seconds with nothing running. It keeps claiming after
+failures (the hub drains a machine whose tasks keep failing)."""
 import os
 
 
@@ -25,15 +26,12 @@ def setup(w):
 def idle(w, why, now, since, err_since):
     if w.idle_mark != since:
         w.idle_mark, w.said_idle = since, None
-    msg = "own" if w.own >= w.MAX_OWN_FAIL else why
-    if w.zomb:
-        msg = "zomb"
-    if msg not in ("own", "zomb", "admit") and now - since >= w.IDLE_EXIT:
+    msg = "zomb" if w.zomb else why
+    if msg not in ("zomb", "admit") and now - since >= w.IDLE_EXIT:
         w.say(f"nothing running for {int((now - since) // 60)} minutes; exiting (the next pass starts it again when there are tasks ready)")
         return None
     if msg != w.said_idle:
         text = {"zomb": f"unstoppable training still running ({' '.join(r.key for r in w.zomb.values())}); waiting for it to stop (still heartbeating), not exiting yet",
-                "own": f"this worker had {w.own} tasks fail shortly after starting within {w.FAIL_WINDOW // 60} minutes; not claiming until the window passes",
                 "nothing": f"no claimable tasks; checking again every {w.IDLE_POLL} seconds",
                 "error": f"no claimable tasks; checking again every {w.IDLE_POLL} seconds",
                 "paused": "the queue refuses claims (its disk is unreadable or its state is not in this code's format); waiting",

@@ -902,7 +902,7 @@ def end_text(j):
 
 def field(j, code):
     return {"i": str(j["id"]), "j": j["name"], "T": j["state"], "M": elapsed(j), "q": j["qos"],
-            "R": "node1" if j["state"] == "RUNNING" else "(Priority)", "o": j["script_arg"],
+            "R": "node1" if j["state"] == "RUNNING" else "(Priority)",
             "e": end_text(j), "A": str(j["id"]), "a": "0"}.get(code, code)
 
 
@@ -921,9 +921,9 @@ def expand(fmt, j):
 def cmd_sbatch(argv):
     opts = {"-J": "name", "--job-name": "name", "--qos": "qos", "--time": "time", "--chdir": "chdir",
             "--output": "output", "--export": "export", "--partition": "partition", "--gres": "gres",
-            "--cpus-per-task": "cpus", "--mem": "mem", "--nodes": "nodes"}
+            "--cpus-per-task": "cpus", "--mem": "mem", "--nodes": "nodes", "--wrap": "wrap"}
     o = dict(name=None, qos=None, time="01:00:00", chdir=None, output=None, export="ALL", partition=None,
-             gres=None, cpus=None, mem=None, nodes=None)
+             gres=None, cpus=None, mem=None, nodes=None, wrap=None)
     pos, i = [], 0
     while i < len(argv):
         a = argv[i]
@@ -945,7 +945,7 @@ def cmd_sbatch(argv):
             pos = argv[i:]
             break
         i += 1
-    if not pos:
+    if not pos and o["wrap"] is None:
         sys.stderr.write("sbatch: error: no script given\n")
         return 1
     user = os.environ.get("USER", "")
@@ -957,13 +957,18 @@ def cmd_sbatch(argv):
     jid = next_id()
     d = os.path.join(JOBS, str(jid))
     os.makedirs(d)
-    copy = os.path.join(d, os.path.basename(pos[0]))
-    import shutil
-    shutil.copy2(pos[0], copy)
-    j = dict(id=jid, name=o["name"] or os.path.basename(pos[0]), qos=o["qos"], time=o["time"], time_sec=seconds(o["time"]),
+    if o["wrap"] is not None:
+        pos, copy = [], os.path.join(d, "wrap.sh")
+        with open(copy, "w") as f:
+            f.write("#!/bin/sh\n" + o["wrap"] + "\n")
+    else:
+        copy = os.path.join(d, os.path.basename(pos[0]))
+        import shutil
+        shutil.copy2(pos[0], copy)
+    j = dict(id=jid, name=o["name"] or os.path.basename(copy), qos=o["qos"], time=o["time"], time_sec=seconds(o["time"]),
              chdir=o["chdir"], output=o["output"], export=o["export"], partition=o["partition"], gres=o["gres"],
              cpus=int(o["cpus"]) if o["cpus"] else 0, mem=o["mem"], mem_mb=mb(o["mem"]), nodes=o["nodes"],
-             script=copy, script_arg=pos[0], args=pos[1:], argv=list(argv), cwd=os.getcwd(),
+             script=copy, args=pos[1:], wrap=o["wrap"], argv=list(argv), cwd=os.getcwd(),
              env=dict(os.environ), user=user, state="PENDING", start=None, end=None, pid=None, pgid=None)
     save(j)
     print(jid)
@@ -1112,7 +1117,7 @@ def slurm_start(jid):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     f = open(out, "a")
     try:
-        p = subprocess.Popen(["bash", j["script"], *j["args"]], cwd=j["chdir"] or j["cwd"], env=env,
+        p = subprocess.Popen(["sh" if j.get("wrap") is not None else "bash", j["script"], *j["args"]], cwd=j["chdir"] or j["cwd"], env=env,
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
     finally:
         f.close()
@@ -1273,11 +1278,10 @@ def step_slurm_submit(bid):
          [(j["id"], j["state"]) for j in js])
     j = js[0]
     a = j["argv"]
-    step("sbatch argv: the worker script and start script under code/current (path text, resolved when the job starts), "
-         "--export=ALL with TASKQ_ROOT and TASKQ_MACHINE (no TASKQ_SLOTS: the worker reads slots from the machine table), partition, cards, CPUs, memory, QOS and time",
-         a[0] == "--parsable" and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1]
-         and a[-2].endswith("/queue/worker.sbatch") and "/code/current/" in a[-2]
-         and f"--export=ALL,TASKQ_ROOT={SR},TASKQ_MACHINE={NAME}" in a and not any("TASKQ_SLOTS" in x for x in a) and "--partition=gpu" in a and "--gres=gpu:1" in a
+    step("sbatch argv: no script file, --wrap runs the start script under code/current (path text, resolved when the job starts), "
+         "--export=ALL with TASKQ_ROOT and TASKQ_MACHINE (no TASKQ_SLOTS: the worker reads slots from the machine table), one node, partition, cards, CPUs, memory, QOS and time",
+         a[0] == "--parsable" and a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1]
+         and "--nodes=1" in a and f"--export=ALL,TASKQ_ROOT={SR},TASKQ_MACHINE={NAME}" in a and not any("TASKQ_SLOTS" in x for x in a) and "--partition=gpu" in a and "--gres=gpu:1" in a
          and "--cpus-per-task=8" in a and "--mem=8000M" in a and "--qos=gpu" in a and "--time=02:00:00" in a, a)
     st = sprobe()
     step("the job is PENDING and the probe counts two queued of two allowed", j["state"] == "PENDING"

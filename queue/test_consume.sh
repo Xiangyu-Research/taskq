@@ -64,7 +64,7 @@ reset
 table << EOF
 t/r base
 EOF
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=3 TASKQ_EARLY_FAIL=0 FAKE_FAIL=t/r \
+(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=3 FAKE_FAIL=t/r \
   exec bash "$HERE/worker_start.sh") > "$T/wr.out" 2>&1 &
 wpid=$!
 waitfor 60 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?

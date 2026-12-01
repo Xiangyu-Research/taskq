@@ -4,7 +4,7 @@ physical machine:
                used to run store operations
   site-res     resident executor: GPU 1, GPU 0 (60 minutes of quiet after someone else used it), plus
                one CPU worker
-  site-slurm   Slurm executor (GPU and CPU jobs), also the archive backup
+  site-slurm   Slurm executor, also the archive backup
   site-slurm2  another Slurm account (GPU jobs only; same hostname as site-slurm, told apart by TASKQ_MACHINE)
 ssh names (fake-...), env names, dirs and job options are made up. conda points at testdata/conda (fake conda.sh: activate only
 records the env name).
@@ -32,7 +32,7 @@ MACHINES = {
                 transfer=("https://transfer.example.org", "172.18.0.1:18090")),
     "site-res": dict(label="res", hostname=r"gpu-host", ssh="fake-res-host", scheduler="resident", root=WS1_ROOT,
                        conda=(FAKE_CONDA, "w0"), envs={"base": ("conda", "w0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
-                                                       "alt2": ("venv", FAKE + "/venv/alt2", "base")},
+                                                       "alt2": ("venv", FAKE + "/venv/alt2", "base"), "stats": ("conda", "stats0")},
                        workers=[dict(gpu="1"),
                                 dict(gpu="0", idle=60),
                                 dict(cpus=8)],
@@ -41,8 +41,7 @@ MACHINES = {
     "site-slurm": dict(label="Slurm", hostname=r"(login|gpu|cpu)\d+", ssh="fake-slurm-login", scheduler="slurm", root="~/q",
                        budget=(15, 30), conda=(FAKE_CONDA, "base0"), envs=SLURM_ENVS,
                        roles=("backup",), backup="~/st/DEMO_DATA",
-                       jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}),
-                                 cpu=dict(partition="cpu-b", qos=("normal", "08:00:00", 2))),
+                       jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)})),
                        ssh_master=True, ready=2,
                        env_job="-p cpu-part --qos=normal -c 8 --mem=16G -t 120"),
     "site-slurm2": dict(label="Slurm2", hostname=r"(login|gpu|cpu)\d+", ssh="fake-site-slurm2", scheduler="slurm", root="~/q",

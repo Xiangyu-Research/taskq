@@ -550,7 +550,7 @@ ENV = dict(
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
     TASKQ_REAL_SSH=("test", "the ssh xssh runs for machines without an agent (default ssh; tests point it at a fake)"),
     TASKQ_DATA=("run", "this process's data dir (run_task.sh, worker_start.sh set it from cfg.data_dir for the task's command); when unset cfg.data_dir derives it from TASKQ_ROOT or the store's data"),
-    TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, worker.sbatch, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
+    TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, Slurm job submission, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
     TASKQ_CONFIG=("run", "config dir (machines.py); when unset the project's .taskq.toml config, or <project>/config without .taskq.toml (cfg.py)"),
@@ -571,7 +571,7 @@ ENV = dict(
     TASKQ_ENVS=("run", "envs a worker may claim (comma separated); when unset machines.py's envs"),
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
-    TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, worker.sbatch, relay_remote.prefix and clock entries); when unset the unique hostname match"),
+    TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, Slurm job submission, relay_remote.prefix and clock entries); when unset the unique hostname match"),
     TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
@@ -618,7 +618,7 @@ for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB", "CHUNK_MIB", "MIN_FREE_MIB", "
 RUN_ENV = dict(
     worker=("WORKER_ID", "run", "the worker's name: its machine table id <machine>-<worker> (its resident worker command sets it, "
                                 "sites/mtab.worker_env); a Slurm worker takes its job id instead"),
-    device=("WORKER_DEVICE", "run", "gpu or cpu: which tasks the worker claims (resident worker command; cpu_worker.sbatch sets cpu); unset = gpu"),
+    device=("WORKER_DEVICE", "run", "gpu or cpu: which tasks the worker claims (resident worker command); unset = gpu"),
     gpu_idle=("TASK_GPU_IDLE", "run", "minutes no one else may have used the worker's GPU in the GPU usage records before a task starts: "
                                       "the machine table worker's idle (resident worker command); the gpu_idle plugin checks it before "
                                       "claiming, run_task.sh started by hand waits for it"),

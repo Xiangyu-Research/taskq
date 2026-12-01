@@ -1,8 +1,8 @@
 """The Slurm executor type (machines with scheduler="slurm"; interface in executors.py): read job counts per QOS, share slots,
-submit worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them; it submits
-the core's queue/worker.sbatch (GPU) and cpu_worker.sbatch (CPU), with partition, cards, cpus, memory (the table's jobs),
-QOS and time limit (each jobs kind's qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; worker_start.sh is found
-through code/current when the job starts, so it uses that bundle. run: fn(command) → (exit code, output)."""
+submit GPU worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them: sbatch --wrap
+starts worker_start.sh under the root's code/current when the job starts (so it uses that bundle), with partition, cards,
+cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
+line. run: fn(command) → (exit code, output)."""
 import os
 import secrets
 import shlex
@@ -20,7 +20,6 @@ from proto import alert  # noqa: E402
 
 RESIDENT = False
 SUBMIT_CAP = 10  # used when a QOS's submit limit is unreadable
-FILES = {"gpu": "worker.sbatch", "cpu": "cpu_worker.sbatch"}  # worker kind → sbatch file; workers are told apart by squeue's %o (the submitted script)
 
 # Job names are random each time (different accounts and jobs may share a name); never identify jobs by name. Each
 # machine uses its own set from the table's job_names
@@ -50,25 +49,21 @@ def jobname(style=None):
 
 
 def qos_of(name):
-    """{kind: qos} of the machine's jobs kinds that have one (gpu {QOS: (time limit, jobs kept for others)}, cpu (QOS, time
-    limit, most jobs))."""
+    """{kind: qos} of the machine's jobs kinds that have one (gpu {QOS: (time limit, jobs kept for others)})."""
     return {k: o["qos"] for k, o in (M.machine(name)["jobs"] or {}).items() if (o or {}).get("qos")}
 
 
-def _qos_bad(kind, q):
-    if kind == "gpu":
-        ok = isinstance(q, dict) and q and all(isinstance(k, str) and (isinstance(v, str) or (isinstance(v, (tuple, list)) and len(v) == 2
-                                                                        and isinstance(v[0], str) and isinstance(v[1], int))) for k, v in q.items())
-        return None if ok else "gpu qos must be {QOS: time limit or (time limit, jobs kept for others)}"
-    ok = isinstance(q, (tuple, list)) and len(q) == 3 and isinstance(q[0], str) and isinstance(q[1], str) and isinstance(q[2], int)
-    return None if ok else "cpu qos must be (QOS, time limit, most jobs)"
+def _qos_bad(q):
+    ok = isinstance(q, dict) and q and all(isinstance(k, str) and (isinstance(v, str) or (isinstance(v, (tuple, list)) and len(v) == 2
+                                                                    and isinstance(v[0], str) and isinstance(v[1], int))) for k, v in q.items())
+    return None if ok else "gpu qos must be {QOS: time limit or (time limit, jobs kept for others)}"
 
 
 def check(name, m):
     out = [] if m.get("jobs") else ["a slurm executor needs jobs"]
-    for k, o in (m.get("jobs") or {}).items():
-        if (o or {}).get("qos") is not None and _qos_bad(k, o["qos"]):
-            out.append(f"jobs {k}: {_qos_bad(k, o['qos'])}")
+    q = ((m.get("jobs") or {}).get("gpu") or {}).get("qos")
+    if q is not None and _qos_bad(q):
+        out.append(f"jobs gpu: {_qos_bad(q)}")
     if m.get("workers"):
         out.append("a slurm executor does not write workers (it submits jobs from jobs)")
     if m.get("job_names") is not None and m["job_names"] not in STYLES:
@@ -96,45 +91,23 @@ def parse_status(name, raw):
     return dict(squeue=squeue(raw))
 
 
-def kind_of(command):
-    """squeue's %o (the submitted script's path) → worker kind (FILES); not a worker (transfer jobs, manual jobs) → None."""
-    base = (command or "").strip().rsplit("/", 1)[-1]
-    return next((k for k, f in FILES.items() if base == f), None)
-
-
 def probe(name):
-    """One line per GPU QOS "QOS|name|submit limit|our queued and running jobs|of which still queued (not started)";
-    when submitting CPU workers also "CPU|our CPU worker jobs" and "ALL|that QOS's submit limit|all our jobs" (some
-    clusters put every partition on the same QOS, so every job takes a slot there); any command failing fails the whole
-    probe (not counted as 0). QOS come from each jobs kind's qos; CPU workers are told apart by the submitted script
-    (FILES["cpu"])."""
-    conf = qos_of(name)
-    out = "set -e; for q in " + " ".join(conf["gpu"]) + "; do lim=$(sacctmgr -nP show qos $q format=maxsubmitpu); " \
+    """One line per GPU QOS "QOS|name|submit limit|our queued and running jobs|of which still queued (not started)"; any
+    command failing fails the whole probe (not counted as 0). QOS come from the jobs gpu entry's qos."""
+    return "set -e; for q in " + " ".join(qos_of(name)["gpu"]) + "; do lim=$(sacctmgr -nP show qos $q format=maxsubmitpu); " \
         "ids=$(squeue -u $USER -h -r -q $q -o %i); pd=$(squeue -u $USER -h -r -q $q -t PD -o %i); " \
         "echo \"QOS|$q|$lim|$(printf '%s' \"$ids\" | grep -c . || true)|$(printf '%s' \"$pd\" | grep -c . || true)\"; done"
-    if conf.get("cpu"):
-        out += "; cmds=$(squeue -u $USER -h -r -o %o); " \
-            f"echo \"CPU|$(printf '%s\\n' \"$cmds\" | grep -cE '(^|/){FILES['cpu'].replace('.', '[.]')}$' || true)\"; " \
-            f"lim=$(sacctmgr -nP show qos {conf['cpu'][0]} format=maxsubmitpu); " \
-            "ids=$(squeue -u $USER -h -r -o %i); echo \"ALL|$lim|$(printf '%s' \"$ids\" | grep -c . || true)\""
-    return out
-
-
 
 
 def parse(out):
-    """probe's output → dict(counts={QOS: (submit limit or None, our jobs, still queued)}, cpu=CPU worker jobs or None,
-    free=submit slots left or None); a QOS line without numbers is dropped (that QOS counts as unreadable)."""
-    counts, cpu, free = {}, None, None
+    """probe's output → dict(counts={QOS: (submit limit or None, our jobs, still queued)}); a QOS line without numbers is
+    dropped (that QOS counts as unreadable)."""
+    counts = {}
     for ln in out.splitlines():
         p = ln.split("|")
         if len(p) == 5 and p[0] == "QOS" and p[3].isdigit() and p[4].isdigit():
             counts[p[1]] = (int(p[2]) if p[2].isdigit() else None, int(p[3]), int(p[4]))
-        elif len(p) == 2 and p[0] == "CPU" and p[1].isdigit():
-            cpu = int(p[1])
-        elif len(p) == 3 and p[0] == "ALL" and p[2].isdigit():
-            free = max(0, (int(p[1]) if p[1].isdigit() else SUBMIT_CAP) - int(p[2]))
-    return dict(counts=counts, cpu=cpu, free=free)
+    return dict(counts=counts)
 
 
 def status(name, run):
@@ -196,18 +169,17 @@ def worker_cmd(name, w):
 
 
 def submit_cmd(name, qos, time_, kind):
-    """The command that submits one kind (gpu / cpu) worker job (run over there). A leading ~ in the root is left for
-    the other side to expand (assigned to R first)."""
+    """The command that submits one GPU worker job (run over there): one node and gpu:1 unless the jobs entry says otherwise.
+    A leading ~ in the root is left for the other side to expand (assigned to R first)."""
     m = M.machine(name)
-    job = dict(m["jobs"][kind] or {})
+    job = dict(nodes=1, gres="gpu:1") | dict(m["jobs"][kind] or {})
     job.pop("slots", None)
     job.pop("qos", None)
     opts = " ".join(f"--{'cpus-per-task' if k == 'cpus' else k}={shlex.quote(str(v))}" for k, v in job.items() if v is not None)
-    cur = f'"$R"/{proto.ROOT["current"]}'
     logs = f'"$R"/{proto.ROOT["data"]}/{proto.WORKER_LOGS}'
     return (f"R={R.q(m['root'].rstrip('/'))}; mkdir -p {logs} && sbatch --parsable -J {jobname(m.get('job_names'))} --qos={shlex.quote(qos)} "
             f"--time={shlex.quote(time_)} --chdir=\"$R\" --output={logs}/%x_%j.out --export=ALL,TASKQ_ROOT=\"$R\",TASKQ_MACHINE={shlex.quote(name)} "
-            f"{opts} {cur}/{cfg.bundle_rel('queue', FILES[kind])} {cur}/{cfg.bundle_rel('queue', 'worker_start.sh')}")
+            f"{opts} --wrap=\"exec bash \\\"$R\\\"/{proto.ROOT['current']}/{cfg.bundle_rel('queue', 'worker_start.sh')}\"")
 
 
 def start_workers(name, subs, run):
