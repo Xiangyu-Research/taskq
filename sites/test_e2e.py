@@ -169,7 +169,7 @@ os.environ.update(
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
-    TASKQ_HEAD_CMD="echo same", RUN_TASK_POLL="1",
+    TASKQ_HEAD_CMD="echo same",
     E2E_ORDER=ORDER, PYTHONPATH=HOOK)
 for v in ("TASKQ_DIR", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE", "TASKQ_STATE", "TUNNEL_LOCK", "TUNNEL_URL", "TUNNEL_BIND"):
     os.environ.pop(v, None)
@@ -703,9 +703,8 @@ K7 = "guest/e2e/t7"
 
 def step_local():
     """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
-    step("the local executor's job names (worker id-time; hostname-time when started by hand) map to it",
-         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"]
-         and M.machine_of_jobtag(socket.gethostname().split(".")[0] + "-1107") == "hub")
+    step("the local executor's job names (worker id-time) map to it",
+         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"])
     rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"

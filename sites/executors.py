@@ -6,7 +6,7 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   RESIDENT                     True when its workers are resident, one per workers entry of the table (slots);
                                only such types may write workers
   check(name, m)               -> [problem]: what this type needs in the entry as written (taskq check)
-  workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots, idle, wait)] (mtab.workers; m with defaults)
+  workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots)] (mtab.workers; m with defaults)
   status_args(name)            -> {arg: value} the hub adds to site_ops status's args
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a

@@ -178,7 +178,7 @@ def _size_ok(sent):
                         "by hand): put long lists in a file")
 
 
-RES = ("gpus", "cpus", "mem", "gpu_mem", "wait_gpu", "local_inputs")
+RES = ("gpus", "cpus", "mem", "gpu_mem", "wait_gpu", "local_inputs")  # wait_gpu: accepted and ignored; it goes at the workspace cutover
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -866,7 +866,6 @@ def shell_lines(s, data, repo=REPO):
     V = P.SHELL_VARS
     lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
-             f"{V['wait_gpu']}={'' if e['res'].get('wait_gpu') is None else int(e['res']['wait_gpu'])}",
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
              f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}"]
     lines += [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items()]

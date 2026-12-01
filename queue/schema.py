@@ -22,7 +22,7 @@ MACHINE_FIELDS = {
     "ssh_master": ("bool", False, "ssh only over a persistent connection (ControlMaster); do not connect while it is down"),
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
-    "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them)"),
+    "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh)"),
     "env_job": ("str?", None, "slurm: srun args for building envs on a compute node (required to build envs there)"),
     # roles
     "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (archive backups go to backup)"),
@@ -51,8 +51,6 @@ WORKER_FIELDS = {
     "gpu": ("str?", None, "which GPU (CUDA_VISIBLE_DEVICES); None = a CPU-only worker"),
     "cpus": ("int?", None, "most cores to use; None = all"),
     "slots": ("int", 1, "how many run at once"),
-    "idle": ("int?", None, "minutes the GPU must be idle after someone else used it before starting"),
-    "wait": ("int?", None, "most minutes to wait while the GPU is busy"),
 }
 
 # ---------------- the project file: .taskq.toml at the project root ----------------
@@ -129,7 +127,7 @@ RECIPE_FIELDS = {
     "log": ("str?", "*.log", "logs under out (glob): how long since the last update judges whether someone is working"),
     "progress": ("str?", None, "progress reader (spec.py PROGRESS, readers/ plugins); `None` or `progress_json`: out/PROGRESS.json if the command writes it"),
     "resume": ("strs?", None, "checkpoints under out (glob): any one means progress, kept there on release for the same machine to continue; None = none"),
-    "res": ("dict", {}, "resources: gpus, cpus, mem, gpu_mem, wait_gpu (minutes), local_inputs (1 = copy to node-local disk after start)"),
+    "res": ("dict", {}, "resources: gpus, cpus, mem, gpu_mem, local_inputs (1 = copy to node-local disk after start)"),
     "info": ("str?", None, "training settings reader (ledger params column)"),
     "metrics": ("dict", {}, "ledger validation metrics: {column: (JSON file under out, key path)}"),
     "inputs": ("strs", [], "inputs that must exist on the executor (relative to the data dir, wildcards allowed): transferred before sending, checked again before start; an experiment step's inputs are these"),

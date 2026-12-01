@@ -635,7 +635,7 @@ class Worker:
         for pname, f in self.hooks("before_start"):
             self.guard(pname, "before_start", f, self)
         V = proto.RUN_VARS
-        env = dict(os.environ, **{V["key"]: key, V["jobtag"]: jt, V["part"]: "1", V["cpus"]: str(self.task_cpus)}, TASKQ_ADMITTED="1")
+        env = dict(os.environ, **{V["key"]: key, V["jobtag"]: jt, V["part"]: "1", V["cpus"]: str(self.task_cpus)})
         for pname, f in self.hooks("env"):
             e = dict(env)  # a hook that fails half way leaves nothing behind
             if self.guard(pname, "env", f, self, e)[0]:

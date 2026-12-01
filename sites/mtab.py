@@ -146,7 +146,7 @@ def via(name):
 # ---------------- workers ----------------
 
 def workers(name, kind=None):
-    """This machine's workers (ordered): [dict(name, id, kind, gpu, cpus, slots, idle, wait)], as its executor type gives them
+    """This machine's workers (ordered): [dict(name, id, kind, gpu, cpus, slots)], as its executor type gives them
     (sites/executors.py; resident: one per workers entry; slurm: one per jobs entry); not an executor → []."""
     import executors as X
     m = machine(name)
@@ -167,14 +167,9 @@ def kinds(name):
 
 
 def worker_env(w):
-    """A resident worker's env vars {name: value} (cards, GPU wait rules; the worker reads its slots and cpus from the machine table itself)."""
+    """A resident worker's env vars {name: value} (cards; the worker reads its slots and cpus from the machine table itself)."""
     V = proto.RUN_VARS
-    env = {V["worker"]: w["id"], V["device"]: w["kind"], "CUDA_VISIBLE_DEVICES": w["gpu"] or ""}
-    if w.get("idle"):
-        env[V["gpu_idle"]] = str(w["idle"])
-    if w.get("wait"):
-        env[V["wait_gpu"]] = str(w["wait"])
-    return env
+    return {V["worker"]: w["id"], V["device"]: w["kind"], "CUDA_VISIBLE_DEVICES": w["gpu"] or ""}
 
 
 # ---------------- pause ----------------
@@ -224,16 +219,13 @@ def env_root(name):
 
 def machine_of_jobtag(tag):
     """A job name from the task logs → the machine's label: all digits is a Slurm job id; resident workers write
-    "worker id-time" (the id starts with the machine name); run_task.sh started by hand writes "hostname-time"."""
+    "worker id-time" (the id starts with the machine name)."""
     if re.fullmatch(r"\d+", tag):
         labels = sorted({MACHINES[n]["label"] for n in names("slurm")})
         pre = os.path.commonprefix(labels).strip()
         return labels[0] if len(labels) == 1 else (pre or "Slurm")
     for n in MACHINES:
         if any(tag == w["id"] or tag.startswith(w["id"] + "-") for w in workers(n)):
-            return MACHINES[n]["label"]
-    for n in [n for n in MACHINES if resident(n)]:
-        if re.match(MACHINES[n]["hostname"], tag):
             return MACHINES[n]["label"]
     return tag
 

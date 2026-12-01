@@ -103,10 +103,8 @@ ok("spec: bad res field, not a number, bad mem format -> error", raises(lambda: 
    and raises(lambda: S.resolve("command", dict(G, res={"cpus": "many"})))
    and raises(lambda: S.resolve("command", dict(G, res={"mem": "lots"}))))
 w = S.resolve("command", dict(G, res={"wait_gpu": "120"}))
-ok("spec: res.wait_gpu becomes minutes, shell gets TASK_WAIT_GPU; empty when absent, negative is an error",
-   w["res"] == {"wait_gpu": 120} and "TASK_WAIT_GPU=120" in S.shell_lines(w, "/d").splitlines()
-   and "TASK_WAIT_GPU=" in S.shell_lines(S.resolve("command", G), "/d").splitlines()
-   and raises(lambda: S.resolve("command", dict(G, res={"wait_gpu": -1}))))
+ok("spec: res.wait_gpu is accepted and ignored (no shell line for it)",
+   w["res"] == {"wait_gpu": 120} and "WAIT_GPU" not in S.shell_lines(w, "/d"))
 ok("spec: .. in inputs -> error", raises(lambda: S.resolve("command", dict(G, inputs=["../etc"]))))
 ok("bad task names -> error (.., --help, newline, space, empty part); ordinary names pass",
    all(raises(lambda k=k: S.resolve("command", dict(G, key=k))) for k in ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"))

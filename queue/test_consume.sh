@@ -90,26 +90,22 @@ t2=$(date +%s)
 check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next pass starts it again" && (( t2 - t1 < 11 && t2 - t0 < 22 ))'
 fi
 
-# idle. waiting for a free GPU (gpu_idle): no claims while someone else just used it or is on it (do not exit), claim once free; run_task.sh does not wait again when TASKQ_ADMITTED=1
+# idle. waiting for a free GPU (gpu_idle): no claims while someone else is on it or nvidia-smi cannot tell (do not exit), claim once free; run_task.sh itself does not check the GPU
 if want idle; then
 reset
 table << EOF
 t/i base
 EOF
-mkdir -p "$T/bini" "$T/gpulog"
+mkdir -p "$T/bini"
 printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "99999999, 900" ;;\n    *query-gpu=index,memory.used*) echo "1, 0" ;;\nesac\nexit 0\n' \
   "$T/smifail" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
-f=$T/gpulog/$(date +gpu_%Y-%m.csv)
-echo "$(date -d '-5 min' '+%F %T'),1,50,9000,24576,someone,4242,9000,python" > "$f"
-(WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASK_GPU_IDLE=60 GPU_LOG_DIR=$T/gpulog TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 \
+touch "$T/busy"
+(WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 \
   PATH=$T/bini:$PATH exec bash "$HERE/worker_start.sh") > "$T/widle.out" 2>&1 &
 wpid=$!
-waitfor 20 'grep -q "GPU 1 free, but someone .* still used it; waiting 60 minutes of quiet (waited 0 minutes)" $T/widle.out'
+waitfor 20 'grep -q "GPU 1 busy, waiting for it (waited 0 minutes)" $T/widle.out'
 sleep 4
-check "someone just used the GPU: no claim, and no idle exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
-: > "$f"; touch "$T/busy"
-waitfor 20 'grep -q "GPU 1 busy, waiting for it" $T/widle.out'
-check "someone else's process on the GPU: no claim" '[[ ! -s $T/train.log && $(nclaims) == 0 ]]'
+check "someone else's process on the GPU: no claim, and no idle exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
 rm -f "$T/busy"; touch "$T/smifail"
 waitfor 20 'grep -q "GPU 1 cannot be checked (nvidia-smi failed for GPU 1); not claiming until it can" $T/widle.out'
 sleep 2
@@ -118,12 +114,9 @@ rm -f "$T/smifail"
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "GPU free: claim and finish" '[[ $rc == 0 ]] && grep -q "done t/i" $T/widle.out'
 touch "$T/busy"
-run() { TASK_JOBTAG=x TASK_KEY=t/r CUDA_VISIBLE_DEVICES=1 RUN_TASK_GPU_POLL=1 PATH=$T/bini:$PATH \
-    timeout 8 bash "$HERE/run_task.sh" command key=t/r "cmd=bash $T/fake_train.sh t/r" env=base out=runs/t/r 'done=["DONE"]' device=gpu > "$T/rt.out" 2>&1; }
-run; rc=$?
-check "run_task.sh run by hand: waits while the GPU is busy" '[[ $rc == 124 ]] && grep -q "GPU 1 busy" $T/rt.out'
-TASKQ_ADMITTED=1 run; rc=$?
-check "run_task.sh started by the consumer (TASKQ_ADMITTED=1): does not wait again" '[[ $rc == 0 ]] && ! grep -q "GPU 1 busy" $T/rt.out && grep -q "^end .* t/r" $T/train.log'
+TASK_JOBTAG=x TASK_KEY=t/r CUDA_VISIBLE_DEVICES=1 PATH=$T/bini:$PATH \
+  timeout 8 bash "$HERE/run_task.sh" command key=t/r "cmd=bash $T/fake_train.sh t/r" env=base out=runs/t/r 'done=["DONE"]' device=gpu > "$T/rt.out" 2>&1; rc=$?
+check "run_task.sh does not check the GPU itself (the worker did before claiming)" '[[ $rc == 0 ]] && ! grep -q "GPU 1 busy" $T/rt.out && grep -q "^end .* t/r" $T/train.log'
 fi
 
 # slurm. Slurm job: the job id is the name, 1 slot when its jobs entry sets none, an unknown time limit checked again later, the local staging dir handed to run_task.sh and removed at the end
@@ -132,7 +125,7 @@ reset
 python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
 import json, sys
 p, t = sys.argv[1:]
-cmd = f'echo "$TASKQ_STAGE_ROOT $TASKQ_ADMITTED" > {t}/stage; mkdir -p "$TASKQ_DATA/runs/t/s"; touch "$TASKQ_DATA/runs/t/s/DONE"'
+cmd = f'echo "$TASKQ_STAGE_ROOT" > {t}/stage; mkdir -p "$TASKQ_DATA/runs/t/s"; touch "$TASKQ_DATA/runs/t/s/DONE"'
 open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/s", exp=None, recipe="command",
                                    params=dict(key="t/s", cmd=cmd, env="base", out="runs/t/s", done=["DONE"], device="gpu"))) + "\n")
 EOT
@@ -143,7 +136,7 @@ mkdir -p "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" "$T/bins"; printf '#!/bin/bash\n
 rc=$?
 n=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))")
 check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (whatever the CPUs and memory), unknown time limit" '[[ $rc == 0 ]] && grep -q "job 900300 @ .*at most 1 at once, CPU $n, memory 65536M.*time limit not known yet, checking later" $T/wslurm.out && grep -q "done t/s" $T/wslurm.out'
-check "Slurm: local staging dir (TASKQ_STAGE_ROOT) and TASKQ_ADMITTED handed to run_task.sh, removed at the end" '[[ $(cat $T/stage) == "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300 1" && ! -e $TMPDIR/${TQ_STAGE_DIR_PREFIX}900300 ]]'
+check "Slurm: local staging dir (TASKQ_STAGE_ROOT) handed to run_task.sh, removed at the end" '[[ $(cat $T/stage) == "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" && ! -e $TMPDIR/${TQ_STAGE_DIR_PREFIX}900300 ]]'
 # a job on a machine whose jobs entry says slots=2: the worker reads it from the machine table; a TASKQ_SLOTS in the
 # environment (a login shell's, carried by --export=ALL) changes nothing
 (TASKQ_SLOTS=1 TASKQ_CONFIG=$(slots_cfg 2) TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900302 SLURM_MEM_PER_NODE=65536 TASKQ_IDLE_MAX=2 TASKQ_GPU_PAD_BASE=$T/nopad \
@@ -262,11 +255,11 @@ idle = load("gpu_idle")
 Q, A = "--query-gpu=index,memory.used", "--query-compute-apps=pid,used_memory"
 smi = {("0", Q): "0, 100\n", ("0", A): "", ("1", Q): "1, 2000\n", ("1", A): "", ("GPU-abc", Q): "3, 0\n", ("GPU-abc", A): ""}
 idle._smi = lambda g, *q: smi.get((g, q[0]))
-assert idle.probe("0") == ("free", ["0"], ""), idle.probe("0")
-assert idle.probe("0,1") == ("busy", ["0"], ""), idle.probe("0,1")  # someone else's memory on the second GPU
-assert idle.probe("GPU-abc") == ("free", ["3"], "")                  # by UUID: its index for the usage records
+assert idle.probe("0") == ("free", ""), idle.probe("0")
+assert idle.probe("0,1") == ("busy", ""), idle.probe("0,1")  # someone else's memory on the second GPU
+assert idle.probe("GPU-abc") == ("free", "")                  # by UUID
 smi[("1", Q)], smi[("1", A)] = "1, 2300\n", f"{os.getpid()}, 2000\n"
-assert idle.probe("0, 1") == ("free", ["0", "1"], ""), idle.probe("0, 1")  # our own process does not count
+assert idle.probe("0, 1") == ("free", ""), idle.probe("0, 1")  # our own process does not count
 smi[("1", A)] = "99999999, 5\n"
 assert idle.probe("0,1")[0] == "busy"                                # a process that is not ours (or gone)
 for q, out, why in ((A, None, "nvidia-smi failed listing the processes on GPU 1"), (A, "x, 5\n", "nvidia-smi listed 'x, 5' on GPU 1"),
@@ -274,18 +267,14 @@ for q, out, why in ((A, None, "nvidia-smi failed listing the processes on GPU 1"
                     (Q, "1, [N/A]\n", "nvidia-smi gave '1, [N/A]' for GPU 1")):
     smi[("1", Q)], smi[("1", A)] = "1, 0\n", ""
     smi[("1", q)] = out
-    assert idle.probe("0,1") == ("unknown", ["0"], why), (q, out, idle.probe("0,1"))
-os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"; os.environ.pop("TASK_GPU_IDLE", None)
+    assert idle.probe("0,1") == ("unknown", why), (q, out, idle.probe("0,1"))
+os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
 said.clear(); w = types.SimpleNamespace(say=said.append, gpu_wait=None)
 assert idle.admit(w) == "GPU cannot be checked (nvidia-smi gave '1, [N/A]' for GPU 1)", idle.admit(w)
 assert said == ["GPU 0,1 cannot be checked (nvidia-smi gave '1, [N/A]' for GPU 1); not claiming until it can (waited 0 minutes)"], said
 smi[("1", Q)] = "1, 0\n"
 assert idle.admit(w) is None and w.gpu_wait is None
-import proto, subprocess
-os.makedirs(t + "/gl", exist_ok=True); os.environ["GPU_LOG_DIR"] = t + "/gl"
-with open(t + "/gl/" + time.strftime(proto.GPU_LOG_FILE), "w") as f:
-    f.write(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 300)) + ",3,90,16000,32000,someoneelse,123,16000,train.py\n")
-assert idle.gpu_seen(["0", "3"], "60") and idle.gpu_seen(["0", "1"], "60") is None  # GPUs by index, as in the records
+import subprocess
 real = load("gpu_idle")  # its own _smi: nonzero exit, timeout and a missing nvidia-smi are all "cannot tell"
 def failed(*a, **k):
     return types.SimpleNamespace(returncode=9, stdout="0, 0\n")

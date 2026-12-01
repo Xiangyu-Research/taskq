@@ -78,8 +78,7 @@ def check(name, m):
 
 def workers(name, m):
     """One per jobs entry (name and kind are the jobs keys)."""
-    return [dict(name=k, id=f"{name}-{k}", kind=k, gpu=None, cpus=o.get("cpus"), slots=o.get("slots") or 1,
-                 idle=None, wait=None) for k, o in (m["jobs"] or {}).items()]
+    return [dict(name=k, id=f"{name}-{k}", kind=k, gpu=None, cpus=o.get("cpus"), slots=o.get("slots") or 1) for k, o in (m["jobs"] or {}).items()]
 
 
 def status_args(name):

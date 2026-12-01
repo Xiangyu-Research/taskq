@@ -358,7 +358,7 @@ def main():
 
     # ---- machine table → workers ----
     assert list(ws) == ["gpu1", "gpu0", "cpu"] and [x["id"] for x in ws.values()] == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
-    assert [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"] and w0["idle"] == 60 and cw["cpus"] == 8
+    assert [x["kind"] for x in ws.values()] == ["gpu", "gpu", "cpu"] and cw["cpus"] == 8
     ok("mtab.workers: one worker per workers entry on a resident machine, named gpu<card> / cpu, id = <machine>-<name>")
     lab = M.MACHINES["site-res"]["label"]
     assert M.machine_of_jobtag(f"{w['id']}-20261107120001") == lab and M.machine_of_jobtag(cw["id"]) == lab
@@ -378,10 +378,10 @@ def main():
     assert run.startswith(f"unset {' '.join(proto.HUB_ONLY_ENV)}; ") and run.endswith(f'exec bash "$REPO/{QR}/worker_start.sh"'), run
     assert f"TASKQ_MACHINE=site-res WORKER_ID={w['id']} WORKER_DEVICE=gpu CUDA_VISIBLE_DEVICES=1;" in run, run
     r0, rc = (shlex.split(RS.worker_cmd("site-res", x))[-1] for x in (w0, cw))
-    assert "CUDA_VISIBLE_DEVICES=0 TASK_GPU_IDLE=60;" in r0 and f"WORKER_ID={cw['id']} WORKER_DEVICE=cpu CUDA_VISIBLE_DEVICES='';" in rc, (r0, rc)
+    assert "WORKER_DEVICE=gpu CUDA_VISIBLE_DEVICES=0;" in r0 and f"WORKER_ID={cw['id']} WORKER_DEVICE=cpu CUDA_VISIBLE_DEVICES='';" in rc, (r0, rc)
     assert not any(x in r0 + rc for x in ("TASKQ_SLOTS", "TASKQ_CPUS"))
-    ok("resident.worker_cmd: the whole run as one argument after --, job named by worker id; the card 0 worker carries its own GPU "
-       "rules; no slots or cpus (the worker reads them from the table); entry point worker_start.sh")
+    ok("resident.worker_cmd: the whole run as one argument after --, job named by worker id; the card 0 worker carries its own GPU; "
+       "no slots or cpus (the worker reads them from the table); entry point worker_start.sh")
     assert RS.start_worker("site-res", Fake([("jobs.py start", (1, "boom\n"))]), w) == (False, "boom")
     ok("resident.start_worker: failure → (False, output)")
     resident()
