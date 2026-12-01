@@ -2,12 +2,12 @@
 """Executor envs: the command line of envs.py. Runs on the hub.
 
     taskq site env <machine> [<env>...] [--variant V] [--wait] [-n]
-                                      build envs on that machine: <config dir>/specs/<env>.yml on its CPU (from the lock and
-                                      offline when <env>.<variant>.lock.json exists), run its check, then write <env>.ok. No env
+                                      build envs on that machine: <config dir>/specs/<env>.yml on its CPU, offline from its
+                                      lock <env>.<variant>.lock.json, run its check, then write <env>.ok. No env
                                       named: every spec env the machine needs that is not ready, base envs first. Starts one hub
                                       job (taskq jobs; one per machine at a time) and returns; --wait builds here instead (what
-                                      the job runs). Also builds entries still listed as conda / venv in the machine table (before
-                                      switching them). The variant comes from the table entry, default when the entry is not
+                                      the job runs). Also builds a spec for an entry still listed as a venv in the machine table
+                                      (before switching it). The variant comes from the table entry, default when the entry is not
                                       "spec" (--variant: one env only). -n / --dry-run: print the commands and script only
     taskq site env <machine> -n       each env's state there (ok / spec changed / not built / check failed / no space /
                                       building); builds nothing
@@ -53,7 +53,7 @@ def wait(name, envs, variant, say):
         return 0
     rc = 0
     for env, v in todo:
-        b = E.base_of(name, env, v)
+        b = E.base_of(env)
         if b in st and st[b] != ES["ok"]:
             print(f"== {env} ({v}): not built, its base env {b} is not ready ({st[b]})", flush=True)
             rc = rc or 1
@@ -75,7 +75,7 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("env", help="build envs on that machine as a hub job (none named: those not ready); -n without an env: each env's state")
     p.add_argument("machine")
-    p.add_argument("env", nargs="*", help="<config dir>/specs/<env>.yml or a conda / venv entry of the machine table; none: every "
+    p.add_argument("env", nargs="*", help="<config dir>/specs/<env>.yml (also for a venv entry of the machine table); none: every "
                    "spec env that is not ready (with -n: each env's state)")
     p.add_argument("--variant", help="variant of the one env named (default from the table entry, or default when the entry is not \"spec\")")
     p.add_argument("--wait", action="store_true", help="build here and now instead of starting a hub job")

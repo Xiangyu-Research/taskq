@@ -100,9 +100,9 @@ ok("health.run_on: a script on stdin through bash -s", rc == 0 and out == "A|hi 
 # ---------------- relay_remote: a hand-built bundle under a temp root, reached over ssh ----------------
 NAME = next(n for n, m in RM.M.MACHINES.items() if m.get("scheduler") == "resident")
 ROOT = os.path.join(T, "root dir")  # a space in the root: quoting in prefix() and site_argv()
-conda = fixture.store_bundle(ROOT)
+fixture.store_bundle(ROOT)
 real_conf = RM.conf
-RM.conf = lambda n: dict(real_conf(n), ssh=HOST, root=ROOT, conda=(conda, "base0"), ssh_master=False) if n == NAME else real_conf(n)
+RM.conf = lambda n: dict(real_conf(n), ssh=HOST, root=ROOT, ssh_master=False) if n == NAME else real_conf(n)
 rc, out, err = RM.rsh(NAME, 'printf "%s|%s" "$(pwd)" "$PATH"', input="")
 ok("relay_remote.rsh: runs over ssh in the login dir", rc == 0 and out.split("|")[0] == home)
 DATA = os.path.join(T, "data")
@@ -135,7 +135,6 @@ ok("relay_remote.rtq: taskq.py add --spec-stdin over ssh (spec on stdin), status
 sys.path.insert(0, os.path.join(CORE, "sync"))
 import tunnel  # noqa: E402
 
-H.M.MACHINES[_pm] = dict(H.M.MACHINES[_pm], conda=None)
 wrap = os.path.join(T, "ssh_to_host")
 with open(wrap, "w") as f:
     f.write(f"#!/bin/sh\nshift\nexec {shlex.join(C.SSH)} {shlex.quote(HOST)} \"$@\"\n")

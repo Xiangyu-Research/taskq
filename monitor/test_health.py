@@ -199,17 +199,17 @@ H.run_on, H.RM.store_op = saved[:2]
 # (fixture.store_bundle) and python3 is the one running the test; the store's data dir is temporary, a task just finished,
 # its part log has been fetched to the store, outputs are still on the executor (not on the store)
 _home, _data = fixture.tmpdir(), fixture.tmpdir()
-_py = os.path.join(fixture.store_bundle(os.path.join(_home, "demo_root")), "bin")
+fixture.store_bundle(os.path.join(_home, "demo_root"))
 _seg = H.proto.task_log(MEN0, "77")
 os.makedirs(os.path.dirname(os.path.join(_data, _seg)))
 open(os.path.join(_data, _seg), "w").write("job h_1 @ hub, task=k, part 1, env base, code abc1234, 2026-11-01 10:00:00\n")
-_env, _mdata, _rpy = os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py
-os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py = _home, _data, lambda name: os.path.join(_py, "python3")
+_env, _mdata = os.environ["HOME"], H.M.MACHINES["hub"]["data"]
+os.environ["HOME"], H.M.MACHINES["hub"]["data"] = _home, _data
 try:
     H.run_on = fake_run_on
     g = H.gather()
 finally:
-    os.environ["HOME"], H.M.MACHINES["hub"]["data"], H.RM.py = _env, _mdata, _rpy
+    os.environ["HOME"], H.M.MACHINES["hub"]["data"] = _env, _mdata
     H.run_on = saved[0]
 ok("gather really runs collect on the store: a task whose outputs are still on the executor has no progress, its part log on the store is seen",
    g["ok"].get("hub") is not False and MEN0 not in (g["src"].get("hub") or {}).get("tasks", {"x": 1})
@@ -311,7 +311,7 @@ ok("active notices -> one notice:<name> each, with the notice text",
 
 
 # ---------------- fifth machine: only add an entry to the table (missing fields use defaults) ----------------
-H.M.MACHINES["fake"] = dict(label="fake", hostname=r"fake-host", ssh="fake", scheduler="resident", root="~/q", conda=("~/c", "e"),
+H.M.MACHINES["fake"] = dict(label="fake", hostname=r"fake-host", ssh="fake", scheduler="resident", root="~/q",
                             workers=[dict(gpu="0")], disk=("/data", 50, 10))
 s = snap(src={"hub": {"tasks": {}}, "fake": {"tasks": {}}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(minutes=5))}}})
 s["ok"]["fake"] = True

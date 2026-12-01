@@ -17,8 +17,8 @@ Commands:
   mtab.py backups                machines with the backup role, one per line
   mtab.py activate <env> [name|.] shell statements that activate the env (eval "$(...)"); exit 4 when the machine or
                                  env is unknown
-  mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (conda's
-                                 second item, see worker_activate); exit 4 when the machine is unknown or has no conda
+  mtab.py worker-activate [name|.] shell statements that activate the env the worker and GPU pad run in (worker_env);
+                                 exit 4 when the machine is unknown or has no worker_env
   mtab.py fields [table...]      the config field tables (schema.TABLES names, default all)
   (taskq machines show [name...]: values computed from the table by the core, one JSON line, in queue/cli_json.py)
 """
@@ -369,7 +369,7 @@ def spec_variant(name, env):
 
 
 def ready_envs(name, oks=None):
-    """Env names usable on this machine: conda / venv entries always count; a "spec" entry needs the remote <name>.ok
+    """Env names usable on this machine: venv entries always count; a "spec" entry needs the remote <name>.ok
     (oks: {name: hash}) to match the current spec (plus the lock of the variant used here)."""
     out = set()
     for env, e in (machine(name)["envs"] or {}).items():
@@ -380,38 +380,25 @@ def ready_envs(name, oks=None):
 
 def activate(name, env):
     """Shell statements that activate env on this machine (leaving any active venv first); no such env → None."""
-    m = machine(name)
-    e = (m["envs"] or {}).get(env)
+    e = (machine(name)["envs"] or {}).get(env)
     if e is None:
         return None
     lines = ['if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi']
     if is_spec(e):  # activation written when the env was built (sites/envs.py)
         return "\n".join(lines + [f'source {env_root(name)}/{env}/.activate'])
-    if e[0] == "venv":
-        base = activate(name, e[2])
-        if base is None:
-            return None
-        return base + "\n" + f'source {e[1]}/bin/activate'
-    lines += [f'source {m["conda"][0]}/etc/profile.d/conda.sh', f'conda activate {e[1]}']
-    return "\n".join(lines)
+    return "\n".join(lines + [f'source {e[1]}/bin/activate'])
 
 
 def worker_activate(name):
-    """Shell statements that activate the env the worker (and the GPU pad) runs in: conda's second item, a name in envs
-    (activated the same way as for tasks, so a "spec" env needs no path) or else a conda env of that conda install;
-    no conda → None."""
-    m = machine(name)
-    c = m.get("conda")
-    if not c:
-        return None
-    if c[1] in (m["envs"] or {}):
-        return activate(name, c[1])
-    return "\n".join([f'source {c[0]}/etc/profile.d/conda.sh', f'conda activate {c[1]}'])
+    """Shell statements that activate the env the worker (and the GPU pad) runs in: worker_env, activated the same way as
+    for tasks; none → None."""
+    w = machine(name).get("worker_env")
+    return activate(name, w) if w else None
 
 
 # ---------------- command line ----------------
 
-EXPAND = ("conda", "repo", "root", "data", "code", "core", "backup")  # fields mtab get expands ~ for on this machine
+EXPAND = ("repo", "root", "data", "code", "core", "backup")  # fields mtab get expands ~ for on this machine
 
 
 def _value(name, field):
@@ -508,7 +495,7 @@ def main(argv):
             return gone(name)
         a = worker_activate(name)
         if a is None:
-            return err(f"{name} has no conda in the machine table", EXIT["gone"])
+            return err(f"{name} has no worker_env in the machine table", EXIT["gone"])
         print(a)
     return 0
 

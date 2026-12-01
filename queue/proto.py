@@ -26,7 +26,7 @@ ROOT = dict(
     data_lock="state/data.lock",  # lock for placing and removing inputs (site_ops.lock)
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
     tmp="tmp",                   # temp files for half-transferred files
-    envs="envs",                 # envs installed on the executor (conda, venv)
+    envs="envs",                 # envs built from specs on the executor (sites/envs.py)
     overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}, "gpu_pad": {value, until, why}}; consumers/drain.py and gpu_pad.py read it
     machine="machine",           # this root's machine name, one line (relay.py deploy and self migrate write it); cfg.bundle_root takes it as the mark of a root
     format="state/format",       # this root's on-disk format stamp (FORMAT_FILE under state/, what cfg.state(FORMAT_FILE) gives there)
@@ -590,7 +590,7 @@ HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_
 # so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch
 HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms")  # ooms: the
 # job's OOM kill count when the run started (absent from an older worker: counted from the handoff)
-ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK); worker_start.sh keeps going without a worker env when set")
+ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
@@ -690,8 +690,10 @@ ETA_FILES = dict(raw="raw", pred="predictions.jsonl", starts="starts.json", runn
 # ---------------- env locks (sites/envlock.py) ----------------
 WHEELHOUSE = "wheelhouse"      # under the state dir: each locked file wheelhouse/<first 2 of sha256>/<sha256>
 LOCK_SUFFIX = ".lock.json"     # lock next to an env description <name>.<variant>.lock.json
-LOCK_FORMAT = 1
-LOCK_TOP = ("format", "name", "variant", "spec_sha256", "platform", "base", "conda", "pip", "tools", "created")
+LOCK_FORMAT = 2
+LOCK_TOP = ("format", "name", "variant", "spec_sha256", "platform", "base", "python", "micromamba", "conda", "pip", "tools", "created")
+LOCK_PYTHON = ("version", "release", "url", "fn", "size", "sha256")  # a Python env's standalone Python (install_only tarball)
+LOCK_MICROMAMBA = ("version", "url", "fn", "size", "md5", "sha256")  # a conda env's installer (conda-forge package with bin/micromamba)
 LOCK_CONDA = ("name", "version", "build", "channel", "subdir", "url", "fn", "size", "md5", "sha256")
 LOCK_PIP = ("name", "version", "url", "fn", "size", "sha256", "no_deps")  # pure-Python wheel built locally: url is null, built_from is the source archive URL
 LOCK_UNHASHED = ("created",)   # keys removed when hashing (the description's hash, base's lock_sha256)

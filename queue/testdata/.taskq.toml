@@ -2,7 +2,6 @@ config = "config"
 plugins = ["plugins"]
 experiments = "exps/*/experiments.py"
 bundle = ["../.."]
-bundle_check = "base"
 entry = "bin/loop.sh"
 cron = [["5,35 * * * *", "health"], ["30 8-20/2 * * *", "registry"]]
 name = "Demo"

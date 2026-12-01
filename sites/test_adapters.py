@@ -251,7 +251,7 @@ class AtRoot:
         self.shown, self.old = shown, M.machine
 
     def __enter__(self):
-        M.machine = lambda name: dict(self.old(name), root=self.shown + "/", conda=None) if name == "site-res" else self.old(name)
+        M.machine = lambda name: dict(self.old(name), root=self.shown + "/") if name == "site-res" else self.old(name)
 
     def __exit__(self, *_):
         M.machine = self.old

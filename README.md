@@ -28,8 +28,8 @@ changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm execut
 run it again after an update that adds or removes a skill (on the hub, `taskq hub run` runs it after each `taskq self update` it does). The skills hold only what
 is general; a project adds its own notes in `.claude/taskq/<skill name without taskq->.md` (`check.md`, `add.md`, ...), which each skill reads first.
 
-Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to build envs from env specs
-`<config>/specs/*.yml`), ssh; conda on executors (the machine table's `conda`).
+Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
+`<config>/specs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
 `taskq site setup [machine]` writes a machine's agent clock (the GPU usage log at boot and the project's timed commands). For
 another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it writes there comes
 from the current core and project, and a new machine can be set up before a pass has reached it.

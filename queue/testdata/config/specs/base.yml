@@ -1,7 +1,5 @@
-# test env description: a base conda env with two torch variants (same shape as real descriptions)
+# test env description: a Python env with two torch variants (same shape as real descriptions)
 python: "3.11"
-channels: [conda-forge]
-conda: []
 torch:
   default:
     index_url: https://download.pytorch.org/whl/cu121

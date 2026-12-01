@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build an env from <config dir>/specs/<name>.yml on a machine's CPU only (a Slurm CPU-partition srun, or a nice process
-that cannot see the GPUs), then run <name>.check.py in it. Locks from envlock.py make the build offline from the hub's
-wheelhouse (pushed first into an executor's package dir, <root>/pkgs), each package checked against its sha256 in the
-lock; otherwise it installs from the network. The env goes into <root>/<name>-<hash>/, with <name> a symlink, and
+"""Build an env from <config dir>/specs/<name>.yml and its lock (envlock.py) on a machine's CPU only (a Slurm CPU-partition
+srun, or a nice process that cannot see the GPUs), then run <name>.check.py in it. The build is offline from the hub's
+wheelhouse (pushed first into an executor's package dir, <root>/pkgs), each file checked against its sha256 in the lock:
+a Python env unpacks its standalone Python and installs its wheels with that Python's pip, a venv builds on its base env,
+a conda env is created by the micromamba in its lock. The env goes into <root>/<name>-<hash>/, with <name> a symlink, and
 <name>.ok / .failed / .building / .log in the state dir; a new hash leaves the old env alone.
 """
 import json
@@ -50,13 +51,21 @@ def load(env):
         sp = yaml.safe_load(f) or {}
     if not isinstance(sp, dict):
         raise EnvError(f"{env}.yml is not a table")
-    bad = set(sp) - {"python", "channels", "override_channels", "conda", "base", "torch", "pip", "pip_no_deps"}
+    bad = set(sp) - {"python", "channels", "conda", "base", "torch", "pip", "pip_no_deps"}
     if bad:
         raise EnvError(f"unknown fields in {env}.yml: {', '.join(sorted(bad))}")
-    if sp.get("base") and (sp.get("python") or sp.get("conda") or sp.get("torch")):
-        raise EnvError(f"{env}.yml: with base (a venv) there can be no python, conda or torch")
-    if not sp.get("base") and not (sp.get("python") or sp.get("conda")):
-        raise EnvError(f"{env}.yml: write base (a venv), or python / conda (a conda env)")
+    kinds = [k for k in ("base", "python", "conda") if k in sp]
+    if len(kinds) != 1:
+        raise EnvError(f"{env}.yml: write one of base (a venv on another spec env), python (a Python env) or conda (an env "
+                       f"of conda packages), got {', '.join(kinds) or 'none'}")
+    if "python" in sp and not (isinstance(sp["python"], str) and re.fullmatch(r"3\.\d+(\.\d+)?", sp["python"])):
+        raise EnvError(f"{env}.yml: python is a version in quotes, \"3.X\" or \"3.X.Y\" (got {sp['python']!r})")
+    if "conda" in sp and (set(sp) & {"torch", "pip", "pip_no_deps"} or not sp.get("channels")):
+        raise EnvError(f"{env}.yml: a conda env needs channels and has no torch / pip / pip_no_deps (put those in a Python env)")
+    if "conda" not in sp and "channels" in sp:
+        raise EnvError(f"{env}.yml: channels is only for a conda env")
+    if "base" in sp and "torch" in sp:
+        raise EnvError(f"{env}.yml: with base (a venv) there can be no torch (it comes from the base)")
     return sp
 
 
@@ -72,8 +81,8 @@ def variant(e):
 
 
 def variant_of(name, env):
-    """Which variant of env this machine uses: mtab.spec_variant for a "spec" entry; default for entries not yet "spec"
-    and for unknown envs."""
+    """Which variant of env this machine uses: mtab.spec_variant for a "spec" entry; default for venv entries and for
+    unknown envs."""
     e = (M.machine(name).get("envs") or {}).get(env)
     return M.spec_variant(name, env) if M.is_spec(e) else "default"
 
@@ -103,38 +112,14 @@ def state_dir(m):
     return m["root"].rstrip("/") + "/" + ROOT["envs_ok"]
 
 
-def base_activation(name, base):
-    """Activation of a venv's base env (used over there when building, written into .activate). A "spec" base uses its .activate."""
-    a = M.activate(name, base)
-    if a is None:
-        raise EnvError(f"{name}'s envs has no base env {base}")
-    return a
-
-
-def own_base(name, env, v):
-    """Should the venv env's base be the one built from its spec here (under env_root)? Yes unless the entry is "spec",
-    the lock records no base, and the base entry is conda / venv (then use that entry)."""
-    envs = M.machine(name).get("envs") or {}
-    b = load(env).get("base")
-    lk = load_lock(env, v)
-    return not (M.is_spec(envs.get(env)) and not (lk and lk.get("base")) and b in envs and not M.is_spec(envs[b]))
-
-
 def spec_activation(name, env):
-    """Activation of an env built from its spec under env_root (ignores the machine entry: used for a base env built here
-    and when the lock records a base)."""
+    """Activation of an env built from its spec under env_root (a venv's base)."""
     return "\n".join([DEACT, f"source {sh_path(M.env_root(name))}/{shlex.quote(env)}/.activate"])
 
 
 def heredoc(tag, text):
     assert tag not in text
     return f"<<'{tag}'\n{text.rstrip(chr(10))}\n{tag}"
-
-
-def pip_lines(pkgs):
-    """Replace placeholders like {torch_mm} by shell variables (computed at build time from the env's torch and Python)."""
-    return [p.replace("{torch_mm}", "${SPEC_TORCH_MM}").replace("{abi}", "${SPEC_ABI}").replace("{cp}", "${SPEC_CP}")
-            for p in pkgs]
 
 
 # ---------------- lock files and wheelhouse ----------------
@@ -154,14 +139,18 @@ def load_lock(env, v):
     for x in lock_items(lk):
         if not (SHA_RE.fullmatch(str(x.get("sha256"))) and NAME_RE.fullmatch(str(x.get("fn"))) and isinstance(x.get("size"), int)):
             raise EnvError(f"{fn}: bad sha256, fn or size for {x.get('name')}")
-    for x in lk.get("conda") or []:
+    for x in (lk.get("conda") or []) + ([lk["micromamba"]] if lk.get("micromamba") else []):
         if not re.fullmatch(r"[0-9a-f]{32}", str(x.get("md5"))):
-            raise EnvError(f"{fn}: bad md5 for {x.get('name')}")
+            raise EnvError(f"{fn}: bad md5 for {x.get('name') or x.get('fn')}")
     for x in lk.get("pip") or []:
         if not (NAME_RE.fullmatch(str(x.get("name"))) and NAME_RE.fullmatch(str(x.get("version")))):
             raise EnvError(f"{fn}: bad name or version for pip package {x.get('name')}")
-    if lk.get("conda") and lk.get("base"):
-        raise EnvError(f"{fn}: an env with a base (venv) cannot have conda packages")
+    if not (bool(lk.get("base")) + bool(lk.get("python")) + bool(lk.get("micromamba")) == 1
+            and (lk.get("micromamba") or not lk.get("conda")) and not (lk.get("micromamba") and lk.get("pip"))):
+        raise EnvError(f"{fn}: needs exactly one of base, python and micromamba; conda packages only with micromamba, pip "
+                       f"packages only without it")
+    if lk.get("micromamba") and not lk["micromamba"]["fn"].endswith(".tar.bz2"):
+        raise EnvError(f"{fn}: micromamba must be a .tar.bz2 package")
     why = M.lock_stale(env, v)
     if why:
         raise EnvError(why)
@@ -169,7 +158,8 @@ def load_lock(env, v):
 
 
 def lock_items(lk):
-    return list(lk.get("conda") or []) + list(lk.get("pip") or [])
+    """Every file the lock names: its standalone Python or micromamba, conda packages, wheels."""
+    return [lk[k] for k in ("python", "micromamba") if lk.get(k)] + list(lk.get("conda") or []) + list(lk.get("pip") or [])
 
 
 def wheelhouse():
@@ -212,108 +202,78 @@ def wheel_name(x):
 
 def build_script(name, env, v=None, store=None, drop=False):
     """→ the bash that builds env on that machine (it carries the check and the marker files). v: variant (default from
-    the table entry); store: where the packages are over there when there is a lock (pkg_rel layout: the executor's
-    package dir, the hub's wheelhouse); the build checks each package's sha256 before using it; drop: once built, remove the
-    packages it used from store (an executor's package dir). Also builds entries not
-    yet "spec" in the table (by hand, before switching the entry; sending is unaffected)."""
+    the table entry); store: where the lock's files are over there (pkg_rel layout: the executor's package dir, the hub's
+    wheelhouse); the build checks each file's sha256 before using it; drop: once built, remove the files it used from store
+    (an executor's package dir)."""
     m = M.machine(name)
     v = v or variant_of(name, env)
     sp, h = load(env), vhash(env, v)
     lk = load_lock(env, v)
-    if lk and store is None:
-        raise EnvError(f"{env} has a lock file, so the package dir is needed")
+    if lk is None:
+        raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
+    if store is None:
+        raise EnvError(f"{env}: the package dir is needed")
     chk = open(check_file(env), encoding="utf-8").read()
     root, sd = sh_path(M.env_root(name)), sh_path(state_dir(m))
-    conda = sh_path(m["conda"][0]) if m.get("conda") else None
     mb, mf = (shlex.quote(f + "\\n") for f in (proto.ENV_BUILDING_FMT, proto.ENV_FAILED_FMT))  # printf formats of .building / .failed
+    rows = ([f"python {lk['python']['sha256']} {lk['python']['fn']} -"] if lk.get("python") else []) + \
+           ([f"tools {lk['micromamba']['sha256']} {lk['micromamba']['fn']} -"] if lk.get("micromamba") else []) + \
+           [f"pkgs {x['sha256']} {x['fn']} {x['md5']}" for x in lk.get("conda") or []] + \
+           [f"wheels {x['sha256']} {wheel_name(x)} -" for x in lk.get("pip") or []]
+    req = [f"{x['name']}=={x['version']} --hash=sha256:{x['sha256']}" for x in lk.get("pip") or []]
     L = ["#!/bin/bash", "set -euo pipefail", "export CUDA_VISIBLE_DEVICES=", f"ROOT={root}", f"SD={sd}",
          f"N={shlex.quote(env)}", f"H={h}", 'P="$ROOT/$N-${H:0:12}"', "T=", 'mkdir -p "$ROOT" "$SD"',
-         'export CONDA_PKGS_DIRS="$ROOT/.pkgs" PIP_CACHE_DIR="$ROOT/.pip-cache"',
          f'exec > >(tee -a "$SD/$N{MK["log"]}") 2>&1', f'echo "== $(date "+%F %T") building $N ({v}, $H) on $(hostname -s)"',
          f"MB={mb} MF={mf}",
          f'printf "$MB" "$H" "$(date +%s)" > "$SD/$N{MK["building"]}"', f'rm -f "$SD/$N{MK["failed"]}"',
          f"trap 'rc=$?; if [[ $rc != 0 ]]; then printf \"$MF\" \"$H\" \"$(date +%s)\" \"$rc\" > \"$SD/$N{MK['failed']}\"; fi; "
-         f"rm -f \"$SD/$N{MK['building']}\"; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT"]
-    if lk:
-        rows = [f"pkgs {x['sha256']} {x['fn']} {x['md5']}" for x in lk.get("conda") or []] + \
-               [f"wheels {x['sha256']} {wheel_name(x)} -" for x in lk.get("pip") or []]
-        req = [f"{x['name']}=={x['version']} --hash=sha256:{x['sha256']}" for x in lk.get("pip") or []]
-        L += [f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
-              f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
-              'mkdir -p "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
-              'export CONDA_PKGS_DIRS="$T/pkgs" CONDA_OFFLINE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null',
-              "while read -r k h fn md5; do\n"
-              '  s="$BL/${h:0:2}/$h"\n'
-              '  if [[ ! -f $s ]]; then echo "missing package $fn ($s)"; exit 1; fi\n'
-              '  c=$(sha256sum < "$s")\n'
-              '  if [[ ${c%% *} != "$h" ]]; then echo "package $fn does not match its sha256 ($s)"; exit 1; fi\n'
-              '  ln -f "$s" "$T/$k/$fn" 2>/dev/null || ln -sf "$s" "$T/$k/$fn"\n'
-              '  echo "$s" >> "$T/used"\n'
-              '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
-              "done " + heredoc("FILES_EOF", "\n".join(rows) or "#"),
-              'cat > "$T/req.txt" ' + heredoc("REQ_EOF", "\n".join(req)),
-              'if [[ ! -e $P/.built && $(readlink "$ROOT/$N" || true) != "$(basename "$P")" ]]; then rm -rf "$P"; fi']
+         f"rm -f \"$SD/$N{MK['building']}\"; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
+         f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
+         f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
+         'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
+         'export PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1',
+         "while read -r k h fn md5; do\n"
+         '  s="$BL/${h:0:2}/$h"\n'
+         '  if [[ ! -f $s ]]; then echo "missing package $fn ($s)"; exit 1; fi\n'
+         '  c=$(sha256sum < "$s")\n'
+         '  if [[ ${c%% *} != "$h" ]]; then echo "package $fn does not match its sha256 ($s)"; exit 1; fi\n'
+         '  ln -f "$s" "$T/$k/$fn" 2>/dev/null || ln -sf "$s" "$T/$k/$fn"\n'
+         '  echo "$s" >> "$T/used"\n'
+         '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
+         "done " + heredoc("FILES_EOF", "\n".join(rows)),
+         'cat > "$T/req.txt" ' + heredoc("REQ_EOF", "\n".join(req)),
+         'if [[ ! -e $P/.built && $(readlink "$ROOT/$N" || true) != "$(basename "$P")" ]]; then rm -rf "$P"; fi']
+    own = f'printf \'%s\\n\' {shlex.quote(DEACT)} "export PATH=\\"$P/bin:\\$PATH\\"" > "$P/.activate"'
     if sp.get("base"):
-        act = spec_activation(name, sp["base"]) if own_base(name, env, v) else base_activation(name, sp["base"])
-        L += [act, 'if [[ ! -x $P/bin/python ]]; then python -m venv --system-site-packages "$P"; fi',
+        act = spec_activation(name, sp["base"])
+        L += [act, 'if [[ ! -x $P/bin/python ]]; then python3 -m venv --system-site-packages "$P"; fi',
               f'printf \'%s\\n\' {shlex.quote(act)} "source \'$P/bin/activate\'" > "$P/.activate"']
+    elif lk.get("python"):
+        L += [DEACT, f'if [[ ! -x $P/bin/python3 ]]; then mkdir -p "$P" && tar -xzf "$T/python/{lk["python"]["fn"]}" -C "$P" '
+                     f'--strip-components=1; fi',
+              'if [[ ! -e $P/bin/python ]]; then ln -s python3 "$P/bin/python"; fi', own]
     else:
-        if conda is None:
-            raise EnvError(f"{name}'s entry has no conda, cannot build a conda env")
-        if lk:
-            create = 'conda create --offline -y -p "$P" --file "$T/explicit.txt" < /dev/null'
-        else:
-            chans = " ".join(f"-c {shlex.quote(c)}" for c in sp.get("channels") or [])
-            if sp.get("override_channels"):
-                chans += " --override-channels"
-            pk = ([f"python={sp['python']}"] if sp.get("python") else []) + list(sp.get("conda") or [])
-            create = f'conda create -y -p "$P" {chans} {" ".join(shlex.quote(x) for x in pk)} < /dev/null'
-        L += [DEACT, f"CONDA_SH={conda}/etc/profile.d/conda.sh", 'source "$CONDA_SH"',
-              f"if [[ ! -d $P/conda-meta ]]; then {create}; fi",
-              f'printf \'%s\\n\' {shlex.quote(DEACT)} "source \'$CONDA_SH\'" "conda activate \'$P\'" > "$P/.activate"']
+        L += [DEACT, f'tar -xjf "$T/tools/{lk["micromamba"]["fn"]}" -C "$T/tools" bin/micromamba',
+              'export MAMBA_ROOT_PREFIX="$T/mamba" CONDA_PKGS_DIRS="$T/pkgs"',
+              'if [[ ! -d $P/conda-meta ]]; then "$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null; fi',
+              own]
     L += ['source "$P/.activate"']
-    if lk and lk.get("pip"):
-        L += ['python -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
+    if lk.get("pip"):
+        L += ['python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
               '--find-links "$T/wheels" -r "$T/req.txt"']
-    elif not lk:
-        L += online_lines(env, sp, v)
     code = M.code(name)
     L += [f"python3 - {sh_path(code) if code else ''} {heredoc('CHECK_EOF', chk)}",
           'echo "$H" > "$P/.built"',
           'ln -sfn "$(basename "$P")" "$ROOT/.$N.new" && mv -T "$ROOT/.$N.new" "$ROOT/$N"',
           f'echo "$H" > "$SD/$N{MK["ok"]}"', 'echo "== $(date "+%F %T") $N built and checked"']
-    if lk and drop:
+    if drop:
         L += ['xargs -r -d "\\n" rm -f < "$T/used"']
     return "\n".join(L) + "\n"
 
 
-def online_lines(env, sp, v):
-    """The lines that install torch and pip packages from the network when there is no lock."""
-    L = []
-    tv = sp.get("torch") or {}
-    if tv:
-        t = tv.get(v)
-        if not t:
-            raise EnvError(f"{env}.yml's torch has no variant {v} (have: {', '.join(tv)})")
-        L += [f"python -m pip install --index-url {shlex.quote(t['index_url'])} {' '.join(shlex.quote(x) for x in t['packages'])}"]
-    if sp.get("pip") or sp.get("pip_no_deps"):
-        L += ["eval \"$(python - <<'PY_EOF'\n"
-              "import sys\n"
-              "try:\n    import torch\n    v = torch.__version__.split('+')[0].split('.')\n"
-              "    print(f'SPEC_TORCH_MM={v[0]}.{v[1]}'); print('SPEC_ABI=' + ('TRUE' if torch._C._GLIBCXX_USE_CXX11_ABI else 'FALSE'))\n"
-              "except ImportError:\n    print('SPEC_TORCH_MM=; SPEC_ABI=')\n"
-              "print(f'SPEC_CP=cp{sys.version_info[0]}{sys.version_info[1]}')\n"
-              "PY_EOF\n)\""]
-    if sp.get("pip"):
-        L += [f'python -m pip install {" ".join(chr(34) + x + chr(34) for x in pip_lines(sp["pip"]))}']
-    if sp.get("pip_no_deps"):
-        L += [f'python -m pip install --no-deps {" ".join(chr(34) + x + chr(34) for x in pip_lines(sp["pip_no_deps"]))}']
-    return L
-
-
 def runner(name):
     """→ (the command to run on that machine, the machine: common.run_on runs it there as mtab.via says). The command saves stdin to a temp file in
-    the state dir before running it (conda and pip in the build must not read the rest of the script), and runs on the
+    the state dir before running it (micromamba and pip in the build must not read the rest of the script), and runs on the
     CPU only: the executor type's env_launch (Slurm: the entry's env_job in a CPU-partition srun that queues and waits; the hub
     waits at most BUILD_TIMEOUT); anything else uses nice, sees no GPUs and stops after BUILD_MIN minutes."""
     import executors as EX
@@ -332,7 +292,7 @@ def runner(name):
 
 
 def mark(name, env, h, mode, need=0, run_op=None):
-    """Before a build (with a lock) run site_ops' env_mark on that machine → dict(ok, free, need): check the free space
+    """Before a build run site_ops' env_mark on that machine → dict(ok, free, need): check the free space
     against what is needed; enough writes
     .building, not enough writes .failed; clear removes the .building written this time. run_op replaces
     relay_remote.op (tests)."""
@@ -347,8 +307,8 @@ def mark(name, env, h, mode, need=0, run_op=None):
 
 def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=print, run_op=None):
     """Build env on that machine → (exit code, the last lines of output). dry: return the command and script only. v:
-    variant (default from the table entry). With a lock: check the space first (not enough → no build, write .failed,
-    exit 1); for an executor the hub first pushes the packages from its wheelhouse into the executor's package dir
+    variant (default from the table entry). Check the space first (not enough → no build, write .failed,
+    exit 1); for an executor the hub first pushes the lock's files from its wheelhouse into the executor's package dir
     (site_ops push into pkgs); any not put there → EnvError, no build. A machine not reachable now
     (relay_remote.unreachable) → EnvError (no fresh connection). run(machine, command, timeout, input=) → (rc, out, err)
     runs the build there (default common.run_on); run_op replaces relay_remote.op (tests)."""
@@ -356,15 +316,17 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     m = M.machine(name)
     v = v or variant_of(name, env)
     lk = load_lock(env, v)
+    if lk is None:
+        raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
     relay = M.is_exec(name)
-    if lk and m.get("ssh") and not relay:
-        raise EnvError(f"{env} has a lock file, so it only builds on the hub and on executors; {name} is neither")
-    store = (RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()) if lk else None
-    files = lock_files(lk) if lk else {}
+    if m.get("ssh") and not relay:
+        raise EnvError(f"envs build only on the hub and on executors; {name} is neither")
+    store = RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()
+    files = lock_files(lk)
     script = build_script(name, env, v, store, drop=relay)
     cmd, where = runner(name)
     if dry:
-        pre = f"first put {len(files)} packages into {store} from {M.hub()}'s wheelhouse\n" if lk and relay else ""
+        pre = f"first put {len(files)} packages into {store} from {M.hub()}'s wheelhouse\n" if relay else ""
         return 0, pre + f"run on {where}: {cmd}\n" + script
     why = RM.unreachable(name)
     if why:
@@ -376,8 +338,6 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     def go():
         rc, out, err = run(where, cmd, timeout, input=script)
         return rc, "\n".join((out + err).strip().splitlines()[-15:])
-    if not lk:
-        return go()
     r = mark(name, env, h, "reserve", lock_need(lk), run_op)
     if not r.get("ok"):
         return 1, f"{name} has no space, did not build {env}: needs {r['need'] / 1e9:.1f} GB, {r['free'] / 1e9:.1f} GB free"
@@ -434,7 +394,7 @@ def read_rows(name, envs_, run_op=None):
 
 def states(name, run_op=None):
     """→ {env: state}, read only: the spec envs this machine needs (wanted, base envs first, then spec entries without a spec);
-    conda / venv entries: not spec-built. Unreachable → None."""
+    venv entries: not spec-built. Unreachable → None."""
     m = M.machine(name)
     envs = m.get("envs") or {}
     out = {k: ES["not_spec"] for k, e in envs.items() if not M.is_spec(e)}
@@ -449,11 +409,10 @@ def states(name, run_op=None):
     return out
 
 
-def base_of(name, env, v):
-    """The env that env builds on here when that base is built from its spec on this machine (own_base); else None."""
+def base_of(env):
+    """The env that env builds on (its spec's base); none → None."""
     try:
-        b = load(env).get("base")
-        return b if b and own_base(name, env, v) else None
+        return load(env).get("base")
     except Exception:  # noqa: BLE001  a bad spec or lock: the build reports it
         return None
 
@@ -467,7 +426,7 @@ def wanted(name):
     def add(k, v, depth=0):
         if k in out or depth > 5 or M.spec_hash(k) is None:
             return
-        b = base_of(name, k, v)
+        b = base_of(k)
         if b:
             add(b, variant_of(name, b), depth + 1)
         out[k] = v

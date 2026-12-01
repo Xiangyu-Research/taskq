@@ -419,7 +419,8 @@ def test_worker_in_bundle(T):
     R = os.path.join(T, "R2")
     _, path = B.build(None, out=os.path.join(R, "code"))
     fake = os.path.join(path, os.path.dirname(B.conf_rel()))  # FAKE from the bundle machine table (testdata/)
-    shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(fake, "venv"))  # fake venv (bin/activate is not code, so not in the bundle)
+    for d in {fake, os.path.join(path, BQ, "testdata")}:  # fake venvs (bin/activate is not code, so not in the bundle) for the bundle's config and for fixture.sh's
+        shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(d, "venv"), dirs_exist_ok=True)
     shutil.copy(os.path.join(fixture.FIX, B.PROJECT_FILE), os.path.join(path, BQ, "testdata"))  # TASKQ_PROJECT of fixture.sh there (.toml is not code)
     fx ='source "$HERE/testdata/fixture.sh"'
     bare = 'PATH=$(python3 "$HERE/testdata/fixture.py" path "$PATH") || exit 1; export PATH'  # no TASKQ_CONFIG or TASKQ_PLUGINS

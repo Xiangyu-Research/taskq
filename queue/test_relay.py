@@ -2,7 +2,7 @@
 """Tests for relay.py: per-check decisions (plan, assign, topup) with fake hub and remote state; the order results are moved
 into the data dir (site_ops.place); an end-to-end run with a local store and a fake remote (site-slurm2, fake ssh, tunnel on
 127.0.0.1); and single site_ops operations (place, list, drop with reference counting). Config is a copy of
-testdata/ with temp roots and data dirs; bundled Python files are checked with the local bundle_check env, or the current Python.
+testdata/ with temp roots and data dirs; bundled Python files are checked with the current Python.
 Run: python3 queue/test_relay.py"""
 import contextlib
 import io
@@ -33,14 +33,13 @@ import test_names as TN  # noqa: E402  (creates temp dir TN.TMP; TN.ROOT is the 
 T = TN.TMP
 HROOT = os.path.join(T, "hub_root")  # store (hub) root: store operations run the bundle here
 RROOT = os.path.join(T, "remote")  # site-slurm2 root
-CONDA = os.path.join(T, "conda")
 CONF = os.path.join(T, "config")
 shutil.copytree(fixture.CONFIG, CONF, ignore=shutil.ignore_patterns("__pycache__"))
 with open(os.path.join(CONF, "machines.py")) as f:
     mt = re.sub(r"^FAKE = .*$", f"FAKE = {fixture.FIX!r}", f.read(), count=1, flags=re.M)
 with open(os.path.join(CONF, "machines.py"), "w") as f:
-    f.write(mt + f'\nMACHINES["hub"].update(root={HROOT!r}, data={TN.ROOT!r}, conda=({CONDA!r}, "base0"))\n'
-            f'MACHINES["site-slurm2"].update(root={RROOT!r}, conda=({CONDA!r}, "pt"))\n')
+    f.write(mt + f'\nMACHINES["hub"].update(root={HROOT!r}, data={TN.ROOT!r})\n'
+            f'MACHINES["site-slurm2"].update(root={RROOT!r})\n')
 os.environ["TASKQ_CONFIG"] = CONF
 
 FAKE = os.path.join(T, "fake_ssh")
@@ -76,8 +75,6 @@ with open(FAKE, "w") as f:  # fake ssh: skip -o, answer -O check (down while the
     f.write(f'#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n[[ $1 == -O ]] && {{ [[ -e {T}/master_down ]] && exit 255; exit 0; }}\n'
             f'shift\ncd / && exec env {UNSET} bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
-os.makedirs(os.path.join(CONDA, "bin"))
-os.symlink(relay_bundle.check_python() or sys.executable, os.path.join(CONDA, "bin", "python3"))
 Q = "hub"  # machine holding the hub queue (taskq.queue_host())
 assert relay.taskq.queue_host() == Q
 

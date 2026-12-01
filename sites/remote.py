@@ -18,13 +18,6 @@ def conf(name):
     return M.machine(name)
 
 
-def py(name):
-    """Python for core scripts on that machine: the machine table's conda one if present, otherwise python3 from its PATH (they
-    use only the standard library)."""
-    c = conf(name).get("conda")
-    return c[0] + "/bin/python3" if c else "python3"
-
-
 def ready(name):
     """How many unclaimed tasks to keep ready on the executor (per worker kind): the machine's ready."""
     return M.machine(name)["ready"]

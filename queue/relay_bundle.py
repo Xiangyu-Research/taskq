@@ -26,8 +26,6 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 REPO = cfg.REPO  # project repo root
 cfg.use_config()
-sys.path.insert(0, os.path.join(CORE, "sites"))
-import mtab as M  # noqa: E402
 
 OUT = cfg.state("relay", "bundles", expand=False)
 def conf_rel():
@@ -333,18 +331,6 @@ def gen_project(tops=None):
 
 
 # ---------------- checks ----------------
-def check_python():
-    """python from the local bundle_check env (the same Python version as the remote conda env), used to check that
-    the bundle compiles; None when not configured."""
-    me = M.whoami()
-    m = M.MACHINES.get(me) or {}
-    e = (m.get("envs") or {}).get(cfg.setting("bundle_check"))
-    if not e or e[0] != "conda":
-        return None
-    p = os.path.join(M.expand(m["conda"][0]), "envs", e[1], "bin", "python")
-    return p if os.path.exists(p) else None
-
-
 def secret_hits(files):
     """{path: (text, ...)} → look-alike secrets as [(path, line number, first 12 chars of the match)]."""
     out = []
@@ -357,10 +343,9 @@ def secret_hits(files):
 def check(d, files):
     pys = [os.path.join(d, f) for f in files if f.endswith(".py")]
     prog = "import sys\nfor f in sys.argv[1:]:\n    compile(open(f, 'rb').read(), f, 'exec')\n"
-    for py in filter(None, [sys.executable, check_python()]):
-        r = subprocess.run([py, "-c", prog, *pys], capture_output=True, text=True)
-        if r.returncode:
-            raise BundleError(f"{py} cannot compile: {r.stderr.strip()[-500:]}")
+    r = subprocess.run([sys.executable, "-c", prog, *pys], capture_output=True, text=True)
+    if r.returncode:
+        raise BundleError(f"{sys.executable} cannot compile: {r.stderr.strip()[-500:]}")
     for f in files:
         if f.endswith((".sh", ".sbatch")):
             r = subprocess.run(["bash", "-n", os.path.join(d, f)], capture_output=True, text=True)

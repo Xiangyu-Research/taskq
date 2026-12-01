@@ -7,7 +7,7 @@
 Each file runs at the core root with its own temp HOME and a short TMPDIR (unix socket paths have a length limit); the
 environment holds only PATH, LANG, HOME and TMPDIR (no TASKQ_*; tests use their own fixed config in queue/testdata/), plus
 TQTEST_* settings for optional tests (TQTEST_SSH_HOST: an sshd reaching this machine, for test_real_ssh.py).
-The temp HOME links this machine's conda (miniforge3 etc.), ~/envs/* and .gitconfig.
+The temp HOME links this machine's miniforge3 etc. (where test_e2e.py looks for a Python with numpy), ~/envs/* and .gitconfig.
 Patterns: a file path or name, with * and ?, or part of a path (relay -> test_relay*.py).
 
   Skip: files whose first lines say "# needs-gpu" (only with --gpu); a test exiting 77 (missing numpy, rsync etc.;
@@ -60,7 +60,7 @@ def needs_gpu(t):
 
 
 def make_home(home):
-    """Temp HOME: copy .gitconfig, link the machine's conda and each env under ~/envs/* (envs a test creates stay in the temp HOME)."""
+    """Temp HOME: copy .gitconfig, link the machine's miniforge3 etc. and each env under ~/envs/* (envs a test creates stay in the temp HOME)."""
     os.makedirs(home)
     real = os.path.expanduser("~")
     if os.path.isfile(os.path.join(real, ".gitconfig")):

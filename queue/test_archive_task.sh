@@ -21,7 +21,7 @@ s = open(p).read()
 inj = f"""
 import socket
 MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r})
-MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r}, conda=None)
+MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r})
 """
 open(p, "w").write(s + inj)
 EOF

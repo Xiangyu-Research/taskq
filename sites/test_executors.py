@@ -58,11 +58,11 @@ def types():
     ok("status: resident gives its jobs list (anything else: jobs None, not read as no workers); Slurm parses squeue rows")
     assert RS.describe(M.workers("site-res")[0]) == "start site-res-gpu1"
     assert SL.describe(("long", "1:00:00", 3, "gpu")) == "submit 3 worker to long" and SL.describe(("normal", "1", 1, "cpu")) == "submit 1 CPU worker to normal"
-    root, py = M.machine("site-res")["root"], M.machine("site-res")["conda"][0] + "/bin/python3"
+    root = M.machine("site-res")["root"]
     assert RS.worker_cmd("site-res", M.workers("site-res")[0]).startswith(
-        f"{py} {root}/{proto.ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')} start {root}/{proto.ROOT['jobs']} --name site-res-gpu1 -- ")
+        f"python3 {root}/{proto.ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')} start {root}/{proto.ROOT['jobs']} --name site-res-gpu1 -- ")
     assert SL.worker_cmd("site-slurm", M.workers("site-slurm")[0]) is None
-    ok("plan descriptions; a resident worker starts as a job named by its worker id through the bundle's jobs.py, with the table's python")
+    ok("plan descriptions; a resident worker starts as a job named by its worker id through the bundle's jobs.py, with python3 from PATH")
     with_gpu = dict(M.MACHINES["site-slurm"], env_job="-p gpu-part --gres=gpu:1")
     for m, want in ((dict(M.MACHINES["site-slurm"], env_job=None), "site-slurm's entry has no env_job (the CPU partition's srun options)"),
                     (with_gpu, "site-slurm's env_job asks for a GPU: -p gpu-part --gres=gpu:1")):

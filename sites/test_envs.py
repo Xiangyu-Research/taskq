@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Tests sites/envs.py and spec-built envs in the machine table: specs load, activation, no sending while .ok does not
-match, build commands run on the CPU only; finally a real venv with only numpy is built in a temp dir.
+match, build scripts from format-2 locks (a Python env from its standalone Python, a venv on its base, a conda env by
+micromamba) run on the CPU only and offline, the sha256 check of each package; a venv is built for real on this machine.
 
     python3 sites/test_envs.py [--real]
+
+--real: lock a Python env (standalone Python 3.12 + six) and a conda env (zlib) with the real network into a temp
+wheelhouse, then build them and a venv on the Python env offline.
 """
 import copy
 import glob
 import hashlib
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of this scheduler code
@@ -62,31 +68,59 @@ ok("no lock yet: the hash = sha256 of the spec (a lock is added when present, se
    and M.spec_hash("base") == hashlib.sha256(open(os.path.join(M.SPECS, "base.yml"), "rb").read()).hexdigest())
 ok("no such spec → hash None", M.spec_hash("no-such-spec") is None)
 
+SAVE_SPECS = M.SPECS
+M.SPECS = fixture.tmpdir(prefix="specs.", dir=os.environ.get("TMPDIR"))
+
+
+def spec_err(text):
+    open(f"{M.SPECS}/x.yml", "w").write(text)
+    try:
+        E.load("x")
+        return ""
+    except E.EnvError as e:
+        return str(e)
+
+
+ok("spec: exactly one of base, python, conda", "write one of base" in spec_err('python: "3.12"\nchannels: [c]\nconda: [x]\n')
+   and "got none" in spec_err("pip: [six]\n") and "write one of base" in spec_err('base: b\npython: "3.12"\n'))
+ok("spec: python is a version in quotes (3.10 unquoted is the number 3.1)", "in quotes" in spec_err("python: 3.10\n")
+   and "in quotes" in spec_err('python: "3"\n') and spec_err('python: "3.10.12"\n') == "" and spec_err('python: "3.12"\n') == "")
+ok("spec: a conda env needs channels and has no pip / torch", "needs channels" in spec_err("conda: [r-base]\n")
+   and "needs channels" in spec_err("channels: [c]\nconda: [r-base]\npip: [six]\n") and spec_err("channels: [c]\nconda: [r-base]\n") == "")
+ok("spec: channels only with conda; override_channels is gone (channels always override)",
+   "only for a conda env" in spec_err('python: "3.12"\nchannels: [c]\n')
+   and "unknown fields in x.yml: override_channels" in spec_err("channels: [c]\noverride_channels: true\nconda: [r-base]\n"))
+ok("spec: a venv (base) has no torch", "no torch" in spec_err("base: b\ntorch:\n  default: {index_url: u, packages: [torch]}\n"))
+M.SPECS = SAVE_SPECS
+
 # ---------- fake machines ----------
 SAVE_M = copy.deepcopy(M.MACHINES)
 M.MACHINES["tsite"] = dict(label="test", hostname=r"tsite-host", ssh="tsite", scheduler="resident", root="/r/x1",
-                           conda=("/opt/c", "base"), envs={"base": ("spec", "cu128"), "alt": "spec", "old": ("conda", "o")},
-                           workers=[dict(gpu="0")])
+                           envs={"base": ("spec", "cu128"), "alt": "spec", "old": ("venv", "/opt/v/old")}, workers=[dict(gpu="0")])
 M.MACHINES["tslurm"] = dict(label="test slurm", hostname=r"tslurm-host", ssh="tslurm", scheduler="slurm", root="/s/y",
-                            conda=("/app/c", "pt"), envs={"base": "spec"}, jobs=dict(gpu=dict(partition="gpu-x")),
-                            env_job="-p cpu-x --qos=normal -c 4 --mem=4G")
+                            envs={"base": "spec"}, jobs=dict(gpu=dict(partition="gpu-x")), env_job="-p cpu-x --qos=normal -c 4 --mem=4G")
 
 a = M.activate("tsite", "alt")
-ok("a spec env activates through .activate under the root", "source /r/x1/envs/alt/.activate" in a)
-ok("a conda entry works as before", "conda activate o" in M.activate("tsite", "old"))
-M.MACHINES["tsite"]["conda"] = ("/opt/c", "w0")
-ok("worker env not in envs → a conda env of that install",
-   M.worker_activate("tsite") == "source /opt/c/etc/profile.d/conda.sh\nconda activate w0")
-M.MACHINES["tsite"]["conda"] = ("/opt/c", "alt")
-ok("worker env named in envs → activated as for tasks (spec: its .activate, no path to write)",
-   M.worker_activate("tsite") == M.activate("tsite", "alt"))
-M.MACHINES["tsite"]["conda"] = ("/opt/c", "base")
-ok("without .ok a spec env is not ready, a conda one is", M.ready_envs("tsite") == {"old"})
+ok("a spec env activates through .activate under the root, leaving any active venv first",
+   a.endswith("source /r/x1/envs/alt/.activate") and "VIRTUAL_ENV" in a)
+ok("a venv entry activates through its bin/activate", M.activate("tsite", "old").endswith("\nsource /opt/v/old/bin/activate"))
+ok("an env not in envs → None", M.activate("tsite", "nosuch") is None)
+ok("no worker_env → no worker activation (python3 from PATH)", M.worker_activate("tsite") is None)
+M.MACHINES["tsite"]["worker_env"] = "alt"
+ok("worker_env → activated as for tasks (spec: its .activate)", M.worker_activate("tsite") == M.activate("tsite", "alt"))
+M.MACHINES["tsite"]["worker_env"] = "old"
+ok("worker_env a venv entry → its bin/activate", M.worker_activate("tsite") == M.activate("tsite", "old"))
+del M.MACHINES["tsite"]["worker_env"]
+r = subprocess.run([sys.executable, os.path.join(HERE, "mtab.py"), "worker-activate", "site-res"], capture_output=True, text=True)
+r2 = subprocess.run([sys.executable, os.path.join(HERE, "mtab.py"), "worker-activate", "hub-nosuch"], capture_output=True, text=True)
+ok("mtab.py worker-activate: the worker_env's activation; an unknown machine → exit 4", r.returncode == 0
+   and r.stdout.strip().endswith("/venv/w0/bin/activate") and r2.returncode == proto.EXIT["gone"], r.stdout + r.stderr)
+ok("without .ok a spec env is not ready, a venv one always is", M.ready_envs("tsite") == {"old"})
 h = M.spec_hash("base", "cu128")  # tsite builds base's cu128 variant: without a lock that is not the default variant's hash
 ok("ready only when .ok matches", M.ready_envs("tsite", {"base": h}) == {"old", "base"}
    and M.ready_envs("tsite", {"base": M.spec_hash("base")}) == {"old"})
 ok(".ok from an old spec → not ready", M.ready_envs("tsite", {"base": "0" * 64}) == {"old"})
-ok("all envs of the existing machine entries are still ready (not turned into specs)",
+ok("all envs of the existing machine entries (venvs) are ready",
    all(M.ready_envs(n) == set(M.machine(n).get("envs") or {}) for n in SAVE_M))
 
 # ---------- sending gate (refill.choose: this machine's Site.envs = ready envs) ----------
@@ -100,24 +134,24 @@ def got(oks):
     return sorted(t["key"] for t in site.take)
 
 
-ok("no .ok: only tasks for the conda env are sent", got(None) == ["b"])
+ok("no .ok: only tasks for the venv env are sent", got(None) == ["b"])
 ok("base .ok matches: base tasks are sent too", got({"base": h}) == ["a", "b"])
 ok("alt .ok is old: not sent", got({"base": h, "alt": "x"}) == ["a", "b"])
 
-# ---------- build script and command ----------
-s_ = E.build_script("tsite", "alt")
-ok("venv: activate the base env first (its .activate)", "source /r/x1/envs/base/.activate" in s_)
-ok("venv: --system-site-packages", "--system-site-packages" in s_)
-M.MACHINES["tsite"]["envs"]["alt3"] = "spec"
-s_ = E.build_script("tsite", "alt3")
-del M.MACHINES["tsite"]["envs"]["alt3"]
-ok("placeholders become variables computed from the env", "${SPEC_TORCH_MM}" in s_ and "{torch_mm}" not in s_)
-ok("the GPUs are not visible", "export CUDA_VISIBLE_DEVICES=" in s_)
-ok("write .ok and switch the symlink only after the check", s_.index("CHECK_EOF") < s_.index('mv -T') < s_.index('.ok"'))
-s_ = E.build_script("tsite", "base")
-ok("conda: install torch per variant (cu128)", "whl/cu128" in s_ and "torch==2.7.1" in s_)
-ok("conda: built as <name>-<hash> under the root", 'P="$ROOT/$N-${H:0:12}"' in s_ and "ROOT=/r/x1/envs" in s_)
-ok("the check gets the code dir", "python3 - /r/x1/code/current" in s_)
+# ---------- without a lock nothing is built; the runner ----------
+for what, f in (("build_script", lambda: E.build_script("tsite", "alt", store="/r/x1/pkgs")),
+                ("build (dry run)", lambda: E.build("tsite", "base", dry=True, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))))):
+    try:
+        f()
+        msg = ""
+    except E.EnvError as e:
+        msg = str(e)
+    ok(f"no lock: {what} refuses, naming the lock command", "has no lock" in msg and "taskq env lock" in msg, msg)
+try:
+    E.build_script("tsite", "old")
+    ok("an env not built from a spec → error", False)
+except E.EnvError:
+    ok("an env not built from a spec → error", True)
 cmd, host = E.runner("tsite")
 ok("resident executor: nice, no GPUs visible, runs on that machine", host == "tsite" and "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
 cmd, host = E.runner("tslurm")
@@ -128,16 +162,6 @@ try:
     ok("env_job asks for a GPU → error", False)
 except E.EnvError:
     ok("env_job asks for a GPU → error", True)
-try:
-    E.build_script("tsite", "old")
-    ok("an env not built from a spec → error", False)
-except E.EnvError:
-    ok("an env not built from a spec → error", True)
-M.MACHINES["tsite"]["envs"]["alt"] = "spec"
-ok("dry run runs no command", E.build("tsite", "alt", dry=True,
-                              run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))[0] == 0)
-ok("the generated script passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("tsite", n), text=True).returncode == 0
-                                for n in ("base", "alt")))
 
 # ---------- states ----------
 def fake(rows):
@@ -153,7 +177,7 @@ def failed(name, what, data, timeout=None):
 
 now = 2_000_000_000
 st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, active=True), alt={})))
-ok("states: ok, not built, a conda one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
+ok("states: ok, not built, a venv one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
 uh = M.spec_hash("alt")
 st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt=dict(failed=uh))))
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
@@ -248,6 +272,10 @@ def sha(p):
     return hashlib.sha256(open(p, "rb").read()).hexdigest()
 
 
+def md5(p):
+    return hashlib.md5(open(p, "rb").read()).hexdigest()
+
+
 def tiny_wheel(d, name="tinypkg", ver="0.1"):
     """A minimal installable wheel (pure Python) → path."""
     fn = f"{d}/{name}-{ver}-py3-none-any.whl"
@@ -264,6 +292,17 @@ def tiny_wheel(d, name="tinypkg", ver="0.1"):
     return fn
 
 
+def tarball(path, mode, members):
+    """A tar archive (mode w:gz / w:bz2) of {name: text}, every file executable → path."""
+    with tarfile.open(path, mode) as t:
+        for n, txt in members.items():
+            b = txt.encode()
+            ti = tarfile.TarInfo(n)
+            ti.size, ti.mode = len(b), 0o755
+            t.addfile(ti, io.BytesIO(b))
+    return path
+
+
 def put(wh, p):
     """Put a file into the wheelhouse (<first two>/<sha256>) → the common fields of a lock entry."""
     h = sha(p)
@@ -272,87 +311,147 @@ def put(wh, p):
     return dict(fn=os.path.basename(p), size=os.path.getsize(p), sha256=h, url="file://" + p)
 
 
-def write_lock(specs, env, v, conda=(), pip=(), base=None):
-    lk = dict(format=1, name=env, variant=v, spec_sha256=sha(f"{specs}/{env}.yml"), platform={"subdir": "linux-64"}, base=base,
-              conda=list(conda), pip=list(pip))
+def write_lock(specs, env, v, python=None, micromamba=None, conda=(), pip=(), base=None):
+    """A format-2 lock; base: the base env's name (its lock of the same variant must exist)."""
+    if base:
+        base = dict(name=base, variant=v, lock_sha256=hashlib.sha256(M.lock_bytes(f"{specs}/{base}.{v}.lock.json")).hexdigest())
+    lk = dict(format=proto.LOCK_FORMAT, name=env, variant=v, spec_sha256=sha(f"{specs}/{env}.yml"), platform={}, base=base,
+              python=python, micromamba=micromamba, conda=list(conda), pip=list(pip))
     json.dump(lk, open(f"{specs}/{env}.{v}.lock.json", "w"))
     return lk
 
 
+FAKE_PY = '#!/bin/bash\necho "fake python3 $* PIP_NO_INDEX=${PIP_NO_INDEX:-}"\nif [[ ${1:-} == - ]]; then cat > /dev/null; fi\n'
+FAKE_MM = ('#!/bin/bash\necho "fake micromamba $* MAMBA_ROOT_PREFIX=${MAMBA_ROOT_PREFIX:-} CONDA_PKGS_DIRS=${CONDA_PKGS_DIRS:-}"\n'
+           'cat "${@: -1}"\nexit 7\n')
 LD = fixture.tmpdir(prefix="envlock.", dir=os.environ.get("TMPDIR"))
-SAVE_SPECS, SAVE_BA, SAVE_ST = M.SPECS, E.base_activation, os.environ.get("TASKQ_STATE")
+SAVE_ST = os.environ.get("TASKQ_STATE")
 os.makedirs(f"{LD}/specs")
-for n in ("cbase", "tiny"):
+for n in ("pbase", "cbase", "tiny"):
     open(f"{LD}/specs/{n}.check.py", "w").write("import sys\nprint('ok', sys.prefix)\n")
-open(f"{LD}/specs/cbase.yml", "w").write("python: '3.12'\nchannels: [conda-forge]\n")
-open(f"{LD}/specs/tiny.yml", "w").write("base: sysbase\npip:\n  - tinypkg\n")
+open(f"{LD}/specs/pbase.yml", "w").write('python: "3.12"\npip:\n  - basepkg\n')
+open(f"{LD}/specs/cbase.yml", "w").write("channels: [conda-forge]\nconda: [fake]\n")
+open(f"{LD}/specs/tiny.yml", "w").write("base: pbase\npip:\n  - tinypkg\n")
 M.SPECS = f"{LD}/specs"
 os.environ["TASKQ_STATE"] = f"{LD}/state"
 WH = f"{LD}/state/{proto.WHEELHOUSE}"
-whl = tiny_wheel(fixture.tmpdir(prefix="whl.", dir=LD))
+WD = fixture.tmpdir(prefix="whl.", dir=LD)
+whl, bwhl, bwhl2 = tiny_wheel(WD), tiny_wheel(WD, "basepkg", "1.0"), tiny_wheel(WD, "basepkg", "2.0")
 ok("wheel file name: the local version becomes the metadata version, nothing else changes", E.wheel_name(dict(fn="m_s-2.3.0+cu12torch2.5-cp311-cp311-linux_x86_64.whl", version="2.3.0"))
    == "m_s-2.3.0-cp311-cp311-linux_x86_64.whl" and E.wheel_name(dict(fn="a-1.0-py3-none-any.whl", version="1.0")) == "a-1.0-py3-none-any.whl"
    and E.wheel_name(dict(fn="x-1.0.conda", version="1.0")) == "x-1.0.conda")
+pyt = tarball(f"{LD}/cpython-3.12.0+20990101-x86_64-unknown-linux-gnu-install_only.tar.gz", "w:gz", {"python/bin/python3": FAKE_PY})
+mmt = tarball(f"{LD}/micromamba-9.9.9-0.tar.bz2", "w:bz2", {"bin/micromamba": FAKE_MM, "info/index.json": "{}\n"})
 pkg = f"{LD}/fake-1.0-0.conda"
 open(pkg, "wb").write(b"not really a conda package")
-cpk = dict(put(WH, pkg), name="fake", version="1.0", build="0", channel="https://x/linux-64", subdir="linux-64",
-           md5=hashlib.md5(open(pkg, "rb").read()).hexdigest())
-wpk = dict(put(WH, whl), name="tinypkg", version="0.1", no_deps=True)
-write_lock(M.SPECS, "cbase", "default", conda=[cpk])
-write_lock(M.SPECS, "tiny", "default", pip=[wpk])
+pye = dict(put(WH, pyt), version="3.12.0", release="20990101")
+mme = dict(put(WH, mmt), version="9.9.9", md5=md5(mmt))
+cpk = dict(put(WH, pkg), name="fake", version="1.0", build="0", channel="conda-forge", subdir="linux-64", md5=md5(pkg))
+wpk = dict(put(WH, whl), name="tinypkg", version="0.1", no_deps=False)
+bpk, bpk2 = (dict(put(WH, w), name="basepkg", version=v, no_deps=False) for w, v in ((bwhl, "1.0"), (bwhl2, "2.0")))
+write_lock(M.SPECS, "pbase", "default", python=pye, pip=[bpk])
+write_lock(M.SPECS, "pbase", "cu128", python=pye, pip=[bpk2])
+write_lock(M.SPECS, "cbase", "default", micromamba=mme, conda=[cpk])
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 M.MACHINES["lsite"] = dict(label="lock test", hostname=r"lsite-host", ssh="lsite", scheduler="resident", root="/r/l",
-                           conda=("/opt/c", "base"), envs={"cbase": "spec", "tiny": "spec", "sysbase": ("conda", "s")},
-                           workers=[dict(cpus=4)], ssh_master=True)
-s_ = E.build_script("lsite", "cbase", store="/r/l/pkgs")
-ok("lock: conda builds offline (--offline, explicit file, temp package dir)", 'conda create --offline -y -p "$P" --file "$T/explicit.txt"' in s_
-   and 'CONDA_PKGS_DIRS="$T/pkgs"' in s_ and "CONDA_OFFLINE=1" in s_ and "conda-forge" not in s_)
-ok("lock: each package is hard-linked from the package dir by sha256 under its original name, with md5 in explicit, after its sha256 check",
-   f"pkgs {cpk['sha256']} {cpk['fn']} {cpk['md5']}" in s_ and "BL=/r/l/pkgs" in s_ and s_.index("sha256sum") < s_.index('ln -f "$s"')
-   and 'file://$T/pkgs/$fn#$md5' in s_ and 'ln -f "$s"' in s_)
+                           envs={"pbase": "spec", "cbase": "spec", "tiny": "spec"}, workers=[dict(cpus=4)], ssh_master=True)
+s_ = E.build_script("lsite", "pbase", store="/r/l/pkgs")
+ok("Python env: its standalone Python is checked like any package, then unpacked into the env without its top dir, python → python3",
+   f"python {pye['sha256']} {pye['fn']} -" in s_ and f'tar -xzf "$T/python/{pye["fn"]}" -C "$P" --strip-components=1' in s_
+   and 'ln -s python3 "$P/bin/python"' in s_ and s_.index("sha256sum") < s_.index("tar -xzf"))
+ok("Python env: .activate leaves any venv and puts the env's bin first on PATH; no venv, no micromamba",
+   '"export PATH=\\"$P/bin:\\$PATH\\"" > "$P/.activate"' in s_ and "-m venv" not in s_ and "micromamba" not in s_)
+ok("Python env: pip offline (no index, no config, no cache), from local files only, by hash, without deps",
+   "export PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1" in s_
+   and 'python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation --find-links "$T/wheels" -r "$T/req.txt"' in s_
+   and f"basepkg==1.0 --hash=sha256:{bpk['sha256']}" in s_ and f"wheels {bpk['sha256']} {bpk['fn']} -" in s_)
+ok("the GPUs are not visible; built as <name>-<hash> under the root; the check gets the code dir",
+   "export CUDA_VISIBLE_DEVICES=" in s_ and 'P="$ROOT/$N-${H:0:12}"' in s_ and "ROOT=/r/l/envs" in s_ and "python3 - /r/l/code/current" in s_)
+ok("write .built, switch the symlink and write .ok only after the check; the temp dir is removed in the trap",
+   s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T") < s_.index('.ok"') and 'rm -rf "$T"' in s_)
+M.MACHINES["lsite"]["envs"]["pbase"] = ("spec", "cu128")
+s_ = E.build_script("lsite", "pbase", store="/r/l/pkgs")
+ok("the entry's variant picks the lock", f"basepkg==2.0 --hash=sha256:{bpk2['sha256']}" in s_ and bpk["sha256"] not in s_)
+M.MACHINES["lsite"]["envs"]["pbase"] = "spec"
 s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
-ok("lock: pip installs from local files only, by hash, without deps", "--no-index --no-deps --require-hashes" in s_ and '--find-links "$T/wheels"' in s_
-   and f"tinypkg==0.1 --hash=sha256:{wpk['sha256']}" in s_ and "pip install --index-url" not in s_)
-ok("lock: the temp dir is removed in the trap, .built is written before the symlink switch", 'rm -rf "$T"' in s_ and s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T"))
-ok("lock: passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("lsite", n, store="~/q/pkgs"), text=True).returncode == 0
-                       for n in ("cbase", "tiny")))
+ok("venv: the spec-built base is activated, then a venv on it with --system-site-packages; .activate does both",
+   "source /r/l/envs/pbase/.activate" in s_ and 'python3 -m venv --system-site-packages "$P"' in s_
+   and "source '$P/bin/activate'" in s_ and "tar -x" not in s_ and f"tinypkg==0.1 --hash=sha256:{wpk['sha256']}" in s_)
+s_ = E.build_script("lsite", "cbase", store="/r/l/pkgs")
+ok("conda env: micromamba comes out of its package from the lock and creates the env offline from the explicit file, packages in the temp dir",
+   f"tools {mme['sha256']} {mme['fn']} -" in s_ and f'tar -xjf "$T/tools/{mme["fn"]}" -C "$T/tools" bin/micromamba' in s_
+   and 'export MAMBA_ROOT_PREFIX="$T/mamba" CONDA_PKGS_DIRS="$T/pkgs"' in s_
+   and '"$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null' in s_
+   and "conda-forge" not in s_ and "pip install" not in s_)
+ok("conda env: each package is hard-linked from the package dir by sha256 under its original name, with md5 in explicit, after its sha256 check",
+   f"pkgs {cpk['sha256']} {cpk['fn']} {cpk['md5']}" in s_ and "BL=/r/l/pkgs" in s_ and s_.index("sha256sum") < s_.index('ln -f "$s"')
+   and 'file://$T/pkgs/$fn#$md5' in s_)
+ok("every script passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("lsite", n, store="~/q/pkgs"), text=True).returncode == 0
+                                  for n in ("pbase", "cbase", "tiny")))
 try:
     E.build_script("lsite", "cbase")
-    ok("lock: no package dir given → error", False)
+    ok("no package dir given → error", False)
 except E.EnvError:
-    ok("lock: no package dir given → error", True)
-ok("lock: space needed = packages x 2.5 + one temp copy", E.lock_need(E.load_lock("tiny", "default")) == int(wpk["size"] * 3.5))
-ok("lock: paths in the wheelhouse", E.lock_files(E.load_lock("tiny", "default")) == {wpk["sha256"]: f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}"})
-json.dump(dict(format=1, name="tiny", variant="default", conda=[], pip=[dict(wpk, fn="../x")]), open(f"{M.SPECS}/tiny.v2.lock.json", "w"))
-try:
-    E.load_lock("tiny", "v2")
-    ok("lock: a path in fn → error", False)
-except E.EnvError:
-    ok("lock: a path in fn → error", True)
-os.remove(f"{M.SPECS}/tiny.v2.lock.json")
-ok("no lock for that variant → None (builds from the network as before)", E.load_lock("tiny", "nolock") is None)
+    ok("no package dir given → error", True)
+ok("space needed = packages x 2.5 + one temp copy", E.lock_need(E.load_lock("tiny", "default")) == int(wpk["size"] * 3.5)
+   and E.lock_need(E.load_lock("cbase", "default")) == int((mme["size"] + cpk["size"]) * 3.5))
+ok("paths in the wheelhouse: a venv's lock names only its own wheels; a Python env's includes its Python",
+   E.lock_files(E.load_lock("tiny", "default")) == {wpk["sha256"]: f"{WH}/{wpk['sha256'][:2]}/{wpk['sha256']}"}
+   and set(E.lock_files(E.load_lock("pbase", "default"))) == {pye["sha256"], bpk["sha256"]})
 
-# entries still conda / venv can be built by hand (taskq site env), and a venv base uses the spec-built one
-M.MACHINES["lsite"]["envs"]["tiny"] = ("venv", "/old/tiny", "sysbase")
-open(f"{LD}/specs/sysbase.yml", "w").write("python: '3.12'\n")
-open(f"{LD}/specs/sysbase.check.py", "w").write("print('ok')\n")
-s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
-ok("an entry still venv can be built by hand, with the spec-built base under env_root", "source /r/l/envs/sysbase/.activate" in s_)
-M.MACHINES["lsite"]["envs"].update(tiny="spec", sysbase="spec")
-ok("a spec entry's base env comes first", list(E.wanted("lsite")) == ["cbase", "sysbase", "tiny"])
-os.remove(f"{LD}/specs/sysbase.yml")
+
+def lock_err(**kw):
+    lk = dict(format=proto.LOCK_FORMAT, name="pbase", variant="v2", spec_sha256=sha(f"{M.SPECS}/pbase.yml"), base=None, python=None,
+              micromamba=None, conda=[], pip=[])
+    lk.update(kw)
+    json.dump(lk, open(f"{M.SPECS}/pbase.v2.lock.json", "w"))
+    try:
+        E.load_lock("pbase", "v2")
+        return ""
+    except E.EnvError as e:
+        return str(e)
+    finally:
+        os.remove(f"{M.SPECS}/pbase.v2.lock.json")
+
+
+ok("lock: a path in fn → error", "bad sha256, fn or size" in lock_err(python=pye, pip=[dict(bpk, fn="../x")]))
+ok("lock: an old format → error", f"format is not {proto.LOCK_FORMAT}" in lock_err(format=1, python=pye))
+ok("lock: exactly one of base, python, micromamba", "exactly one of base" in lock_err(python=pye, micromamba=mme)
+   and "exactly one of base" in lock_err(pip=[bpk]))
+ok("lock: conda packages only with micromamba, pip packages only without it", "exactly one of base" in lock_err(python=pye, conda=[cpk])
+   and "exactly one of base" in lock_err(micromamba=mme, conda=[cpk], pip=[bpk]))
+ok("lock: micromamba must be a .tar.bz2 package; conda packages need an md5", ".tar.bz2" in lock_err(micromamba=dict(mme, fn="micromamba.conda"))
+   and "bad md5" in lock_err(micromamba=mme, conda=[dict(cpk, md5=None)]))
+ok("lock: the lock's own python and micromamba also need sha256 / fn / size", "bad sha256" in lock_err(python=dict(pye, size=None)))
+write_lock(M.SPECS, "pbase", "default", python=pye, pip=[bpk2])
+try:
+    E.load_lock("tiny", "default")
+    msg = ""
+except E.EnvError as e:
+    msg = str(e)
+ok("lock: a venv locked on another lock of its base → stale, says to lock it again", "lock it again" in msg, msg)
+write_lock(M.SPECS, "pbase", "default", python=pye, pip=[bpk])
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
+ok("no lock for that variant → None", E.load_lock("tiny", "nolock") is None)
+
+M.MACHINES["lsite"]["envs"] = {"cbase": "spec", "tiny": "spec", "pbase": "spec"}
+ok("a spec entry's base env comes first", list(E.wanted("lsite")) == ["cbase", "pbase", "tiny"])
+M.MACHINES["lsite"]["envs"] = {"cbase": "spec", "tiny": "spec"}
+ok("a base env not in envs is built too when it has a spec", E.wanted("lsite") == {"cbase": "default", "pbase": "default", "tiny": "default"})
+os.rename(f"{LD}/specs/pbase.yml", f"{LD}/specs/pbase.yml.off")
 ok("a base env without a spec is not built", list(E.wanted("lsite")) == ["cbase", "tiny"])
-M.MACHINES["lsite"]["envs"]["sysbase"] = ("conda", "s")
-ok("every spec entry is built, with its variant from the entry", E.wanted("lsite") == {"cbase": "default", "tiny": "default"})
+os.rename(f"{LD}/specs/pbase.yml.off", f"{LD}/specs/pbase.yml")
+M.MACHINES["lsite"]["envs"] = {"pbase": "spec", "cbase": "spec", "tiny": "spec"}
 
 # states: the two forms of .failed
 hc, ht = E.vhash("cbase", "default"), E.vhash("tiny", "default")
 now = 2_000_000_000
-W = {"cbase": "default", "tiny": "default"}
-rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1"), "tiny": dict(failed=f"{ht} {now - 60} nospace 900 100")}
-st = E.classify(rows, W, now)
+rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1"), "tiny": dict(failed=f"{ht} {now - 60} nospace 900 100"),
+        "pbase": dict(ok=E.vhash("pbase", "default"), active=True)}
+st = E.classify(rows, {"cbase": "default", "tiny": "default"}, now)
 ok("states: rc → check failed, nospace → no space", st == {"cbase": "check failed", "tiny": "no space"})
 ok("not ready: every needed env whose state is not ok", E.not_ready("lsite", rows, now) == {"cbase": "check failed", "tiny": "no space"}
-   and E.not_ready("lsite", {"cbase": dict(ok=hc, active=True), "tiny": dict(ok=ht, active=True)}, now) == {})
+   and E.not_ready("lsite", dict(rows, cbase=dict(ok=hc, active=True), tiny=dict(ok=ht, active=True)), now) == {})
 
 # build(): the executor checks the space first, the hub pushes the wheelhouse packages into its package dir, then it runs; no run
 # without space or with packages not put there; not reachable means no connection
@@ -386,6 +485,11 @@ ok("executor: check space (site_ops env_mark) → push the packages → run", rc
 ok("executor: the hub pushes each package from its wheelhouse into the executor's pkgs as <first two>/<sha256>",
    calls[1][1] == M.hub() and calls[1][2] == dict(to="lsite", files=[[rel, f"{WH}/{rel}"]], into="pkgs"), calls)
 ok("executor: the build reads the packages from <root>/pkgs", f"BL={PK}\n" in calls[2][2], calls[2][2][:2000])
+calls.clear()
+E.build("lsite", "pbase", run=run_cmd, run_op=run_op, say=lambda *_: None)
+ok("executor: a Python env's standalone Python is pushed with its wheels",
+   sorted(f[0] for f in calls[1][2]["files"]) == sorted(E.pkg_rel(x["sha256"]) for x in (pye, bpk)), calls[1:2])
+calls.clear()
 rc, out = E.build("lsite", "tiny", dry=True)
 ok("dry run: says how many packages go where, from the hub's wheelhouse", rc == 0
    and out.startswith(f"first put 1 packages into {PK} from {M.hub()}'s wheelhouse\n") and f"BL={PK}" in out, out[:300])
@@ -406,7 +510,7 @@ rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: No
 ok("executor: no space → no transfer, no run, exit 1", rc == 1 and [c[0] for c in calls] == ["mark"] and "no space" in out, (calls, out))
 calls.clear()
 free[0] = 10 ** 12
-M.MACHINES["lhubx"] = dict(label="like the hub", hostname=r"lh-host", ssh=None, root="/h/x", conda=("/opt/c", "base"), envs={"tiny": "spec", "sysbase": ("conda", "s")})
+M.MACHINES["lhubx"] = dict(label="like the hub", hostname=r"lh-host", ssh=None, root="/h/x", envs={"tiny": "spec"})
 rc, out = E.build("lhubx", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
 ok("not an executor (the hub): builds straight from its wheelhouse, no push", rc == 0 and [c[0] for c in calls] == ["mark", "run"]
    and f"BL={WH}\n" in calls[1][2], calls)
@@ -420,25 +524,42 @@ except E.EnvError:
     ok("not reachable now (persistent ssh connection down) → error, no connection", calls == [])
 RM.unreachable = SAVE_UR
 
-# the build script checks each package's sha256 before using it (runs the generated script up to the conda step, which fails
-# here: no conda)
+# the generated scripts run here (bash, local root): each package's sha256 is checked before use; a conda env stops at the
+# fake micromamba (it prints how it was called); a Python env builds fully with a fake python3 (it prints its calls)
 M.MACHINES["lpk"] = dict(label="pkg check", hostname=r"lpk-host", ssh=None, scheduler="resident", root=f"{LD}/pkroot",
-                         conda=(f"{LD}/noconda", "base"), envs={"cbase": "spec"}, workers=[dict(cpus=1)])
-cr = f"{cpk['sha256'][:2]}/{cpk['sha256']}"
+                         envs={"cbase": "spec", "pbase": "spec"}, workers=[dict(cpus=1)])
 BADS = f"{LD}/badpkgs"
-os.makedirs(f"{BADS}/{cpk['sha256'][:2]}")
-open(f"{BADS}/{cr}", "wb").write(b"other bytes")
+for x, data in ((mme, None), (cpk, b"other bytes")):
+    r_ = E.pkg_rel(x["sha256"])
+    os.makedirs(os.path.dirname(f"{BADS}/{r_}"), exist_ok=True)
+    if data is None:
+        shutil.copy(f"{WH}/{r_}", f"{BADS}/{r_}")
+    else:
+        open(f"{BADS}/{r_}", "wb").write(data)
 fl_ = f"{LD}/pkroot/{proto.ROOT['envs_ok']}/cbase"
+P_ = f"{LD}/pkroot/envs/cbase-{E.vhash('cbase', 'default')[:12]}"
 for store, bad in ((WH, False), (BADS, True)):
     r = subprocess.run(["bash"], input=E.build_script("lpk", "cbase", store=store), capture_output=True, text=True)
     msg = f"package {cpk['fn']} does not match its sha256"
+    good_run = (r.returncode == 7 and f"fake micromamba create --offline -y -q -p {P_} -f " in r.stdout and "explicit.txt" in r.stdout
+                and f"/pkgs/{cpk['fn']}#{cpk['md5']}" in r.stdout and "MAMBA_ROOT_PREFIX=" in r.stdout and "/mamba CONDA_PKGS_DIRS=" in r.stdout)
     ok("build script: a package that does not match its sha256 → stops there, .failed written, .building removed, nothing installed" if bad
-       else "build script: matching packages pass the check (stops later, at conda)",
-       r.returncode != 0 and (msg in r.stdout) == bad and "missing package" not in r.stdout
+       else "build script: matching packages pass the check; micromamba from the lock is called offline on the explicit file (md5 per package)",
+       r.returncode != 0 and (msg in r.stdout) == bad and "missing package" not in r.stdout and (bad or good_run)
        and os.path.isfile(fl_ + proto.ENV_MARK["failed"]) and not os.path.exists(fl_ + proto.ENV_MARK["building"])
        and not glob.glob(f"{LD}/pkroot/envs/cbase-*") and not glob.glob(f"{LD}/pkroot/envs/.tmp-*"), r.stdout + r.stderr)
+r = subprocess.run(["bash"], input=E.build_script("lpk", "pbase", store=WH), capture_output=True, text=True)
+okp = f"{LD}/pkroot/{proto.ROOT['envs_ok']}/pbase{proto.ENV_MARK['ok']}"
+ok("build script, Python env: unpacked, pip called offline with the lock's wheels by hash, check run, .ok written",
+   r.returncode == 0 and "fake python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes" in r.stdout
+   and "PIP_NO_INDEX=1" in r.stdout and "fake python3 - " in r.stdout and os.path.isfile(okp)
+   and open(okp).read().strip() == E.vhash("pbase", "default"), r.stdout + r.stderr)
+r = subprocess.run(["bash", "-c", M.activate("lpk", "pbase") + "\ncommand -v python3; command -v python"], capture_output=True, text=True)
+pp = f"{LD}/pkroot/envs/pbase-{E.vhash('pbase', 'default')[:12]}/bin"
+ok("Python env: after activation python3 and python are the env's", r.returncode == 0 and r.stdout.split() == [f"{pp}/python3", f"{pp}/python"],
+   r.stdout + r.stderr)
 del M.MACHINES["lpk"]
-M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", conda=None, envs={"tiny": "spec"})
+M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", envs={"tiny": "spec"})
 try:
     E.build("lremote", "tiny", run=run_cmd)
     ok("a locked env is not built on a remote machine that is neither hub nor executor", False)
@@ -447,10 +568,11 @@ except E.EnvError:
 del M.MACHINES["lremote"]
 del M.MACHINES["lsite"]
 
-# A real build on this machine as executor (offline; the test runs as that machine, TASKQ_MACHINE): the venv builds on an
-# existing Python, pip packages go from the hub's wheelhouse into this machine's pkgs (same machine as the hub: hard links). The site_ops operations (env_mark
-# here, push on the hub) run in this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes (the local entry
-# exists only in this process's machine table, not in the config the child reads)
+# A real build on this machine as executor (offline; the test runs as that machine, TASKQ_MACHINE): the venv builds on its base
+# (here a hand-made <root>/envs/pbase/.activate putting a local Python on PATH), pip packages go from the hub's wheelhouse into
+# this machine's pkgs (same machine as the hub: hard links). The site_ops operations (env_mark here, push on the hub) run in
+# this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes (the local entry exists only in this process's
+# machine table, not in the config the child reads)
 import site_ops as SO  # noqa: E402
 ops_run = []
 
@@ -471,25 +593,35 @@ def local_op(name, what, data=None, timeout=600, job=None, say=None):
                 os.environ[k] = v
 
 
+def restore(saved):
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 SAVE_OP, SAVE_HUBROOT = RM.op, M.MACHINES[M.hub()]["root"]
 RM.op = local_op
 M.MACHINES[M.hub()]["root"] = f"{LD}/hubroot"  # the temp dir the hub uses for push lives under its root: never touch the real home
-pyd = next((p for p in (os.path.expanduser("~/miniforge3/bin"), os.path.dirname(sys.executable))
+pyd = next((p for p in (os.path.dirname(sys.executable), "/usr/bin")
             if os.access(f"{p}/python3", os.X_OK)
             and subprocess.run([f"{p}/python3", "-c", "import venv, ensurepip"], capture_output=True).returncode == 0), None)
 if pyd is None:  # the local builds below need a Python that can make venvs with pip
     RM.op, M.MACHINES[M.hub()]["root"] = SAVE_OP, SAVE_HUBROOT
-    print("SKIP: no Python with venv and ensurepip (~/miniforge3/bin or this one): local env builds not checked")
+    print("SKIP: no Python with venv and ensurepip: local env builds not checked")
     sys.exit(1 if fixture.fails else 77)
-E.base_activation = lambda name, base: f'export PATH={pyd}:"$PATH"'
+os.makedirs(f"{LD}/root/envs/pbase")
+open(f"{LD}/root/envs/pbase/.activate", "w").write(f'export PATH={pyd}:"$PATH"\n')
 open(f"{LD}/specs/tiny.check.py", "w").write("import tinypkg, sys\nprint('tinypkg', tinypkg.VERSION, sys.prefix)\n")
-M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="resident", root=f"{LD}/root", conda=None,
-                          envs={"sysbase": ("conda", "unused"), "tiny": "spec"}, workers=[dict(cpus=2)])
+M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="resident", root=f"{LD}/root",
+                          envs={"tiny": "spec"}, workers=[dict(cpus=2)])
 SAVE_ME = os.environ.get("TASKQ_MACHINE")
 os.environ["TASKQ_MACHINE"] = "toff"
 PX = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "PIP_INDEX_URL")}
-os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
-                  HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple")
+DEAD = dict(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
+            HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple")
+os.environ.update(DEAD)
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
 ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push")], ops_run)
@@ -504,7 +636,7 @@ ok("offline build on this machine: the wheelhouse package imports after activati
 SAVE_CHECK = open(f"{LD}/specs/tiny.check.py").read()
 open(f"{LD}/specs/tiny.check.py", "w").write("raise SystemExit(3)\n")
 open(f"{LD}/specs/tiny.yml", "a").write("# check fails\n")
-write_lock(M.SPECS, "tiny", "default", pip=[wpk])
+write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 rc, out = E.build("toff", "tiny")
 fl = open(f"{LD}/root/state/envs/tiny{proto.ENV_MARK['failed']}").read() if os.path.isfile(f"{LD}/root/state/envs/tiny.failed") else ""
 ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (hash, time, rc), .building removed, state check failed, "
@@ -519,109 +651,72 @@ hb = "0" * 64  # content does not match the hash in the lock
 os.makedirs(f"{WH}/00", exist_ok=True)
 shutil.copy(whl, f"{WH}/00/{hb}")
 open(f"{LD}/specs/tiny.yml", "a").write("# changed\n")
-write_lock(M.SPECS, "tiny", "default", pip=[dict(wpk, sha256=hb)])
+write_lock(M.SPECS, "tiny", "default", pip=[dict(wpk, sha256=hb)], base="pbase")
 rc, out = E.build("toff", "tiny")
 st = E.states("toff")["tiny"]
 ok("package hash mismatch → the build stops at that package's sha256 check, nothing built or installed, the old env stays in use",
    rc == 1 and f"package {wpk['fn']} does not match its sha256" in out and st == proto.ENV_STATE["failed"]
    and not glob.glob(f"{LD}/root/envs/tiny-{E.vhash('tiny', 'default')[:12]}") and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
-for k, v in PX.items():
-    if v is None:
-        os.environ.pop(k, None)
-    else:
-        os.environ[k] = v
+restore(PX)
 del M.MACHINES["toff"]
-M.SPECS, E.base_activation = SAVE_SPECS, SAVE_BA
-if SAVE_ME is None:
-    os.environ.pop("TASKQ_MACHINE", None)
-else:
-    os.environ["TASKQ_MACHINE"] = SAVE_ME
-if SAVE_ST is None:
-    os.environ.pop("TASKQ_STATE", None)
-else:
-    os.environ["TASKQ_STATE"] = SAVE_ST
 
-# ---------- a real small build (--real: temp dir, numpy only) ----------
+# ---------- real locks and builds (--real): standalone Python 3.12 + six, a venv on it, a conda env (zlib), built offline ----------
 if "--real" in sys.argv:
+    import envlock as L
     d = fixture.tmpdir(prefix="envtest.", dir=os.environ.get("TMPDIR"))
-    os.makedirs(f"{d}/specs")
-    open(f"{d}/specs/tiny.yml", "w").write("# test\nbase: sysbase\npip:\n  - numpy\n")
-    open(f"{d}/specs/tiny.check.py", "w").write("import numpy\nprint('numpy', numpy.__version__)\n")
-    M.SPECS = f"{d}/specs"
-    M.MACHINES["treal"] = dict(label="local test", hostname=r"treal-host", ssh=None, scheduler="resident", root=f"{d}/root",
-                               conda=None, envs={"sysbase": ("conda", "unused"), "tiny": "spec"}, workers=[dict(cpus=2)])
-    # base env: a local python with venv and without numpy (the hub uses miniforge's base)
-    pyd = next(p for p in (os.path.expanduser("~/miniforge3/bin"), os.path.dirname(sys.executable))
-               if subprocess.run([f"{p}/python3", "-c", "import venv, ensurepip"], capture_output=True).returncode == 0)
-    E.base_activation = lambda name, base: f'export PATH={pyd}:"$PATH"'
-    rc, out = E.build("treal", "tiny")
-    print(out)
-    ok("real build: exit 0", rc == 0)
-    okf = f"{d}/root/state/envs/tiny.ok"
-    ok("real build: .ok written with the spec hash", os.path.isfile(okf) and open(okf).read().strip() == M.spec_hash("tiny"))
-    ok("real build: the symlink and .activate are there", os.path.isfile(f"{d}/root/envs/tiny/.activate"))
-    r = subprocess.run(["bash", "-c", M.activate("treal", "tiny") + "\npython -c 'import numpy; print(numpy.__file__)'"],
-                       capture_output=True, text=True)
-    ok("real build: numpy imports after activation, from the new env", r.returncode == 0 and f"{d}/root/envs/tiny-" in r.stdout)
-    ok("real build: state ok", E.states("treal") == {"sysbase": "not spec-built", "tiny": "ok"})
-    open(f"{d}/specs/tiny.yml", "a").write("# changed\n")
-    ok("real build: after a spec change → spec changed", E.states("treal")["tiny"] == "spec changed")
-    open(f"{d}/specs/tiny.check.py", "w").write("import sys\nsys.exit('fails on purpose')\n")
-    rc, out = E.build("treal", "tiny")
-    st = E.states("treal")["tiny"]
-    ok("real build: failed check → nonzero exit, state check failed, the old .ok unchanged", rc != 0 and st == "check failed"
-       and open(okf).read().strip() != M.spec_hash("tiny"))
-    shutil.rmtree(d)
-
-    # conda + pip both from the lock, offline: first fetch the packages conda resolved from conda-forge into the wheelhouse, then build without a network
-    import urllib.request
-    cd_ = os.path.expanduser("~/miniforge3")
-    d = fixture.tmpdir(prefix="envtestc.", dir=os.environ.get("TMPDIR"))
-    os.makedirs(f"{d}/specs")
-    open(f"{d}/specs/creal.yml", "w").write("python: '3.10.12'\nchannels: [conda-forge]\npip:\n  - tinypkg\n")
-    open(f"{d}/specs/creal.check.py", "w").write("import sys, tinypkg\nassert sys.version.startswith('3.10.12'), sys.version\nprint('ok', tinypkg.VERSION)\n")
-    M.SPECS = f"{d}/specs"
+    sd = f"{d}/specs"
+    os.makedirs(sd)
+    open(f"{sd}/preal.yml", "w").write('python: "3.12"\npip:\n  - six==1.16.0\n')
+    open(f"{sd}/preal.check.py", "w").write("import sys, six\nassert sys.version_info[:2] == (3, 12), sys.version\nprint('ok', sys.version.split()[0], six.__version__)\n")
+    open(f"{sd}/vreal.yml", "w").write("base: preal\npip:\n  - tinypkg\n")
+    open(f"{sd}/vreal.check.py", "w").write("import sys, six, tinypkg\nassert sys.prefix != sys.base_prefix\nprint('ok', tinypkg.VERSION)\n")
+    open(f"{sd}/creal.yml", "w").write("channels: [conda-forge]\nconda:\n  - zlib\n")
+    open(f"{sd}/creal.check.py", "w").write("import glob, os\np = os.environ['PATH'].split(':')[0]\n"
+                                            "assert glob.glob(os.path.join(os.path.dirname(p), 'lib', 'libz.so*')), p\nprint('ok', p)\n")
+    M.SPECS = sd
     os.environ["TASKQ_STATE"] = f"{d}/state"
     wh = f"{d}/state/{proto.WHEELHOUSE}"
-    js = json.loads(subprocess.run([f"{cd_}/bin/conda", "create", "--dry-run", "--json", "-p", f"{d}/solve", "-c", "conda-forge",
-                                    "--override-channels", "python=3.10.12"], capture_output=True, text=True, timeout=600).stdout)
-    dl = fixture.tmpdir(prefix="dl.", dir=d)
-    cpks = []
-    for x in js["actions"]["LINK"]:
-        fn = x["dist_name"] + ".conda"
-        url = f"{x['base_url']}/{x['platform']}/{fn}"
-        urllib.request.urlretrieve(url, f"{dl}/{fn}")
-        cpks.append(dict(put(wh, f"{dl}/{fn}"), name=x["name"], version=x["version"], build=x["build_string"], url=url,
-                         channel=x["base_url"], subdir=x["platform"], md5=hashlib.md5(open(f"{dl}/{fn}", "rb").read()).hexdigest()))
-    w2 = tiny_wheel(fixture.tmpdir(prefix="whl.", dir=d))
-    w2l = w2.replace("tinypkg-0.1-", "tinypkg-0.1+local-")  # the file name has a local version, the metadata does not (like the mamba_ssm wheel)
-    os.rename(w2, w2l)
-    w2 = w2l
-    write_lock(M.SPECS, "creal", "default", conda=cpks, pip=[dict(put(wh, w2), name="tinypkg", version="0.1", no_deps=True)])
-    shutil.rmtree(dl)
-    M.MACHINES["creal"] = dict(label="local", hostname=r"creal-host", ssh=None, scheduler="resident", root=f"{d}/root", conda=(cd_, "base"),
-                               envs={"creal": "spec"}, workers=[dict(cpus=2)])
-    os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
-                      HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple", CONDA_OFFLINE="1")
-    rc, out = E.build("creal", "creal")
-    for k, v in dict(PX, CONDA_OFFLINE=None).items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-    ok("real conda + pip build (offline, wheelhouse only): exit 0, state ok", rc == 0 and E.states("creal")["creal"] == "ok", out[-3000:])
-    r = subprocess.run(["bash", "-c", M.activate("creal", "creal") + "\npython -c 'import sys, tinypkg; print(sys.prefix)'"],
-                       capture_output=True, text=True)
-    ok("real conda + pip build: activation gives the new env's Python 3.10.12 and imports the wheel", r.returncode == 0 and f"{d}/root/envs/creal-" in r.stdout,
-       r.stdout + r.stderr)
-    del M.MACHINES["creal"]
-    M.SPECS = SAVE_SPECS
-    if SAVE_ST is None:
-        os.environ.pop("TASKQ_STATE", None)
-    else:
-        os.environ["TASKQ_STATE"] = SAVE_ST
-    shutil.rmtree(d)
+    lk = L.Locker(home=f"{d}/state", log=lambda m: None)
+    try:
+        _, pl = lk.lock("preal")
+        _, cl = lk.lock("creal")
+        lerr = ""
+    except (L.LockError, E.EnvError) as e:
+        pl = cl = None
+        lerr = str(e)
+    ok("real lock: standalone Python 3.12 and six; micromamba and zlib from conda-forge", pl is not None and pl["python"]["version"].startswith("3.12.")
+       and [x["name"] for x in pl["pip"]] == ["six"] and cl is not None and cl["micromamba"] and any(x["name"] == "zlib" for x in cl["conda"]), lerr)
+    if pl is not None and cl is not None:
+        w2 = tiny_wheel(fixture.tmpdir(prefix="whl.", dir=d))
+        w2l = w2.replace("tinypkg-0.1-", "tinypkg-0.1+local-")  # the file name has a local version, the metadata does not (like the mamba_ssm wheel)
+        os.rename(w2, w2l)
+        write_lock(sd, "vreal", "default", pip=[dict(put(wh, w2l), name="tinypkg", version="0.1", no_deps=True)], base="preal")
+        M.MACHINES["treal"] = dict(label="local", hostname=r"treal-host", ssh=None, scheduler="resident", root=f"{d}/root",
+                                   envs={"preal": "spec", "vreal": "spec", "creal": "spec"}, workers=[dict(cpus=2)])
+        os.environ.update(DEAD, TASKQ_MACHINE="treal")
+        res = {n: E.build("treal", n) for n in ("preal", "vreal", "creal")}
+        restore(PX)
+        os.environ["TASKQ_MACHINE"] = "toff"
+        for n, (rc, out) in res.items():
+            print(f"--- {n}: rc {rc}\n{out}")
+        st = E.states("treal")
+        ok("real builds (offline, wheelhouse only): all exit 0, state ok", all(rc == 0 for rc, _ in res.values())
+           and st == {"preal": "ok", "vreal": "ok", "creal": "ok"}, st)
+        r = subprocess.run(["bash", "-c", M.activate("treal", "preal") + "\npython -c 'import sys, six; print(sys.prefix, sys.version.split()[0])'"],
+                           capture_output=True, text=True)
+        ok("real Python env: activation gives its own Python 3.12 with six", r.returncode == 0 and f"{d}/root/envs/preal-" in r.stdout
+           and r.stdout.split()[1] == pl["python"]["version"], r.stdout + r.stderr)
+        r = subprocess.run(["bash", "-c", M.activate("treal", "vreal") + "\npython -c 'import sys, six, tinypkg; print(sys.prefix, sys.base_prefix)'"],
+                           capture_output=True, text=True)
+        ok("real venv: its own prefix on the Python env's base, sees the base's six and its own wheel", r.returncode == 0
+           and r.stdout.split()[0].startswith(f"{d}/root/envs/vreal-") and r.stdout.split()[1].startswith(f"{d}/root/envs/preal-"), r.stdout + r.stderr)
+        ok("real conda env: zlib installed, conda-meta there", glob.glob(f"{d}/root/envs/creal/lib/libz.so*") != []
+           and os.path.isdir(f"{d}/root/envs/creal/conda-meta"))
+        del M.MACHINES["treal"]
+    shutil.rmtree(d, ignore_errors=True)
 
+M.SPECS = SAVE_SPECS
+restore(dict(TASKQ_MACHINE=SAVE_ME, TASKQ_STATE=SAVE_ST))
 RM.op, M.MACHINES[M.hub()]["root"] = SAVE_OP, SAVE_HUBROOT
 
 fixture.finish()

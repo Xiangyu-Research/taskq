@@ -1,7 +1,7 @@
 #!/bin/bash
 # Simulated tests for the worker in a Slurm job (sbatch --wrap → worker_start.sh → consume.py): temporary fake queue (TASKQ_DIR), temp data dir, fake job id,
 # tasks run fake training through the command recipe (sleep a few seconds, then write the done file); this machine is site-slurm from the test machine table (testdata/config),
-# and envs are activated as it says: fake conda, venv (base, alt). No Slurm, no GPU.
+# and envs are activated as it says: fake venvs (base is base0, alt). No Slurm, no GPU.
 # These are the basic claim, train and release cases; stop and failure cases are in test_worker_stop.sh, resident and bundle cases in test_worker_code.sh.
 #   bash queue/test_worker.sh        WORKER_TEST_ONLY="1 4" runs only these cases
 set -u
@@ -24,8 +24,8 @@ EOF
 FAKE_SECS=3 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 sh -c "exec bash \"$HERE/worker_start.sh\"" > "$T/w1.out" 2>&1
 check "Slurm job: all four finish" '[[ $(grep -c ^end $T/train.log) == 4 ]]'
 check "Slurm job: the first two start together while the GPU is not busy" '[[ $(head -2 $T/train.log | grep -c ^start) == 2 ]]'
-check "env per task: alt uses the venv (on conda base0), base uses the conda env (not inside the venv)" \
-      'grep -q "^start .* t/b alt base0 " $T/train.log && grep -q "^start .* t/c " $T/train.log && ! grep -q "^start .* t/c alt " $T/train.log'
+check "env per task: alt uses its venv, base uses base0 (not alt)" \
+      'grep -q "^start .* t/b alt " $T/train.log && grep -q "^start .* t/c base0 " $T/train.log'
 check "CPUs per training passed to the task (TASK_CPUS)" 'grep -q "cpus=[0-9]" $T/train.log'
 check "all claims released" '[[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'
 check "part logs written to logs/tasks/ by task name and job id" '[[ -f $TASKQ_DATA/logs/tasks/t__a__900101_part1.log ]] && head -1 $TASKQ_DATA/logs/tasks/t__a__900101_part1.log | grep -q "^job 900101_1 @ .*task=t/a"'

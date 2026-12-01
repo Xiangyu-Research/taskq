@@ -69,7 +69,7 @@ def env_launch(name, m, minutes):
 def jobs_cmd(name, sub, *args):
     """Shell form of queue/jobs.py <sub> <its jobs dir> <args> on that machine, from its bundle in use (args already quoted)."""
     r = R.q(M.machine(name)["root"].rstrip("/"))
-    return " ".join((R.py(name), f"{r}/{ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')}", sub, f"{r}/{ROOT['jobs']}") + args)
+    return " ".join(("python3", f"{r}/{ROOT['current']}/{cfg.bundle_rel('queue', 'jobs.py')}", sub, f"{r}/{ROOT['jobs']}") + args)
 
 
 def worker_cmd(name, w):

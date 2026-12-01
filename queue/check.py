@@ -243,14 +243,14 @@ def check_machines(r):
                 if M.spec_hash(en) is None:
                     r.bad(g, f"env {en} in {where} is a spec but has no description {en}.yml")
                 elif not os.path.isfile(M.lock_path(en, M.spec_variant(n, en))):
-                    r.note(g, f"env {en} in {where} has no lock {os.path.basename(M.lock_path(en, M.spec_variant(n, en)))} yet"
-                              f" (taskq env lock {en} --variant {M.spec_variant(n, en)})")
-            elif not (_tup(ev) and ev and ev[0] in ("conda", "venv")):
-                r.bad(g, f"env {en} in {where} must be (\"conda\", name), (\"venv\", dir, base) or \"spec\", got {ev!r}")
-            elif ev[0] == "venv" and (len(ev) != 3 or ev[2] not in m["envs"]):
-                r.bad(g, f"env {en} in {where}: venv base {ev[2] if len(ev) > 2 else None!r} is not among this machine's envs")
-            elif ev[0] == "conda" and not m.get("conda"):
-                r.bad(g, f"env {en} in {where} is conda but this machine has no conda=(dir, env)")
+                    r.bad(g, f"env {en} in {where} has no lock {os.path.basename(M.lock_path(en, M.spec_variant(n, en)))}, so it "
+                             f"cannot be built (taskq env lock {en} --variant {M.spec_variant(n, en)})")
+            elif not (_tup(ev, 2) and ev[0] == "venv"):
+                r.bad(g, f"env {en} in {where} must be \"spec\", (\"spec\", variant) or (\"venv\", dir), got {ev!r}")
+        if m.get("worker_env") is not None and m["worker_env"] not in (m.get("envs") or {}):
+            r.bad(g, f"{where}: worker_env {m['worker_env']!r} is not among this machine's envs")
+        if m.get("gpu_pad") and not m.get("worker_env"):
+            r.bad(g, f"{where}: gpu_pad needs worker_env (the pad runs in that env and needs torch)")
         if m.get("transfer") and _tup(m["transfer"], 2) and not TU.url_ok(m["transfer"][0]):
             r.bad(g, f"{where}: transfer's address {m['transfer'][0]!r} is not https (session tokens and files cross the network; "
                      f"plain http only to localhost)")
@@ -288,7 +288,7 @@ def check_data_dirs(r, M, st):
                      "deleted; give the store a data dir of its own")
 
 
-PLACEHOLDERS = {"torch_mm", "abi", "cp"}  # placeholders allowed in pip packages of an env description (sites/envs.py pip_lines)
+PLACEHOLDERS = {"torch_mm", "abi", "cp"}  # placeholders allowed in pip packages of an env description (sites/envlock.py fill)
 
 
 def check_specs(r, M):
@@ -320,12 +320,12 @@ def check_specs(r, M):
         if odd:
             r.bad(g, f"env description {n}.yml has unknown pip placeholders {odd} (allowed: {sorted(PLACEHOLDERS)})")
         for v in list(sp.get("torch") or {}) or ["default"]:
-            if M.lock_stale(n, v):  # check_locks reports it; a build script needs a current lock
+            if not os.path.isfile(M.lock_path(n, v)) or M.lock_stale(n, v):  # a build script needs a current lock (check_locks)
                 continue
             envs = {x: "spec" for x in names}
             envs[n] = ("spec", v)
             M.MACHINES[fake] = dict(label=fake, hostname=r"\A\Z", ssh="-", scheduler="resident", root="/check/root",
-                                    conda=("/check/conda", "base"), envs=envs, workers=[dict(cpus=1)])
+                                    envs=envs, workers=[dict(cpus=1)])
             try:
                 EV.build_script(fake, n, store="/check/root/pkgs")
             except Exception as e:  # noqa: BLE001
@@ -349,6 +349,9 @@ def check_locks(r, M, names):
         n, v = d.get("name"), d.get("variant")
         if f != f"{n}.{v}{PR.LOCK_SUFFIX}" or n not in names:
             r.bad(g, f"lock {f} has name / variant ({n} / {v}) that do not match the filename, or has no description {n}.yml")
+            continue
+        if d.get("format") != PR.LOCK_FORMAT:
+            r.bad(g, f"lock {f} has format {d.get('format')}, not {PR.LOCK_FORMAT}; lock it again: taskq env lock {n} --variant {v}")
             continue
         why = M.lock_stale(n, v)
         if why:

@@ -13,11 +13,11 @@ ok=1
 check() { if eval "$2"; then echo "PASS:$1"; else echo "FAIL:$1"; ok=0; fi; }
 R="bash $HERE/run_task.sh"
 
-$R command key=toy/a 'cmd=echo "conda=${CONDA_DEFAULT_ENV:-none} venv=${DEMO_ACTIVE_VENV:-none}"; touch $TASKQ_DATA/toy/a/DONE' env=base out=toy/a 'done=["DONE"]' > "$T/o1"; rc=$?
+$R command key=toy/a 'cmd=echo "venv=${DEMO_ACTIVE_VENV:-none}"; touch $TASKQ_DATA/toy/a/DONE' env=base out=toy/a 'done=["DONE"]' > "$T/o1"; rc=$?
 L=$T/logs/tasks/toy__a__test-1_part1.log
 check "done: exit 0" "(( rc == 0 ))"
 check "the first part log line records job, task, env and code" "head -1 '$L' | grep -q '^job test-1_1 @ .*task=toy/a, part 1, env base, code '"
-check "the command runs in the base env (machine table: local base is conda env base0)" "grep -q '^conda=base0 venv=none$' '$L'"
+check "the command runs in the base env (machine table: local base is venv base0)" "grep -q '^venv=base0$' '$L'"
 check "the log ends with done" "tail -1 '$L' | grep -q '^DONE'"
 $R command key=toy/a 'cmd=false' env=base out=toy/a 'done=["DONE"]' > "$T/o2"; rc=$?
 check "already done: not run again, exit 0" "(( rc == 0 )) && grep -q 'already done' '$T/o2'"

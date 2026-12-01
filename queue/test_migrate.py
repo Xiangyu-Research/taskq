@@ -18,8 +18,8 @@ each machine's root and the store data dir all in temp dirs, stamped with this c
 The root half really runs migrate.py root from the new bundle through relay_remote.op: the bundle is hand-built (this core at
 proto.BUNDLE_CORE, .taskq.toml points to the test config and plugins); the hub (the store, ssh=None) runs locally, other
 machines via fake ssh locally (a marker file makes one unreachable). The hub half runs migrate.main in a process started by
-this file with --run (fake step) or --run-real (the process points each machine's root, conda and the store data dir at
-temp dirs).
+this file with --run (fake step) or --run-real (the process points each machine's root and the store data dir at temp
+dirs).
     python3 queue/test_migrate.py
 """
 import json
@@ -56,7 +56,6 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import proto  # noqa: E402
 
-CONDA = os.path.join(T, "conda")
 DATA = os.path.join(T, "data")
 ROOTS = {"hub": os.path.join(HOME, "demo_root"), "site-res": os.path.join(T, "roots", "res"),
          "site-slurm": os.path.join(T, "roots", "slurm"), "site-slurm2": os.path.join(T, "roots", "slurm2")}
@@ -150,9 +149,8 @@ def fake_deploy(name, bid, path, claims=None, switch=True):
 
 
 def patch():
-    """In-process: each machine's conda points at a temp dir (python3 is the one running the tests); roots other than the hub and the store data dir point at temp dirs."""
+    """In-process: roots other than the hub and the store data dir point at temp dirs."""
     for n, m in M.MACHINES.items():
-        m["conda"] = (CONDA, m["conda"][1])
         if n != "hub":
             m["root"] = ROOTS[n]
     M.MACHINES["hub"]["data"] = DATA
@@ -176,9 +174,7 @@ import db as DB  # noqa: E402
 ok = fixture.ok
 
 
-# ---------------- environment: conda, fake ssh, each machine's bundle ----------------
-os.makedirs(os.path.join(CONDA, "bin"))
-os.symlink(sys.executable, os.path.join(CONDA, "bin", "python3"))
+# ---------------- environment: fake ssh, each machine's bundle ----------------
 with open(FAKE_SSH, "w") as f:  # skip -o options; -O check (persistent connection) counts as reachable; a host with a marker file is unreachable; drop the host name, run locally, without hub-only variables
     f.write("#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n[[ $1 == -O ]] && exit 0\n"
             f'[[ -e {T}/unreachable_$1 ]] && {{ echo "ssh: connect to host $1 port 22: Connection refused" >&2; exit 255; }}\nh=$1; shift\n'

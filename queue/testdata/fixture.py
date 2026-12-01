@@ -1,5 +1,5 @@
 """Fixed config for core tests: project settings (.taskq.toml), machine table (config/), recipes and plugins (plugins/),
-experiment table (exps/demo/), fake conda and venvs, step scripts (bin/).
+experiment table (exps/demo/), fake venvs, step scripts (bin/).
 
     sys.path.insert(0, os.path.join(HERE, "testdata")); import fixture; fixture.use()
 
@@ -114,9 +114,8 @@ def tmpdir(**kw):
 def store_bundle(root, plugins=(), config=None):
     """Hand-built bundle for running store operations (site_ops.py) for real: scripts/taskq in root (the store's expanded root)
     /code/current links to this core, and .taskq.toml points at config (default TASKQ_CONFIG) and PLUGINS plus plugins (hub-only
-    variables are stripped when running locally, config is read from the bundle only); a temp conda is built too (bin/python3 is
-    the python running the tests). Later calls only rewrite .taskq.toml. -> the conda dir (point the store's conda at it, or
-    replace relay_remote's py with lambda name: <it>/bin/python3)."""
+    variables are stripped when running locally, config is read from the bundle only); the bundle runs with python3 from PATH.
+    Later calls only rewrite .taskq.toml."""
     import json
     if os.path.dirname(FIX) not in sys.path:
         sys.path.insert(0, os.path.dirname(FIX))
@@ -128,14 +127,6 @@ def store_bundle(root, plugins=(), config=None):
         os.symlink(os.path.dirname(os.path.dirname(FIX)), core)
     with open(os.path.join(cur, ".taskq.toml"), "w", encoding="utf-8") as f:
         f.write(f"config = {json.dumps(config or os.environ.get('TASKQ_CONFIG') or CONFIG)}\nplugins = {json.dumps([PLUGINS, *plugins])}\n")
-    if root not in _CONDA:
-        _CONDA[root] = os.path.join(tmpdir(), "conda")
-        os.makedirs(os.path.join(_CONDA[root], "bin"))
-        os.symlink(sys.executable, os.path.join(_CONDA[root], "bin", "python3"))
-    return _CONDA[root]
-
-
-_CONDA = {}
 
 
 # Experiment tables with errors (exp_tables(BAD_TABLES)): one that cannot be imported, and one whose entries each have a different

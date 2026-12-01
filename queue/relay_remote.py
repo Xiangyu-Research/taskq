@@ -53,7 +53,6 @@ def root(name):
     return conf(name)["root"].rstrip("/")
 
 
-py = R.py
 
 
 def ssh_argv():
@@ -119,7 +118,7 @@ def code_dir(name, bundle=None):
 
 def rtq(name, args, timeout=180, input=None):
     """Remote taskq.py <args> (input: stdin) → (exit code, output); None when unreachable."""
-    rc, out, err = rsh(name, f"{prefix(name)} {py(name)} {cfg.bundle_rel('queue', 'taskq.py')} {args}", input=input, timeout=timeout)
+    rc, out, err = rsh(name, f"{prefix(name)} python3 {cfg.bundle_rel('queue', 'taskq.py')} {args}", input=input, timeout=timeout)
     return None if rc in (proto.EXIT["timeout"], 255) else (rc, (out + err).strip())
 
 
@@ -169,7 +168,7 @@ def op(name, what, data=None, timeout=600, say=None, script="site_ops.py", bundl
     sh = cfg.bundle_rel("queue", script)
     cd = code_dir(name, bundle)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
-    cmd = f"{prefix(name, guard, bundle)} {py(name)} {sh} {what}"
+    cmd = f"{prefix(name, guard, bundle)} python3 {sh} {what}"
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:

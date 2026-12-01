@@ -66,8 +66,8 @@ pdir = fixture.project_reading("exps/*/experiments.py")
 edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
-edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
-edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30), conda=(FAKE_CONDA, "pt"), workers=[dict(gpu="0")], job_names="nosuch"')
+edit("machines.py", 'worker_env="base", envs={"base": venv("w0"),', 'worker_env="nope", envs={"base": venv("w0"), "old": ("conda", "x"),')
+edit("machines.py", 'budget=(15, 30), worker_env="base", envs={"base": venv("pt")}', 'budget=(15, 30), worker_env="base", envs={"base": venv("pt")}, workers=[dict(gpu="0")], job_names="nosuch"')
 edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n                        env_job=')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 4)})),', 'qos={"long": ("3-00:00:00", 4)}), cpu=dict(partition="cpu-b")),')
@@ -98,7 +98,8 @@ ok("an executor's root cannot be inside the store's data dir", "root of MACHINES
 ok("scheduler requires root", "MACHINES['loc3']: an executor (scheduler is set) needs root" in err)
 ok("root without scheduler: only store and hub may", "MACHINES['loc2']: root is set but scheduler is not" in err
    and "root of MACHINES['hub']" not in err)
-ok("venv base not among envs", "nobase" in err)
+ok("worker_env not among envs; an env entry other than spec or venv", "MACHINES['site-res']: worker_env 'nope' is not among this machine's envs" in err
+   and "env old in MACHINES['site-res'] must be" in err)
 ok("cron setting: an entry on a machine not in the table, or on one without a repo",
    ".taskq.toml cron entry ['30 8-20/2 * * *', 'registry', 'nosuch'] runs on 'nosuch', not a machine" in err
    and ".taskq.toml cron entry ['0 * * * *', 'x', 'site-slurm'] runs on site-slurm, which has no repo" in err)
@@ -144,7 +145,7 @@ ST = ('\n}\n', '\n    "st": dict(label="ST", hostname=r"st-host", ssh="fake-st",
 rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, ""), ST)
 ok("hub and store separate, no local executor, no locked env: hub needs no root or transfer", rc == 0 and "ERROR [" not in err)
 rc, err = machines_err((HUB, 'roles=("hub",), repo="~/auto/demo",'), (TRANSFER, ""), ST,
-                       ('envs={"base": ("conda", "w0"),', 'envs={"sp": "spec", "base": ("conda", "w0"),'),
+                       ('envs={"base": venv("w0"),', 'envs={"sp": "spec", "base": venv("w0"),'),
                        ('\n}\n', '\n    "loc": dict(label="L", hostname=r"xl", scheduler="resident", root="/tmp/locx", workers=[dict(gpu="0")]),\n}\n'))
 ok("an executor with ssh=None and the store on another machine: the store must also be here", "loc share the hub's machine (ssh is None); store (st) on another machine" in err)
 ok("an executor with a locked env: hub needs root, and transfer when sent over a tunnel",
@@ -242,15 +243,15 @@ ok("recipes plugin: a VERIFY entry that is not a function and a recipe verify na
    rc == 1 and "VERIFY['half'] is not a function" in err and "recipe odd: verify nope is not in recipes.py VERIFY" in err
    and "pick toy" not in err)
 
-# store operations really run: the store root's (~/demo_root) code/current is a hand-made bundle (fixture.store_bundle), conda's python3 is the one running the test
+# store operations really run: the store root's (~/demo_root) code/current is a hand-made bundle (fixture.store_bundle)
 STORE_ROOT = os.path.join(os.environ["HOME"], "demo_root")
-conda = fixture.store_bundle(STORE_ROOT)
+fixture.store_bundle(STORE_ROOT)
 
 # raw data: really run probe on the store; the store's data dir points at a temp dir
 data = fixture.tmpdir()
 rawc = os.path.join(fixture.tmpdir(), "config")
 shutil.copytree(os.environ["TASKQ_CONFIG"], rawc, ignore=shutil.ignore_patterns("__pycache__"))
-edit("machines.py", 'data="/data/others/DEMO_DATA", conda=(FAKE_CONDA, "base0")', f'data={data!r}, conda=({conda!r}, "base0")', d=rawc)
+edit("machines.py", 'data="/data/others/DEMO_DATA",', f'data={data!r},', d=rawc)
 for p in ("raw/holdout/A/inputs/a.in", "raw/labels/x/1-lab.dat", "raw/ext/E/labels/1.dat", "demo/probe/p1/inputs/a",
           "demo/probe/p1/targets.csv", "demo/probe/p2/inputs/a", "demo/probe/p2/items/a"):
     os.makedirs(os.path.dirname(os.path.join(data, p)), exist_ok=True)

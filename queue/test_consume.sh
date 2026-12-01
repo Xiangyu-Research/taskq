@@ -10,7 +10,7 @@ trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor (the Slurm cases set site-slurm instead)
 source "$HERE/testdata/worker_harness.sh"
 unset TASKQ_GPU_PAD_BASE   # the resident worker has no GPU pad
-bundle() {  # bundles a and b (the full core); b's worker_start.sh only prints a line and hands over to consume.py (no conda)
+bundle() {  # bundles a and b (the full core); b's worker_start.sh only prints a line and hands over to consume.py (no worker env)
     rm -rf "$T/code"; mkdir -p "$T/code/a/scripts/taskq" "$T/code/b/scripts/taskq"
     cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/taskq/"
     printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"

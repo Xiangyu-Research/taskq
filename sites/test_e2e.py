@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -69,7 +70,7 @@ T = (tempfile.mkdtemp if KEEP else fixture.tmpdir)(prefix=f"e2e_{LAYOUT}_", dir=
 LOCAL = re.escape(socket.gethostname().split(".")[0])
 BIN = os.path.join(T, "bin")
 FAKE = os.path.join(BIN, "ssh")
-CONDA = os.path.join(T, "conda")  # fake conda: activate only puts bin on PATH (bin/python3 is a local Python with numpy)
+VENV = os.path.join(T, "venv")  # hand-made venv entry: activate only puts bin on PATH (bin/python3 is a local Python with numpy)
 ORDER = os.path.join(T, "order")  # site_ops operations recorded by sitecustomize (which machine, which op) and the file order on fetch
 HOOK = os.path.join(T, "hook")
 CONF = os.path.join(T, "config")
@@ -102,7 +103,7 @@ if _d and sys.argv and sys.argv[0].endswith("site_ops.py") and len(sys.argv) > 1
 ''')
 PORT = fixture.free_port(20000, 26000)  # not from bind(0): see fixture.free_port
 TRANSFER = (f"http://127.0.0.1:{PORT}", f"127.0.0.1:{PORT}")
-ENVS = {"sys": ("conda", "base"), "toy": "spec"}
+ENVS = {"sys": ("venv", VENV), "toy": "spec"}
 
 
 # the site-res executor's root is really T/r, used through a symlink (so a root reached through a symlink is tested too)
@@ -117,9 +118,9 @@ if LAYOUT == "slurm":
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub is also the store
     MACHINES = {
         # the hub's hostname matches nothing: jobs run on this host but model a compute node, which is in no machine table
-        "hub": dict(label="hub", hostname=r"(?!)", ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
+        "hub": dict(label="hub", hostname=r"(?!)", ssh=None, roles=("hub", "store"), root=HR, data=HD, worker_env="sys", envs=ENVS,
                     transfer=TRANSFER, budget=(0, 0)),
-        NAME: dict(label="slurm", hostname=r"node\d+", ssh="fake-slurm-host", scheduler="slurm", root=SR, conda=(CONDA, "base"), envs=ENVS,
+        NAME: dict(label="slurm", hostname=r"node\d+", ssh="fake-slurm-host", scheduler="slurm", root=SR, worker_env="sys", envs=ENVS,
                    jobs=dict(gpu=dict(partition="gpu", gres="gpu:1", cpus=8, mem="8000M",
                                       qos={"gpu": ("02:00:00", 0)})),  # longer than MIN_LEFT, so a normal job may claim
                    job_names="star", env_job="-p cpu -c 2", ready=3, budget=(0, 0)),
@@ -127,23 +128,23 @@ if LAYOUT == "slurm":
     EXPS = None
     SD = HD
 elif LAYOUT == "together":
-    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, worker_env="sys", envs=ENVS,
                 workers=[dict(gpu="1")], ready=5, budget=(0, 0))
     HR, HD = os.path.join(T, "hr"), os.path.join(T, "hd")  # the hub's root, data dir (the hub is also the store)
     MACHINES = {
-        "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"), root=HR, data=HD, conda=(CONDA, "base"), envs=ENVS,
+        "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"), root=HR, data=HD, worker_env="sys", envs=ENVS,
                     scheduler="resident", workers=[dict(gpu="1"), dict(gpu="0")], transfer=TRANSFER, ready=1, budget=(0, 0)),
         NAME: SITE,
     }
     EXPS = None
     SD = HD  # the store's data dir
 else:
-    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, conda=(CONDA, "base"), envs=ENVS,
+    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, worker_env="sys", envs=ENVS,
                 workers=[dict(gpu="1")], ready=2, budget=(0, 0))
     SR, SD = os.path.join(T, "sr"), os.path.join(T, "sd")  # the store's root, data dir
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub",)),
-        "store": dict(label="store", hostname=r"(?!)", ssh="fake-store", roles=("store",), root=SR, data=SD, conda=(CONDA, "base"),
+        "store": dict(label="store", hostname=r"(?!)", ssh="fake-store", roles=("store",), root=SR, data=SD,
                       transfer=TRANSFER, budget=(0, 0)),
         NAME: SITE,
     }
@@ -158,11 +159,6 @@ with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
     f.write(f"state = {json.dumps(HS + '/')}\nbundle = {json.dumps([_bundle])}\n"
             + (f"experiments = {json.dumps(EXPS)}\n" if EXPS else "")
             + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
-# env spec: a venv on a base env that has numpy (pip has nothing to download)
-with open(os.path.join(CONF, "specs", "toy.yml"), "w") as f:
-    f.write("# test\nbase: sys\npip:\n  - numpy\n")
-with open(os.path.join(CONF, "specs", "toy.check.py"), "w") as f:
-    f.write("import numpy\nprint('numpy', numpy.__version__)\n")
 
 os.environ.update(
     TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
@@ -243,6 +239,33 @@ def wb(p, data):
         f.write(data)
 
 
+def toy_env():
+    """Env spec toy: a Python env whose lock's standalone Python is a stand-in tarball (a venv-shaped dir: pyvenv.cfg, bin/python3
+    linking to a local Python with numpy, a .pth adding numpy's site dir), put into the hub's wheelhouse; no pip packages."""
+    full, site, real = subprocess.run([numpy_python(), "-c", "import sys, os, numpy; print('%d.%d.%d' % sys.version_info[:3]); "
+                                       "print(os.path.dirname(os.path.dirname(numpy.__file__))); print(os.path.realpath(sys.executable))"],
+                                      capture_output=True, text=True, check=True).stdout.split()
+    src = os.path.join(T, "pbs", "python")
+    wb(os.path.join(src, "pyvenv.cfg"), f"home = {os.path.dirname(real)}\ninclude-system-site-packages = false\nversion = {full}\n")
+    wb(os.path.join(src, "lib", "python" + ".".join(full.split(".")[:2]), "site-packages", "e2e_numpy.pth"), site + "\n")
+    os.makedirs(os.path.join(src, "bin"))
+    os.symlink(real, os.path.join(src, "bin", "python3"))
+    fn = f"cpython-{full}+e2e-x86_64-unknown-linux-gnu-install_only.tar.gz"
+    tgz = os.path.join(T, "pbs", fn)
+    with tarfile.open(tgz, "w:gz") as t:
+        t.add(src, arcname="python")
+    data = open(tgz, "rb").read()
+    sha = hashlib.sha256(data).hexdigest()
+    wb(os.path.join(HS, proto.wheel(sha)), data)
+    spec = f'# test\npython: "{full}"\n'
+    wb(os.path.join(CONF, "specs", "toy.yml"), spec)
+    wb(os.path.join(CONF, "specs", "toy.check.py"), "import numpy\nprint('numpy', numpy.__version__)\n")
+    lock = dict(format=proto.LOCK_FORMAT, name="toy", variant="default", spec_sha256=hashlib.sha256(spec.encode()).hexdigest(),
+                platform=dict(python_full=full), base=None, python=dict(version=full, release="e2e", url=None, fn=fn, size=len(data), sha256=sha),
+                micromamba=None, conda=[], pip=[], tools={}, created="2026-01-01T00:00:00+00:00")
+    wb(os.path.join(CONF, "specs", "toy.default" + proto.LOCK_SUFFIX), json.dumps(lock, indent=1, sort_keys=True) + "\n")
+
+
 def text_of(i):
     return f"data {i}\n" * i
 
@@ -262,11 +285,11 @@ def run_local(name, cmd, timeout, input=None):
 
 def setup_common():
     py = numpy_python()
-    os.makedirs(os.path.join(CONDA, "bin"))
+    os.makedirs(os.path.join(VENV, "bin"))
     for n in ("python3", "python"):
-        os.symlink(py, os.path.join(CONDA, "bin", n))
-    wb(os.path.join(CONDA, "etc/profile.d/conda.sh"),
-       f'conda() {{ if [[ ${{1:-}} == activate ]]; then export PATH="{CONDA}/bin:$PATH"; fi; }}\n')
+        os.symlink(py, os.path.join(VENV, "bin", n))
+    wb(os.path.join(VENV, "bin", "activate"), f'export PATH="{VENV}/bin:$PATH"\n')
+    toy_env()
     J.start = hub_start
     # the bundle: this worktree's code (new files not in git yet go in through a temporary index, the real index is untouched); each machine gets it deployed by the check
     idx = os.path.join(T, "index")
@@ -498,7 +521,7 @@ def step_env_gate():
          rc == 0 and open(okf).read().strip() == M.spec_hash("toy", M.spec_variant(NAME, "toy")), out)
     a = M.activate(NAME, "toy")
     r = subprocess.run(["bash", "-c", a + "\npython -c 'import numpy,sys; print(sys.prefix)'"], capture_output=True, text=True)
-    step("after activation the built venv is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
+    step("after activation the built env is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
     st = E.states(NAME)
     step("state: toy ok", st["toy"] == "ok", st)
 

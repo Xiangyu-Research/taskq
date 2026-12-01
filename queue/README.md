@@ -65,13 +65,13 @@ resident, slurm; see "Executor types"):
   machine table when the job starts, so a change applies to jobs already queued); each
   task then gets its share of the job's cores and memory.
 
-A `~` in local paths such as `conda`, `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
+A `~` in local paths such as `root`, `data`, `repo` is expanded on this machine; a leading `~` in a remote command is left for the other
 side to expand. An executor's `ready` (default 1) is how many unclaimed tasks with their data in place to keep there per worker kind.
 
 ### Project file
 
 `.taskq.toml` at the project root (TOML; fields in PROJECT_FIELDS, dirs relative to the project root): where the config dir, plugins
-and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`, `bundle_check`), the main loop `entry` and the `cron`
+and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`), the main loop `entry` and the `cron`
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, and the `[auto]` table. Every command reads it again, so a pushed change applies from the next pass.
 
@@ -327,8 +327,8 @@ stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs 
 
 ### Workers (consume.py) and consumers
 
-A worker is `queue/consume.py` (`queue/worker_start.sh` activates the worker env, the second item of the machine table's `conda`,
-and starts it; a name in `envs` is activated the same way as for tasks): it claims tasks from this
+A worker is `queue/consume.py` (`queue/worker_start.sh` activates the machine table's `worker_env` the same way as a task's env, and
+starts it; without one it runs on `python3` from PATH, and a GPU pad needs `worker_env`): it claims tasks from this
 machine's queue, starts `queue/run_task.sh`, collects exit codes, sends heartbeats, stops and releases. `run_task.sh` activates the env
 from the spec, sets env vars and runs the command at the project root inside the bundle, writing output to the part log; the training
 command must resume from its checkpoint (after a release another worker continues from it). A spec may hold tokens in `vars`, so it
@@ -734,16 +734,19 @@ The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` 
 
 ### Envs
 
-Each machine's `envs` in the machine table says how to activate an env name: `('conda', name)`, `('venv', dir, base env)`, or `'spec'` /
-`('spec', variant)` = built from a description.
+Each machine's `envs` in the machine table says how to activate an env name: `'spec'` / `('spec', variant)` = built from a description,
+or `('venv', dir)` = a venv made by hand there (`<dir>/bin/activate`; always counts as ready). The core's own scripts on executors run with
+`python3` from PATH.
 
 #### Building envs
 
-The description is `<config>/specs/<env>.yml` (`python`, `channels`, `conda`, `base`, `torch: {variant: {index_url, packages}}`, `pip`,
-`pip_no_deps`), and the check is the same-named `.check.py`. A machine needs the envs written as `'spec'` in its `envs` and their base
+The description is `<config>/specs/<env>.yml`, one of three kinds: a Python env (`python: "3.X"` or `"3.X.Y"`, quoted; a standalone
+Python build from python-build-standalone plus `torch: {variant: {index_url, packages}}`, `pip`, `pip_no_deps`), a venv on another spec env
+(`base`, plus `pip` / `pip_no_deps`), or an env of conda packages (`conda` and `channels`, which alone are searched; no pip or torch), made by
+micromamba. The check is the same-named `.check.py`. A machine needs the envs written as `'spec'` in its `envs` and their base
 envs (`envs.wanted`). Builds run only on demand: `taskq site env <machine> [<env>...]` starts one hub job (`env_build:<machine>`, one per
 machine at a time) that builds the named envs, or with none named every needed env that is not ready, base envs first (an env whose base
-is not ok is skipped), and returns; `--wait` builds in the foreground (what the job runs). With a lock, each build first checks the free
+is not ok is skipped), and returns; `--wait` builds in the foreground (what the job runs). An env without a lock is not built. Each build first checks the free
 space under `env_root` against what the lock needs (not enough writes `.failed` with `nospace`), then generates a bash snippet and runs it on
 that machine's CPU (Slurm uses `env_job`'s srun). A new version is built in `<name>-<hash>/` and only after a passing check does the
 `<name>` symlink switch and `.ok` get written; running tasks are unaffected. A failed build fails the job (`taskq jobs log <id>` says why)
@@ -752,19 +755,20 @@ executor's status and reports one problem `site:<machine>:env` listing every nee
 changed, check failed, no space, building) and the command `taskq site env <machine>` (recorded, not pushed, while every one of them is building).
 `taskq env lock` names that command for each machine using the env it locked.
 
-The hash (`mtab.spec_hash`, what `.ok` records) is the description plus the lock of the variant used there. Without a lock nothing pins the
-rest, so the variant counts too (unless `default`), and a venv takes in its base's hashes: when the base is rebuilt the venv shows as changed
-until it is rebuilt on it. A lock pins its base's lock, so a venv with a current lock keeps its hash; a stale lock (`mtab.lock_stale`: the description changed
+The hash (`mtab.spec_hash`, what `.ok` records) is the description plus the lock of the variant used there. A lock pins its base's lock,
+so a venv with a current lock keeps its hash; a stale lock (`mtab.lock_stale`: the description changed
 after locking, or the base was locked again) changes the hash and is not built from (lock it again), so an env never shows ready while
 built from an old description or on an old base.
 
 #### Env locks
 
 `taskq env lock <name> [--variant V]` (or `--all`) resolves a description into `<name>.<variant>.lock.json`: exact versions, URLs and sha256
-of every conda and pip package, with files downloaded into the hub state dir's `wheelhouse/`. With a lock, executors build offline: the hub
-pushes the locked files into that root's `pkgs/` (`<first two>/<sha256>`), and the build checks each file's sha256 before it runs
-`conda create --offline` and `pip install --no-index --require-hashes`; once the env is built and checked, the packages it used
-are removed from `pkgs/` (a failed build keeps them for the next try).
+of every file the env is built from, downloaded into the hub state dir's `wheelhouse/`. It needs only Python and network access: a Python
+env's standalone Python (the newest release that has the asked version) also runs pip's resolver, and a conda env's micromamba (the
+newest conda-forge package) solves it, capped at `glibc_floor`. Executors build offline: the hub pushes the locked files into that root's
+`pkgs/` (`<first two>/<sha256>`), and the build checks each file's sha256 before it unpacks the standalone Python and runs its
+`pip install --no-index --require-hashes`, makes a venv on the base env, or runs `micromamba create --offline`; once the env is built
+and checked, the packages it used are removed from `pkgs/` (a failed build keeps them for the next try).
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.

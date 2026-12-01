@@ -38,8 +38,9 @@ Another machine-table machine on the same host (`ssh=None`, such as the host as 
 files but not its processes. Its root must lie inside `HUB_DATA`, where both see the same paths, so transfers between them stay
 local copies.
 
-`taskq env lock` needs conda, which the image does not have: run it on the host with `TASKQ_STATE` set to the volume's
-`home/.local/state/taskq`, so the packages it fetches land in the hub's wheelhouse.
+`taskq env lock` runs where it is typed, not in the container (it writes the lock into the checkout it runs in), and needs only Python
+and network access: on the host, set `TASKQ_STATE` to the volume's `home/.local/state/taskq` so the files it fetches land in the hub's
+wheelhouse.
 
 ## Running it
 

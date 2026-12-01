@@ -649,11 +649,6 @@ def status_cmd(wd):
             f"elif [ -e done ]; then echo done; else echo dead; fi; grep '^at ' log 2> /dev/null | tail -1")
 
 
-def pyx(m):
-    """The other side's python: its conda's if it has one, else python3."""
-    return m["conda"][0] + "/bin/python3" if m.get("conda") else "python3"
-
-
 def run_remote(name, mode, plan, serve, total):
     """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
     results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else in the state dir."""
@@ -667,7 +662,7 @@ def run_remote(name, mode, plan, serve, total):
     wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
     ssh(name, f"cat > {wd}/{script}", input=src)
     ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
-    ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\n{pyx(m)} {script} {mode} plan.json >> log 2>&1\ntouch done\n")
+    ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\npython3 {script} {mode} plan.json >> log 2>&1\ntouch done\n")
     serve.ensure()
     ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
     t0, seen, where, wait = time.time(), time.time(), "", 2
@@ -888,7 +883,7 @@ def listing(name, path, rels=None):
         kind, got = scan(home_path(path), rels)
     else:
         code = inspect.getsource(scan) + "import json, sys\nprint(json.dumps(scan(sys.argv[1], json.load(sys.stdin))))\n"
-        kind, got = json.loads(ssh(name, f"{pyx(entry(name))} -c {shlex.quote(code)} {rq(path)}", input=json.dumps(rels)))
+        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {rq(path)}", input=json.dumps(rels)))
     return kind, {r: tuple(v) for r, v in got.items()}
 
 

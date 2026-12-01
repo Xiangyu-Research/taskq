@@ -41,17 +41,13 @@ DATA = fixture.tmpdir()
 M.MACHINES[M.hub()]["data"] = DATA
 HUB = M.hub()
 # code/current in the store's root (the hub entry, local) is a hand-built bundle: this core is at proto.BUNDLE_CORE and
-# .taskq.toml points to the test config and plugins; python3 in the store's conda is the one running the tests. The data
+# .taskq.toml points to the test config and plugins; it runs with python3 from PATH (the one running the tests). The data
 # dir is passed by store_op (M.data())
 CUR = os.path.join(os.environ["HOME"], "demo_root", proto.ROOT["current"])
 os.makedirs(os.path.dirname(os.path.join(CUR, proto.BUNDLE_CORE)))
 os.symlink(os.path.dirname(HERE), os.path.join(CUR, proto.BUNDLE_CORE))
 with open(os.path.join(CUR, ".taskq.toml"), "w", encoding="utf-8") as f:
     f.write(f"config = {json.dumps(os.environ['TASKQ_CONFIG'])}\nplugins = {json.dumps([fixture.PLUGINS])}\n")
-CONDA = fixture.tmpdir()
-os.makedirs(os.path.join(CONDA, "bin"))
-os.symlink(sys.executable, os.path.join(CONDA, "bin", "python3"))
-M.MACHINES[HUB]["conda"] = (CONDA, "base0")
 INST = FC.build().instances
 
 

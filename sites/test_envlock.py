@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests sites/envlock.py with fake conda and pip (Locker's run and get replaced), offline. --real: really lock a
-tiny spec with only six (real conda and pip, fetched into a temp dir).
+"""Tests sites/envlock.py with fake downloads, micromamba and pip (Locker's run and get replaced), offline. --real: really
+lock a tiny Python env with only six and a tiny conda env (real standalone Python, micromamba and pip, fetched into a temp dir).
 
     python3 sites/test_envlock.py [--real]
 """
+import contextlib
 import glob
 import hashlib
 import io
@@ -11,7 +12,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tarfile
+import urllib.error
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,12 +29,17 @@ fixture.use()
 import common as C  # noqa: E402
 import envlock as L  # noqa: E402
 M = L.M
+EV = L.EV
 
 ok = fixture.ok
 
 
 def sha(b):
     return hashlib.sha256(b).hexdigest()
+
+
+def md5(b):
+    return hashlib.md5(b).hexdigest()
 
 
 def torch_zip(abi):
@@ -41,7 +50,73 @@ def torch_zip(abi):
     return buf.getvalue()
 
 
+def tarball(members, mode):
+    """members: [(path, bytes | ("link", target))] → a tar archive (mode w:gz / w:bz2)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as t:
+        for n, b in members:
+            ti = tarfile.TarInfo(n)
+            ti.mtime = 0
+            if isinstance(b, tuple):
+                ti.type, ti.linkname = tarfile.SYMTYPE, b[1]
+                t.addfile(ti)
+            else:
+                ti.size, ti.mode = len(b), 0o755
+                t.addfile(ti, io.BytesIO(b))
+    return buf.getvalue()
+
+
+def pbs_python(ver, evil=False):
+    mm_ = ".".join(ver.split(".")[:2])
+    m = [("python/bin/python" + mm_, f"#!/bin/sh\necho {ver}\n".encode()), ("python/bin/python3", ("link", "python" + mm_)),
+         (f"python/lib/python{mm_}/os.py", b"")]
+    return tarball(m + ([("python/../evil", b"x")] if evil else []), "w:gz")
+
+
+def pbs_fn(ver, tag, stripped=True, arch="x86_64"):
+    return f"cpython-{ver}+{tag}-{arch}-unknown-linux-gnu-install_only{'_stripped' if stripped else ''}.tar.gz"
+
+
+def pbs_url(tag, fn):
+    return f"{L.PBS}/releases/download/{tag}/{fn.replace('+', '%2B')}"
+
+
+FILES, MISSING = {}, set()
+NEW, GONE, OLD, OLDEST = "20261124", "20260601", "20230726", "20230101"
+FILES[L.PBS_TAGS] = json.dumps([{"name": t} for t in (OLD, NEW, OLDEST, GONE)]).encode()
+SUMS = {NEW: [], OLD: [], OLDEST: []}
+
+
+def release(tag, ver, stripped=True, body=None, listed=None, arch="x86_64"):
+    fn = pbs_fn(ver, tag, stripped, arch)
+    b = body if body is not None else pbs_python(ver)
+    FILES[pbs_url(tag, fn)] = b
+    SUMS[tag].append(f"{listed or sha(b)}  {fn}")
+
+
+release(NEW, "3.11.18", stripped=False, body=b"unstripped")
+release(NEW, "3.11.18")
+release(NEW, "3.11.18", arch="aarch64", body=b"arm")
+release(NEW, "3.11.9", body=b"lower patch")
+release(NEW, "3.12.16")
+release(NEW, "3.13.10", stripped=False, body=pbs_python("3.13.10", evil=True))
+release(NEW, "3.14.1", stripped=False, listed="0" * 64)
+SUMS[NEW].append(f"{'1' * 64}  cpython-3.10.20+{NEW}-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst")
+release(OLD, "3.10.12", stripped=False)
+release(OLD, "3.11.4", stripped=False, body=b"old unstripped")
+release(OLD, "3.11.4")
+release(OLDEST, "3.9.0", arch="aarch64", body=b"arm only")
+for tag, lines in SUMS.items():
+    FILES[f"{L.PBS}/releases/download/{tag}/SHA256SUMS"] = ("\n".join(lines) + "\n").encode()
+MISSING.add(f"{L.PBS}/releases/download/{GONE}/SHA256SUMS")
+MM_BIN = b"#!/bin/sh\necho micromamba 2.10.0\n"
+MM_URL = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-0.tar.bz2"
+MM = tarball([("info/index.json", b"{}"), ("bin/micromamba", MM_BIN)], "w:bz2")
+
+
 def content(url):
+    if url in FILES:
+        return FILES[url]
     if "/torch-" in url:
         return torch_zip(1 if "cu128" in url else 0)
     return url.encode()
@@ -53,7 +128,8 @@ INDEX = {
     "purepkg": ("1.0", ["six"], "pure"), "cext": ("2.0", [], "compiled"),
 }
 TORCH = {"cu121": "2.5.1+cu121", "cu128": "2.7.1+cu128"}
-CALLS = []
+CONDA_PKGS = [("r-base", "4.4.3", "h1_0", "linux-64"), ("font-ttf-dejavu", "2.37", "hab_0", "noarch")]
+CALLS, GETS = [], []
 
 
 def site_packages(rvpy):
@@ -160,27 +236,20 @@ def fake_pip(cmd, env):
     return 0, "", ""
 
 
+def fake_micromamba(cmd, env):
+    CALLS.append(("micromamba", cmd, env))
+    link = []
+    for n, v, b, sd in CONDA_PKGS:
+        url = f"https://conda.anaconda.org/conda-forge/{sd}/{n}-{v}-{b}.conda"
+        link.append(dict(name=n, version=v, build_string=b, channel="conda-forge", subdir=sd, url=url, fn=url.rsplit("/", 1)[1],
+                         size=len(content(url)), md5=md5(content(url)), sha256=sha(content(url))))
+    return 0, json.dumps(dict(success=True, dry_run=True, actions=dict(LINK=link, FETCH=link, PREFIX=cmd[cmd.index("-p") + 1]))), ""
+
+
 def fake_run(cmd, env=None):
     env = env or {}
-    if cmd[0].endswith("conda"):
-        if cmd[1] == "--version":
-            return 0, "conda 9.9.9\n", ""
-        if "--dry-run" in cmd:
-            CALLS.append(("conda", cmd, env))
-            pk = [dict(name="python", version="3.11.9", build="h1_0", noarch=None, subdir="linux-64"),
-                  dict(name="pip", version="24.0", build="pyh_0", noarch="python", subdir="noarch")]
-            link = [dict(name=p["name"], version=p["version"], build_string=p["build"], channel="conda-forge") for p in pk]
-            fetch = []
-            for p in reversed(pk):
-                url = f"https://conda/{p['subdir']}/{p['name']}-{p['version']}-{p['build']}.conda"
-                fetch.append(dict(name=p["name"], version=p["version"], build=p["build"], subdir=p["subdir"], url=url,
-                                  fn=url.rsplit("/", 1)[1], size=len(content(url)), md5="x", sha256=sha(content(url)),
-                                  noarch=p["noarch"]))
-            return 0, json.dumps(dict(success=True, actions=dict(LINK=link, FETCH=fetch))), ""
-        d = cmd[cmd.index("-p") + 1]  # helper Python
-        os.makedirs(os.path.join(d, "bin"), exist_ok=True)
-        open(os.path.join(d, "bin", "python"), "w").close()
-        return 0, "", ""
+    if os.path.basename(cmd[0]) == "micromamba" and "--dry-run" in cmd:
+        return fake_micromamba(cmd, env)
     if cmd[1:3] == ["-m", "venv"]:
         os.makedirs(os.path.join(cmd[-1], "lib", "python3.11", "site-packages"))
         return 0, "", ""
@@ -190,11 +259,19 @@ def fake_run(cmd, env=None):
 
 
 def fake_get(url, dest):
+    GETS.append(url)
+    if url in MISSING:
+        raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+    if url == L.MICROMAMBA:
+        open(dest, "wb").write(MM)
+        return MM_URL
     open(dest, "wb").write(content(url))
+    return url
 
 
 d = fixture.tmpdir(prefix="envlock.")
 SPECS = os.path.join(d, "specs")
+HOME = os.path.join(d, "home")
 os.makedirs(SPECS)
 M.SPECS = SPECS
 
@@ -204,14 +281,30 @@ def spec(name, text):
     open(os.path.join(SPECS, f"{name}.check.py"), "w").write("print('ok')\n")
 
 
-spec("base", "python: \"3.11\"\nchannels: [conda-forge]\nconda: []\ntorch:\n  default:\n    index_url: https://dl/cu121\n"
+def unspec(name):
+    for p in glob.glob(os.path.join(SPECS, f"{name}.*")):
+        os.remove(p)
+
+
+def raises(f, *a):
+    try:
+        f(*a)
+        return None
+    except (L.LockError, EV.EnvError) as e:
+        return str(e)
+
+
+spec("base", "python: \"3.11\"\ntorch:\n  default:\n    index_url: https://dl/cu121\n"
              "    packages: [torch==2.5.1]\n  cu128:\n    index_url: https://dl/cu128\n    packages: [torch==2.7.1]\n"
              "pip:\n  - six==1.16.0\n  - purepkg==1.0\n")
 spec("layer", "base: base\npip:\n  - six==1.16.0\n  - newpkg==1.0\n")
 spec("ext", "base: base\npip_no_deps:\n  - https://gh/rel/mamba-1.0+cu12torch{torch_mm}cxx11abi{abi}-{cp}-{cp}-linux_x86_64.whl\n")
-spec("bad", "python: \"3.11\"\nchannels: [conda-forge]\npip:\n  - cext==2.0\n")
-lk = L.Locker(conda="/x/bin/conda", run=fake_run, get=fake_get, home=os.path.join(d, "home"), log=lambda m: None, build_sdist=True)
-lk0 = L.Locker(conda="/x/bin/conda", run=fake_run, get=fake_get, home=os.path.join(d, "home"), log=lambda m: None)  # no --build-sdist
+spec("bad", "python: \"3.11\"\npip:\n  - cext==2.0\n")
+spec("exact", "python: \"3.11.4\"\npip:\n  - six==1.16.0\n")
+spec("stats", "channels: [conda-forge]\nconda:\n  - r-base=4.4.3\n")
+LOG = []
+lk = L.Locker(run=fake_run, get=fake_get, home=HOME, log=LOG.append, build_sdist=True)
+lk0 = L.Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None)  # no --build-sdist
 
 # ---------- platforms ----------
 pl = L.pip_platforms("2.34")
@@ -220,44 +313,117 @@ ok("manylinux ladder: from 2_34 down to 2_17 one by one, then manylinux2014, the
    and "manylinux2014_x86_64" in pl and pl[-1] == "linux_x86_64" and len([p for p in pl if p.startswith("manylinux_2_")]) == 18 + 2)
 ok("nothing in the ladder is newer than the cap", not any(re.fullmatch(r"manylinux_2_(\d+)_x86_64", p) and int(p.split("_")[2]) > 34 for p in pl))
 
+# ---------- finding a standalone Python ----------
+fp = L.Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None)
+e311 = fp.find_python("3.11")
+ok("X.Y: the highest patch (by number, 3.11.18 over 3.11.9) in the newest release, the stripped x86_64 install_only file",
+   (e311["version"], e311["release"], e311["fn"]) == ("3.11.18", NEW, pbs_fn("3.11.18", NEW)), e311)
+ok("the entry: URL under the release (+ quoted), sha256 from SHA256SUMS, size filled in when fetched",
+   e311["url"] == pbs_url(NEW, pbs_fn("3.11.18", NEW)) and e311["sha256"] == sha(FILES[e311["url"]])
+   and e311["size"] is None and set(L.P.LOCK_PYTHON) <= set(e311))
+e4 = fp.find_python("3.11.4")
+ok("X.Y.Z: exact, from an older release; stripped preferred there too", (e4["version"], e4["release"], e4["fn"]) == ("3.11.4", OLD, pbs_fn("3.11.4", OLD)))
+e10 = fp.find_python("3.10")
+ok("a release without SHA256SUMS (404) is skipped; only an unstripped file → that one; a non-install_only file is ignored",
+   (e10["version"], e10["release"], e10["fn"]) == ("3.10.12", OLD, pbs_fn("3.10.12", OLD, stripped=False))
+   and f"{L.PBS}/releases/download/{GONE}/SHA256SUMS" in GETS)
+ok("3.1 matches neither 3.10 nor 3.11", "Python 3.1 " in (raises(fp.find_python, "3.1") or ""))
+ok("no release has it for x86_64 Linux (only aarch64) → LockError naming the version", "Python 3.9 for x86_64 Linux" in (raises(fp.find_python, "3.9") or ""))
+ok("the release list and each SHA256SUMS are read once per run", GETS.count(L.PBS_TAGS) == 1
+   and GETS.count(f"{L.PBS}/releases/download/{NEW}/SHA256SUMS") == 1)
+e500 = L.Locker(run=fake_run, get=lambda url, dest: (_ for _ in ()).throw(urllib.error.HTTPError(url, 500, "boom", None, None)), home=HOME, log=lambda m: None)
+ok("other HTTP errors are an error, not 'not there'", "could not download" in (raises(e500.find_python, "3.11") or ""))
+py = fp.python(dict(e311))
+ok("python: the tarball is unpacked once under envlock/, top dir stripped, bin/python3 (a link) is there",
+   py == os.path.join(HOME, "envlock", f"python-3.11.18-{e311['sha256'][:12]}", "bin", "python3") and os.path.isfile(py)
+   and os.path.islink(py) and open(py).read() == "#!/bin/sh\necho 3.11.18\n")
+e14 = fp.find_python("3.14")
+ok("a tarball not matching its SHA256SUMS line → sha256 mismatch, nothing stored", "sha256 mismatch" in (raises(fp.python, e14) or "")
+   and not os.path.exists(fp.path("0" * 64)))
+e13 = fp.find_python("3.13")
+ok("a tarball with a path outside its dir → cannot unpack, nothing written outside, no Python dir",
+   "cannot unpack" in (raises(fp.python, e13) or "") and not os.path.exists(os.path.join(HOME, "envlock", "evil"))
+   and not os.path.isdir(os.path.join(HOME, "envlock", f"python-3.13.10-{e13['sha256'][:12]}")))
+
+# ---------- micromamba ----------
+me, mb = fp.micromamba()
+ok("micromamba: the redirect's final URL gives fn and version; size, md5 and sha256 are the package's",
+   me == dict(version="2.10.0", url=MM_URL, fn="micromamba-2.10.0-0.tar.bz2", size=len(MM), md5=md5(MM), sha256=sha(MM))
+   and set(L.P.LOCK_MICROMAMBA) <= set(me) and C.sha256(fp.path(me["sha256"])) == me["sha256"])
+ok("micromamba: only bin/micromamba is unpacked, under envlock/", mb == os.path.join(HOME, "envlock", f"micromamba-{sha(MM)[:12]}", "bin", "micromamba")
+   and open(mb, "rb").read() == MM_BIN and os.listdir(os.path.dirname(os.path.dirname(mb))) == ["bin"])
+ok("micromamba: fetched once per run", fp.micromamba()[0] is me and GETS.count(L.MICROMAMBA) == 1)
+wrong = L.Locker(run=fake_run, get=lambda url, dest: (open(dest, "wb").write(b"x"), "https://example.org/other.zip")[1], home=HOME, log=lambda m: None)
+ok("a redirect to something that is no micromamba package → error, nothing left in the wheelhouse's tmp",
+   "not a micromamba .tar.bz2 package" in (raises(wrong.micromamba) or "") and os.listdir(os.path.join(HOME, L.P.WHEELHOUSE, "tmp")) == [])
+nosolve = L.Locker(run=lambda cmd, env=None: (1, json.dumps(dict(success=False, message="nothing provides r-nope")), ""), get=fake_get, home=HOME, log=lambda m: None)
+ok("micromamba cannot solve → error with its message", "nothing provides r-nope" in (raises(nosolve.conda_solve, {"channels": ["c"], "conda": ["r-nope"]}, "2.34") or ""))
+
+# ---------- spec kinds ----------
+spec("flt", "python: 3.10\n")
+ok("python unquoted (YAML reads 3.10 as 3.1) → refused, asks for quotes", "in quotes" in (raises(lk.lock, "flt") or ""))
+unspec("flt")
+
 # ---------- source packages are built only with --build-sdist ----------
 h0 = M.spec_hash("base")
-try:
-    lk0.lock("base")
-    ok("without --build-sdist: a req with only a source package is an error naming it and the flag", False)
-except L.LockError as e:
-    ok("without --build-sdist: a req with only a source package is an error naming it and the flag",
-       "purepkg==1.0" in str(e) and "--build-sdist" in str(e), e)
+e = raises(lk0.lock, "base")
+ok("without --build-sdist: a req with only a source package is an error naming it and the flag",
+   e and "purepkg==1.0" in e and "--build-sdist" in e, e)
 ok("without --build-sdist: nothing of the source package is fetched or run (no metadata dry run, no wheel build)",
-   not any(c[0] in ("sdist", "wheel") for c in CALLS) and not os.path.isdir(os.path.join(d, "home", L.P.WHEELHOUSE, "built")))
+   not any(c[0] in ("sdist", "wheel") for c in CALLS) and not os.path.isdir(os.path.join(HOME, L.P.WHEELHOUSE, "built")))
 ok("without --build-sdist: the failure writes no lock", not os.path.exists(M.lock_path("base")))
 CALLS.clear()
 
-# ---------- lock base ----------
+# ---------- a Python env ----------
 p, base = lk.lock("base")
 cmds = [c[1] for c in CALLS if c[0] == "install"]
-ok("conda: CONDA_OVERRIDE_GLIBC = the cap, dry run, --override-channels",
-   any(c[0] == "conda" and c[2].get("CONDA_OVERRIDE_GLIBC") == "2.34" and "--override-channels" in c[1] for c in CALLS))
+ok("pip runs on the standalone Python unpacked under envlock/", cmds and all(c[0] == py for c in cmds))
 ok("pip: every call has --only-binary :all:, --python-version 3.11, --abi cp311 and the whole platform ladder",
    cmds and all(" --only-binary :all: " in " ".join(c) + " " and "--python-version 3.11" in " ".join(c)
                 and "--abi cp311" in " ".join(c) and all(f"--platform {x}" in " ".join(c) for x in pl) for c in cmds))
 ok("the torch step uses only the variant's index", any("https://dl/cu121" in c and "torch==2.5.1" in c for c in cmds))
+ok("no micromamba for a Python env", not any(c[0] == "micromamba" for c in CALLS))
 ok("lock file name <name>.<variant>.lock.json", os.path.basename(p) == "base.default.lock.json")
-ok("the lock keys", set(L.P.LOCK_TOP) <= set(base) and base["format"] == 1 and base["base"] is None)
-ok("conda in LINK order, all fields present", [c["name"] for c in base["conda"]] == ["python", "pip"]
-   and all(set(L.P.LOCK_CONDA) <= set(c) for c in base["conda"]))
-names = [e["name"] for e in base["pip"]]
-ok("pip: torch, its deps and the pip packages are there; pip packages already installed by conda are not repeated", names == ["torch", "numpy", "six", "purepkg"], names)
-ok("pip entries have all fields, sha256 is the file's", all(set(L.P.LOCK_PIP) <= set(e) for e in base["pip"])
-   and all(os.path.isfile(lk.path(e["sha256"])) and C.sha256(lk.path(e["sha256"])) == e["sha256"] for e in base["pip"]))
-pp = next(e for e in base["pip"] if e["name"] == "purepkg")
+ok("the lock keys, format 2", set(L.P.LOCK_TOP) <= set(base) and base["format"] == L.P.LOCK_FORMAT == 2 and base["base"] is None
+   and base["micromamba"] is None and base["conda"] == [])
+ok("the python entry: 3.11.18 from the newest release, with sha256 and size of the tarball",
+   base["python"] == dict(e311, size=len(FILES[e311["url"]])) and C.sha256(lk.path(base["python"]["sha256"])) == base["python"]["sha256"])
+names = [x["name"] for x in base["pip"]]
+ok("pip: torch, its deps and the pip packages are there", names == ["torch", "numpy", "six", "purepkg"], names)
+ok("pip entries have all fields, sha256 is the file's", all(set(L.P.LOCK_PIP) <= set(x) for x in base["pip"])
+   and all(os.path.isfile(lk.path(x["sha256"])) and C.sha256(lk.path(x["sha256"])) == x["sha256"] for x in base["pip"]))
+pp = next(x for x in base["pip"] if x["name"] == "purepkg")
 ok("pure Python with only a source package: wheel built locally, url null, built_from is the source package", pp["url"] is None
    and pp["built_from"] == "https://files/purepkg-1.0.tar.gz" and pp["fn"] == "purepkg-1.0-py3-none-any.whl"
    and open(lk.path(pp["sha256"]), "rb").read() == b"built purepkg")
 ok("SOURCE_DATE_EPOCH is set when building the wheel", ("wheel", L.SOURCE_EPOCH) in CALLS)
-ok("platform info goes into the lock", base["platform"]["glibc_floor"] == "2.34" and base["platform"]["pip_platforms"] == pl
-   and base["platform"]["python"] == "3.11" and base["platform"]["python_full"] == "3.11.9")
+ok("platform info goes into the lock", base["platform"] == dict(glibc_floor="2.34", pip_platforms=pl, python="3.11", python_full="3.11.18",
+                                                                implementation="cp", abi="cp311", conda_subdir=None), base["platform"])
+ok("tools: the pip that resolved, no micromamba", base["tools"] == dict(micromamba=None, pip="99.1"))
 ok("spec_sha256 = the spec's sha256", base["spec_sha256"] == sha(open(os.path.join(SPECS, "base.yml"), "rb").read()))
+ok("the lock is one the build accepts", raises(EV.load_lock, "base", "default") is None)
+_, ex = lk.lock("exact")
+ok("python X.Y.Z: that exact Python from an older release; pip resolves for it",
+   (ex["python"]["version"], ex["python"]["release"]) == ("3.11.4", OLD) and ex["platform"]["python_full"] == "3.11.4"
+   and [x["name"] for x in ex["pip"]] == ["six"] and raises(EV.load_lock, "exact", "default") is None)
+
+# ---------- a conda env ----------
+CALLS.clear()
+_, st = lk.lock("stats")
+mc = [c for c in CALLS if c[0] == "micromamba"]
+ok("conda: micromamba dry run for linux-64 with the spec's channels only, CONDA_OVERRIDE_GLIBC = the cap, its own root prefix",
+   len(mc) == 1 and mc[0][1][0] == mb and mc[0][1][1:4] == ["create", "--dry-run", "--json"]
+   and "--platform linux-64" in " ".join(mc[0][1]) and "-c conda-forge --override-channels r-base=4.4.3" in " ".join(mc[0][1])
+   and mc[0][2] == dict(CONDA_OVERRIDE_GLIBC="2.34", MAMBA_ROOT_PREFIX=os.path.join(HOME, "envlock", "mamba")), mc)
+ok("conda: no pip, no python entry", st["pip"] == [] and st["python"] is None and st["base"] is None
+   and not any(c[0] == "install" for c in CALLS))
+ok("conda: micromamba entry, packages in LINK order with all fields, files in the wheelhouse",
+   st["micromamba"] == me and [c["name"] for c in st["conda"]] == ["r-base", "font-ttf-dejavu"]
+   and all(set(L.P.LOCK_CONDA) <= set(c) and C.sha256(lk.path(c["sha256"])) == c["sha256"] for c in st["conda"]))
+ok("conda: platform and tools", st["platform"] == dict(glibc_floor="2.34", pip_platforms=None, python=None, python_full=None,
+                                                         implementation=None, abi=None, conda_subdir="linux-64")
+   and st["tools"] == dict(micromamba="2.10.0", pip=None), st["platform"])
+ok("conda: the lock is one the build accepts", raises(EV.load_lock, "stats", "default") is None)
 
 # ---------- hashes ----------
 yml = open(os.path.join(SPECS, "base.yml"), "rb").read()
@@ -275,26 +441,34 @@ again = open(p).read()
 strip = lambda t: re.sub(r'"created": "[^"]*"', "", t)  # noqa: E731
 ok("locking the same input again: the file is the same except created, the hash does not change", strip(first) == strip(again) and M.spec_hash("base") == sha(yml + canon))
 ok("the second run builds no wheel (it uses the record in wheelhouse/built)", not any(c[0] == "wheel" for c in CALLS))
+ok("the helper Python is unpacked once", sum("unpacking Python 3.11.18" in m for m in LOG) <= 1)
 CALLS.clear()
 lk0.lock("base")
 ok("without --build-sdist a wheel built earlier is still used: same lock, nothing of the source package fetched or run",
    strip(open(p).read()) == strip(first) and not any(c[0] in ("sdist", "wheel") for c in CALLS))
-ok(".lock.json is not taken as a spec", L.spec_names() == ["bad", "base", "ext", "layer"] and glob.glob(os.path.join(SPECS, "*.lock.json")))
+ok(".lock.json is not taken as a spec", L.spec_names() == ["bad", "base", "exact", "ext", "layer", "stats"] and glob.glob(os.path.join(SPECS, "*.lock.json")))
 lk.lock("base", "cu128")
-ok("variant cu128: torch switched to the cu128 one", next(e for e in json.load(open(M.lock_path("base", "cu128")))["pip"]
-                                         if e["name"] == "torch")["version"] == "2.7.1+cu128")
+ok("variant cu128: torch switched to the cu128 one", next(x for x in json.load(open(M.lock_path("base", "cu128")))["pip"]
+                                         if x["name"] == "torch")["version"] == "2.7.1+cu128")
 
 # ---------- venv (base) ----------
+CALLS.clear()
 p2, lay = lk.lock("layer")
-ok("venv: records only what the base lacks (same six version is not recorded)", [e["name"] for e in lay["pip"]] == ["newpkg"], lay["pip"])
+ok("venv: records only what the base lacks (same six version is not recorded)", [x["name"] for x in lay["pip"]] == ["newpkg"], lay["pip"])
 ok("venv: base records name, variant and the base lock's hash", lay["base"] == dict(name="base", variant="default",
                                                                   lock_sha256=L.lock_digest(M.lock_path("base"))))
-ok("venv: no conda, Python version follows the base", lay["conda"] == [] and lay["platform"]["python_full"] == "3.11.9")
-try:
-    lk.lock("layer", "nope")
-    ok("no lock for that variant of base → error", False)
-except L.LockError as e:
-    ok("no lock for that variant of base → error", "lock base first" in str(e))
+ok("venv: no python, micromamba or conda of its own; pip resolves on the base's Python",
+   lay["python"] is None and lay["micromamba"] is None and lay["conda"] == [] and lay["platform"]["python_full"] == "3.11.18"
+   and all(c[1][0] == py for c in CALLS if c[0] == "install"))
+ok("venv: the lock is one the build accepts", raises(EV.load_lock, "layer", "default") is None)
+ok("no lock for that variant of base → error", "lock base first" in (raises(lk.lock, "layer", "nope") or ""))
+spec("deep", "base: layer\npip:\n  - numpy==2.0.0\n")
+_, dp = lk.lock("deep")
+ok("venv on a venv: the Python comes from the end of the base chain", dp["base"]["name"] == "layer" and dp["platform"]["python_full"] == "3.11.18")
+unspec("deep")
+spec("rvenv", "base: stats\npip:\n  - six==1.16.0\n")
+ok("venv on a conda env: no Python at the end of the base chain → error", "ends in no Python env" in (raises(lk.lock, "rvenv") or ""))
+unspec("rvenv")
 _, ext = lk.lock("ext")
 _, ext8 = lk.lock("ext", "cu128")
 ok("placeholders filled from the base's torch ({torch_mm}, {abi} read from the wheel, {cp})",
@@ -304,17 +478,27 @@ ok("a wheel given by URL: sha256 computed after download when the report has non
    and ext["pip"][0]["no_deps"] is True)
 
 # ---------- source packages that need compiling ----------
-try:
-    lk.lock("bad")
-    ok("source package only and needs compiling → error naming the package", False)
-except L.LockError as e:
-    ok("source package only and needs compiling → error naming the package", "cext 2.0" in str(e) and "needs compiling" in str(e), e)
+e = raises(lk.lock, "bad")
+ok("source package only and needs compiling → error naming the package", e and "cext 2.0" in e and "needs compiling" in e, e)
 ok("a failure writes no lock", not os.path.exists(M.lock_path("bad")))
+
+# ---------- taskq env lock (main) ----------
+_Locker = L.Locker
+L.Locker = lambda build_sdist=False: _Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None, build_sdist=build_sdist)
+out, err = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    rc = L.main(["lock", "base"]), L.main(["lock", "stats"]), L.main(["lock", "layer"]), L.main(["lock", "bad"])
+L.Locker = _Locker
+rows = [ln.split("\t") for ln in out.getvalue().splitlines() if "\t" in ln]
+ok("taskq env lock: one line per lock: file, what it is (Python version / conda package count / its base), pip count, MB",
+   [r[1:4] for r in rows] == [["python 3.11.18", "pip 4", "0 MB"], ["conda 2", "pip 0", "0 MB"], ["on base", "pip 1", "0 MB"]]
+   and rows[0][0].endswith("base.default.lock.json"), out.getvalue())
+ok("taskq env lock: exit 0, and 1 with FAILED on stderr when a lock fails", rc == (0, 0, 0, 1) and "FAILED\tbad.default\t" in err.getvalue())
 
 # ---------- which variant a machine uses, --all ----------
 SAVE = {k: dict(v) for k, v in M.MACHINES.items()}
 M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="resident", root="/r",
-                        envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec"}, workers=[dict(gpu="0")])
+                        envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec", "stats": "spec"}, workers=[dict(gpu="0")])
 ok("a venv follows the base env's variant when that variant has a lock, else default",
    M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "default" and M.spec_variant("tl", "base") == "cu128")
 ok("readiness hashes by the variant used here", M.ready_envs("tl", {"base": M.spec_hash("base", "cu128")}) >= {"base"}
@@ -322,7 +506,7 @@ ok("readiness hashes by the variant used here", M.ready_envs("tl", {"base": M.sp
 t = L.targets()
 ok("--all: base envs first; base uses default and the variants written on machines; a venv with placeholders locks both variants; the rest default",
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))
-   and ("bad", "default") in t
+   and ("bad", "default") in t and ("stats", "default") in t and ("exact", "default") in t
    and ("layer", "cu128") not in t, t)
 ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
    L.next_step([("base", "cu128"), ("layer", "default")]) == "next: build it where it is used: taskq site env tl base layer"
@@ -350,6 +534,11 @@ class R:
 r = R()
 CK.check_locks(r, M, L.spec_names())
 ok("check: no problems when the locks match", r.problems == [], r.problems)
+json.dump(dict(format=1, name="bad", variant="default"), open(M.lock_path("bad"), "w"))
+r = R()
+CK.check_locks(r, M, L.spec_names())
+ok("check: a lock of the old format → lock it again", len(r.problems) == 1 and "bad.default.lock.json has format 1, not 2; lock it again" in r.problems[0], r.problems)
+os.remove(M.lock_path("bad"))
 open(os.path.join(SPECS, "layer.yml"), "a").write("# changed\n")
 r = R()
 CK.check_locks(r, M, L.spec_names())
@@ -358,18 +547,8 @@ M.MACHINES.clear()
 M.MACHINES.update(SAVE)
 
 # ---------- an env's hash follows what it is built on; a stale lock is not built ----------
-EV = L.EV
 lyml, eyml = (open(os.path.join(SPECS, f"{n}.yml"), "rb").read() for n in ("layer", "ext"))
-
-
-def load_err(env, v="default"):
-    try:
-        EV.load_lock(env, v)
-        return None
-    except EV.EnvError as e:
-        return str(e)
-
-
+load_err = lambda env, v="default": raises(EV.load_lock, env, v)  # noqa: E731
 ok("the spec changed after locking: the lock is stale and building from it is refused (it would build the old env under the new hash)",
    "older layer.yml" in (M.lock_stale("layer") or "") and "taskq env lock layer" in (load_err("layer") or ""))
 ok("a venv with a current lock: its hash is the spec plus its lock, as before (envs built from current locks keep their hash)",
@@ -398,20 +577,29 @@ ok("check: stale locks of venvs whose base was locked again are reported too",
    len(r.problems) == 2 and "ext.cu128.lock.json was locked on another lock" in r.problems[0] and "layer.default.lock.json" in r.problems[1],
    r.problems)
 
-# ---------- real lock (--real): python 3.11 + six ----------
+# ---------- real lock (--real): Python 3.12 + six, and a conda env with zlib ----------
 if "--real" in sys.argv:
     rd = fixture.tmpdir(prefix="envlock-real.")
     M.SPECS = os.path.join(rd, "specs")
     os.makedirs(M.SPECS)
-    open(os.path.join(M.SPECS, "tiny.yml"), "w").write("python: \"3.11\"\nchannels: [conda-forge]\npip:\n  - six==1.16.0\n")
-    open(os.path.join(M.SPECS, "tiny.check.py"), "w").write("import six\n")
+    for n, y in (("tiny", "python: \"3.12\"\npip:\n  - six==1.16.0\n"), ("ctiny", "channels: [conda-forge]\nconda:\n  - zlib\n")):
+        open(os.path.join(M.SPECS, f"{n}.yml"), "w").write(y)
+        open(os.path.join(M.SPECS, f"{n}.check.py"), "w").write("print('ok')\n")
     rl = L.Locker(home=os.path.join(rd, "home"))
     p, lock = rl.lock("tiny")
-    six = [e for e in lock["pip"] if e["name"] == "six"]
-    ok("real lock: conda has python, pip has six 1.16.0, the files are in the wheelhouse with matching sha256",
-       any(c["name"] == "python" and c["version"].startswith("3.11") for c in lock["conda"])
+    six = [x for x in lock["pip"] if x["name"] == "six"]
+    pv = subprocess.run([rl.python(lock["python"]), "-c", "import sys; print(sys.version.split()[0])"], capture_output=True, text=True)
+    ok("real lock: a standalone Python 3.12 that runs, pip has six 1.16.0, the files are in the wheelhouse with matching sha256, the build accepts it",
+       lock["python"]["version"].startswith("3.12.") and lock["python"]["url"].startswith(L.PBS + "/releases/download/")
+       and pv.stdout.strip() == lock["python"]["version"]
        and six and six[0]["version"] == "1.16.0" and six[0]["url"].startswith("https://")
-       and all(C.sha256(rl.path(e["sha256"])) == e["sha256"] for e in lock["conda"] + lock["pip"]), lock["pip"])
+       and all(C.sha256(rl.path(x["sha256"])) == x["sha256"] for x in EV.lock_items(lock)) and raises(EV.load_lock, "tiny", "default") is None,
+       (lock["python"], lock["pip"], pv.stdout, pv.stderr))
+    p, lock = rl.lock("ctiny")
+    ok("real lock: a conda env solved by micromamba has zlib, micromamba is a .tar.bz2, every file matches its sha256, the build accepts it",
+       lock["micromamba"]["fn"].endswith(".tar.bz2") and any(c["name"] == "zlib" for c in lock["conda"]) and lock["pip"] == []
+       and all(C.sha256(rl.path(x["sha256"])) == x["sha256"] for x in EV.lock_items(lock)) and raises(EV.load_lock, "ctiny", "default") is None,
+       lock["conda"])
     shutil.rmtree(rd, ignore_errors=True)
 
 shutil.rmtree(d, ignore_errors=True)

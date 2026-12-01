@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Env locks: resolve <specs>/<name>.yml into <name>.<variant>.lock.json, recording the exact version, URL and sha256 of
-every conda and pip package and fetching the files into the state dir's wheelhouse/<first 2 sha256 chars>/<sha256>.
-Nothing is installed into a real env.
+every file the env is built from and fetching them into the state dir's wheelhouse/<first 2 sha256 chars>/<sha256>: a
+Python env's standalone Python (python-build-standalone) and wheels (pip's resolver, run by that same Python), a conda
+env's micromamba and conda packages (micromamba's solver). Needs only Python and network access; nothing is installed
+into a real env.
 
     taskq env lock <name> [--variant V]   lock one variant of one spec (default: default)
     taskq env lock --all                  every spec x the variants the machine table uses (plus default)
@@ -17,7 +19,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -34,9 +38,12 @@ import common as C  # noqa: E402
 import envs as EV  # noqa: E402
 M = EV.M
 
-GLIBC_FLOOR = "2.34"  # cap for conda solves (CONDA_OVERRIDE_GLIBC) and pip platforms (manylinux_2_X, X <= this); .taskq.toml's glibc_floor overrides it
+GLIBC_FLOOR = "2.34"  # cap for micromamba solves (CONDA_OVERRIDE_GLIBC) and pip platforms (manylinux_2_X, X <= this); .taskq.toml's glibc_floor overrides it
 CONDA_SUBDIR = "linux-64"
-HELPER_CHANNEL = "conda-forge"  # where the helper Python (running pip's resolver) comes from
+PBS = "https://github.com/astral-sh/python-build-standalone"  # standalone Python builds: releases/download/<tag>/SHA256SUMS lists each release's files
+PBS_TAGS = "https://api.github.com/repos/astral-sh/python-build-standalone/tags?per_page=100"  # newest first
+PBS_FILE = r"cpython-(\d+\.\d+\.\d+)\+{tag}-x86_64-unknown-linux-gnu-install_only(_stripped)?\.tar\.gz"
+MICROMAMBA = "https://micro.mamba.pm/api/micromamba/linux-64/latest"  # redirects to the newest conda-forge micromamba package
 PYPI = "https://pypi.org/simple"
 SOURCE_EPOCH = "315532800"  # SOURCE_DATE_EPOCH when building wheels locally (1980-01-01), so files carry no build time
 MAX_BUILDS = 40
@@ -105,25 +112,45 @@ def tail(txt, n=12):
 
 
 def http_get(url, dest):
+    """Download url into dest → the URL it ended at (after redirects)."""
     req = urllib.request.Request(url, headers={"User-Agent": "taskq-envlock"})
     with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
         shutil.copyfileobj(r, f, 1 << 20)
+        return r.geturl()
+
+
+def vtuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def unpack(src, dest, strip=0, members=None):
+    """Unpack a tar archive (any compression) into dest, dropping the first strip path parts; members: only these
+    (paths after stripping)."""
+    os.makedirs(dest, exist_ok=True)
+    with tarfile.open(src) as t:
+        todo = []
+        for m in t.getmembers():
+            parts = m.name.split("/")[strip:]
+            if not parts or (members is not None and "/".join(parts) not in members):
+                continue
+            m.name = "/".join(parts)
+            todo.append(m)
+        t.extractall(dest, members=todo, filter="data")
 
 
 class Locker:
-    """run(cmd, env=None) → (exit code, stdout, stderr); get(url, dest file) downloads. Tests replace both. build_sdist: a req
-    with only a source package may be built here (that runs the package's setup code); off, it is an error unless a wheel
-    built earlier (wheelhouse/built) satisfies it."""
+    """run(cmd, env=None) → (exit code, stdout, stderr); get(url, dest file) downloads and returns the URL it ended at.
+    Tests replace both. build_sdist: a req with only a source package may be built here (that runs the package's setup
+    code); off, it is an error unless a wheel built earlier (wheelhouse/built) satisfies it."""
 
-    def __init__(self, conda=None, run=None, get=None, home=None, log=None, build_sdist=False):
+    def __init__(self, run=None, get=None, home=None, log=None, build_sdist=False):
         self.build_sdist = build_sdist
         self.run = run or run_cmd
         self.get = get or http_get
         self.home = home or cfg.state()
         self.wh = os.path.join(self.home, P.WHEELHOUSE)
-        self.conda = conda or find_conda()
         self.log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
-        self._ver = {}
+        self._ver, self._text, self._mm = {}, {}, None
 
     # ---------- wheelhouse ----------
     def path(self, sha):
@@ -185,6 +212,24 @@ class Locker:
             if not e.get("url") and not os.path.isfile(self.path(e["sha256"])):
                 raise LockError(f"{e['fn']} ({e['sha256']}) is not in the wheelhouse")
 
+    def text(self, url):
+        """The text at url (kept for this run); not there (HTTP 404) → None."""
+        if url not in self._text:
+            fd, tmp = tempfile.mkstemp()
+            os.close(fd)
+            try:
+                self.get(url, tmp)
+                self._text[url] = open(tmp, encoding="utf-8").read()
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise LockError(f"could not download {url}: {e}") from None
+                self._text[url] = None
+            except OSError as e:
+                raise LockError(f"could not download {url}: {e}") from None
+            finally:
+                os.remove(tmp)
+        return self._text[url]
+
     # ---------- tools ----------
     def version(self, cmd):
         k = tuple(cmd)
@@ -194,48 +239,88 @@ class Locker:
             self._ver[k] = m.group(1) if m else None
         return self._ver[k]
 
-    def python(self, full):
-        """The Python used to run pip's resolver (same version as the env): state dir's envlock/python-<version>, built
-        with conda when missing."""
-        d = os.path.join(self.home, "envlock", f"python-{full}")
-        py = os.path.join(d, "bin", "python")
+    def find_python(self, want):
+        """Python version X.Y or X.Y.Z → the lock's python entry: the newest python-build-standalone release that has it (X.Y:
+        its highest X.Y.Z there), the stripped install_only file when there is one."""
+        try:
+            tags = sorted((t["name"] for t in json.loads(self.text(PBS_TAGS) or "[]")), reverse=True)
+        except (ValueError, KeyError, TypeError) as e:
+            raise LockError(f"cannot read the release list {PBS_TAGS}: {e}") from None
+        for tag in tags:
+            sums = self.text(f"{PBS}/releases/download/{tag}/SHA256SUMS")
+            got = []
+            for ln in (sums or "").splitlines():
+                m = re.fullmatch(r"([0-9a-f]{64})\s+(" + PBS_FILE.format(tag=re.escape(tag)) + ")", ln.strip())
+                if m and (m.group(3) == want or m.group(3).startswith(want + ".")):
+                    got.append((vtuple(m.group(3)), bool(m.group(4)), m.group(2), m.group(1)))
+            if got:
+                v, _, fn, sha = max(got)
+                return dict(version=".".join(map(str, v)), release=tag, url=f"{PBS}/releases/download/{tag}/{urllib.parse.quote(fn)}",
+                            fn=fn, size=None, sha256=sha)
+        raise LockError(f"no python-build-standalone release among the newest {len(tags)} has Python {want} for x86_64 Linux")
+
+    def python(self, e):
+        """The lock's python entry → that Python, unpacked once under the state dir's envlock/ (it runs pip's resolver)."""
+        e["sha256"], e["size"] = self.fetch(e["url"], e["sha256"])
+        d = os.path.join(self.home, "envlock", f"python-{e['version']}-{e['sha256'][:12]}")
+        py = os.path.join(d, "bin", "python3")
         if not os.path.isfile(py):
-            self.log(f"building helper Python {full} ({d})")
-            rc, out, err = self.run([self.conda, "create", "-y", "-q", "-p", d, "-c", HELPER_CHANNEL, "--override-channels",
-                                     f"python={full}", "pip"])
-            if rc or not os.path.isfile(py):
-                raise LockError(f"could not build helper Python {full}: {tail(out + err)}")
+            self.log(f"unpacking Python {e['version']} ({d})")
+            tmp = d + ".tmp"
+            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                unpack(self.path(e["sha256"]), tmp, strip=1)
+            except (tarfile.TarError, OSError) as x:
+                raise LockError(f"cannot unpack {e['fn']}: {x}") from None
+            os.replace(tmp, d)
         return py
 
-    # ---------- conda ----------
+    def micromamba(self):
+        """→ (the lock's micromamba entry: the newest conda-forge micromamba package, path of its binary unpacked under envlock/)."""
+        if self._mm is None:
+            tmpd = os.path.join(self.wh, "tmp")
+            os.makedirs(tmpd, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=tmpd)
+            os.close(fd)
+            try:
+                url = self.get(MICROMAMBA, tmp) or MICROMAMBA
+                fn = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path))
+                m = re.fullmatch(r"micromamba-(\d+(?:\.\d+)+)-\w+\.tar\.bz2", fn)
+                if not m:
+                    raise LockError(f"{MICROMAMBA} led to {url}, not a micromamba .tar.bz2 package")
+                h, n = self.store(tmp)
+            except OSError as e:
+                raise LockError(f"could not download {MICROMAMBA}: {e}") from None
+            finally:
+                os.remove(tmp)
+            md5 = hashlib.md5(open(self.path(h), "rb").read()).hexdigest()
+            d = os.path.join(self.home, "envlock", f"micromamba-{h[:12]}")
+            if not os.path.isfile(os.path.join(d, "bin", "micromamba")):
+                try:
+                    unpack(self.path(h), d, members={"bin/micromamba"})
+                except (tarfile.TarError, OSError) as x:
+                    raise LockError(f"cannot unpack {fn}: {x}") from None
+            self._mm = (dict(version=m.group(1), url=url, fn=fn, size=n, md5=md5, sha256=h), os.path.join(d, "bin", "micromamba"))
+        return self._mm
+
+    # ---------- conda packages ----------
     def conda_solve(self, sp, floor):
-        chans = list(sp.get("channels") or [])
-        pk = ([f"python={sp['python']}"] if sp.get("python") else []) + [str(x) for x in sp.get("conda") or []]
-        cmd = [self.conda, "create", "--dry-run", "--json", "-p", os.path.join(self.home, "envlock", "none")]
-        for c in chans:
+        mm = self.micromamba()[1]
+        cmd = [mm, "create", "--dry-run", "--json", "-p", os.path.join(self.home, "envlock", "none"), "--platform", CONDA_SUBDIR]
+        for c in sp.get("channels") or []:
             cmd += ["-c", c]
-        if chans:
-            cmd += ["--override-channels"]
-        env = dict(CONDA_OVERRIDE_GLIBC=floor, CONDA_SUBDIR=CONDA_SUBDIR,
-                   CONDA_PKGS_DIRS=os.path.join(self.home, "envlock", "conda-pkgs"))  # repodata only; a dry run downloads nothing, every package is in FETCH
-        rc, out, err = self.run(cmd + pk, env)
+        cmd += ["--override-channels"] + [str(x) for x in sp.get("conda") or []]
+        env = dict(CONDA_OVERRIDE_GLIBC=floor, MAMBA_ROOT_PREFIX=os.path.join(self.home, "envlock", "mamba"))  # repodata only; a dry run downloads nothing
+        rc, out, err = self.run(cmd, env)
         try:
             d = json.loads(out)
         except ValueError:
-            raise LockError(f"conda could not solve: {tail(out + err)}") from None
+            raise LockError(f"micromamba could not solve: {tail(out + err)}") from None
         if rc or not d.get("success"):
-            raise LockError(f"conda could not solve: {d.get('message') or d.get('error') or tail(err)}")
-        acts = d.get("actions") or {}
-        fetch = {(x["name"], x["version"], x["build"]): x for x in acts.get("FETCH") or []}
-        out_ = []
-        for x in acts.get("LINK") or []:
-            f = fetch.get((x["name"], x["version"], x.get("build_string") or x.get("build")))
-            if f is None:
-                raise LockError(f"{x.get('dist_name') or x['name']} is not in conda's FETCH")
-            out_.append(dict(name=x["name"], version=x["version"], build=f["build"], channel=x.get("channel"),
-                             subdir=f.get("subdir"), url=f["url"], fn=f["fn"], size=f.get("size"), md5=f.get("md5"),
-                             sha256=f.get("sha256"), noarch=f.get("noarch")))
-        return out_
+            raise LockError(f"micromamba could not solve: {d.get('message') or d.get('error') or tail(err)}")
+        return [dict(name=x["name"], version=x["version"], build=x.get("build_string") or x.get("build"), channel=x.get("channel"),
+                     subdir=x.get("subdir"), url=x["url"], fn=x["fn"], size=x.get("size"), md5=x.get("md5"), sha256=x.get("sha256"))
+                for x in (d.get("actions") or {}).get("LINK") or []]
 
     # ---------- pip ----------
     def pip_base(self, py, rv):
@@ -374,11 +459,11 @@ class Locker:
                         return "TRUE" if m.group(1) == "1" else "FALSE"
         raise LockError(f"_GLIBCXX_USE_CXX11_ABI not found in {e['fn']}")
 
-    def pip_solve(self, steps, full, installed, have, floor):
-        """steps: [(step name, packages, index, no_deps)] in build order; installed: {canonical name: (name, version)}
-        already present (conda's Python packages, the base's lock). Each step resolves on a venv with only fake dist-info
+    def pip_solve(self, steps, pye, installed, have, floor):
+        """steps: [(step name, packages, index, no_deps)] in build order; pye: the env's python entry; installed: {canonical
+        name: (name, version)} already present (the base's lock). Each step resolves on a venv with only fake dist-info
         dirs, so pip reports only what that step installs."""
-        py = self.python(full)
+        py, full = self.python(pye), pye["version"]
         tmp = tempfile.mkdtemp(prefix="envlock.")
         try:
             rv = os.path.join(tmp, "rv")
@@ -410,6 +495,22 @@ class Locker:
             shutil.rmtree(tmp, ignore_errors=True)
 
     # ---------- one lock ----------
+    def base_python(self, b, variant):
+        """The python entry at the root of b's base chain (a venv runs on its base's Python)."""
+        seen = []
+        while b not in seen:
+            seen.append(b)
+            try:
+                bl = json.load(open(M.lock_path(b, variant), encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise LockError(f"cannot read the lock of {b} ({variant}): {e}") from None
+            if bl.get("python"):
+                return dict(bl["python"])
+            b = (bl.get("base") or {}).get("name")
+            if not b:
+                break
+        raise LockError(f"the base chain {' → '.join(seen)} ends in no Python env")
+
     def lock(self, env, variant="default"):
         sp = EV.load(env)
         spec = os.path.join(M.SPECS, f"{env}.yml")
@@ -419,8 +520,8 @@ class Locker:
         if not sp.get("base") and variant not in (tv or {"default": 1}):
             raise LockError(f"{env}.yml has no variant {variant} (have: {', '.join(tv) or 'default'})")
         out = dict(format=P.LOCK_FORMAT, name=env, variant=variant, spec_sha256=hashlib.sha256(yml).hexdigest(), base=None,
-                   conda=[], pip=[], channels=list(sp.get("channels") or []))
-        installed, have = {}, []
+                   python=None, micromamba=None, conda=[], pip=[])
+        installed, have, pye = {}, [], None
         self.log(f"locking {env} ({variant})")
         if sp.get("base"):
             b = sp["base"]
@@ -431,17 +532,13 @@ class Locker:
             if bl.get("spec_sha256") != hashlib.sha256(open(os.path.join(M.SPECS, f"{b}.yml"), "rb").read()).hexdigest():
                 raise LockError(f"{os.path.basename(bp)} is from an old spec, lock {b} again first")
             out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bp))
-            full = (bl.get("platform") or {}).get("python_full")
-            conda_py = [c for c in bl.get("conda") or [] if c.get("noarch") == "python"]
+            pye = self.base_python(b, variant)
             have = list(bl.get("pip") or [])
-            out["channels"] = bl.get("channels") or []
+        elif sp.get("python"):
+            pye = out["python"] = self.find_python(sp["python"])
         else:
+            out["micromamba"] = self.micromamba()[0]
             out["conda"] = self.conda_solve(sp, floor)
-            py = next((c for c in out["conda"] if c["name"] == "python"), None)
-            full = py["version"] if py else None
-            conda_py = [c for c in out["conda"] if c.get("noarch") == "python"]
-        for c in conda_py:
-            installed[canon(c["name"])] = (c["name"], c["version"])
         for e in have:
             installed[canon(e["name"])] = (e["name"], e["version"])
         steps = []
@@ -453,15 +550,16 @@ class Locker:
         if sp.get("pip_no_deps"):
             steps.append(("pip_no_deps", [str(x) for x in sp["pip_no_deps"]], PYPI, True))
         if steps:
-            if not full:
-                raise LockError(f"{env}: the env has no python, cannot install pip packages")
-            out["pip"] = self.pip_solve(steps, full, installed, have, floor)
-        out["platform"] = dict(glibc_floor=floor, pip_platforms=pip_platforms(floor), python=mm(full), python_full=full,
-                               implementation="cp" if full else None, abi=cp(full) if full else None, conda_subdir=CONDA_SUBDIR)
-        self.log(f"  fetching {len(out['conda']) + len(out['pip'])} files to {self.wh}")
-        self.fetch_all(out["conda"] + out["pip"])
-        out["tools"] = dict(conda=self.version([self.conda, "--version"]),
-                            pip=self.version([self.python(full), "-m", "pip", "--version"]) if steps else None)
+            out["pip"] = self.pip_solve(steps, pye, installed, have, floor)
+        full = pye["version"] if pye else None
+        out["platform"] = dict(glibc_floor=floor, pip_platforms=pip_platforms(floor) if full else None, python=mm(full) if full else None,
+                               python_full=full, implementation="cp" if full else None, abi=cp(full) if full else None,
+                               conda_subdir=CONDA_SUBDIR if out["micromamba"] else None)
+        items = EV.lock_items(out)
+        self.log(f"  fetching {len(items)} files to {self.wh}")
+        self.fetch_all(items)
+        out["tools"] = dict(micromamba=out["micromamba"]["version"] if out["micromamba"] else None,
+                            pip=self.version([self.python(pye), "-m", "pip", "--version"]) if steps else None)
         out["created"] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
         p = M.lock_path(env, variant)
         C.atomic_write(p, lock_text(out))
@@ -482,19 +580,6 @@ def unfake_dist(spd, name):
     for d in glob.glob(os.path.join(spd, "*.dist-info")):
         if canon(os.path.basename(d)[:-len(".dist-info")].rsplit("-", 1)[0]) == canon(name):
             shutil.rmtree(d)
-
-
-def find_conda():
-    v = os.environ.get("CONDA_EXE") or shutil.which("conda")
-    if v:
-        return v
-    try:
-        c = M.machine(M.hub()).get("conda")
-    except (KeyError, StopIteration):
-        c = None
-    if c:
-        return os.path.join(os.path.expanduser(c[0]), "bin", "conda")
-    raise LockError("cannot find conda (set CONDA_EXE, or pass --conda)")
 
 
 def spec_names():
@@ -558,14 +643,13 @@ def main(argv):
     p.add_argument("name", nargs="?", metavar="name")
     p.add_argument("--variant", default="default", help="variant (default: default); a venv's variant is its base env's")
     p.add_argument("--all", action="store_true", help="every spec x the variants the machine table uses (plus default)")
-    p.add_argument("--conda", help="which conda to use (default CONDA_EXE, PATH, or the hub entry's conda)")
     p.add_argument("--build-sdist", action="store_true",
                    help="a package with only a source package: build its pure-Python wheel here (runs the package's setup code)")
     a = ap.parse_args(argv)
     if bool(a.name) == a.all:
         ap.error("give a name, or --all")
     try:
-        lk = Locker(conda=a.conda, build_sdist=a.build_sdist)
+        lk = Locker(build_sdist=a.build_sdist)
         todo = targets() if a.all else [(a.name, a.variant)]
     except (LockError, EV.EnvError) as e:
         print(f"taskq env lock: {e}", file=sys.stderr)
@@ -579,8 +663,9 @@ def main(argv):
             bad += 1
             continue
         done.append((n, v))
-        mb = sum(e.get("size") or 0 for e in d["conda"] + d["pip"]) / 1e6
-        print(f"{os.path.relpath(p, cfg.REPO)}\tconda {len(d['conda'])}\tpip {len(d['pip'])}\t{mb:.0f} MB")
+        mb = sum(e.get("size") or 0 for e in EV.lock_items(d)) / 1e6
+        kind = f"python {d['python']['version']}" if d["python"] else f"conda {len(d['conda'])}" if d["micromamba"] else f"on {d['base']['name']}"
+        print(f"{os.path.relpath(p, cfg.REPO)}\t{kind}\tpip {len(d['pip'])}\t{mb:.0f} MB")
     if done:
         print(next_step(done))
     return 1 if bad else 0

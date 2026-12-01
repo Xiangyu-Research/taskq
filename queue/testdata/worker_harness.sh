@@ -47,7 +47,7 @@ if [[ ${FAKE_IGNORE:-} == "$1" ]]; then  # ignore stop signals
 else
     trap 'echo "term $1" >> "$FAKE_LOG"; exit 143' TERM
 fi
-echo "start $(date +%s.%N) $1 ${DEMO_ACTIVE_VENV:-none} ${CONDA_DEFAULT_ENV:-none} cpus=${TASK_CPUS:-}" >> "$FAKE_LOG"
+echo "start $(date +%s.%N) $1 ${DEMO_ACTIVE_VENV:-none} cpus=${TASK_CPUS:-}" >> "$FAKE_LOG"
 [[ ${FAKE_IGNORE:-} == "$1" ]] && while :; do sleep 1; done
 if [[ ${FAKE_ESCAPE:-} == "$1" ]]; then  # leave a process that will not stop: same session, another process group, ignores SIGTERM, exits after FAKE_ESCAPE_SECS
     python3 -c 'import os, signal, sys, time
