@@ -741,8 +741,8 @@ The pad and the worker talk through files in this account's private dir on the n
 account, never through a link.
 Switched off while the executor root's `R/state/overrides.json` has a `gpu_pad` entry in force (`taskq pad off <machine>`, see "Day-to-day switches"):
 `gpu_pad_start.sh` starts no pad (`gpu_pad.py off`) and does not restart one that exits, and a running pad releases its memory and exits.
-The thresholds come only from the machine table's `gpu_pad`; gpu_pad.py's other settings (chunk size, intervals, retries) are
-`TASKQ_GPU_PAD_*` env vars.
+The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` passes them as `TASKQ_GPU_PAD_FLOOR_MIB` / `TARGET_MIB` /
+`HIGH_MIB`); gpu_pad.py's other settings (chunk size, intervals) are its command-line options, with the defaults in its `Config`.
 
 ### Envs
 

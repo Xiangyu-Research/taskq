@@ -19,14 +19,20 @@ cleanup() {
 }
 mkdir -p "$T/pad"
 cp "$HERE/gpu_pad.py" "$HERE/proto.py" "$HERE/common.py" "$T/pad/"
+cat > "$T/pad/pad.py" << 'EOF'
+import sys
+import gpu_pad
+sys.exit(gpu_pad.main(["--min-free-mib", "2000", "--min-total-mib", "2000", "--min-train-mib", "1000", "--settle", "4",
+                       "--start-hold", "6", "--interval", "1", "--chunk-mib", "256", *sys.argv[1:]]))
+EOF
 cat > "$T/pad/fake_train.py" << 'EOF'
 import sys, time, torch
 x = torch.zeros(int(sys.argv[1]) * 1024 * 1024, dtype=torch.uint8, device=0)
 time.sleep(600)
 EOF
-export TASKQ_GPU_PAD_SCRIPT=$T/pad/gpu_pad.py
+export TASKQ_GPU_PAD_SCRIPT=$T/pad/pad.py
 our_pids() { pgrep -f "$T/pad/" 2> /dev/null; }
-stop_pads() { local p; for p in $(pgrep -f "$T/pad/gpu_pad.py" 2> /dev/null); do kill "$p" 2> /dev/null; done; }
+stop_pads() { local p; for p in $(pgrep -f "$T/pad/pad.py" 2> /dev/null); do kill "$p" 2> /dev/null; done; }
 stop_train() { [[ -n ${TRAINPID:-} ]] && kill "$TRAINPID" 2> /dev/null; TRAINPID=; sleep 2; }
 start_train() { python3 "$T/pad/fake_train.py" 2000 & TRAINPID=$!; sleep 6; }
 trap cleanup EXIT
@@ -51,7 +57,7 @@ if [[ -f ${CONDA_BASE:-}/etc/profile.d/conda.sh ]]; then
 fi
 python3 -c "import torch" 2> /dev/null || { echo "python3 has no torch (machine table conda: ${CONDA_BASE:-none} ${CONDA_ENV:-}); skipping"; exit 0; }
 used() { nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' '; }
-pad_gone() { ! pgrep -f "$T/pad/gpu_pad.py" > /dev/null; }
+pad_gone() { ! pgrep -f "$T/pad/pad.py" > /dev/null; }
 filled() { test "$(used)" -ge 7000; }
 parent_done() { pad_gone && ! kill -0 "$(cat "$T/parent_sup")" 2> /dev/null; }
 wait_for() { local n=$1; shift; while (( n-- > 0 )); do "$@" && return 0; sleep 1; done; "$@"; }
@@ -78,19 +84,14 @@ aborted() {
 export TASKQ_DATA=$T/bt
 export CUDA_VISIBLE_DEVICES=0
 export SLURM_JOB_ID=999001
-export TASKQ_GPU_PAD_SWITCH=$T/switch
+export TASKQ_ROOT=$T/root
+SWITCH=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gpu_pad; print(gpu_pad.default_switch())' "$HERE")
+mkdir -p "$(dirname "$SWITCH")"
 OFF='{"gpu_pad": {"value": "off", "until": null, "why": "integration test"}}'
 export TASKQ_GPU_PAD_BASE=$T/padsig
 mkdir -p "$T/conf"
 printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(5000, 8000, 9000))}\n' > "$T/conf/machines.py"
 export TASKQ_CONFIG=$T/conf
-export TASKQ_GPU_PAD_MIN_FREE_MIB=2000
-export TASKQ_GPU_PAD_MIN_TOTAL_MIB=2000
-export TASKQ_GPU_PAD_MIN_TRAIN_MIB=1000
-export TASKQ_GPU_PAD_SETTLE=4
-export TASKQ_GPU_PAD_START_HOLD=6
-export TASKQ_GPU_PAD_INTERVAL=1
-export TASKQ_GPU_PAD_CHUNK_MIB=256
 PADLOG=$TASKQ_DATA/logs/workers/gpu_pad_999001.log
 
 source "$HERE/gpu_pad_start.sh"
@@ -128,7 +129,7 @@ U=$(used)
 check "training ended: does not release, memory stays at or above floor (now ${U}MiB)" test "$U" -ge 5000 -a "$U" -le 8300
 
 start_train; sleep 4
-echo "$OFF" > "$T/switch"
+echo "$OFF" > "$SWITCH"
 sleep 3
 stop_train
 U=$(used)
@@ -138,20 +139,13 @@ wait_for 15 pad_gone
 check "pad exits once switched off" pad_gone
 kill "$SUP" 2> /dev/null; SUP=
 
-rm -f "$T/switch"
 unset TASKQ_GPU_PAD_STARTED
-export SLURM_JOB_ID=999002 TASKQ_GPU_PAD=0
-source "$HERE/gpu_pad_start.sh"
-sleep 2
-check "TASKQ_GPU_PAD=0 does not start" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999002.log"
-unset TASKQ_GPU_PAD TASKQ_GPU_PAD_STARTED
-
-echo "$OFF" > "$T/switch"
+echo "$OFF" > "$SWITCH"
 export SLURM_JOB_ID=999003
 source "$HERE/gpu_pad_start.sh"
 sleep 2
 check "switched off before startup: does not start" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999003.log"
-rm -f "$T/switch"
+rm -f "$SWITCH"
 unset TASKQ_GPU_PAD_STARTED
 
 export SLURM_JOB_ID=999005 TASKQ_GPU_PAD_BASE=$T/padsig5

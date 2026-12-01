@@ -366,20 +366,24 @@ os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "43000"
 f_new = G.parse_args([]).floor_mib
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "42000"
 ok("TASKQ_GPU_PAD_FLOOR_MIB changes the threshold", f_new == 43000)
-try:
-    with contextlib.redirect_stderr(io.StringIO()):
-        G.parse_args(["--target-mib", "70000", "--high-mib", "60000"])
-    bad = False
-except SystemExit:
-    bad = True
-ok("target > high is rejected", bad)
-try:
-    with contextlib.redirect_stderr(io.StringIO()):
-        G.parse_args(["--floor-mib", "56000"])
-    bad = False
-except SystemExit:
-    bad = True
-ok("floor > target is rejected", bad)
+
+
+def rejected(**env):
+    keep = {k: os.environ[k] for k in env}
+    os.environ.update(env)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            G.parse_args([])
+        return False
+    except SystemExit:
+        return True
+    finally:
+        os.environ.update(keep)
+
+
+ok("target > high is rejected", rejected(TASKQ_GPU_PAD_TARGET_MIB="70000", TASKQ_GPU_PAD_HIGH_MIB="60000"))
+ok("floor > target is rejected", rejected(TASKQ_GPU_PAD_FLOOR_MIB="56000"))
+ok("a threshold that is not a number is rejected", rejected(TASKQ_GPU_PAD_HIGH_MIB="x"))
 
 b = FakeBackend()
 p, _ = pad_of(b)

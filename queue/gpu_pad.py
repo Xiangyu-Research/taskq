@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU pad: reserve GPU memory for this Slurm GPU job so other jobs see the GPU as occupied; it does not train.
 
-    python3 gpu_pad.py --floor-mib N --target-mib N --high-mib N
+    python3 gpu_pad.py          thresholds from TASKQ_GPU_PAD_FLOOR_MIB / TARGET_MIB / HIGH_MIB (gpu_pad_start.sh sets them)
     python3 gpu_pad.py off      exit 0 while the hub has switched the GPU pad off here (taskq pad off), else 1
 """
 import argparse
@@ -16,10 +16,6 @@ import time
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import cfg as tcfg
-except ImportError:
-    tcfg = None
 import common as C  # noqa: E402
 import proto  # noqa: E402
 
@@ -29,12 +25,6 @@ MIB = 1024 * 1024
 STABLE_TOL_MIB = 1024
 FALLBACK_TARGET_MARGIN_MIB = 1500
 HEARTBEAT = 600
-
-
-def pad_env(name, default=None):
-    if tcfg:
-        return tcfg.env("TASKQ_GPU_PAD_" + name, default)
-    return os.environ.get("TASKQ_GPU_PAD_" + name) or default
 
 
 def default_switch():
@@ -54,14 +44,11 @@ def pad_off(path, now=None):
     return e if isinstance(e, dict) and (not e.get("until") or e["until"] > (time.time() if now is None else now)) else None
 
 
-def env_int(name, default):
-    v = pad_env(name)
-    if v is None or v == "":
-        return default
+def env_int(name):
     try:
-        return int(v)
+        return int(os.environ.get(name, ""))
     except ValueError:
-        return default
+        return None
 
 
 def private_base():
@@ -70,17 +57,7 @@ def private_base():
 
 
 def default_base():
-    return pad_env("BASE") or private_base()
-
-
-def env_float(name, default):
-    v = pad_env(name)
-    if v is None or v == "":
-        return default
-    try:
-        return float(v)
-    except ValueError:
-        return default
+    return os.environ.get("TASKQ_GPU_PAD_BASE") or private_base()
 
 
 @dataclass
@@ -240,8 +217,8 @@ class Pad:
             return
         if total < self.c.min_total_mib:
             if dev not in self.skip_total:
-                self.log(f"dev {dev}: total={total}MiB is below min_total={self.c.min_total_mib}MiB (--min-total-mib, "
-                         f"TASKQ_GPU_PAD_MIN_TOTAL_MIB); not padding this GPU")
+                self.log(f"dev {dev}: total={total}MiB is below min_total={self.c.min_total_mib}MiB (--min-total-mib); "
+                         f"not padding this GPU")
                 self.skip_total.add(dev)
             return
         state, used = self._decide(dev, used, total, fallback, now)
@@ -372,30 +349,29 @@ class Pad:
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="GPU pad for a Slurm GPU job (holds GPU memory only, does not train); the three thresholds come from the machine table's gpu_pad or env vars")
-    p.add_argument("--floor-mib", type=int, default=env_int("FLOOR_MIB", None))
-    p.add_argument("--target-mib", type=int, default=env_int("TARGET_MIB", None))
-    p.add_argument("--high-mib", type=int, default=env_int("HIGH_MIB", None))
-    p.add_argument("--chunk-mib", type=int, default=env_int("CHUNK_MIB", 1024))
-    p.add_argument("--interval", type=float, default=env_float("INTERVAL", 10.0))
-    p.add_argument("--settle", type=float, default=env_float("SETTLE", 120.0))
-    p.add_argument("--start-hold", type=float, default=env_float("START_HOLD", 900.0))
-    p.add_argument("--min-free-mib", type=int, default=env_int("MIN_FREE_MIB", 8000))
-    p.add_argument("--min-total-mib", type=int, default=env_int("MIN_TOTAL_MIB", 60000))
-    p.add_argument("--release-hysteresis-mib", type=int, default=env_int("HYSTERESIS_MIB", 2048))
-    p.add_argument("--min-train-mib", type=int, default=env_int("MIN_TRAIN_MIB", 2000))
+    p = argparse.ArgumentParser(description="GPU pad for a Slurm GPU job (holds GPU memory only, does not train); the three thresholds come from "
+                                            "TASKQ_GPU_PAD_FLOOR_MIB / TARGET_MIB / HIGH_MIB (the machine table's gpu_pad)")
+    p.add_argument("--chunk-mib", type=int, default=Config.chunk_mib)
+    p.add_argument("--interval", type=float, default=Config.interval)
+    p.add_argument("--settle", type=float, default=Config.settle)
+    p.add_argument("--start-hold", type=float, default=Config.start_hold)
+    p.add_argument("--min-free-mib", type=int, default=Config.min_free_mib)
+    p.add_argument("--min-total-mib", type=int, default=Config.min_total_mib)
+    p.add_argument("--release-hysteresis-mib", type=int, default=Config.release_hysteresis_mib)
+    p.add_argument("--min-train-mib", type=int, default=Config.min_train_mib)
     p.add_argument("--base", default=default_base())
-    p.add_argument("--switch", default=pad_env("SWITCH", default_switch()), help="overrides file with the hub's GPU pad switch (default: the executor root's)")
+    p.add_argument("--switch", default=default_switch(), help="overrides file with the hub's GPU pad switch (default: the executor root's)")
     p.add_argument("--parent-pid", type=int, default=None)
     p.add_argument("--supervisor-pid", type=int, default=None)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--iterations", type=int, default=0)
     p.add_argument("--device", type=int, default=None)
     a = p.parse_args(argv)
+    a.floor_mib, a.target_mib, a.high_mib = (env_int(k) for k in ("TASKQ_GPU_PAD_FLOOR_MIB", "TASKQ_GPU_PAD_TARGET_MIB", "TASKQ_GPU_PAD_HIGH_MIB"))
     if None in (a.floor_mib, a.target_mib, a.high_mib):
-        p.error("set floor-mib, target-mib and high-mib (the machine table's gpu_pad, or TASKQ_GPU_PAD_FLOOR_MIB / TARGET_MIB / HIGH_MIB)")
+        p.error("set TASKQ_GPU_PAD_FLOOR_MIB, TARGET_MIB and HIGH_MIB (the machine table's gpu_pad)")
     if not 0 < a.floor_mib <= a.target_mib <= a.high_mib:
-        p.error("require 0 < floor-mib <= target-mib <= high-mib")
+        p.error("require 0 < floor <= target <= high")
     if a.chunk_mib <= 0 or a.interval < 0:
         p.error("chunk-mib must be > 0 and interval >= 0")
     return a
@@ -404,7 +380,7 @@ def parse_args(argv=None):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["off"]:
-        return 0 if pad_off(pad_env("SWITCH", default_switch())) else 1
+        return 0 if pad_off(default_switch()) else 1
     a = parse_args(argv)
     if a.dry_run:
         log("dry-run: read GPU memory only, do not allocate")
@@ -426,12 +402,7 @@ def main(argv=None):
     if a.device is not None and a.device >= backend.device_count():
         log(f"--device {a.device} is beyond the {backend.device_count()} visible GPUs")
         return 1
-    cfg = Config(floor_mib=a.floor_mib, target_mib=a.target_mib, high_mib=a.high_mib, chunk_mib=a.chunk_mib,
-                 interval=a.interval, settle=a.settle, start_hold=a.start_hold, min_free_mib=a.min_free_mib,
-                 min_total_mib=a.min_total_mib, release_hysteresis_mib=a.release_hysteresis_mib,
-                 min_train_mib=a.min_train_mib, base=a.base, switch=a.switch, parent_pid=a.parent_pid,
-                 supervisor_pid=a.supervisor_pid, dry_run=a.dry_run, iterations=a.iterations, device=a.device)
-    pad = Pad(backend, cfg)
+    pad = Pad(backend, Config(**vars(a)))
     signal.signal(signal.SIGTERM, pad.stop_now)
     signal.signal(signal.SIGINT, pad.stop_now)
     pad.run()

@@ -563,7 +563,6 @@ ENV = dict(
     TASKQ_HEARTBEAT=("run", "hub deployment: URL taskq hub run fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop"),
     TASKQ_HOME=("run", "where install.sh clones taskq (default HOME_DIR)"),
     TASKQ_ORIGIN=("run", "where install.sh clones from (default the GitHub repo)"),
-    TASKQ_GPU_PAD=("run", "0 = no GPU pad for this job (set by inference and analysis scripts)"),
     TASKQ_GPU_PAD_STARTED=("run", "GPU pad already started (set by gpu_pad_start.sh to avoid starting twice)"),
     TASKQ_LIB=("run", "the scheduler core's queue/ dir (run_task.sh sets it for the task's command and puts the core's bin/ first on PATH)"),
     TASKQ_TASK=("run", "key of the task whose command this process runs (run_task.sh sets it for the command); hub queue edits (HUB_EDITS) and hub database writes (note, notify, notice) refuse to write under the executor root TASKQ_ROOT points at when it is set"),
@@ -575,7 +574,6 @@ ENV = dict(
     TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
-    TASKQ_TEST_FAKEBIN=("test", "dir holding fake commands"),
     TASKQ_LAST=("test", "replaces the state dir's last"),
     TASKQ_LOCK_WAIT=("test", "retry interval while waiting for a lock (seconds, default 0.5)"),
     TASKQ_LOCK_KEEP=("test", "how often a held queue lock is touched (seconds, default 30)"),
@@ -606,10 +604,10 @@ HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", 
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
 ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
-# gpu_pad.py arguments (test), defaults on its command line
-for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB", "CHUNK_MIB", "MIN_FREE_MIB", "MIN_TRAIN_MIB", "MIN_TOTAL_MIB", "INTERVAL",
-           "SETTLE", "START_HOLD", "RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
-    ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad.py argument, default on its command line")
+for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB"):
+    ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad threshold from the machine table's gpu_pad (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
+for _k in ("RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
+    ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad_start.sh restart setting, default in it")
 
 # ---------------- env vars of workers and tasks (not TASKQ_*: a task's own command reads several of them) ----------------
 # role -> (name, kind as in ENV, who sets it and what it means). A worker inherits them from its launcher, run_task.sh from the worker,

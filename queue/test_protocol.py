@@ -147,8 +147,7 @@ class NoCopies(unittest.TestCase):
         for p in core_files():
             for v in re.findall(r"TASKQ_[A-Z][A-Z_]*[A-Z]", read(p)):
                 seen.setdefault(v, os.path.relpath(p, CORE))
-        prefixes = {"TASKQ_GPU_PAD"}  # gpu_pad.py builds parameter names from the prefix
-        missing = {v: f for v, f in seen.items() if v not in proto.ENV and v not in prefixes}
+        missing = {v: f for v, f in seen.items() if v not in proto.ENV}
         self.assertEqual(missing, {}, "TASKQ_* must be registered in proto.ENV")
 
     def test_alert_types_registered(self):

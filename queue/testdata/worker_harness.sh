@@ -35,7 +35,6 @@ for _n in ("site-slurm", "site-slurm2"):
 if [[ -z $IN_BUNDLE ]]; then export TASKQ_CONFIG=$(slots_cfg 2); fi
 export WORKER_TEST_GPU="50 10 20000 81920"   # 50% utilisation over the last 10 minutes, training uses 20GB
 export TASKQ_GPU_PAD_BASE=$T/nopad TMPDIR=$T/tmp   # keep the GPU pad and local copies out of /tmp job paths
-export TASKQ_GPU_PAD=0   # worker_start.sh starts no real GPU pad (the handshake is simulated by fake files under TASKQ_GPU_PAD_BASE)
 mkdir -p "$TASKQ_DIR" "$TASKQ_DATA" "$TMPDIR"
 cat > "$T/fake_train.sh" << 'EOT'
 #!/bin/bash

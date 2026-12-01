@@ -1,9 +1,7 @@
 _padhere=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Start only when this machine's table entry has gpu_pad=(floor, target, high) in MiB
 _pf= _pt= _ph=
-if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -z ${TASKQ_TEST_FAKEBIN:-} && -z ${QUEUE_TEST_DIR:-} \
-      && ${TASKQ_GPU_PAD:-} != 0 && -n ${CUDA_VISIBLE_DEVICES:-} ]] \
-   && command -v nvidia-smi > /dev/null 2>&1; then
+if [[ -n ${SLURM_JOB_ID:-} && -z ${SLURM_STEP_ID:-} && -n ${CUDA_VISIBLE_DEVICES:-} ]] && command -v nvidia-smi > /dev/null 2>&1; then
     read -r _pf _pt _ph < <(python3 "$_padhere/../sites/mtab.py" get . gpu_pad 2> /dev/null) || true
 fi
 if [[ -n ${_pf:-} && -n ${_pt:-} && -n ${_ph:-} ]]; then
