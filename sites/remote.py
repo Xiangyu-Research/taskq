@@ -1,7 +1,6 @@
 """Small helpers shared by executor adapters: one machine from the table, how many tasks to keep ready per machine,
-how to quote a root path for the shell, which python runs core scripts there, and worker kinds in messages and problem ids."""
+how to quote a root path for the shell (common.q), which python runs core scripts there, and worker kinds in messages and problem ids."""
 import os
-import shlex
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,6 +10,7 @@ import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
 import mtab as M  # noqa: E402
+from common import q  # noqa: E402,F401
 
 
 def conf(name):
@@ -21,15 +21,6 @@ def conf(name):
 def ready(name):
     """How many unclaimed tasks to keep ready on the executor (per worker kind): the machine's ready."""
     return M.machine(name)["ready"]
-
-
-def q(path):
-    """Shell form of a path: a leading ~ is left for the other side to expand (roots carry no user name), the rest is quoted."""
-    if path == "~":
-        return "~"
-    if path.startswith("~/"):
-        return "~/" + shlex.quote(path[2:])
-    return shlex.quote(path)
 
 
 def kname(kind):

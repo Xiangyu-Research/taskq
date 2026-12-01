@@ -153,6 +153,35 @@ def private_dir(path):
         os.close(fd)
 
 
+def exists(p):
+    """The path exists (also after following symlinks); errors other than "not there" (an unreadable disk) propagate."""
+    try:
+        os.stat(p)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def q(path):
+    """Shell form of a path: a leading ~ is left for the other side to expand (roots carry no user name), the rest is quoted."""
+    import shlex
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def json_in(out):
+    """The proto.JSON_MARK line in a command's output -> object; no such line or cannot parse -> None."""
+    mark = _proto().JSON_MARK
+    line = next((ln[len(mark):] for ln in out.splitlines() if ln.startswith(mark)), None)
+    try:
+        return json.loads(line) if line is not None else None
+    except ValueError:
+        return None
+
+
 def inside(path, base):
     """path (after resolving symlinks) is base itself or under it."""
     p, b = os.path.realpath(path), os.path.realpath(base)

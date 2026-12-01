@@ -51,13 +51,7 @@ def json_out(obj):
     print(JSON_MARK + json.dumps(obj), flush=True)
 
 
-def json_in(out):
-    """The @@JSON line in out -> object; no such line or cannot parse -> None."""
-    line = next((ln[len(JSON_MARK):] for ln in out.splitlines() if ln.startswith(JSON_MARK)), None)
-    try:
-        return json.loads(line) if line is not None else None
-    except ValueError:
-        return None
+json_in = _C.json_in
 
 
 # ---------------- resolving ----------------
@@ -387,15 +381,7 @@ def is_done(s, root):
     A missing file means not done; other read failures (disk gone) raise OSError and are not treated as not done."""
     fd = out_dir(s, root)
     os.stat(root)
-    return done_with(outputs(s), lambda a: _exists(os.path.join(fd, a)))
-
-
-def _exists(p):
-    try:
-        os.stat(p)
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+    return done_with(outputs(s), lambda a: _C.exists(os.path.join(fd, a)))
 
 
 def log_age(s, root):

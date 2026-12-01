@@ -142,7 +142,7 @@ def task_log(key, job, part=1, kind="part"):
 
 
 # ---------------- JSON read back over ssh ----------------
-JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / json_in)
+JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / common.json_in)
 
 # ---------------- time (seconds) ----------------
 STALE_BEAT = 20 * 60   # a claim whose heartbeat has not been renewed for this long is stale

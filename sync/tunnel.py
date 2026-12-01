@@ -112,10 +112,6 @@ def ssh(name, cmd, check=True, input=None, timeout=300):
     return r.stdout
 
 
-def rq(path):
-    return "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
-
-
 def md5_of(path):
     m = hashlib.md5()
     with open(path, "rb") as f:
@@ -798,7 +794,7 @@ def push(name, src, dst, rels, link=True):
             bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
             if bad:
                 gone = [g for r in bad for g in (r, r + ".tunnelpart")]
-                ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
+                ssh(name, "cd " + core().q(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
             return bad
         bad = rounds(name, "_fetch", serve, files, dict(base=url, token=serve.token, root=dst, npar=NPAR), serve.sent, still)
     finally:
@@ -879,7 +875,7 @@ def listing(name, path, rels=None):
         kind, got = scan(home_path(path), rels)
     else:
         code = inspect.getsource(scan) + "import json, sys\nprint(json.dumps(scan(sys.argv[1], json.load(sys.stdin))))\n"
-        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {rq(path)}", input=json.dumps(rels)))
+        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(path)}", input=json.dumps(rels)))
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
