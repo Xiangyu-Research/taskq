@@ -219,4 +219,4 @@ EOF
 done
 fi
 
-(( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }
+finish

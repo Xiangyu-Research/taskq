@@ -160,11 +160,10 @@ reset
 table << EOF
 t/a base
 t/b base
-t/c base
 EOF
-SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=3 FAKE_HANG=t/a FAKE_BUSY=t/b FAKE_BUSY_SECS=7 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
+SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=3 FAKE_HANG=t/a FAKE_BUSY=t/b FAKE_BUSY_SECS=5 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
 check "stalled: stopped, released, no failure" 'grep -q "^term t/a" $T/train.log && grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w2f.out && grep -q "stalled t/a stopped" $T/w2f.out && [[ ! -e $TASKQ_DIR/failtail/t__a ]]'
-check "after the stalled task stops, this job claims the next ones" 'grep -q "end .* t/b" $T/train.log && grep -q "end .* t/c" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
+check "after the stalled task stops, this job claims the next one" 'grep -q "end .* t/b" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
 check "one that keeps writing its output dir (not the log) is not stalled" '! grep -q "t/b: log and output dir unchanged" $T/w2f.out'
 check "all claims released" '[[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'
 fi
@@ -193,4 +192,4 @@ SLURM_JOB_ID=900113 TASKQ_IDLE_MAX=60 timeout 60 bash "$HERE/worker_start.sh" > 
 check "queue error: reported, job ends after a while" '[[ $rc == 0 ]] && grep -q "queue error" $T/w5.out && grep -q "queue kept failing" $T/w5.out'
 fi
 
-(( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }
+finish

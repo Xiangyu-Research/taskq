@@ -38,7 +38,7 @@ export TASKQ_GPU_PAD_BASE=$T/nopad TMPDIR=$T/tmp   # keep the GPU pad and local 
 mkdir -p "$TASKQ_DIR" "$TASKQ_DATA" "$TMPDIR"
 cat > "$T/fake_train.sh" << 'EOT'
 #!/bin/bash
-# fake training: argument is the task name; record start, end and env, sleep ${FAKE_SECS:-1} seconds, then write the done file
+# fake training: argument is the task name; record start, end and env, sleep ${FAKE_SECS:-0.3} seconds, then write the done file
 out=$TASKQ_DATA/runs/$1
 mkdir -p "$out"
 # install the stop handler before recording start (a test may send a stop as soon as it sees start)
@@ -71,7 +71,7 @@ elif [[ ${FAKE_EAGER:-} == "$1" ]]; then  # write the done file as soon as the c
     echo "end $(date +%s.%N) $1" >> "$FAKE_LOG"
     exit 0
 else
-    sleep "${FAKE_SECS:-1}" & wait $!
+    sleep "${FAKE_SECS:-0.3}" & wait $!
 fi || { echo "term $1" >> "$FAKE_LOG"; exit 143; }  # the child stopped first (the tree stops from the leaves): treat as a stop, write no done file
 [[ " ${FAKE_FAIL:-} " == *" $1 "* ]] && { echo "fail $1" >> "$FAKE_LOG"; exit 1; }  # FAKE_FAIL: space-separated task names
 touch "$out/DONE"
@@ -87,7 +87,8 @@ export FAKE_CHAIN=$T/chain.sh
 export FAKE_LOG=$T/train.log
 fails=0
 check() { if eval "$2"; then echo "PASS:$1"; else echo "FAIL:$1"; fails=$((fails + 1)); fi; }
-waitfor() { local i; for i in $(seq "$1"); do eval "$2" && return 0; sleep 1; done; return 1; }
+waitfor() { local i; for (( i = 0; i < $1 * 5; i++ )); do eval "$2" && return 0; sleep 0.2; done; return 1; }  # seconds condition
+finish() { (( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }; }
 want() { [[ -z ${WORKER_TEST_ONLY:-} || " $WORKER_TEST_ONLY " == *" $1 "* ]]; }
 table() {  # each line: task name env [device]
     : > "$TASKQ_DIR/tasks.jsonl"

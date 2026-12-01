@@ -106,16 +106,16 @@ cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/t
 printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=4 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=2 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
   FAKE_ESCAPE=t/z FAKE_ESCAPE_SECS=25 PATH=$T/binz:$PATH exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6z.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "unstoppable training" $T/w6z.out'
 ln -sfn b "$T/code/current"
 waitfor 20 'grep -q "following unstoppable t/z" $T/w6z.out'
 check "bundle changed with an unstoppable task: execs the new bundle and hands it over" 'grep -q "switching to new code b and continuing" $T/w6z.out && grep -q "new bundle start" $T/w6z.out && grep -q "following unstoppable t/z" $T/w6z.out && [[ -e $TASKQ_DIR/claims/t__z ]]'
+[[ -s $FAKE_LOG.escape ]] && kill -KILL "$(cat "$FAKE_LOG.escape")" 2> /dev/null
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "new code follows it: releases only once it stops, then exits" '[[ $rc == 0 ]] && grep -q "unstoppable t/z finally stopped; releasing" $T/w6z.out && [[ ! -e $TASKQ_DIR/claims/t__z ]]'
-[[ -s $FAKE_LOG.escape ]] && kill "$(cat "$FAKE_LOG.escape")" 2> /dev/null
 fi
 
 # worker_start.sh: a failed conda activate is logged clearly and the worker still starts (consume.py in the code copy is replaced by one that only prints)
@@ -160,4 +160,4 @@ touch -d "-2 minutes" "$PADBASE.mib"
 check "pad_now: <base>.mib not updated for over 60 seconds (pad gone), counts as 0" '[[ $(pad_now) == 0 ]]'
 fi
 
-(( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }
+finish

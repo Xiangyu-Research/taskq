@@ -344,4 +344,4 @@ check "spec with a token: done, the command gets it, run_task.sh's command line 
 check "spec with a token: the worker log names the task, not its spec" 'grep -q "started t/sec (pid [0-9]*)$" $T/wsec.out && ! grep -q "$SECRET" $T/wsec.out'
 fi
 
-(( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }
+finish
