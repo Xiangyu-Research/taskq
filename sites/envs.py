@@ -210,10 +210,11 @@ def wheel_name(x):
     return "-".join(parts) + ".whl"
 
 
-def build_script(name, env, v=None, store=None):
+def build_script(name, env, v=None, store=None, drop=False):
     """→ the bash that builds env on that machine (it carries the check and the marker files). v: variant (default from
     the table entry); store: where the packages are over there when there is a lock (pkg_rel layout: the executor's
-    package dir, the hub's wheelhouse); the build checks each package's sha256 before using it. Also builds entries not
+    package dir, the hub's wheelhouse); the build checks each package's sha256 before using it; drop: once built, remove the
+    packages it used from store (an executor's package dir). Also builds entries not
     yet "spec" in the table (by hand, before switching the entry; sending is unaffected)."""
     m = M.machine(name)
     v = v or variant_of(name, env)
@@ -247,6 +248,7 @@ def build_script(name, env, v=None, store=None):
               '  c=$(sha256sum < "$s")\n'
               '  if [[ ${c%% *} != "$h" ]]; then echo "package $fn does not match its sha256 ($s)"; exit 1; fi\n'
               '  ln -f "$s" "$T/$k/$fn" 2>/dev/null || ln -sf "$s" "$T/$k/$fn"\n'
+              '  echo "$s" >> "$T/used"\n'
               '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
               "done " + heredoc("FILES_EOF", "\n".join(rows) or "#"),
               'cat > "$T/req.txt" ' + heredoc("REQ_EOF", "\n".join(req)),
@@ -280,6 +282,8 @@ def build_script(name, env, v=None, store=None):
           'echo "$H" > "$P/.built"',
           'ln -sfn "$(basename "$P")" "$ROOT/.$N.new" && mv -T "$ROOT/.$N.new" "$ROOT/$N"',
           f'echo "$H" > "$SD/$N{MK["ok"]}"', 'echo "== $(date "+%F %T") $N built and checked"']
+    if lk and drop:
+        L += ['xargs -r -d "\\n" rm -f < "$T/used"']
     return "\n".join(L) + "\n"
 
 
@@ -357,7 +361,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
         raise EnvError(f"{env} has a lock file, so it only builds on the hub and on executors; {name} is neither")
     store = (RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()) if lk else None
     files = lock_files(lk) if lk else {}
-    script = build_script(name, env, v, store)
+    script = build_script(name, env, v, store, drop=relay)
     cmd, where = runner(name)
     if dry:
         pre = f"first put {len(files)} packages into {store} from {M.hub()}'s wheelhouse\n" if lk and relay else ""

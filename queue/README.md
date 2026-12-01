@@ -754,7 +754,8 @@ built from an old description or on an old base.
 `taskq env lock <name> [--variant V]` (or `--all`) resolves a description into `<name>.<variant>.lock.json`: exact versions, URLs and sha256
 of every conda and pip package, with files downloaded into the hub state dir's `wheelhouse/`. With a lock, executors build offline: the hub
 pushes the locked files into that root's `pkgs/` (`<first two>/<sha256>`), and the build checks each file's sha256 before it runs
-`conda create --offline` and `pip install --no-index --require-hashes`.
+`conda create --offline` and `pip install --no-index --require-hashes`; once the env is built and checked, the packages it used
+are removed from `pkgs/` (a failed build keeps them for the next try).
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.
@@ -789,7 +790,7 @@ Executor and store root R (the machine table's `root`, `proto.ROOT`):
 | `code/<bundle>/`, `code/current` | bundles; `current` points at the one in use |
 | `queue/` | this machine's task queue |
 | `data/` | data dir: task inputs (at the store data dir's relative paths) and outputs, `logs/tasks/` (part logs), `logs/seglogs.json` (what a pass last read from each part log; only new or changed logs are read again), `logs/workers/` |
-| `pkgs/<first two>/<sha256>` | env packages pushed from the hub's wheelhouse |
+| `pkgs/<first two>/<sha256>` | env packages pushed from the hub's wheelhouse, until the build that uses them succeeds |
 | `state/` | `jobs/` (a resident executor's workers), `envs/` (env `.ok`), `data.lock`, `deploy.lock`, `format` (on-disk format stamp), `overrides.json` (this machine's switches from the hub) |
 | `tmp/` | half-transferred files |
 | `envs/` | envs built on this machine |

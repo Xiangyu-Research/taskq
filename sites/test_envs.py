@@ -492,7 +492,8 @@ os.environ.update(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
 ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push")], ops_run)
-ok("local executor: packages are hard-linked into this machine's pkgs", os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
+ok("local executor: once built, the packages it used are gone from this machine's pkgs, the wheelhouse keeps them",
+   not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}") and os.path.isfile(f"{WH}/{rel}"))
 okf = f"{LD}/root/state/envs/tiny.ok"
 ok("offline build on this machine: .ok holds the hash, state ok, no temp dir left", os.path.isfile(okf) and open(okf).read().strip() == E.vhash("tiny", "default")
    and E.states("toff")["tiny"] == "ok" and not glob.glob(f"{LD}/root/envs/.tmp-*"))
@@ -510,6 +511,8 @@ ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (h
    and fl == proto.ENV_FAILED_FMT % (E.vhash("tiny", "default"), int(fl.split()[1]), 3) + "\n"
    and not os.path.exists(f"{LD}/root/state/envs/tiny.building")
    and E.states("toff")["tiny"] == proto.ENV_STATE["failed"] and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, fl, out))
+ok("failed build: the packages stay in this machine's pkgs, hard links of the wheelhouse's (same machine)",
+   os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
 open(f"{LD}/specs/tiny.check.py", "w").write(SAVE_CHECK)
 hb = "0" * 64  # content does not match the hash in the lock
 os.makedirs(f"{WH}/00", exist_ok=True)
