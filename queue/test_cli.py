@@ -111,7 +111,7 @@ class Help(unittest.TestCase):
 
     def test_old_scripts_help_does_not_act(self):
         before = tree(T)
-        for script in ("queue/advance.py", "queue/feed.py", "monitor/health.py", "sites/envs_cli.py", "queue/relay.py",
+        for script in ("queue/advance.py", "monitor/health.py", "sites/envs_cli.py", "queue/relay.py",
                        "queue/taskq.py"):
             r = old(script, "--help")
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
@@ -434,24 +434,21 @@ class Project(unittest.TestCase):
         self.assertEqual(taskq("path", "db", cwd=empty).returncode, 2, "path db does")
 
 
-    def test_reads_leave_an_older_database(self):
-        """Read-only commands and taskq plan never migrate the hub database: one older than this code is read through a migrated
-        copy; a command that changes something (or taskq self migrate --apply) migrates it."""
+    def test_older_database_left_alone(self):
+        """A hub database older than this code is never changed: read-only commands, taskq plan and a command that changes
+        something all leave its schema (taskq self migrate --apply refuses it)."""
         import db as D
         p = os.path.join(T, "olddb", "taskq.db")
         os.makedirs(os.path.dirname(p))
         c = sqlite3.connect(p, isolation_level=None)
         c.executescript(D.SCHEMA)
-        c.execute(f"PRAGMA user_version={D.UPGRADE[0]}")
+        c.execute(f"PRAGMA user_version={D.VERSION - 1}")
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
-        for args in (("events", "--json"), ("problems", "--json"), ("plan",)):
+        for args in (("events", "--json"), ("problems", "--json"), ("plan",), ("notice", "set", "older", "a notice")):
             r = taskq(*args, env=env)
-            self.assertEqual(v(), D.UPGRADE[0], (args, r.stderr[-800:]))
-        self.assertIn("uses a migrated copy", r.stderr)
-        r = taskq("notice", "set", "older", "a notice", env=env)
-        self.assertEqual(v(), D.VERSION, "a command that changes something migrates it: " + r.stderr[-800:])
+            self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
 
     def test_status_help_fields(self):
         """taskq status --help lists the --json fields (proto.STATUS_DOC)."""

@@ -75,7 +75,7 @@ ok("--json: word, placement and next", d["word"] == "not_sent" and d["placement"
 taskq.run(["stop", "--why", "testing", "--", k1])
 rc, out = why(k1)
 ok("stopped: the stop and taskq resume", "stopped" in out and "testing" in out and f"next: taskq resume {k1}" in out, out)
-taskq.run(["take", "--worker", "site-res", "--assign", k2])
+taskq.run(["take", "--worker", "site-res", k2])
 I.main(["move", k2, "--to", "site-slurm"])
 switches.put("drain", "site-slurm", "on", why_="maintenance")
 rc, out = why(k2)

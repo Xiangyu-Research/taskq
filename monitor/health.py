@@ -432,7 +432,7 @@ def progress_snapshot(s, db):
 
 
 def from_step(v):
-    """A stuck report from feed (relay) / advance: message (str), or dict(msg, data[, level]) -> problem."""
+    """A stuck report from relay / advance: message (str), or dict(msg, data[, level]) -> problem."""
     if isinstance(v, dict):
         return problem(v["msg"], level=v.get("level", "normal"), data=v.get("data"), after=v.get("after", 0))  # level="info": only waiting, recorded but not pushed
     return problem(v)
@@ -630,12 +630,12 @@ def one_pass(a):
         return progress(a, db)
     lap("open")
     code_stuck = {}
-    if not a.dry_run:  # the store's bundle before anything runs in it (feed.update_code)
+    if not a.dry_run:  # the store's bundle before anything runs in it
         try:
-            import feed
-            code_stuck = feed.update_code()
+            import relay
+            relay.update_code(code_stuck)
         except Exception as e:  # noqa: BLE001
-            code_stuck = {"feed:error": f"queue/feed.py failed: {type(e).__name__}: {e}"[:300]}
+            code_stuck[alert_id("relay", "code")] = f"queue/relay.py could not update the store's bundle: {type(e).__name__}: {e}"[:300]
     lap("code")
     s = gather()
     s["gpulog"] = NT.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
@@ -697,12 +697,12 @@ def one_pass(a):
     lap("intents")
     relay_t = {}
     try:
-        import feed  # queue/feed.py: the only way tasks are sent, hands over to relay.py
-        ev, st = feed.run_all(s, dry=a.dry_run, times=relay_t)
+        import relay  # queue/relay.py: the only way tasks are sent
+        ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
         events.extend(ev)
         stuck.update(st)
     except Exception as e:  # noqa: BLE001
-        stuck["feed:error"] = f"queue/feed.py failed: {type(e).__name__}: {e}"[:300]
+        stuck[alert_id("relay", "error")] = f"queue/relay.py failed: {type(e).__name__}: {e}"[:300]
     lap("feed")
     try:
         stuck2.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])

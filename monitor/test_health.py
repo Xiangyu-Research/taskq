@@ -401,16 +401,15 @@ _out = run(N, datetime(2026, 10, 17, 12, 0))
 ok("a notice set with --push is pushed (its data's push overrides the rule for notices); the others still not",
    len(_out) == 1 and "look now" in _out[0][1] and "board waiting" not in _out[0][1])
 
-# ---------------- feed / advance errors do not stop the pass ----------------
+# ---------------- relay / advance errors do not stop the pass ----------------
 import types  # noqa: E402
 got = {}
-feed_calls = []
-H.gather, H.update = (lambda: (feed_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False: got.update(P))
-fd = types.ModuleType("feed")
-fd.update_code = lambda: (feed_calls.append("code"), {"c:d": "e"})[1]
-fd.run_all = lambda s, dry=False, times=None: (feed_calls.append(dry), ([], {"x:y": "z"}))[1]
-sys.modules["feed"] = fd
-sys.modules["relay"] = None  # health.py does not call relay.py directly (sending only enters through feed.run_all)
+relay_calls = []
+H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False: got.update(P))
+rl = types.ModuleType("relay")
+rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
+rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
+sys.modules["relay"] = rl
 adv = types.ModuleType("advance")
 adv.run = lambda s, dry=False, say=None: 1 / 0
 sys.modules["advance"] = adv
@@ -418,17 +417,18 @@ sys.argv = ["health.py"]
 H.main()
 ok("advance.py failed: reported, the pass still finishes",
    "advance:error" in got and "ZeroDivisionError" in got["advance:error"]["msg"])
-ok("sending has one entry point: feed.run_all called once, its problems arrive, health does not import relay directly",
-   feed_calls[-1:] == [False] and got.get("x:y", {}).get("msg") == "z" and "relay:error" not in got)
-ok("the store's bundle is updated first (feed.update_code, before gather), its problems arrive",
-   feed_calls == ["code", "gather", False] and got.get("c:d", {}).get("msg") == "e")
-feed_calls.clear()
+ok("sending has one entry point: relay.run_all called once, its problems arrive",
+   relay_calls[-1:] == [False] and got.get("x:y", {}).get("msg") == "z" and "relay:error" not in got)
+ok("the store's bundle is updated first (relay.update_code, before gather), its problems arrive",
+   relay_calls == ["code", "gather", False] and got.get("c:d", {}).get("msg") == "e")
+relay_calls.clear()
 H.main(["-n"])
-ok("a dry run (taskq plan) pushes no bundle", "code" not in feed_calls and "gather" in feed_calls)
-sys.modules["feed"] = None  # import fails
+ok("a dry run (taskq plan) pushes no bundle", "code" not in relay_calls and "gather" in relay_calls)
+sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()
-ok("feed.py import failed: feed:error reported, the pass still finishes", "feed:error" in got and "advance:error" in got)
+ok("relay.py import failed: relay:code and relay:error reported, the pass still finishes",
+   "relay:code" in got and "relay:error" in got and "advance:error" in got)
 
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402

@@ -642,7 +642,7 @@ def step_stop_in_transfer():
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", [NAME])],
         ensure_ascii=False))
     add_sheets(f"{T}/sheets/job8.json")
-    central(f"take --worker {NAME} --assign -- {K8}")
+    central(f"take --worker {NAME} -- {K8}")
     D = os.path.join(RROOT, "data")
     ins = ["guest/e2e/code/toy.py", "guest/e2e/d3/a.txt"]
 

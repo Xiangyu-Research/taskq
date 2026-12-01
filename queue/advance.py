@@ -271,7 +271,7 @@ def save_stored():
     import db as D
     import events
     db = D.connect()
-    if db is not None and D.has(db, "stored"):
+    if db is not None:
         try:
             events.set_stored(db, STORED)
         finally:

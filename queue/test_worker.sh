@@ -169,13 +169,13 @@ check "one that keeps writing its output dir (not the log) is not stalled" '! gr
 check "all claims released" '[[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'
 fi
 
-# 4. an assigned claim (take --assign, does not expire; heartbeat 30 minutes ago) is not claimed by a Slurm job
+# 4. an assigned claim (take, does not expire; heartbeat 30 minutes ago) is not claimed by a Slurm job
 if want 4; then
 reset
 table << EOF
 t/a base
 EOF
-python3 "$HERE/taskq.py" take --worker site-res-gpu1 --assign t/a > /dev/null
+python3 "$HERE/taskq.py" take --worker site-res-gpu1 t/a > /dev/null
 python3 - "$TASKQ_DIR" << 'EOF'
 import json, os, sys, time
 p = os.path.join(sys.argv[1], "claims", os.listdir(os.path.join(sys.argv[1], "claims"))[0], "info")

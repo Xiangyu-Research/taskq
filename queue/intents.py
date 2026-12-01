@@ -18,14 +18,13 @@ import db as D
 import events
 import proto
 import taskq
-import hubstate as HS
 
 ACTIVE = "active"
 
 
 def rows(db=None, everything=False, key=None, kind=None):
     db = db if db is not None else D.connect(ro=True)
-    if db is None or not D.has(db, "intent"):
+    if db is None:
         return []
     w, a = [], []
     for col, v in (("state", None if everything else ACTIVE), ("key", key), ("kind", kind)):
@@ -105,9 +104,7 @@ def _ours(key, why):
 
 def _holders(key):
     import refill
-    M = cfg.mtab()
-    views = {n: (d or {}).get("tasks") or {} for n, d in HS.sites().items()}
-    return refill.holders(views, lambda n: M.is_exec(n) and not M.paused(n)).get(key) or []
+    return refill.holders().get(key) or []
 
 
 def _target(t, to, restart, verb):
@@ -120,7 +117,7 @@ def _target(t, to, restart, verb):
     if sp is None:
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
-        opts = refill.places(t.get("recipe"), sp)
+        opts = refill.places(sp)
     except Exception as e:  # noqa: BLE001
         return f"{t['key']}: {e}"
     if to not in opts:

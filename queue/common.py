@@ -69,11 +69,9 @@ def atomic_link(target, path):
     atomic_put(path, lambda tmp: os.symlink(target, tmp))
 
 
-def atomic_copy(src, dst, link=False, size=None, sha=None):
-    """Put src at dst: with link=True try a hardlink first (same disk only), else copy (with mtime); write to a temp name,
-    check size (size) and sha256 (sha, computed while copying), then move it over. Mismatch -> OSError, dst untouched.
-    Returns whether it is a hardlink."""
-    import hashlib
+def atomic_copy(src, dst, link=False):
+    """Put src at dst: with link=True try a hardlink first (same disk only), else copy (with mtime); write to a temp name, then
+    move it over. Returns whether it is a hardlink."""
     import shutil
     linked = []
 
@@ -85,20 +83,7 @@ def atomic_copy(src, dst, link=False, size=None, sha=None):
             except OSError:
                 pass
         if not linked:
-            h = hashlib.sha256() if sha else None
-            with open(src, "rb") as fi, open(tmp, "wb") as fo:
-                for b in iter(lambda: fi.read(1 << 22), b""):
-                    fo.write(b)
-                    if h:
-                        h.update(b)
-            shutil.copystat(src, tmp)
-            if h and h.hexdigest() != sha:
-                raise OSError(f"{src}: content does not match sha256 {sha[:12]}...")
-        elif sha and sha256(tmp) != sha:
-            raise OSError(f"{src}: content does not match sha256 {sha[:12]}...")
-        got = os.path.getsize(tmp)
-        if size is not None and got != size:
-            raise OSError(f"{src}: size {got}, expected {size}")
+            shutil.copy2(src, tmp)
     atomic_put(dst, make)
     return bool(linked)
 

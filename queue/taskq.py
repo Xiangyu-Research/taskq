@@ -28,7 +28,6 @@ from common import format_problem  # noqa: E402
 
 TQ = os.path.expanduser(os.environ.get("TASKQ_DIR", cfg.state("taskq", expand=False)))  # TASKQ_DIR: tests and relay sites (relay.py)
 Q = proto.QUEUE  # names inside the queue dir
-TASKS = Q["tasks"]
 STALE_BEAT = int(os.environ.get("TASKQ_STALE_BEAT", proto.STALE_BEAT))  # a heartbeat older than this is stale (env var for tests only)
 FRESH_LOG = int(os.environ.get("TASKQ_FRESH_LOG", proto.FRESH_LOG))    # a part log updated this recently means someone is training
 LOCK_WAIT = float(os.environ.get("TASKQ_LOCK_WAIT", proto.LOCK_WAIT))  # retry interval while waiting for the lock (seconds; env var for tests only)
@@ -1344,7 +1343,6 @@ def main(argv):
     p.add_argument("keys", nargs="*")
     p = sub.add_parser("take")
     p.add_argument("--worker", required=True)
-    p.add_argument("--assign", action="store_true", required=True, help="assign to an executor: never expires")
     p.add_argument("key")
     p = sub.add_parser("add")
     p.add_argument("--nice", type=int, help="nice; with --exp, use the table's nice when omitted")

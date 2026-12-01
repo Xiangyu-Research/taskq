@@ -124,12 +124,12 @@ def pick(tasks, sites, **kw):
     return got, res
 
 
-ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places("demo", {}) == ["site-res", "site-slurm", "site-slurm2"])
-ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-res", "site-slurm"])
-ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-res"])
-ok("places: then intersected with the spec's place", R.places("x", dict(step="infer", place=["site-res"])) == ["site-res"])
+ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places({}) == ["site-res", "site-slurm", "site-slurm2"])
+ok("places: CPU-only goes only to executors with CPU workers", R.places(dict(device="cpu")) == ["site-res", "site-slurm"])
+ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places(dict(step="infer")) == ["site-slurm", "site-res"])
+ok("places: then intersected with the spec's place", R.places(dict(step="infer", place=["site-res"])) == ["site-res"])
 ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
-   R.places("x", dict(step="eval")) == R.places("x", dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])
+   R.places(dict(step="eval")) == R.places(dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
 got, res = pick(four, [site("site-res", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
 ok("two or three can take it: split by free slots (fill the preferred one first, then the next)",
@@ -209,9 +209,17 @@ ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, o
                                      held={"o/1": ["site-res"]})[0]) == ["o/2"])
 ok("data_sizes: bytes measured on the store -> GB; missing or no match -> None",
    R.data_sizes(["a", "b", "c", "a"], lambda ps: {"a": dict(n=2, size=3e9), "b": dict(n=0, size=0)}) == {"a": 3.0, "b": None, "c": None})
-held = R.holders({"site-res": {"h/c": {"ran": True}}, "site-slurm": {"h/b": {"resumable": True}, "h/d": {"ran": False}},
-                  "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}}, lambda n: n != "site-slurm2")
-ok("holders: only executors with progress that are usable now", held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
+import hubstate as HS  # noqa: E402
+_sites, _paused = HS.sites, R.M.paused
+HS.sites = lambda: {"site-res": {"tasks": {"h/e": {"ran": True}}}, "site-slurm": {"tasks": {"h/b": {"resumable": True}, "h/d": {"ran": False}}},
+                    "hub": {"tasks": {"h/f": {"ran": True}}}}
+R.M.paused = lambda n, t=None: "test" if n == "site-slurm2" else None
+try:
+    held = R.holders({"site-res": {"h/c": {"ran": True}}, "site-slurm2": {"h/a": {"runs": [{"epochs_done": 3}]}}})
+finally:
+    HS.sites, R.M.paused = _sites, _paused
+ok("holders: executors with progress that are usable now (not paused, not the hub); this pass's views replace the last pass's",
+   held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 probe = R.SL.probe("site-slurm")
 ok("job-count probe uses the jobs kinds' qos and recognises the CPU worker by the script submitted",
@@ -224,10 +232,9 @@ for f in R.SL.FILES.values():
 
 # files on that side unreadable (spec.collect stuck): count as progress, do not hand out as new
 st = {"src": {"site-slurm": {"tasks": {}, "stuck": ["k/1"]}, "hub": {"tasks": {}}}}
-ok("progress: an unreadable task counts as progress (all machines; that machine); other machines and tasks as usual",
-   R.progress(st, "k/1") and R.progress(st, "k/1", "site-slurm") and not R.progress(st, "k/1", "hub") and not R.progress(st, "k/2"))
+ok("progress: an unreadable task counts as progress; other tasks as usual", R.progress(st, "k/1") and not R.progress(st, "k/2"))
 st = {"src": {"site-slurm": {"tasks": {}, "errors": {"k/1": "OSError: x"}}, "hub": {"tasks": {}}}}
-ok("progress: a task that failed to read (spec.collect errors) also counts as progress", R.progress(st, "k/1", "site-slurm") and not R.progress(st, "k/1", "hub"))
+ok("progress: a task that failed to read (spec.collect errors) also counts as progress", R.progress(st, "k/1") and not R.progress(st, "k/2"))
 
 print("all passed" if fails == 0 else f"{fails} failures")
 sys.exit(1 if fails else 0)

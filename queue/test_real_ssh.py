@@ -7,7 +7,7 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
   common.run       quoting ($, quotes, newlines; ~ expanded on the other side), stdin, exit codes, ssh failure 255, the remote
                    timeout ends a stuck command over there by itself
   health.run_on    a script on stdin through bash -s
-  relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: probe; an operation it lacks -> OldBundle);
+  relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: probe; an operation it lacks -> its usage line);
                    rtq (taskq.py add --spec-stdin and status --json in that bundle, the way the hub sends tasks)
   tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
@@ -120,9 +120,9 @@ ok("relay_remote.op probe: site_ops.py in the bundle under the root, arguments a
 try:
     RM.op(NAME, "no_such_operation", {}, timeout=120)
     got = None
-except RM.OldBundle as e:
+except RuntimeError as e:
     got = e
-ok("relay_remote.op: an operation the bundle there lacks -> OldBundle", got is not None)
+ok("relay_remote.op: an operation the bundle there lacks -> RuntimeError with site_ops' usage line", got is not None and "usage: site_ops.py" in str(got))
 for d in ("queue", "data"):  # an executor root as setup leaves it
     os.makedirs(os.path.join(ROOT, proto.ROOT[d]))
 open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()

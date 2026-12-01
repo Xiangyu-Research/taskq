@@ -35,12 +35,6 @@ class Why:
 
 
 
-def info(tq, key):
-    """A queued task -> dict(recipe, params, spec) (spec as parsed by taskq.py; {} when it cannot be parsed)."""
-    t = next((t for t in (tq or {}).get("tasks", []) if t["key"] == key), {})
-    return dict(recipe=t.get("recipe"), params=t.get("params") or {}, spec=t.get("spec") or {})
-
-
 def kind_of(sp):
     return sp.get("device") or "gpu"
 
@@ -51,7 +45,7 @@ def out_gb(sp):
     return float(v) if v is not None else float(proto.OUT_GB)
 
 
-def places(recipe, sp):
+def places(sp):
     """Executors this task may go to, in preference order: its step's place in the experiment table, read now (None = executors
     with this worker kind, in machine-table order), intersected with the spec's place (None = no limit). A step missing from
     tables with errors -> SpecError."""
@@ -62,13 +56,11 @@ def places(recipe, sp):
     return [n for n in out if lim is None or n in lim]
 
 
-def progress(s, key, host=None):
+def progress(s, key):
     """Whether the collected state on the store shows progress for this task (done, some epochs, or a checkpoint: the
-    spec's resume). host=None looks at every machine collected. A task whose files could not be read (recorded in stuck
-    while collecting, the store hung) or failed to read (errors) counts as having progress: do not hand it out as new."""
-    for h, d in (s.get("src") or {}).items():
-        if host not in (None, h):
-            continue
+    spec's resume) on any machine collected. A task whose files could not be read (recorded in stuck while collecting, the
+    store hung) or failed to read (errors) counts as having progress: do not hand it out as new."""
+    for d in (s.get("src") or {}).values():
         if key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
             return True
         f = (d.get("tasks") or {}).get(key)
@@ -85,12 +77,16 @@ def site_progress(f):
                             or any((r.get("epochs_done") or 0) > 0 for r in f.get("runs") or []))
 
 
-def holders(views, usable):
-    """Per-executor task views {executor: {key: site_view item}} -> {key: [executors with progress that are usable now]}
-    (usable(name): is an executor, not paused)."""
+def holders(fresh=None):
+    """Half-done tasks on each executor -> {key: [executors]}: per-executor task views {executor: {key: site_view item}}
+    read this pass (fresh), and what relay read at the last pass for the rest (hubstate.sites); paused (taskq pause) or
+    non-executor machines do not count (their tasks are opened up to others to start over)."""
+    import hubstate as HS
+    views = {n: (d or {}).get("tasks") or {} for n, d in HS.sites().items()}
+    views.update(fresh or {})
     out = {}
     for name, tasks in views.items():
-        if usable(name):
+        if M.is_exec(name) and not M.paused(name):
             for key, f in (tasks or {}).items():
                 if site_progress(f):
                     out.setdefault(key, []).append(name)
@@ -167,7 +163,7 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
 
     def one(t):
         rec, sp = specs[t["key"]]
-        opts = places(rec, sp)
+        opts = places(sp)
         if not opts:
             why[t["key"]] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
@@ -236,12 +232,12 @@ def add(step, key, cmd, to, label):
 # ---------------- Slurm top-up ----------------
 def unclaimed(tq, device):
     """Number of unclaimed (free / stale) tasks in the queue whose device is this one."""
-    return sum(1 for t in tq["tasks"] if t["state"] in UNCLAIMED and info(tq, t["key"])["spec"].get("device", "gpu") == device)
+    return sum(1 for t in tq["tasks"] if t["state"] in UNCLAIMED and (t.get("spec") or {}).get("device", "gpu") == device)
 
 
 def training(tq):
     """Number of claimed (running) tasks in the queue that need a GPU."""
-    return sum(1 for t in tq["tasks"] if t["state"] == S_CLAIMED and info(tq, t["key"])["spec"].get("device", "gpu") == "gpu")
+    return sum(1 for t in tq["tasks"] if t["state"] == S_CLAIMED and (t.get("spec") or {}).get("device", "gpu") == "gpu")
 
 
 def topup_plan(tq, counts, qos):

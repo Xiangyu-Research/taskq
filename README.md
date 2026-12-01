@@ -56,9 +56,9 @@ advance = false
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
 `.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
 (the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo. On another machine
-on the hub's host, the commands that run on the hub run in its container (queue/README.md "Commands on the hub"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
-the hub database: when it is older than the code running them (a checkout ahead of the installed taskq), they read a migrated private
-copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass of the installed code.
+on the hub's host, the commands that run on the hub run in its container (queue/README.md "Commands on the hub"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never change
+the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older than the code
+running it is refused (migrate it with an older taskq first); one newer opens read-only.
 
 | file | what it holds |
 |---|---|
@@ -239,7 +239,6 @@ and `bin/taskq` mean the full suite):
 | `queue/flow/` | `test_flow_compile.py`, `test_advance.py` |
 | `queue/advance.py` | `test_advance.py` |
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
-| `queue/feed.py` | `test_feed.py` |
 | `queue/refill.py` | `test_refill.py`, `test_relay.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py` | `test_relay_store.py`, `test_relay.py` |

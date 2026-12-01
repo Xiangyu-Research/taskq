@@ -20,8 +20,7 @@ from common import atomic_write, write_json
 
 Q = proto.QUEUE
 safe = proto.safe
-ONE = ("stopped", "inputs", "released", "failtail")  # one record per task (mark rows)
-MANY = ("skips",)                                     # lines added per task (line rows)
+MANY = ("skips",)  # lines added per task (line rows); every other record kind is one per task (mark rows)
 COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
 
 

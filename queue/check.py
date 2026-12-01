@@ -187,7 +187,7 @@ def check_machines(r):
         r.bad(g, f"{', '.join(clash)}: also another machine's ssh name; xssh takes a machine name first, so rename one of them")
     if st:
         sm = M.MACHINES[st]
-        for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles, the hashes cache and temp files go")):
+        for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles and temp files go")):
             if not sm.get(k):
                 r.bad(g, f"store ({st}) needs {k}: {why}")
         if remote and not sm.get("transfer"):
@@ -359,11 +359,6 @@ def check_locks(r, M, names):
 def check_project(r):
     M = cfg.mtab()
     g = "project"
-    left = os.path.join(cfg.config_dir(), "policy.py")
-    if os.path.isfile(left):
-        r.bad(g, f"{left} is no longer read: settings go in .taskq.toml (taskq machines fields PROJECT_FIELDS), ready and Slurm QOS "
-                 f"in machines.py (ready, each jobs kind's qos), PLACE and labels in the experiment table (step place, label, quiet), "
-                 f"PAUSE and HOLD are switches (taskq pause, taskq hold); move what it holds there and delete it")
     try:
         conf = cfg.project_conf()
     except Exception as e:  # noqa: BLE001
@@ -404,11 +399,6 @@ def check_labels(r):
         r.bad(g, f"merging the labels plugin into the core failed: {e}")
         return
     r.checked(g)
-    for m in cfg.plugins("labels"):
-        old = [k for k in ("STEPS", "QUIET") if k in vars(m)]
-        if old:
-            r.bad(g, f"{' and '.join(old)} in {m.__file__} are no longer read: step display names and steps left out of progress "
-                     f"reports are the experiment table's step fields label and quiet; move them there and delete {', '.join(old)}")
     if ns["PLAN_TITLES"]:
         try:
             got = ns["PLAN_TITLES"]()

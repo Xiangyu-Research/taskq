@@ -34,7 +34,7 @@ def open_db(write=True):
 # ---------------- problems ----------------
 def problems(db):
     """-> ({id: problem dict}, time of the last pass or None)."""
-    if not D.has(db, "problem"):
+    if db is None:
         return {}, None
     return {pid: json.loads(b) for pid, b in db.execute("SELECT id, body FROM problem")}, D.get_meta(db, "checked")
 
@@ -54,7 +54,7 @@ def valid(name):
 
 def notices(db, due_only=True, now=None):
     """-> {name: dict(text, since, at, push)} sorted by name; due_only drops those whose --at is not here yet."""
-    if not D.has(db, "notice"):
+    if db is None:
         return {}
     now = now or time.strftime(TF)
     return {name: dict(text=text, since=since, at=at, push=bool(push))

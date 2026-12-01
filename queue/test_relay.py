@@ -297,24 +297,10 @@ def test_plan():
     old_rtq = RM.rtq
     RM.rtq = lambda name, args, timeout=180, input=None: calls.append(args) or (0, "")
     try:
-        msgs = relay.execute(NAME, [dict(op="rnice", key=K, rkey=A, nice=-101)], S0([mtask(K)]))
+        msgs = relay.execute(NAME, [dict(op="rnice", key=K, nice=-101)], S0([mtask(K)]))
     finally:
         RM.rtq = old_rtq
     assert calls == [f"set-nice --nice -101 -- {A}"] and "nice -101" in msgs[0], (calls, msgs)
-    calls.clear()
-    RM.rtq = lambda name, args, timeout=180, input=None: calls.append(args) or (0, "")
-    try:
-        with patched(relay, hub_nice=lambda k: -102):
-            msgs = relay.execute(NAME, [dict(op="rnice", key=K, rkey=A, nice=-101)], S0([mtask(K)]))
-    finally:
-        RM.rtq = old_rtq
-    assert calls == [] and "after this pass read it" in msgs[0], (calls, msgs)
-    ok("the hub queue's nice changed after the check read it (taskq nice set it over there meanwhile) → not set back")
-    with patched(relay.taskq, read_tasks=lambda: [dict(key=K, nice=-3)]):
-        assert relay.hub_nice(K) == -3 and relay.hub_nice("other") is None
-    with patched(relay.taskq, read_tasks=lambda: (_ for _ in ()).throw(SystemExit("bad lines"))):
-        assert relay.hub_nice(K) is None
-    ok("hub_nice: the hub queue as it is now; not there or unreadable → None (rnice goes ahead as planned)")
     ok("nice changed in the hub queue → follow over there (set-nice); done ones are not changed")
 
     sj = lambda state, **kw: hjob("relay_stage", K, state, **kw)  # noqa: E731
@@ -440,7 +426,7 @@ def test_plan():
     assert nf(acts) == [("beat", K)] and "after 3 automatic retries" in al.get("msg", "") and al["data"]["cls"] == "oom" \
         and f"taskq retry {K}" in al["msg"], (acts, stuck)
     sent, logged, dropped = [], [], []
-    fg = [dict(op="forget", key=K, rkey=A, why="w")]
+    fg = [dict(op="forget", key=K, why="w")]
     hubq = type("Q", (), dict(drop=lambda self, kind, k: dropped.append((kind, k))))()
     with patched(relay.RM, rtq=lambda n, args, **kw: sent.append(args) or (0, "")), patched(events, add=lambda *a, **kw: logged.append(kw)), \
             patched(relay.taskq, ST=lambda: hubq):
@@ -617,13 +603,13 @@ def test_plan():
 
     for state in ("free", "stopped"):
         acts, stuck = relay.plan(S0([mtask(K, "claimed", "other")]), NAME, RS(rtask(A, state)), st)
-        assert ops(acts) == [("drop", K)] and acts[0]["rkey"] == A and not acts[0].get("gone") and not stuck, (state, acts)
+        assert ops(acts) == [("drop", K)] and not acts[0].get("gone") and not stuck, (state, acts)
     acts, _ = relay.plan(S0([mtask(K, "claimed", "other")]), NAME, RS(), st)
     assert ops(acts) == [], acts
     dst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], dropped=1.0)}})
     for mt in ([mtask(K, "claimed", "other")], [mtask(K, "done", "other")], []):
         acts, _ = relay.plan(S0(mt), NAME, RS(), dst)
-        assert ops(acts) == [("drop", K)] and acts[0].get("gone") and acts[0]["rkey"] == K, (mt, acts)
+        assert ops(acts) == [("drop", K)] and acts[0].get("gone"), (mt, acts)
     ok("reassigned to another executor in the hub queue (stopped over there too) → drop the remote task and results; remote task dropped but paths left (dropped) → remove only the paths")
 
     sst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], staged=1500.0)}})
@@ -795,7 +781,7 @@ def test_refcount():
 
     def drop(key):
         seen.clear()
-        msgs = relay.execute(NAME, [dict(op="drop", key=key, rkey=key)], S0([]))
+        msgs = relay.execute(NAME, [dict(op="drop", key=key)], S0([]))
         assert key not in st["keys"][NAME], (key, msgs)
         return [d["paths"] for w, d in seen if w == "drop"], set(ST.cold_of(st, NAME))
     with patched(RM, op=lambda name, what, data=None, **kw: (seen.append((what, data)), 1)[1], rtq=lambda name, cmd: (0, "")), \
@@ -813,7 +799,7 @@ def test_drop_refused():
     queue; a task dropped last time without its results is cleaned as usual."""
     K = "D1_x/tr/0"
     seen, central = [], []
-    acts = [dict(op="drop", key=K, rkey=K), dict(op="release", key=K, why="test")]
+    acts = [dict(op="drop", key=K), dict(op="release", key=K, why="test")]
     rop = lambda name, what, data=None, **kw: (seen.append((what, data)), 1)[1]  # noqa: E731
     with patched(RM, op=rop), patched(relay.taskq, run=lambda args, timeout=300: (central.append(args), (0, "", ""))[1]):
         try:
@@ -936,9 +922,9 @@ def test_refused():
     assert ops(acts) == [("beat", K), ("stage", K)], acts
     ok("plan: refused by the bundle it runs now → drop what was staged and release with no failure; it runs another bundle now → stage again")
 
-    site, why = relay.site_for(NAME, RS(bundle="b1"), st, dict(tasks=[]))
-    assert why is None and "refused this spec" in site.block(K, {}) and site.block(K2, {}) is None, why
-    site, _ = relay.site_for(NAME, RS(bundle="b2"), st, dict(tasks=[]))
+    site = relay.site_for(NAME, RS(bundle="b1"), st, dict(tasks=[]))
+    assert "refused this spec" in site.block(K, {}) and site.block(K2, {}) is None
+    site = relay.site_for(NAME, RS(bundle="b2"), st, dict(tasks=[]))
     assert site.block(K, {}) is None
     ok("assign: an executor does not take a task its queue refused while it runs the same bundle")
 
@@ -960,9 +946,9 @@ def test_beat_lost():
         if calls[-1][0] == "beat":
             return relay.taskq.LOST, K + "\n", ""
         return 0, "", ""
-    acts = [dict(op="beat", key=K), dict(op="beat", key=K2), dict(op="drop", key=K, rkey=K), dict(op="release", key=K, why="x"),
-            dict(op="drop", key=K2, rkey=K2), dict(op="release", key=K2, why="x")]
-    with patched(relay.taskq, run=central), patched(RT, drop_remote=lambda name, k, rk, gone=False: removed.append(k)):
+    acts = [dict(op="beat", key=K), dict(op="beat", key=K2), dict(op="drop", key=K), dict(op="release", key=K, why="x"),
+            dict(op="drop", key=K2), dict(op="release", key=K2, why="x")]
+    with patched(relay.taskq, run=central), patched(RT, drop_remote=lambda name, k, gone=False: removed.append(k)):
         msgs = relay.execute(NAME, acts, S0([]))
     assert calls[0][:2] == ["beat", "--strict"] and set(calls[0][-2:]) == {K, K2}, calls
     assert removed == [K2] and [c for c in calls if c[0] == "release"] == [["release", "--worker", NAME, "--", K2]], (removed, calls)
@@ -1044,6 +1030,20 @@ def test_paused():
         assert NAME not in seen and ("assign", sorted(n for n in M.executors() if n != NAME)) in seen, seen
         assert ("finish", NAME) not in seen and ("finish", "site-res") in seen, seen
     ok("paused executors (taskq pause): no read, assignment or job submission")
+
+
+def test_nobody():
+    """Tasks in the hub queue assigned to a name that is not an executor (left after a rename or removal): feed:nobody with the
+    release command, from run_all even when nothing else runs."""
+    ct = lambda key, state, w: dict(key=key, state=state, assigned=w)  # noqa: E731
+    q_ = dict(tasks=[ct("a/x/0", "claimed", "gone-host"), ct("a/x/1", "claimed", "site-res"), ct("a/x/3", "done", "old")])
+    nb = relay.nobody(q_)
+    assert list(nb) == ["feed:nobody:gone-host"] and "release --worker gone-host" in nb["feed:nobody:gone-host"]["msg"] \
+        and "a/x/0" in nb["feed:nobody:gone-host"]["msg"] and nb["feed:nobody:gone-host"]["data"] == dict(worker="gone-host", n=1, keys=["a/x/0"]), nb
+    assert relay.nobody(None) == {}
+    _, stuck = relay.run_all({"ok": {}, "taskq": {M.hub(): q_}}, dry=True)
+    assert list(stuck) == ["feed:nobody:gone-host"], stuck
+    ok("assigned to a name that is not an executor: feed:nobody with worker, n, keys and the release command; executors and done tasks not reported")
 
 
 def test_held_by():
@@ -1209,12 +1209,14 @@ def test_e2e():
             RM.op(NAME, "no_such_op", {})
         except RM.OldBundle as e:
             return e.bundle, str(e)
+        except RuntimeError as e:
+            return "error", str(e)
     before = lacks()
     for n in (Q, NAME):
         relay.deploy(n, bid, path)
     after = lacks()
-    assert before[0] is None and "no bundle in use yet" in before[1] and after[0] == bid and f"bundle {bid} " in after[1], (before, after)
-    ok("an operation before any bundle is pushed says there is no bundle yet; one the bundle lacks names that bundle")
+    assert before[0] is None and "no bundle in use yet" in before[1] and after[0] == "error" and "usage: site_ops.py" in after[1], (before, after)
+    ok("an operation before any bundle is pushed says there is no bundle yet; one the bundle lacks fails with site_ops' usage line")
     assert relay.RM.current_bundle(Q) == bid
     rs = relay.remote_status(NAME)
     assert rs and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [], rs
@@ -1374,13 +1376,13 @@ def test_e2e():
     def rnice():
         return {r["key"]: r["nice"] for r in (json.loads(x) for x in open(rq) if x.strip())}
     before = open(rq).read()
-    r = RM.set_nice(NAME, [sp["key"]], -7)
-    assert r and r[0] == 0 and rnice() == {sp["key"]: -7}, r
+    msgs = relay.execute(NAME, [dict(op="rnice", key=sp["key"], nice=-7)], {})
+    assert "set to nice -7" in msgs[0] and rnice() == {sp["key"]: -7}, msgs
     after = [json.loads(x) for x in open(rq) if x.strip()]
     assert [dict(r, nice=5) for r in after] == [json.loads(x) for x in before.splitlines() if x.strip()], after
-    r = RM.set_nice(NAME, [sp["key"]], 5)
-    assert r and r[0] == 0 and rnice() == {sp["key"]: 5}, r
-    ok("set_nice (the pass's rnice): only that key's nice in the executor queue changes, the rest of the record as it was")
+    msgs = relay.execute(NAME, [dict(op="rnice", key=sp["key"], nice=5)], {})
+    assert "set to nice 5" in msgs[0] and rnice() == {sp["key"]: 5}, msgs
+    ok("rnice: only that key's nice in the executor queue changes, the rest of the record as it was")
 
     D = os.path.join(RROOT, "data")
     rout = os.path.join(D, sp["out"])
@@ -1515,7 +1517,7 @@ def test_e2e_path(pre):
     keys = ST.keys_of(ST.load_state(), NAME)
     tk = next(r for r in keys if r != sp["key"])
     mine = ST.inputs_of(keys[sp["key"]]) - ST.paths_of(keys[tk])
-    RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
+    RT.drop_remote(NAME, sp["key"], gone=True)
     assert not os.path.exists(os.path.join(D, sp["out"])) and sp["key"] not in ST.keys_of(ST.load_state(), NAME)
     assert not [f for f in os.listdir(os.path.join(D, "logs", "tasks")) if f.startswith(S.safe(sp["key"]))]
     assert os.path.isfile(os.path.join(D, "raw/Set/c1/c1-seg.dat")) and set(ST.cold_of(ST.load_state(), NAME)) == mine, ST.load_state().get("cold")
@@ -1526,7 +1528,7 @@ def test_e2e_path(pre):
     assert f"{sp['key']}: {nin} input files, 0 not over there yet" in said and not ST.cold_of(ST.load_state(), NAME), (said, ST.load_state().get("cold"))
     ok("staging a task whose inputs are cold takes them out of cold and sends nothing")
 
-    RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
+    RT.drop_remote(NAME, sp["key"], gone=True)
     assert relay.cleanup(NAME, dict(free=10 ** 18)) == ([], False) and os.path.isfile(os.path.join(D, "raw/Set/c1/c1-seg.dat"))
     notes, freed = relay.cleanup(NAME, dict(free=0))
     assert freed and f"cleanup: removed {len(mine)} unused input paths" in notes[0], notes
@@ -1599,7 +1601,7 @@ def test_ws():
             col = RM.store_op("collect", dict(specs=[{k: sp.get(k) for k in proto.COLLECT_FIELDS}]))
             assert col["tasks"][key]["final"], col
             before = walk(D)
-            assert RT.drop_remote(NAME, key, key) is None
+            assert RT.drop_remote(NAME, key) is None
             gone = {p for p, _ in before} - {p for p, _ in walk(D)}
             assert not os.path.exists(copy) and all(C.under(p, sp["out"]) or S.safe(key) in p for p in gone), gone
             assert not os.path.exists(os.path.join(D, proto.ABS)) or not os.listdir(os.path.join(D, proto.ABS)), "empty parents go"
@@ -1938,10 +1940,8 @@ def test_parallel_same_target(sp):
         assert not errs, errs
         assert [c[:2] for c in calls] == [("have", calls[0][1]), ("push", calls[0][1]), ("pushed", 0), ("have", 0)] and calls[0][1] > 0, calls
         assert calls[3][2] != calls[0][2], calls
-        with RT.target_lock(NAME), RT.target_lock(NAME):  # nested in one thread: no self-deadlock
-            pass
     finally:
-        RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
+        RT.drop_remote(NAME, sp["key"], gone=True)
         relay.cleanup(NAME, dict(free=0))
     ok("two stagings of the same inputs to one executor at once: one at a time, pushed once, the second finds them there")
 
@@ -2065,6 +2065,7 @@ if __name__ == "__main__":
     test_refcount()
     test_fresh_site()
     test_paused()
+    test_nobody()
     test_log_site()
     test_held_by()
     test_plan()

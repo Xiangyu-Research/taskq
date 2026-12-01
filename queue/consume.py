@@ -5,7 +5,6 @@ Differences between executors (Slurm, resident, GPU pad, several per GPU, waitin
     python3 consume.py              (worker_start.sh → here)
     python3 consume.py --selftest   run in a new bundle before switching: exit 0 when imports, script syntax and the handoff format are fine
 """
-import importlib.util
 import json
 import os
 import re
@@ -29,8 +28,6 @@ X = proto.EXIT
 PY = sys.executable or "python3"
 TASKQ = os.path.join(HERE, "taskq.py")
 RUN_TASK = os.path.join(HERE, "run_task.sh")
-BUILTIN = ("slurm", "resident", "gpu_pad", "drain", "gpu_idle", "gpu_share")
-HOOKS = ("active", "setup", "admit", "env", "before_start", "tick", "idle", "on_exit")
 # what the worker does instead when a hook raises (Worker.guard; idle and get_end say it where they are called)
 HOOK_FALLBACK = dict(active="using the plugin anyway, so its admit still decides", setup="keeping the plugin, its settings may be incomplete",
                      admit="not claiming now", before_start="starting anyway", env="env vars for run_task.sh unchanged",
@@ -148,17 +145,10 @@ def kill(pid, sig):
         pass
 
 
-def load(path, name):
-    s = importlib.util.spec_from_file_location(name, path)
-    m = importlib.util.module_from_spec(s)
-    sys.modules[name] = m
-    s.loader.exec_module(m)
-    return m
-
-
 def plugin_list():
-    """→ [(name, plugin)]: the core consumers/ in BUILTIN order."""
-    return [(n, load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)) for n in BUILTIN]
+    """→ [(name, plugin)]: the core consumers/, in the order their hooks run."""
+    from consumers import drain, gpu_idle, gpu_pad, gpu_share, resident, slurm
+    return [(m.__name__.rpartition(".")[2], m) for m in (slurm, resident, gpu_pad, drain, gpu_idle, gpu_share)]
 
 
 def hook(p, name):
@@ -233,12 +223,7 @@ class Worker:
         self.plugins = []
         self.hook_err = {}  # (plugin, hook) → (last error, when it was logged)
         self.end_by = "?"   # the plugin that set get_end
-        try:
-            cands = plugin_list()
-        except Exception as e:  # noqa: BLE001
-            say(f"!! cannot read consumer plugins ({e}); using the core ones only")
-            cands = [(n, load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)) for n in BUILTIN]
-        for name, p in cands:
+        for name, p in plugin_list():
             a = hook(p, "active")
             if a is not None:
                 ok, on = self.guard(name, "active", a, self)
@@ -1014,8 +999,7 @@ class Worker:
 
 
 def selftest():
-    for n in BUILTIN:
-        load(os.path.join(HERE, "consumers", n + ".py"), "taskq_consumer_" + n)
+    plugin_list()
     for s in ("run_task.sh", "worker_start.sh"):
         subprocess.run(["bash", "-n", os.path.join(HERE, s)], check=True)
     for s in ("taskq.py", "spec.py"):

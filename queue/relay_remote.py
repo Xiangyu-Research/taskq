@@ -23,8 +23,8 @@ import remote as R  # noqa: E402
 
 
 class OldBundle(RuntimeError):
-    """The bundle in use on that machine has no such script or operation (it is older than this core); bundle None: there is no
-    bundle in use there yet (a new root, before a pass first pushes one)."""
+    """The bundle in use on that machine has no such script (it is older than this core); bundle None: there is no bundle in use
+    there yet (a new root, before a pass first pushes one)."""
 
     def __init__(self, bundle, script, what):
         self.bundle = bundle
@@ -123,12 +123,6 @@ def rtq(name, args, timeout=180, input=None):
     return None if rc in (proto.EXIT["timeout"], 255) else (rc, (out + err).strip())
 
 
-def set_nice(name, keys, nice):
-    """Change only the stored nice of keys in that executor's queue (taskq.py set-nice there) → (exit code, output); None when
-    unreachable."""
-    return rtq(name, f"set-nice --nice {int(nice)} -- " + " ".join(shlex.quote(k) for k in keys))
-
-
 def run_lines(argv, input, timeout, say):
     """Run a command → (exit code, stdout, stderr); pass stderr to say line by line (long transfers and archives show progress
     while running). Timeout → 124. stdin, stdout and stderr each get their own thread (communicate also reads stderr and drops
@@ -167,21 +161,14 @@ def run_lines(argv, input, timeout, say):
 
 def op(name, what, data=None, timeout=600, say=None, script="site_ops.py", bundle=None):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
-    Failure → RuntimeError; the bundle there has no such script or operation, or there is none → OldBundle. Local machines
+    Failure → RuntimeError; the bundle there has no such script, or there is none → OldBundle. Local machines
     (ssh=None) run the bundle in their own root too, same as remote ones.
     say: if given, pass remote progress (stderr) to it line by line while running.
     script: another script under queue/ in the bundle with the same calling convention (migrate.py root).
     bundle: run in code/<bundle> instead of the bundle in use (prefix)."""
     sh = cfg.bundle_rel("queue", script)
-    check_op = ("import ast, sys\n"
-                "p, op = sys.argv[1], 'op_' + sys.argv[2]\n"
-                "t = ast.parse(open(p).read())\n"
-                "sys.exit(0 if any(isinstance(n, ast.FunctionDef) and n.name == op for n in t.body) else 1)")
-    guard = f"[ -f {shlex.quote(sh)} ]"
-    if script == "site_ops.py":
-        guard = f"{{ {guard} && python3 -c {shlex.quote(check_op)} {shlex.quote(sh)} {shlex.quote(what)}; }}"
     cd = code_dir(name, bundle)
-    guard += f" || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
+    guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
     cmd = f"{prefix(name, guard, bundle)} {py(name)} {sh} {what}"
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
