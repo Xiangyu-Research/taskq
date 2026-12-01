@@ -107,6 +107,10 @@ ok("move: stopped in the hub queue only, its executor not contacted", rc == 0 an
    and f"{k}: stopped; the hub stops it on site-res at its next pass; sent only to site-slurm once released" in b.getvalue(), b.getvalue())
 ok("move: only() sends it only to the target", I.only() == {k: dict(to="site-slurm", restart=False)})
 ok("move while one is under way: refused", cli("move", k, "--to", "site-slurm2") == taskq.REFUSED)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+import wait as W  # noqa: E402
+ok("wait: a task stopped by a move under way has not settled; another stopped task has", k in W.moving()
+   and W.verdict("running", "stopped", True, k in W.moving()) is None and W.verdict("running", "stopped", True) == "other")
 I.run()
 ok("pass while still claimed: still stopped, waiting", taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
 tq("release", "--worker", "site-res", k)

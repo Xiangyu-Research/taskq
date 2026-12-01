@@ -5,7 +5,7 @@
 
 Each task's word is the one taskq status shows (queue/taskstate.py, as of the last pass for executors). --until (default
 settled): running = running, overdue, coming back or done; done; failed = failed or spec unreadable; settled = done, failed, spec
-unreadable or stopped. A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
+unreadable or stopped (a task stopped by a `taskq move` under way has not settled: the move resumes it). A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
 --every seconds (default 60), doubling up to 10 minutes. --timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):
 0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 124 timed out.
 """
@@ -36,7 +36,15 @@ def words():
     return {k: NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
 
 
-def verdict(want, w, seen):
+def moving():
+    """-> keys an active `taskq move` will resume once released."""
+    import intents as I
+    return set(I.only())
+
+
+def verdict(want, w, seen, moved=False):
+    if w == "stopped" and moved:
+        return None
     if w is None or (w == "not_queued" and seen):
         return "gone"
     if w in P.WAIT_UNTIL[want]:
@@ -60,6 +68,7 @@ def main(argv):
     end, step, last, seen, out = time.time() + a.timeout, a.every, {}, set(), {}
     while True:
         cur, queued = words()
+        mv = moving()
         seen |= queued & set(a.keys)
         for k in a.keys:
             if k in out:
@@ -68,7 +77,7 @@ def main(argv):
             if w != last.get(k, ""):
                 print(f"{datetime.now():%H:%M} {k}: {P.TASK_WORDS.get(w, w) if w else 'not known'}", flush=True)
                 last[k] = w
-            v = verdict(a.until, w, k in seen)
+            v = verdict(a.until, w, k in seen, k in mv)
             if v:
                 out[k] = v
         if len(out) == len(a.keys):
