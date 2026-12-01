@@ -6,6 +6,7 @@ dir holding the scheduler code). Commands in the bundle do not get the local TAS
 come from the bundle's .taskq.toml, TASKQ_MACHINE says which machine it is and TASKQ_ROOT gives the root.
     python3 queue/test_relay_bundle.py
 """
+import ast
 import json
 import os
 import re
@@ -330,6 +331,36 @@ def test_in_bundle(T, bid, path):
        "export (reaches the plugin; what is missing is data, not modules)")
 
 
+HUB_ONLY = ("check", "db", "events", "hubstate", "intents", "notice", "refill", "relay", "relay_remote", "relay_store", "switches",
+            "taskstate", "web")
+
+
+def test_runtime_imports():
+    mods = {}
+    for d in ("queue", "queue/consumers", "sites", "sync", "monitor"):
+        for f in os.listdir(os.path.join(CORE, d)):
+            if f.endswith(".py") and not f.startswith("test_"):
+                mods.setdefault(f[:-3], set()).add(f"{d}/{f}")
+    bad = []
+    for f in B.RUNTIME:
+        p = os.path.join(CORE, f)
+        if not (f.endswith(".py") or f.startswith("bin/")) or not os.path.isfile(p):
+            continue
+        for n in ast.walk(ast.parse(open(p).read())):
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                names = [n.module]
+            else:
+                continue
+            for m in (x.split(".")[0] for x in names):
+                if m in mods and not mods[m] & set(B.RUNTIME) and m not in HUB_ONLY:
+                    bad.append(f"{f}:{n.lineno} imports {m}")
+    assert not bad, bad
+    ok("bundle contents: every core module a bundled file imports (at any depth) is in RUNTIME, except the hub-only ones it imports "
+       "only on hub paths (HUB_ONLY)")
+
+
 def test_scope_and_id(T):
     """The bundle has only the scheduler files executors need (RUNTIME) plus the bundle setting minus bundle_skip; the name depends
     only on content. Here bundle is replaced with testdata (as the project) and bundle_skip with */bin/*, */test_* and
@@ -436,6 +467,7 @@ def main():
         test_source_files_from_commit()
         test_rules_from_commit(T)
         test_secrets()
+        test_runtime_imports()
         test_source_files_submodule(T)
         bid, path = test_bundle(T)
         test_in_bundle(T, bid, path)

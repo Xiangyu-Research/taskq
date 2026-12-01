@@ -103,9 +103,9 @@ RUNTIME = (
     "queue/setup.sh", "queue/jobs.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
-    # used by store operations (site_ops export, push, pull, collect, archive)
+    # used by store operations (site_ops export, push, pull, collect, archive; workspace copies and merges)
     "sites/names.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
-    "queue/archive_task.sh",
+    "queue/archive_task.sh", "queue/ws_merge.py", "queue/ws.py",
     # run over there by self migrate (migrate.py root, from the new bundle before it is switched)
     "queue/migrate.py")
 CODE = (".py", ".sh", ".R", ".sbatch")
