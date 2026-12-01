@@ -109,15 +109,6 @@ r = run("push", HOST, src, "st/pushed", lst)
 dst = os.path.join(HOME, "st/pushed")
 ok("push exit code 0", r.returncode == 0)
 ok("push content and mtime match", same(src, dst, FILES))
-sys.path[:0] = [os.path.join(os.path.dirname(HERE), "queue"), HERE]
-import proto  # noqa: E402
-import tunnel as TN  # noqa: E402
-_p = os.path.join(T, "res_probe")
-open(_p, "w").write("abc")
-os.utime(_p, ns=(1700000000000000000, 1700000000000000000))
-ok("same size, mtime equal to the whole second (a scratch filesystem keeps whole seconds) → already there; another second → "
-   "not; the tunnel's copy of the resolution is proto's",
-   TN.MTIME_RES == proto.MTIME_RES and TN.same(_p, 3, 1700000000123456789) and not TN.same(_p, 3, 1700000001000000000))
 ok("push keeps the mode", os.stat(os.path.join(dst, "a/b/y.bin")).st_mode & 0o777 == 0o600)
 ok("push: no .tunnelpart left, work dir there deleted", not any(p.endswith(".tunnelpart") for p in tree(dst)) and not os.listdir(RWD))
 
@@ -129,7 +120,7 @@ other = os.urandom(FILES["top.pth"])
 open(tp, "wb").write(other)
 os.utime(tp, ns=(MT, MT))
 os.chmod(os.path.join(dst, "z.bin"), 0o600)
-os.utime(os.path.join(dst, "z.bin"), ns=(MT + 1, MT + 1))
+os.utime(os.path.join(dst, "z.bin"), ns=(MT + 10 ** 9, MT + 10 ** 9))
 os.unlink(os.path.join(dst, "a/b/y.bin"))
 os.symlink(os.path.join(src, "a/b/y.bin"), os.path.join(dst, "a/b/y.bin"))
 r = run("push", HOST, src, "st/pushed", lst)
@@ -228,6 +219,14 @@ ok("pull first round drops two: retry only those in the same run, exit 0, all ma
 sys.path.insert(0, HERE)
 os.environ.update({k: ENV[k] for k in ("TUNNEL_URL", "TUNNEL_BIND", "TUNNEL_LOCK", "TUNNEL_TEST_REQUIRE_UA", "TUNNEL_IDLE")})
 import tunnel  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
+import proto  # noqa: E402
+_p = os.path.join(T, "res_probe")
+open(_p, "w").write("abc")
+os.utime(_p, ns=(1700000000000000000, 1700000000000000000))
+ok("same size, mtime equal to the whole second (a scratch filesystem keeps whole seconds) → already there; another second → "
+   "not; the tunnel's copy of the resolution is proto's",
+   tunnel.MTIME_RES == proto.MTIME_RES and tunnel.same(_p, 3, 1700000000123456789) and not tunnel.same(_p, 3, 1700000001000000000))
 sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srv"))
 url, tok = sv.open(), sv.token
 
@@ -652,7 +651,7 @@ ok("listing over ssh: every regular file under the path with its size and mtime"
 ok("listing: only the rels asked for (a missing one left out); a file path; a missing path",
    listed(HOST, "st/cp/proj", ["top.json", "nope"]) == ["dir", {"top.json": [2, MT]}]
    and listed(HOST, "st/cp/proj/top.json") == ["file", {"": [2, MT]}] and listed(HOST, "st/none") == ["none", {}])
-os.utime(os.path.join(cpdst, "top.json"), ns=(MT + 1, MT + 1))
+os.utime(os.path.join(cpdst, "top.json"), ns=(MT + 10 ** 9, MT + 10 ** 9))
 open(os.path.join(T, "clist"), "w").write("sub1/b.txt\ntop.json\nlogs/x.log\n")
 os.unlink(os.path.join(cpdst, "logs/x.log"))
 r = run("check", HOST, csrc, "st/cp/proj", os.path.join(T, "clist"))
