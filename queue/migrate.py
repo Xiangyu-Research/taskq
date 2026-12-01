@@ -106,6 +106,8 @@ OLD_BLOB_NAME = re.compile(r"[0-9a-f]{64}")
 OLD_BLOB_STAT = ".st"
 OLD_PINS = "pins"
 OLD_HASHES = "hashes.db"
+OLD_VIEW_LOCK = "view.lock"
+OLD_INCOMPLETE = ".incomplete"
 OLD_LINKSET = "linkset"
 OLD_VIEWS = "views"
 TMP7 = ".format7" + proto.TMP
@@ -330,10 +332,11 @@ def to_file7(p, t, st, copy):
 
 def links7(D, B, R, dry):
     """Every symlink under data dir D resolving to a file in blobs dir B becomes a real file (to_file7). -> counts; keep: (dev,
-    inode) of the blobs a dry run would link (they stay in use)."""
+    inode) of the blobs a dry run would link (they stay in use); markers: the half-built view markers (in dirs two levels deep
+    or more, where views are)."""
     pre = tuple({os.path.join(x, OLD_BLOBS) + "/" for x in (R, os.path.realpath(R))} | {os.path.realpath(B) + "/"})
     rb = os.path.realpath(B) + "/"
-    n = dict(linked=0, copied=0, copy_bytes=0, other=0, dangling=[], failed=[], keep=set())
+    n = dict(linked=0, copied=0, copy_bytes=0, other=0, dangling=[], failed=[], keep=set(), markers=[])
     stack = [D] if os.path.isdir(D) else []
     while stack:
         d = stack.pop()
@@ -349,6 +352,8 @@ def links7(D, B, R, dry):
             if not e.is_symlink():
                 if e.is_dir(follow_symlinks=False):
                     stack.append(e.path)
+                elif e.name == OLD_INCOMPLETE and os.sep in os.path.relpath(d, D) and e.is_file(follow_symlinks=False):
+                    n["markers"].append(e.path)
                 continue
             rel = os.path.relpath(e.path, D)
             try:
@@ -444,8 +449,13 @@ def root7(ctx, say, dry):
         if not dry:
             raise Stop(msg + f" (nothing removed from {OLD_BLOBS}/ yet; fix them, then run again)")
         say("data: " + msg)
-    old = [p for p in (os.path.join(S, OLD_PINS), *(os.path.join(S, OLD_HASHES) + x for x in ("", "-wal", "-shm", "-journal")))
-           if os.path.lexists(p)]
+    if not dry:
+        for p in n["markers"]:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(p)
+    say(f"data: {len(n['markers'])} half-built view markers ({OLD_INCOMPLETE}) {w}removed")
+    old = [os.path.join(S, x) for x in (OLD_PINS, OLD_VIEW_LOCK, *(OLD_HASHES + y for y in ("", "-wal", "-shm", "-journal")))]
+    old = [p for p in old if os.path.lexists(p)]
     if not dry:
         for p in old:
             shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
@@ -521,7 +531,8 @@ STEPS = [Step(4, "release 2: smoke tasks, executor switch files, per-machine fai
          Step(6, "hub loop without watches or due times: the hub's watch.json, its meta pass_due and old wake files, the agents' "
                  "watch files removed", hub=hub6, root=root6),
          Step(7, "inputs as plain files by path: each data symlink into the blobs becomes a hard link of its blob; unused blobs, their "
-                 "records, pins and the sha256 cache removed; input link sets become path lists, the view registry becomes cold paths",
+                 "records, pins, view markers, the view lock and the sha256 cache removed; input link sets become path lists, the view "
+                 "registry becomes cold paths",
               hub=hub7, root=root7)]
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
 

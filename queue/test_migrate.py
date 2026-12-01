@@ -608,7 +608,8 @@ def blob7(R, c):
 
 def mk_root7(r, blobs_at=None):
     """A root in format 6: blob a used by two data paths, b by one (relative link), c by none, d a hard link of a data file;
-    records, a temp file, pins and the sha256 cache; data symlinks into the blobs, one dangling into them, two elsewhere."""
+    records, a temp file, pins, the view lock and the sha256 cache; data symlinks into the blobs, one dangling into them, two
+    elsewhere; a half-built view's marker, and one in a dir too shallow to be a view."""
     os.makedirs(r)
     R = os.path.realpath(r)
     if blobs_at:
@@ -626,7 +627,10 @@ def mk_root7(r, blobs_at=None):
     wb(os.path.join(S, MG.OLD_PINS, "k.json"), b"{}")
     for x in ("", "-wal"):
         wb(os.path.join(S, MG.OLD_HASHES + x), b"db")
+    wb(os.path.join(S, MG.OLD_VIEW_LOCK), b"")
     wb(os.path.join(D, "ds", "real.txt"), b"real")
+    wb(os.path.join(D, "ds", "b", MG.OLD_INCOMPLETE), b"")
+    wb(os.path.join(D, "ds", MG.OLD_INCOMPLETE), b"")
     elsewhere = wb(os.path.join(os.path.dirname(R), os.path.basename(R) + "_elsewhere.txt"), b"x")
     for rel, t in (("ds/a/x.npy", blob7(R, "a")), ("ds/b/x.npy", blob7(R, "a")),
                    ("ds/c/y.npy", os.path.relpath(blob7(R, "b"), os.path.join(D, "ds", "c"))), ("ds/d/z.npy", blob7(R, "e")),
@@ -679,6 +683,8 @@ def left7(R):
     return (all(os.path.islink(os.path.join(D, r)) for r in ("ds/d/z.npy", "ds/e/o.txt", "ds/f/l.txt"))
             and os.path.isdir(os.path.join(R, OB)) and not os.path.lexists(os.path.join(S, MG.OLD_PINS))
             and not any(os.path.lexists(os.path.join(S, MG.OLD_HASHES + x)) for x in ("", "-wal"))
+            and not os.path.lexists(os.path.join(S, MG.OLD_VIEW_LOCK)) and not os.path.lexists(os.path.join(D, "ds/b", MG.OLD_INCOMPLETE))
+            and os.path.isfile(os.path.join(D, "ds", MG.OLD_INCOMPLETE))
             and not [f for dp, _, fs in os.walk(os.path.join(R, OB)) for f in fs if "." in f]
             and not [f for dp, _, fs in os.walk(D) for f in fs if f.endswith(MG.TMP7)])
 
@@ -688,11 +694,12 @@ R7 = mk_root7(os.path.join(S7, "dry"))
 t7 = tree7(S7)
 out = root7(R7, dry=True)
 ok(f"step 7 dry: nothing changes ({diff(t7, tree7(S7))[:5]})", diff(t7, tree7(S7)) == [])
-ok(f"step 7 dry: counts the links to convert, the blobs, records and temp files that would go (not the blobs the links keep), "
-   f"the state files ({out})",
+ok(f"step 7 dry: counts the links to convert, the view markers, the blobs, records and temp files that would go (not the blobs "
+   f"the links keep), the state files ({out})",
    "data: 3 symlinks into blobs/ would be replaced by a hard link of their blob; 2 symlinks elsewhere left" in out
    and "1 dangling symlinks into blobs/ left: ds/d/z.npy -> " in out
-   and "state: would be removed: state/pins, state/hashes.db, state/hashes.db-wal" in out
+   and "data: 1 half-built view markers (.incomplete) would be removed" in out
+   and "state: would be removed: state/pins, state/view.lock, state/hashes.db, state/hashes.db-wal" in out
    and "blobs: 1 blob files no data path uses would be removed (600 B), 4 records (.st) and 1 temp files would be removed" in out
    and f"blobs: 3 files (6.0 kB) would stay: hard links of data files; remove {R7}/blobs by hand" in out)
 
@@ -708,17 +715,19 @@ cv = converted(R7)
 ok(f"step 7: each data symlink into the blobs is now a hard link of its blob, content and mtime as before ({cv})",
    cv == {r: True for r in CONV} and os.stat(blob7(R7, "a")).st_nlink == 3 and os.stat(blob7(R7, "b")).st_nlink == 2)
 ok("step 7: a reader that opened a path before reads on to the end, the same file", head + rest == BODY["a"] and same_inode)
-ok(f"step 7: the unused blob, every record and temp file, pins and the sha256 cache gone; the dangling link and links "
-   f"elsewhere, the blob dir, the blobs data paths use and the data file's hard link left ({out})",
+ok(f"step 7: the unused blob, every record and temp file, pins, the view lock, the view marker and the sha256 cache gone; the "
+   f"dangling link and links elsewhere, the blob dir, the blobs data paths use, the data file's hard link and the marker outside "
+   f"a view left ({out})",
    not os.path.exists(blob7(R7, "c")) and os.stat(blob7(R7, "d")).st_nlink == 2 and left7(R7)
    and "data: 3 symlinks into blobs/ replaced by a hard link of their blob; 2 symlinks elsewhere left" in out
+   and "data: 1 half-built view markers (.incomplete) removed" in out
    and "blobs: 1 blob files no data path uses removed (600 B), 4 records (.st) and 1 temp files removed" in out
    and f"blobs: 3 files (6.0 kB) stay: hard links of data files; remove {R7}/blobs by hand once the trainings started before "
        "the cutover have ended" in out)
 t7 = tree7(R7)
 out = root7(R7)
 ok(f"step 7 again: nothing changes, nothing to do ({diff(t7, tree7(R7))[:5]} {out})",
-   diff(t7, tree7(R7)) == [] and "data: 0 symlinks" in out and "removed: nothing" in out and "0 blob files" in out
+   diff(t7, tree7(R7)) == [] and "data: 0 symlinks" in out and "0 half-built view markers" in out and "removed: nothing" in out and "0 blob files" in out
    and "0 records" in out)
 
 R7 = mk_root7(os.path.join(S7, "halfway"))

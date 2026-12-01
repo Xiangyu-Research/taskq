@@ -61,9 +61,7 @@ LITERALS = {
     "taskq_stage_": r"taskq_stage_",
     "taskq_gpu_pad_": r"taskq_gpu_pad_",
     "@@JSON": r"@@JSON",
-    "view.lock": r"view\.lock",
-    "state/pins": r"""state/pins|['"]state['"],\s*['"]pins['"]""",  # reading it as a proto.ROOT key (sub(R, "pins")) does not count
-    ".incomplete": r"\.incomplete",
+    "data.lock": r"data\.lock",
     "MANIFEST.json": r"MANIFEST\.json",
     "code/current": r"code/current",
     ".relay_in": r"\.relay_in",
