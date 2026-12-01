@@ -154,7 +154,7 @@ RECIPE_KEYS = ("params",)
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
 WS_FIELDS = {
     "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
-    "step": ("list", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
+    "step": ("steps", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
 }
 WS_STEP_FIELDS = {
     "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),

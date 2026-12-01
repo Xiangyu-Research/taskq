@@ -363,7 +363,7 @@ r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.ar
                     "hasattr(recipes, 'check_toy'), hasattr(recipes, 'listed_inputs'))", HERE],
                    capture_output=True, text=True, env=dict(os.environ))
 ok("test plugins: recipes and their verify and pick functions merge; plugin functions do not enter the core module",
-   r.stdout.split() == ["['command',", "'toy']", "['toy',", "'toy_infer']", "['toy']", "False", "False"])
+   r.stdout.split() == ["['command',", "'toy',", "'ws']", "['toy',", "'toy_infer']", "['toy']", "False", "False"])
 
 # project lookup (project.py): --project (passed to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the current dir; cfg's repo root: TASKQ_REPO > embedded > found project > CORE
 import project  # noqa: E402
