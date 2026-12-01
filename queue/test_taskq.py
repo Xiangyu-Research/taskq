@@ -293,11 +293,9 @@ def skipped_by(k):
 
 
 sk0 = skipped_by(SWK)
-rc1, _ = tq2("unskip", "--worker", "other-host", SWK)
-sk1 = skipped_by(SWK)
-rc2, _ = tq2("unskip", SWK)
-check("unskip --worker: removes only that machine's skip record; without --worker: removes all and deletes the record file",
-      sorted(sk0) == ["other-host", "res-host"] and rc1 == 0 and sk1 == ["res-host"] and rc2 == 0 and skipped_by(SWK) == []
+rc1, out1 = tq2("retry", SWK)
+check("retry: removes every skip record of the key and deletes the record file",
+      sorted(sk0) == ["other-host", "res-host"] and rc1 == 0 and "2 skip(s)" in out1 and skipped_by(SWK) == []
       and not os.path.exists(os.path.join(TQ2, "skips", taskq.safe(SWK))))
 TQ1, taskq.TQ = taskq.TQ, TQ2
 tq2("release", "--worker", "site-a", SWK, "--skip", "A: does not fit")
@@ -306,8 +304,6 @@ row = next(t for t in taskq.S.json_in(subprocess.run([sys.executable, os.path.jo
                                                       capture_output=True, text=True).stdout)["tasks"] if t["key"] == SWK)
 check("status --json: skipped_by (skips stay until taskq retry); retry_at empty for a task that did not fail on an executor",
       row["skipped_by"] == ["site-a", "site-b"] and row["retry_at"] == {} and taskq.skipped(SWK) == {"site-a", "site-b"})
-rc, out = tq2("retry", "--site", "site-a", SWK)
-check("retry --site: removes that executor's skips only", rc == 0 and "1 skip(s)" in out and taskq.skipped(SWK) == {"site-b"})
 had = os.path.exists(os.path.join(TQ2, "failtail", taskq.safe(UM)))
 rc, out = tq2("forget", UM)
 check("forget: clears the failure record of a task in this queue so it is claimed again",
@@ -1321,8 +1317,6 @@ try:
           rc == 0 and not contacted and taskq.fail_tail("D1_a/V_s/0") is None and "D1_a/V_s/0: removed the failure record" in out
           and "D1_a/V_s/0: assigned to site-slurm2; if it failed there, the hub clears that failure at its next pass" in out
           and out.count("assigned to") == 1)
-    rc, out = hub_main("retry", "--worker", "site-slurm", "D1_a/V_s/0")
-    check("retry --worker <another executor> on the hub: no line about the executor holding it", rc == 0 and "assigned to" not in out)
     taskq.here = lambda: "site-slurm2"
     rc, out = hub_main("nice", "--nice", "4", "D1_a/V_s/0")
     check("set-nice in an executor queue (not the hub): only the local queue", rc == 0 and nices()["D1_a/V_s/0"] == 4 and "assigned to" not in out)
@@ -1401,7 +1395,7 @@ XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
 rc, out = tqe(in_task, "add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE")
 rcs = [tqe(in_task, *c)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
-                                       ("set", "x/h1", "cmd=false"), ("unskip", "x/h1"), ("take", "--worker", "w", "--assign", "x/h1"))]
+                                       ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "--assign", "x/h1"))]
 check("inside a task's command on an executor: add and the other hub queue edits are refused (exit 2), the executor queue is unchanged",
       rc == X_NOQ and set(rcs) == {X_NOQ} and "edits the hub" in out and "j2/job" in out and "without TASKQ_ROOT" in out
       and not keys_in(XQ))

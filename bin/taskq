@@ -149,9 +149,9 @@ def cmd_status(argv, prog):
     hub = tq.here() == tq.queue_host()
     if "--all" in argv and ("--json" in argv or not hub):
         return call("overview", [a for a in argv if a != "--all"], prog)
-    if hub and not {"--json", "--queue"} & set(argv):
+    if hub and "--json" not in argv:
         return call("summary", argv, prog)
-    return call("taskq", ["status", *[a for a in argv if a != "--queue"]], "taskq")
+    return call("taskq", ["status", *argv], "taskq")
 
 
 def status_doc():
@@ -236,10 +236,7 @@ def cmd_version(argv, prog):
 
 SPEC_DOC = {
     "shell": ("<recipe> k=v... | --spec <JSON> | --stdin", "shell line for run_task.sh (expanded for this machine)"),
-    "done": ("<recipe> k=v... | --spec <JSON> | --stdin", "0 when done, 1 not done, 2 bad spec, 5 data dir unreadable"),
     "resolve": ("<recipe> k=v...", "resolved spec (JSON, one line)"),
-    "lookup": ("<key>", "find a task by key (experiment table first, then the queue) and print its spec (JSON)"),
-    "outputs": ("<key>|--spec <JSON>|--stdin [--sh]", "outputs of this task (JSON); --sh: shell line for archive_task.sh"),
     "collect": ("--json < input.json", "this machine's training state (for cross-version reads): prints one @@JSON line"),
 }
 
@@ -257,15 +254,15 @@ TREE = {
     "log": Cmd("one task's training parts, event log rows and hub jobs for one data dir (<key> --data DIR [--json]; scripts read it)",
                py("tasklog", prog="taskq log"), own_help=True, hidden=True),
     "status": Cmd("on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks)", cmd_status,
-                  "[--all] [--json] [--queue] [words...]",
+                  "[--all] [--json] [words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last pass;\n"
                   "monitor/summary.py). --all: every task grouped by state; <words>: tasks whose key has every word.\n"
-                  "--queue, or not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
+                  "Not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
                   "On another machine on the hub's host it runs in the hub's container (--here: this machine).\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
-    "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here, the hub's next pass clears it on the executor (--site, --exp, --all-failed; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", py("taskq", "retry"), own_help=True),
+    "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here, the hub's next pass clears it on the executor (<key>...; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", py("taskq", "retry"), own_help=True),
     "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only, --hold: hold their downstream steps); one in use is stopped "
               "(on its executor at the hub's next pass) and removed once released (-n: only show)", py("intents", "rm"), own_help=True),
     "move": Cmd("send a task to one executor (--to; stops it where it is first; --restart: start over though half-done elsewhere)",
@@ -511,8 +508,6 @@ def main(argv):
         return USAGE
     name, rest, prog = argv[0], argv[1:], f"taskq {argv[0]}"
     sys.path.insert(0, os.path.join(CORE, "queue"))
-    if name == "help":  # taskq help [command...] = taskq [command...] --help
-        return main([*rest, "--help"]) if rest else main(["--help"])
     node = TREE.get(name)
     if node is None:
         return unknown(name, list(TREE), "taskq")

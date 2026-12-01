@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The hub queue in the hub database (qstore.DbStore) against the queue dir (qstore.FileStore):
-  1. the same taskq.py commands (add, stop, take, beat, release --failed / --skip, missing, nice, resume, unskip, input-ok, rm)
+  1. the same taskq.py commands (add, stop, take, beat, release --failed / --skip, missing, nice, resume, retry, input-ok, rm)
      run against a queue dir and against a database leave the same `status --json` (times aside);
   2. a half-made claim (made, info never written) is stale in both after the same time;
   3. hub_db() picks the database on the hub, the queue dir with TASKQ_DIR or an executor root; TASKQ_QSTORE forces either.
@@ -94,7 +94,7 @@ def script(where):
              ("resume", k0),
              ("stop", "--why", "again", k0),
              ("take", "--worker", "siteC", "--assign", k2),
-             ("unskip", "--worker", "siteB", k2),
+             ("retry", k2),
              ("input-ok", k3),
              ("take", "--worker", "siteA", "--assign", k1),
              ("rm", k3)]
@@ -113,7 +113,7 @@ ok("... and the same status --json (times aside)", sf == sd and len(sf["tasks"])
    [(k, f, sf["tasks"].get(k, {}).get(f), sd["tasks"].get(k, {}).get(f)) for k in set(sf["tasks"]) | set(sd["tasks"])
     for f in set(sf["tasks"].get(k, {})) | set(sd["tasks"].get(k, {})) if sf["tasks"].get(k, {}).get(f) != sd["tasks"].get(k, {}).get(f)]
    + [(f, sf[f], sd[f]) for f in sf if f != "tasks" and sf[f] != sd.get(f)])
-ok("... which really holds each kind of record (stopped, failure with its tail that a later take does not claim, skip undone by unskip, claim)",
+ok("... which really holds each kind of record (stopped, failure with its tail that a later take does not claim, skip undone by retry, claim)",
    sf["tasks"][kf[0]]["state"] == "stopped" and sf["tasks"][kf[1]]["state"] == "failed" and sf["tasks"][kf[1]]["failures"] == 1
    and sf["tasks"][kf[1]]["fail_tail"] and not sf["tasks"][kf[1]]["worker"] and sf["tasks"][kf[2]]["worker"] == "siteC",
    json.dumps(sf, default=str)[:800])

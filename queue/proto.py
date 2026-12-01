@@ -756,7 +756,7 @@ FAIL_TAIL_WIDTH = 300    # each cut to this many characters
 FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (oldest dropped first)
 FAIL_TAIL_READ = 64 * 1024  # bytes read from the end of the part log
 # queue edits that belong to the hub queue: refused inside a task's command (TASKQ_TASK) when the queue is the executor's own (TASKQ_ROOT)
-HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "unskip", "retry")
+HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "retry")
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir

@@ -65,7 +65,7 @@ Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ
 
 ## Commands
 
-`taskq --help` lists everything; `taskq <command> --help` (or `taskq help <command>`) shows one command.
+`taskq --help` lists everything; `taskq <command> --help` shows one command.
 Commands that read or change the hub queue run on the hub; on another machine on its host they run in its container, and read-only
 ones never migrate the hub database (queue/README.md "Commands on the hub"). Commands with `--json` print one JSON line (fields in `queue/proto.py`).
 
@@ -83,7 +83,7 @@ ones never migrate the hub database (queue/README.md "Commands on the hub"). Com
 | `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
-| `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (--site, --exp, --all-failed; worker <machine>/<worker>: restart a failed resident worker) |
+| `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |
 | `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped (on its executor at the hub's next pass) and removed once released (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
@@ -170,10 +170,7 @@ ones never migrate the hub database (queue/README.md "Commands on the hub"). Com
 | `taskq worker release` | release |
 | `taskq worker missing` | missing inputs, release |
 | `taskq spec shell` | shell statements for run_task.sh (expanded for this machine) |
-| `taskq spec done` | done exits 0, not done 1, bad spec 2, data dir unreadable 5 |
 | `taskq spec resolve` | resolved spec (one JSON line) |
-| `taskq spec lookup` | find a task by key (the queue first, then the experiment table) and print its spec (JSON) |
-| `taskq spec outputs` | this task's outputs (JSON); --sh: shell statements for archive_task.sh |
 | `taskq spec collect` | training state on this machine (for cross-version reads): one @@JSON line |
 | `taskq spec export` | what sending a task needs: files to transfer, views, dirs to fetch (JSON) |
 | `taskq spec import` | check fetched results (done markers, verify), place them in --dst (JSON) |
@@ -299,7 +296,7 @@ Exit codes (`proto.EXIT`):
 | `taskq worker beat --strict` | 13 some claims are no longer ours |
 | `taskq worker missing` | 1 not claimed by us |
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
-| `taskq spec done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
+| `queue/spec.py done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |
 | `taskq hub poke --wait` | 0 the pass ran and succeeded; 1 it failed, `taskq hub run` is not up or stopped, or no pass ran in time |
 | external commands the scheduler runs | 124 timeout or failed to start |

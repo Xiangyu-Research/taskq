@@ -278,11 +278,11 @@ A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAI
 lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
 return). While it is there the task is failed and nobody claims it; the worker keeps no other count of failures. The hub's check copies
 it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it, and
-`--spec` with the failure and skip records; `taskq status --queue` and `taskq site status` add its last meaningful line (`; last failure: ...`) to
+`--spec` with the failure and skip records; `taskq status` on an executor and `taskq site status` add its last meaningful line (`; last failure: ...`) to
 the task's line, and the hub's event and alert for the failure name it too.
 
-`taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`) and the failure record
-in the hub queue, and logs an `EV_RETRY_CLEAR` event (with `--site`, naming that executor) from which automatic retries count again;
+`taskq retry <key>...` clears the skips and the failure record in the hub queue, and logs an `EV_RETRY_CLEAR` event from which
+automatic retries count again;
 the next pass clears a failure that ended before that event in the queue of the executor holding the task, without waiting for
 `RETRY_WAITS` and whatever its class. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
