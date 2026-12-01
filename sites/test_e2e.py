@@ -394,22 +394,28 @@ def wait(cond, timeout, what, every=1.0, act=None):
     raise AssertionError(f"timed out after {timeout}s waiting for: {what}")
 
 
-def view_files(name=NAME):
-    """Each remote task's views (dirs) and the files of single input files → symlink targets."""
+def plain(p):
+    """(size, mtime ns, inode) of a regular file that is not a link, else None."""
+    if not os.path.isfile(p) or os.path.islink(p):
+        return None
+    x = os.lstat(p)
+    return x.st_size, x.st_mtime_ns, x.st_ino
+
+
+def input_files(name=NAME):
+    """The input files of every task staged to name (relative to its data dir) → plain() of the file over there."""
     D = os.path.join(M.MACHINES[name]["root"], "data")
-    out = {}
-    for k in keys(name).values():
-        for v in k["views"] + k.get("placed", []):
-            ps = [os.path.join(D, v)] if not os.path.isdir(os.path.join(D, v)) else \
-                [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(D, v)) for f in fs]  # a view is a file or a dir
-            for p in ps:
-                out[os.path.relpath(p, D)] = os.readlink(p) if os.path.islink(p) else None
-    return out
+    return {rel: plain(os.path.join(D, rel)) for k in keys(name).values() for rel in ST.files_of(k)}
 
 
-def blob_files(root):
-    """Content files in the root's blobs (the .st records beside them do not count)."""
-    return [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(root, "blobs")) for f in fs if not f.endswith(".st")]
+def as_store(files):
+    """Each of files ({relative path: plain()}) is a plain file with the store's size and mtime."""
+    return bool(files) and all(v is not None and v[:2] == (plain(os.path.join(SD, rel)) or ())[:2] for rel, v in files.items())
+
+
+def stages(since):
+    """The stages logged since LOG[since] → [(key, input files, how many were not over there yet)]."""
+    return [(k, int(n), int(m)) for x in LOG[since:] for k, n, m in re.findall(r"^(\S+): (\d+) input files, (\d+) not over there yet$", x)]
 
 
 def step_deploy(bid):
@@ -508,35 +514,20 @@ def step_stage():
     pushes = [o for o in ops() if o[1] == "push"]
     step("data goes from the store (hub) to the executor: push runs on the store, over the tunnel",
          pushes and all(m == HUB for m, _ in pushes) and any("tunnel transfer" in x for x in LOG[n0:]), (pushes, LOG[n0:][-20:]))
-    blobs = blob_files(RROOT)
-    vf = view_files()
-    D = os.path.join(RROOT, "data")
-    step(f"data goes into blobs by content ({len(blobs)} files, shared code only once), views are symlinks into blobs",
-         len(blobs) == 6 and len(vf) == 6 and all(t and os.path.dirname(os.path.dirname(os.path.realpath(t))) == os.path.realpath(os.path.join(RROOT, "blobs"))
-                                                  and os.path.isfile(os.path.join(D, p))
-                                        for p, t in vf.items()), (len(blobs), vf))
+    fs, sg = input_files(), stages(n0)
+    step(f"inputs arrive as plain files at the store's relative paths with the store's size and mtime ({len(fs)} files, the shared code sent only once)",
+         len(fs) == 6 and as_store(fs) and len(sg) == 5 and sum(m for _, _, m in sg) == 6, (fs, sg))
     k1 = keys()[SLOW]
-    step("same paths as the store: views are the input dirs, results stay at out, the remote keys are the hub queue keys",
-         k1["views"] == ["guest/e2e/code", "guest/e2e/d1"] and k1["params"]["out"] == "guest/e2e/r/t1" and k1["outs"] == ["guest/e2e/r/t1"]
+    step("same paths as the store: views are the input dirs, the record lists the input files, results stay at out, the remote keys are the hub queue keys",
+         k1["views"] == ["guest/e2e/code", "guest/e2e/d1"] and ST.files_of(k1) == ["guest/e2e/code/toy.py", "guest/e2e/d1/a.txt"]
+         and k1["params"]["out"] == "guest/e2e/r/t1" and k1["outs"] == ["guest/e2e/r/t1"]
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
     step("no worker started over there yet (nothing was ready when this pass began)", worker_jobs(RROOT) == [], worker_jobs(RROOT))
-    # views of two tasks at the same time: restaging one clears only its own views
-    k2 = keys()[KEYS[1]]
-    own2 = [v for v in k2["views"] if v not in k1["views"]][0]
-    own1 = [v for v in k1["views"] if v not in k2["views"]][0]
-    blob = blobs[0]
-    os.symlink(blob, os.path.join(D, own2, "stray2.txt"))
-    os.symlink(blob, os.path.join(D, own1, "stray1.txt"))
-    os.symlink(blob, os.path.join(D, "guest/e2e/code", "stray0.txt"))
-    before = view_files()
+    n1, before, npush = len(LOG), input_files(), len([o for o in ops() if o[1] == "push"])
     RT.stage(NAME, SLOW, nice=50, add=False, say=LOG.append)
-    after = view_files()
-    step("several task views coexist: restaging t1 removes only extra links in views it owns alone, not t2's or shared ones",
-         not os.path.lexists(os.path.join(D, own1, "stray1.txt")) and os.path.lexists(os.path.join(D, own2, "stray2.txt"))
-         and os.path.lexists(os.path.join(D, "guest/e2e/code", "stray0.txt"))
-         and all(after.get(p) == t for p, t in before.items() if not p.endswith("stray1.txt")), after)
-    os.remove(os.path.join(D, own2, "stray2.txt"))
-    os.remove(os.path.join(D, "guest/e2e/code", "stray0.txt"))
+    step("restaging t1 sends nothing already there: no push, every input file untouched",
+         stages(n1) == [(SLOW, 2, 0)] and len([o for o in ops() if o[1] == "push"]) == npush and input_files() == before,
+         lambda: (stages(n1), input_files(), before))
     check()
     js = worker_jobs(RROOT)
     step("next pass: tasks are ready, so one worker is started, as a job named by its worker id",
@@ -573,13 +564,20 @@ def step_stop():
     step("the remote side keeps the round-2 checkpoint and has no DONE",
          os.path.exists(os.path.join(remote_out(SLOW), "ckpt_02.json")) and not os.path.exists(os.path.join(remote_out(SLOW), "DONE")),
          os.listdir(remote_out(SLOW)))
-    # clean up while other tasks still use views: remove only what is unwanted
-    before = view_files()
-    reg = (ST.load_state().get("views") or {}).get(NAME) or {}
-    keep = {v for k in keys().values() for v in ST.paths_of(k)}
-    g = ST.gc(NAME, keep, RM.op, soft_gb=1e9, views=reg)
-    step("cleanup while tasks still need them (relay_store.gc): no view or blob in use is removed",
-         g["removed_views"] == [] and view_files() == before and all(os.path.isfile(os.path.join(RROOT, "data", p)) for p in before), g)
+    D = os.path.join(RROOT, "data")
+    wb(os.path.join(D, "guest/e2e/old/a.txt"), text_of(1))
+    used = sorted({p for k in keys().values() for p in ST.inputs_of(k)})
+    before = input_files()
+    ST.update_state(lambda st: st.setdefault("cold", {}).setdefault(NAME, {}).update({p: 0 for p in used + ["guest/e2e/old"]}))
+    M.MACHINES[NAME]["budget"] = (1e6, 0)
+    try:
+        notes, freed = relay.cleanup(NAME, dict(free=0))
+    finally:
+        M.MACHINES[NAME]["budget"] = (0, 0)
+        ST.update_state(lambda st: [ST.cold_of(st, NAME).pop(p, None) for p in used])
+    step("cleanup with little free space while tasks still need their inputs (relay.cleanup): the unused cold path goes, no input a staged task uses, even one marked cold",
+         freed and not os.path.exists(os.path.join(D, "guest/e2e/old")) and "guest/e2e/old" not in ST.cold_of(ST.load_state(), NAME)
+         and as_store(before) and input_files() == before, lambda: (notes, before, input_files()))
     central(f"resume {SLOW}")
 
 
@@ -589,13 +587,12 @@ def step_finish():
     def all_done():
         bt = hub_tasks()
         ks = keys()
-        if ks and len(ks) < len(KEYS):  # some deleted, some still there: the remaining views are intact
-            vf = view_files()
-            assert all(os.path.isfile(os.path.join(RROOT, "data", p)) for p in vf), "deleting one task touched another task's views"
+        if ks and len(ks) < len(KEYS):  # some deleted, some still there: the remaining inputs are intact
+            assert as_store(input_files()), "deleting one task touched another task's inputs"
             seen_drop.append(len(ks))
         return all(t["state"] == "done" for t in bt.values()) and not ks
     wait(all_done, 300, "all 5 done, fetched back, removed over there", every=2, act=check)
-    step("when one done task is deleted, the other tasks' views stay", bool(seen_drop), "never saw a delete while others stayed")
+    step("when one done task is deleted, the other tasks' inputs stay", bool(seen_drop), "never saw a delete while others stayed")
     pulls = [o for o in ops() if o[1] == "pull"]
     step("fetch runs on the store (hub)", pulls and all(m == HUB for m, _ in pulls), pulls)
     for i, k in enumerate(KEYS, 1):
@@ -614,19 +611,22 @@ def step_finish():
 
 
 def step_gc():
-    M.MACHINES[NAME]["budget"] = (1e6, 0)  # a soft limit out of reach: delete everything possible
-    relay.proto.VIEW_KEEP = 0
-    check()
     D = os.path.join(RROOT, "data")
+    ins = ["guest/e2e/code", "guest/e2e/one.txt"] + [f"guest/e2e/d{i}" for i in range(1, 5)]
+    cold = ST.cold_of(ST.load_state(), NAME)
+    step("after all tasks are done and dropped, their inputs still over there are cold, the shared code too",
+         "guest/e2e/code" in cold and all((p in cold) == os.path.exists(os.path.join(D, p)) for p in ins),
+         lambda: (sorted(cold), [p for p in ins if os.path.exists(os.path.join(D, p))]))
+    M.MACHINES[NAME]["budget"] = (1e6, 0)  # a soft limit out of reach: delete everything possible
+    check()
     left = [os.path.relpath(os.path.join(dp, f), D) for dp, _, fs in os.walk(D) for f in fs]
-    blobs = [f for _, _, fs in os.walk(os.path.join(RROOT, "blobs")) for f in fs]  # the .st records go too
-    reg = (ST.load_state().get("views") or {}).get(NAME) or {}
+    cold = ST.cold_of(ST.load_state(), NAME)
     top = sorted(os.listdir(RROOT))
-    step("cleanup after everything is done (relay_store.gc): views and blobs removed, only worker logs left in the data dir, registered views cleared",
-         not blobs and all(p.startswith("logs/workers/") for p in left) and not reg, (left[:10], blobs[:5], reg))
-    step("the root keeps only what is still needed: code, queue, blobs, data, tmp, state, envs, machine", set(top) <= {"code", "queue", "blobs", "data", "tmp", "state", "envs", proto.ROOT["machine"]}
+    step("cleanup in the pass with little free space after everything is done: cold inputs removed, only worker logs left in the data dir, nothing cold left",
+         all(p.startswith("logs/workers/") for p in left) and not cold, (left[:10], cold))
+    step("the root keeps only what is still needed: code, queue, data, pkgs, tmp, state, envs, machine",
+         set(top) <= {"code", "queue", "data", "pkgs", "tmp", "state", "envs", proto.ROOT["machine"]}
          and os.path.isfile(os.path.join(RROOT, "state/envs/toy.ok")), top)
-    relay.proto.VIEW_KEEP = 6 * 3600
     M.MACHINES[NAME]["budget"] = (0, 0)
 
 
@@ -634,38 +634,65 @@ K8 = "guest/e2e/t8"
 
 
 def step_stop_in_transfer():
-    """Stopped in the hub queue while its data is moving to the executor: the data arrives, nothing is placed or added over
-    there, the next pass releases it; resumed, it is sent and runs as usual."""
+    """Copied halfway, then stopped in the hub queue while the rest of its data is moving to the executor: each stage sends
+    only what is not there yet, nothing is placed or added over there until every file is, the next pass releases it;
+    resumed, it is sent and runs as usual."""
     wb(os.path.join(T, "sheets/job8.json"), json.dumps([sheet(
         K8, ["guest/e2e/code", "guest/e2e/d3"],
         "python3 {data}/guest/e2e/code/toy.py --data {data}/guest/e2e/d3 --out {data}/guest/e2e/r/t8", "guest/e2e/r/t8", [NAME])],
         ensure_ascii=False))
     add_sheets(f"{T}/sheets/job8.json")
-    moved = RT.ensure_blobs
-
-    def stop_after(*a, **kw):
-        r = moved(*a, **kw)
-        central(f"stop --why test {K8}")
-        return r
-    n0 = len(LOG)
-    RT.ensure_blobs = stop_after
-    try:
-        check()
-    finally:
-        RT.ensure_blobs = moved
+    central(f"take --worker {NAME} --assign -- {K8}")
+    D = os.path.join(RROOT, "data")
+    ins = ["guest/e2e/code/toy.py", "guest/e2e/d3/a.txt"]
 
     def absent():
         return K8 not in keys() and all(x["key"] != K8 for x in relay.remote_status(NAME)["taskq"]["tasks"])
+
+    def there():
+        return [r for r in ins if plain(os.path.join(D, r)) and plain(os.path.join(D, r))[:2] == plain(os.path.join(SD, r))[:2]]
+    push = RM.store_op
+
+    def half(what, data, *a, **kw):
+        if what != "push":
+            return push(what, data, *a, **kw)
+        push(what, dict(data, files=data["files"][:1]), *a, **kw)
+        return []
+    RM.store_op = half
+    try:
+        RT.stage(NAME, K8, nice=50, say=LOG.append)
+        err = None
+    except RT.RelayError as e:
+        err = str(e)
+    finally:
+        RM.store_op = push
+    step("copied halfway (the push brought one of its two files): place finds the other missing, the stage fails (to be retried), nothing is recorded or added over there",
+         err and "not over there after the transfer" in err and len(there()) == 1 and absent(), lambda: (err, there(), keys().get(K8)))
+
+    def stop_after(what, data, *a, **kw):
+        r = push(what, data, *a, **kw)
+        if what == "push":
+            central(f"stop --why test {K8}")
+        return r
+    n0, nops = len(LOG), len(ops())
+    RM.store_op = stop_after
+    try:
+        check()
+    finally:
+        RM.store_op = push
     t = hub_tasks()[K8]
-    step("stopped in the hub queue while its data was moving: the data arrived, nothing was placed or added over there",
-         absent() and blob_files(RROOT) and not os.path.exists(os.path.join(RROOT, "data/guest/e2e/d3"))
+    step("the next pass sends only the file not there yet; stopped in the hub queue while it was moving: it arrived, nothing was placed or added over there",
+         stages(n0) == [(K8, 2, 1)] and there() == ins and absent() and (NAME, "place") not in ops()[nops:]
          and t["state"] == "stopped" and t["worker"] == NAME and any(f"{K8} is stopped" in x and "not sending it" in x for x in LOG[n0:]),
-         lambda: (t, keys(), LOG[n0:][-10:]))
+         lambda: (t, stages(n0), there(), keys().get(K8), LOG[n0:][-10:]))
     check()
     t = hub_tasks()[K8]
     step("next pass: the hub releases it, still nothing over there", t["state"] == "stopped" and not t["worker"] and absent(), t)
     central(f"resume {K8}")
+    n0 = len(LOG)
     wait(lambda: hub_tasks()[K8]["state"] == "done", 300, "after resume t8 is sent, runs and is fetched back", every=2, act=check)
+    step("resumed: its stage sends nothing (every file is there already) and place finds them all",
+         stages(n0) == [(K8, 2, 0)] and any(x.startswith("inputs placed over there (2 files") for x in LOG[n0:]), lambda: (stages(n0), LOG[n0:][-20:]))
     res = json.load(open(os.path.join(HD, "guest/e2e/r/t8/result.json")))
     step("resumed: sent, run and fetched with the right result", res["text"] == text_of(3) and res["total"] == 3 * sum(text_of(3).encode()), res)
     wait(lambda: K8 not in keys(), 60, "t8 is removed over there after the fetch", every=2, act=check)
@@ -675,7 +702,7 @@ K7 = "guest/e2e/t7"
 
 
 def step_local():
-    """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, data is hard-linked into blobs on the same disk."""
+    """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
     step("the local executor's job names (worker id-time; hostname-time when started by hand) map to it",
          M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"]
          and M.machine_of_jobtag(socket.gethostname().split(".")[0] + "-1107") == "hub")
@@ -690,11 +717,11 @@ def step_local():
     n0, nlog = len(ops()), len(LOG)
     check()
     t7 = hub_tasks()[K7]
-    blobs = blob_files(HR)
-    src = {os.stat(os.path.join(HD, p)).st_ino for p in ("guest/e2e/code/toy.py", "guest/e2e/d2/a.txt")}
-    step("the local executor claimed t7, data is hard-linked from the store data dir into its blobs (same disk, no copy, no tunnel)",
-         t7["worker"] == HUB and K7 in keys(HUB) and blobs and {os.stat(b).st_ino for b in blobs} == src
-         and not [o for o in ops()[n0:] if o[1] == "push"] and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, blobs, LOG[nlog:][-8:]))
+    fs = input_files(HUB)
+    step("the local executor claimed t7, its inputs are hard links of the store data dir's files at the same paths (same disk, no copy, no tunnel)",
+         t7["worker"] == HUB and K7 in keys(HUB) and sorted(fs) == ["guest/e2e/code/toy.py", "guest/e2e/d2/a.txt"]
+         and all(v is not None and v[2] == os.stat(os.path.join(HD, p)).st_ino for p, v in fs.items())
+         and {m for m, o in ops()[n0:] if o == "push"} == {HUB} and not any("tunnel transfer" in x for x in LOG[nlog:]), (t7, fs, LOG[nlog:][-8:]))
     wait(lambda: hub_tasks()[K7]["state"] == "done", 300, "local executor finishes t7 and fetches it back", every=2, act=check)
     out = os.path.join(HD, "guest/e2e/r/t7")
     res = json.load(open(os.path.join(out, "result.json")))
@@ -1494,7 +1521,7 @@ def main_store():
         seq = pulled(out)
         done = {"e2e/r/s1": "DONE", "e2e/mid": "keep.txt", "e2e/use": "use.txt"}[out]
         step(f"{out} fetched into the store's data dir, the done marker placed last", seq and seq[-1] == f"{out}/{done}", seq)
-    step("the executor's tasks and views are gone", not keys() and relay.remote_status(NAME)["taskq"]["tasks"] == [], keys())
+    step("the executor's tasks and the hub's records of them are gone", not keys() and relay.remote_status(NAME)["taskq"]["tasks"] == [], keys())
     left = sorted(os.path.relpath(p, SD) for p in files_under(SD))
     extra = [p for p in left if not p.startswith(("e2e/code/", "e2e/d1/", "e2e/r/s1/", "e2e/mid/", "e2e/use/", proto.TASK_LOGS + "/", proto.SEGLOG_CACHE, proto.PROGRESS_CACHE))]
     step("the store's data dir has only inputs, results, part logs and what was read from them", not extra, extra)

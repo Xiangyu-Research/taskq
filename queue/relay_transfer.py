@@ -54,7 +54,8 @@ def stage(name, key, nice=None, add=True, say=print):
     Its input paths leave cold first (cleanup no longer removes them); under target_lock the files not there yet (have) are
     pushed by the store, the texts written and every file checked (place): anything still missing → RelayError (the stage is
     retried). A task the hub queue no longer wants there (unwanted) is not sent: asked before the transfer and again once the
-    data is over there, before anything is placed or added (→ None: the next pass decides what happens to it)."""
+    data is over there, before anything is placed or added (→ None: the next pass decides what happens to it). Leaving
+    without a record puts its input paths no task uses back into cold, files pushed this time included."""
     if add and unwanted(name, key, say):
         return None
     real = lookup(key)
@@ -62,29 +63,35 @@ def stage(name, key, nice=None, add=True, say=print):
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
     ST.update_state(lambda st: ST.warm(st, name, views + placed))
-    check_overlap(name, key, views + placed)
-    want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
-    src = {rel: p for rel, _, _, p in ex["files"]}
-    with target_lock(name, say):
-        miss = RM.op(name, "have", dict(files=want), timeout=MOVE_TIMEOUT)
-        say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
-        if miss:
-            bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data"), timeout=MOVE_TIMEOUT, say=say)
-            if bad:
-                raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
-        if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
-            return None
-        left = RM.op(name, "place", dict(texts=ex["texts"], files=want), timeout=MOVE_TIMEOUT)["missing"]
-        if left:
-            raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
-        say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
+    kept = False
+    try:
+        check_overlap(name, key, views + placed)
+        want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
+        src = {rel: p for rel, _, _, p in ex["files"]}
+        with target_lock(name, say):
+            miss = RM.op(name, "have", dict(files=want), timeout=MOVE_TIMEOUT)
+            say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
+            if miss:
+                bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data"), timeout=MOVE_TIMEOUT, say=say)
+                if bad:
+                    raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
+            if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
+                return None
+            left = RM.op(name, "place", dict(texts=ex["texts"], files=want), timeout=MOVE_TIMEOUT)["missing"]
+            if left:
+                raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
+            say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
 
-        def rec(st):
-            ST.warm(st, name, views + placed)
-            st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
-                recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
-                placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src))
-        ST.update_state(rec)
+            def rec(st):
+                ST.warm(st, name, views + placed)
+                st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
+                    recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
+                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src))
+            ST.update_state(rec)
+            kept = True
+    finally:
+        if not kept:
+            ST.update_state(lambda st: ST.chill(st, name, views + placed))
     if add:
         r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
         if r is not None and r[0] == proto.EXIT["spec_refused"]:
@@ -287,11 +294,7 @@ def drop_remote(name, key, rk, gone=False):
         raise
 
     def fin(st):
-        ks = ST.keys_of(st, name)
-        ks.pop(key, None)
-        cold = ST.droppable(ks, None, {p for p in ins if not any(C.under(p, x) for x in paths)})
-        if cold:
-            now = time.time()
-            st.setdefault("cold", {}).setdefault(name, {}).update({p: now for p in cold})
+        ST.keys_of(st, name).pop(key, None)
+        ST.chill(st, name, {p for p in ins if not any(C.under(p, x) for x in paths)})
     ST.update_state(fin)
     return None

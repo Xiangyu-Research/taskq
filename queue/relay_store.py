@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -52,6 +53,15 @@ def warm(st, name, paths):
     if not cold:
         (st.get("cold") or {}).pop(name, None)
     return hit
+
+
+def chill(st, name, paths):
+    """Mark the paths in paths that no task on name uses as cold, with the time (call inside update_state's fn) → those paths."""
+    cold = droppable(keys_of(st, name), None, paths)
+    if cold:
+        now = time.time()
+        st.setdefault("cold", {}).setdefault(name, {}).update({p: now for p in cold})
+    return cold
 
 
 def put_files(rels):

@@ -1263,7 +1263,10 @@ def test_e2e():
         except RT.RelayError as e:
             assert "not over there after the transfer" in str(e), e
     assert sent and relay.remote_status(NAME)["taskq"]["tasks"] == [] and sp["key"] not in ST.keys_of(ST.load_state(), NAME), sent
-    ok("copied halfway (the transfer left files out): place finds them missing, the stage fails, nothing is added to the remote queue or recorded")
+    lay = RT.layout(real_store("export", dict(spec=sp)))
+    assert set(ST.cold_of(ST.load_state(), NAME)) == set(lay["views"] + lay["placed"]), ST.load_state().get("cold")
+    ok("copied halfway (the transfer left files out): place finds them missing, the stage fails, nothing is added to the remote queue or recorded; "
+       "its input paths go back to cold (cleanup may remove what arrived)")
 
     said = []
     assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]
@@ -1282,7 +1285,7 @@ def test_e2e():
     assert [(t["key"], t["state"]) for t in rs["taskq"]["tasks"]] == [(sp["key"], "free")], rs["taskq"]["tasks"]
     k = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
     assert k["views"] == [f"prepared/{TN.DS}"] and k["outs"] == [sp["out"]] and k["params"] == sp["params"], k
-    assert ST.files_of(k) == sorted(f[0] for f in ex["files"]) and "links" not in k, k
+    assert ST.files_of(k) == sorted(f[0] for f in ex["files"]) and "links" not in k and not ST.cold_of(ST.load_state(), NAME), k
     db = HDB.connect()
     assert [i for (i,) in db.execute("SELECT id FROM linkset")] == [k["files"]]
     db.close()
