@@ -720,7 +720,7 @@ def one_pass(a):
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
         parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance, workspaces)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
-                 ("send tasks, top up workers (feed -> relay)", events or ["nothing"])]
+                 ("send tasks, top up workers (relay)", events or ["nothing"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))
     return 0
 
