@@ -34,13 +34,9 @@ NOW = datetime(2026, 10, 16, 12, 0)
 MET2 = "D116_gamma/V_save/2"
 MEN0 = "D111_beta/V_save_n470/0"
 PH = "site-res"  # the resident executor in the test config (ssh fake-res-host, label res); hub is also the store
-fails = 0
 
 
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def ts(dt):
@@ -795,5 +791,4 @@ try:
 finally:
     _hubm.pop("ui_proxy", None)
 
-print("All passed" if fails == 0 else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

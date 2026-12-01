@@ -173,13 +173,7 @@ import common as C  # noqa: E402
 import migrate as MG  # noqa: E402
 import db as DB  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what, flush=True)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 # ---------------- environment: conda, fake ssh, each machine's bundle ----------------
@@ -535,5 +529,4 @@ finally:
 ok(f"relay deploy making a new root stamps it with this code's format; an existing root is left to self migrate ({first} {again})",
    first == proto.FORMAT and not again)
 
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

@@ -39,13 +39,9 @@ import ws  # noqa: E402
 M = cfg.mtab()
 HUB = M.hub()
 M.MACHINES[HUB]["data"] = DATA
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS: " if cond else "FAIL: ") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 PIPE = """label = "demo"
@@ -266,5 +262,4 @@ q["tasks"] = [dict(t, state="queued") for t in q["tasks"]]
 text = taskq.queue_text(q)
 ok(f"queue text: each step's line names it ({text.splitlines()[2:3]})", "; demo, step 2/3 (infer)" in text)
 
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

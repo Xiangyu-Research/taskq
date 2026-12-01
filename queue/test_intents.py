@@ -25,7 +25,6 @@ import proto  # noqa: E402
 import switches  # noqa: E402
 import taskq  # noqa: E402
 
-fails = 0
 contacted = []
 
 
@@ -38,10 +37,7 @@ class NoRemote(types.ModuleType):
 sys.modules["relay_remote"] = NoRemote("relay_remote")
 
 
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def tq(*a):
@@ -167,5 +163,4 @@ ok("rm --exp --hold: the downstream steps of those tasks are held (one HOLD patt
    {r["target"] for r in switches.rows() if r["name"] == "hold"} == {"*/arch_m_f0", "*/arch_m_f1"}, switches.rows())
 ok("taskq intents --json lists the active ones", I.rows() and all(r["state"] == I.ACTIVE for r in I.rows()))
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

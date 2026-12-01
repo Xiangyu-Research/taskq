@@ -17,13 +17,9 @@ sys.path.insert(0, os.path.join(CORE, "queue"))
 import proto  # noqa: E402
 
 T = fixture.tmpdir()
-fails = 0
 
 
-def ok(what, cond, got=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or got is None else f" (got {got!r})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 # ---------- gpu_log.sh: program names ----------
@@ -82,5 +78,4 @@ ok("program name (first non-option argument after an interpreter, -m X -> X, -c 
 ok("every row has 9 columns and the account is column 6", all(len(r) == 9 for r in rows[1:]) and all(r[5] == "alice" for r in rows[1:] if r[6]), rows[1:3])
 ok("an idle card still gets a row (empty account)", any(r[1] == "1" and r[5] == "" for r in rows[1:]), rows[-2:])
 
-print(f"\n{'all passed' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+fixture.finish()

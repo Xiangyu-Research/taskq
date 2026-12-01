@@ -58,13 +58,9 @@ PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_por
 ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
            TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="3", PATH=os.environ["PATH"], PYTHONPATH=T)
-FAILS = []
 
 
-def ok(name, cond):
-    print(("PASS:" if cond else "FAIL:") + name)
-    if not cond:
-        FAILS.append(name)
+ok = fixture.ok
 
 
 def run(*args, env=None):
@@ -644,7 +640,6 @@ ok("received files are flushed to disk before they get their final name (after a
    and all(("sync", a) in events and events.index(("sync", a)) < events.index(("move", a)) for a in moves))
 
 
-
 def listed(*a):
     code = f"import json, tunnel; print(json.dumps(tunnel.listing(*{a!r})))"
     return json.loads(subprocess.run([sys.executable, "-c", code], cwd=HERE, env=ENV, capture_output=True, text=True).stdout or "null")
@@ -718,5 +713,4 @@ last = re.search(r"(\d+): [^;]*hub API (\d+)$", note.rstrip())
 ok(f"SERVER_VERSION's latest note names hub API {tunnel_proto.API_VERSION}",
    last and last.groups() == (str(tunnel.SERVER_VERSION), str(tunnel_proto.API_VERSION)))
 
-print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
-sys.exit(1 if FAILS else 0)
+fixture.finish()

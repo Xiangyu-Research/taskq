@@ -18,13 +18,7 @@ fixture.use()
 os.environ["HOME"] = fixture.tmpdir()
 sys.path.insert(0, HERE)
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def run(*a, env=None):
@@ -376,5 +370,4 @@ B.rules = lambda ref: (_ for _ in ()).throw(RuntimeError("no git"))
 ok("preflight: its own error refuses nothing", C.preflight([dict(key="k3", cmd="python3 notshipped.py {nope}")]) == [])
 B.rules, B.project_entries, B._wanted, B.left_out, B.REPO = saved
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

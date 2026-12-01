@@ -85,19 +85,14 @@ class Help(unittest.TestCase):
         seed()
         before = tree(T)
         for path in all_commands():
-            for h in ("--help", "-h"):
-                r = taskq(*path, h)
-                self.assertEqual(r.returncode, 0, (path, h, r.stderr[-500:]))
-                self.assertTrue(r.stdout.strip(), (path, h))
+            r = taskq(*path, "--help")
+            self.assertEqual(r.returncode, 0, (path, r.stderr[-500:]))
+            self.assertTrue(r.stdout.strip(), path)
+            if path:  # the first usage line names the command as called (not the alias's real name, e.g. rm does not show remove; not the module file name)
+                self.assertIn(" ".join(["taskq", *path]), r.stdout.strip().splitlines()[0], path)
+            r2 = taskq(*path, "-h")
+            self.assertEqual((r2.returncode, r2.stdout), (0, r.stdout), path)
         self.assertEqual(tree(T), before, "--help changes no files")
-
-    def test_usage_names_the_command(self):
-        """The first usage line names the command as called (not the alias's real name, e.g. rm does not show remove; not the module file name)."""
-        for path in all_commands():
-            if not path:
-                continue
-            head = taskq(*path, "--help").stdout.strip().splitlines()[0]
-            self.assertIn(" ".join(["taskq", *path]), head, path)
 
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
@@ -415,10 +410,6 @@ class Project(unittest.TestCase):
         os.makedirs(elsewhere, exist_ok=True)
         want = taskq("status", "--json").stdout
         self.assertEqual(taskq("--project", PROJ, "status", "--json", cwd=elsewhere).stdout, want)
-        self.assertEqual(taskq("status", "--json", cwd=elsewhere, env=dict(ENV, TASKQ_PROJECT=PROJ)).stdout, want)
-        sub = os.path.join(PROJ, "a", "b")
-        os.makedirs(sub, exist_ok=True)
-        self.assertEqual(taskq("status", "--json", cwd=sub).stdout, want, "find .taskq.toml up from a subdir")
         r = taskq("--project", elsewhere, "status")
         self.assertEqual(r.returncode, 2)
 

@@ -100,8 +100,7 @@ def sites_as(rows):
         put(old)
 
 
-def ok(msg):
-    print("PASS:" + msg)
+ok = fixture.passed
 
 
 @contextlib.contextmanager
@@ -630,8 +629,6 @@ def test_plan():
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 600}))
     assert ops(acts) == [("beat", K)] and not stuck
     ok("unreachable: only renew hub claims; alert after 2 hours")
-
-
 
 
 def test_assign():

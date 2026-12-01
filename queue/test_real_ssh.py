@@ -51,13 +51,9 @@ import remote as R  # noqa: E402
 import spec as S  # noqa: E402
 
 T = fixture.tmpdir(prefix="test_real_ssh_")
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 # ---------------- the destination is this machine ----------------
@@ -157,4 +153,4 @@ kind2, got2 = tunnel.listing(_pm, src, ["top's.txt", "nosuch"])
 ok("tunnel.listing over ssh: every file there with its size and mtime (names with spaces and quotes); only the ones asked for",
    kind == "dir" and got == want and got2 == {"top's.txt": want["top's.txt"]})
 
-sys.exit(1 if fails else 0)
+fixture.finish()

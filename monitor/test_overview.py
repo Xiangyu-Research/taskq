@@ -19,13 +19,9 @@ import experiments as EX  # noqa: E402
 import plain as PL  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def ts(dt):
@@ -124,5 +120,4 @@ ok("the problem appears in the text table", "p:1" in O.text(o))
 _src = {"old": dict(tasks={A: prog(epochs=50, end=NOW)}), "new": dict(tasks={A: prog(epochs=50, end=NOW + timedelta(hours=1))})}
 ok("best copy: the same rounds done -> the later update wins", O.best_copy(_src, A)[0] == "new")
 
-print("All passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

@@ -20,13 +20,9 @@ import cfg  # noqa: E402
 
 T = fixture.tmpdir()
 HOME = os.path.expanduser("~")
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def setenv(**kw):
@@ -469,5 +465,4 @@ ok("cfg: embedded, no .taskq.toml at the repo root -> <repo>/config",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, os.path.join(EMB, "config"))))
 
 setenv(TASKQ_PLUGINS=None, TASKQ_CONFIG=None)
-print(f"\n{'all passed' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+fixture.finish()

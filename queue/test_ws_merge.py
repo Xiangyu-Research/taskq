@@ -28,8 +28,7 @@ SITE_OPS = os.path.join(HERE, "site_ops.py")
 F = [10, 5 * 10 ** 9]
 
 
-def ok(msg):
-    print(f"PASS:{msg}")
+ok = fixture.passed
 
 
 def test_plan():

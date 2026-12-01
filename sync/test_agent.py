@@ -43,7 +43,6 @@ shutil.copy(os.path.join(HERE, "agent.py"), CODE)
 ENV = dict(os.environ, HOME=HOME, PYTHONPATH=T, TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_BIND=f"127.0.0.1:{PORT}",
            TASKQ_AGENT_URL=f"http://127.0.0.1:{PORT}", TASKQ_REAL_SSH=FAKE, TASKQ_AGENT_HOME=HOME, TASKQ_AGENT_CODE=CODE, TASKQ_AGENT_GONE="3",
            TASKQ_AGENT_ALIVE="1", TASKQ_AGENT_WAIT="5", TASKQ_AGENT_CLAIM="4", TASKQ_AGENT_STALE="8", TUNNEL_IDLE="3")
-FAILS = []
 
 
 def pid_of(path):
@@ -67,10 +66,7 @@ def cleanup():  # stop the agent and the server this test started (only these pi
 atexit.register(cleanup)
 
 
-def ok(name, cond, detail=""):
-    print(("PASS:" if cond else "FAIL:") + name + ("" if cond else f" {detail}"))
-    if not cond:
-        FAILS.append(name)
+ok = fixture.ok
 
 
 def x(*args, inp=None, timeout=60, binary=False):
@@ -406,9 +402,8 @@ def main():
     ok("file server dir and transfer locks do not depend on TASKQ_ROOT",
        dirs[0].returncode == 0 and dirs[0].stdout == dirs[1].stdout and dirs[0].stdout.startswith(st), [r.stdout + r.stderr for r in dirs])
 
-    print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
-    return 1 if FAILS else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
+    fixture.finish()

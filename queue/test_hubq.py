@@ -28,13 +28,7 @@ sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import spec as S  # noqa: E402
 
-fails = 0
-
-
-def ok(name, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + name + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def env_of(where):
@@ -155,5 +149,4 @@ ok("hub_db(): the database on the hub (none made yet); never with TASKQ_DIR or a
    (pick(), pick(TASKQ_DIR="/x"), pick(TASKQ_ROOT="/x"), pick(TASKQ_QSTORE="files"), pick(TASKQ_DIR="/x", TASKQ_QSTORE="db"))
    == ("DbStore", "NoneType", "NoneType", "NoneType", "DbStore") and not os.path.exists(os.path.join(T, "sel.db")))
 
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

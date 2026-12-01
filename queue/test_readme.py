@@ -18,13 +18,7 @@ sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
 import schema  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def read(rel):
@@ -139,4 +133,4 @@ for r in READMES:
     old = [w for w in ("used to be", "old way", "still works") if w in TEXT[r]]
     ok(f"{r} has no history (used to be, old way, still works), found: {old}", not old)
 
-sys.exit(1 if fails else 0)
+fixture.finish()

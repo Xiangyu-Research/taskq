@@ -41,15 +41,9 @@ def cleanup():
 
 
 atexit.register(cleanup)
-FAILS = []
 
 
-def ok(name, cond, why=None):
-    print(("PASS:" if cond else "FAIL:") + name)
-    if not cond:
-        FAILS.append(name)
-        if why is not None:
-            print("     ", repr(why)[:1500])
+ok = fixture.ok
 
 
 def bad(query):
@@ -472,5 +466,4 @@ ok("level: a file service started from such a copy has no web side, record or no
    tunnel.probe(f"127.0.0.1:{lport}", low, tunnel.server_key(low)) == "older" and ask(lport, U, **USER)[:2] == (404, b"")
    and "no hub API or web console" in open(os.path.join(low, "serve.log")).read())
 
-print(f"\n{len(FAILS)} failures" if FAILS else "\nall passed")
-sys.exit(1 if FAILS else 0)
+fixture.finish()

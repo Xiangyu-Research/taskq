@@ -20,13 +20,7 @@ sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import tasklog as L  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond, got=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or got is None else f" (got {got!r})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 KEY = "demo/a/0"
@@ -129,5 +123,4 @@ ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)
 
-print(f"\n{'all pass' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+fixture.finish()

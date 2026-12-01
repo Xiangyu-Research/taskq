@@ -26,13 +26,7 @@ import common as C  # noqa: E402
 import envlock as L  # noqa: E402
 M = L.M
 
-fails = 0
-
-
-def ok(what, cond, info=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or info is None else f"\n    {info}"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def sha(b):
@@ -421,5 +415,4 @@ if "--real" in sys.argv:
     shutil.rmtree(rd, ignore_errors=True)
 
 shutil.rmtree(d, ignore_errors=True)
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

@@ -32,7 +32,6 @@ import jobs as JB  # noqa: E402
 
 P = HL.P
 P.DEBOUNCE, P.PASS_GAP, P.PASS_MAX, P.PASS_EVERY = 0.3, 0.6, 3, 3600
-fails = 0
 REC = os.path.join(HOME, "passes.jsonl")
 CTL = os.path.join(HOME, "ctl.json")
 FAKE = os.path.join(HOME, "fake_pass.py")
@@ -45,10 +44,7 @@ sys.exit(c.get("rc", 0))
 """)
 
 
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def ctl(**kw):
@@ -260,5 +256,4 @@ P.GIT_WAIT = 1
 ok("reach: not within GIT_WAIT: refused, naming the commit", B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
 HL.cfg.hub_run = real_up
 
-print(f"\n{fails} failures" if fails else "\nAll passed")
-sys.exit(1 if fails else 0)
+fixture.finish()

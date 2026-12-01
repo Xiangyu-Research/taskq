@@ -33,13 +33,7 @@ import switches as SW  # noqa: E402
 import cfg  # noqa: E402
 M = cfg.mtab()
 
-fails = 0
-
-
-def ok(name, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + name + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def evs():
@@ -273,5 +267,4 @@ rc, out = cli("off", "site-slurm", "--clear")
 ok("pad off --clear: removed, left to the next pass", rc == 0 and not SW.get("gpu_pad", "site-slurm") and not pushed, out)
 ok("every change wrote one event", all(x["msg"] for x in evs()) and len([x for x in evs() if x["kind"] == "set"]) >= 10)
 
-print(f"\n{'all passed' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+fixture.finish()

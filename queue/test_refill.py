@@ -17,17 +17,13 @@ sys.path.insert(0, HERE)
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 import refill as R  # noqa: E402
 
-fails = 0
 D = fixture.tmpdir()
 NN, UM = "V_save", "V_m"
 DS = {101: "D101_alpha", 103: "D103_alpha_one", 111: "D111_beta"}
 PP = "prepared/"
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def tq(key, nice, order, state="free", worker=None, skipped_by=()):
@@ -214,5 +210,4 @@ ok("progress: an unreadable task counts as progress; other tasks as usual", R.pr
 st = {"src": {"site-slurm": {"tasks": {}, "errors": {"k/1": "OSError: x"}}, "hub": {"tasks": {}}}}
 ok("progress: a task that failed to read (spec.collect errors) also counts as progress", R.progress(st, "k/1") and not R.progress(st, "k/2"))
 
-print("all passed" if fails == 0 else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

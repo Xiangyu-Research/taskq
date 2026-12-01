@@ -23,13 +23,7 @@ import proto  # noqa: E402
 import cfg  # noqa: E402
 QR = cfg.rel("queue")  # queue/ under the repo root (scripts/taskq/queue when embedded, queue in a standalone checkout)
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def raises(fn):
@@ -605,5 +599,4 @@ finally:
 ok("inputs_cmd: core bin/ first on PATH, TASKQ_LIB is the core queue/ (like run_task.sh gives a task command)",
    _li == [os.path.join(os.path.dirname(HERE), "bin", "taskq"), HERE])
 
-print("all passed" if fails == 0 else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

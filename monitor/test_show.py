@@ -32,13 +32,7 @@ import switches  # noqa: E402
 import taskq  # noqa: E402
 import show as W  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def why(*a):
@@ -112,5 +106,4 @@ try:
 except SystemExit as e:
     ok("--data without --log: refused", e.code == 2)
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

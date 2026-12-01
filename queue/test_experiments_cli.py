@@ -18,13 +18,7 @@ import experiments as E  # noqa: E402
 import proto  # noqa: E402
 import spec as S  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def run(*a):
@@ -125,5 +119,4 @@ ok(f"bad tables: taskq status reads; the test table's task as usual, the left-ou
    r.returncode == 0 and rows.get(t0["key"], {}).get("state") == proto.S_FREE and rows[t0["key"]]["spec"]["metrics"]
    and rows.get("X5/V_save/0", {}).get("state") == proto.S_BAD)
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

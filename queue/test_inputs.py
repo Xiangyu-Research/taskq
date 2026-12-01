@@ -22,13 +22,7 @@ import inputs as I  # noqa: E402
 
 PY = [sys.executable, os.path.join(HERE, "inputs.py")]
 T = fixture.tmpdir()
-ok_all = True
-
-
-def ok(name, cond):
-    global ok_all
-    print(("PASS:" if cond else "FAIL:") + name)
-    ok_all &= bool(cond)
+ok = fixture.ok
 
 
 def run(*args, env=None):
@@ -371,5 +365,4 @@ else:
     print("SKIP: run_task.sh checks: the test machine table does not recognize this machine (no stats env)")
 
 shutil.rmtree(T, ignore_errors=True)
-print("\nall passed" if ok_all else "\nfailed")
-sys.exit(0 if ok_all else 1)
+fixture.finish()

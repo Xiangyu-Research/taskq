@@ -60,6 +60,27 @@ def use():
     return CONFIG, PLUGINS
 
 
+fails = 0
+
+
+def ok(what, cond, detail=None):
+    """One check: print "PASS:what", or "FAIL:what" with detail (when given) and count the failure (run_tests.py counts the PASS: lines)."""
+    global fails
+    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or detail is None else f" (got {detail!r:.2000})"), flush=True)
+    fails += 0 if cond else 1
+
+
+def passed(what):
+    """A check whose failure raises instead: print "PASS:what" once it holds."""
+    print("PASS:" + what, flush=True)
+
+
+def finish():
+    """End of a test file using ok(): exit 1 when a check failed."""
+    print("all passed" if not fails else f"{fails} failed", flush=True)
+    sys.exit(1 if fails else 0)
+
+
 def free_port(lo, hi):
     """A port in [lo, hi) free right now, for a server a test starts later. Pick the range below the kernel's ephemeral range
     (net.ipv4.ip_local_port_range, usually from 32768): bind(0) and outgoing connections never take such a port meanwhile, and

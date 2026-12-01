@@ -19,13 +19,9 @@ MIB, READY, START = proto.GPU_PAD_FILES
 TQ = os.path.join(os.path.dirname(HERE), "bin", "taskq")
 T = fixture.tmpdir()
 B = os.path.join(T, "pad")
-fails = 0
 
 
-def ok(what, cond, got=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or got is None else f" (got {got!r})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def room(*args, **env):
@@ -145,5 +141,4 @@ finally:
 p = subprocess.run([sys.executable, TQ, "pad", "room", "--help"], capture_output=True, text=True, cwd=T)
 ok("help", p.returncode == 0 and "--wait" in p.stdout, p.stderr)
 
-print(f"\n{'all passed' if not fails else f'{fails} checks failed'}")
-sys.exit(1 if fails else 0)
+fixture.finish()

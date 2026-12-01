@@ -23,13 +23,9 @@ import events  # noqa: E402
 import db as D  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
-fails = 0
 
 
-def ok(what, cond, info=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or info is None else f"\n    {info}"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def ts(dt):
@@ -165,5 +161,4 @@ events.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done", pr
 got = sorted((c["key"], c["state"]) for c in events.transitions(db, t0 - 86400, ("done", "failed")))
 ok("transitions: a claimed->done, c free->failed; b stays done, d's first record is not a change", got == [("a", "done"), ("c", "failed")])
 
-print("All passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

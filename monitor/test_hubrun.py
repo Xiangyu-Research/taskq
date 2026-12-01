@@ -33,13 +33,9 @@ import mtab  # noqa: E402
 import proto as P  # noqa: E402
 
 A = HR.A
-fails = 0
 
 
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def quiet(fn, *a):
@@ -225,5 +221,4 @@ finally:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
-print(f"\n{fails} failures" if fails else "\nAll passed")
-sys.exit(1 if fails else 0)
+fixture.finish()

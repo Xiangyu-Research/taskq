@@ -42,8 +42,7 @@ def wb(p, data):
         f.write(data)
 
 
-def ok(msg):
-    print("PASS:" + msg)
+ok = fixture.passed
 
 
 def fails(fn, *a, has=""):

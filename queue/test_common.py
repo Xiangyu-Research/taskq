@@ -13,13 +13,7 @@ os.environ["TASKQ_DB"] = os.path.join(T, "taskq.db")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 # commands on another machine are time-limited there too: after this side times out, no stuck process is left there
@@ -75,5 +69,4 @@ SW.drop("pause", bk)
 ok("backup_down: unreachable this time -> reason; usable -> None", C.backup_down({bk: False}) == f"{bk} is unreachable this time"
    and C.backup_down({bk: True}) is None and C.backup_down() is None)
 
-print("\nall pass" if not fails else f"\n{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

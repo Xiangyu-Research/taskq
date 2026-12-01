@@ -23,13 +23,7 @@ import db as D  # noqa: E402
 import events as EV  # noqa: E402
 import proto  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 P = D.path()
@@ -249,5 +243,4 @@ os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

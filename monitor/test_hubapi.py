@@ -32,13 +32,9 @@ import spec as S  # noqa: E402
 import taskq  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
-fails = 0
 
 
-def ok(what, cond, extra=""):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond else f" ({extra})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def ts(dt):
@@ -212,5 +208,4 @@ finally:
 ok("not on the hub: nothing on stdout, says where it runs and that its host's taskq runs it in the hub's container, exit 2",
    rc == 2 and not out and "runs on the hub (" in err and "hub's container" in err, err)
 
-print("All passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

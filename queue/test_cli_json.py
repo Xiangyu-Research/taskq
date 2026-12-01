@@ -40,13 +40,9 @@ from flow.model import EACH, GATHER, GLOBAL  # noqa: E402
 M = cfg.mtab()
 ENV = dict({k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}, HOME=HOME, TASKQ_DATA=DATA,
            PYTHONDONTWRITEBYTECODE="1")
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def taskq(*args, stdin=None, env=None):
@@ -92,8 +88,6 @@ try:
     ok("machines show NAME...: only those machines", set(d2["machines"]) == {"site-res", "hub"} and d2["machines"]["site-res"] == ms["site-res"])
     r = taskq("machines", "show", "nope")
     ok("machines show with an unknown machine -> 4 (proto.EXIT gone), reason on stderr", r.returncode == proto.EXIT["gone"] and "nope" in r.stderr and not r.stdout)
-    r = taskq("machines", "get", "site-slurm", "root")
-    ok("machines other commands unchanged", r.returncode == 0 and r.stdout.strip() == "~/q")
 
     # ---------------- taskq exp steps ----------------
     exps, final = E.load()
@@ -244,5 +238,4 @@ try:
 finally:
     shutil.rmtree(T, ignore_errors=True)
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

@@ -9,6 +9,8 @@ import sys
 import tempfile
 
 CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(CORE, "queue", "testdata"))
+import fixture  # noqa: E402  (only its check helpers: the example uses its own project, not the fixture config)
 HOME = tempfile.mkdtemp(prefix="tq_example_")
 ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "HOME": HOME}
 EXAMPLE = os.path.join(HOME, "example")
@@ -16,13 +18,9 @@ shutil.copytree(os.path.join(CORE, "example"), EXAMPLE)
 GIT = dict(ENV, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 for c in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "example"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
     subprocess.run(["git", *c], cwd=EXAMPLE, env=GIT, check=True, capture_output=True)
-fails = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def tq(*args):
@@ -64,5 +62,4 @@ try:
        and open(os.path.join(data, "PROGRESS.json")).read().strip() == '{"done": 25, "total": 25}')
 finally:
     shutil.rmtree(HOME, ignore_errors=True)
-print("\nall pass" if not fails else f"\n{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()

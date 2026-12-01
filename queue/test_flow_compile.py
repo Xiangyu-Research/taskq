@@ -28,14 +28,8 @@ from flow import compile as FC  # noqa: E402
 from flow.graph import Graph  # noqa: E402
 from flow.model import EACH, GATHER, GLOBAL, SOURCE, Instance  # noqa: E402
 
-fails = []
-
-
 def ok(cond, what):
-    if not cond:
-        fails.append(what)
-    else:
-        print(f"PASS:{what}")
+    fixture.ok(what, cond)
 
 
 F = FC.build()
@@ -146,7 +140,6 @@ def compiled(edit):
     exps, final = copy.deepcopy(EXPS), copy.deepcopy(FINAL)
     edit(exps, final)
     return FC.build(exps, final).errors
-
 
 
 def tpl(exps, final):
@@ -268,5 +261,5 @@ _o.add("x/**/c", "g")
 ok(_o.match("x/a/b/c") == {"g"} and _o.match("x/a/c/d") == {"g"} and _o.match("x") == {"g"} and not _o.match("x/a/b")
    and not _o.match("x/c"), "an unknown name in an output stands for one or more components")
 
-print("\n".join(fails) if fails else f"flow compile: {len(inst)} instances, all fine")
-sys.exit(1 if fails else 0)
+print(f"flow compile: {len(inst)} instances")
+fixture.finish()

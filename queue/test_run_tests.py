@@ -22,14 +22,10 @@ T = fixture.tmpdir(prefix="test_run_tests_")
 OUT, BASE = os.path.join(T, "out"), os.path.join(T, "base")
 os.makedirs(OUT)
 os.makedirs(BASE)
-fails = 0
 n = 0
 
 
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def run(name, text, gpu=False, timeout=60, env=None):
@@ -87,4 +83,4 @@ ok("discover: test files under queue/, sites/, sync/ and monitor/, this one incl
 ok("patterns: part of a path, a glob, a file name", RT.pick(found, ["run_tests"]) == ["queue/test_run_tests.py"]
    and RT.pick(found, ["queue/test_run_t*.py"]) == ["queue/test_run_tests.py"] and RT.pick(found, ["test_run_tests.py"]) == ["queue/test_run_tests.py"])
 
-sys.exit(1 if fails else 0)
+fixture.finish()

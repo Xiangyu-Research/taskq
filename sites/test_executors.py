@@ -21,8 +21,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 
 
-def ok(msg):
-    print(f"PASS:{msg}")
+ok = fixture.passed
 
 
 def registry():

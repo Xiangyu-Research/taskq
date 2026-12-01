@@ -31,8 +31,7 @@ QR = cfg.bundle_rel("queue")  # queue/ of the scheduler code in the bundle (alwa
 CORE = os.path.dirname(HERE)
 
 
-def ok(msg):
-    print(f"PASS:{msg}")
+ok = fixture.passed
 
 
 class Fake:

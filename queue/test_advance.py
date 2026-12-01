@@ -34,13 +34,7 @@ import proto  # noqa: E402
 from flow import compile as FC  # noqa: E402
 from flow.model import SOURCE  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 DATA = fixture.tmpdir()
@@ -291,5 +285,4 @@ ok("sync: tasks still at the old nice follow; one set by hand and other experime
 ok("sync, next pass: nothing more", A.sync() == [])
 E.load, TQ.read_tasks, TQ.write_tasks = saved
 
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

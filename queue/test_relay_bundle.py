@@ -36,8 +36,7 @@ STEP = f"{BQ}/testdata/bin/step.sh"  # inside the bundle
 DROP = ("TASKQ_DATA", "TASKQ_DIR", "TASKQ_MACHINE", "TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_ROOT", "TASKQ_STATE", "TASKQ_DB")
 
 
-def ok(msg):
-    print(f"PASS:{msg}")
+ok = fixture.passed
 
 
 def bare_env(**kw):

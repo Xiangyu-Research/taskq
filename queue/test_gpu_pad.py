@@ -16,13 +16,7 @@ os.environ.pop("TASKQ_ROOT", None)
 sys.path.insert(0, HERE)
 import gpu_pad as G  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 class FakeChunk:
@@ -407,7 +401,4 @@ p.step()
 ok("allocation failure on dev 0 does not affect dev 1", b.live[0] == 0 and filled(b.used(1)))
 ok("heartbeats written for both GPUs", any("heartbeat dev 0" in x for x in logs) and any("heartbeat dev 1" in x for x in logs))
 
-if fails:
-    print(f"{fails} checks failed")
-    sys.exit(1)
-print("all passed")
+fixture.finish()

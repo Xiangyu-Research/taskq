@@ -23,13 +23,7 @@ os.environ["TASKQ_STATE"] = TMP
 import slurm_eta as E  # noqa: E402
 import proto  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what)
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 NOW = 1_800_000_000
@@ -139,4 +133,4 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
 ok("no machine reachable: exit 1 with the reason", rc == 1 and "no machine reachable" in err.getvalue())
 
 shutil.rmtree(TMP, ignore_errors=True)
-sys.exit(1 if fails else 0)
+fixture.finish()

@@ -25,13 +25,7 @@ import envs as E  # noqa: E402
 M = E.M
 import refill  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond, info=None):
-    global fails
-    print(("PASS:" if cond else "FAIL:") + what + ("" if cond or info is None else f"\n   {info}"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 # ---------- specs ----------
@@ -486,7 +480,7 @@ pyd = next((p for p in (os.path.expanduser("~/miniforge3/bin"), os.path.dirname(
 if pyd is None:  # the local builds below need a Python that can make venvs with pip
     RM.op, M.MACHINES[M.hub()]["root"] = SAVE_OP, SAVE_HUBROOT
     print("SKIP: no Python with venv and ensurepip (~/miniforge3/bin or this one): local env builds not checked")
-    sys.exit(1 if fails else 77)
+    sys.exit(1 if fixture.fails else 77)
 E.base_activation = lambda name, base: f'export PATH={pyd}:"$PATH"'
 open(f"{LD}/specs/tiny.check.py", "w").write("import tinypkg, sys\nprint('tinypkg', tinypkg.VERSION, sys.prefix)\n")
 M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="resident", root=f"{LD}/root", conda=None,
@@ -630,5 +624,4 @@ if "--real" in sys.argv:
 
 RM.op, M.MACHINES[M.hub()]["root"] = SAVE_OP, SAVE_HUBROOT
 
-print("all passed" if not fails else f"{fails} failures")
-sys.exit(1 if fails else 0)
+fixture.finish()

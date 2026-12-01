@@ -26,8 +26,7 @@ import spec as S  # noqa: E402
 GB = 10 ** 9
 
 
-def ok(msg):
-    print(f"PASS:{msg}")
+ok = fixture.passed
 
 
 SITE_OPS = os.path.join(HERE, "site_ops.py")

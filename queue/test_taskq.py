@@ -28,13 +28,7 @@ from common import write_json  # noqa: E402
 import spec as S  # noqa: E402
 import experiments as E  # noqa: E402
 
-ok = True
-
-
-def check(name, cond):
-    global ok
-    print(("PASS:" if cond else "FAIL:") + name)
-    ok &= bool(cond)
+check = fixture.ok
 
 
 def tq(*args):
@@ -1426,5 +1420,4 @@ rc6, out6 = tqm(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, **dbe), "queue/events.
 check("problems --all stays allowed there; note without TASKQ_ROOT (the project's hub() helper) goes to the hub's database",
       rc5 == 0 and rc6 == 0 and out6 == "recorded")
 
-print("\nall passed" if ok else "\nfailed")
-sys.exit(0 if ok else 1)
+fixture.finish()

@@ -17,13 +17,7 @@ sys.path.insert(0, HERE)
 import consume as C  # noqa: E402
 import proto  # noqa: E402
 
-fails = 0
-
-
-def ok(what, cond, got=None):
-    global fails
-    print(("PASS: " if cond else "FAIL: ") + what + ("" if cond or got is None else f" (got {got!r})"))
-    fails += 0 if cond else 1
+ok = fixture.ok
 
 
 def write(path, text):
@@ -75,5 +69,4 @@ count[0] = 9
 r2 = C.Run(int(t["pid"]), t["key"], ooms=t.get("ooms"))
 ok("a run handed over by an older worker counts OOM kills from the handoff on", r2.ooms == 9 and w.oom_note(r2) == "")
 
-print("all passed" if not fails else f"{fails} failed")
-sys.exit(1 if fails else 0)
+fixture.finish()
