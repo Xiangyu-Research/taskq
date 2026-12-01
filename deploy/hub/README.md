@@ -2,8 +2,7 @@
 
 `taskq-hub` runs `taskq hub run` as its main process: the hub's jobs (transfers, fetches, archives, env builds), its clock (the
 timed commands `taskq site setup` gives it, with `@reboot` once per start of the container) and the file server on the machine
-table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers). `taskq-quick` (profile `quick`) is the
-standing temporary tunnel to that file server, for executors with `quick_tunnel`.
+table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers).
 
 The image holds the system and the start script only. The scheduler code is cloned into the home volume at the first start
 (`HUB_TASKQ_ORIGIN`) and kept current by `taskq self update`; `taskq hub run` starts itself again in place when it changes. The project
@@ -27,16 +26,13 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_TASKQ_ORIGIN` | where to clone the scheduler code from (default the GitHub repo) |
 | `HUB_SSH_DIR` | the host's `~/.ssh`, mounted read-only: keys, config and known hosts for ssh to executors and git |
 | `HUB_DATA` | a host directory mounted at the same path: the hub's root and data, and the roots of executors on this host |
-| `COMPOSE_PROFILES` | `quick` to run the temporary tunnel, empty for none |
-| `HUB_SERVE`, `HUB_QUICK_METRICS` | the tunnel's target and metrics address: the hub's `transfer` bind and its `quick` without `http://` |
 | `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `home/.config/taskq/ntfy_topic`, an access token in `home/.config/taskq/ntfy_token` |
 | `HUB_PUSH_DETAIL` | `0`: pushes say only how many items need attention, never task names, paths or error text |
 | `HUB_HEARTBEAT` | URL `taskq hub run` fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop |
 
 The hub's machine table entry: `hostname` matching `HUB_HOSTNAME`, `ssh=None`, no `agent`, `roles=("hub", "store")`,
-`repo=HUB_PROJECT`, `transfer=(<public https address>, HUB_SERVE)`, `quick="http://" + HUB_QUICK_METRICS`
-with the quick profile. The container uses the host's network, so the bind and ssh jump hosts on the host's loopback work as
-they did on the host.
+`repo=HUB_PROJECT`, `transfer=(<public https address>, <listen address:port>)`. The container uses the host's network, so the
+bind and ssh jump hosts on the host's loopback work as they did on the host.
 
 Another machine-table machine on the same host (`ssh=None`, such as the host as an executor) needs `agent=True`: the hub shares its
 files but not its processes. Its root must lie inside `HUB_DATA`, where both see the same paths, so transfers between them stay

@@ -582,21 +582,22 @@ operations is at the top of `site_ops.py`: for an executor root, `status`, `stat
 - **fetch** (`fetch` -> the store's `pull`): that side lists outputs (`list`, same rule as "done") and fetches them to `.relay_in/<key>` under
   the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
-- **archive**: tasks with `archive=True` are backed up from the store to the backup machine and verified by `queue/archive_task.sh` after
-  the fetch.
+- **archive**: tasks with `archive=True` are backed up from the store to the backup machine by `queue/archive_task.sh` after the fetch:
+  the outputs go through the same transfer as inputs (marker files last), then one listing of the backup checks the size and mtime of
+  every file.
 
 #### Transfer
 
 Bulk files between the store and executors go through `sync/tunnel.py`: the store runs a file service at the machine table's store
-`transfer` address, and all connections are initiated by the executor. An executor with `quick_tunnel` gets instead the address of
-the store's standing temporary tunnel: a cloudflared quick tunnel to the file service's listen address, run beside the store with
-`--metrics <quick>`; each transfer reads its current address from that metrics server (`/ready`, `/quicktunnel`), since it changes
-when the tunnel restarts, and a pass reports `quick:<store>` while it is not ready. Sending to a machine with ssh is a
-push (the other side downloads; on Slurm it may run on the `transfer_job` node), fetching from it a pull (the other side uploads in
-chunks); `taskq check` asks for the store's `transfer` when any executor has ssh. Transfers on the same machine (such as a store that is also an executor, or an executor with
-`ssh=None`) copy directly, hardlinking blobs, write to `.tunnelpart` and rename. `taskq tunnel rsync` is an rsync stand-in: transfer
-through the tunnel first, then run rsync unchanged (the remote side named by machine or ssh name; a machine name needs
-`RSYNC_RSH=xssh` for the rsync itself).
+`transfer` address, and all connections are initiated by the other side. Sending to a machine with ssh is a push (the other side
+downloads), fetching from it a pull (the other side uploads in chunks); `taskq check` asks for the store's `transfer` when any
+executor has ssh. A file already at the target as a regular file with the source's size and mtime is skipped without being read;
+any other is written to `<name>.tunnelpart`, checked against the size and MD5 of the bytes sent, flushed to disk, renamed into place
+and given the source's mtime. A file still wrong after a few rounds is removed at the target and reported. Transfers on the same
+machine (such as a store that is also an executor, or an executor with `ssh=None`) copy directly: a push hard-links when both sides
+share a filesystem (checking inode and size), anything else is copied and its MD5 compared with the source's. `taskq copy` copies a
+file or a tree by relative path to or from a machine the same way (one side `<machine or ssh name>:<path>`; `-n` lists, `-u` keeps
+copies at the target that are newer, `--exclude` / `--only` match path components); the other side is listed with one ssh command.
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid
 or sticky bits. One file server process on the listen address serves all sessions and exits when idle (never while `taskq hub run` is up on that

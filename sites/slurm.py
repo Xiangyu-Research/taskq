@@ -179,9 +179,9 @@ def describe(sub):
 
 
 def env_launch(name, m, minutes):
-    """The entry's env_job (else transfer_job; minutes is added when it has no time limit) in a CPU-partition srun (queue and
+    """The entry's env_job (minutes is added when it has no time limit) in a CPU-partition srun (queue and
     wait, no -I: giving up and resubmitting resets the wait time and schedules worse)."""
-    job = m.get("env_job") or m.get("transfer_job")
+    job = m.get("env_job")
     if not job:
         raise ValueError(f"{name}'s entry has no env_job (the CPU partition's srun options)")
     args = shlex.split(job)

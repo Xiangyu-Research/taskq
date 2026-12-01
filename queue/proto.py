@@ -475,7 +475,6 @@ ALERTS = dict(
     agent=("machine",),  # a machine's resident agent has not called the hub, two agents of one machine take turns calling it, or the file
     # service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
-    quick=("machine",),  # the store's standing temporary tunnel (quick) is not ready while an executor transfers over it
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
 )
 

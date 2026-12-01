@@ -233,10 +233,6 @@ def cmd_version(argv, prog):
     return OK
 
 
-def rsync_help(argv):
-    return argv[:1]  # a later -h belongs to rsync itself (--human-readable)
-
-
 SPEC_DOC = {
     "shell": ("<recipe> k=v... | --spec <JSON> | --stdin", "shell line for run_task.sh (expanded for this machine)"),
     "done": ("<recipe> k=v... | --spec <JSON> | --stdin", "0 when done, 1 not done, 2 bad spec, 5 data dir unreadable"),
@@ -331,10 +327,8 @@ TREE = {
                      own_help=True),
     }),
     # other
-    "tunnel": Group("transfer large files through the tunnel", {
-        "rsync": Cmd("rsync stand-in: transfer through the tunnel first, then run rsync unchanged", py("tunnel", "rsync", prog="taskq tunnel"),
-                     "<rsync args> <source> <target>", help_in=rsync_help),
-    }),
+    "copy": Cmd("copy a file or a tree to or from a machine, skipping files with the same size and mtime (SRC DST, one side <machine>:<path>)",
+                py("tunnel", "copy", prog="taskq"), own_help=True),
     "pad": Group("GPU pad inside a job", {
         "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
                    own_help=True),
@@ -388,7 +382,7 @@ SECTIONS = [("queue", ["add", "set", "nice", "show", "status", "stop", "resume",
             ("switches", ["switches", "queue", "drain", "pause", "hold"]),
             ("executors and experiments", ["site", "env", "exp"]),
             ("dependencies", ["dag"]),
-            ("other", ["tunnel", "pad", "check", "path", "machines", "self"])]
+            ("other", ["copy", "pad", "check", "path", "machines", "self"])]
 
 
 def top_help():

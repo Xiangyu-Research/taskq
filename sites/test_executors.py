@@ -49,7 +49,7 @@ def types():
     assert "{ srun -p cpu-part --qos=normal -c 8 --mem=16G -t 120 bash " in EV.runner("site-slurm")[0]
     assert f"{{ srun -p cpu-part --qos=normal -c 4 --mem=4G -t {EV.BUILD_MIN} bash " in EV.runner("site-slurm2")[0]
     assert all(EV.runner(n)[1] == n for n in M.executors())
-    ok("env build launch: resident uses the local form (nice, no GPUs, BUILD_MIN); Slurm runs env_job (else transfer_job) in srun, "
+    ok("env build launch: resident uses the local form (nice, no GPUs, BUILD_MIN); Slurm runs env_job in srun, "
        "adding a time limit only when the options have none")
     assert RS.status_args("site-res") == {} and SL.status_args("site-slurm") == {}
     js = [dict(id=3, name="site-res-gpu1", state="running")]
@@ -64,7 +64,7 @@ def types():
     assert SL.worker_cmd("site-slurm", M.workers("site-slurm")[0]) is None
     ok("plan descriptions; a resident worker starts as a job named by its worker id through the bundle's jobs.py, with the table's python")
     with_gpu = dict(M.MACHINES["site-slurm"], env_job="-p gpu-part --gres=gpu:1")
-    for m, want in ((dict(M.MACHINES["site-slurm"], env_job=None, transfer_job=None), "site-slurm's entry has no env_job (the CPU partition's srun options)"),
+    for m, want in ((dict(M.MACHINES["site-slurm"], env_job=None), "site-slurm's entry has no env_job (the CPU partition's srun options)"),
                     (with_gpu, "site-slurm's env_job asks for a GPU: -p gpu-part --gres=gpu:1")):
         old = M.MACHINES["site-slurm"]
         M.MACHINES["site-slurm"] = m

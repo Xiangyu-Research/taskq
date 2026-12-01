@@ -115,7 +115,7 @@ class Help(unittest.TestCase):
                        "queue/taskq.py"):
             r = old(script, "--help")
             self.assertEqual(r.returncode, 0, (script, r.stderr[-500:]))
-        for args in (("push", "--help"), ("rsync", "--help"), ("--help",)):
+        for args in (("push", "--help"), ("copy", "--help"), ("--help",)):
             self.assertEqual(old("sync/tunnel.py", *args).returncode, 0, args)
         self.assertEqual(tree(T), before)
 
@@ -324,15 +324,9 @@ class Errors(unittest.TestCase):
         self.check(("jobs", "log"), 2, "taskq jobs", env=env)
 
     def test_tunnel(self):
-        fake = os.path.join(T, "fakebin")
-        os.makedirs(fake, exist_ok=True)
-        mark = os.path.join(T, "rsync_ran")
-        with open(os.path.join(fake, "rsync"), "w") as f:
-            f.write(f"#!/bin/sh\ntouch {mark}\n")
-        os.chmod(os.path.join(fake, "rsync"), 0o755)
-        env = dict(ENV, PATH=fake + os.pathsep + ENV["PATH"])
-        self.check(("tunnel", "rsync"), 2, "taskq tunnel rsync", env=env)
-        self.assertFalse(os.path.exists(mark), "no args: rsync is not run")
+        self.check(("copy",), 2, "usage: taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST")
+        self.check(("copy", "a", "b"), 2, "exactly one of SRC and DST")
+        self.check(("copy", "nosuch:a", "b"), 2, "nosuch is neither a machine")
         lst = os.path.join(T, "list.txt")
         open(lst, "w").close()
         tun = [sys.executable, os.path.join(CORE, "sync", "tunnel.py")]
@@ -350,12 +344,11 @@ class Errors(unittest.TestCase):
         one = os.path.join(T, "one.txt")
         with open(one, "w") as f:
             f.write("a.txt\n")
-        r = subprocess.run([*tun, "push", "hub", src, "tdst", one], env=dict(OLD_ENV, PATH=env["PATH"]), capture_output=True, text=True)
+        r = subprocess.run([*tun, "push", "hub", src, "tdst", one], env=dict(OLD_ENV, PATH=ENV["PATH"]), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-300:])
         with open(os.path.join(HOME, "tdst", "a.txt")) as f:
             self.assertEqual(f.read(), "a", "ssh is None and the machine has a root: copy locally (dst relative to home)")
-        self.assertFalse(os.path.exists(mark), "a local copy does not run rsync")
-        self.check(("tunnel", "push"), 2)
+        self.check(("tunnel", "push"), 2, "unknown command tunnel")
 
 class HubCommands(unittest.TestCase):
     """proto.hub_command, and in_hub: on another machine of the hub's host, the installed taskq runs the hub's commands in its container."""
