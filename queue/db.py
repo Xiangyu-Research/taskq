@@ -1,7 +1,7 @@
 """Hub database (proto.DB under the state dir): event log, problems, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, relay's placement records).
 
-Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing one is made in a private temp dir, never in place (dry_path).
+Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing or older one is made or upgraded in a private temp dir, never in place (dry_path).
 """
 import atexit
 import json
@@ -78,7 +78,8 @@ _DRY = {}
 
 def dry_path(p):
     """Read-only commands and dry passes change nothing, not even the schema: no database yet (or an empty one) -> a private
-    one in a temp dir, made once per process, removed at exit, passed to child processes through TASKQ_DB; otherwise p itself."""
+    one in a temp dir; one in an older schema -> a private copy upgraded there (migrate.DB_STEPS; p itself when that fails); made once per process, removed
+    at exit, passed to child processes through TASKQ_DB; otherwise p itself."""
     if p in _DRY:
         return _DRY[p]
     q = p
@@ -90,14 +91,33 @@ def dry_path(p):
                 v = src.execute("PRAGMA user_version").fetchone()[0]
             finally:
                 src.close()
-        if not v:
+        if not v or v < VERSION:
             d = tempfile.mkdtemp(prefix="taskq-dry-")
             atexit.register(shutil.rmtree, d, True)
             q = os.path.join(d, os.path.basename(p))
+            if v and not _upgraded_copy(p, q, v):
+                q = p
     if q != p and os.path.abspath(p) == os.path.abspath(path()):
         os.environ["TASKQ_DB"] = q
     _DRY[p] = _DRY[q] = q
     return q
+
+
+def _upgraded_copy(p, q, v):
+    import migrate
+    if v < migrate.MIN_SCHEMA:
+        return False
+    src = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
+    dst = sqlite3.connect(q, isolation_level=None)
+    try:
+        src.backup(dst)
+        migrate.upgrade_db(dst, lambda x: None)
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        src.close()
+        dst.close()
 
 
 def connect(create=False, ro=False, p=None):

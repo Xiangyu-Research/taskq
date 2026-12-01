@@ -85,6 +85,15 @@ DB_STEPS = {10: ("notices become problems posted by hand (taskq problems post); 
 MIN_SCHEMA = 9  # oldest hub database schema upgraded
 
 
+def upgrade_db(c, say):
+    """Run DB_STEPS on connection c from its schema up to db.VERSION, in one transaction."""
+    import db as D
+    with D.tx(c):
+        for v in range(c.execute("PRAGMA user_version").fetchone()[0] + 1, D.VERSION + 1):
+            DB_STEPS[v][1](c, say, False)
+            c.execute(f"PRAGMA user_version={v}")
+
+
 # ---------------- in a root (inside the new bundle, run through relay_remote.op) ----------------
 def this_bundle():
     """The bundle dir this script runs from (<root>/code/<bundle>)."""
@@ -346,10 +355,7 @@ def main(argv):
             if os.path.exists(dbp):
                 c = sqlite3.connect(dbp, timeout=30, isolation_level=None)
                 try:
-                    with D.tx(c):
-                        for v in range(c.execute("PRAGMA user_version").fetchone()[0] + 1, D.VERSION + 1):
-                            DB_STEPS[v][1](c, say, False)
-                            c.execute(f"PRAGMA user_version={v}")
+                    upgrade_db(c, say)
                 finally:
                     c.close()
             D.connect(create=True).close()

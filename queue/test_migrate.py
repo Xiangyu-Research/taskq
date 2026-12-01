@@ -470,6 +470,18 @@ rc, out, err = run(real=True)
 ok(f"a schema 9 hub database: listed with what --apply would change, nothing changed ({out.strip()[-500:]} {diff(t9, tree())})",
    rc == 0 and "schema 9, --apply brings it to schema 10" in out and "2 notices become posted problems (board, later)" in out
    and "2 hold / GPU pad off switches removed" in out and diff(t9, tree()) == [] and dbv() == 9)
+os.environ["TASKQ_DRY"] = "1"
+cd = D.connect(create=True)
+dry = (cd.execute("PRAGMA user_version").fetchone()[0], sorted(r[0] for r in cd.execute("SELECT id FROM problem")))
+cd.close()
+dry_p = os.environ["TASKQ_DB"]
+del os.environ["TASKQ_DRY"]
+os.environ["TASKQ_DB"] = DBP
+c9 = sqlite3.connect(DBP)
+real_tabs = {r[0] for r in c9.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+c9.close()
+ok(f"... a read-only command (TASKQ_DRY) reads it through a private copy upgraded to schema 10, the database itself untouched ({dry} {dry_p})",
+   dry == (D.VERSION, ["posted:board", "posted:later"]) and dry_p != DBP and dbv() == 9 and "notice" in real_tabs)
 n = set(os.listdir(SNAPS))
 rc, out, err = run("--apply", real=True)
 c9 = sqlite3.connect(DBP)
