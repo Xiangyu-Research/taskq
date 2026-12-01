@@ -33,7 +33,6 @@ HEAD = re.compile(proto.LOG_HEAD)
 LINE_TS = re.compile(proto.LOG_LINE_TS)
 ENDED = re.compile(proto.LOG_ENDED)
 NOT_STARTED = re.compile(proto.LOG_NOT_STARTED)
-GPU_BUSY = re.compile(proto.LOG_GPU_BUSY)
 STALLED = re.compile(proto.LOG_STALLED)
 
 
@@ -98,8 +97,6 @@ def parse(path, key, now=None):
             elif NOT_STARTED.match(ln):
                 m = NOT_STARTED.match(ln)
                 cur.update(state="not_started", end=m.group(1), note=m.group(2))
-            elif GPU_BUSY.match(ln):
-                cur.update(state="gpu_busy", end=GPU_BUSY.match(ln).group(1))
     if out and out[-1]["state"] is None:
         try:
             age = (now or time.time()) - os.path.getmtime(path)
