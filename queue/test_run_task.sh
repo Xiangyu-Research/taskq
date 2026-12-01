@@ -278,4 +278,14 @@ check "task env: TASKQ_TASK = the task's key" "[[ \$(cat $T/toy/lib.key) == toy/
 
 TASK_PART=2 $R command key=toy/o2 'cmd=touch $TASKQ_DATA/toy/o2/DONE' env=base out=toy/o2 'done=["DONE"]' > /dev/null; rc=$?
 check "new worker: TASK_PART=2 -> _part2.log, the first line says part 2" "(( rc == 0 )) && head -1 $T/logs/tasks/toy__o2__test-1_part2.log | grep -q 'part 2'"
+SPW=$(python3 -c 'import json, sys
+sys.path.insert(0, sys.argv[1])
+import spec, ws
+st = [dict(cmd=["pwd > where.txt", "rm gone.txt", "echo {data} > made.txt"], env=["base"], device="cpu")]
+print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsx", 1, st, sys.argv[2]))))' "$HERE" "$T")
+mkdir -p "$T/abs/nowhere/wsx" && touch "$T/abs/nowhere/wsx/gone.txt"
+$R --spec "$SPW" > /dev/null; rc=$?
+W=$T/abs/nowhere/wsx
+check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; the done marker in the copy" \
+  "(( rc == 0 )) && [[ \$(cat $W/where.txt) == $W && ! -e $W/gone.txt && -e $W/.taskq/done/1 && \$(cat $W/made.txt) == '{data}' ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

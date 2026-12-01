@@ -358,9 +358,10 @@ def store_dir(A):
 
 
 def op_done(A):
-    """items {name: dict(out, done)} → {name: missing done items} ([] = done)."""
+    """items {name: dict(out, done[, ws])} → {name: missing done items} ([] = done). A workspace step (ws) is judged in its workspace
+    dir, not at out (where its copy sits on executors)."""
     D = store_dir(A)
-    return {k: done_missing(D, rel_ok(v["out"]), v["done"]) for k, v in A["items"].items()}
+    return {k: done_missing(D, v["ws"] if v.get("ws") else rel_ok(v["out"]), v["done"]) for k, v in A["items"].items()}
 
 
 def matches(D, pat):
@@ -547,6 +548,8 @@ def op_pull(A):
     _, N, S, T = mods()
     D = store_dir(A)
     sp = A["spec"]
+    if sp.get("ws"):
+        return pull_ws(A, D, sp, S, T)
     o = S.outputs(sp)
     links = [(rel_ok(r), rel_ok(t)) for r, t in A["links"]]
     off = [r for r, _ in links if not any(C.under(r, x) for x in o["outs"])]
@@ -582,17 +585,98 @@ def op_pull(A):
     return dict(files=len(written), links=len(links))
 
 
+def reuse(inbox, want):
+    """Files in inbox (a previous partial fetch) that are in want {rel: [size, mtime ns]} with that size and mtime stay, the rest go;
+    → want without the ones that stay."""
+    want = dict(want)
+    for dp, _, fs in os.walk(inbox):
+        for f in fs:
+            p = os.path.join(dp, f)
+            x = os.lstat(p)
+            rel = os.path.relpath(p, inbox)
+            if (rel in want and stat.S_ISREG(x.st_mode) and x.st_size == want[rel][0]
+                    and x.st_mtime_ns // proto.MTIME_RES == want[rel][1] // proto.MTIME_RES):
+                want.pop(rel)
+            else:
+                os.remove(p)
+    return want
+
+
+def pull_ws(A, D, sp, S, T):
+    """pull for a workspace step (queue/ws.py): the copy's listing over there (items and links under out) is merged into the workspace
+    dir against what was sent (ws_merge.plan): the files needed land in its proto.WS_IN first, then move into place; part logs go to
+    the store's part log dir and the workspace's proto.WS_LOGS; the done markers come last → dict(files, links, deleted, conflicts)."""
+    import ws_merge as W
+    ws, out, frm = sp["ws"], rel_ok(sp["out"], 2), A["frm"]
+    sent = W.read_sent(ws)
+    if sent is None:
+        raise Bad(f"{sp['key']}: no {proto.WS_SENT} in {ws} (what its copy was sent with), cannot merge it back")
+    o = S.outputs(sp)
+    dev, logs, off = {}, {}, []
+    for rel, size, mtime in A["items"]:
+        r = rel_ok(rel)
+        if C.under(r, out) and r != out:
+            if not W.own(os.path.relpath(r, out)):
+                dev[os.path.relpath(r, out)] = [size, mtime]
+        elif o["logs"] and r.startswith(o["logs"]) and proto.SAFE not in r[len(o["logs"]):]:
+            logs[os.path.basename(r)] = [size, mtime]
+        else:
+            off.append(rel)
+    if off:
+        raise Bad(f"files listed for {sp['key']} are not in its workspace copy: {off[:3]}")
+    for rel, t in A["links"]:
+        r, t = rel_ok(rel), rel_ok(t)
+        if not C.under(r, out) or r == out or not C.under(t, out):
+            raise Bad(f"{sp['key']}: link {rel} in the workspace copy points outside it ({t}); only links within the copy come back")
+        if not W.own(os.path.relpath(r, out)):
+            dev[os.path.relpath(r, out)] = os.path.relpath(t, out)
+    listed = {os.path.relpath(rel_ok(i[0]), out) for i in A["items"]}
+    miss = proto.done_missing(o["done"], lambda a: os.path.normpath(a) in listed)
+    if miss:
+        raise Bad(f"{sp['key']}: the workspace copy over there has no done marker {miss}")
+    have = {x[0]: list(x[1:]) for x in sent.get("files") or []}
+    rels = set(dev) | set(have)
+    local = {r: W.entry(os.path.join(ws, r), ws) for r in rels}
+    p = W.plan(have, dev, local)
+    need = {r: dev[r] for r in p["take"] if not isinstance(dev[r], str)}
+    need.update({r: dev[r] for r in p["both"] if not isinstance(dev[r], str)
+                 and not W.same(W.entry(os.path.join(ws, W.beside(r, frm)), ws), dev[r])})
+    inbox = os.path.join(ws, proto.WS_IN)
+    logd = os.path.join(ws, proto.WS_LOGS)
+    troot = reach(frm)
+    todo = [(r, *v) for r, v in reuse(inbox, need).items()]
+    bad = T.pull(frm, f"{troot}/{proto.ROOT['data']}/{out}", inbox, todo) if todo else []
+    bad += T.pull(frm, f"{troot}/{proto.ROOT['data']}/{proto.TASK_LOGS}", logd, [(n, *v) for n, v in logs.items()]) if logs else []
+    if bad:
+        raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+    W.apply(ws, inbox, p, dev, frm, logs=[os.path.join(logd, n) for n in sorted(logs)],
+            log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]])
+    return dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)), links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
+                deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
+
+
+def op_sent(A):
+    """ws, step, to, files [[rel to ws, size, mtime ns]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
+    import ws_merge as W
+    if not os.path.isdir(A["ws"]):
+        raise Bad(f"no workspace dir {A['ws']}")
+    W.write_sent(A["ws"], A["step"], A["to"], A["files"])
+    return True
+
+
 def op_collect(A):
     """specs → how these tasks look in the store data dir (spec.py collect, the same as in executor status); wait: max seconds
     to wait."""
-    return versioned(["spec.py", "collect", "--json"], json.dumps(dict(specs=A["specs"], root=store_dir(A), wait=A.get("wait"))))
+    S = mods()[2]
+    return versioned(["spec.py", "collect", "--json"], json.dumps(dict(specs=[S.at_store(s) for s in A["specs"]], root=store_dir(A),
+                                                                       wait=A.get("wait"))))
 
 
 def op_facts(A):
     """items [dict(spec, since, tags)] → results and logs for each task in the store data dir (spec.facts: the same as the
     executor queue computes locally); the hub queue uses it to decide state."""
     S = mods()[2]
-    return S.facts(A["items"], store_dir(A))
+    return S.facts([dict(it, spec=S.at_store(it["spec"])) for it in A["items"]], store_dir(A))
 
 
 def op_archive(A):

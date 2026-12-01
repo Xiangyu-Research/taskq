@@ -113,7 +113,22 @@ def _rel(spec, what, r, depth=1):
     return r
 
 
+def export_ws(spec):
+    """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; the whole
+    copy is its output."""
+    import ws_merge as W
+    out = _rel(spec, "output dir", spec["out"], 2)
+    try:
+        files = W.scan(spec["ws"])
+    except (W.Unsent, OSError) as e:
+        raise RelayError(f"{spec['key']}: {e}") from None
+    return dict(params=spec["params"], files=[(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], texts={}, views=[],
+                outs=[out], cleanup=[out])
+
+
 def export(spec, root):
+    if spec.get("ws"):
+        return export_ws(spec)
     params, got, vs = _inputs(spec, root)
     files, seen = [], {}
     for a, p in got:

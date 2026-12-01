@@ -342,6 +342,12 @@ def out_dir(s, root):
     return os.path.join(root, s["out"])
 
 
+def at_store(s):
+    """A spec as the store reads it: a workspace step's (queue/ws.py) results are in its workspace dir (an absolute out, which
+    out_dir keeps), not at out (where its copy sits on executors)."""
+    return dict(s, out=s["ws"]) if s.get("ws") else s
+
+
 def outputs(s):
     """A task's outputs; out, done, fetch, archive and the part log are interpreted only here (fetch, place, done checks and
     archiving all use it):
@@ -862,7 +868,7 @@ def shell_lines(s, data, repo=REPO):
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
              f"{V['wait_gpu']}={'' if e['res'].get('wait_gpu') is None else int(e['res']['wait_gpu'])}",
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
-             f"{V['local']}={int(bool(e['res'].get('local_inputs')))}"]
+             f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}"]
     lines += [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items()]
     return "\n".join(lines)
 

@@ -6,7 +6,7 @@
 #                                 the worker starts it so, as the spec (tokens in vars) must not appear on a command line, which every
 #                                 user of the node can read; this script hands them to spec.py on stdin too
 # From the task spec (queue/spec.py, recipes in queue/recipes.py): activate the env (machine table machines.py's envs), set env vars,
-# run the command at the repo root. Command output goes to the part log <data dir>/logs/tasks/<key>__<job>_part<part>.log (part number
+# run the command at the repo root (a workspace step: in its copy, TASK_OUT). Command output goes to the part log <data dir>/logs/tasks/<key>__<job>_part<part>.log (part number
 # TASK_PART); the first line records job, machine, task and code version (read by taskq log and the user's ledger). Job = TASK_JOBTAG
 # (worker sets it: the job id in Slurm, "worker id-time" for a resident worker), else "hostname-time".
 # Outside Slurm, with CUDA_VISIBLE_DEVICES set (a resident GPU worker), wait while any GPU in it is busy (or nvidia-smi cannot tell: missing,
@@ -67,6 +67,8 @@ done_; rc=$?
 (( rc == TQ_EXIT_DONE_UNREADABLE )) && { early "disk unreadable, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
 ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
 mkdir -p "$DATA/$TQ_TASK_LOGS" "$TASK_OUT"
+RUN_DIR=$REPO
+[[ ${TASK_WS:-0} == 1 ]] && RUN_DIR=$TASK_OUT
 LOG=$DATA/$TQ_TASK_LOGS/${TASK_SAFE}$TQ_SAFE${JOBTAG}_$TQ_LOG_PART${PART}.log
 TRIES=3
 [[ -n ${SLURM_JOB_ID:-}${TASK_JOBTAG:-} ]] && TRIES=1  # in Slurm and run by a worker (TASK_JOBTAG set) try once, the worker handles failure
@@ -221,7 +223,7 @@ trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID
 for (( try = 1; ; try++ )); do
     [[ ${TASKQ_ADMITTED:-} == 1 ]] || wait_gpu || exit "$TQ_EXIT_RUN_FAILED"  # the consumer checked the GPU before claiming
     # own process group so a stop takes the whole group; the task's command gets the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
-    ( eval "$ACT" && cd "$REPO" && export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH" && exec setsid -w bash -c "$TASK_CMD" ) >> "$LOG" 2>&1 < /dev/null &
+    ( eval "$ACT" && cd "$RUN_DIR" && export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH" && exec setsid -w bash -c "$TASK_CMD" ) >> "$LOG" 2>&1 < /dev/null &
     train_pid=$! train_up=1
     [[ -n ${TASK_JOBTAG:-} ]] && { watch_boss "$train_pid" > /dev/null 2>&1 < /dev/null & WPID=$!; }
     wait "$train_pid"; rc=$?; train_up=

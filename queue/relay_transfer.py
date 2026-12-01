@@ -20,6 +20,7 @@ cfg.use_config()
 import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import common as C  # noqa: E402
+import events  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
@@ -92,6 +93,9 @@ def stage(name, key, nice=None, add=True, say=print):
     finally:
         if not kept:
             ST.update_state(lambda st: ST.chill(st, name, views + placed))
+    if real.get("ws"):
+        RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
+                                 files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"]]))
     if add:
         r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
         if r is not None and r[0] == proto.EXIT["spec_refused"]:
@@ -259,7 +263,13 @@ def fetch(name, key, say=print):
         r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
         raise RelayError(f"could not fetch {key} to the store: {e}") from None
-    say(f"{key} fetched {r['files']} files and {r['links']} links")
+    if r.get("conflicts"):
+        both = [b for _, b in r["conflicts"]]
+        msg = (f"{key}: {len(both)} files changed both in the workspace dir and on {RM.conf(name)['label']} since it was sent; the "
+               f"workspace's stay, the executor's are beside them: {', '.join(both[:5])}{' ...' if len(both) > 5 else ''}")
+        say(msg)
+        events.add("relay", msg, key=key, site=name)
+    say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
 
 
 def archive(key, say=print):

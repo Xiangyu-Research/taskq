@@ -214,6 +214,11 @@ def refuse_in_task(cmd, path):
     return True
 
 
+def on_executor():
+    """This process runs on an executor (TASKQ_ROOT set): its data dir holds workspace copies at their out, not the store's workspace dirs."""
+    return bool(os.environ.get("TASKQ_ROOT"))
+
+
 def data_dir():
     """This process's data dir (expands ~): TASKQ_DATA (set by run_task.sh for a task's command) > data under TASKQ_ROOT (processes
     on an executor) > the store's data dir when this machine is the store; none -> ""."""

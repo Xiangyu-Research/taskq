@@ -305,7 +305,7 @@ def facts(tasks, full=None):
     root, at = cfg.data_dir(), time.time()
     try:
         if root:
-            return S.facts(items, root)
+            return S.facts(items if cfg.on_executor() else [dict(it, spec=S.at_store(it["spec"])) for it in items], root)
         if not items:
             return {}
         import relay_remote as RM

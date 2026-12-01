@@ -393,7 +393,7 @@ STATUS_DOC = (
         note="state in words", worker="claiming job", host="host")),
 )
 
-COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained")  # spec fields spec.collect wants
+COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained", "ws")  # spec fields spec.collect wants
 COLLECT_TOP = ("tasks", "seglogs", "stuck", "errors")  # result of spec.collect
 COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")  # per task
 SEGLOG_FIELDS = ("name", "first", "trained")
@@ -642,7 +642,7 @@ RUN_ENV = dict(
 RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
 # shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out and safe from it too
 SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE", wait_gpu="TASK_WAIT_GPU",
-                  inputs="TASK_INPUTS", local="TASK_LOCAL")
+                  inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS")
 
 
 # project notices (taskq notice, monitor/notice.py): in the hub database; each reports one problem notice:<name>
