@@ -106,7 +106,7 @@ wpid=$!
 waitfor 20 'grep -q "GPU 1 busy, waiting for it (waited 0 minutes)" $T/widle.out'
 sleep 2
 check "someone else's process on the GPU: no claim, and no idle exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
-rm -f "$T/busy"; touch "$T/smifail"
+touch "$T/smifail"; rm -f "$T/busy"
 waitfor 20 'grep -q "GPU 1 cannot be checked (nvidia-smi failed for GPU 1); not claiming until it can" $T/widle.out'
 sleep 1
 check "nvidia-smi fails: the GPU does not count as free, no claim, no exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
