@@ -87,7 +87,7 @@ class WsError(ValueError):
     """A workspace that cannot be queued: the one-line reason."""
 
 
-HEADROOM = 1.2  # out_gb from the workspace's size when a step gives none: this many times its GB, rounded up
+HEADROOM = 1.2  # room a step needs on the executor: this many times the workspace's GB plus the step's out_gb, rounded up
 _BAD_REL = re.compile(r"[\s\x00-\x1f\x7f*?\[]")
 _BAD_PATH = re.compile(r"[\s\x00-\x1f\x7f*?\[{}]")
 
@@ -180,12 +180,11 @@ def load(path, data=None):
 
 
 def step_params(path, step, w, data):
-    """Hub queue params of step `step` of the loaded workspace w (load): params_for, with out_gb from the workspace's size when the step
-    gives none; checked by resolving the spec -> params, or WsError."""
+    """Hub queue params of step `step` of the loaded workspace w (load): params_for, with out_gb the room the step needs over there
+    (the workspace's size with HEADROOM plus what the step says it adds); checked by resolving the spec -> params, or WsError."""
     import spec as S
     p = params_for(path, step, w["steps"], data, w["label"])
-    if p.get("out_gb") is None:
-        p["out_gb"] = max(1, math.ceil(w["bytes"] * HEADROOM / 1e9))
+    p["out_gb"] = max(1, math.ceil(w["bytes"] * HEADROOM / 1e9 + float(p.get("out_gb") or 0)))
     try:
         S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, p)[1:]))
     except S.SpecError as e:

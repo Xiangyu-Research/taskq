@@ -162,7 +162,7 @@ WS_STEP_FIELDS = {
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
     "res": ("dict", {}, "resources, as a recipe's res"),
     "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device"),
-    "out_gb": ("num?", None, "GB the workspace dir may grow by on the executor (leaves room when choosing a machine); None = proto.OUT_GB"),
+    "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),
     "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
 }
 
