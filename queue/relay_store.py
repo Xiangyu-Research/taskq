@@ -65,7 +65,7 @@ def chill(st, name, paths):
 
 
 def put_files(rels):
-    """Store the list of a task's input files (relative to R/data; call inside update_state's fn, so the cleanup there sees the
+    """Store the list of a task's input files (relative to R/data; call inside update_state's fn, in the same transaction as the
     record naming it) → its id."""
     rels = sorted(set(rels))
     i = hashlib.sha256(json.dumps(rels, separators=(",", ":")).encode()).hexdigest()[:16]

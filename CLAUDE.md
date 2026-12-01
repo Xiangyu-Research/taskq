@@ -39,6 +39,8 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
   `taskq hub run`, push the code, switch every executor to the new bundle, run `taskq self migrate --apply`, start `taskq hub run` again. Hand back running tasks when the
   executor format or the worker interface changes; a change to the hub's own storage keeps claims and is migrated one to one. Code keeps
   no branch reading the old format and no old entry point "to delete after the transition".
+- New code writes hub state before `migrate --apply` (bundle switches, the first passes' refusals): a write never deletes rows by what
+  records name; such sweeps run in the upkeep pass, which waits for the format check (a renamed field once emptied the input file lists).
 - Changes that go live without a cutover do not change:
   - the arguments and exit codes of `taskq worker next/beat/release`; the tests in `self test` guarding this interface (worker calls,
     stops, bundles) must pass;

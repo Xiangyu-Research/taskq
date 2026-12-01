@@ -200,7 +200,7 @@ PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last on
 PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
 GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
-HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: compact the hub database, prune bundles
+HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
                              # back later it is a new problem (pushed again)

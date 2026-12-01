@@ -128,8 +128,8 @@ def relay():
 
 
 def update_relay(fn):
-    """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written, and file
-    lists no record names are removed -> what fn returned."""
+    """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written -> what fn
+    returned. File lists no record names stay until sweep_files (the daily upkeep pass)."""
     db = _write()
     try:
         with D.tx(db):
@@ -154,11 +154,22 @@ def update_relay(fn):
                 else:
                     db.execute("INSERT INTO placed(site, key, body) VALUES(?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET body=excluded.body",
                                (a, b, v))
-            used = {r.get("files") for recs in (st.get("keys") or {}).values() for r in recs.values()}
-            for (i,) in db.execute("SELECT id FROM linkset").fetchall():
-                if i not in used:
-                    db.execute("DELETE FROM linkset WHERE id=?", (i,))
         return out
+    finally:
+        db.close()
+
+
+def sweep_files():
+    """Remove the file lists no record names (the daily upkeep pass; it runs only once the state is in this code's format, so
+    records written by older code are never read with this code's field names) -> how many were removed."""
+    db = _write()
+    try:
+        with D.tx(db):
+            st = _relay(db)
+            used = {r.get("files") for recs in (st.get("keys") or {}).values() for r in recs.values()}
+            gone = [i for (i,) in db.execute("SELECT id FROM linkset").fetchall() if i not in used]
+            db.executemany("DELETE FROM linkset WHERE id=?", [(i,) for i in gone])
+        return len(gone)
     finally:
         db.close()
 

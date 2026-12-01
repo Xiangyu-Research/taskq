@@ -153,6 +153,7 @@ ok("second task: the view links straight to the usable local copies, nothing to 
    and json.load(open(os.path.join(L7, "views", "k2.todo.json"))) == [] and all(os.readlink(at(L7, "k2", r)) == loc(L7, r) for r in files))
 dj = os.path.join(V, "dataset.json")
 open(dj, "wb").write(b'{"a": 2}')
+os.utime(dj, ns=(mt(dj) + 10 ** 9,) * 2)
 rc, out, err = run("prepare", DATA, "k3", L7, V, env=env)
 ok("original changed (other size and mtime): its local copy is not used, the view reads the new original, only it is listed", rc == 0
    and [x[0] for x in json.load(open(os.path.join(L7, "views", "k3.todo.json")))] == ["in/ds1/dataset.json"]

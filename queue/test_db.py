@@ -171,10 +171,12 @@ def place(st):
     return "out"
 
 
-ok("update_relay: returns what fn returned; records, cold paths and the file lists records name are kept, others removed",
+ok("update_relay: returns what fn returned; records, cold paths and every file list kept (a write sweeps nothing)",
    HS.update_relay(place) == "out" and HS.relay() == dict(keys={"a": {"k1": dict(recipe="r", files="L1"), "k2": dict(recipe="r", files="L2")}},
                                                          cold={"a": {"v/w": 1}})
-   and HS.files("L1") == ["p"] and HS.files("L9") == [] and HS.files("nope") == [])
+   and HS.files("L1") == ["p"] and HS.files("L9") == ["z"] and HS.files("nope") == [])
+ok("sweep_files: removes only the file lists no record names",
+   HS.sweep_files() == 1 and HS.files("L1") == ["p"] and HS.files("L2") == ["q"] and HS.files("L9") == [] and HS.sweep_files() == 0)
 
 
 def bad(st):
@@ -188,7 +190,8 @@ except RuntimeError:
     pass
 ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"} and HS.files("L2") == ["q"])
 HS.update_relay(lambda st: st["keys"]["a"].pop("k2"))
-ok("update_relay: a dropped record goes, and so does the file list only it named", set(HS.relay()["keys"]["a"]) == {"k1"} and HS.files("L2") == [])
+ok("update_relay: a dropped record goes; the file list only it named stays until sweep_files",
+   set(HS.relay()["keys"]["a"]) == {"k1"} and HS.files("L2") == ["q"] and HS.sweep_files() == 1 and HS.files("L2") == [])
 
 # newer schema → read-only
 db.execute(f"PRAGMA user_version={D.VERSION + 1}")

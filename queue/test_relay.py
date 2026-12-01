@@ -1410,7 +1410,8 @@ def test_e2e():
         del os.environ["TUNNEL_TEST_BADMD5"]
     assert not os.path.exists(out) and os.path.isfile(os.path.join(inbox, sp["out"], "check", "summary.json"))
     sj = os.path.join(inbox, sp["out"], "check", "summary.json")
-    TN.wb(sj, b"x" * os.path.getsize(sj))  # same size, different mtime
+    TN.wb(sj, b"x" * os.path.getsize(sj))  # same size, another second
+    os.utime(sj, ns=(os.stat(sj).st_mtime_ns + 10 ** 9,) * 2)
     TN.wb(os.path.join(inbox, sp["out"], "check", "old.dat"), b"old")
     TN.wb(os.path.join(inbox, sp["out"], "debug.json.tunnelpart"), b"{")
     said.clear()

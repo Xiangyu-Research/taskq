@@ -473,7 +473,7 @@ def main(argv=None):
     ap.add_argument("--why", default="by hand", help="what made this pass (logged)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--progress", action="store_true", help="observe only: progress and ETA rows, GPU use; act on nothing, push nothing")
-    g.add_argument("--housekeep", action="store_true", help="daily upkeep: compact the hub database, prune old bundles")
+    g.add_argument("--housekeep", action="store_true", help="daily upkeep: drop input file lists no record names, compact the hub database, prune old bundles")
     g.add_argument("-n", "--dry-run", action="store_true", help="what a pass would do now (taskq plan): problems, downstream steps, tasks to send; "
                    "push nothing, change no file")
     a = ap.parse_args(argv)
@@ -558,10 +558,18 @@ def loop_alerts():
 
 
 def housekeep(db):
-    """The daily upkeep pass: compact the hub database, prune old bundles on the hub -> messages."""
+    """The daily upkeep pass: drop input file lists no record names, compact the hub database, prune old bundles on the hub
+    -> messages."""
     import events
+    import hubstate as HS
     import relay
     out = []
+    try:
+        n = HS.sweep_files()
+        if n:
+            out.append(f"removed {n} input file list(s) no record names")
+    except Exception as e:  # noqa: BLE001
+        out.append(f"input file lists not swept: {e}")
     try:
         n = NT.D.compact(db)
         if n:

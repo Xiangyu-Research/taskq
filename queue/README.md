@@ -219,7 +219,7 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 - **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; when
   the origin of the hub's project clone moved, fetch, reset the clone hard to `origin/main` and start `taskq hub run` again in place.
   Checks that keep failing are reported after `GIT_ALERT` (`health:git`).
-- **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass compacts the hub database and prunes old bundles on the hub.
+- **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
 
 What the loop notices but only a pass can report (failing git checks) goes into `hub-run.json` (`loop.alerts`), and the next pass
@@ -245,7 +245,7 @@ table). This file and `../README.md` refer to them by name.
 | `PROGRESS_EVERY` | 30 min | while tasks run, a progress pass (observation only) runs this often |
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
-| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: compact the hub database, prune bundles |
+| `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |

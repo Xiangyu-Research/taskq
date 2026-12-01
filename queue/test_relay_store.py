@@ -176,8 +176,9 @@ def hub_side():
     k = G.keys_of(G.load_state(), "m")["t/1"]
     assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
-    assert HS.files(holder["id"]) == []
-    ok("put_files / files_of: a sorted list of input files stored once by id; a list no record names is removed")
+    assert HS.files(holder["id"]) == ["ds/a.bin", "ds/b.bin"]
+    assert HS.sweep_files() >= 1 and HS.files(holder["id"]) == []
+    ok("put_files / files_of: a sorted list of input files stored once by id; a list no record names stays until sweep_files")
 
 
 def push_local(tmp):
