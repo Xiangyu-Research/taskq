@@ -1,6 +1,6 @@
 """The READMEs match the code: README.md's command table matches bin/taskq's TREE; field tables are not pasted (taskq machines
 fields prints every schema.py table); the files in the "which files to test after a change" table exist and every test file is
-listed there or is a source file's own test_<name>; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own
+listed there or is a source file's own test_<name>; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown() and the exit-code table states proto.EXIT's codes. Reads only the core's own
 files; runs sites/mtab.py fields with the fixed config in queue/testdata/.
 """
 import glob
@@ -100,6 +100,30 @@ ok("timings_markdown: a duration, a pair and a count in people's units",
    and "| `DRAIN_FAILS` | 3 |" in proto.timings_markdown() and proto.span(7 * 86400) == "7 d" and proto.span(90) == "90 s")
 named = {k for r in READMES for k in re.findall(r"`([A-Z][A-Z0-9_]+)`", TEXT[r]) if k in proto.TIMINGS}
 ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(proto.TIMINGS) - named)}", set(proto.TIMINGS) <= named)
+
+
+# ---------------- exit-code table ----------------
+
+EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq add`": ["spec_refused"], "`taskq submit`": ["spec_refused", "refused", "ws_done"],
+             "`taskq rm`": ["refused", "gone"], "`taskq worker next`": ["next_ok", "nothing", "wait", "paused"],
+             "`taskq worker beat --strict`": ["lost"], "`queue/run_task.sh`": [k for k in proto.EXIT if k.startswith("run_")],
+             "`queue/spec.py done`": [k for k in proto.EXIT if k.startswith("done_")], "`taskq internal pass`": ["pass_busy"],
+             "`taskq hub get`": ["api_bad", "api_none"], "external commands the scheduler runs": ["timeout"]}
+EXIT_INSIDE = {"old_bundle", "job_failed", "job_busy", "job_none"}
+EXIT_EXACT = ("`taskq worker next`", "`queue/run_task.sh`", "`queue/spec.py done`")
+rows = {}
+for ln in TEXT["README.md"].split("Exit codes (`proto.EXIT`):", 1)[-1].strip().splitlines():
+    if not ln.startswith("|"):
+        break
+    m = re.fullmatch(r"\| (.+?) \| (.+) \|", ln)
+    if m:
+        rows[m.group(1)] = {int(c) for c in re.findall(r"(?:^|; )(\d+) ", m.group(2))}
+left = sorted(set(proto.EXIT) - EXIT_INSIDE - {k for ks in EXIT_ROWS.values() for k in ks})
+ok("every proto.EXIT code a command returns has its row in README.md's exit-code table", not left, left)
+miss = [(r, k, proto.EXIT[k]) for r, ks in EXIT_ROWS.items() for k in ks if proto.EXIT[k] not in rows.get(r, ())]
+ok("README.md's exit-code table states each proto.EXIT code in its command's row", not miss, miss)
+extra = [(r, sorted(rows.get(r, ()))) for r in EXIT_EXACT if rows.get(r) != {proto.EXIT[k] for k in EXIT_ROWS[r]}]
+ok("README.md's exit-code table: worker next, run_task.sh and spec.py done list exactly proto.EXIT's codes", not extra, extra)
 
 # ---------------- "which files to test after a change" ----------------
 blocks = between(TEXT["README.md"], "<!-- tests -->", "<!-- /tests -->")

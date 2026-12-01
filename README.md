@@ -289,6 +289,7 @@ Exit codes (`proto.EXIT`):
 |---|---|
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
 | `taskq show`, `set`, `stop`, `nice`, `add --exp` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
+| `taskq add` | 2 a spec it cannot read (`--update-only`: one line starting `cannot replace: ` for each) |
 | `taskq submit` | 0 queued (or shown, `-n`); 2 the workspace cannot be queued (the reason on one line: no pipeline file, a field, a link, a name, its place); 3 one of its steps is in the hub queue and not done, or the step to queue is there as done though its done marker is missing; 6 every step is done |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance (`HOLD` keeps it out) |
 | `taskq status` | 1 queue unreadable |
@@ -298,6 +299,7 @@ Exit codes (`proto.EXIT`):
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
 | `queue/spec.py done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |
+| `taskq hub get` | 0 the document; 2 bad request (unknown, repeated or missing parameter); 4 not found (no such document, or nothing under that parameter) |
 | `taskq hub poke --wait` | 0 the pass ran and succeeded; 1 it failed, `taskq hub run` is not up or stopped, or no pass ran in time |
 | external commands the scheduler runs | 124 timeout or failed to start |
 | `taskq check` | 0 no problems; 1 problems |

@@ -2,9 +2,7 @@
 """Tests for inputs.py and run_task.sh input checks and the local private view: fake data dir of plain files and fake squeue in a
 temp dir.
   python3 scripts/taskq/queue/test_inputs.py"""
-import contextlib
 import fcntl
-import io
 import json
 import os
 import shutil
@@ -26,15 +24,13 @@ ok = fixture.ok
 
 
 def run(*args, env=None):
-    r = subprocess.run(PY + list(args), capture_output=True, text=True, env=dict(os.environ, **(env or {})))
+    r = fixture.run(os.path.join(HERE, "inputs.py"), *args, env=dict(os.environ, **(env or {})))
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
 def inproc(f, *args):
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-        rc = f(*args)
-    return rc, buf.getvalue().strip()
+    rc, out, _ = fixture.capture(f, *args)
+    return rc, out.strip()
 
 
 def squeue(*ids):

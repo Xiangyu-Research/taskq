@@ -9,9 +9,7 @@ place are stand-ins, so nothing is started and no machine is contacted.
      file server, leaves the hub's jobs running and exits 0. The hub loop itself: test_hubloop.py.
     python3 monitor/test_hubrun.py
 """
-import contextlib
 import fcntl
-import io
 import json
 import os
 import signal
@@ -38,11 +36,7 @@ A = HR.A
 ok = fixture.ok
 
 
-def quiet(fn, *a):
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = fn(*a)
-    return rc, out.getvalue(), err.getvalue()
+quiet = fixture.capture
 
 
 # ---- 1 ----

@@ -9,7 +9,6 @@ import io
 import os
 import shutil
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -18,7 +17,7 @@ sys.path.insert(0, os.path.join(CORE, "queue", "testdata"))
 import fixture  # noqa: E402
 
 fixture.use()
-TMP = tempfile.mkdtemp(prefix="taskq_eta_")
+TMP = fixture.tmpdir(prefix="taskq_eta_")
 os.environ["TASKQ_STATE"] = TMP
 import slurm_eta as E  # noqa: E402
 import proto  # noqa: E402
@@ -132,5 +131,4 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
     rc = E.main([])
 ok("no machine reachable: exit 1 with the reason", rc == 1 and "no machine reachable" in err.getvalue())
 
-shutil.rmtree(TMP, ignore_errors=True)
 fixture.finish()

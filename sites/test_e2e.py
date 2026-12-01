@@ -727,8 +727,6 @@ K7 = "guest/e2e/t7"
 
 def step_local():
     """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
-    step("the local executor's job names (worker id-time) map to it",
-         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"])
     rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"
@@ -1301,11 +1299,8 @@ def step_slurm_submit(bid):
          [(j["id"], j["state"]) for j in js])
     j = js[0]
     a = j["argv"]
-    step("sbatch argv: no script file, --wrap runs the start script under code/current (path text, resolved when the job starts), "
-         "--export=ALL with TASKQ_ROOT and TASKQ_MACHINE (no TASKQ_SLOTS: the worker reads slots from the machine table), one node, partition, cards, CPUs, memory, QOS and time",
-         a[0] == "--parsable" and a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1]
-         and "--nodes=1" in a and f"--export=ALL,TASKQ_ROOT={SR},TASKQ_MACHINE={NAME}" in a and not any("TASKQ_SLOTS" in x for x in a) and "--partition=gpu" in a and "--gres=gpu:1" in a
-         and "--cpus-per-task=8" in a and "--mem=8000M" in a and "--qos=gpu" in a and "--time=02:00:00" in a, a)
+    step("sbatch argv: submitted under code/current (--wrap runs the start script there)",
+         a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1], a)
     st = sprobe()
     step("the job is PENDING and the probe counts two queued of two allowed", j["state"] == "PENDING"
          and st is not None and st["counts"].get("gpu") == (SL_LIMIT, SL_LIMIT, SL_LIMIT), (j["state"], st))

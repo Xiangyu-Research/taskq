@@ -22,7 +22,7 @@ ok = fixture.ok
 
 
 def run(*a):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "experiments.py"), *a], capture_output=True, text=True)
+    r = fixture.run(os.path.join(HERE, "experiments.py"), *a)
     return r.returncode, r.stdout, r.stderr
 
 

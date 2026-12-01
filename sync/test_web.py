@@ -8,12 +8,9 @@ import http.server
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
-import tempfile
 import threading
-import re
 import time
 import urllib.parse
 
@@ -29,7 +26,7 @@ import proto as P  # noqa: E402
 import tunnel  # noqa: E402
 import web  # noqa: E402
 
-T = tempfile.mkdtemp(prefix="test_web_")
+T = fixture.tmpdir(prefix="test_web_")
 PROCS = []
 
 
@@ -37,7 +34,6 @@ def cleanup():
     for p in PROCS:
         if p.poll() is None:
             p.terminate()
-    shutil.rmtree(T, ignore_errors=True)
 
 
 atexit.register(cleanup)

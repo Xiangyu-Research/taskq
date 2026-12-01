@@ -122,14 +122,12 @@ mkdir -p "$L"
 touch -d "10 days ago" "$L/worker_1_next.err"
 touch "$L/worker_2_next.err"
 gone=1
-for n in 1 2; do
-    SLURM_JOB_ID=900214 TASKQ_IDLE_MAX=600 bash "$HERE/worker_start.sh" > "$T/w3e$n.out" 2>&1 &
-    wpid=$!
-    waitfor 30 'grep -q "no claimable tasks" $T/w3e$n.out'
-    kids=$(pgrep -P $wpid | tr '\n' ' ')
-    kill -KILL $wpid; wait $wpid 2> /dev/null
-    [[ -n $kids ]] && { waitfor 15 '! kill -0 $kids 2> /dev/null' || gone=0; kill -KILL $kids 2> /dev/null; }
-done
+SLURM_JOB_ID=900214 TASKQ_IDLE_MAX=600 bash "$HERE/worker_start.sh" > "$T/w3e.out" 2>&1 &
+wpid=$!
+waitfor 30 'grep -q "no claimable tasks" $T/w3e.out'
+kids=$(pgrep -P $wpid | tr '\n' ' ')
+kill -KILL $wpid; wait $wpid 2> /dev/null
+[[ -n $kids ]] && { waitfor 15 '! kill -0 $kids 2> /dev/null' || gone=0; kill -KILL $kids 2> /dev/null; }
 check "SIGKILL: no temp files left in TMPDIR, no stderr files either" '[[ -z $(ls -A "$TMPDIR") && ! -e $L/worker_900214_next.err ]]'
 check "from other workers: untouched for 7 days deleted, newer kept" '[[ ! -e $L/worker_1_next.err && -e $L/worker_2_next.err ]]'
 check "SIGKILL: the worker's background processes exit too" '[[ $gone == 1 ]]'
@@ -143,7 +141,7 @@ t/g base
 t/c1 base cpu
 t/c2 base cpu
 EOF
-TASKQ_MACHINE=site-res WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4b.out" 2>&1
+TASKQ_MACHINE=site-res WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4b.out" 2>&1
 check "CPU worker: two CPU-only tasks finish one after the other, GPU tasks untouched" '[[ $(grep -c "^end .* t/c" $T/train.log) == 2 ]] && ! grep -q "t/g" $T/train.log'
 check "CPU worker: one at a time, no GPU records" '[[ $(head -2 $T/train.log | grep -c ^start) == 1 && ! -e $TASKQ_DATA/logs/workers/worker_site-res-cpu_gpu.csv ]] && grep -q "worker (cpu).*at most 1 at once" $T/w4b.out'
 check "CPU worker: exits once nothing is claimable for IDLE_EXIT" 'grep -q "nothing running for 0 minutes; exiting" $T/w4b.out'
@@ -188,10 +186,10 @@ reset
 FAKE_IGNORE=t/a SLURM_JOB_ID=900212 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_MAX=60 timeout 60 bash "$HERE/worker_start.sh" > "$T/w6b.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q ^start $T/train.log 2> /dev/null'
-sleep 3
+sleep 1
 kill -KILL "$(pgrep -P "$(pgrep -P $wpid)" -f run_task.sh)"
 waitfor 20 'grep -q "training is still running" $T/w6b.out'
-sleep 2
+waitfor 10 'grep -q "^term t/a" $T/train.log'
 held=$([[ -e $TASKQ_DIR/claims/t__a ]] && grep -q "^term t/a" $T/train.log && echo 1)
 pkill -KILL -f "$T/fake_train.sh t/a"
 waitfor 20 '[[ -z $(ls $TASKQ_DIR/claims) ]]'

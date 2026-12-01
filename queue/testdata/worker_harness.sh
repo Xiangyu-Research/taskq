@@ -1,6 +1,6 @@
 # Fake training and helpers shared by worker tests (worker_start.sh -> consume.py): create $T, set TASKQ_DIR, TASKQ_DATA and TASKQ_MACHINE, then source this
 # WORKER_TEST_ONLY="<cases...>": run only these cases (want); all when unset
-export TASKQ_POLL=1 TASKQ_IDLE_MAX=2 TASKQ_PATIENCE=0 TASKQ_MIN_LEFT=0 TASKQ_ADD_AFTER=0 TASKQ_ERR_MAX=2
+export TASKQ_POLL=0.3 TASKQ_IDLE_MAX=1 TASKQ_PATIENCE=0 TASKQ_MIN_LEFT=0 TASKQ_ADD_AFTER=0 TASKQ_ERR_MAX=2
 # Workers read how many trainings they run at once (slots) from the machine table: slots_cfg N prints a config dir, the
 # fixture config with every site-res worker and every site-slurm / site-slurm2 jobs entry at slots=N (made once per N);
 # FIXTURE_CFG is the config in use without it (the fixture, or a bundle's packaged copy; no slots set: default 1). Cases set TASKQ_CONFIG=$(slots_cfg N) for N.

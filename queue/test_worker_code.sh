@@ -20,14 +20,14 @@ table << EOF
 t/a base
 t/b base
 EOF
-(TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=1 PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
+(TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=0.3 PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
 wpid=$!
 waitfor 60 '[[ $(grep -c ^end $T/train.log) == 2 ]]'
 check "outside Slurm: one at a time per slots (no second even when the GPU is idle), both finish one after the other" '[[ $(sed -n 2p $T/train.log) == end* && $(grep -c ^end $T/train.log) == 2 ]] && grep -q "job site-res-gpu1 @ .*at most 1 at once.*time limit none" $T/w6.out'
 check "outside Slurm: nvidia-smi looks only at the GPU in CUDA_VISIBLE_DEVICES" '[[ -s $T/nvsmi.args ]] && ! grep -qv "^-i 1 " $T/nvsmi.args'
-waitfor 20 'grep -q "no claimable tasks; checking again every 1 seconds" $T/w6.out'
+waitfor 20 'grep -q "no claimable tasks; checking again every 0.3 seconds" $T/w6.out'
 sleep $(( TASKQ_IDLE_MAX + 1 ))
-check "outside Slurm: does not exit after idling past IDLE_MAX" 'kill -0 $wpid 2> /dev/null && grep -q "no claimable tasks; checking again every 1 seconds" $T/w6.out && ! grep -q "ending the job" $T/w6.out'
+check "outside Slurm: does not exit after idling past IDLE_MAX" 'kill -0 $wpid 2> /dev/null && grep -q "no claimable tasks; checking again every 0.3 seconds" $T/w6.out && ! grep -q "ending the job" $T/w6.out'
 mv "$TASKQ_DIR/tasks.jsonl" "$TASKQ_DIR/tasks.jsonl.bak"
 waitfor 20 'grep -q "queue error" $T/w6.out'
 sleep $(( TASKQ_ERR_MAX + 1 ))
@@ -39,7 +39,7 @@ fi
 if want 6d; then
 reset
 : > "$TASKQ_DIR/tasks.jsonl"
-(WORKER_ID=site-res-gpu1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/w6d.out" 2>&1 &
+(WORKER_ID=site-res-gpu1 TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$HERE/worker_start.sh") > "$T/w6d.out" 2>&1 &
 wpid=$!
 waitfor 20 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "outside Slurm: exits after idling past IDLE_EXIT (exit 0)" '[[ $rc == 0 ]] && grep -q "exiting (the next pass starts it again when there are tasks ready)" $T/w6d.out'
@@ -52,7 +52,7 @@ t/a base
 t/b base
 t/c base
 EOF
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_FAIL="t/a t/b" exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
+(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_FAIL="t/a t/b" exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "^fail" $T/train.log) == 2 ]]'
 waitfor 30 'grep -q "^end .* t/c" $T/train.log'
@@ -66,7 +66,7 @@ reset
 table << EOF
 t/c1 base cpu
 EOF
-(WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 2 1) TASKQ_CPUS=4 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/w6f.out" 2>&1 &
+(WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 2 1) TASKQ_CPUS=4 TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$HERE/worker_start.sh") > "$T/w6f.out" 2>&1 &
 wpid=$!
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid
 check "CPU worker outside Slurm: uses at most the table's cpus cores (1), not TASKQ_CPUS=4" 'grep -q "worker (cpu).*CPU 1," $T/w6f.out && grep -q "^start .* t/c1 .*cpus=1$" $T/train.log'
@@ -85,7 +85,7 @@ echo "new bundle start $WORKER_ID"
 ' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 ln -sfn a "$T/code/current"
 touch -d "5 days ago" "$T/code/a"
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "no claimable tasks" $T/w6e.out'
 ln -sfn b "$T/code/current"
@@ -106,7 +106,7 @@ cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/t
 printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_STALL_MAX=2 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
   FAKE_ESCAPE=t/z FAKE_ESCAPE_SECS=25 PATH=$T/binz:$PATH exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6z.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "unstoppable training" $T/w6z.out'

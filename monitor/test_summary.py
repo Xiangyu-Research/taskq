@@ -17,7 +17,6 @@ import summary as SU  # noqa: E402
 import hubapi as HA  # noqa: E402
 import views as V  # noqa: E402
 import taskstate as TS  # noqa: E402
-import proto  # noqa: E402
 import spec as S  # noqa: E402
 import events  # noqa: E402
 import db as D  # noqa: E402

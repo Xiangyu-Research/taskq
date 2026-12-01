@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 
@@ -22,7 +21,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import agent as A  # noqa: E402
 
-T = tempfile.mkdtemp(prefix="test_agent_")
+T = fixture.tmpdir(prefix="test_agent_")
 os.chmod(T, 0o700)
 HOME = os.path.join(T, "home")
 os.makedirs(HOME)
@@ -41,7 +40,7 @@ PORT = fixture.free_port(32000, 32700)
 CODE = os.path.join(T, "agent.py")  # the agent.py the hub serves (a copy: the update test changes it)
 shutil.copy(os.path.join(HERE, "agent.py"), CODE)
 ENV = dict(os.environ, HOME=HOME, PYTHONPATH=T, TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_BIND=f"127.0.0.1:{PORT}",
-           TASKQ_AGENT_URL=f"http://127.0.0.1:{PORT}", TASKQ_REAL_SSH=FAKE, TASKQ_AGENT_HOME=HOME, TASKQ_AGENT_CODE=CODE, TASKQ_AGENT_GONE="3",
+           TASKQ_AGENT_URL=f"http://127.0.0.1:{PORT}", TASKQ_REAL_SSH=FAKE, TASKQ_AGENT_HOME=HOME, TASKQ_AGENT_CODE=CODE, TASKQ_AGENT_GONE="1.5",
            TASKQ_AGENT_ALIVE="1", TASKQ_AGENT_WAIT="5", TASKQ_AGENT_CLAIM="4", TASKQ_AGENT_STALE="8", TUNNEL_IDLE="3")
 
 
@@ -52,7 +51,7 @@ def pid_of(path):
         return None
 
 
-def cleanup():  # stop the agent and the server this test started (only these pids), remove the temp dir
+def cleanup():  # stop the agent and the server this test started (only these pids)
     for p in (os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"), os.path.join(SRV, "serve.pid")):
         pid = pid_of(p)
         if pid:
@@ -60,7 +59,6 @@ def cleanup():  # stop the agent and the server this test started (only these pi
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-    shutil.rmtree(T, ignore_errors=True)
 
 
 atexit.register(cleanup)
@@ -275,13 +273,18 @@ def main():
         open(os.path.join(MB, "run", cid + ext), "w").close()
     spec = dict(id=cid, cmd=f"touch {mark}", ts=str(int(time.time())), sig=A.sign("0" * 64, "cmd", "site-res", cid, "0", "x"))
     json.dump(spec, open(os.path.join(MB, "inbox", cid + ".json"), "w"))
-    time.sleep(3)
+    end = time.time() + 10
+    while os.path.exists(os.path.join(MB, "inbox", cid + ".json")) and time.time() < end:
+        time.sleep(0.1)
+    time.sleep(0.5)
     ok("a command without the hub's signature is refused", not os.path.exists(mark))
     del key
 
     # the caller killed (SIGKILL, no chance to cancel): the command is stopped once its .alive goes stale
     p = subprocess.Popen([XSSH, HOST, "sleep 3171"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.5)
+    end = time.time() + 10
+    while not remote_procs(3171) and time.time() < end:
+        time.sleep(0.1)
     ok("long command running remotely", bool(remote_procs(3171)))
     p.kill()
     p.wait()
