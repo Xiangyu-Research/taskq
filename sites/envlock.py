@@ -45,6 +45,7 @@ PBS_TAGS = "https://api.github.com/repos/astral-sh/python-build-standalone/tags?
 PBS_FILE = r"cpython-(\d+\.\d+\.\d+)\+{tag}-x86_64-unknown-linux-gnu-install_only(_stripped)?\.tar\.gz"
 MICROMAMBA = "https://micro.mamba.pm/api/micromamba/linux-64/latest"  # redirects to the newest conda-forge micromamba package
 PYPI = "https://pypi.org/simple"
+PIP_MIN = "23.3"  # the first pip that resolves for another platform in a dry run without --target
 SOURCE_EPOCH = "315532800"  # SOURCE_DATE_EPOCH when building wheels locally (1980-01-01), so files carry no build time
 MAX_BUILDS = 40
 JOBS = 8
@@ -260,7 +261,8 @@ class Locker:
         raise LockError(f"no python-build-standalone release among the newest {len(tags)} has Python {want} for x86_64 Linux")
 
     def python(self, e):
-        """The lock's python entry → that Python, unpacked once under the state dir's envlock/ (it runs pip's resolver)."""
+        """The lock's python entry → that Python, unpacked once under the state dir's envlock/ (it runs pip's resolver; a
+        bundled pip older than PIP_MIN is upgraded there, which leaves the env built from the tarball as it is)."""
         e["sha256"], e["size"] = self.fetch(e["url"], e["sha256"])
         d = os.path.join(self.home, "envlock", f"python-{e['version']}-{e['sha256'][:12]}")
         py = os.path.join(d, "bin", "python3")
@@ -273,6 +275,15 @@ class Locker:
             except (tarfile.TarError, OSError) as x:
                 raise LockError(f"cannot unpack {e['fn']}: {x}") from None
             os.replace(tmp, d)
+        vc = [py, "-m", "pip", "--version"]
+        v = self.version(vc)
+        if not v or vtuple(v) < vtuple(PIP_MIN):
+            self.log(f"upgrading pip {v} of Python {e['version']} to {PIP_MIN} or newer, for resolving only ({d})")
+            rc, out, err = self.run([py, "-m", "pip", "install", "--isolated", "--disable-pip-version-check", "--quiet", "--upgrade",
+                                     f"pip>={PIP_MIN}"])
+            self._ver.pop(tuple(vc), None)
+            if rc:
+                raise LockError(f"could not upgrade pip {v} of Python {e['version']}: {tail(out + err)}")
         return py
 
     def micromamba(self):
@@ -588,7 +599,8 @@ def spec_names():
 
 def targets():
     """--all: [(name, variant)], base envs first. Not a venv: default plus the variants the table entries use; venv:
-    default plus the entry's variants, and every variant of the base env when pip uses {torch_mm} / {abi}."""
+    default plus the entry's variants, and every variant of the base env when pip uses {torch_mm} / {abi}. Both also lock
+    again every variant that already has a lock (a venv follows its base's variant wherever that lock exists)."""
     used = {}
     for n in M.MACHINES:
         for env, e in (M.machine(n)["envs"] or {}).items():
@@ -603,7 +615,8 @@ def targets():
         if n in seen or n not in names:
             raise LockError(f"spec {n} is missing, or base loops back to itself")
         sp = EV.load(n)
-        v = {"default"} | used.get(n, set())
+        pre, post = M.lock_path(n, "\0").split("\0")
+        v = {"default"} | used.get(n, set()) | {f[len(pre):-len(post)] for f in glob.glob(glob.escape(pre) + "*" + glob.escape(post))}
         if sp.get("base"):
             if placeholders((sp.get("pip") or []) + (sp.get("pip_no_deps") or [])) & {"torch_mm", "abi"}:
                 v |= of(sp["base"], seen + (n,))

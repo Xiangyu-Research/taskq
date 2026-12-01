@@ -170,12 +170,19 @@ def item(name, ver, url, hashed=True):
     return dict(metadata=dict(name=name, version=ver), download_info=dict(url=url, archive_info=ai), requested=True)
 
 
+PIPV = ["99.1"]
+
+
 def fake_pip(cmd, env):
     i = cmd.index("pip") + 1
     g, rest = parse(cmd[i:i + 6])
     sub = next(a for a in cmd[i:] if a in ("install", "wheel", "--version"))
     if sub == "--version":
-        return 0, "pip 99.1 from x\n", ""
+        return 0, f"pip {PIPV[0]} from x\n", ""
+    if "--upgrade" in cmd:
+        CALLS.append(("upgrade", cmd))
+        PIPV[0] = "26.0"
+        return 0, "", ""
     o, reqs = parse(cmd[cmd.index(sub) + 1:])
     if sub == "wheel":
         src = reqs[0]
@@ -402,6 +409,18 @@ ok("platform info goes into the lock", base["platform"] == dict(glibc_floor="2.3
 ok("tools: the pip that resolved, no micromamba", base["tools"] == dict(micromamba=None, pip="99.1"))
 ok("spec_sha256 = the spec's sha256", base["spec_sha256"] == sha(open(os.path.join(SPECS, "base.yml"), "rb").read()))
 ok("the lock is one the build accepts", raises(EV.load_lock, "base", "default") is None)
+PIPV[0] = "23.2.1"
+CALLS.clear()
+old = L.Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None, build_sdist=True)
+_, ob = old.lock("base")
+_, ob2 = old.lock("base")
+up = [c[1] for c in CALLS if c[0] == "upgrade"]
+ok(f"a bundled pip older than {L.PIP_MIN} (23.2.1): upgraded once in the unpacked Python before resolving, tools records the new one",
+   len(up) == 1 and up[0][0] == py and up[0][-1] == f"pip>={L.PIP_MIN}" and "install" in up[0]
+   and CALLS.index(("upgrade", up[0])) < min(i for i, c in enumerate(CALLS) if c[0] == "install")
+   and ob["tools"]["pip"] == ob2["tools"]["pip"] == "26.0" and ob["pip"] == base["pip"], (up, ob["tools"]))
+PIPV[0] = "99.1"
+p, base = lk.lock("base")  # back to the pip 99.1 lock the checks below compare with
 _, ex = lk.lock("exact")
 ok("python X.Y.Z: that exact Python from an older release; pip resolves for it",
    (ex["python"]["version"], ex["python"]["release"]) == ("3.11.4", OLD) and ex["platform"]["python_full"] == "3.11.4"
@@ -508,6 +527,11 @@ ok("--all: base envs first; base uses default and the variants written on machin
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))
    and ("bad", "default") in t and ("stats", "default") in t and ("exact", "default") in t
    and ("layer", "cu128") not in t, t)
+open(M.lock_path("layer", "cu128"), "w").write("{}")
+t2 = L.targets()
+os.remove(M.lock_path("layer", "cu128"))
+ok("--all: a variant that already has a lock is locked again (a venv follows its base's variant wherever that lock exists)",
+   ("layer", "cu128") in t2 and set(t2) - set(t) == {("layer", "cu128")}, t2)
 ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
    L.next_step([("base", "cu128"), ("layer", "default")]) == "next: build it where it is used: taskq site env tl base layer"
    and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "default")]))
