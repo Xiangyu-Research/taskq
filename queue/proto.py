@@ -679,8 +679,8 @@ ENV_STATE = dict(
     not_spec="not spec-built",
 )
 
-# ---------------- env build marker files (sites/envs.py's build script and site_ops.py env_mark write them; envs.py and site_ops.py
-# env_states read them) ----------------
+# ---------------- env build marker files (sites/envs.py's build script and site_ops.py env_mark write them; site_ops.py
+# env_states reads them) ----------------
 # <env><suffix> in the marker dir (an executor's ROOT["envs_ok"]): ok holds the hash built; building and failed one line in the formats below
 ENV_MARK = dict(ok=".ok", failed=".failed", building=".building", log=".log")
 ENV_BUILDING_FMT = "%s %d"            # .building: hash, start time (epoch seconds)

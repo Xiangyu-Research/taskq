@@ -481,7 +481,7 @@ def step_env_gate():
     out = add_sheets(f"{T}/sheets/job.json")
     bt = hub_tasks()
     step("5 tasks added, inputs sent whole (no pick)", sorted(bt) == KEYS and all(t["spec"]["pick"] is None for t in bt.values()), out)
-    st = E.states(NAME, run=run_local)
+    st = E.states(NAME)
     step("before the env is built: toy not built", st == {"sys": "not spec-built", "toy": "not built"}, st)
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
@@ -499,7 +499,7 @@ def step_env_gate():
     a = M.activate(NAME, "toy")
     r = subprocess.run(["bash", "-c", a + "\npython -c 'import numpy,sys; print(sys.prefix)'"], capture_output=True, text=True)
     step("after activation the built venv is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
-    st = E.states(NAME, run=run_local)
+    st = E.states(NAME)
     step("state: toy ok", st["toy"] == "ok", st)
 
 
