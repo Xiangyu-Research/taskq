@@ -73,7 +73,8 @@ def stage(name, key, nice=None, add=True, say=print):
             miss = RM.op(name, "have", dict(files=want), timeout=MOVE_TIMEOUT)
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
             if miss:
-                bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data"), timeout=MOVE_TIMEOUT, say=say)
+                bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data", copy=bool(real.get("ws"))),
+                                  timeout=MOVE_TIMEOUT, say=say)
                 if bad:
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)

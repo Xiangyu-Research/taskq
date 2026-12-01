@@ -596,6 +596,10 @@ ok("local push where a hard link fails (another disk): copied, MD5 of the copy c
    not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
    and os.path.join(lsrc, "a/x.bin") in md5s and os.path.join(lcp, "a/x.bin.tunnelpart") in md5s)
+lnl = os.path.join(T, "lnolink")
+bad = tunnel.push("hub", lsrc, lnl, list(FILES), link=False)
+ok("local push with link=False (a workspace copy, which its step may change in place): copied even where a hard link would work",
+   not bad and same(lsrc, lnl, FILES) and os.stat(os.path.join(lnl, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)
 LITEMS = [(r_, n, MT) for r_, n in FILES.items()]
 lpull = os.path.join(T, "lpull")
 bad = tunnel.pull("hub", lsrc, lpull, LITEMS)
