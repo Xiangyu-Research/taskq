@@ -55,7 +55,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 15  # raise it whenever what the server answers changes; 15: hub API 4
+SERVER_VERSION = 16  # raise it whenever what the server answers changes; 16: an inbox command still being written is not pruned, hub API 4
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console

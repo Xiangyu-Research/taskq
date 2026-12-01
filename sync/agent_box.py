@@ -258,7 +258,11 @@ class Box:
                 ids = {f.split(".", 1)[0] for f in names if ID_RE.fullmatch(f.split(".", 1)[0])}
                 for i in ids:
                     base = mailbox(self.d, m, sub, i)
-                    a = age(base + ".alive") if sub == "run" else age(base + ".json")
+                    if sub == "run":
+                        a = age(base + ".alive")
+                    else:  # the newest of its files: a command still being written has only its temp file (write_atomic)
+                        a = min((x for x in (age(mailbox(self.d, m, sub, f)) for f in names if f.split(".", 1)[0] == i) if x is not None),
+                                default=None)
                     if a is None or a > limit:
                         for f in names:
                             if f.split(".", 1)[0] == i:

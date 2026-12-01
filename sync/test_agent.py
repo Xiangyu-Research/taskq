@@ -402,6 +402,19 @@ def main():
     ok("file server dir and transfer locks do not depend on TASKQ_ROOT",
        dirs[0].returncode == 0 and dirs[0].stdout == dirs[1].stdout and dirs[0].stdout.startswith(st), [r.stdout + r.stderr for r in dirs])
 
+    # the server's prune runs while a caller writes its command (write_atomic: a temp file, then a rename)
+    pd = os.path.join(T, "prune_dir")
+    ib = os.path.join(pd, "agent", "m1", "inbox")
+    os.makedirs(ib)
+    new, old = "a" * 24, "b" * 24
+    for f in (f"{new}.json.1.2.tmp", f"{old}.json.3.4.tmp", f"{old}.json"):
+        open(os.path.join(ib, f), "w").close()
+    for f in (f"{old}.json.3.4.tmp", f"{old}.json"):
+        os.utime(os.path.join(ib, f), (time.time() - 1000, time.time() - 1000))
+    left = bx(f"(B.Box({pd!r}).prune(), sorted(__import__('os').listdir({ib!r})))[1]")
+    ok("prune: an inbox command still being written (only its fresh temp file) stays, an unclaimed old one goes",
+       left == [f"{new}.json.1.2.tmp"], left)
+
 
 
 if __name__ == "__main__":
