@@ -28,10 +28,10 @@ def words():
     import taskq
     import taskstate as TS
     import hubstate as HS
-    import notice as NT
+    import problems as PR
     import events
     q = taskq.local_status().get("tasks") or []
-    db = NT.open_db(write=False)
+    db = PR.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
     return {k: NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
 

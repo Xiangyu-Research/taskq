@@ -90,7 +90,6 @@ probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kin
          dict(id="site:y", msg="m", plain="the same again", level="normal", kind="site", first="2026-10-16 09:30:00", active=True, notified=None,
               cause="c")]
 d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35:00",
-         notices=dict(board=dict(text="look at the board", since="2026-10-15 08:00:00", at=None)),
          changes=[dict(t=0, key=DONE, state="done")], failed=[dict(t=0, key=FAIL, site=None)], stored={keys[20]})
 s = HA.summary(NOW, d)
 ok("summary: exactly the fields of API_SUMMARY, and plain JSON (no time objects left)", tuple(s) == P.API_SUMMARY and json.loads(json.dumps(s)) == s)
@@ -103,7 +102,6 @@ ok("attention: a problem with since in seconds and the ids sharing its cause, an
    [tuple(a) for a in s["attention"]] == [P.API_ATTENTION] * len(A) and A["site:x"]["since"] == HA.epoch("2026-10-16 09:00:00")
    and A["site:x"]["more"] == ["site:y"] and "site:y" not in A and f"overdue:{LATE}" in A and A[f"overdue:{LATE}"]["since"] is None
    and "stale:site-slurm2" in A, s["attention"])
-ok("notices: name, text and since", s["notices"] == [dict(name="board", text="look at the board", since=HA.epoch("2026-10-15 08:00:00"))])
 M = {m["name"]: m for m in s["machines"]}
 pu, sl = M["site-res"], M["site-slurm"]
 ok("machines: every executor with the fields of API_MACHINE", all(tuple(m) == P.API_MACHINE for m in s["machines"]) and "site-slurm2" in M)

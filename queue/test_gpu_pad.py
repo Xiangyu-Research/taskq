@@ -4,7 +4,6 @@ import sys
 import tempfile
 import contextlib
 import io
-import json
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -70,7 +69,7 @@ class FakeBackend:
 def cfg(**kw):
     base = dict(floor_mib=42000, target_mib=55000, high_mib=62000, chunk_mib=1024, interval=0,
                 settle=0, start_hold=900, min_free_mib=8000, min_total_mib=60000, release_hysteresis_mib=2048,
-                min_train_mib=2000, base="", switch="/nonexistent/gpu_pad_switch", parent_pid=None,
+                min_train_mib=2000, base="", parent_pid=None,
                 supervisor_pid=None, dry_run=False, iterations=0, device=None)
     base.update(kw)
     return G.Config(**base)
@@ -281,21 +280,6 @@ p, logs = pad_of(b, dry_run=True)
 p.step()
 ok("dry-run allocates nothing", b.live[0] == 0 and any("dry-run" in x for x in logs))
 
-with tempfile.TemporaryDirectory() as d:
-    b = FakeBackend()
-    sw = os.path.join(d, "overrides.json")
-    with open(sw, "w") as f:
-        json.dump({"gpu_pad": {"value": "off", "until": None, "why": "cluster quiet"}}, f)
-    p, logs = pad_of(b, switch=sw)
-    p.run()
-    ok("switched off by the hub: no padding, exits, says why", b.live[0] == 0 and any("taskq pad off: cluster quiet" in x for x in logs))
-    with open(sw, "w") as f:
-        json.dump({"gpu_pad": {"value": "off", "until": time.time() - 1, "why": ""}, "drain": {"*": {"value": "on"}}}, f)
-    b = FakeBackend()
-    p, logs = pad_of(b, switch=sw)
-    p.step()
-    ok("an ended GPU pad switch and other switches do not stop the pad", b.live[0] > 0)
-
 b = FakeBackend()
 p, logs = pad_of(b, parent_pid=fixture.dead_pid())
 p.run()
@@ -346,16 +330,6 @@ with contextlib.redirect_stdout(io.StringIO()):
     G.main(["--dry-run", "--iterations", "1", "--interval", "0"])  # makes the dir, then reads the GPU once if there is one
 ok("private dir: made 0700 by the pad", os.path.isdir(pd) and not os.path.islink(pd) and os.stat(pd).st_mode & 0o777 == 0o700)
 G.proto.GPU_PAD_DIR = _dir
-ok("not on an executor (no TASKQ_ROOT): no switch file", G.default_switch() == "" and G.main(["off"]) == 1)
-os.environ["TASKQ_ROOT"] = fixture.tmpdir()
-ov = os.path.join(os.environ["TASKQ_ROOT"], G.proto.ROOT["overrides"])
-ok("the switch is read from the executor root's overrides file", G.default_switch() == ov)
-os.makedirs(os.path.dirname(ov))
-with open(ov, "w") as f:
-    json.dump({"gpu_pad": {"value": "off", "until": None, "why": ""}}, f)
-ok("gpu_pad.py off: exit 0 while switched off, 1 once the entry is gone", G.main(["off"]) == 0
-   and (os.remove(ov) or G.main(["off"]) == 1))
-os.environ.pop("TASKQ_ROOT")
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "43000"
 f_new = G.parse_args([]).floor_mib
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "42000"

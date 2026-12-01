@@ -84,7 +84,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |
-| `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`, `--hold`: hold their downstream steps); one in use is stopped (on its executor at the hub's next pass) and removed once released (`-n`: only show) |
+| `taskq rm` | remove tasks, or an experiment's tasks (`--exp`, `--only`); one in use is stopped (on its executor at the hub's next pass) and removed once released (`-n`: only show) |
 | `taskq wait` | wait until tasks are running, done, failed or settled, then exit (reads only; the exit code says which, `proto.WAIT_EXIT`) |
 
 **One-step operations** (kept in the hub database and carried on by each pass; `taskq intents` lists them)
@@ -100,9 +100,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 |---|---|
 | `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
 | `taskq jobs` | the hub's jobs (transfers, fetches, archives, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output |
-| `taskq problems` | what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json]) |
-| `taskq notice set` | post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text) |
-| `taskq notice clear` | remove (<name>...) |
+| `taskq problems` | what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); `post <name> [--push] [--at T] [text...]`: post one by hand (reads stdin without text), listed until `clear <name>...` |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |
 | `taskq progress` | task progress over time ([--key K] [--since T] [--json]) |
@@ -112,11 +110,10 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 
 | command | what it does |
 |---|---|
-| `taskq switches` | switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json]) |
+| `taskq switches` | switches in force: drains, pauses, queue off, with reason and end ([--json]) |
 | `taskq queue` | the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) \| --clear |
 | `taskq drain` | stop a machine's or one worker's tasks now and start none (`machine[/worker]`; --soft: let them finish; --for / --until: ends by itself; --why; --clear) |
 | `taskq pause` | no connections or sends to a machine (--for / --until, --why; --clear) |
-| `taskq hold` | do not queue downstream steps matching a pattern (--for / --until, --why; --clear) |
 
 **Executors and experiments**
 
@@ -147,7 +144,6 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq copy` | copy a file or a tree to or from a machine (one side `<machine>:<path>`), skipping files with the same size and mtime ([-n] [-u] [--exclude PAT]... [--only PAT]...) |
-| `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them) |
@@ -243,7 +239,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py` |
-| `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
+| `monitor/health.py`, `monitor/problems.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
@@ -290,7 +286,7 @@ Exit codes (`proto.EXIT`):
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
 | `taskq show`, `set`, `stop`, `nice`, `add --exp` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
 | `taskq submit` | 0 queued (or shown, `-n`); 2 the workspace cannot be queued (the reason on one line: no pipeline file, a field, a link, a name, its place); 3 one of its steps is in the hub queue and not done, or the step to queue is there as done though its done marker is missing; 6 every step is done |
-| `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance (`HOLD` keeps it out) |
+| `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance |
 | `taskq status` | 1 queue unreadable |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |
 | `taskq worker beat --strict` | 13 some claims are no longer ours |

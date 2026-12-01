@@ -32,7 +32,6 @@ os.environ["TASKQ_MACHINE"] = "hub"
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
-import switches as SW  # noqa: E402
 import taskq  # noqa: E402
 import ws  # noqa: E402
 
@@ -216,11 +215,6 @@ s = snap()
 ok("step 1's done marker -> the hub queue sees it done", s["taskq"][HUB]["tasks"][0]["state"] == P.S_DONE)
 done, stuck = ws.advance(s, relay={K1})
 ok("advance: done but the copy still has a relay record -> nothing", done == [] and stuck == {} and list(queue()) == [K1])
-SW.put("hold", "*w1@2", "on")
-say = []
-done, stuck = ws.advance(s, say=say, relay=set())
-ok(f"advance: next step held -> not queued, said ({say})", done == [] and say == [f"not queued: {K2}: HOLD"] and list(queue()) == [K1])
-SW.drop("hold", "*w1@2")
 say = []
 done, stuck = ws.advance(s, dry=True, say=say, relay=set())
 ok(f"advance dry: would queue, changes nothing ({say})", done == [f"would queue {K2}"] and say[0].startswith(f"would queue {K2} (nice 5): step 2/3 (infer)")

@@ -1411,11 +1411,11 @@ def tqm(env, script, *args):
 
 XDB = os.path.join(XR, proto.ROOT["state"], proto.DB)
 dbe = dict(TASKQ_DB="")
-got = [tqm(dict(in_task, **dbe), *c) for c in (("queue/events.py", "note", "x"), ("monitor/push.py", "x"), ("monitor/notice.py", "set", "n", "x"),
-                                            ("monitor/notice.py", "clear", "n"))]
-check("inside a task's command on an executor: note, notify and notice set/clear are refused (exit 2) before writing or pushing",
+got = [tqm(dict(in_task, **dbe), *c) for c in (("queue/events.py", "note", "x"), ("monitor/push.py", "x"), ("monitor/problems.py", "post", "n", "x"),
+                                            ("monitor/problems.py", "clear", "n"))]
+check("inside a task's command on an executor: note, notify and problems post/clear are refused (exit 2) before writing or pushing",
       all(rc == 2 and "edits the hub" in o and "j2/job" in o for rc, o in got) and not os.path.exists(XDB))
-rc5, out5 = tqm(dict(in_task, **dbe), "monitor/notice.py", "problems", "--all", "--json")
+rc5, out5 = tqm(dict(in_task, **dbe), "monitor/problems.py", "--all", "--json")
 rc6, out6 = tqm(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, **dbe), "queue/events.py", "note", "x")
 check("problems --all stays allowed there; note without TASKQ_ROOT (the project's hub() helper) goes to the hub's database",
       rc5 == 0 and rc6 == 0 and out6 == "recorded")

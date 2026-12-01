@@ -107,7 +107,7 @@ ok("a relay record sharing the store's label does not hide the store's copies (f
 
 # problems recorded by the passes, what relay last read on each executor (hubstate.sites)
 import health as H  # noqa: E402
-H.NT.save_problems(H.NT.open_db(), {"p:1": dict(msg="m", level="normal", kind="k", first=1, active=True, notified=None, data={})}, "x")
+H.PR.save_problems(H.PR.open_db(), {"p:1": dict(msg="m", level="normal", kind="k", first=1, active=True, notified=None, data={})}, "x")
 O.HS.put_site("site-res", dict(time=NOW.timestamp() - 60, label="L1", tasks={C: prog(epochs=5)}))
 O.HS.put_site("site-slurm", dict(time=NOW.timestamp() - 3 * 3600, label="L0", tasks={C: prog(epochs=9)}))
 o = O.build(s)

@@ -436,7 +436,7 @@ class Project(unittest.TestCase):
         c.close()
         env = dict(ENV, TASKQ_DB=p)
         v = lambda: sqlite3.connect(p).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
-        for args in (("events", "--json"), ("problems", "--json"), ("plan",), ("notice", "set", "older", "a notice")):
+        for args in (("events", "--json"), ("problems", "--json"), ("plan",), ("problems", "post", "older", "a problem")):
             r = taskq(*args, env=env)
             self.assertEqual(v(), D.VERSION - 1, (args, r.stderr[-800:]))
 

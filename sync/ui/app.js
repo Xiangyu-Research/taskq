@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v4/", SPEAKS = 4, EVERY = 60000, PAGE = 200;
+  const API = "api/v5/", SPEAKS = 5, EVERY = 60000, PAGE = 200;
   const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", waiting: "idle", not_sent: "idle",
     not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
   const $ = id => document.getElementById(id);
@@ -103,7 +103,7 @@
 
   // ---------------- overview (summary) ----------------
   function Overview() {
-    const root = h("div", {class: "overview"}), open = new Set();
+    const root = h("div", {class: "overview"});
     let finished = false;
 
     function headline(d) {
@@ -192,22 +192,12 @@
       return h("section", null, h("h2", null, "Progress by step"), busy.length ? h("div", {class: "panel"}, table(busy)) : null, more);
     }
 
-    function notes(d) {
-      if (!d.notices.length) return null;
-      return h("section", null, h("h2", null, "Notes"), h("div", {class: "notes"}, d.notices.map(x => {
-        const e = h("details", {open: open.has(x.name)}, h("summary", null, h("span", {class: "name"}, x.name),
-          x.since != null ? h("span", {class: "muted small"}, " since ", time(x.since, d.now)) : null), h("p", null, x.text || ""));
-        e.addEventListener("toggle", () => { e.open ? open.add(x.name) : open.delete(x.name); });
-        return e;
-      })));
-    }
-
     return {
       root, need: () => ["summary"],
       paint(d) {
         root.replaceChildren(hero(d), tiles(d), attention(d) || "",
           h("section", null, h("h2", null, "Machines"), h("div", {class: "cards"}, d.machines.map(m => card(m, d.now)))),
-          soon(d), steps(d), notes(d) || "");
+          soon(d), steps(d));
       },
     };
   }

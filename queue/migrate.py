@@ -15,13 +15,14 @@ dir and, on the store, the store's). Each only says what it would change when dr
 rewritten, and raises Stop when it cannot be done.
 
 Without --apply (or with --list) it only lists: each place's format (roots read over ssh), the steps each still needs, what
-the hub's steps would change and the hub database's schema (db.VERSION; none yet, current, or older or newer than this
-code, which stops --apply). Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
+the hub's steps would change and the hub database's schema (db.VERSION; none yet, current, older (DB_STEPS lists what upgrading
+it changes; older than MIN_SCHEMA stops --apply) or newer than this code, which stops --apply). Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
 for writing. With --apply:
   1. hold the pass lock (no scheduling pass runs meanwhile; taskq hub run should be stopped anyway);
   2. snapshot the hub database and the stamp into <state dir>/snapshots/<time>-format<N>/ (the newest
      proto.SNAPSHOT_KEEP stay);
-  3. create the hub database if there is none (db.connect(create=True); a real pass does the same);
+  3. create the hub database if there is none (db.connect(create=True); a real pass does the same), or bring an older schema
+     to db.VERSION (DB_STEPS, in one transaction);
   4. each root behind: push the new bundle beside the one in use and run `migrate.py root` from it there (relay_remote.op):
      an executor switches to it with its unclaimed tasks set aside for a moment (hold_and_switch; claimed tasks keep running
      under their workers), runs the root steps under the queue lock and records each format reached;
@@ -81,6 +82,32 @@ def pending(v, where="the state here"):
 # ---------------- the steps (each format change adds one; MIN_FORMAT moves up once every place is past a step) ----------------
 STEPS = []
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
+
+
+# ---------------- hub database steps: schema -> (what, fn(db, say, dry)) bringing schema - 1 to it, all in one transaction
+# with --apply (dry: say what it would change); like STEPS, deleted once every hub is past them ----------------
+def db_10(db, say, dry):
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+    import problems as PR
+    rows = db.execute("SELECT name, text, since, at, push FROM notice ORDER BY name").fetchall()
+    old = {pid: json.loads(b) for pid, b in db.execute("SELECT id, body FROM problem WHERE id LIKE 'notice:%'")}
+    sw = db.execute("SELECT name, target FROM switch WHERE name IN ('hold', 'gpu_pad')").fetchall()
+    say(f"{len(rows)} notices become posted problems" + (f" ({', '.join(r[0] for r in rows)})" if rows else "")
+        + f"; {len(sw)} hold / GPU pad off switches removed" + (f" ({', '.join(f'{n} {t}' for n, t in sw)})" if sw else ""))
+    if dry:
+        return
+    for name, text, since, at, push in rows:
+        o = old.get("notice:" + name, {})
+        t = time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S")) if at else None
+        pid, body = PR.posted_problem(name, text, o.get("first") or since[:16], t, bool(push), since, bool(o.get("notified")))
+        db.execute("INSERT OR REPLACE INTO problem(id, body) VALUES(?, ?)", (pid, json.dumps(body, ensure_ascii=False)))
+    db.execute("DELETE FROM problem WHERE id LIKE 'notice:%'")
+    db.execute("DELETE FROM switch WHERE name IN ('hold', 'gpu_pad')")
+    db.execute("DROP TABLE notice")
+
+
+DB_STEPS = {10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10)}
+MIN_SCHEMA = 9  # oldest hub database schema upgraded
 
 
 # ---------------- in a root (inside the new bundle, run through relay_remote.op) ----------------
@@ -302,13 +329,23 @@ def main(argv):
         if db_v is not None and db_v > D.VERSION:
             problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
             say(problems[-1])
-        elif db_v and db_v < D.VERSION:
-            problems.append(f"hub database {dbp}: schema {db_v}, older than this code's {D.VERSION} (run self migrate of an older taskq first)")
+        elif db_v and db_v < MIN_SCHEMA:
+            problems.append(f"hub database {dbp}: schema {db_v}: this taskq upgrades schema {MIN_SCHEMA} on (run self migrate of an older taskq first)")
             say(problems[-1])
         else:
-            db_todo = not db_v
+            db_todo = not db_v or db_v < D.VERSION
             say(f"hub database {dbp}: " + ("none yet" if db_v is None else f"schema {db_v}")
                 + (f", --apply brings it to schema {D.VERSION}" if db_todo else ", nothing to do"))
+            if db_v and db_v < D.VERSION:
+                c = sqlite3.connect(dbp)
+                c.execute("PRAGMA query_only=ON")
+                try:
+                    for v in range(db_v + 1, D.VERSION + 1):
+                        say(f"  schema {v}: {DB_STEPS[v][0]}")
+                        if v == db_v + 1:
+                            DB_STEPS[v][1](c, lambda x: say("    " + x), True)
+                finally:
+                    c.close()
     todo = []
     for n in roots:
         v, label = read_root(n), RM.conf(n)["label"]
@@ -342,6 +379,15 @@ def main(argv):
         lock = pass_lock()  # noqa: F841  held until this process ends
         snapshot(home, hub_v, say)
         if db_todo:
+            if os.path.exists(dbp):
+                c = sqlite3.connect(dbp, timeout=30, isolation_level=None)
+                try:
+                    with D.tx(c):
+                        for v in range(c.execute("PRAGMA user_version").fetchone()[0] + 1, D.VERSION + 1):
+                            DB_STEPS[v][1](c, say, False)
+                            c.execute(f"PRAGMA user_version={v}")
+                finally:
+                    c.close()
             D.connect(create=True).close()
             say(f"hub database {dbp}: schema {D.VERSION}")
         if todo:

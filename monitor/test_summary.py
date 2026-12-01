@@ -57,8 +57,8 @@ relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: t
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=(NOW - timedelta(hours=3)).timestamp())}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),
-         dict(id="notice:board", msg="n", plain="a note", level="normal", kind="state", first=1, active=True, notified=None)]  # as health.check records it
-d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35", notices=["board"],
+         dict(id="posted:board", msg="n", plain="a note", level="normal", kind="state", first=1, active=True, notified=None)]  # taskq problems post
+d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35",
          changes=[dict(t=0, key=DONE, state="done")],
          failed=[dict(t=0, key=FAIL, site=None), dict(t=1, key=FAIL, site="site-slurm")],
          stored={keys[21]})
@@ -77,10 +77,10 @@ ok("claimed by a worker on the hub itself, or unclaimed with its log still chang
 ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW)
 ok("a training past its estimated finish by over an hour is overdue and listed under Needs you",
    T[LATE]["word"] == TS.OVERDUE and any(LATE in a and "past its estimated finish" in a for a in AT))
-ok("Needs you: active problems but not notices; an executor with no news for over 2 hours",
-   "something broke" in AT and "a note" not in AT and any("no news from Slurm2" in a for a in AT))
+ok("Needs you: active problems, posted ones too; an executor with no news for over 2 hours",
+   "something broke" in AT and "a note" in AT and any("no news from Slurm2" in a for a in AT))
 ok("each item under Needs you has an id: the problem's, overdue:<key>, stale:<machine>",
-   [a["id"] for a in o["attention"]] == ["site:x", f"overdue:{LATE}", "stale:site-slurm2"] and o["attention"][0]["since"] == 1)
+   [a["id"] for a in o["attention"]] == ["site:x", "posted:board", f"overdue:{LATE}", "stale:site-slurm2"] and o["attention"][0]["since"] == 1)
 import switches as _SW  # noqa: E402
 _SW.put("pause", "site-slurm2", "on", why_="test")
 ok("a paused machine (taskq pause) is not read, so no news from it is not listed", not any(a["id"] == "stale:site-slurm2" for a in SU.build(d, NOW)["attention"]))
@@ -105,10 +105,10 @@ ok("last 24 hours: done changes and failed tasks (hub queue or released by an ex
 steps = o["steps"]["toy"]
 ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 2)
 txt = V.summary(S)
-ok("summary text: head counts what needs you, machines, due list, progress, notes, pointers",
-   txt.splitlines()[0].endswith("3 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
+ok("summary text: head counts what needs you, machines, due list, progress, pointers",
+   txt.splitlines()[0].endswith("4 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
    and "Machines" in txt and "Due in the next 24 hours (1)" in txt and "Progress (done / all)" in txt
-   and "Notes (1): board   (taskq problems)" in txt and "taskq status --all" in txt, txt)
+   and "Notes" not in txt and "taskq status --all" in txt, txt)
 ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its queue refused listed, a running task with its share and finish",
    "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
@@ -147,10 +147,9 @@ _st = status(d, every=True)
 ok("status --all: every task", _st[0] == lst and _st[2] == ["tasks"])
 ok("status of an unreadable hub queue: exit 1", status(dict(d, queue=None))[1] == 1 and status(dict(d, queue=None), every=True)[1] == 1)
 _pr = V.problems(S)
-ok("problems: as of the pass, what needs you with ids, the notes with their text",
-   _pr[0] == "as of the pass at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"]
-   and _pr[-2:] == ["Notes (1)", "  board: None"], _pr)
-ok("problems with nothing to do say so", V.problems(dict(S, attention=[], notices=[])) == ["as of the pass at 2026-10-16 11:35", "", "Nothing needs you"])
+ok("problems: as of the pass, what needs you with ids",
+   _pr[0] == "as of the pass at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"] and "      posted:board (since " in "\n".join(_pr), _pr)
+ok("problems with nothing to do say so", V.problems(dict(S, attention=[])) == ["as of the pass at 2026-10-16 11:35", "", "Nothing needs you"])
 
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)

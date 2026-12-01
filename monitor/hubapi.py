@@ -91,7 +91,6 @@ def summary(now, d=None):
     d = SU.read_local(now) if d is None else d
     o = SU.build(d, now)
     row = rower(d)
-    notes = d["notices"] if isinstance(d["notices"], dict) else {n: {} for n in d["notices"]}
     machines = [cut(P.API_MACHINE, dict(
         m, read=epoch(m["read"]), count=count(m["count"]),
         jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
@@ -102,7 +101,6 @@ def summary(now, d=None):
         head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
-        notices=[dict(name=n, text=(notes[n] or {}).get("text"), since=epoch((notes[n] or {}).get("since"))) for n in o["notices"]],
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"]))
 
 

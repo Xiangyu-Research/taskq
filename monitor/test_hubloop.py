@@ -173,10 +173,10 @@ pushed = []
 HL.PU.once = lambda key, msg, now=None: pushed.append(msg)
 ctl(sleep=60)
 time.sleep(P.PASS_GAP)
-HS.poke("cmd", "hold")
+HS.poke("cmd", "drain")
 run(lp, P.PASS_MAX + 2)
 ok("a hang: killed at PASS_MAX, pushed once, counted as a failure with the reasons kept", lp.proc is None and len(pushed) == 1
-   and "stopped" in pushed[0] and lp.fails == 1 and "taskq hold" in lp.dirty and beat["last_pass"]["rc"] == "killed", (pushed, lp.fails, lp.dirty))
+   and "stopped" in pushed[0] and lp.fails == 1 and "taskq drain" in lp.dirty and beat["last_pass"]["rc"] == "killed", (pushed, lp.fails, lp.dirty))
 ctl()
 lp.retry_at, lp.fails = 0, 0
 settle(lp)

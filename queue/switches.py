@@ -2,14 +2,12 @@
 
     taskq drain <machine>[/<worker>] [--soft] [--for 4h | --until "YYYY-MM-DD HH:MM"] [--why TEXT] | --clear
     taskq pause <machine> [--for | --until] [--why] | --clear
-    taskq hold <step pattern> [--for | --until] [--why] | --clear
     taskq queue off [--for | --until] [--why] | taskq queue --clear
-    taskq pad off <executor> [--for | --until] [--why] | --clear
     taskq switches [--json]
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
 stops counting at once and the next pass removes it with an event. Reading never raises: no hub database (an executor, a
-test without TASKQ_DB) means none is set. Executors get their part (drain, GPU pad) from relay.push_switches."""
+test without TASKQ_DB) means none is set. Executors get their part (drain) from relay.push_switches."""
 import argparse
 import getpass
 import json
@@ -25,7 +23,7 @@ import db as D  # noqa: E402
 import events  # noqa: E402
 
 COLS = proto.SWITCH_FIELDS
-VERB = dict(queue="queue off", drain="drain", pause="pause", hold="hold", gpu_pad="pad off")
+VERB = dict(queue="queue off", drain="drain", pause="pause")
 PUSHED = "switches_pushed"  # meta key prefix: what relay.push_switches last wrote on each executor
 _cache = [0.0, None]
 TTL = 2
@@ -100,25 +98,19 @@ def machine_drained(machine, workers=(), now=None):
     return rs[0] if all(rs) else None
 
 
-def holds():
-    return [r["target"] for r in rows() if r["name"] == "hold"]
-
-
 def queue_off():
     return get("queue", "")
 
 
 def site_doc(machine, worker_ids, now=None):
-    """What machine's workers and GPU pad read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why}},
-    "gpu_pad": {value, until, why}}. worker_ids: {worker name: worker id} (mtab.workers)."""
+    """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why}}}.
+    worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
     for r in rows(now):
         m, _, w = r["target"].partition("/")
         e = dict(value=r["value"], until=r["until"], why=r["why"])
         if r["name"] == "drain" and m == machine and (not w or w in worker_ids):
             d.setdefault("drain", {})[worker_ids[w] if w else "*"] = e
-        elif r["name"] == "gpu_pad" and r["target"] == machine:
-            d["gpu_pad"] = e
     return d
 
 
@@ -137,11 +129,9 @@ def check(name, target, value):
     import cfg
     M = cfg.mtab()
     m, _, w = target.partition("/")
-    if tdesc.startswith("machine") or tdesc == "executor":
+    if tdesc.startswith("machine"):
         if m not in M.MACHINES:
             raise ValueError(f"no machine {m!r} (machines: {', '.join(M.MACHINES)})")
-        if tdesc == "executor" and not M.is_exec(m):
-            raise ValueError(f"{m} is not an executor")
         if w and "/" not in tdesc:
             raise ValueError(f"{name} takes a whole machine, not {target!r}")
         if w and w not in [x["name"] for x in M.workers(m)]:
@@ -257,18 +247,18 @@ def show(rs, now=None):
     return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}" for r in rs]
 
 
-CMDS = dict(drain="drain", pause="pause", hold="hold", queue="queue", off="gpu_pad")
-TARGET = dict(drain="machine[/worker]", pause="machine", hold="step pattern (fnmatch)", gpu_pad="executor")
+CMDS = dict(drain="drain", pause="pause", queue="queue")
+TARGET = dict(drain="machine[/worker]", pause="machine")
 
 
 def parser(cmd):
     if cmd == "switches":
-        p = argparse.ArgumentParser(prog="taskq switches", description="switches in force (drain, pause, hold, queue off, pad off), "
+        p = argparse.ArgumentParser(prog="taskq switches", description="switches in force (drain, pause, queue off), "
                                     "with reason, end time and who set them")
         p.add_argument("--json", action="store_true")
         return p
     name = CMDS[cmd]
-    p = argparse.ArgumentParser(prog="taskq pad off" if cmd == "off" else f"taskq {cmd}", description=proto.SWITCHES[name][2])
+    p = argparse.ArgumentParser(prog=f"taskq {cmd}", description=proto.SWITCHES[name][2])
     if name == "queue":
         p.add_argument("state", nargs="?", choices=("off",))
     else:
@@ -304,13 +294,13 @@ def main(argv):
         if a.clear:
             r = drop(name, target)
             print(f"{VERB[name]} {target} cleared".replace("  ", " ") if r else f"{VERB[name]} {target}: not set".replace("  ", " "))
-            if r and name in ("drain", "gpu_pad"):
+            if r and name == "drain":
                 print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
             return 0 if r else 1
         value = "soft" if getattr(a, "soft", False) else proto.SWITCHES[name][1][0]
         r = put(name, target, value, end_time(a), a.why)
         print(show([r])[0])
-        if name in ("drain", "gpu_pad"):
+        if name == "drain":
             print(f"the hub pushes this to {target.partition('/')[0]} at its next pass")
         return 0
     except (ValueError, OSError) as e:

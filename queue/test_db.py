@@ -238,7 +238,7 @@ for dry in ("", "1"):
     except RuntimeError as e:
         said = str(e)
     ok(f"... create=True{' under TASKQ_DRY' if dry else ''}: refused with what to do, left as it is ({said})",
-       "older taskq" in said and old_v() == D.VERSION - 1)
+       "taskq self migrate" in said and old_v() == D.VERSION - 1)
 os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db

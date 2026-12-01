@@ -8,12 +8,11 @@
 The page: its word (as taskq status shows it), a workspace step's workspace, step and commands, where it is claimed and since
 when, stop and missing-input marks, failures that count toward the retry limit and when an executor may take it again, why the
 last pass sent it to no executor (each executor's reason, from the assignment that pass recorded), switches that touch it (hub
-queue off, pause or drain of the executors it can go to, hold patterns), operations under way on it (taskq intents), its last 10
+queue off, pause or drain of the executors it can go to), operations under way on it (taskq intents), its last 10
 events, the last failure's log tail, and one suggested next command. Exit code 4 when the key is neither in the hub queue nor in
 the experiment table.
 """
 import argparse
-import fnmatch
 import json
 import os
 import sys
@@ -43,22 +42,20 @@ def gather(key, q=None):
     import events
     import hubstate as HS
     import intents as I
-    import notice as NT
+    import problems as PR
     import refill
     import switches
     import taskq
     import taskstate as TS
     q = taskq.local_status((key,)).get("tasks") or [] if q is None else q
     x = next((t for t in q if t["key"] == key), None)
-    db = NT.open_db(write=False)
+    db = PR.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now()).get(key)
     if x is None and w is None:
         return None
     word = NAME.get(w["word"], w["word"]) if w else "not_queued"
     out = dict(key=key, word=word, text=P.TASK_WORDS.get(word, word), where=(w or {}).get("where"), frac=(w or {}).get("frac"),
                eta=(w or {}).get("eta").strftime("%m-%d %H:%M") if (w or {}).get("eta") else None, queued=x is not None)
-    holds = [(r["target"], switches.why(r)) for r in switches.rows() if r["name"] == "hold"]
-    out["holds"] = [dict(pattern=p, why=y) for p, y in holds if fnmatch.fnmatch(key, p)]
     places = []
     if x is not None:
         sp = x.get("spec")
@@ -91,9 +88,6 @@ def gather(key, q=None):
 
 def suggest(o):
     k, w = o["key"], o["word"]
-    if o["holds"] and not o["queued"]:
-        h = o["holds"][0]
-        return f"taskq hold {h['pattern']} --clear to let the next advance queue it"
     if not o["queued"]:
         return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
     if any(s["name"] == "queue" for s in o["switches"]):
@@ -155,8 +149,6 @@ def show(o):
             lines += [f"    {n}: {r}" for n, r in p.get("by_site") or []]
             lines += [f"    {n} got nothing that pass: {r}" for n, r in sorted((p.get("sites") or {}).items())
                       if n not in {s for s, _ in p.get("by_site") or []}]
-    for h in o["holds"]:
-        lines.append(f"  held by {h['pattern']} ({h['why']})")
     for s in o["switches"]:
         lines.append(f"  switch {s['name']} {s['target'] or ''} {s.get('value') or ''} ({s['why']})".replace("  (", " ("))
     for it in o["intents"]:

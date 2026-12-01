@@ -218,70 +218,88 @@ if g["ok"].get("hub") is False:
     print(g["why"]["hub"])
 H.taskq.local_status = saved[2]
 
-# ---------------- notices and problems: the hub database (monitor/notice.py) ----------------
-import notice as NT  # noqa: E402
+# ---------------- problems, and problems posted by hand: the hub database (monitor/problems.py) ----------------
+import problems as PR  # noqa: E402
 _nh = fixture.tmpdir()
 _nenv = dict(os.environ, HOME=_nh)
 TQ = os.path.join(os.path.dirname(HERE), "bin", "taskq")
 
 
-def tqn(*a, inp=None):
-    return subprocess.run([sys.executable, TQ, "notice", *a], capture_output=True, text=True, env=_nenv, input=inp, timeout=60)
+def tqp(*a, inp=None):
+    return subprocess.run([sys.executable, TQ, "problems", *a], capture_output=True, text=True, env=_nenv, input=inp, timeout=60)
 
 
-r1 = tqn("set", "board", "board has new results", "waiting for confirmation")
-r2 = tqn("set", "b-2_x", inp="from stdin\n")
-r3 = subprocess.run([sys.executable, TQ, "problems", "--all", "--json"], capture_output=True, text=True, env=_nenv, timeout=60)
+r1 = tqp("post", "board", "board has new results", "waiting for confirmation")
+r2 = tqp("post", "b-2_x", inp="from stdin\n")
+r3 = tqp("--all", "--json")
 _nl = json.loads(r3.stdout)
-_db = NT.open_db(write=False)
-ok("notice set: text from arguments or stdin goes into the database; problems --all --json lists them by name",
-   r1.returncode == r2.returncode == r3.returncode == 0 and NT.notices(_db)["board"]["text"] == "board has new results waiting for confirmation"
-   and [x["name"] for x in _nl["notices"]] == ["b-2_x", "board"] and _nl["notices"][0]["text"] == "from stdin"
-   and all(tuple(x) == H.proto.NOTICE_FIELDS and x["push"] is False for x in _nl["notices"]))
-r4 = tqn("set", "a/b", "x")
-r5 = tqn("set", "x y", "x")
-r6 = tqn("set", "empty", inp="")
-ok("notice set: bad name or no text -> usage error, nothing written", r4.returncode == r5.returncode == r6.returncode == 2
-   and sorted(NT.notices(_db)) == ["b-2_x", "board"])
-r7 = tqn("clear", "b-2_x", "nope")
-ok("notice clear: missing ones are not an error", r7.returncode == 0 and "No such notice: nope" in r7.stdout and sorted(NT.notices(_db)) == ["board"])
-ok("notice --help: set and clear", tqn("--help").returncode == 0 and [ln.split()[0] for ln in tqn("--help").stdout.split("commands:")[1].splitlines()[1:3]] == ["set", "clear"])
-r9 = tqn("set", "later", "--at", "3d", "--push", "do it later")
-_pa = subprocess.run([sys.executable, TQ, "problems", "--all"], capture_output=True, text=True, env=_nenv, timeout=60)
-_pd = json.loads(subprocess.run([sys.executable, TQ, "problems", "--json"], capture_output=True, text=True, env=_nenv, timeout=60).stdout)
-ok("notice set --at --push: kept with its time and push, not reported before then; problems --all lists it, problems --json only due ones",
-   r9.returncode == 0 and NT.notices(_db, due_only=False)["later"]["at"] > NT.time.strftime(NT.TF) and "later" not in NT.notices(_db)
-   and NT.notices(_db, due_only=False)["later"]["push"] is True and "All notices (2)" in _pa.stdout and "later (set " in _pa.stdout
-   and ", pushed): do it later" in _pa.stdout and [x["name"] for x in _pd["notices"]] == ["board"])
-tqn("clear", "later")
-saved = H.run_on, H.RM.store_op
-H.run_on, H.RM.store_op = fake_run_on, fake_store_op
-g = H.gather(remote=False)
-ok("gather: notices -> s['notices']", g["notices"] == {"board": dict(text="board has new results waiting for confirmation", push=False)})
-tqn("clear", "board")
-ok("gather: gone once cleared", H.gather(remote=False)["notices"] == {})
-H.run_on, H.RM.store_op = saved
+_db = PR.open_db(write=False)
+_bp = PR.problems(_db)[0]
+ok("problems post: text from arguments or stdin becomes problem posted:<name>, listed at once, only listed (not pushed)",
+   r1.returncode == r2.returncode == r3.returncode == 0 and _bp["posted:board"]["msg"] == "board has new results waiting for confirmation"
+   and [x["id"] for x in _nl["problems"]] == ["posted:b-2_x", "posted:board"] and _nl["problems"][0]["msg"] == "from stdin"
+   and all(x["active"] is True and x["push"] is False and x["type"] == "posted" for x in _nl["problems"]))
+r4 = tqp("post", "a/b", "x")
+r5 = tqp("post", "x y", "x")
+r6 = tqp("post", "empty", inp="")
+ok("problems post: bad name or no text -> usage error, nothing written", r4.returncode == r5.returncode == r6.returncode == 2
+   and sorted(PR.problems(_db)[0]) == ["posted:b-2_x", "posted:board"])
+r7 = tqp("clear", "b-2_x", "nope")
+ok("problems clear: missing ones are not an error", r7.returncode == 0 and "No posted problem nope" in r7.stdout
+   and sorted(PR.problems(_db)[0]) == ["posted:board"])
+_ph = tqp("post", "--help")
+ok("problems post --help: its usage", _ph.returncode == 0 and "--at" in _ph.stdout and "--push" in _ph.stdout)
+r9 = tqp("post", "later", "--at", "3d", "--push", "do it later")
+_pa = tqp("--all")
+_pd = json.loads(tqp("--json").stdout)
+_lt = PR.problems(_db)[0]["posted:later"]
+ok("problems post --at --push: not reported before then (after), pushed once it is; problems --all lists it, problems --json only active ones",
+   r9.returncode == 0 and _lt["after"] >= 3 * 24 * 60 and _lt["active"] is False and _lt["data"] == dict(name="later", push=True)
+   and H.proto.alert_push("posted:later", _lt["data"]) and "do it later" in _pa.stdout and "posted:later" in _pa.stdout
+   and [x["id"] for x in _pd["problems"]] == ["posted:board"])
+tqp("clear", "later")
+_odb = PR.open_db()
+_ob = dict(PR.problems(_odb)[0]["posted:board"], first="2026-10-01 09:00", notified=True)
+with PR.D.tx(_odb):
+    _odb.execute("UPDATE problem SET body=? WHERE id='posted:board'", (json.dumps(_ob),))
+tqp("post", "board", "board has new results", "waiting for confirmation")
+_rb = PR.problems(_odb)[0]["posted:board"]
+ok("posted again (a script posting the same reminder each run): its first time and pushed mark kept, so it is pushed once",
+   _rb["first"] == "2026-10-01 09:00" and _rb["notified"] is True)
 
-_wdb = NT.open_db()
-NT.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 13:00")
+_wdb = PR.open_db()
+sent = []
+H.push = lambda msg, **k: sent.append((k.get("title"), msg))
+H.update({"disk:hub": H.problem("y")}, datetime.now(), _wdb)
+ok("a pass keeps a posted problem until it is cleared", sorted(PR.problems(_wdb)[0]) == ["disk:hub", "posted:board"])
+_old = PR.problems(_wdb)[0]
+tqp("post", "board", "changed meanwhile")
+tqp("post", "new", "posted meanwhile")
+PR.save_problems(_wdb, _old, "x")
+ok("a pass does not write back a posted problem changed meanwhile, nor drop one posted meanwhile",
+   PR.problems(_wdb)[0]["posted:board"]["msg"] == "changed meanwhile" and "posted:new" in PR.problems(_wdb)[0])
+_old = PR.problems(_wdb)[0]
+tqp("clear", "new")
+PR.save_problems(_wdb, _old, "x")
+ok("nor bring back one cleared meanwhile", "posted:new" not in PR.problems(_wdb)[0])
+PR.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 13:00")
 
-rp = subprocess.run([sys.executable, TQ, "problems", "--json", "--all"], capture_output=True, text=True, env=_nenv, timeout=60)
+rp = tqp("--json", "--all")
 _pj = json.loads(rp.stdout)
 ok("taskq problems --json: proto.PROBLEMS_TOP, each problem proto.OVERVIEW_PROBLEM",
-   tuple(_pj) == H.proto.PROBLEMS_TOP and [p["id"] for p in _pj["problems"]] == ["disk:hub"] and _pj["notices"] == []
+   tuple(_pj) == H.proto.PROBLEMS_TOP and [p["id"] for p in _pj["problems"]] == ["disk:hub", "posted:board"]
    and all(tuple(p) == H.proto.OVERVIEW_PROBLEM for p in _pj["problems"]))
-NT.save_problems(_wdb, {"disk:hub": dict(H.problem("y"), active=True, first="2026-11-05 13:00"), "gone:hub": H.problem("z"),
-                        "notice:board2": dict(H.check(snap(notices={"board2": dict(text="a note for the user", push=False)}))["notice:board2"], active=True, first="x")},
-                "2026-11-05 14:00")  # the notice's problem as health.check makes it
-tqn("set", "board2", "a note for the user")
-_rt = subprocess.run([sys.executable, TQ, "problems"], capture_output=True, text=True, env=_nenv, timeout=60)
-_ra = subprocess.run([sys.executable, TQ, "problems", "--all"], capture_output=True, text=True, env=_nenv, timeout=60)
-ok("taskq problems: the Needs you list of taskq status, each item with its id; due notices under Notes, not under Needs you",
-   _rt.returncode == 0 and "Needs you\n  ! y\n      disk:hub (since " in _rt.stdout and "! a note" not in _rt.stdout and "Notes (1)\n  board2: a note for the user" in _rt.stdout
+tqp("clear", "board")
+PR.save_problems(_wdb, {"disk:hub": dict(H.problem("y"), active=True, first="2026-11-05 13:00"), "gone:hub": H.problem("z")}, "2026-11-05 14:00")
+tqp("post", "board2", "a note for the user")
+_rt = tqp()
+_ra = tqp("--all")
+ok("taskq problems: the Needs you list of taskq status, each item with its id, posted ones among them",
+   _rt.returncode == 0 and "Needs you\n" in _rt.stdout and "  ! y\n      disk:hub (since " in _rt.stdout and "a note for the user\n      posted:board2" in _rt.stdout
    and "Info and not reported yet" not in _rt.stdout and _ra.returncode == 0 and "Info and not reported yet (1)" in _ra.stdout
    and "gone:hub" in _ra.stdout and "gone:hub" not in _rt.stdout)
-tqn("clear", "board2")
-NT.save_problems(_wdb, {}, None)
+tqp("clear", "board2")
+PR.save_problems(_wdb, {}, None)
 
 s = snap()
 s["probe"][PH]["DISK"] = str(int(10e9))
@@ -293,8 +311,7 @@ s["gpulog"] = {PH: dict(last=ts(NOW - timedelta(minutes=30)), at=int(NOW.timesta
 P = H.check(s)
 ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpulog:{PH}" in P)
 
-s = snap(notices={"board": dict(text="board has new results, confirm before publishing", push=False),
-                  "ring": dict(text="look now", push=True)})
+s = snap()
 s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2))
 s["probe"]["hub"]["BOOT"] = ts(NOW - timedelta(hours=3))
 P = H.check(s)
@@ -305,9 +322,6 @@ ok("rebooted -> an event per machine with its boot time; a resident executor's s
    and P[f"boot:{PH}:{ts(NOW - timedelta(hours=2))}"]["data"] == dict(time=ts(NOW - timedelta(hours=2))))
 s["probe"][PH]["BOOT"] = s["probe"]["hub"]["BOOT"] = "2026-10-01 08:00:00"
 ok("a reboot long ago is not reported", not [k for k in H.check(s) if k.startswith("boot:")])
-ok("active notices -> one notice:<name> each, with the notice text",
-   P.get("notice:board", {}).get("msg") == "board has new results, confirm before publishing" and P["notice:board"]["data"] == dict(name="board")
-   and "board" not in P and P["notice:ring"]["data"] == dict(name="ring", push=True))
 
 
 # ---------------- fifth machine: only add an entry to the table (missing fields use defaults) ----------------
@@ -323,7 +337,7 @@ ok("fifth machine unreachable: reported", "down:fake" in ids(s))
 del H.M.MACHINES["fake"]
 
 # ---------------- push rules: plain wording, one message, no pushes for recovery or summaries ----------------
-_wdb = NT.open_db()
+_wdb = PR.open_db()
 sent = []
 H.push = lambda msg, **kw: sent.append((kw.get("title", ""), msg))
 
@@ -361,7 +375,7 @@ d3 = datetime(2026, 10, 18, 12, 0)
 out = run(F, d3)
 ok("flapping: gone for a pass and back within PROBLEM_KEEP -> not pushed again (keeps when it started)",
    len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and run(F, d3 + timedelta(hours=1)) == []
-   and NT.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00")
+   and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00")
 ok("back after PROBLEM_KEEP: a new problem, pushed again", run({}, d3 + timedelta(hours=2)) == []
    and len(run(F, d3 + timedelta(hours=2, seconds=H.proto.PROBLEM_KEEP + 60))) == 1)
 d4 = datetime(2026, 10, 19, 12, 0)
@@ -379,7 +393,7 @@ d5 = datetime(2026, 10, 20, 12, 0)
 out = run({**ROOM, **F}, d5)
 ok("192 problems with one cause: one line in one push, with how many share it", len(out) == 1 and " (2 items)" in out[0][0]
    and out[0][1].count("+191 more with the same cause") == 1 and out[0][1].count("\n- ") == 1)
-_rows = {r["id"]: r for r in NT.problem_rows(NT.problems(_wdb)[0])}
+_rows = {r["id"]: r for r in PR.problem_rows(PR.problems(_wdb)[0])}
 ok("problem rows carry cause, push and members", _rows["tqroom:k5"]["cause"] == "tqroom:a,b" and _rows["tqroom:k5"]["members"] == 192
    and _rows["tqroom:k5"]["push"] is True and _rows["down:site-slurm"]["members"] == 1)
 MORE = {f"tqroom:m{i}": dict(ROOM["tqroom:k0"], data=dict(key=f"m{i}", places=["a", "b"])) for i in range(150)}
@@ -389,13 +403,22 @@ out = run({**ROOM, **MORE, **MORE2}, d5 + timedelta(hours=1))
 ok("pushed again once they double (192 -> 392)", len(out) == 1 and "+391 more" in out[0][1])
 ok("a pass without the cause ends it: the next one is pushed", run({}, d5 + timedelta(hours=2)) == []
    and len(run({"tqroom:z": ROOM["tqroom:k0"]}, d5 + timedelta(hours=3))) == 1)
-N = {"notice:board": dict(msg="board waiting for confirmation", level="normal", kind="state", after=0)}
-ok("notices are not pushed, only listed under problems", run(N, datetime(2026, 10, 17, 11, 30)) == []
-   and "notice:board" in NT.problems(_wdb)[0])
-N["notice:ring"] = dict(msg="look now", level="normal", kind="state", after=0, data=dict(name="ring", push=True))
-_out = run(N, datetime(2026, 10, 17, 12, 0))
-ok("a notice set with --push is pushed (its data's push overrides the rule for notices); the others still not",
+
+
+def posted(name, text, push=False):
+    pid, body = PR.posted_problem(name, text, "2026-10-17 11:00", push=push)
+    with PR.D.tx(_wdb):
+        _wdb.execute("INSERT OR REPLACE INTO problem(id, body) VALUES(?, ?)", (pid, json.dumps(body)))
+
+
+posted("board", "board waiting for confirmation")
+ok("posted problems are not pushed, only listed under problems", run({}, datetime(2026, 10, 17, 11, 30)) == []
+   and "posted:board" in PR.problems(_wdb)[0])
+posted("ring", "look now", push=True)
+_out = run({}, datetime(2026, 10, 17, 12, 0))
+ok("one posted with --push is pushed (its data's push overrides the rule for posted problems); the others still not",
    len(_out) == 1 and "look now" in _out[0][1] and "board waiting" not in _out[0][1])
+PR.clear(_wdb, "board"), PR.clear(_wdb, "ring")
 
 # ---------------- relay / advance errors do not stop the pass ----------------
 import types  # noqa: E402
@@ -459,16 +482,16 @@ ok("taskq plan (dry run) does not need the pass lock", gathered == [False])
 fcntl.flock(_lk, fcntl.LOCK_UN)
 _lk.close()
 H.main([])
-_db = NT.open_db(write=False)
+_db = PR.open_db(write=False)
 ok("lock free: the pass runs, takes the lock (its pid in the lock file), records how long it took, its parts and how many tasks run",
-   len(gathered) == 2 and isinstance(NT.D.get_meta(_db, "pass_took"), int)
-   and {"gather", "advance", "feed", "push"} <= set(NT.D.get_meta(_db, "pass_steps") or {})
+   len(gathered) == 2 and isinstance(PR.D.get_meta(_db, "pass_took"), int)
+   and {"gather", "advance", "feed", "push"} <= set(PR.D.get_meta(_db, "pass_steps") or {})
    and open(os.path.join(H.HDIR, H.proto.PASS + ".lock")).read().split()[0] == str(os.getpid())
-   and NT.D.get_meta(_db, "pass_running") == 0)
-_wdb = NT.open_db()
-with NT.D.tx(_wdb):
-    NT.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
-    NT.D.set_meta(_wdb, "pass_steps", {"gather": 30, "feed": 1500, "relay prepare:lab": 900, "relay finish:lab": 400, "relay assign": 5, "push": 2})
+   and PR.D.get_meta(_db, "pass_running") == 0)
+_wdb = PR.open_db()
+with PR.D.tx(_wdb):
+    PR.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
+    PR.D.set_meta(_wdb, "pass_steps", {"gather": 30, "feed": 1500, "relay prepare:lab": 900, "relay finish:lab": 400, "relay assign": 5, "push": 2})
 got.clear()
 H.main([])
 ok("the last pass took longer than PASS_SLOW: reported as a problem", "health:slow" in got and "took" in got["health:slow"]["msg"])
@@ -487,9 +510,9 @@ _obs, _rl = [], types.ModuleType("relay")
 _rl.observe = lambda s_: _obs.append(s_) or ["site-res: a task ended that no pass acted on (woke the hub)"]
 sys.modules["relay"] = _rl
 rc = H.main(["--progress"])
-_db = NT.open_db(write=False)
+_db = PR.open_db(write=False)
 ok("--progress: observation only: gathers with the GPU probe, hands what it read to relay.observe, records GPU logs; pushes and reports nothing",
-   rc == 0 and gathered == [True] and len(_obs) == 1 and not got and not pushed and NT.D.get_meta(_db, "gpulog") == {})
+   rc == 0 and gathered == [True] and len(_obs) == 1 and not got and not pushed and PR.D.get_meta(_db, "gpulog") == {})
 sys.modules["relay"] = None
 _real_gather, H.gather = H.gather, lambda observe=False: 1 / 0
 pushed.clear()
@@ -518,7 +541,7 @@ ok("plain: an unrecognized label -> Other", PL.label("eval:nope_f1") == ("Other"
 # plain wording from structured data: the push text of each problem kind
 _ki = "infer/" + _k
 s = snap(src={"hub": {"tasks": {}, "stuck": ["a/b/0", "c/d/1"]}, PH: {"tasks": {MEN0: prog(end=NOW - timedelta(hours=2))}}},
-         notices={"board": dict(text="board has new results, confirm before publishing (3 files).", push=False)})
+)
 s["probe"][PH]["DISK"] = str(int(10e9))
 P = H.check(s)
 _rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed (oom) after 3 automatic retries...", data=dict(state="failed", progress=True, failures=1,
@@ -534,7 +557,6 @@ _lh = H.M.machine("hub")["label"]
 want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue",
         f"tqblocked:{_ki}": f"{PL.key_name(_ki)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own",
         f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and archiving fail",
-        "notice:board": "board has new results, confirm before publishing (3 files).",
         f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} (CUDA out of memory) after 3 automatic retries; fix the cause, then retry or move it",
         f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
         f"site:{PH}:fail:{_ki}": f"No training started for {PL.key_name(_ki)} on {_l1}",
@@ -548,8 +570,8 @@ ok("plain: without data it falls back to the message",
    PL.problem("unread:hub", dict(msg="original message")) == "original message" and PL.problem(f"site:{PH}:fail:{MEN0}", dict(msg="m")) == "m")
 ok("a stuck report from an executor may be a message or dict(msg, data)", H.from_step("m") == dict(msg="m", level="normal", kind="state", after=0)
    and H.from_step(dict(msg="m", data=dict(n=1)))["data"] == dict(n=1))
-ok("an executor report that is only waiting (level=info) is recorded, not pushed; notices are not pushed",
-   H.from_step(dict(msg="m", data=dict(n=1), level="info"))["level"] == "info" and not H.proto.alert_push("notice:x"))
+ok("an executor report that is only waiting (level=info) is recorded, not pushed; posted problems are not pushed",
+   H.from_step(dict(msg="m", data=dict(n=1), level="info"))["level"] == "info" and not H.proto.alert_push("posted:x"))
 ok("plain: every step in the experiment table has a display name (its label)",
    all(PL.step_name(n) != n for n in PL.table_steps()) and PL.step_name("nope") == "nope")
 

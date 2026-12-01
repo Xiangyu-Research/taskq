@@ -305,22 +305,16 @@ def due(s, relay=None):
 
 def advance(s, dry=False, say=None, tq=None, relay=None):
     """Called by health.py each pass: queue the next step of each workspace whose step is back (due), re-reading its pipeline file
-    then, at the same nice; skips next steps matching taskq hold. dry: only report. -> (keys queued ("would queue <key>" when dry),
+    then, at the same nice. dry: only report. -> (keys queued ("would queue <key>" when dry),
     stuck {problem id: explanation}); say: a list that receives the lines for people (taskq plan prints them)."""
-    import fnmatch
-    import switches
     tq = tq or add
     did, stuck, lines = [], {}, []
     todo = due(s, relay)
     if not todo:
         return did, stuck
-    holds = switches.holds()
     data = store_data()
     for t, nk in todo:
         x = of_task(t)
-        if any(fnmatch.fnmatch(nk, pat) for pat in holds):
-            lines.append(f"not queued: {nk}: HOLD")
-            continue
         try:
             if not os.path.isfile(os.path.join(x["ws"], done_rel(x["step"]))):
                 raise WsError(f"{done_rel(x['step'])} is not in the workspace")

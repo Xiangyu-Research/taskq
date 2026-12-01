@@ -89,7 +89,7 @@ EXP_FIELDS = {
 }
 
 STEP_FIELDS = {
-    "name": ("str", REQUIRED, "step name (taskq hold patterns match it; steps with one name share place, label and quiet)"),
+    "name": ("str", REQUIRED, "step name (steps with one name share place, label and quiet)"),
     "cmd": ("str", REQUIRED, "command to run on the executor (template; working dir is the project in the bundle, {data} is the data dir there)"),
     "out": ("strs", REQUIRED, "outputs (relative to the data dir; several allowed, the first is the main dir). A path belongs to one step only"),
     "done": ("strs", REQUIRED, "done markers: files under the first output, every item required; 'a|b' needs one; may use {param}"),

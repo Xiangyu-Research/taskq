@@ -3,7 +3,7 @@
 with the fixture config; no executor is contacted (the pass carries stops there).
   1. rm: unclaimed removed at once; in use stopped in the hub queue only, removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
-  3. dry passes change nothing; a move past its deadline expires; rm --exp: -n lists, --only, --hold holds the downstream steps.
+  3. dry passes change nothing; a move past its deadline expires; rm --exp: -n lists, --only.
     python3 queue/test_intents.py
 """
 import os
@@ -22,7 +22,6 @@ import db as D  # noqa: E402
 D.connect(create=True)
 import intents as I  # noqa: E402
 import proto  # noqa: E402
-import switches  # noqa: E402
 import taskq  # noqa: E402
 
 contacted = []
@@ -152,15 +151,13 @@ tq("add", "--nice", "50", "--exp", "arch_m")
 before = keys()
 f0, f1 = "D101_alpha/V_m/0", "D101_alpha/V_m/1"
 ok("rm --exp -n: nothing removed", cli("rm", "--exp", "arch_m", "-n") == 0 and keys() == before and f0 in before)
-ok("rm: keys and --exp together, or --hold without --exp: refused", cli("rm", "--exp", "arch_m", f0) == 2 and cli("rm", "--hold", f0) == 2
+ok("rm: keys and --exp together, or --only without --exp: refused", cli("rm", "--exp", "arch_m", f0) == 2 and cli("rm", "--only", "frag=0", f0) == 2
    and keys() == before)
 tq("take", "--worker", "site-res", f0)
-rc = cli("rm", "--exp", "arch_m", "--only", "frag=0,1", "--hold")
+rc = cli("rm", "--exp", "arch_m", "--only", "frag=0,1")
 rest = keys()
 ok("rm --exp --only: free ones of those params removed, the one in use left for an rm intent, the others stay",
    rc == 0 and f0 in rest and f1 not in rest and sorted(rest) == sorted(k for k in before if k != f1) and it_of(f0, "rm")["state"] == I.ACTIVE, rest)
-ok("rm --exp --hold: the downstream steps of those tasks are held (one HOLD pattern per label)",
-   {r["target"] for r in switches.rows() if r["name"] == "hold"} == {"*/arch_m_f0", "*/arch_m_f1"}, switches.rows())
 ok("taskq intents --json lists the active ones", I.rows() and all(r["state"] == I.ACTIVE for r in I.rows()))
 
 fixture.finish()

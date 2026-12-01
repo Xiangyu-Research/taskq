@@ -263,7 +263,7 @@ TREE = {
     "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),
     "resume": Cmd("undo a stop", py("taskq", "resume"), own_help=True),
     "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here, the hub's next pass clears it on the executor (<key>...; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", py("taskq", "retry"), own_help=True),
-    "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only, --hold: hold their downstream steps); one in use is stopped "
+    "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only); one in use is stopped "
               "(on its executor at the hub's next pass) and removed once released (-n: only show)", py("intents", "rm"), own_help=True),
     "move": Cmd("send a task to one executor (--to; stops it where it is first; --restart: start over though half-done elsewhere)",
                 py("intents", "move"), own_help=True),
@@ -272,13 +272,11 @@ TREE = {
     "wait": Cmd("wait until tasks are running, done, failed or settled, then exit (reads only; exit code says which)", py("wait", prog="taskq wait"),
                 own_help=True),
     # scheduling
-    "switches": Cmd("switches in force: drains, pauses, holds, queue off, GPU pad off, with reason and end ([--json])", py("switches", "switches"),
+    "switches": Cmd("switches in force: drains, pauses, queue off, with reason and end ([--json])", py("switches", "switches"),
                     own_help=True),
     "drain": Cmd("stop a machine's or one worker's tasks now and start none (--soft: let them finish; --for / --until: ends by itself; --clear)",
                  py("switches", "drain"), own_help=True),
     "pause": Cmd("no connections or sends to a machine (--for / --until, --why; --clear)", py("switches", "pause"), own_help=True),
-    "hold": Cmd("do not queue downstream steps matching a pattern (--for / --until, --why; --clear)",
-                py("switches", "hold"), own_help=True),
     "queue": Cmd("the hub queue's master switch: off (nothing is assigned or sent; running tasks keep running) | --clear",
                  py("switches", "queue"), own_help=True),
     "plan": Cmd("dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send",
@@ -311,12 +309,9 @@ TREE = {
     "note": Cmd("record a line in the event log (what happened, what was done)", py("events", "note", prog="taskq"), own_help=True),
     "progress": Cmd("task progress over time ([--key K] [--since T] [--json])", py("events", "progress", prog="taskq"), own_help=True),
     "notify": Cmd("push a message to a phone (ntfy) and record it in the event log", py("push", prog="taskq"), own_help=True),
-    "problems": Cmd("what needs you (the same list as taskq status, with ids) and due notices ([--all]: also info problems and every notice; [--json])",
-                    py("notice", "problems", prog="taskq"), own_help=True),
-    "notice": Group("notices attached to the hub's passes (listed in taskq problems, pushed only with --push; gone when cleared)", {
-        "set": Cmd("post or edit text (<name> [--push] [--at T] [text...]; reads stdin without text)", py("notice", "set", prog="taskq notice"), own_help=True),
-        "clear": Cmd("remove (<name>...)", py("notice", "clear", prog="taskq notice"), own_help=True),
-    }),
+    "problems": Cmd("what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); "
+                    "post <name> [--push] [--at T] [text...]: post one by hand, listed until clear <name>...",
+                    py("problems", prog="taskq"), own_help=True),
     # experiments
     "exp": Group("experiment table", {
         "list": Cmd("list experiments", cmd_exp("list"), own_help=True),
@@ -330,8 +325,6 @@ TREE = {
     "copy": Cmd("copy a file or a tree to or from a machine, skipping files with the same size and mtime (SRC DST, one side <machine>:<path>)",
                 py("tunnel", "copy", prog="taskq"), own_help=True),
     "pad": Group("GPU pad inside a job", {
-        "off": Cmd("no GPU pad on an executor's jobs (<executor> [--for / --until] [--why] | --clear)", py("switches", "off", prog="taskq pad"),
-                   own_help=True),
         "room": Cmd("let the pad drop to floor and wait for it to say so ([--wait seconds]; does nothing without a pad)", py("consumers.gpu_pad", prog="taskq pad room"),
                     own_help=True, project=False),
     }),
@@ -377,8 +370,8 @@ TREE = {
 
 SECTIONS = [("queue", ["add", "submit", "set", "nice", "show", "status", "stop", "resume", "retry", "rm", "wait"]),
             ("one-step operations", ["move", "intents"]),
-            ("scheduling", ["plan", "jobs", "problems", "notice", "events", "note", "progress", "notify"]),
-            ("switches", ["switches", "queue", "drain", "pause", "hold"]),
+            ("scheduling", ["plan", "jobs", "problems", "events", "note", "progress", "notify"]),
+            ("switches", ["switches", "queue", "drain", "pause"]),
             ("executors and experiments", ["site", "env", "exp"]),
             ("dependencies", ["dag"]),
             ("other", ["copy", "pad", "check", "path", "machines", "self"])]

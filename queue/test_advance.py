@@ -7,7 +7,7 @@ dir; store operations (done, probe, rm) really run site_ops.py.
   3. rerun: an input newer than the done file -> delete the done file (on the store) and redo; upstream not done -> no redo;
   4. temp: every user finished -> delete temp files on the store, leave the rest; a downstream rerun -> do not delete; the store
      deletes files only (never a directory that still holds something, nothing reached through ..);
-  5. taskq hold, advance off in [auto] (only write what would be done), unreachable store: reported right; errors in the experiment
+  5. advance off in [auto] (only write what would be done), unreachable store: reported right; errors in the experiment
      tables (fixture.BAD_TABLES) hold back only the steps they concern and those after them, the rest are queued, no temp files
      are deleted while entries are left out;
   6. adding to the queue really runs taskq.py add (temp state dir); queued tasks carry step, key is the instance id.
@@ -28,7 +28,6 @@ sys.path.insert(0, HERE)
 import advance as A  # noqa: E402
 import mtab as M  # noqa: E402
 import cfg  # noqa: E402
-import switches as SW  # noqa: E402
 import spec as S  # noqa: E402
 import proto  # noqa: E402
 from flow import compile as FC  # noqa: E402
@@ -190,12 +189,8 @@ ok("run: temp patterns that only hit directories still holding files are reporte
    "2 matching directories" in stuck.get(proto.alert_id("advance", "temp", "infer/t0_f0"), ""))
 A.run(snap(), tq=lambda n, p: (0, ""))
 
-# ---- 5. hold, auto, errors ----
+# ---- 5. auto, errors ----
 os.remove(os.path.join(DATA, INST["eval/t0_f1"].outputs[0], "report/report.md"))
-SW.put("hold", "eval/t0_*", "on")
-todo, _ = A.plan(snap())
-ok("taskq hold matches: not queued, written to the notes", "eval/t0_f1" not in adds(todo) and any("eval/t0_f1" in x and "HOLD" in x for x in A.NOTES))
-SW.drop("hold", "eval/t0_*")
 cfg.settings()["auto"]["advance"] = False
 calls = []
 did, _ = A.run(snap(), tq=lambda n, p: (calls.append(p["key"]) or (0, "")))

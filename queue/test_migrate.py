@@ -437,19 +437,61 @@ ok(f"... and --apply: exit 0, nothing to do, nothing on disk changes ({d[:5]} {o
 D = DB
 DBP = os.environ["TASKQ_DB"]
 os.replace(DBP, DBP + ".keep")
-dbv = lambda: sqlite3.connect(DBP).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
+
+
+def dbv(v=None):
+    """The hub database's schema; with v: set it to v (each time on its own connection, closed after)."""
+    c = sqlite3.connect(DBP, isolation_level=None)
+    try:
+        if v is not None:
+            c.execute(f"PRAGMA user_version={v}")
+        return c.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        c.close()
+
+
 rc, out, err = run(real=True)
 ok(f"no hub database yet: listed with the schema --apply makes, nothing made ({out.strip()[-300:]})",
    rc == 0 and f"hub database {DBP}: none yet, --apply brings it to schema {D.VERSION}" in out and not os.path.exists(DBP))
 rc, out, err = run("--apply", real=True)
 ok(f"... --apply makes it, alone ({out.strip()[-300:]} {err.strip()[-300:]})",
    rc == 0 and f"hub database {DBP}: schema {D.VERSION}" in out and dbv() == D.VERSION)
-sqlite3.connect(DBP, isolation_level=None).execute(f"PRAGMA user_version={D.VERSION - 1}")
+c9 = sqlite3.connect(DBP, isolation_level=None)
+c9.executescript("""CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
+INSERT INTO notice VALUES('board', 'the board is stale', '2026-11-20 10:00:05', NULL, 1);
+INSERT INTO notice VALUES('later', 'look at run 2', '2026-11-20 10:00:00', '2026-11-20 12:00:00', 0);
+INSERT INTO problem VALUES('notice:board', '{"msg": "the board is stale", "level": "normal", "first": "2026-11-20 10:00", "notified": true}');
+INSERT INTO switch VALUES('hold', 'lprob/*', 'on', 0, NULL, '', '');
+INSERT INTO switch VALUES('gpu_pad', 'site-slurm', 'off', 0, NULL, '', '');
+INSERT INTO switch VALUES('drain', 'site-res', 'on', 0, NULL, '', '');
+PRAGMA user_version=9;""")
+c9.close()
+t9 = tree()
+rc, out, err = run(real=True)
+ok(f"a schema 9 hub database: listed with what --apply would change, nothing changed ({out.strip()[-500:]} {diff(t9, tree())})",
+   rc == 0 and "schema 9, --apply brings it to schema 10" in out and "2 notices become posted problems (board, later)" in out
+   and "2 hold / GPU pad off switches removed" in out and diff(t9, tree()) == [] and dbv() == 9)
+n = set(os.listdir(SNAPS))
+rc, out, err = run("--apply", real=True)
+c9 = sqlite3.connect(DBP)
+pr = {i: json.loads(b) for i, b in c9.execute("SELECT id, body FROM problem")}
+sw = sorted(r[0] for r in c9.execute("SELECT name FROM switch"))
+tabs = {r[0] for r in c9.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+c9.close()
+bd, lt = pr.get("posted:board", {}), pr.get("posted:later", {})
+ok(f"... --apply: a snapshot, schema 10, notices are posted problems (text, first, notified, push, --at as its after kept), "
+   f"hold and GPU pad switches gone, the notice table dropped ({out.strip()[-300:]} {err.strip()[-300:]} {pr} {sw})",
+   rc == 0 and set(os.listdir(SNAPS)) - n and dbv() == 10 and set(pr) == {"posted:board", "posted:later"}
+   and bd.get("msg") == "the board is stale" and bd.get("first") == "2026-11-20 10:00" and bd.get("notified") is True
+   and bd.get("push") is True and bd.get("posted") == "2026-11-20 10:00:05" and bd.get("after") == 0
+   and lt.get("push") is False and lt.get("after") == 120 and lt.get("notified") is False
+   and sw == ["drain"] and "notice" not in tabs)
+dbv(8)
 n = len(os.listdir(SNAPS))
 rc, out, err = run("--apply", real=True)
-ok(f"... one older than this code: --apply refuses, no snapshot, its schema left ({out.strip()[-300:]} {err.strip()[-300:]})",
-   rc == 1 and "older than this code's" in out + err and len(os.listdir(SNAPS)) == n and dbv() == D.VERSION - 1)
-sqlite3.connect(DBP, isolation_level=None).execute(f"PRAGMA user_version={D.VERSION + 1}")
+ok(f"... one older than MIN_SCHEMA: --apply refuses, no snapshot, its schema left ({out.strip()[-300:]} {err.strip()[-300:]})",
+   rc == 1 and "run self migrate of an older taskq first" in out + err and len(os.listdir(SNAPS)) == n and dbv() == 8)
+dbv(D.VERSION + 1)
 n = len(os.listdir(SNAPS))
 rc, out, err = run("--apply", real=True)
 ok(f"... one newer than this code: --apply refuses, no snapshot, its schema left ({out.strip()[-300:]} {err.strip()[-300:]})",

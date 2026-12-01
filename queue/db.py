@@ -1,7 +1,7 @@
-"""Hub database (proto.DB under the state dir): event log, health problems, notices, progress snapshots, results on the
+"""Hub database (proto.DB under the state dir): event log, problems, progress snapshots, results on the
 store, and the hub's bookkeeping (hubstate.py: what relay read from each executor, relay's placement records).
 
-Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating). Under TASKQ_DRY (read-only commands, taskq plan) a missing one is made in a private temp dir, never in place (dry_path).
+Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing one is made in a private temp dir, never in place (dry_path).
 """
 import atexit
 import json
@@ -25,7 +25,6 @@ CREATE INDEX log_key ON log(key, t);
 CREATE INDEX log_source ON log(source, t);
 CREATE TABLE problem(id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, PRIMARY KEY(key, t));
 CREATE INDEX progress_t ON progress(t);
 CREATE TABLE stored(key TEXT PRIMARY KEY, t REAL NOT NULL);
@@ -45,7 +44,7 @@ CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args T
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 9
+VERSION = 10
 
 
 def path():
@@ -132,6 +131,22 @@ def connect(create=False, ro=False, p=None):
     return db
 
 
+def behind(p=None):
+    """The database is in a schema older than this code's -> what to tell the user; else None."""
+    p = p or path()
+    if not os.path.exists(p) or on_netfs(os.path.dirname(p) or "."):
+        return None
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
+    try:
+        v = c.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        c.close()
+    if 0 < v < VERSION:
+        return (f"the hub database {p} is at schema {v}, this taskq needs schema {VERSION}: run `taskq self migrate` on the hub "
+                "(it lists the steps; --apply runs them)")
+    return None
+
+
 def migrate(db):
     """Fresh database -> SCHEMA; an older schema -> RuntimeError (nothing changed)."""
     with tx(db):
@@ -140,7 +155,7 @@ def migrate(db):
             return
         if cur or db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
             raise RuntimeError(f"hub database at schema {cur}, older than this taskq's {VERSION} "
-                               "(run taskq self migrate of an older taskq first)")
+                               "(taskq self migrate lists how to upgrade it)")
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 db.execute(stmt)

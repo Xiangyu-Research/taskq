@@ -25,13 +25,13 @@ from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
 from push import once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
-NT = None
+PR = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
     REPO = cfg.REPO  # root of the user's repo
     cfg.use_config()
     import mtab as M  # noqa: E402
     import remote as R  # noqa: E402  sites/remote.py
-    import notice as NT  # noqa: E402
+    import problems as PR  # noqa: E402
     HDIR = cfg.state("health")
     NAME = cfg.setting("name")
     import spec  # noqa: E402  queue/spec.py: task specs, collection on each machine
@@ -170,8 +170,6 @@ def gather(remote=True, observe=False):
             s["src"][st] = RM.store_op("collect", dict(specs=specs, wait=spec.COLLECT_WAIT), timeout=2 * spec.COLLECT_WAIT + 120)
         except RuntimeError as e:
             s["collect"][st] = str(e)[-300:]
-    db = NT.open_db(write=False)
-    s["notices"] = {n: dict(text=v["text"], push=v["push"]) for n, v in NT.notices(db).items()} if db else {}
     if remote:  # resident agents (sync/agent_box.py): when each last called the hub, whose agents take turns; and whether the file
         # server answers (only taskq hub run starts it): the agents call it, and the web console (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
@@ -316,8 +314,6 @@ def check(s):
         if now - t < timedelta(hours=24):
             add(alert_id("boot", name, boot), f"{L(name)} rebooted at {t:%m-%d %H:%M}" + (proto.REBOOT_RESIDENT if M.resident(name) else ""),
                 kind="event", data=dict(time=boot))
-    for name, v in (s.get("notices") or {}).items():
-        add(alert_id("notice", name), v["text"], data=dict(name=name, push=True) if v["push"] else dict(name=name))
     for pid, text in (s.get("loop_alerts") or {}).items():
         add(pid, text)
     return P
@@ -340,11 +336,14 @@ def update(P, now, db, dry=False):
     message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
     without any of them ends it (a state problem back within PROBLEM_KEEP is still not pushed again). In quiet hours only urgent
     ones are pushed; the rest go with a pass when they end."""
-    old = NT.problems(db)[0] if db else {}
+    old = PR.problems(db)[0] if db else {}
+    for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
+        if proto.alert_type(pid) == "posted":
+            P.setdefault(pid, {k: o[k] for k in ("msg", "level", "kind", "after", "data", "posted") if k in o})
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
-    gone = {k: v for k, v in (NT.D.get_meta(db, "gone_problems", {}) if db else {}).items() if v.get("gone", "") >= keep}
-    causes = NT.D.get_meta(db, "notified_causes", {}) if db else {}
+    gone = {k: v for k, v in (PR.D.get_meta(db, "gone_problems", {}) if db else {}).items() if v.get("gone", "") >= keep}
+    causes = PR.D.get_meta(db, "notified_causes", {}) if db else {}
     log, cur, groups = [], {}, {}
     for pid, p in P.items():
         o = old.get(pid) or gone.get(pid) or {}  # a state problem gone for a while (flapping) keeps when it started and whether it was pushed
@@ -394,13 +393,13 @@ def update(P, now, db, dry=False):
         except Exception as e:  # noqa: BLE001  push failed: try again next pass
             sent_ok = False
             log.append(f"push failed: {e}")
-        if db is not None and NT.D.writable(db):
-            NT.save_problems(db, cur, stamp)
+        if db is not None and PR.D.writable(db):
+            PR.save_problems(db, cur, stamp)
             gone = {**{k: v for k, v in gone.items() if k not in cur},
                     **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and v.get("kind") == "state"}}
-            with NT.D.tx(db):
-                NT.D.set_meta(db, "gone_problems", gone)
-                NT.D.set_meta(db, "notified_causes", causes)
+            with PR.D.tx(db):
+                PR.D.set_meta(db, "gone_problems", gone)
+                PR.D.set_meta(db, "notified_causes", causes)
         import events
         events.lines("health", log, db=db)
     return [cur[k] for _, ids, _ in msgs for k in ids], sent_ok
@@ -508,10 +507,11 @@ def mark_live():
 
 def format_refused(dry):
     """The hub state is not in this code's on-disk format (common.format_problem; a new hub, with no database yet, is stamped)
+    or its database is in an older schema (db.behind)
     -> True after saying so: a pass does nothing until taskq self migrate has run (pushed once per message, outside quiet
     hours); taskq plan only notes it and goes on."""
-    fresh = not os.path.exists(NT.D.path())
-    why = None if dry and fresh else C.format_problem(fresh=fresh)  # a plan on a new hub: its first pass stamps it
+    fresh = not os.path.exists(PR.D.path())
+    why = None if dry and fresh else C.format_problem(fresh=fresh) or PR.D.behind()  # a plan on a new hub: its first pass stamps it
     if not why:
         return False
     if dry:
@@ -549,9 +549,9 @@ def housekeep(db):
     except Exception as e:  # noqa: BLE001
         out.append(f"input file lists not swept: {e}")
     try:
-        n = NT.D.compact(db)
+        n = PR.D.compact(db)
         if n:
-            out.append(f"compacted {NT.D.path()}: {n / 1e6:.0f} MB of free pages given back")
+            out.append(f"compacted {PR.D.path()}: {n / 1e6:.0f} MB of free pages given back")
     except Exception as e:  # noqa: BLE001  locked by a reader right now: next time
         out.append(f"database not compacted: {e}")
     try:
@@ -568,10 +568,10 @@ def progress(a, db):
     import relay
     s = gather(observe=True)
     read = relay.observe(s)
-    if db is not None and NT.D.writable(db):
+    if db is not None and PR.D.writable(db):
         progress_snapshot(s, db)
-        with NT.D.tx(db):
-            NT.D.set_meta(db, "gpulog", s.get("gpulog") or {})
+        with PR.D.tx(db):
+            PR.D.set_meta(db, "gpulog", s.get("gpulog") or {})
     print(f"read {', '.join(read) or 'no executor'}")
     return 0
 
@@ -590,8 +590,8 @@ def one_pass(a):
     if format_refused(a.dry_run):  # before anything opens the database (a real pass's first open migrates its schema)
         return 1
     import events
-    db = NT.open_db(write=not a.dry_run)
-    if not a.dry_run and db is not None and NT.D.writable(db):
+    db = PR.open_db(write=not a.dry_run)
+    if not a.dry_run and db is not None and PR.D.writable(db):
         C.changed("load_error", None)
         try:
             events.flush(db)
@@ -616,7 +616,7 @@ def one_pass(a):
             code_stuck[alert_id("relay", "code")] = f"queue/relay.py could not update the store's bundle: {type(e).__name__}: {e}"[:300]
     lap("code")
     s = gather()
-    s["gpulog"] = NT.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
+    s["gpulog"] = PR.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
     s["loop_alerts"] = loop_alerts()
     if not a.dry_run:
         s["front_err"] = web_front()
@@ -689,25 +689,25 @@ def one_pass(a):
     steps.update({f"relay {k}": v for k, v in relay_t.items()})
     for pid, v in {**code_stuck, **stuck, **stuck2}.items():
         P[pid] = from_step(v)
-    took = NT.D.get_meta(db, "pass_took") if db is not None else None
+    took = PR.D.get_meta(db, "pass_took") if db is not None else None
     if isinstance(took, (int, float)) and took > proto.PASS_SLOW:
         P[alert_id("health", "slow")] = problem(f"the last pass took {took / 60:.0f} min; events waited behind it"
-                                                + slowest(NT.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
-    if not a.dry_run and (db is None or not NT.D.writable(db)):
-        P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {NT.D.path()} (on a network disk, or created by a newer "
+                                                + slowest(PR.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
+    if not a.dry_run and (db is None or not PR.D.writable(db)):
+        P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every pass will push these problems again", level="urgent")
     update(P, s["now"], db, dry=a.dry_run)
     lap("push")
-    if not a.dry_run and db is not None and NT.D.writable(db):
+    if not a.dry_run and db is not None and PR.D.writable(db):
         try:
             progress_snapshot(s, db)
         except Exception as e:  # noqa: BLE001
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
-            with NT.D.tx(db):
-                NT.D.set_meta(db, "pass_took", round(time.time() - t0))
-                NT.D.set_meta(db, "pass_steps", steps)
-                NT.D.set_meta(db, "pass_running", running(s))
+            with PR.D.tx(db):
+                PR.D.set_meta(db, "pass_took", round(time.time() - t0))
+                PR.D.set_meta(db, "pass_steps", steps)
+                PR.D.set_meta(db, "pass_running", running(s))
             C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)

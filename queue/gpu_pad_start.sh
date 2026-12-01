@@ -7,7 +7,7 @@ fi
 if [[ -n ${_pf:-} && -n ${_pt:-} && -n ${_ph:-} ]]; then
     export TASKQ_GPU_PAD_FLOOR_MIB=$_pf TASKQ_GPU_PAD_TARGET_MIB=$_pt TASKQ_GPU_PAD_HIGH_MIB=$_ph
     _pad=${TASKQ_GPU_PAD_SCRIPT:-$_padhere/gpu_pad.py}
-    if [[ -f $_pad && -z ${TASKQ_GPU_PAD_STARTED:-} ]] && ! python3 "$_padhere/gpu_pad.py" off; then
+    if [[ -f $_pad && -z ${TASKQ_GPU_PAD_STARTED:-} ]]; then
         export TASKQ_GPU_PAD_STARTED=1
         while IFS= read -r _l; do
             case $_l in TQ_WORKER_LOGS=* | TQ_GPU_PAD_DIR=*) eval "$_l" ;; esac
@@ -27,22 +27,21 @@ if [[ -n ${_pf:-} && -n ${_pt:-} && -n ${_ph:-} ]]; then
             n=0 m=1
             while :; do
                 t0=$SECONDS
-                "$6" "$1" --parent-pid "$2" --supervisor-pid "$BASHPID" >> "$3" 2>&1
+                "$5" "$1" --parent-pid "$2" --supervisor-pid "$BASHPID" >> "$3" 2>&1
                 rc=$?
                 (( rc == 0 )) && exit 0
-                "$6" "$4" off && exit 0
                 kill -0 "$2" 2> /dev/null || exit 0
                 (( rc == 2 )) && { echo "$(date "+%F %T") !! GPU pad has bad arguments (exit code 2); this job has no GPU pad ($3)"; exit 1; }
-                (( SECONDS - t0 >= $8 )) && n=0 m=1
+                (( SECONDS - t0 >= $7 )) && n=0 m=1
                 n=$((n + 1))
-                if (( n >= $7 )); then
+                if (( n >= $6 )); then
                     echo "$(date "+%F %T") !! GPU pad failed to start $n times in a row (exit code $rc); not restarting, this job has no GPU pad ($3)"; exit 1
                 fi
-                echo "$(date "+%F %T") GPU pad exited (exit code $rc); restarting in $m x $5 seconds ($3)"
-                for ((i = 0; i < m; i++)); do sleep "$5"; done
+                echo "$(date "+%F %T") GPU pad exited (exit code $rc); restarting in $m x $4 seconds ($3)"
+                for ((i = 0; i < m; i++)); do sleep "$4"; done
                 (( m < 16 )) && m=$((m * 2))
             done'
-        _args=(_ "$_pad" "$$" "$_padlog" "$_padhere/gpu_pad.py" "${TASKQ_GPU_PAD_RETRY_DELAY:-30}" "$_py"
+        _args=(_ "$_pad" "$$" "$_padlog" "${TASKQ_GPU_PAD_RETRY_DELAY:-30}" "$_py"
                "${TASKQ_GPU_PAD_MAX_FAILS:-5}" "${TASKQ_GPU_PAD_RESET_AFTER:-600}")
         if [[ -f /dev/stdout ]]; then  # the job log is a file: write the supervisor's messages into it (sharing the same open file)
             nohup nice -n 19 bash -c "$_sup" "${_args[@]}" 2>&1 &

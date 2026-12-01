@@ -83,9 +83,6 @@ export TASKQ_DATA=$T/bt
 export CUDA_VISIBLE_DEVICES=0
 export SLURM_JOB_ID=999001
 export TASKQ_ROOT=$T/root
-SWITCH=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gpu_pad; print(gpu_pad.default_switch())' "$HERE")
-mkdir -p "$(dirname "$SWITCH")"
-OFF='{"gpu_pad": {"value": "off", "until": null, "why": "integration test"}}'
 export TASKQ_GPU_PAD_BASE=$T/padsig
 mkdir -p "$T/conf"
 printf 'MACHINES = {"m": dict(label="m", hostname=r".*", ssh=None, scheduler="slurm", gpu_pad=(5000, 8000, 9000))}\n' > "$T/conf/machines.py"
@@ -127,23 +124,15 @@ U=$(used)
 check "training ended: does not release, memory stays at or above floor (now ${U}MiB)" test "$U" -ge 5000 -a "$U" -le 8300
 
 start_train; sleep 4
-echo "$OFF" > "$SWITCH"
+kill "$SUP" 2> /dev/null; SUP=
 sleep 3
 stop_train
 U=$(used)
 aborted
-check "switched off: releases and returns the cache (now ${U}MiB, at start ${BASE}MiB)" test "$U" -le $(( BASE + 300 ))
+check "supervisor gone: releases and returns the cache (now ${U}MiB, at start ${BASE}MiB)" test "$U" -le $(( BASE + 300 ))
 wait_for 15 pad_gone
-check "pad exits once switched off" pad_gone
-kill "$SUP" 2> /dev/null; SUP=
+check "pad exits once its supervisor is gone" pad_gone
 
-unset TASKQ_GPU_PAD_STARTED
-echo "$OFF" > "$SWITCH"
-export SLURM_JOB_ID=999003
-source "$HERE/gpu_pad_start.sh"
-sleep 2
-check "switched off before startup: does not start" test ! -e "$TASKQ_DATA/logs/workers/gpu_pad_999003.log"
-rm -f "$SWITCH"
 unset TASKQ_GPU_PAD_STARTED
 
 export SLURM_JOB_ID=999005 TASKQ_GPU_PAD_BASE=$T/padsig5

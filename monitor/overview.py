@@ -92,15 +92,15 @@ def about(label):
 
 
 def health_view():
-    db = H.NT.open_db(write=False)
-    probs, checked = H.NT.problems(db) if db else ({}, None)
-    return dict(checked=checked, problems=H.NT.problem_rows(probs, everything=True))
+    db = H.PR.open_db(write=False)
+    probs, checked = H.PR.problems(db) if db else ({}, None)
+    return dict(checked=checked, problems=H.PR.problem_rows(probs, everything=True))
 
 
 def stored():
     """Keys whose results were on the store at the last advance (events.stored)."""
     import events
-    db = H.NT.open_db(write=False)
+    db = H.PR.open_db(write=False)
     return events.stored(db) if db else set()
 
 

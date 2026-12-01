@@ -81,11 +81,8 @@ ok("its events are listed", "recent events:" in out and "move" in out, out)
 I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
 taskq.run(["release", "--worker", "site-res", k2])
 taskq.run(["rm", k2])
-switches.put("hold", "*/" + k2.rsplit("/", 1)[0].rsplit("/", 1)[-1] + "*", "on", why_="later")
-pat = next(r["target"] for r in switches.rows() if r["name"] == "hold")
 rc, out = why(k2)
-ok("not queued, matching a hold switch: held, and how to clear it",
-   rc == 0 and "not queued yet" in out and f"held by {pat}" in out and f"taskq hold {pat} --clear" in out, out)
+ok("not queued: says so, and what it waits for", rc == 0 and "not queued yet" in out and "upstream steps are not done yet" in out, out)
 
 # ---- 5 ----
 rc, out = why(k0, "--spec")

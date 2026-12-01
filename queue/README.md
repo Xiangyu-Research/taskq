@@ -101,13 +101,11 @@ force; `proto.SWITCHES` lists the kinds:
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
 | `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly |
-| `hold` (`taskq hold`) | step pattern | matching step instances (wildcards over instance names, e.g. `infer/*`) are not queued (`advance` skips them) |
-| `gpu_pad` (`taskq pad off`) | executor | `off`: that machine's Slurm jobs start no GPU pad, and a running pad releases its memory and exits |
 
-Executors get their part in each pass (`relay.push_switches`; `taskq drain` and `taskq pad off` wake the hub, so the pass they start brings it): `R/state/overrides.json`
-(`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, and under `gpu_pad` the GPU pad switch, each
-with its value, end time and reason); a write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time
-travels with the entry, so a drain or a GPU pad switch ends on time even while the hub cannot reach the machine.
+Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
+(`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time and reason); a
+write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time travels with the entry, so a drain ends
+on time even while the hub cannot reach the machine.
 
 ### Experiment table
 
@@ -162,8 +160,10 @@ own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per ki
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
 job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming
-`taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. Notices
-(`taskq notice set`) are listed, not pushed, unless set with `--push` (the problem's data `push` overrides its kind's rule). A slow pass (`health:slow`, longer than `PASS_SLOW`) names its three slowest parts (the
+`taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. A problem
+can also be posted by hand (`taskq problems post <name> [--push] [--at T] [text...]`, `monitor/problems.py`): `posted:<name>`, kept
+by every pass until `taskq problems clear <name>`, listed from `--at` on, and not pushed unless posted with `--push` (the problem's data
+`push` overrides its kind's rule). A slow pass (`health:slow`, longer than `PASS_SLOW`) names its three slowest parts (the
 `pass_steps` meta row holds each part's seconds).
 
 ## How it runs
@@ -289,7 +289,7 @@ used up: a worker whose job failed is started again by a pass after each wait in
 also removes that key's failed hub jobs, so the next pass queues its staging, fetch or archive again.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
-database (`note`, `notify`, `notice set` / `clear`) refuse to run inside a task's command when what they would write is the
+database (`note`, `notify`, `problems post` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
 `taskq add` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
 on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (the relay) run outside task
@@ -309,9 +309,9 @@ pass before sending (rm intents again after it) and each change of state logged 
 them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires, undoes its stop and
 is reported once (`intent:<id>`).
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
-  resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...] [--hold]`
-  does this for the experiment's tasks in the hub queue; `--hold` adds a `hold` switch per task label so `advance` queues none of their
-  later steps; `-n` only shows what would be done.
+  resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
+  does this for the experiment's tasks in the hub queue (the next advance queues again what the experiment table still wants); `-n`
+  only shows what would be done.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
   must be one the step's `place`, the spec's `place` and its worker kind allow; that executor's skip record for it is cleared.
@@ -530,7 +530,7 @@ its outputs with the unknown names as wildcards); the others go on. `taskq check
    holds files is reported. While entries are left out of the experiment tables (or a step's inputs cannot be filled) no temp files are
    deleted: a step reading them may be among those entries.
 
-`HOLD` matches are not queued; with `AUTO["advance"]` off it only writes "what it would queue".
+With `AUTO["advance"]` off it only writes "what it would queue".
 
 Before that, `advance.sync` follows nice changes in the experiment table: when an experiment's `nice` differs from the value seen at the
 previous pass (meta `exp_nice`), its tasks in the hub queue still at the old nice get the new one (an event each; relay's `rnice` takes
@@ -550,7 +550,7 @@ The workspace dir is sent to the executor, the step's commands run in that copy,
 marker is written last once it is back. Each pass, `queue/ws.py` (after advance) queues the next step of a workspace whose step is done
 in the hub queue and whose copy is on no executor any more (no relay record), at the same nice; it reads the pipeline file again then,
 so later steps can be changed while earlier ones run. A pipeline file that no longer reads is a `ws:pipeline` problem and nothing is
-queued; a next step whose key matches a `taskq hold` pattern waits; `taskq plan` lists what it would queue.
+queued; `taskq plan` lists what it would queue.
 
 What a workspace may hold: no links (copy the file into the workspace instead), only readable regular files and dirs, and no whitespace,
 control characters, `*`, `?` or `[` in its names; its own path has none of these or braces, and it is not the store's data dir or a dir
@@ -727,8 +727,6 @@ grows it to floor before training (the `gpu_pad` consumer, or `taskq pad room`),
 The pad and the worker talk through files in this account's private dir on the node (`proto.gpu_pad_base`: `/tmp/taskq_gpu_pad_<uid>/<job>.mib`,
 `.ready`, `.start`; the pad does not run when that dir is a link or another account's), read and written only as regular files of this
 account, never through a link.
-Switched off while the executor root's `R/state/overrides.json` has a `gpu_pad` entry in force (`taskq pad off <machine>`, see "Day-to-day switches"):
-`gpu_pad_start.sh` starts no pad (`gpu_pad.py off`) and does not restart one that exits, and a running pad releases its memory and exits.
 The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` passes them as `TASKQ_GPU_PAD_FLOOR_MIB` / `TARGET_MIB` /
 `HIGH_MIB`); gpu_pad.py's other settings (chunk size, intervals) are its command-line options, with the defaults in its `Config`.
 
@@ -783,10 +781,11 @@ of older bundles do not read the stamp. A new root made by relay and a new hub (
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
 records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,
-what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, current, or older or newer than this code, which
-stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
+what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, current, older (`migrate.DB_STEPS` lists what upgrading it
+changes; older than `migrate.MIN_SCHEMA` stops `--apply`) or newer than this code, which stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
 nothing changes), holds the pass lock (`proto.PASS`), copies the hub database and stamp to `<state dir>/snapshots/<time>-format<N>/`
-(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database if there is none, migrates each root that is behind from the new
+(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database if there is none or brings an older schema up (`DB_STEPS`, in one
+transaction; until then passes refuse and hub commands fail with "taskq self migrate lists how to upgrade it"), migrates each root that is behind from the new
 bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
 it does nothing; a root that was unreachable is migrated on a later run.
 

@@ -27,7 +27,7 @@ ROOT = dict(
     deploy_lock="state/deploy.lock",  # lock for pushing bundles (relay.py deploy)
     tmp="tmp",                   # temp files for half-transferred files
     envs="envs",                 # envs built from specs on the executor (sites/envs.py)
-    overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}, "gpu_pad": {value, until, why}}; consumers/drain.py and gpu_pad.py read it
+    overrides="state/overrides.json",  # the executor's switches from the hub (queue/switches.py site_doc): {"drain": {worker id or "*": {value, until, why}}}; consumers/drain.py reads it
     machine="machine",           # this root's machine name, one line (relay.py deploy and self migrate write it); cfg.bundle_root takes it as the mark of a root
     format="state/format",       # this root's on-disk format stamp (FORMAT_FILE under state/, what cfg.state(FORMAT_FILE) gives there)
 )
@@ -478,7 +478,7 @@ ALERTS = dict(
 # line, pushed again only when their number doubles or their level rises (a cause unseen for PROBLEM_KEEP starts over);
 # a template whose fields are missing falls back to the id
 ALERT_RULES = dict(
-    notice=dict(push=False),
+    posted=dict(push=False),
     tqroom=dict(cause="tqroom:{places}"),
     tqblocked=dict(cause="tqblocked:{places}"),
     relaytask=dict(cause="relaytask:{error}"),
@@ -491,7 +491,7 @@ ALERT_RULES = dict(
 
 
 def alert_id(kind, *args):
-    """A problem's id: its type (a key of ALERTS, such as notice or site), then its parts, joined by ':'."""
+    """A problem's id: its type (a key of ALERTS, such as posted or site), then its parts, joined by ':'."""
     return ":".join([kind] + [str(a) for a in args if a not in (None, "")])
 
 
@@ -521,7 +521,7 @@ def alert_cause(pid, data=None):
 
 
 def alert_push(pid, data=None):
-    """Whether this problem is pushed at all: its data's push when set (a notice set with --push), else its type's ALERT_RULES push."""
+    """Whether this problem is pushed at all: its data's push when set (taskq problems post --push), else its type's ALERT_RULES push."""
     if (data or {}).get("push") is not None:
         return bool(data["push"])
     return ALERT_RULES.get(alert_type(pid), {}).get("push", True)
@@ -565,7 +565,7 @@ ENV = dict(
     TASKQ_ORIGIN=("run", "where install.sh clones from (default the GitHub repo)"),
     TASKQ_GPU_PAD_STARTED=("run", "GPU pad already started (set by gpu_pad_start.sh to avoid starting twice)"),
     TASKQ_LIB=("run", "the scheduler core's queue/ dir (run_task.sh sets it for the task's command and puts the core's bin/ first on PATH)"),
-    TASKQ_TASK=("run", "key of the task whose command this process runs (run_task.sh sets it for the command); hub queue edits (HUB_EDITS) and hub database writes (note, notify, notice) refuse to write under the executor root TASKQ_ROOT points at when it is set"),
+    TASKQ_TASK=("run", "key of the task whose command this process runs (run_task.sh sets it for the command); hub queue edits (HUB_EDITS) and hub database writes (note, notify, problems post) refuse to write under the executor root TASKQ_ROOT points at when it is set"),
     TASKQ_PROGRESS=("run", "where the task's command may write its progress, {\"done\": n, \"total\": m} (run_task.sh sets it to <out>/PROGRESS_FILE)"),
     TASKQ_ENVS=("run", "envs a worker may claim (comma separated); when unset machines.py's envs"),
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
@@ -634,10 +634,10 @@ SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT"
                   inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS")
 
 
-# project notices (taskq notice, monitor/notice.py): in the hub database; each reports one problem notice:<name>
-NOTICE_NAME = r"[A-Za-z0-9_-]+"
-NOTICE_FIELDS = ("name", "text", "since", "at", "push")  # since: when it was last posted (%Y-%m-%d %H:%M:%S); push: notice set --push
-ALERTS["notice"] = ("name",)
+# problems posted by hand (taskq problems post, monitor/problems.py): problem posted:<name>, kept until taskq problems clear;
+# --at: listed only from then on (its after)
+POSTED_NAME = r"[A-Za-z0-9_-]+"
+ALERTS["posted"] = ("name",)
 AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
     "advance": "add downstream steps of finished training to the hub queue from the experiment table",
     "revive": "a pass restarts agents that stopped calling",
@@ -650,8 +650,6 @@ SWITCHES = dict(
            " elsewhere) and start none; soft: running tasks finish, nothing new is claimed; a drained machine is sent no new tasks and"
            " a drained Slurm executor submits no jobs"),
     pause=("machine", ("on",), "no connections or sends to that machine"),
-    hold=("step pattern", ("on",), "do not queue matching downstream steps"),
-    gpu_pad=("executor", ("off",), "no GPU pad on that machine's jobs (sent there with its other switches; ends on time even when the hub cannot reach it)"),
 )
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
@@ -768,7 +766,7 @@ INTENT_KEEP = 24 * 3600  # rm and move give up after this long (a stop they made
 RETRY_WORKER = "worker:"  # key prefix of a resident worker's retry events (then its id)
 PROGRESS_TOP = ("version", "rows")  # taskq progress --json
 PROGRESS_FIELDS = ("time", "t", "key", "state", "progress", "site", "data")  # a row whenever state, progress or machine changes
-PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM, each notice's in NOTICE_FIELDS (due ones; --all: every one)
+PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each problem's fields in OVERVIEW_PROBLEM
 
 
 # ---------------- hub API and web console ----------------
@@ -776,7 +774,7 @@ PROBLEMS_TOP = ("version", "checked", "problems", "notices")  # taskq problems -
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 4               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 5               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
@@ -810,7 +808,7 @@ API_DOC = ("name", "needs", "takes", "text")
 # now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it
-API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "notices", "machines", "steps", "soon",
+API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
                "window", "done", "failed")
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
 # (overdue:<key>) or an executor without news (stale:<machine>)
@@ -850,12 +848,12 @@ HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
                            "events", "intents", "wait")},
-    **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause", "hold", "pad off",
-                             "notice clear", "add", "submit", "note", "notify", "notice set", "plan", "hub poke", "queue", "site bundle",
+    **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
+                             "add", "submit", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal archive", "internal pass")},
 }
-HUB_RAISES = {"intents": ("--drop",)}  # options that make a read command change something
+HUB_RAISES = {"intents": ("--drop",), "problems": ("post", "clear")}  # options or subcommands that make a read command change something
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
 GIT_WAIT = 600  # seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT)
 

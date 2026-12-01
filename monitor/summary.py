@@ -5,8 +5,8 @@
     taskq status --all         every task, grouped by state, each group by machine
     taskq status <word>...     the tasks whose key contains every word
 
-Reads only what is on the hub: the hub queue, executor state recorded by relay.py each pass (hubstate.sites), problems,
-notices and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
+Reads only what is on the hub: the hub queue, executor state recorded by relay.py each pass (hubstate.sites), problems
+and progress snapshots in the hub database. Nothing connects to other machines, so the numbers are as of the last
 pass (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
 builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
 """
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
-import notice as NT  # noqa: E402
+import problems as PR  # noqa: E402
 import hubstate as HS  # noqa: E402
 
 M = cfg.mtab()
@@ -33,19 +33,19 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 # ---------------- reading ----------------
 def read_local(now, full=()):
-    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, notices, changes, failed, stored);
-    notices: {name: dict(text, since, at)} of the due ones; queue: taskq.local_status(full), every field only for the keys in full."""
+    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored);
+    queue: taskq.local_status(full), every field only for the keys in full."""
     import taskq
     try:
         queue = taskq.local_status(full)
     except taskq.DiskError:
         queue = None
     relay = HS.sites()
-    db = NT.open_db(write=False)
-    probs, checked = NT.problems(db) if db else ({}, None)
+    db = PR.open_db(write=False)
+    probs, checked = PR.problems(db) if db else ({}, None)
     import events
     since = now.timestamp() - P.SUMMARY_WINDOW
-    return dict(queue=queue, relay=relay, problems=NT.problem_rows(probs), checked=checked, notices=NT.notices(db) if db else {},
+    return dict(queue=queue, relay=relay, problems=PR.problem_rows(probs), checked=checked,
                 changes=events.transitions(db, since, (P.S_DONE,)) if db else [], failed=events.failed_since(db, since) if db else [],
                 stored=events.stored(db) if db else set())
 
@@ -58,8 +58,8 @@ def held_why(h, now):
 
 
 def build(d, now):
-    """read_local() -> dict(now, checked, queue_ok, attention, notices, machines, tasks, steps, soon, done, failed). attention:
-    [dict(id, text, since, more)]; notices: names; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
+    """read_local() -> dict(now, checked, queue_ok, attention, machines, tasks, steps, soon, done, failed). attention:
+    [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     qt = {t["key"]: t for t in (q or {}).get("tasks") or []}
@@ -68,8 +68,6 @@ def build(d, now):
     machines = []
     attention, by_cause = [], {}
     for p in d["problems"]:
-        if P.alert_type(p["id"]) == "notice":  # due notices are listed under Notes
-            continue
         c = p.get("cause") or p["id"]
         if c in by_cause:
             by_cause[c]["more"].append(p["id"])
@@ -111,7 +109,7 @@ def build(d, now):
                   key=lambda t: t["eta"])
     ch = d["changes"]
     failed = {c["key"] for c in d.get("failed") or []}
-    return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, notices=sorted(d["notices"]), machines=machines,
+    return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, machines=machines,
                 tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed))
 
 

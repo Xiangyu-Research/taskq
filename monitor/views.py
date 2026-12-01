@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What taskq status (with --all or <words>) and taskq problems print, made from the hub API's documents
-(proto.API_SUMMARY, API_TASKS) and nothing else (monitor/summary.py, monitor/notice.py). Times are shown in this machine's time zone; machine labels and
+(proto.API_SUMMARY, API_TASKS) and nothing else (monitor/summary.py, monitor/problems.py). Times are shown in this machine's time zone; machine labels and
 the words for where a task is come from the document.
 """
 import os
@@ -112,8 +112,6 @@ def summary(doc):
         extra += [f"{c('not_queued')} not queued yet"] if c("not_queued") else []
         out.append(f"  {s['step']:<10} {c('done', 0):>4} / {s['total']:<5}" + ("  " + ", ".join(extra) if extra else ""))
     out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed"]
-    if doc["notices"]:
-        out.append(f"Notes ({len(doc['notices'])}): {', '.join(x['name'] for x in doc['notices'])}   (taskq problems)")
     out.append("More: taskq status --all | taskq status <part of a key> | taskq site status <machine>")
     return "\n".join(out)
 
@@ -147,8 +145,5 @@ def doc_list():
 
 
 def problems(doc):
-    """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids, and the notes."""
-    out = [f"as of the pass at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])
-    if doc["notices"]:
-        out += ["", f"Notes ({len(doc['notices'])})"] + [f"  {n['name']}: {n['text']}" for n in doc["notices"]]
-    return out
+    """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids."""
+    return [f"as of the pass at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])

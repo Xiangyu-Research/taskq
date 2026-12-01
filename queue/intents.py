@@ -3,7 +3,7 @@
 event (source intent, kind proto.EV_INTENT).
 
     taskq rm <key>... [-n]                  unclaimed: removed now; in use: stopped now, removed once released
-    taskq rm --exp E [--only PARAM=VALUE...] [--hold] [-n]
+    taskq rm --exp E [--only PARAM=VALUE...] [-n]
     taskq move <key> --to <executor> [--restart]
     taskq intents [--all] [--json] [--drop ID]
 """
@@ -145,8 +145,8 @@ def cmd_rm(a):
             print("taskq rm: give keys or --exp, not both", file=sys.stderr)
             return 2
         return rm_exp(a)
-    if a.only or a.hold:
-        print("taskq rm: --only and --hold go with --exp", file=sys.stderr)
+    if a.only:
+        print("taskq rm: --only goes with --exp", file=sys.stderr)
         return 2
     if not a.keys:
         print("taskq rm: give keys or --exp", file=sys.stderr)
@@ -211,17 +211,10 @@ def rm_exp(a):
             return all(str((t.get("params") or {}).get(k)) in vs for k, vs in want.items())
         return any(fnmatch.fnmatch(t["key"], p) for p in pats)
     keys = [k for k, t in hub.items() if mine(t)]
-    if not keys and not (a.hold and pats):
+    if not keys:
         print(f"nothing of {a.exp} in the hub queue" + ("" if e else " (and no such experiment in the tables)"), file=sys.stderr)
         return taskq.GONE
-    rc = remove(keys, a.dry_run) if keys else 0
-    if a.hold:
-        import switches
-        for p in pats:
-            print(f"{'would ' if a.dry_run else ''}hold downstream steps {p}")
-            if not a.dry_run:
-                switches.put("hold", p, "on", why_=f"taskq rm --exp {a.exp}")
-    return rc
+    return remove(keys, a.dry_run)
 
 
 def cmd_move(a):
@@ -384,7 +377,6 @@ def main(argv):
     p.add_argument("keys", nargs="*")
     p.add_argument("--exp", help="every task of this experiment in the hub queue")
     p.add_argument("--only", action="append", default=[], metavar="PARAM=VALUE[,VALUE...]", help="with --exp: only these tasks")
-    p.add_argument("--hold", action="store_true", help="with --exp: also hold their downstream steps (taskq hold)")
     p.add_argument("-n", "--dry-run", action="store_true", help="only show what would be done")
     p = sub.add_parser("move", help="send a task to one executor (stops it where it is first)")
     p.add_argument("key")
