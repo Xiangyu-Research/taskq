@@ -65,6 +65,7 @@ import relay_store as ST  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import relay_bundle  # noqa: E402
 import site_ops as SO  # noqa: E402
+import common as C  # noqa: E402
 import hubstate as HS  # noqa: E402
 import db as HDB  # noqa: E402
 
@@ -1544,6 +1545,71 @@ def test_e2e_path(pre):
     return sp
 
 
+def test_ws():
+    """Workspace steps end to end (queue/ws.py): stage the workspace dir (inside the store data dir, and outside it under abs/), run the
+    step's command in the copy, fetch it back and merge, judge done on the store, drop the copy; the second step sees the first's
+    results and a file the first deleted stays deleted."""
+    import ws as WS
+    steps = [dict(cmd=["cat in.txt > out1.txt", "echo one >> out1.txt", "rm rm_me.txt", "mkdir -p sub && echo s > sub/s.txt"],
+                  env=["pt"], device="cpu"),
+             dict(cmd=["test ! -e rm_me.txt", "cat out1.txt sub/s.txt > out2.txt"], env=["pt"], device="cpu")]
+    D = os.path.join(RROOT, "data")
+    wss = [os.path.join(TN.ROOT, "proj", "wsA"), os.path.join(T, "elsewhere", "wsB")]
+    specs = {}
+    for ws in wss:
+        for rel, text in (("in.txt", "input\n"), ("rm_me.txt", "x"), ("code/run.sh", "true"), (proto.WS_FILE, "")):
+            TN.wb(os.path.join(ws, rel), text.encode())
+        TN.wb(os.path.join(ws, proto.WS_DONE, "0"), b"")
+        for n in (1, 2):
+            sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(ws), n, steps, TN.ROOT))
+            specs[sp["key"]] = sp
+    RT.lookup = lambda k: specs[k]
+    assert [specs[k]["out"].startswith(proto.ABS + "/") for k in specs] == [False, False, True, True], list(specs)
+
+    def run(sp):
+        copy = os.path.join(D, sp["out"])
+        r = subprocess.run(["bash", "-c", sp["cmd"]], cwd=copy, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        TN.wb(os.path.join(D, "logs", "tasks", S.safe(sp["key"]) + "__77_part1.log"), b"log")
+
+    for n in (1, 2):
+        for ws in wss:
+            sp = specs[WS.key_of(os.path.realpath(ws), n)]
+            key = sp["key"]
+            relay.taskq.ST().claim_new(key, dict(worker=NAME))
+            assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
+            sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
+            copy = os.path.join(D, sp["out"])
+            assert sent["step"] == n and sent["to"] == NAME and sorted(f[0] for f in sent["files"]) == sorted(
+                os.path.relpath(os.path.join(dp, f), copy) for dp, _, fs in os.walk(copy) for f in fs), sent
+            assert not os.path.exists(os.path.join(copy, proto.WS_DIR)), "taskq's own dir is not sent"
+            run(sp)
+            TN.wb(os.path.join(ws, "local.txt"), b"mine")
+            RT.fetch(NAME, key, say=lambda m: None)
+            assert os.path.exists(os.path.join(ws, proto.WS_DONE, str(n))) and not os.path.exists(os.path.join(ws, proto.WS_SENT))
+            assert not os.path.exists(os.path.join(ws, "rm_me.txt")) and open(os.path.join(ws, "local.txt")).read() == "mine"
+            assert open(os.path.join(ws, "out1.txt")).read() == "input\none\n"
+            if n == 2:
+                assert open(os.path.join(ws, "out2.txt")).read() == "input\none\ns\n"
+            assert os.path.exists(os.path.join(ws, proto.WS_LOGS, S.safe(key) + "__77_part1.log"))
+            assert os.path.exists(os.path.join(TN.ROOT, "logs", "tasks", S.safe(key) + "__77_part1.log"))
+            item = dict(spec=S.sendable(sp), since=None, tags=[])
+            assert RM.store_op("facts", dict(items=[item]))[key]["done"] and S.facts([dict(item, spec=S.at_store(sp))], TN.ROOT)[key]["done"]
+            assert RM.store_op("done", dict(items={key: dict(out=sp["out"], done=sp["done"], ws=sp["ws"])})) == {key: []}
+            col = RM.store_op("collect", dict(specs=[{k: sp.get(k) for k in proto.COLLECT_FIELDS}]))
+            assert col["tasks"][key]["final"], col
+            before = walk(D)
+            assert RT.drop_remote(NAME, key, key) is None
+            gone = {p for p, _ in before} - {p for p, _ in walk(D)}
+            assert not os.path.exists(copy) and all(C.under(p, sp["out"]) or S.safe(key) in p for p in gone), gone
+            assert not os.path.exists(os.path.join(D, proto.ABS)) or not os.listdir(os.path.join(D, proto.ABS)), "empty parents go"
+            relay.taskq.ST().claim_drop(key)
+    ok("workspace steps (inside the store data dir and outside it): staged as a copy without taskq's own dir, the sent list recorded; "
+       "the command runs in the copy; fetched back and merged (a file the task deleted is deleted, a local file stays), done marker "
+       "last, part logs in both log dirs; done on the store by facts, done and collect; drop removes the copy over there, its "
+       "logs and the dirs it leaves empty, nothing else; the second step sees the first step's results and the deleted file stays deleted")
+
+
 def test_outputs_used():
     """Status out_used: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
     missing and bad paths are ignored."""
@@ -2014,6 +2080,7 @@ if __name__ == "__main__":
     test_run_lines()
     test_err_tail()
     psp = test_e2e_path(test_e2e())
+    test_ws()
     test_outputs_used()
     test_env_remote()
     test_env_problem()
