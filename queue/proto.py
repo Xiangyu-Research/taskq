@@ -324,7 +324,8 @@ EXIT = dict(
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
     refused=3, gone=4,                                   # remove
     no_queue=2,                                          # not on the hub and no local queue
-    spec_refused=2,                                      # add: a spec it cannot read (add --update-only: lines REPLACE_REFUSED)
+    spec_refused=2,                                      # add: a spec it cannot read (add --update-only: lines REPLACE_REFUSED); submit: a workspace it cannot queue
+    ws_done=6,                                           # submit: every step of the workspace is done (refused: one of its steps is in the hub queue)
     # run_task.sh
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
     # spec.py done
@@ -467,6 +468,7 @@ ALERTS = dict(
     # service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
+    ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; add: adding failed; error: the step raised)
 )
 
 
@@ -832,7 +834,8 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it
-API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note")
+API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
+            "title")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
@@ -857,7 +860,7 @@ HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
                            "events", "intents", "wait")},
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause", "hold", "pad off",
-                             "notice clear", "add", "note", "notify", "notice set", "plan", "hub poke", "queue", "site bundle",
+                             "notice clear", "add", "submit", "note", "notify", "notice set", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal archive", "internal pass")},
 }

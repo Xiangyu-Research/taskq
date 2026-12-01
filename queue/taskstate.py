@@ -1,14 +1,15 @@
 """Where each task is, in plain words (proto.TASK_WORDS): the one rule taskq status, taskq status --all --json and the progress
 snapshot each pass use.
 
-    compute(queue, sites, stored, now) -> {key: dict(key, exp, step, word, where, since, frac, eta, last, epochs, total)}
+    compute(queue, sites, stored, now) -> {key: dict(key, exp, step, title, word, where, since, frac, eta, last, epochs, total)}
 
 queue: hub queue tasks (taskq.local_status()["tasks"]); sites: what relay last read on each executor (hubstate.sites); stored:
 keys whose results are on the store (events.stored). A task claimed for an executor gets its word from what that executor
 reported: not there yet -> being sent, claimed there -> running (overdue when past its
 estimated finish by proto.SUMMARY_OVERDUE), done there -> coming back, otherwise waiting there. Any other task's word follows its
 hub queue state; not in the queue -> done when its results are on the store, otherwise not queued yet. Progress (frac, eta,
-last, epochs, total) is spec.progress_of on the executor's record.
+last, epochs, total) is spec.progress_of on the executor's record. A workspace step's step is its workspace's label and its title
+"<label>, step i/n" (ws.title); other tasks have no title.
 """
 import os
 import sys
@@ -18,6 +19,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
 import spec as S  # noqa: E402
+import ws as WS  # noqa: E402
 
 W = P.TASK_WORDS
 OVERDUE, RUNNING, SENDING, WAITING, BACK = W["overdue"], W["running"], W["sending"], W["waiting"], W["back"]
@@ -37,7 +39,9 @@ def compute(queue, sites, stored, now):
         k, sp = t["key"], t["spec"]
         x = qt.get(k)
         word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
-        tasks[k] = dict(key=k, exp=(t["e"] or {}).get("id") or (x or {}).get("exp"), step=sp.get("step") or sp.get("recipe") or "?", word=word,
+        w = WS.of_task(sp)
+        tasks[k] = dict(key=k, exp=(t["e"] or {}).get("id") or (x or {}).get("exp"),
+                        step=w["label"] if w else sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), word=word,
                         where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
                         last=None, epochs=None, total=None)
     for k, x in qt.items():

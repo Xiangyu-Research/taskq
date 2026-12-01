@@ -5,6 +5,7 @@ copy, and the whole copy comes back to the workspace dir, merged against what wa
 is written last. The next step is queued once the step before is back.
 """
 import base64
+import math
 import os
 import re
 
@@ -80,3 +81,281 @@ def params_for(path, step, steps, data, label=None):
     if s.get("name"):
         p["name"] = s["name"]
     return p
+
+
+class WsError(ValueError):
+    """A workspace that cannot be queued: the one-line reason."""
+
+
+HEADROOM = 1.2  # out_gb from the workspace's size when a step gives none: this many times its GB, rounded up
+_BAD_REL = re.compile(r"[\s\x00-\x1f\x7f*?\[]")
+_BAD_PATH = re.compile(r"[\s\x00-\x1f\x7f*?\[{}]")
+
+
+def store_data():
+    """The store's data dir as the hub sees it (real path)."""
+    import cfg
+    M = cfg.mtab()
+    return os.path.realpath(M.expand(M.data()))
+
+
+def scan(path):
+    """Every file and dir under the workspace dir (its own proto.WS_DIR left out) -> total bytes of its files; a link, a special file,
+    an unreadable file or dir, or a path with whitespace, control or wildcard characters -> WsError."""
+    total = 0
+
+    def fail(e):
+        raise WsError(f"cannot read {e.filename}: {e.strerror}")
+    for d, ds, fs in os.walk(path, onerror=fail):
+        rd = os.path.relpath(d, path)
+        if rd == ".":
+            ds[:] = [x for x in ds if x != P.WS_DIR]
+        for name in ds + fs:
+            p, rel = os.path.join(d, name), os.path.normpath(os.path.join(rd, name))
+            if _BAD_REL.search(rel):
+                raise WsError(f"{rel!r}: no whitespace, control characters, *, ? or [ in the names inside a workspace")
+            if os.path.islink(p):
+                raise WsError(f"{rel} is a link: links come in a later version; copy the file into the workspace")
+            if name in ds:
+                if not os.access(p, os.R_OK | os.X_OK):
+                    raise WsError(f"cannot read the dir {rel}")
+                continue
+            st = os.lstat(p)
+            if not os.path.isfile(p):
+                raise WsError(f"{rel} is not a regular file")
+            if not os.access(p, os.R_OK):
+                raise WsError(f"cannot read {rel}")
+            total += st.st_size
+    return total
+
+
+def load(path, data=None):
+    """Workspace dir (real absolute path) -> dict(label, steps, bytes): the pipeline file's fields with the defaults of schema.WS_FIELDS
+    and WS_STEP_FIELDS filled (cmd, env and place as lists), bytes the size of its files. data: the store's data dir (None: read it
+    from the machine table). Anything that keeps it from being queued -> WsError."""
+    import tomllib
+    import check
+    import schema
+    import spec as S
+    if not os.path.isdir(path):
+        raise WsError(f"{path} is not an existing dir")
+    if _BAD_PATH.search(path):
+        raise WsError(f"{path!r}: no whitespace, control characters, *, ?, [ or braces in a workspace's path")
+    why = S.bad_key(key_of(path, 1))
+    if why:
+        raise WsError(f"{path} cannot be a task name: {why}")
+    rel = exec_rel(path, store_data() if data is None else data)
+    if rel == "." or len(rel.split("/")) < 2:
+        raise WsError(f"{path} is the store's data dir or directly in it: put the workspace at least one dir further down")
+    f = os.path.join(path, P.WS_FILE)
+    if not os.path.isfile(f):
+        raise WsError(f"no {P.WS_FILE} in {path}")
+    try:
+        with open(f, "rb") as fh:
+            doc = tomllib.load(fh)
+    except OSError as e:
+        raise WsError(f"cannot read {f}: {e.strerror}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise WsError(f"{f}: {e}") from None
+    r = check.Report()
+    check.fields(r, "ws", P.WS_FILE, doc, schema.WS_FIELDS)
+    steps = doc.get("step") if isinstance(doc.get("step"), list) else []
+    if "step" in doc and not steps:
+        r.bad("ws", f"{P.WS_FILE}: no [[step]]")
+    for i, st in enumerate(steps, 1):
+        if not isinstance(st, dict):
+            continue
+        check.fields(r, "ws", f"{P.WS_FILE} step {i}", st, schema.WS_STEP_FIELDS)
+        for k in ("cmd", "env"):
+            if k in st and check.TYPES["strs"][0](st[k]) and not [x for x in as_list(st[k]) if x.strip()]:
+                r.bad("ws", f"{P.WS_FILE} step {i}: {k} is empty")
+    if r.problems:
+        raise WsError("; ".join(m for _, m in r.problems))
+    out = []
+    for st in steps:
+        st = schema.defaults(schema.WS_STEP_FIELDS, st)
+        st.update(cmd=as_list(st["cmd"]), env=as_list(st["env"]), place=None if st["place"] is None else as_list(st["place"]))
+        out.append(st)
+    return dict(label=doc.get("label"), steps=out, bytes=scan(path))
+
+
+def step_params(path, step, w, data):
+    """Hub queue params of step `step` of the loaded workspace w (load): params_for, with out_gb from the workspace's size when the step
+    gives none; checked by resolving the spec -> params, or WsError."""
+    import spec as S
+    p = params_for(path, step, w["steps"], data, w["label"])
+    if p.get("out_gb") is None:
+        p["out_gb"] = max(1, math.ceil(w["bytes"] * HEADROOM / 1e9))
+    try:
+        S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, p)[1:]))
+    except S.SpecError as e:
+        raise WsError(f"step {step}: {e}") from None
+    return p
+
+
+def done_steps(path, n):
+    """Steps (from 1) whose done marker is in the workspace dir."""
+    return [i for i in range(1, n + 1) if os.path.isfile(os.path.join(path, done_rel(i)))]
+
+
+def of_task(t):
+    """A hub queue task -> dict(ws, step, n, label, name) when it is a workspace step, else None."""
+    p = (t or {}).get("params") or {}
+    if (t or {}).get("recipe") != P.WS_RECIPE or not p.get("ws"):
+        return None
+    try:
+        i, n = int(p["step"]), int(p["n"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return dict(ws=p["ws"], step=i, n=n, label=p.get("label") or os.path.basename(p["ws"]), name=p.get("name"))
+
+
+def title(t):
+    """A workspace step task -> "<label>, step i/n[ (name)]" for people; None for any other task."""
+    x = of_task(t)
+    return f"{x['label']}, step {x['step']}/{x['n']}" + (f" ({x['name']})" if x["name"] else "") if x else None
+
+
+def describe(nice, p):
+    """What adding these params does, on one line."""
+    bits = [f"step {p['step']}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"], f"env {','.join(p['env'])}"]
+    if p.get("place"):
+        bits.append(f"place {','.join(p['place'])}")
+    if p.get("res"):
+        bits.append("res " + ",".join(f"{k}={v}" for k, v in p["res"].items()))
+    bits.append(f"out_gb {p['out_gb']}")
+    return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
+
+
+def add(nice, p):
+    """Add to the hub queue (taskq.py add, in this process) -> (exit code, output)."""
+    import spec as S
+    import taskq
+    rc, out, err = taskq.run(["add", "--nice", str(nice), "--recipe", *S.kv_args(P.WS_RECIPE, p)])
+    return rc, (out + err).strip()
+
+
+def submit(argv):
+    """taskq submit <dir> [--nice N] [-n]: queue the first step of a workspace whose done marker is missing."""
+    import argparse
+    import sys
+    import taskq
+    ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
+                                 f"({P.WS_DONE}/<step>); each later step is queued once the one before is back")
+    ap.add_argument("dir", help=f"the workspace dir ({P.WS_FILE} at its top)")
+    ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
+    a = ap.parse_args(argv)
+    if taskq.off_hub("submit"):
+        return P.EXIT["no_queue"]
+    path = os.path.realpath(a.dir)
+
+    def refuse(msg, rc):
+        print(f"taskq submit: {msg}", file=sys.stderr)
+        return rc
+    try:
+        data = store_data()
+        w = load(path, data)
+        n = len(w["steps"])
+        for i in range(1, n + 1):
+            step_params(path, i, w, data)
+    except WsError as e:
+        return refuse(e, P.EXIT["spec_refused"])
+    done = done_steps(path, n)
+    i = next((i for i in range(1, n + 1) if i not in done), None)
+    if i is None:
+        return refuse(f"every step of {path} is done ({P.WS_DONE}/1 to {n}); delete a done marker to run that step again",
+                      P.EXIT["ws_done"])
+    mine = {t["key"]: t for t in taskq.local_status(()).get("tasks") or [] if (parse_key(t["key"]) or ("",))[0] == path}
+    busy = sorted(k for k, t in mine.items() if t.get("state") != P.S_DONE)
+    if busy:
+        return refuse(f"already in the hub queue and not done: {', '.join(busy)}", P.EXIT["refused"])
+    p = step_params(path, i, w, data)
+    if p["key"] in mine:
+        return refuse(f"{p['key']} is in the hub queue as done though {done_rel(i)} is missing: taskq rm {p['key']} first", P.EXIT["refused"])
+    if a.dry_run:
+        print(f"would add {describe(a.nice, p)}")
+        return 0
+    rc, out = add(a.nice, p)
+    print(out, file=sys.stdout if rc == 0 else sys.stderr)
+    return rc
+
+
+def due(s, relay=None):
+    """Workspace steps due in the hub queue (s: health.py's gather) -> [(task, next key)]: tasks of recipe proto.WS_RECIPE that are done,
+    have a later step, whose copy is on no executor any more (no relay record of their key) and whose next step is not in the queue.
+    relay: keys with a relay record (None: read them)."""
+    import cfg
+    M = cfg.mtab()
+    tasks = ((s.get("taskq") or {}).get(M.hub()) or {}).get("tasks") or []
+    if relay is None:
+        import relay_store as ST
+        st = ST.load_state()
+        relay = {k for n in M.MACHINES for k in ST.keys_of(st, n)}
+    have = {t["key"] for t in tasks}
+    out = []
+    for t in tasks:
+        x = of_task(t)
+        if x is None or t.get("state") != P.S_DONE or x["step"] >= x["n"] or t["key"] in relay:
+            continue
+        nk = key_of(x["ws"], x["step"] + 1)
+        if nk not in have:
+            out.append((t, nk))
+    return out
+
+
+def advance(s, dry=False, say=None, tq=None, relay=None):
+    """Called by health.py each pass: queue the next step of each workspace whose step is back (due), re-reading its pipeline file
+    then, at the same nice; skips next steps matching taskq hold. dry: only report. -> (keys queued ("would queue <key>" when dry),
+    stuck {problem id: explanation}); say: a list that receives the lines for people (taskq plan prints them)."""
+    import fnmatch
+    import switches
+    tq = tq or add
+    did, stuck, lines = [], {}, []
+    todo = due(s, relay)
+    if not todo:
+        return did, stuck
+    holds = switches.holds()
+    data = store_data()
+    for t, nk in todo:
+        x = of_task(t)
+        if any(fnmatch.fnmatch(nk, pat) for pat in holds):
+            lines.append(f"not queued: {nk}: HOLD")
+            continue
+        try:
+            if not os.path.isfile(os.path.join(x["ws"], done_rel(x["step"]))):
+                raise WsError(f"{done_rel(x['step'])} is not in the workspace")
+            w = load(x["ws"], data)
+            if len(w["steps"]) <= x["step"]:
+                raise WsError(f"{P.WS_FILE} has {len(w['steps'])} steps now")
+            p = step_params(x["ws"], x["step"] + 1, w, data)
+        except WsError as e:
+            stuck[P.alert_id("ws", "pipeline", t["key"])] = f"{x['ws']}: step {x['step'] + 1} not queued: {e}"
+            continue
+        what = describe(t["nice"], p)
+        if dry:
+            did.append(f"would queue {nk}")
+            lines.append(f"would queue {what}")
+            continue
+        rc, out = tq(t["nice"], p)
+        if rc == 0:
+            did.append(nk)
+            lines.append(f"queued {what}")
+        else:
+            lines.append(f"error {nk}: {out[-200:]}")
+            stuck[P.alert_id("ws", "add", nk)] = f"{nk}: adding to the queue failed ({out[-200:]})"
+    if say is not None:
+        say += lines
+    if not dry:
+        acted = [ln for ln in lines if ln.startswith("queued ")]
+        if acted:
+            import events
+            events.lines("ws", acted)
+    return did, stuck
+
+
+def main(argv):
+    if argv[:1] == ["submit"]:
+        return submit(argv[1:])
+    print(__doc__.strip())
+    return 2

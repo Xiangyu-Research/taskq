@@ -5,11 +5,12 @@
     taskq show <key> --spec [--json]                its spec and state in the queue here (--json: the resolved spec)
     taskq show <key> --log [--data DIR] [--json]    its history: training parts, event log rows, its hub jobs (queue/tasklog.py)
 
-The page: its word (as taskq status shows it), where it is claimed and since when, stop and missing-input marks, failures that count toward
-the retry limit and when an executor may take it again, why the last pass sent it to no executor (each executor's reason,
-from the assignment that pass recorded), switches that touch it (hub queue off, pause or drain of the executors it can go to,
-hold patterns), operations under way on it (taskq intents), its last 10 events, the last failure's log tail, and one suggested
-next command. Exit code 4 when the key is neither in the hub queue nor in the experiment table.
+The page: its word (as taskq status shows it), a workspace step's workspace, step and commands, where it is claimed and since
+when, stop and missing-input marks, failures that count toward the retry limit and when an executor may take it again, why the
+last pass sent it to no executor (each executor's reason, from the assignment that pass recorded), switches that touch it (hub
+queue off, pause or drain of the executors it can go to, hold patterns), operations under way on it (taskq intents), its last 10
+events, the last failure's log tail, and one suggested next command. Exit code 4 when the key is neither in the hub queue nor in
+the experiment table.
 """
 import argparse
 import fnmatch
@@ -66,6 +67,10 @@ def gather(key, q=None):
         except Exception:  # noqa: BLE001
             places = []
         ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
+        import ws
+        w = ws.of_task(x)
+        if w:
+            out["ws"] = dict(path=w["ws"], title=ws.title(x), cmds=ws.commands_of((sp or {}).get("cmd")))
         out.update(nice=x.get("nice"), exp=x.get("exp"), state=x.get("state"), note=x.get("note"), claim=ci if ci["worker"] or ci["assigned"] else None,
                    stopped=taskq.stopped_info(key) or None, input_since=x.get("input_since"), failures=x.get("failures") or 0,
                    skipped_by=x.get("skipped_by") or [], retry_at={n: hm(t) for n, t in (x.get("retry_at") or {}).items()},
@@ -120,6 +125,10 @@ def show(o):
     if o["queued"]:
         lines.append(f"  hub queue: {o['state']}, nice {o['nice']}, experiment {o.get('exp') or '(none)'}"
                      + (f"; {o['note']}" if o.get("note") else ""))
+        w = o.get("ws")
+        if w:
+            lines.append(f"  workspace {w['path']}: {w['title']}")
+            lines += [f"    {i}. {c}" for i, c in enumerate(w["cmds"], 1)]
         c = o.get("claim")
         if c:
             by = c.get("assigned") or c.get("host") or "?"

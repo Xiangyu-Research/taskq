@@ -56,6 +56,8 @@ def task_line(doc, t, where=False):
     """One API_TASK. where=True (listings grouped by state): a machine column instead of the state word."""
     now = doc["now"]
     bits = [] if where else [word(doc, t["word"])]
+    if t.get("title"):
+        bits.append(t["title"])
     if t["frac"]:
         bits.append(f"{100 * t['frac']:.0f}%")
     if t["eta"] and t["word"] == "running":

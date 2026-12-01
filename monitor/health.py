@@ -673,6 +673,18 @@ def one_pass(a):
     except Exception as e:  # noqa: BLE001
         done, stuck2 = [], {"advance:error": f"queue/advance.py failed: {type(e).__name__}: {e}"[:300]}
     lap("advance")
+    try:
+        import ws  # queue/ws.py: the next step of each workspace whose step is back
+        queued, st = ws.advance(s, dry=a.dry_run, say=after)
+        stuck2.update(st)
+        if queued and not a.dry_run:
+            try:
+                s["taskq"][M.hub()] = taskq.local_status()
+            except taskq.DiskError as e:
+                s["taskq"][M.hub()], s["why"]["taskq"] = None, str(e)
+    except Exception as e:  # noqa: BLE001
+        stuck2[alert_id("ws", "error")] = f"queue/ws.py failed: {type(e).__name__}: {e}"[:300]
+    lap("ws")
     intent_lines = []
     try:
         import intents  # queue/intents.py: taskq rm / move under way
@@ -728,7 +740,7 @@ def one_pass(a):
         for pid, p in sorted(P.items()):
             wait = f" / reported after {p['after']} min" if p["after"] else ""
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
-        parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance)", after or ["nothing to queue"]),
+        parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance, workspaces)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
                  ("send tasks, top up workers (feed -> relay)", events or ["nothing"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))

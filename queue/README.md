@@ -551,6 +551,26 @@ Before that, `advance.sync` follows nice changes in the experiment table: when a
 previous pass (meta `exp_nice`), its tasks in the hub queue still at the old nice get the new one (an event each; relay's `rnice` takes
 it to an executor already holding the task). A nice set by hand differs from the old value and is left alone.
 
+### Workspaces
+
+A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
+step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), `env`, and
+optionally `device`, `res`, `place`, `out_gb` and `name` (WS_FIELDS and WS_STEP_FIELDS). `taskq submit <dir> [--nice N] [-n]` reads it on
+the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
+leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
+workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
+the workspace's size with a little headroom.
+
+The workspace dir is sent to the executor, the step's commands run in that copy, and the copy comes back to the workspace dir; the done
+marker is written last once it is back. Each pass, `queue/ws.py` (after advance) queues the next step of a workspace whose step is done
+in the hub queue and whose copy is on no executor any more (no relay record), at the same nice; it reads the pipeline file again then,
+so later steps can be changed while earlier ones run. A pipeline file that no longer reads is a `ws:pipeline` problem and nothing is
+queued; a next step whose key matches a `taskq hold` pattern waits; `taskq plan` lists what it would queue.
+
+What a workspace may hold: no links (copy the file into the workspace instead), only readable regular files and dirs, and no whitespace,
+control characters, `*`, `?` or `[` in its names; its own path has none of these or braces, and it is not the store's data dir or a dir
+directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it.
+
 ### Store and site_ops
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's

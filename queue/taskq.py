@@ -993,8 +993,11 @@ def _preflight(new):
     """Hub only: what check.preflight finds in the specs about to be added (none when the check itself cannot run)."""
     import experiments as E
     try:
+        specs = [sp for sp in (E.resolve_task(n["recipe"], n["params"], n.get("exp")) for n in new) if not sp.get("ws")]
+        if not specs:  # a workspace step runs in its workspace's copy, not in the bundle
+            return []
         import check
-        return check.preflight([E.resolve_task(n["recipe"], n["params"], n.get("exp")) for n in new])
+        return check.preflight(specs)
     except Exception:  # noqa: BLE001  a spec error is reported by _insert
         return []
 
@@ -1157,7 +1160,14 @@ def cmd_show(a):
     print(f"{t['key']}: nice {t['nice']}, {st} {note}; experiment {t.get('exp') or '(not in the experiment table)'}")
     print(f"  run_task.sh {' '.join(shlex.quote(x) for x in run_args(t))}")
     if s:
+        import ws
+        if ws.title(t):
+            print(f"  {ws.title(t)} of the workspace {s['ws']}")
         for k in ("env", "cmd", "out", "done", "inputs"):
+            if k == "cmd" and s.get("ws"):
+                for i, c in enumerate(ws.commands_of(s["cmd"]), 1):
+                    print(f"  {'cmd' if i == 1 else '':6} {i}. {c}")
+                continue
             print(f"  {k:6} {s[k]}")
     for ts, w, why in sorted(skips(t["key"]))[-5:]:
         print(f"  skipped {time.strftime('%F %T', time.localtime(ts))} by {w}: {why}")
@@ -1268,6 +1278,7 @@ def cmd_status(a):
 def queue_text(s):
     """A queue's status (local_status(), or an executor's read over ssh) as text, the one format of taskq status --queue and
     taskq site status: the head, one line per task not done (nice, key, env, state, note), counts per state."""
+    import ws
     tasks = s["tasks"]
     out = [f"{len(tasks)} tasks" + ("" if s.get("enabled") else "; the queue is off (taskq queue --clear)")
            + ("; claiming refused (on-disk format)" if s.get("paused") else "")]
@@ -1277,8 +1288,9 @@ def queue_text(s):
         if t["state"] != proto.S_DONE:
             env = ",".join(S.envs_of(t.get("spec"))) or "?"
             why = tail_reason(t.get("fail_tail"))
+            what = ws.title(t)
             out.append((f"  {t['nice']:>5} {t['key']:60} {env:10} {t['state']} {t['note']}".rstrip()
-                        + (f"; last failure: {why}" if why else "")))
+                        + (f"; {what}" if what else "") + (f"; last failure: {why}" if why else "")))
     out.append("; ".join(f"{k} {v}" for k, v in sorted(n.items())))
     return "\n".join(out)
 
