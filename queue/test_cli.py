@@ -99,9 +99,6 @@ class Help(unittest.TestCase):
             head = taskq(*path, "--help").stdout.strip().splitlines()[0]
             self.assertIn(" ".join(["taskq", *path]), head, path)
 
-    def test_help_word(self):
-        self.assertEqual(taskq("help", "site", "status").stdout, taskq("site", "status", "--help").stdout)
-
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
         for name in ("add", "status", "plan", "site", "exp", "self"):
@@ -131,7 +128,9 @@ class Routing(unittest.TestCase):
         self.assertEqual(len(json.loads(a.stdout[len("@@JSON "):])["tasks"]), len(TASKS))
 
     def test_status_text_same_as_script(self):
-        self.assertEqual(taskq("status", "--queue").stdout, old("queue/taskq.py", "status").stdout)
+        """Not on the hub: this machine's queue, as taskq.py status prints it."""
+        r = taskq("status", env=dict(ENV, TASKQ_MACHINE="site-res"))
+        self.assertEqual((r.returncode, r.stdout), (0, old("queue/taskq.py", "status").stdout))
 
     def test_nice_and_rm(self):
         r = taskq("nice", "--nice", "3", "D1/V/1")
@@ -156,7 +155,7 @@ class Routing(unittest.TestCase):
         got = files("nice", "--nice", "3", "D1/V/1")
         self.assertEqual(len(got), 1, got)
         self.assertTrue(got[0].startswith("cmd.nice."), got)
-        self.assertEqual(files("status", "--queue"), [])
+        self.assertEqual(files("status"), [])
         self.assertEqual(files("nice", "-n", "--nice", "4", "D1/V/1"), [])
         self.assertEqual(files("nice", "--nice", "4", "D1/V/1", TASKQ_PASS="1"), [])
         self.assertEqual(files("nice", "--nice", "5", "D1/V/1", TASKQ_MACHINE="site-res"), [])

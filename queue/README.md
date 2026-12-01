@@ -166,7 +166,7 @@ ignores the file.
 | what the hub loop is doing | `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, when the next periodic pass starts, failures; `last_pass`; `timers`); `taskq events --source health` (what passes pushed and revived, the daily upkeep) |
 | a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
 | the hub's transfers, fetches, archives, env builds | `taskq jobs` (running, failed and lost ones, and those ended in the last hour; `--all`: every job kept), `taskq jobs log <id>` (its output) |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs), `taskq jobs <machine>` (a resident executor's workers), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
+| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, disk, code and jobs), `taskq jobs <machine>` (a resident executor's workers), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
 | the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `taskq jobs log <id> <machine>` for a resident worker |
 | training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
 | whether config is right | `taskq check` (`--quick` does not contact the store) |
@@ -292,11 +292,11 @@ A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAI
 lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
 return). While it is there the task is failed and nobody claims it; the worker keeps no other count of failures. The hub's check copies
 it into the hub queue (with the machine), so it stays after the executor drops the task and its logs. `taskq show <key>` prints it, and
-`--spec` with the failure and skip records; `taskq status --queue` and `taskq site status` add its last meaningful line (`; last failure: ...`) to
+`--spec` with the failure and skip records; `taskq status` on an executor and `taskq site status` add its last meaningful line (`; last failure: ...`) to
 the task's line, and the hub's event and alert for the failure name it too.
 
-`taskq retry <key>... | --exp E | --all-failed [--site M]` clears the skips (only that executor's with `--site`) and the failure record
-in the hub queue, and logs an `EV_RETRY_CLEAR` event (with `--site`, naming that executor) from which automatic retries count again;
+`taskq retry <key>...` clears the skips and the failure record in the hub queue, and logs an `EV_RETRY_CLEAR` event from which
+automatic retries count again;
 the next pass clears a failure that ended before that event in the queue of the executor holding the task, without waiting for
 `RETRY_WAITS` and whatever its class. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`

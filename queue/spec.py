@@ -12,7 +12,6 @@ Commands:
                                       ["<recipe>", "k=v", ...]) or a resolved spec (a JSON object); run_task.sh and the worker pass
                                       them so, as a spec (tokens in vars) must not appear on a command line
   spec.py resolve <recipe> k=v...     the resolved spec (JSON, one line)
-  spec.py lookup <key>                find a task by key (experiment table (experiments.py) first, then the task queue), print its spec (JSON)
   spec.py outputs <key>|--spec <JSON> [--sh]  this task's outputs (outputs(), JSON); --sh: shell statements for archive_task.sh
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
@@ -926,7 +925,7 @@ def stdin_args():
 def _main(cmd, args):
     if cmd in ("shell", "done", "outputs") and args[:1] == ["--stdin"]:
         args = stdin_args() + args[1:]
-    if cmd in ("shell", "done", "resolve", "lookup", "outputs") and not args:
+    if cmd in ("shell", "done", "resolve", "outputs") and not args:
         raise SpecError(f"{cmd} needs arguments")
     if cmd == "collect":
         return collect_cmd(args)
@@ -935,7 +934,7 @@ def _main(cmd, args):
         args = args[1:]
     elif cmd in ("shell", "done", "resolve"):
         s = resolve(args[0], parse_kv(args[1:]))
-    elif cmd in ("lookup", "outputs"):
+    elif cmd == "outputs":
         s = lookup(args[0])
         if s is None:
             print(f"no {args[0]} in the task queue or the experiment table", file=sys.stderr)
@@ -946,9 +945,7 @@ def _main(cmd, args):
     data = local_data()
     if cmd == "done" and not data:
         raise SpecError("cannot tell this machine's data dir (TASKQ_DATA or machines.py data)")
-    if cmd == "lookup":
-        print(json.dumps(s, ensure_ascii=False, indent=1))
-    elif cmd == "outputs":
+    if cmd == "outputs":
         o = outputs(s)
         if "--sh" not in args[1:]:
             print(json.dumps(o, ensure_ascii=False, indent=1))

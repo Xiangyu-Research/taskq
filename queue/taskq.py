@@ -728,17 +728,6 @@ def cmd_input_ok(a):
     return 0
 
 
-def cmd_unskip(a):
-    with Lock():
-        for k in a.keys:
-            n = ST().keep_lines("skips", k, lambda ln: a.worker is not None and ln.split("\t")[1:2] != [a.worker])
-            if n is None:
-                print(f"{k}: no skip record")
-                continue
-            print(f"{k}: removed {n[0] - n[1]} skip record(s)")
-    return 0
-
-
 def _clear_failures(k):
     """Remove key's failure record -> what was removed, in words."""
     return ["the failure record"] if ST().drop("failtail", k) else []
@@ -755,36 +744,31 @@ def cmd_forget(a):
 
 
 def cmd_retry(a):
-    """Let failed or skipped tasks run again: remove their skip lines (--worker: only that executor's) and failure record here, and
-    on the hub also remove the key's failed hub jobs (stage, fetch, archive: the next pass starts them again) and log an
-    EV_RETRY_CLEAR event: the next pass clears a failure that ended before it in the queue of the executor each one is assigned to."""
+    """Let failed or skipped tasks run again: remove their skip lines and failure record here, and on the hub also remove the key's
+    failed hub jobs (stage, fetch, archive: the next pass starts them again) and log an EV_RETRY_CLEAR event: the next pass clears a
+    failure that ended before it in the queue of the executor each one is assigned to."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
-    tasks = read_tasks()
-    keys = list(a.keys) + [t["key"] for t in tasks if a.exp and t.get("exp") == a.exp]
-    if a.all_failed:
-        tails = ST().names("failtail")
-        keys += [t["key"] for t in tasks if safe(t["key"]) in tails]
-    keys = list(dict.fromkeys(keys))
+    keys = list(dict.fromkeys(a.keys))
     if not keys:
-        print("nothing to retry (give keys, --exp or --all-failed)", file=sys.stderr)
+        print("nothing to retry (give keys)", file=sys.stderr)
         return GONE
-    have = {t["key"] for t in tasks}
+    have = {t["key"] for t in read_tasks()}
     sites = {}
     with Lock():
         for k in keys:
-            n = ST().keep_lines("skips", k, lambda ln: a.worker is not None and ln.split("\t")[1:2] != [a.worker])
+            n = ST().keep_lines("skips", k, lambda ln: False)
             got = ([f"{n[0] - n[1]} skip(s)"] if n and n[0] > n[1] else []) + _clear_failures(k)
             print(f"{k}: removed {', '.join(got)}" if got else f"{k}: nothing recorded here" + ("" if k in have else " (not in the queue)"))
             s = (claim_info(k) or {}).get("assigned") if k in have else None
-            if s and (a.worker is None or a.worker == s):
+            if s:
                 sites.setdefault(s, []).append(k)
     if here() != queue_host():
         return 0
     import events
     import jobs
     for k in keys:
-        events.add("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k, site=a.worker)
+        events.add("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k)
     d = cfg.state(proto.JOBS)
     for j in jobs.jobs(d):
         if j.get("key") in keys and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"]):
@@ -1276,7 +1260,7 @@ def cmd_status(a):
 
 
 def queue_text(s):
-    """A queue's status (local_status(), or an executor's read over ssh) as text, the one format of taskq status --queue and
+    """A queue's status (local_status(), or an executor's read over ssh) as text, the one format of taskq status off the hub and
     taskq site status: the head, one line per task not done (nice, key, env, state, note), counts per state."""
     import ws
     tasks = s["tasks"]
@@ -1332,15 +1316,9 @@ def main(argv):
     p.add_argument("key")
     p = sub.add_parser("input-ok")
     p.add_argument("keys", nargs="+")
-    p = sub.add_parser("unskip")
-    p.add_argument("--worker")
-    p.add_argument("keys", nargs="+")
     p = sub.add_parser("forget")
     p.add_argument("keys", nargs="+")
     p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
-    p.add_argument("--worker", "--site", dest="worker", metavar="EXECUTOR", help="only that executor's skips and claim")
-    p.add_argument("--exp", help="every task of this experiment")
-    p.add_argument("--all-failed", action="store_true", help="every task with a failure record")
     p.add_argument("keys", nargs="*")
     p = sub.add_parser("take")
     p.add_argument("--worker", required=True)
@@ -1384,7 +1362,7 @@ def main(argv):
     rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
               set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
               stop=cmd_stop, resume=cmd_resume,
-              missing=cmd_missing, input_ok=cmd_input_ok, unskip=cmd_unskip, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
+              missing=cmd_missing, input_ok=cmd_input_ok, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
     return rc
 
 

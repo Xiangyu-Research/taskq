@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The commands in the example project's README work: run on a copy of example/ in its own git repo (origin/main is its HEAD,
 so taskq add's preflight reads this tree, not upstream), in a temp HOME, no other machines.  python3 queue/test_example.py"""
+import json
 import os
 import shutil
 import subprocess
@@ -32,6 +33,11 @@ def tq(*args):
     return r
 
 
+def queued():
+    r = tq("status", "--json")
+    return sorted(t["key"] for t in json.loads(r.stdout.split(" ", 1)[1])["tasks"]) if r.returncode == 0 else None
+
+
 try:
     os.makedirs(os.path.join(HOME, "taskq-example", "data"))
     r = tq("check", "--quick")
@@ -41,8 +47,7 @@ try:
     r = tq("add", "--exp", "small")
     ok("add --exp small: 2 added", r.returncode == 0 and r.stdout.count("added:") == 2)
     ok("the queue lives in the example's own state dir", os.path.isfile(os.path.join(HOME, ".local", "state", "taskq-example", "taskq.db")))
-    r = tq("status", "--queue")
-    ok("status --queue: 2 tasks", r.returncode == 0 and "2 tasks" in r.stdout and "count/small/1" in r.stdout)
+    ok("status --json: the 2 tasks in the hub queue", queued() == ["count/small/0", "count/small/1"])
     r = tq("status")
     ok("status (the hub's summary): machines and progress per step", r.returncode == 0 and "Machines" in r.stdout and "Progress (done / all)" in r.stdout)
     r = tq("show", "count/small/0", "--spec")
@@ -52,7 +57,7 @@ try:
        r.returncode == 0 and "unreachable" in r.stdout and "cannot check results" in r.stdout and "not queueing this pass" in r.stdout
        and all(f"== {x}" in r.stdout for x in ("problems (", "downstream steps", "send tasks")))
     r = tq("rm", "count/small/0", "count/small/1")
-    ok("rm: removed", r.returncode == 0 and "0 tasks" in tq("status", "--queue").stdout)
+    ok("rm: removed", r.returncode == 0 and queued() == [])
     data = os.path.join(HOME, "taskq-example", "data", "results", "x")
     r = subprocess.run(["bash", "bin/count.sh", "25", data], cwd=EXAMPLE, capture_output=True, text=True)
     ok("count.sh: writes DONE and progress when finished", r.returncode == 0 and os.path.isfile(os.path.join(data, "DONE"))
