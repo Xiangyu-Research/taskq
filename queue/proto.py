@@ -81,6 +81,7 @@ STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
 # ---------------- marker files ----------------
 MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
 RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
+MTIME_RES = 10 ** 9  # ns: a file counts as already there when its size matches and its mtime agrees to the whole second (cluster scratch filesystems keep whole seconds); sync/tunnel.py keeps a copy
 STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
 GPU_PAD_FILES = (".mib", ".ready", ".start")
 # GPU pad and worker handshake in this account's private dir (0700): <GPU_PAD_DIR><uid>/<job>{.mib,.ready,.start} (gpu_pad_base)
@@ -453,7 +454,6 @@ ALERTS = dict(
     agent=("machine",),  # a machine's resident agent has not called the hub, two agents of one machine take turns calling it, or the file
     # service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
-    quick=("machine",),  # the store's standing temporary tunnel (quick) is not ready while an executor transfers over it
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
 )
 

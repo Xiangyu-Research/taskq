@@ -75,9 +75,8 @@ with open(os.path.join(cfgdir, "policy.py"), "w") as f:
     f.write("AUTO = {}\n")
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
-edit("machines.py", '"http://127.0.0.1:20999"', '"127.0.0.1:20999/quicktunnel"')
 edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30), conda=(FAKE_CONDA, "pt"), workers=[dict(gpu="0")], job_names="nosuch"')
-edit("machines.py", "quick_tunnel=True, ready=2,", "quick_tunnel=True, ready=-1,")
+edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n                        env_job=')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos=("normal", "08:00:00", 2)', 'qos=("normal", 2)')
 edit("machines.py", 'disk=("/data/others/DEMO_DATA", 100, None),', 'disk=("/data/others/DEMO_DATA", 100, None), ready=1,')
@@ -111,7 +110,6 @@ ok("venv base not among envs", "nobase" in err)
 ok("cron setting: an entry on a machine not in the table, or on one without a repo",
    ".taskq.toml cron entry ['30 8-20/2 * * *', 'registry', 'nosuch'] runs on 'nosuch', not a machine" in err
    and ".taskq.toml cron entry ['0 * * * *', 'x', 'site-slurm'] runs on site-slurm, which has no repo" in err)
-ok("quick is not an address", "MACHINES['hub']: quick '127.0.0.1:20999/quicktunnel' is not an address" in err)
 ok("unknown pip placeholder in an env description, check.py does not compile", "['bogus']" in err and "env description alt2: SyntaxError" in err)
 ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHINES['site-slurm2']: ready must be 0 or more, got -1" in err
    and "MACHINES['hub']: ready is for executors" in err)
@@ -133,7 +131,7 @@ ok("no store: reported, the check itself does not fail", rc == 1 and "exactly on
 
 # hub and store rules: one config copy per case, only machines
 HUB = 'roles=("hub", "store"), repo="~/auto/demo",\n                root="~/demo_root", data="/data/others/DEMO_DATA",'
-TRANSFER = 'transfer=("https://transfer.example.org", "172.18.0.1:18090"),'
+TRANSFER = 'transfer=("https://transfer.example.org", "172.18.0.1:18090")'
 
 
 def machines_err(*edits):
@@ -164,22 +162,22 @@ ok("an executor with a locked env: hub needs root, and transfer when sent over a
 rc, err = machines_err(('roles=("hub", "store"), repo="~/auto/demo",', 'agent=True, roles=("hub", "store"), repo="~/auto/demo",'))
 ok("the hub with agent=True: reported (taskq hub run runs its clock)", rc == 1 and "hub (hub) has agent=True" in err)
 # the file service's public address carries session tokens and files: https, plain http only to this machine
-rc, err = machines_err((TRANSFER, 'transfer=("http://transfer.example.org", "172.18.0.1:18090"),'))
+rc, err = machines_err((TRANSFER, 'transfer=("http://transfer.example.org", "172.18.0.1:18090")'))
 ok("transfer address over plain http to another host: reported", rc == 1
    and "MACHINES['hub']: transfer's address 'http://transfer.example.org' is not https" in err)
 rc, err = machines_err((TRANSFER, 'transfer=("http://127.0.0.1:18090", "127.0.0.1:18090"),'))
 ok("transfer address over plain http to this machine: fine", rc == 0 and "is not https" not in err)
 # the hub API and web console sit on the store's file service and read the hub's files: ui_proxy only on the hub's machine,
 # which is the store too and has transfer; requests are matched by source address, so each item is a plain IP literal
-UI = TRANSFER + ' ui_proxy=("172.18.255.10", "fd00::1"),'
+UI = TRANSFER + ', ui_proxy=("172.18.255.10", "fd00::1")'
 rc, err = machines_err((TRANSFER, UI))
 ok("ui_proxy on the hub that is the store and has transfer: fine", rc == 0 and "ui_proxy" not in err)
-rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="172.18.255.10",'))
+rc, err = machines_err((TRANSFER, TRANSFER + ', ui_proxy="172.18.255.10"'))
 ok("ui_proxy as one string: fine", rc == 0 and "ui_proxy" not in err)
-rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy=("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8"),'))
+rc, err = machines_err((TRANSFER, TRANSFER + ', ui_proxy=("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8")'))
 ok("ui_proxy items that are not plain IP addresses (a name, a leading zero, upper case IPv6, a network): each reported", rc == 1
    and all(f"hub: ui_proxy {a!r} is not an IP address" in err for a in ("proxy.example.org", "172.018.255.10", "FD00::1", "10.0.0.0/8")))
-rc, err = machines_err((TRANSFER, TRANSFER + ' ui_proxy="proxy.example.org",'))
+rc, err = machines_err((TRANSFER, TRANSFER + ', ui_proxy="proxy.example.org"'))
 ok("ui_proxy as one string that is not an IP address: reported", rc == 1 and "hub: ui_proxy 'proxy.example.org' is not an IP address" in err)
 rc, err = machines_err(('gpu_log=True, budget=(100, 50),', 'gpu_log=True, budget=(100, 50), ui_proxy=("172.18.255.10",),'))
 ok("ui_proxy on an executor: reported", rc == 1 and "site-res has ui_proxy" in err and "hub has ui_proxy" not in err)

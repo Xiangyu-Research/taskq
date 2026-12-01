@@ -151,7 +151,7 @@ Read-only commands only read; commands that change the queue run on the hub. Com
 
 | command | what it does |
 |---|---|
-| `taskq tunnel rsync` | rsync stand-in: transfer through the tunnel first, then run rsync unchanged |
+| `taskq copy` | copy a file or a tree to or from a machine (one side `<machine>:<path>`), skipping files with the same size and mtime ([-n] [-u] [--exclude PAT]... [--only PAT]...) |
 | `taskq pad off` | no GPU pad on an executor's jobs (a switch: <executor> [--for / --until] [--why] \| --clear) |
 | `taskq pad room` | let the pad grow to floor and wait for it to say ready ([--wait seconds]; does nothing without a pad) |
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |

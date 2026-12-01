@@ -9,9 +9,9 @@ local sshd on 127.0.0.1 (CI's ssh job starts one). Set but unusable (unreachable
   health.run_on    a script on stdin through bash -s
   relay_remote     rsh; op (site_ops.py of a hand-built bundle under a temp root: probe; an operation it lacks -> OldBundle);
                    rtq (taskq.py add --spec-stdin and status --json in that bundle, the way the hub sends tasks)
-  tunnel.py rsync  plain rsync over ssh for a host without a tunnel, both directions, names with spaces (needs rsync)
+  tunnel.listing   the size and mtime of files there through one ssh command (names with spaces and quotes)
 
-Uses the production ssh command lines (common.SSH; RELAY_SSH, TUNNEL_SSH and RSYNC_RSH unset), not test options. Writes only
+Uses the production ssh command lines (common.SSH; RELAY_SSH and TUNNEL_SSH unset), not test options. Writes only
 temp dirs on this machine (also reached through ssh); kills nothing.
     TQTEST_SSH_HOST=<destination> python3 queue/test_real_ssh.py
 """
@@ -20,7 +20,6 @@ import json
 import os
 import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -37,7 +36,7 @@ import fixture  # noqa: E402
 fixture.use()
 # fixture.use() puts noremote/ (ssh that always fails) before the real ssh; this test is the one place that wants the real one
 os.environ["PATH"] = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != fixture.NOREMOTE)
-for v in ("RELAY_SSH", "TUNNEL_SSH", "RSYNC_RSH"):
+for v in ("RELAY_SSH", "TUNNEL_SSH"):
     os.environ.pop(v, None)
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
@@ -136,27 +135,26 @@ ok("relay_remote.rtq: taskq.py add --spec-stdin over ssh (spec on stdin), status
    r1 and r1[0] == 0 and r2 and r2[0] == 0 and st and [t["key"] for t in st["tasks"]] == ["ssh/a"]
    and st["tasks"][0]["spec"]["cmd"] == sp["cmd"])
 
-# ---------------- tunnel.py rsync: plain rsync over ssh ----------------
-if not shutil.which("rsync"):
-    print("SKIP:no rsync on PATH: rsync over ssh not checked")
-else:
-    src, back = os.path.join(T, "src dir"), os.path.join(T, "back")
-    files = {"a/b c.bin": os.urandom(300_000), "top.txt": b"top\n", "d e/f.txt": b"x" * 10}
-    for p, b in files.items():
-        os.makedirs(os.path.dirname(os.path.join(src, p)), exist_ok=True)
-        with open(os.path.join(src, p), "wb") as f:
-            f.write(b)
-    dst = os.path.join(T, "dst dir")
-    tun = [sys.executable, os.path.join(CORE, "sync", "tunnel.py"), "rsync", "-rlt", "--partial", "-s"]  # -s: names with spaces as they are
-    r = subprocess.run(tun + [src + "/", f"{HOST}:{dst}/"], capture_output=True, text=True, timeout=300)
-    r2 = subprocess.run(tun + [f"{HOST}:{dst}/", back + "/"], capture_output=True, text=True, timeout=300)
+# ---------------- tunnel.listing: size and mtime of files there, in one ssh command ----------------
+sys.path.insert(0, os.path.join(CORE, "sync"))
+import tunnel  # noqa: E402
 
-    def same(d):
-        try:
-            return all(open(os.path.join(d, p), "rb").read() == b for p, b in files.items())
-        except OSError:
-            return False
-    ok("tunnel.py rsync, host without a tunnel: plain rsync over ssh there and back, names with spaces",
-       r.returncode == 0 and r2.returncode == 0 and same(dst) and same(back) and "tunnel transfer" not in r.stdout + r2.stdout)
+H.M.MACHINES[_pm] = dict(H.M.MACHINES[_pm], conda=None)
+wrap = os.path.join(T, "ssh_to_host")
+with open(wrap, "w") as f:
+    f.write(f"#!/bin/sh\nshift\nexec {shlex.join(C.SSH)} {shlex.quote(HOST)} \"$@\"\n")
+os.chmod(wrap, 0o755)
+tunnel.SSH = [wrap]
+src = os.path.join(T, "src dir")
+files = {"a/b c.bin": os.urandom(3000), "top's.txt": b"top\n", "d e/f.txt": b"x" * 10}
+for p, b in files.items():
+    os.makedirs(os.path.dirname(os.path.join(src, p)), exist_ok=True)
+    with open(os.path.join(src, p), "wb") as f:
+        f.write(b)
+want = {p: (len(b), os.stat(os.path.join(src, p)).st_mtime_ns) for p, b in files.items()}
+kind, got = tunnel.listing(_pm, src)
+kind2, got2 = tunnel.listing(_pm, src, ["top's.txt", "nosuch"])
+ok("tunnel.listing over ssh: every file there with its size and mtime (names with spaces and quotes); only the ones asked for",
+   kind == "dir" and got == want and got2 == {"top's.txt": want["top's.txt"]})
 
 sys.exit(1 if fails else 0)

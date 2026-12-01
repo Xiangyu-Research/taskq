@@ -69,11 +69,13 @@ def have_place(tmp):
     os.utime(os.path.join(D, "ds/x/c.bin"), ns=(c[2], c[2]))
     os.makedirs(os.path.join(D, "ds/x/dir.bin"))
     os.symlink(os.path.join(D, "ds/x/a.bin"), os.path.join(D, "ds/x/link.bin"))
-    want = [a, [b[0], 99, b[2]], c, [b[0], b[1], b[2] + 1], ["ds/x/none.bin", 1, 0], ["ds/x/dir.bin", 0, 0], ["ds/x/link.bin", *a[1:]]]
+    want = [a, [b[0], 99, b[2]], c, [b[0], b[1], b[2] + 10 ** 9], ["ds/x/none.bin", 1, 0], ["ds/x/dir.bin", 0, 0], ["ds/x/link.bin", *a[1:]],
+            [a[0], a[1], a[2] // 10 ** 9 * 10 ** 9 + 999]]
     got = rpy("x", "have", dict(files=want))
     assert got == ["ds/x/b.bin", "ds/x/b.bin", "ds/x/none.bin", "ds/x/dir.bin", "ds/x/link.bin"], got
-    ok("have: a regular file with the same size and mtime is there (stat only: changed content with the same size and mtime "
-       "counts as there); another size or mtime, missing, a dir or a link → not there")
+    ok("have: a regular file with the same size and mtime to the whole second is there (stat only: changed content with the "
+       "same size and mtime counts as there; nanoseconds a scratch filesystem drops do not matter); another size or second, "
+       "missing, a dir or a link → not there")
     assert not os.path.exists(os.path.join(R, "state", "hashes.db")) and not os.path.exists(os.path.join(R, "blobs"))
     try:
         rpy("x", "have", dict(files=[["../out", 1, 0]]))

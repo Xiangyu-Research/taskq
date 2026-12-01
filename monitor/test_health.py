@@ -790,11 +790,5 @@ try:
 finally:
     _hubm.pop("ui_proxy", None)
 
-_pq = H.check(snap(quick_err="the temporary tunnel (metrics at http://127.0.0.1:20999) is not ready after 0 s: no connection to Cloudflare yet"))
-_qk = f"quick:{H.M.store()}"
-ok("quick tunnel not ready -> problem quick:<store> naming the executors that use it and why", _qk in _pq
-   and "no connection to Cloudflare" in _pq[_qk]["msg"] and all(H.L(n) in _pq[_qk]["msg"] for n in H.M.MACHINES if H.M.MACHINES[n].get("quick_tunnel")))
-ok("quick tunnel fine -> no quick problem", not any(k.startswith("quick:") for k in H.check(snap())))
-
 print("All passed" if fails == 0 else f"{fails} failed")
 sys.exit(1 if fails else 0)

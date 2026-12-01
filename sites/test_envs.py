@@ -75,7 +75,7 @@ M.MACHINES["tsite"] = dict(label="test", hostname=r"tsite-host", ssh="tsite", sc
                            workers=[dict(gpu="0")])
 M.MACHINES["tslurm"] = dict(label="test slurm", hostname=r"tslurm-host", ssh="tslurm", scheduler="slurm", root="/s/y",
                             conda=("/app/c", "pt"), envs={"base": "spec"}, jobs=dict(gpu=dict(partition="gpu-x")),
-                            transfer_job="-p cpu-x --qos=normal -c 4 --mem=4G")
+                            env_job="-p cpu-x --qos=normal -c 4 --mem=4G")
 
 a = M.activate("tsite", "alt")
 ok("a spec env activates through .activate under the root", "source /r/x1/envs/alt/.activate" in a)

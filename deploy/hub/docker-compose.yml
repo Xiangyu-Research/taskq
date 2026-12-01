@@ -28,12 +28,3 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  taskq-quick:
-    image: cloudflare/cloudflared:2026.10.4
-    container_name: taskq-quick
-    profiles: [quick]
-    restart: unless-stopped
-    network_mode: host
-    command: tunnel --no-autoupdate --url http://${HUB_SERVE:?set HUB_SERVE in .env} --metrics ${HUB_QUICK_METRICS:?set HUB_QUICK_METRICS in .env}
-    security_opt:
-      - no-new-privileges:true

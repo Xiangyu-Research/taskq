@@ -83,7 +83,7 @@ def absent(D, files):
         except OSError:
             out.append(rel)
             continue
-        if not stat.S_ISREG(x.st_mode) or x.st_size != size or x.st_mtime_ns != mtime:
+        if not stat.S_ISREG(x.st_mode) or x.st_size != size or x.st_mtime_ns // proto.MTIME_RES != mtime // proto.MTIME_RES:
             out.append(rel)
     return out
 
@@ -565,7 +565,8 @@ def op_pull(A):
             p = os.path.join(dp, f)
             x = os.lstat(p)
             rel = os.path.relpath(p, inbox)
-            if rel in want and stat.S_ISREG(x.st_mode) and [x.st_size, x.st_mtime_ns][:len(want[rel])] == want[rel]:
+            if (rel in want and stat.S_ISREG(x.st_mode) and x.st_size == want[rel][0]
+                    and x.st_mtime_ns // proto.MTIME_RES == want[rel][1] // proto.MTIME_RES):
                 want.pop(rel)
             else:
                 os.remove(p)

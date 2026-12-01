@@ -23,9 +23,7 @@ MACHINE_FIELDS = {
     "conda": ("pair", None, "(conda location, env the worker and GPU pad run in: a name in envs, else a conda env of that install)"),
     "disk": ("disk?", None, "(dir to check, alert below this many GB free, urgent below this many GB or None)"),
     "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh; run_task.sh's TASK_GPU_IDLE reads them)"),
-    "quick_tunnel": ("bool", False, "transfer files over the store's temporary tunnel (its quick) instead of its fixed address"),
-    "transfer_job": ("str?", None, "slurm: srun args for large transfers on a compute node"),
-    "env_job": ("str?", None, "slurm: srun args for building envs on a compute node; None = use transfer_job"),
+    "env_job": ("str?", None, "slurm: srun args for building envs on a compute node (required to build envs there)"),
     # roles
     "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (archive backups go to backup)"),
     "repo": ("str?", None, "hub: the project clone its timed commands use"),
@@ -33,7 +31,6 @@ MACHINE_FIELDS = {
     "data": ("str?", None, "store: data dir (home of results)"),
     "backup": ("str?", None, "backup: where archive backups go (data dir layout)"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
-    "quick": ("str?", None, "store: metrics address of the standing temporary tunnel to its file service (a cloudflared quick tunnel started with --metrics, such as http://127.0.0.1:20999); executors with quick_tunnel get the address it reports"),
     "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each pass hands them to it); empty = neither"),
     # execution
     "root": ("str?", None, "root (data, pkgs, code, queue, state, tmp); executors and the store need it"),

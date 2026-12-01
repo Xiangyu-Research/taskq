@@ -87,7 +87,7 @@ def usable(p, size, mtime_ns):
     except OSError:
         return None
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
-            or st.st_size != size or st.st_mtime_ns != mtime_ns):
+            or st.st_size != size or st.st_mtime_ns // proto.MTIME_RES != mtime_ns // proto.MTIME_RES):
         return None
     return st
 

@@ -251,8 +251,6 @@ def check_machines(r):
                 r.bad(g, f"env {en} in {where}: venv base {ev[2] if len(ev) > 2 else None!r} is not among this machine's envs")
             elif ev[0] == "conda" and not m.get("conda"):
                 r.bad(g, f"env {en} in {where} is conda but this machine has no conda=(dir, env)")
-        if isinstance(m.get("quick"), str) and not re.fullmatch(r"https?://[^/\s]+/?", m["quick"]):
-            r.bad(g, f"{where}: quick {m['quick']!r} is not an address like http://127.0.0.1:20999 (the temporary tunnel's metrics server)")
         if m.get("transfer") and _tup(m["transfer"], 2) and not TU.url_ok(m["transfer"][0]):
             r.bad(g, f"{where}: transfer's address {m['transfer'][0]!r} is not https (session tokens and files cross the network; "
                      f"plain http only to localhost)")
