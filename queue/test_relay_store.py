@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for relay_store.py cleanup (gc): build a fake root in a temp dir, run site_ops.py gc locally (as relay_remote.op
-calls it), and fake free space with the free argument. Also the store's pull: it takes only the task's own results from the
-executor's listing.
+"""Tests for inputs as plain files on an executor: site_ops have / place / gc / push run locally on a fake root (as
+relay_remote.op calls them; free space faked with the free argument), and the hub side of relay_store.py (gc, cold paths, file
+lists). Also the store's pull: it takes only the task's own results from the executor's listing.
     python3 queue/test_relay_store.py
 """
-import contextlib
-import hashlib
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -26,7 +22,6 @@ fixture.use()
 sys.path.insert(0, HERE)
 import relay_store as G  # noqa: E402
 import spec as S  # noqa: E402
-import proto  # noqa: E402
 
 GB = 10 ** 9
 
@@ -36,11 +31,6 @@ def ok(msg):
 
 
 SITE_OPS = os.path.join(HERE, "site_ops.py")
-
-
-def H(name):
-    """Test blob name (aa1, dd1, ...) → its sha256 name (blobs only accept 64 lowercase hex chars)."""
-    return hashlib.sha256(name.encode()).hexdigest()
 
 
 def local_rpy(root):
@@ -55,359 +45,180 @@ def local_rpy(root):
     return rpy
 
 
-def blob(R, name, size, suffix=""):
-    h = H(name)
-    p = os.path.join(R, "blobs", h[:2], h + suffix)
+def put(D, rel, size, mtime=None):
+    """A file of size bytes at D/rel (real blocks, so removing it frees space), mtime in seconds when given → its [rel, size,
+    mtime ns]."""
+    p = os.path.join(D, rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "wb") as f:
-        f.truncate(size)
-    return p
+        f.write(b"x" * size)
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return [rel, size, os.stat(p).st_mtime_ns]
 
 
-def build(tmp):
-    """→ (R, a file outside). Views ds_keep (points at aa1) and ds_old (points at bb1, cc1 (hard-linked), holds a 2000-byte
-    cache file and a link to a file outside R); blobs dd1 and ee1 are unreferenced (dd1 is older); ff1 has a hard link in an
-    old dir."""
-    R = os.path.join(tmp, "R")
-    outside = os.path.join(tmp, "old", "x.prob")
-    os.makedirs(os.path.dirname(outside))
+def have_place(tmp):
+    R = os.path.join(tmp, "hp")
+    D = os.path.join(R, "data")
+    rpy = local_rpy(R)
+    a = put(D, "ds/x/a.bin", 100)
+    b = put(D, "ds/x/b.bin", 100)
+    c = put(D, "ds/x/c.bin", 100)
+    with open(os.path.join(D, "ds/x/c.bin"), "r+b") as f:
+        f.write(b"y" * 100)
+    os.utime(os.path.join(D, "ds/x/c.bin"), ns=(c[2], c[2]))
+    os.makedirs(os.path.join(D, "ds/x/dir.bin"))
+    os.symlink(os.path.join(D, "ds/x/a.bin"), os.path.join(D, "ds/x/link.bin"))
+    want = [a, [b[0], 99, b[2]], c, [b[0], b[1], b[2] + 1], ["ds/x/none.bin", 1, 0], ["ds/x/dir.bin", 0, 0], ["ds/x/link.bin", *a[1:]]]
+    got = rpy("x", "have", dict(files=want))
+    assert got == ["ds/x/b.bin", "ds/x/b.bin", "ds/x/none.bin", "ds/x/dir.bin", "ds/x/link.bin"], got
+    ok("have: a regular file with the same size and mtime is there (stat only: changed content with the same size and mtime "
+       "counts as there); another size or mtime, missing, a dir or a link → not there")
+    assert not os.path.exists(os.path.join(R, "state", "hashes.db")) and not os.path.exists(os.path.join(R, "blobs"))
+    try:
+        rpy("x", "have", dict(files=[["../out", 1, 0]]))
+        raise AssertionError("expected a refusal")
+    except RuntimeError as e:
+        assert "bad path" in str(e), e
+    ok("have: a path through .. is refused")
+
+    import base64
+    texts = {"ds/x/params.json": base64.b64encode(b"{}").decode(), "ds/y/note.txt": base64.b64encode(b"hi").decode()}
+    r = rpy("x", "place", dict(texts=texts, files=[a, ["ds/x/late.bin", 5, 0]]))
+    assert r == dict(missing=["ds/x/late.bin"]), r
+    assert open(os.path.join(D, "ds/x/params.json")).read() == "{}" and open(os.path.join(D, "ds/y/note.txt")).read() == "hi"
+    assert not [f for dp, _, fs in os.walk(D) for f in fs if f.endswith(".tmp")]
+    ok("place: writes the texts (no temp file left) and reports the files still not there")
+    late = put(os.path.join(tmp, "src"), "ds/x/late.bin", 5)
+    os.makedirs(os.path.join(D, "ds/x"), exist_ok=True)
+    shutil.copy2(os.path.join(tmp, "src", "ds/x/late.bin"), os.path.join(D, "ds/x/late.bin"))
+    assert rpy("x", "place", dict(texts={}, files=[a, late])) == dict(missing=[])
+    ok("place: once every file is there, nothing is missing")
+
+
+def gc_local(tmp):
+    R = os.path.join(tmp, "gc")
+    D = os.path.join(R, "data")
+    rpy = local_rpy(R)
+    outside = os.path.join(tmp, "outside.bin")
     with open(outside, "wb") as f:
-        f.write(b"x" * 500)
-    pre = os.path.join(R, "data", "prepared")
-    for ds in ("ds_keep", "ds_old"):
-        os.makedirs(os.path.join(pre, ds, "PlanM_full"))
-    a = blob(R, "aa1", 1000)
-    os.symlink(a, os.path.join(pre, "ds_keep", "PlanM_full", "c1.prob"))
-    b = blob(R, "bb1", 1000)
-    os.symlink(b, os.path.join(pre, "ds_old", "PlanM_full", "c1.prob"))
-    c = blob(R, "cc1", 1000)
-    os.link(c, os.path.join(tmp, "old", "cc1_copy"))
-    os.symlink(c, os.path.join(pre, "ds_old", "PlanM_full", "c2.prob"))
-    with open(os.path.join(pre, "ds_old", "PlanM_full", "c1.npy"), "wb") as f:
-        f.truncate(2000)
-    with open(os.path.join(pre, "ds_old", "dataset.json"), "w") as f:
-        f.write("{}")
-    os.symlink(outside, os.path.join(pre, "ds_old", "ext.prob"))
-    d = blob(R, "dd1", 3000)
-    os.utime(d, (1000, 1000))
-    e = blob(R, "ee1", 3000)
-    os.utime(e, (2000, 2000))
-    f_ = blob(R, "ff1", 5000)
-    os.link(f_, os.path.join(tmp, "old", "ff1_copy"))
-    os.utime(f_, (10, 10))
-    res = os.path.join(R, "data", "results", "ds_keep", "frag_0")
-    os.makedirs(res)
-    os.symlink(e, os.path.join(res, "uses_ee1"))
-    return R, outside
+        f.write(b"o" * 5000)
+    put(D, "old/a/f1.bin", 8192)
+    put(D, "old/a/sub/f2.bin", 8192)
+    put(D, "mid/x/y/b.bin", 8192)
+    put(D, "new/c.bin", 8192)
+    put(D, "keep/d.bin", 8192)
+    os.makedirs(os.path.join(D, "lnk"))
+    os.symlink(outside, os.path.join(D, "lnk", "out.bin"))
+    cold = ["old/a", "gone/z.bin", "lnk/out.bin", "mid/x/y/b.bin", "new/c.bin"]
+    r = rpy("x", "gc", dict(soft_gb=100, free=200 * GB, cold=cold))
+    assert r == dict(freed=0, removed=[], free=200 * GB), r
+    assert os.path.exists(os.path.join(D, "old/a/f1.bin"))
+    ok("gc: free space at or above the soft limit → remove nothing")
+
+    r = rpy("x", "gc", dict(soft_gb=20000 / GB, free=0, cold=cold))
+    assert r["removed"] == ["old/a", "gone/z.bin", "lnk/out.bin", "mid/x/y/b.bin"], r
+    assert r["freed"] >= 3 * 8192 and r["free"] == r["freed"], r
+    assert not os.path.exists(os.path.join(D, "old/a")) and os.listdir(os.path.join(D, "mid")) == [] and os.path.isdir(os.path.join(D, "old"))
+    assert os.path.exists(os.path.join(D, "new/c.bin")) and os.path.exists(os.path.join(D, "keep/d.bin"))
+    assert os.path.getsize(outside) == 5000 and not os.path.lexists(os.path.join(D, "lnk", "out.bin"))
+    ok("gc: removes cold paths oldest first (a dir as a whole, empty parents too, never the first level under data) until the soft limit is free, then stops; "
+       "a path already gone counts as removed; a link is removed, never its target outside the data dir")
+
+    os.makedirs(os.path.join(tmp, "elsewhere", "e"))
+    put(os.path.join(tmp, "elsewhere"), "e/f.bin", 100)
+    os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(D, "via"))
+    r = rpy("x", "gc", dict(soft_gb=1, free=0, cold=["via/e/f.bin", "../x/y", "new/c.bin"]))
+    assert r["removed"] == ["new/c.bin"], r
+    assert os.path.exists(os.path.join(tmp, "elsewhere", "e", "f.bin"))
+    ok("gc: a path reached through a link out of the data dir, or through .., is left alone; the rest goes on")
+
+    put(D, "hl/h.bin", 8192)
+    os.link(os.path.join(D, "hl/h.bin"), os.path.join(tmp, "h_copy"))
+    r = rpy("x", "gc", dict(soft_gb=1, free=0, cold=["hl/h.bin"]))
+    assert r["removed"] == ["hl/h.bin"] and r["freed"] == 0, r
+    ok("gc: a file with another hard link is removed but frees nothing")
 
 
-def exists(R, name):
-    h = H(name)
-    return os.path.exists(os.path.join(R, "blobs", h[:2], h))
+def hub_side():
+    import hubstate as HS
+    calls = []
+
+    def op(name, what, data):
+        calls.append((name, what, data))
+        return dict(freed=1, removed=list(data["cold"]), free=data["free"])
+    budget, G.budget = G.budget, lambda name: None
+    try:
+        assert G.gc("site-res", ["a/b"], op, 0) is None and not calls
+    finally:
+        G.budget = budget
+    assert G.gc("site-res", [], op, 0) is None and not calls
+    assert G.gc("site-res", ["a/b"], op, 100 * GB) is None and not calls
+    r = G.gc("site-res", ["a/b", "c/d"], op, 99 * GB)
+    assert calls == [("site-res", "gc", dict(soft_gb=100, free=99 * GB, cold=["a/b", "c/d"]))] and r["removed"] == ["a/b", "c/d"], calls
+    ok("relay_store.gc: asks the machine only when it has a budget, something is cold and free space is below the soft limit")
+
+    st = dict(cold={"m": {"ds/a": 1.0, "ds/b/x.bin": 2.0, "ds/c": 3.0, "other/y": 4.0}})
+    hit = G.warm(st, "m", ["ds/a/f.bin", "ds/b", "ds/c"])
+    assert sorted(hit) == ["ds/a", "ds/b/x.bin", "ds/c"] and st["cold"] == {"m": {"other/y": 4.0}}, (hit, st)
+    G.warm(st, "m", ["other/y"])
+    assert st["cold"] == {}, st
+    ok("warm: takes the same, parent and child paths out of cold; an empty machine entry goes")
+
+    holder = {}
+
+    def add(st):
+        holder["id"] = G.put_files(["ds/b.bin", "ds/a.bin", "ds/a.bin"])
+        st.setdefault("keys", {}).setdefault("m", {})["t/1"] = dict(files=holder["id"], views=[], placed=["ds/a.bin"])
+    G.update_state(add)
+    k = G.keys_of(G.load_state(), "m")["t/1"]
+    assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
+    G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
+    assert HS.files(holder["id"]) == []
+    ok("put_files / files_of: a sorted list of input files stored once by id; a list no record names is removed")
+
+
+def push_local(tmp):
+    """push from a store root to the hub machine (ssh None: a local copy), into data and pkgs."""
+    import mtab as M
+    home = os.path.join(tmp, "push_home")
+    troot = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""))
+    srcd = os.path.join(tmp, "push_src")
+    a = put(srcd, "ds/p/a.bin", 300, mtime=1_000_000)
+    b = put(srcd, "ds/p/b.bin", 400, mtime=1_000_000)
+    files = [[a[0], os.path.join(srcd, a[0])], [b[0], os.path.join(srcd, b[0])]]
+
+    def push(fs, into="data"):
+        r = subprocess.run([sys.executable, SITE_OPS, "push"], capture_output=True, text=True, cwd=REPO, timeout=120,
+                           env=dict(os.environ, TASKQ_ROOT=os.path.join(tmp, "push_root"), HOME=home),
+                           input=json.dumps(dict(to=M.hub(), files=fs, into=into)))
+        return r.returncode, S.json_in(r.stdout), r.stderr
+    put(os.path.join(troot, "data"), "ds/p/b.bin", 17)
+    rc, res, err = push(files)
+    assert rc == 0 and res == [], (rc, res, err[-300:])
+    rpy = local_rpy(troot)
+    assert rpy("x", "have", dict(files=[a, b])) == [], "both there with the store's size and mtime"
+    assert os.stat(os.path.join(troot, "data", a[0])).st_ino == os.stat(os.path.join(srcd, a[0])).st_ino
+    assert not os.listdir(os.path.join(tmp, "push_root", "tmp"))
+    ok("push: files land at their relative paths under the target's data dir (same host: hard links), a partial file there "
+       "(copied halfway) is replaced, and the temp link tree is removed")
+    rc, res, err = push(files[:1], into="pkgs")
+    assert rc == 0 and res == [] and os.path.isfile(os.path.join(troot, "pkgs", a[0])), (rc, res, err[-300:])
+    rc, res, err = push(files[:1], into="state")
+    assert rc and res is None and "cannot push into" in err, (rc, res, err[-300:])
+    ok("push: into pkgs as well; anything but data or pkgs is refused")
 
 
 def main():
     tmp = fixture.tmpdir(prefix="test_relay_store_")
     try:
-        R, outside = build(tmp)
-        rpy = local_rpy(R)
-        keep = ["prepared/ds_keep"]
-        r = G.gc("x", keep, rpy, soft_gb=100, free=200 * GB)
-        assert r["freed"] == 0 and not r["removed_views"] and r["removed_blobs"] == 0, r
-        assert os.path.isdir(os.path.join(R, "data", "prepared", "ds_old"))
-        ok("free space above the soft limit: change nothing")
-
-        soft = 1e-6  # 1000 bytes
-        r = G.gc("x", keep, rpy, soft_gb=soft, free=0)
-        assert r["removed_views"] == ["prepared/ds_old"], r
-        assert os.path.isdir(os.path.join(R, "data", "prepared", "ds_keep"))
-        assert not os.path.exists(os.path.join(R, "data", "prepared", "ds_old"))
-        assert r["freed"] == 2002 + 0 and r["removed_blobs"] == 0, r  # cache 2000 + dataset.json 2; removing views is already above the soft limit
-        assert all(exists(R, h) for h in ("aa1", "bb1", "cc1", "dd1", "ee1", "ff1"))
-        assert os.path.getsize(outside) == 500
-        ok("below the soft limit, remove views not in keep first (never follow links to delete targets); stop before removing blobs")
-
-        R, outside = build(fixture.tmpdir(dir=tmp))
-        rpy = local_rpy(R)
-        r = G.gc("x", keep, rpy, soft_gb=5000 / GB, free=0)
-        assert r["removed_views"] == ["prepared/ds_old"], r
-        assert not exists(R, "dd1") and exists(R, "bb1"), r
-        assert exists(R, "aa1") and exists(R, "ee1"), "blobs in use are kept"
-        assert exists(R, "cc1") and exists(R, "ff1"), "nlink > 1 is kept"
-        assert os.path.getsize(outside) == 500
-        assert r["freed"] == 2002 + 3000 and r["removed_blobs"] == 1, r
-        ok("then remove unreferenced blobs, oldest first; keep ones in use or hard-linked elsewhere, and never touch outside R")
-
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        os.makedirs(os.path.join(R, "state", "pins"))
-        with open(os.path.join(R, "state", "pins", "t__a.json"), "w") as f:
-            json.dump([H("dd1")], f)
-        part = blob(R, "gg1", 4000, ".tunnelpart")
-        r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=0)
-        assert exists(R, "dd1") and os.path.exists(part) and not exists(R, "bb1"), r
-        os.utime(os.path.join(R, "state", "pins", "t__a.json"), (1000, 1000))
-        os.utime(part, (1000, 1000))
-        r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=0)
-        assert not exists(R, "dd1") and not os.path.exists(part), r
-        ok("keep blobs pinned by a staging task and half-transferred temp files; stop honouring pins after 12 hours and temp files after a day")
-
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=0)
-        assert exists(R, "aa1") and exists(R, "ee1") and exists(R, "cc1") and exists(R, "ff1")
-        assert not exists(R, "bb1") and not exists(R, "dd1") and r["removed_blobs"] == 2
-        ok("when the soft limit cannot be reached, remove what can be removed and stop; keep ones in use")
-
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        D = os.path.join(R, "data")
-        for v in ("in/aaa", "in/bbb", "in/ccc", "models/a/td/frag_0"):
-            os.makedirs(os.path.join(D, v))
-            os.symlink(blob(R, v.replace("/", "_"), 10), os.path.join(D, v, "f.dat"))
-        open(os.path.join(D, "in/ccc/.incomplete"), "w").close()
-        reg = ["in/aaa", "in/bbb", "in/ccc", "in/gone", "models/a/td/frag_0", "../x", "in"]
-        r = G.gc("x", keep + ["in/bbb"], local_rpy(R), soft_gb=1e-6, free=0, views=reg)
-        assert r["removed_views"] == ["in/aaa", "in/gone", "models/a/td/frag_0", "prepared/ds_old"], r
-        assert not os.path.exists(os.path.join(D, "in/aaa")) and os.path.exists(os.path.join(D, "in/bbb/f.dat"))
-        assert os.path.exists(os.path.join(D, "in/ccc/f.dat")) and os.path.isdir(os.path.join(D, "models/a/td"))
-        assert os.path.isdir(os.path.dirname(R)) and os.path.isdir(os.path.join(D, "in"))
-        ok("registered task views are cleaned too: keep ones in keep and half-built ones (.incomplete); report views already gone so the registry drops them; reject out-of-bounds and single-level paths")
-
-        # root reached through a symlink (view links point at the symlink path): blobs in use are still recognized
-        real = fixture.tmpdir(dir=tmp)
-        R, _ = build(real)
-        link = os.path.join(tmp, "Rlink")
-        os.symlink(R, link)
-        pre = os.path.join(R, "data", "prepared", "ds_keep", "PlanM_full", "c1.prob")
-        os.remove(pre)
-        os.symlink(os.path.join(link, "blobs", H("aa1")[:2], H("aa1")), pre)
-        r = G.gc("x", keep, local_rpy(link), soft_gb=1.0, free=0)
-        assert exists(R, "aa1") and exists(R, "ee1") and not exists(R, "dd1"), r
-        ok("blobs in use are kept when the root is reached through a symlink")
-
-        # when keep is a deeper (or higher) level in a view, neither that view nor views under it are removed
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        D = os.path.join(R, "data")
-        os.makedirs(os.path.join(D, "in/up/sub"))
-        os.symlink(blob(R, "up1", 10), os.path.join(D, "in/up/sub/f.dat"))
-        r = G.gc("x", ["prepared/ds_keep/PlanM_full", "in/up/sub"], local_rpy(R), soft_gb=1e-6, free=0, views=["in/up"])
-        assert os.path.exists(os.path.join(D, "prepared/ds_keep/PlanM_full/c1.prob")), r
-        assert os.path.exists(os.path.join(D, "in/up/sub/f.dat")), r
-        assert "prepared/ds_old" in r["removed_views"] and "prepared/ds_keep" not in r["removed_views"], r
-        r = G.gc("x", ["prepared"], local_rpy(R), soft_gb=1e-6, free=0)
-        assert os.path.isdir(os.path.join(D, "prepared/ds_keep")), r
-        ok("keep is a level below or above a view: that view is kept")
-
-        # Slurm: R/blobs is a symlink to another disk (/scr): remove unreferenced, unpinned blobs per the budget as usual; never touch things outside the blob dirs, not named by hash, or links
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        scr = fixture.tmpdir(dir=tmp)
-        os.rmdir(scr)
-        os.rename(os.path.join(R, "blobs"), scr)
-        os.symlink(scr, os.path.join(R, "blobs"))
-        os.makedirs(os.path.join(R, "state", "pins"))
-        with open(os.path.join(R, "state", "pins", "t__a.json"), "w") as f:
-            json.dump([H("ee1")], f)
-        os.remove(os.path.join(R, "data", "results", "ds_keep", "frag_0", "uses_ee1"))
-        d2 = H("dd1")[:2]
-        stray = [os.path.join(scr, "notes.txt"), os.path.join(scr, d2, "x1"), os.path.join(scr, d2, "sub", H("dd2"))]
-        for p_ in stray:
-            os.makedirs(os.path.dirname(p_), exist_ok=True)
-            open(p_, "wb").write(b"z" * 100)
-            os.utime(p_, (1, 1))
-        os.symlink(outside, os.path.join(scr, d2, H("dd9")))
-        r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=0)
-        assert not exists(R, "dd1") and not exists(R, "bb1") and r["removed_blobs"] == 2, r
-        assert exists(R, "aa1") and exists(R, "ee1") and exists(R, "cc1") and exists(R, "ff1"), r
-        assert all(os.path.exists(p_) for p_ in stray) and os.path.getsize(outside) == 500, r
-        ok("blob dir is a symlink to another disk: remove unreferenced, unpinned blobs as usual; keep ones in use, pinned or hard-linked, and never touch non-hash names or link targets")
-
-        # removing views and building views (site_ops view) take the same lock
-        import fcntl
-        import time
-        R, _ = build(fixture.tmpdir(dir=tmp))
-        os.makedirs(os.path.join(R, "state"))
-        lk = open(os.path.join(R, "state", "view.lock"), "w")
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        p = subprocess.Popen([sys.executable, SITE_OPS, "gc"], cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                             env=dict(os.environ, TASKQ_ROOT=R))
-        p.stdin.write(json.dumps(dict(soft_gb=1e-6, keep=keep, free=0, views=[], scan=["prepared"])))
-        p.stdin.close()
-        time.sleep(1)
-        held = p.poll() is None and os.path.isdir(os.path.join(R, "data", "prepared", "ds_old"))
-        fcntl.flock(lk, fcntl.LOCK_UN)
-        lk.close()
-        p.wait(timeout=60)
-        assert held and p.returncode == 0 and not os.path.exists(os.path.join(R, "data", "prepared", "ds_old")), held
-        ok("cleanup waits for the view lock (view.lock) when removing views")
-
-        gc_pins_read_once(tmp)
-        gc_envs(tmp)
-        gc_orphans(tmp)
+        have_place(tmp)
+        gc_local(tmp)
+        hub_side()
+        push_local(tmp)
         pull_listing(tmp)
-
-        b0, G.budget = G.budget, lambda n: None
-        try:
-            assert G.gc("site-slurm2", keep, lambda *a, **k: 1 / 0) is None
-        finally:
-            G.budget = b0
-        ok("machines without budget are not cleaned")
-
-        seen = []
-        G.gc("x", keep, lambda name, what, data=None, **kw: seen.append(kw.get("timeout")), soft_gb=1.0, free=0)
-        G.gc("x", keep, lambda name, what, data=None, **kw: seen.append(kw.get("timeout")), soft_gb=1.0, free=0, orphans=True)
-        import relay_transfer as RT
-        assert seen == [None, G.proto.ORPHAN_GC_TIMEOUT] and RT.missing_timeout(0) == 600 and RT.missing_timeout(27000) == 1950, seen
-        ok("timeouts: the orphan sweep (whole data and blob dirs) gets ORPHAN_GC_TIMEOUT, other cleanups the site op default; missing grows with the file count")
-        sweep_apart()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print("all passed")
-
-
-def sweep_apart():
-    import relay as R
-    import types
-    order = []
-    fm = types.SimpleNamespace(executors=lambda: ["store", "b"], paused=lambda n: False, hub=lambda: "h", store=lambda: "store")
-    stub = dict(M=fm, taskq=types.SimpleNamespace(queue_host=lambda: "q"), prune_bundles=lambda b: None,
-                wanted_bundle=lambda: ("bid", "path"), log=lambda lines, n: None,
-                assign=lambda s, c, stuck, placed=None: (placed.update(keys={"k": "b: full"}, by_site={"k": [("b", "full")]}), ({}, {"b": "full"}))[1],
-                prepare=lambda s, n, dry: (order.append(("prepare", n)), dict(rs={}))[1],
-                finish=lambda s, n, c, more, why, dry: (order.append(("finish", n)), ([f"{n} sent"], {}))[1],
-                cleanup=lambda n, rs, orphans=False: (order.append(("sweep", n, orphans)), ([f"{n} swept"], True))[1],
-                remote_status=lambda n: {"free": 1})
-    saved = {k: getattr(R, k) for k in stub}
-    try:
-        for k, v in stub.items():
-            setattr(R, k, v)
-        s = dict(ok={"h": True}, taskq={"q": {"tasks": []}})
-        R.run_all(s)
-        assert order == [("prepare", "store"), ("prepare", "b"), ("finish", "store"), ("finish", "b")], order
-        order.clear()
-        pl = R.HS.placement()
-        assert pl.get("keys") == {"k": "b: full"} and pl.get("by_site") == {"k": [["b", "full"]]} and pl.get("sites") == {"b": "full"}, pl
-        R.run_all(s, dry=True)
-        assert R.HS.placement()["t"] == pl["t"], pl
-        ok("each real pass records why the assignment sent each task nowhere (taskq show reads it); a dry pass does not")
-        order.clear()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            assert R.sweep() == 0
-        assert order == [("sweep", "store", True)] and "store swept" in out.getvalue(), (order, out.getvalue())
-        R.remote_status = lambda n: None
-        with contextlib.redirect_stderr(io.StringIO()):
-            assert R.sweep() == 1
-        ok("the store's orphan sweep is never part of a pass (run_all): taskq internal sweep runs it on the store alone; status unreadable -> exit 1")
-    finally:
-        for k, v in saved.items():
-            setattr(R, k, v)
-    calls = []
-    sst = (R.ST.load_state, R.ST.update_state)
-    try:
-        R.ST.load_state, R.ST.update_state = (lambda: {}), (lambda fn: None)
-        g0, rc0 = R.ST.gc, R.RM.conf
-        R.RM.conf = lambda n: dict(label=n)
-        R.ST.gc = lambda *a, **k: (calls.append(k["orphans"]), None)[1]
-        assert R.cleanup("x", {}) == ([], False) and R.cleanup("x", {}, orphans=True) == ([], False) and calls == [False, True], calls
-        R.ST.gc = lambda *a, **k: 1 / 0
-        msgs, freed = R.cleanup("x", {}, orphans=True)
-        assert not freed and "cleanup failed" in msgs[0], msgs
-        R.ST.gc = lambda *a, **k: dict(removed_views=[], removed_blobs=3, freed=5e9, free=9e9)
-        msgs, freed = R.cleanup("x", {}, orphans=True)
-        assert freed and "3 blobs" in msgs[0], msgs
-    finally:
-        R.ST.load_state, R.ST.update_state = sst
-        R.ST.gc, R.RM.conf = g0, rc0
-    ok("cleanup: hands orphans on to the store's gc; a failure or what was removed comes back as text")
-
-
-def gc_orphans(tmp):
-    """The store's orphan sweep: with plenty of space, blobs whose data-dir hard link is gone (one link, no view, not pinned) are
-    removed once their ctime is old enough; blobs still linked from the data dir, used by a view or pinned stay; no view is removed."""
-    R, outside = build(fixture.tmpdir(dir=tmp))
-    D = os.path.join(R, "data")
-    data = os.path.join(tmp, "store_data_" + os.path.basename(os.path.dirname(R)))
-    os.makedirs(data)
-    linked = blob(R, "st_linked", 700)
-    os.link(linked, os.path.join(data, "kept.npz"))
-    gone = blob(R, "st_gone", 900)
-    os.link(gone, os.path.join(data, "pruned.npz"))
-    os.remove(os.path.join(data, "pruned.npz"))  # pruned from the data dir: only the blob holds it now
-    pinned = blob(R, "st_pinned", 400)
-    os.makedirs(os.path.join(R, "state", "pins"), exist_ok=True)
-    with open(os.path.join(R, "state", "pins", "k.json"), "w") as f:
-        json.dump([H("st_pinned")], f)
-    stat_rec = gone + proto.BLOB_STAT
-    open(stat_rec, "w").close()
-    keep = ["prepared/ds_keep"]
-    big = 5000  # GB: far above any soft limit
-    r = G.gc("x", keep, local_rpy(R), soft_gb=1.0, free=big * GB, orphans=True)
-    assert r["removed_blobs"] == 0 and not r["removed_views"] and exists(R, "st_gone"), r
-    ok("orphan sweep: an orphan whose link went away less than ORPHAN_KEEP ago stays")
-    r = local_rpy(R)("x", "gc", dict(soft_gb=1.0, keep=keep, free=big * GB, views=[], scan=["prepared"], orphans=0))
-    want = {"dd1", "st_gone", "st_pinned"}  # dd1 is unreferenced with one link in the fixture: an orphan too
-    assert not exists(R, "st_gone") and not exists(R, "dd1") and not os.path.exists(stat_rec), r
-    assert r["removed_blobs"] == 2 and r["freed"] == 900 + 3000 and not r["removed_views"], r
-    assert all(exists(R, h) for h in ("aa1", "bb1", "cc1", "ee1", "ff1", "st_linked", "st_pinned")), want
-    assert os.path.isdir(os.path.join(D, "prepared", "ds_old")) and os.path.getsize(outside) == 500
-    ok("orphan sweep with plenty of space: removes only one-link blobs no view uses and nobody pinned (and their records); "
-       "views, linked, used and pinned blobs stay")
-    b0, G.budget = G.budget, lambda n: None
-    try:
-        assert G.gc("x", keep, local_rpy(R), free=big * GB, orphans=True)["removed_blobs"] == 0
-        assert G.gc("x", keep, lambda *a, **k: 1 / 0) is None
-    finally:
-        G.budget = b0
-    ok("orphan sweep also runs on a store without budget (no space-based cleanup there)")
-
-
-def gc_envs(tmp):
-    """While an env is being built: wheels and conda packages it uses are pinned in pins/env.<env>.json and kept; built envs
-    under R/envs are never touched by cleanup."""
-    R = os.path.join(tmp, "Renv")
-    os.makedirs(os.path.join(R, "data", "prepared"))
-    h1, h2 = H("a1"), H("b2")
-    for n in ("a1", "b2"):
-        os.utime(blob(R, n, GB // 100), (1000, 1000))
-    envd = os.path.join(R, "envs", "base")
-    os.makedirs(os.path.join(envd, "lib"))
-    for f in ("lib/big.so", ".ok"):
-        with open(os.path.join(envd, f), "wb") as fh:
-            fh.truncate(GB // 50)
-        os.utime(os.path.join(envd, f), (1000, 1000))
-    local_rpy(R)("x", "pin", dict(key=proto.safe("env.base"), hashes=[h1]))
-    r = G.gc("x", [], local_rpy(R), soft_gb=1e-6, free=0)
-    assert os.path.exists(os.path.join(R, "blobs", h1[:2], h1)) and not os.path.exists(os.path.join(R, "blobs", h2[:2], h2)), r
-    assert sorted(os.listdir(envd)) == [".ok", "lib"] and os.path.getsize(os.path.join(envd, "lib", "big.so")) == GB // 50, r
-    ok("GC: blobs pinned by an env build are kept, unpinned ones removed; built envs under R/envs (however large or old) are never touched")
-
-
-def gc_pins_read_once(tmp):
-    """Check pins before removing each blob: do not reread when pins did not change (GC is slow with hundreds of blobs and
-    dozens of pins); pinned ones are still kept."""
-    import time
-    R = os.path.join(tmp, "Rpins")
-    os.makedirs(os.path.join(R, "data", "prepared"))
-    hs = [H(f"p{i}") for i in range(200)]
-    for i in range(200):
-        os.utime(blob(R, f"p{i}", 10), (1000, 1000))
-    pd = os.path.join(R, "state", "pins")
-    os.makedirs(pd)
-    for i in range(20):
-        with open(os.path.join(pd, f"t__{i}.json"), "w") as f:
-            json.dump(hs[i * 5:i * 5 + 1], f)
-    old = time.time() - 60
-    os.utime(pd, (old, old))
-    hook = ("import json\n_l=json.load\n_n=[0]\n"
-            "def _load(*a,**k):\n    _n[0]+=1\n    return _l(*a,**k)\n"
-            "json.load=_load\nimport atexit,sys\natexit.register(lambda: sys.stderr.write('LOADS=%d\\n'%_n[0]))\n"
-            "import runpy\nsys.argv=[sys.argv[1],'gc']\nrunpy.run_path(sys.argv[0],run_name='__main__')")
-    r = subprocess.run([sys.executable, "-c", hook, SITE_OPS], cwd=REPO, capture_output=True, text=True, env=dict(os.environ, TASKQ_ROOT=R),
-                       input=json.dumps(dict(soft_gb=1e6, keep=[], free=0, views=[], scan=["prepared"])))
-    assert r.returncode == 0, r.stderr
-    loads = int(r.stderr.split("LOADS=")[1].split()[0])
-    left = [h for h in hs if os.path.exists(os.path.join(R, "blobs", h[:2], h))]
-    assert left == hs[0:100:5], left
-    assert loads <= 3 * 20, f"read pins {loads} times (20 pins, 180 blobs removed)"
-    ok("GC: pins are not reread when unchanged, and pinned blobs are still kept")
 
 
 def pull_listing(tmp):

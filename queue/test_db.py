@@ -151,23 +151,8 @@ ok("compact: mostly free pages (a dropped table) -> VACUUM gives them back, tabl
    _n > 10e6 and _c.execute("PRAGMA freelist_count").fetchone()[0] == 0 and D.has(_c, "log"))
 _c.close()
 
-# the sha256 cache is on the store (site_ops.hashes), not in the hub database
 ok("schema 2: no hash table in the hub database",
    db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='hash'").fetchone()[0] == 0)
-import site_ops as SO  # noqa: E402
-R = os.path.join(T, "store_root")
-f = os.path.join(T, "blob.dat")
-open(f, "wb").write(b"abc")
-h = SO.hashes(R, [f])[f]
-HD = SO.sub(R, "hashes")
-rows = lambda: sqlite3.connect(HD).execute("SELECT k, sha FROM hash").fetchall()  # noqa: E731
-ok("site_ops.hashes: right hash, cached in the root's state/hashes.db keyed by path, size, mtime",
-   h.startswith("ba7816bf") and HD == os.path.join(R, "state", "hashes.db") and len(rows()) == 1 and rows()[0][1] == h)
-with sqlite3.connect(HD) as c:
-    c.execute("UPDATE hash SET sha='cached'")
-ok("site_ops.hashes: an unchanged file is not read again", SO.hashes(R, [f])[f] == "cached")
-open(f, "wb").write(b"abcd")
-ok("site_ops.hashes: a changed file (size, mtime) is hashed again", SO.hashes(R, [f])[f].startswith("88d4266f") and len(rows()) == 2)
 
 # hub bookkeeping (hubstate.py)
 import hubstate as HS  # noqa: E402
@@ -177,18 +162,19 @@ ok("sites: one row per executor, the last write wins", HS.sites() == {"a": dict(
 
 
 def place(st):
-    st.setdefault("keys", {}).setdefault("a", {})["k1"] = dict(recipe="r", linkset=HS.put_links("L1", {"p": "h"}) or "L1")
-    st["keys"]["a"]["k2"] = dict(recipe="r", linkset="L2")
-    HS.put_links("L2", {"q": "h"})
-    HS.put_links("L9", {"z": "h"})  # named by no record
-    st["views"] = {"a": {"v": 1}}
+    HS.put_files("L1", ["p"])
+    st.setdefault("keys", {}).setdefault("a", {})["k1"] = dict(recipe="r", files="L1")
+    st["keys"]["a"]["k2"] = dict(recipe="r", files="L2")
+    HS.put_files("L2", ["q"])
+    HS.put_files("L9", ["z"])  # named by no record
+    st["cold"] = {"a": {"v/w": 1}}
     return "out"
 
 
-ok("update_relay: returns what fn returned; records, views and the link sets they name are kept, others removed",
-   HS.update_relay(place) == "out" and HS.relay() == dict(keys={"a": {"k1": dict(recipe="r", linkset="L1"), "k2": dict(recipe="r", linkset="L2")}},
-                                                         views={"a": {"v": 1}})
-   and HS.links("L1") == {"p": "h"} and HS.links("L9") == {} and HS.links("nope") == {})
+ok("update_relay: returns what fn returned; records, cold paths and the file lists records name are kept, others removed",
+   HS.update_relay(place) == "out" and HS.relay() == dict(keys={"a": {"k1": dict(recipe="r", files="L1"), "k2": dict(recipe="r", files="L2")}},
+                                                         cold={"a": {"v/w": 1}})
+   and HS.files("L1") == ["p"] and HS.files("L9") == [] and HS.files("nope") == [])
 
 
 def bad(st):
@@ -200,9 +186,9 @@ try:
     HS.update_relay(bad)
 except RuntimeError:
     pass
-ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"} and HS.links("L2") == {"q": "h"})
+ok("update_relay: fn fails half way -> nothing changes (one transaction)", set(HS.relay()["keys"]["a"]) == {"k1", "k2"} and HS.files("L2") == ["q"])
 HS.update_relay(lambda st: st["keys"]["a"].pop("k2"))
-ok("update_relay: a dropped record goes, and so does the link set only it named", set(HS.relay()["keys"]["a"]) == {"k1"} and HS.links("L2") == {})
+ok("update_relay: a dropped record goes, and so does the file list only it named", set(HS.relay()["keys"]["a"]) == {"k1"} and HS.files("L2") == [])
 
 # newer schema → read-only
 db.execute(f"PRAGMA user_version={D.VERSION + 1}")

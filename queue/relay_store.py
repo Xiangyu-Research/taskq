@@ -92,8 +92,9 @@ def ancestors(paths):
 
 
 def droppable(keys, key, paths):
-    """Paths in paths that can be removed when dropping key: keep ones still used by other tasks (same, parent or child)."""
-    used = set().union(*[paths_of(k) for r, k in keys.items() if r != key]) if len(keys) > 1 else set()
+    """Paths in paths that can be removed when dropping key (None: no task is being dropped): keep ones still used by any
+    other task in keys (same, parent or child)."""
+    used = set().union(*[paths_of(k) for r, k in keys.items() if r != key])
     anc = ancestors(used)
     return sorted(p for p in paths if not overlaps(p, used, anc))
 

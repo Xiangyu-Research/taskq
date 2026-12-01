@@ -61,9 +61,7 @@ LITERALS = {
     "taskq_stage_": r"taskq_stage_",
     "taskq_gpu_pad_": r"taskq_gpu_pad_",
     "@@JSON": r"@@JSON",
-    "view.lock": r"view\.lock",
-    "state/pins": r"""state/pins|['"]state['"],\s*['"]pins['"]""",  # reading it as a proto.ROOT key (sub(R, "pins")) does not count
-    ".incomplete": r"\.incomplete",
+    "data.lock": r"data\.lock",
     "MANIFEST.json": r"MANIFEST\.json",
     "code/current": r"code/current",
     ".relay_in": r"\.relay_in",
@@ -107,7 +105,6 @@ class ProtoAlone(unittest.TestCase):
 
     def test_safe(self):
         self.assertEqual(proto.safe("D/T/0"), "D__T__0")
-        self.assertEqual(proto.blob("abcdef"), "blobs/ab/abcdef")
 
     def test_claim_alive(self):
         now = 10_000.0

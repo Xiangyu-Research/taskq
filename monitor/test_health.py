@@ -78,29 +78,6 @@ ok("everything fine: no problems", ids(snap()) == set())
 
 ok("the hub's jobs not readable here (None): no problem", ids(snap(jobs={"hub": None, PH: None})) == set())
 
-SD, SID = fixture.tmpdir(), H.alert_id("health", "sweep", H.M.store())
-
-
-def sweep(cmd):
-    return JB.start(SD, f"relay_sweep:{H.M.store()}", cmd, step="relay_sweep", key=H.M.store(), to=H.M.store(),
-                    label="the store's orphan sweep")
-
-
-j1 = wait_end(SD, sweep("exit 3"))["id"]
-P = H.check(snap(jobs={"hub": JB.jobs(SD)}))
-ok("the newest orphan sweep (a hub job) failed -> reported with its job and exit code, how to read its output; pushed",
-   P.get(SID, {}).get("data") == dict(job=j1, rc=3) and f"taskq jobs log {j1}" in P[SID]["msg"] and "exit 3" in P[SID]["msg"]
-   and H.proto.alert_push(SID, P[SID]["data"]), P.get(SID))
-j2 = sweep("sleep 30")
-ok("a sweep running again: the older failure is not reported", SID not in H.check(snap(jobs={"hub": JB.jobs(SD)})))
-JB.stop(SD, j2)
-wait_end(SD, j2)
-P = H.check(snap(jobs={"hub": JB.jobs(SD)}))
-ok("the newest sweep stopped -> reported as stopped by hand", P.get(SID, {}).get("data", {}).get("job") == j2 and "stopped by hand" in P[SID]["msg"],
-   P.get(SID))
-wait_end(SD, sweep("true"))
-ok("the newest sweep succeeded -> nothing reported", SID not in H.check(snap(jobs={"hub": JB.jobs(SD)})))
-
 s = snap(src={"hub": {"tasks": {}, "errors": {MEN0: "OSError: [Errno 5] Input/output error"}}})
 ok("reading task status on the store failed (collect errors) -> reported separately, not as unreadable", "readerr:hub" in ids(s) and "unread:hub" not in ids(s))
 

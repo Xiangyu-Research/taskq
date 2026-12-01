@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for relay.py: per-check decisions (plan, assign, topup) with fake hub and remote state; the order results are moved
-into the data dir (site_ops.place); an end-to-end run with a local store and a fake remote (site-slurm2, fake ssh and srun,
-tunnel on 127.0.0.1); and single site_ops operations (view, list, ingest, drop with reference counting). Config is a copy of
+into the data dir (site_ops.place); an end-to-end run with a local store and a fake remote (site-slurm2, fake ssh, tunnel on
+127.0.0.1); and single site_ops operations (place, list, drop with reference counting). Config is a copy of
 testdata/ with temp roots and data dirs; bundled Python files are checked with the local bundle_check env, or the current Python.
 Run: python3 queue/test_relay.py"""
 import contextlib
@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,7 @@ with open(os.path.join(CONF, "machines.py")) as f:
     mt = re.sub(r"^FAKE = .*$", f"FAKE = {fixture.FIX!r}", f.read(), count=1, flags=re.M)
 with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(mt + f'\nMACHINES["hub"].update(root={HROOT!r}, data={TN.ROOT!r}, conda=({CONDA!r}, "base0"))\n'
-            f'MACHINES["site-slurm2"].update(root={RROOT!r}, conda=({CONDA!r}, "pt"), transfer_job="-p test")\n')
+            f'MACHINES["site-slurm2"].update(root={RROOT!r}, conda=({CONDA!r}, "pt"))\n')
 os.environ["TASKQ_CONFIG"] = CONF
 
 FAKE = os.path.join(T, "fake_ssh")
@@ -74,12 +75,6 @@ with open(FAKE, "w") as f:  # fake ssh: skip -o, answer -O check (down while the
     f.write(f'#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n[[ $1 == -O ]] && {{ [[ -e {T}/master_down ]] && exit 255; exit 0; }}\n'
             f'shift\ncd / && exec env {UNSET} bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
-with open(os.path.join(BIN, "srun"), "w") as f:  # fake srun: skip options and run from the python3 / bash argument on
-    f.write(f"#!{sys.executable}\nimport os,sys\na=sys.argv[1:]\n"
-            f"open({os.path.join(T, 'srun_args')!r},'a').write(' '.join(a)+chr(10))\n"
-            f"if os.path.exists({os.path.join(T, 'no_slot')!r}):\n    sys.stderr.write('srun: error: Unable to allocate resources: Immediate')\n    sys.exit(1)\n"
-            "i=next(i for i,x in enumerate(a) if x.endswith('python3') or x=='bash')\nos.execvp(a[i],a[i:])\n")
-os.chmod(os.path.join(BIN, "srun"), 0o755)
 os.makedirs(os.path.join(CONDA, "bin"))
 os.symlink(relay_bundle.check_python() or sys.executable, os.path.join(CONDA, "bin", "python3"))
 Q = "hub"  # machine holding the hub queue (taskq.queue_host())
@@ -344,15 +339,6 @@ def test_plan():
     ok("not staged yet → start staging; staging → wait; failure → start again, after 3 or when stopped by hand → alert (taskq jobs log, taskq retry) "
        "and keep the claim; jobs from before the claim do not count; failures before the code last changed (bundle_since) do not count; "
        "a lost job (the hub restarted under it) → start again at once, not counted as a failure")
-    now = time.time()
-    ns = lambda ended: sj("failed", rc=relay.NOSLOT_RC, started=now - 1800, ended=ended)  # noqa: E731
-    acts, stuck = relay.plan(S0([mtask(K, since=now - 3600)], [ns(now - proto.STAGE_RETRY - 60)]), NAME, RS(), {})
-    assert ops(acts) == [("beat", K), ("stage", K)] and not stuck, (acts, stuck)
-    acts, stuck = relay.plan(S0([mtask(K, since=now - 3600)], [ns(now - 60)]), NAME, RS(), {})
-    assert ops(acts) == [("beat", K)] and not stuck, (acts, stuck)
-    acts, stuck = relay.plan(S0([mtask(K, since=now - 4 * 3600)], [ns(now - proto.STAGE_RETRY - 60)]), NAME, RS(), {})
-    assert ops(acts) == [("beat", K), ("stage", K)] and f"site:{NAME}:stage" in stuck, (acts, stuck)
-    ok("staging found no slot (exit stage_later) → staged again STAGE_RETRY after it ended, without alerting; alert only after 3 hours of claims without a slot")
 
     acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "done")), st)
     assert ops(acts) == [("beat", K), ("fetch", K)], acts
@@ -606,7 +592,7 @@ def test_plan():
     assert ops(acts) == [("release", K)], acts
     acts, stuck = relay.plan(S0([mtask(K, "stopped")], [sj("running")]), NAME, RS(), {})
     assert ops(acts) == [("beat", K)] and not stuck, (acts, stuck)
-    for done in (sj("done"), sj("failed", rc=relay.NOSLOT_RC), sj("failed"), sj("stopped"), sj("lost")):
+    for done in (sj("done"), sj("failed"), sj("stopped"), sj("lost")):
         acts, stuck = relay.plan(S0([mtask(K, "stopped")], [done]), NAME, RS(), {})
         assert ops(acts) == [("release", K)] and not stuck, (done, acts, stuck)
     acts, _ = relay.plan(S0([mtask(K, "stopped")], [sj("running")]), NAME, RS(rtask(A, "free")), st)
@@ -771,20 +757,13 @@ def test_assign():
 
         on = (rtask(K, "claimed", "1"), rtask("D9_h/tr/0", "done"), rtask("D9_h/tr/1", "claimed", "2"))
         OUT = proto.OUT_GB
-        sep = RS(*on, free=(3 * OUT + 35) * 1e9, out_used=12e9, dev=1, blob_dev=2, blob_free=500e9)
+        sep = RS(*on, free=(3 * OUT + 38) * 1e9, out_used=12e9, dev=1)
         out, _, _ = run([mtask(K)] + cands, {NAME: (sep, st)})
-        assert out == {NAME: [("take", K2)]}, out  # 3×OUT+35+12 free; after reserving OUT for each of the 3 remote tasks 47 is left: one claim (reserve OUT) leaves 37, the second 27 < 30
+        assert out == {NAME: [("take", K2)]}, out  # 3×OUT+38+12 free; after reserving OUT for each of the 3 remote tasks 50 is left: one claim (10 input + OUT) leaves 30, the second 10 < 30
         out, why, _ = run([mtask(K)] + cands, {NAME: (dict(sep, out_used=0), st)})
         assert out == {NAME: []} and "no room" in why[NAME], (out, why)
-        out, why, _ = run([mtask(K)] + cands, {NAME: (dict(sep, free=500e9, blob_free=45e9), st)})
-        assert out == {NAME: [("take", K2)]}, (out, why)  # inputs are checked on the blob disk: 45 − 10 leaves 35, the second 25
-        same = RS(*on, free=(3 * OUT + 55) * 1e9, dev=1, blob_dev=1, blob_free=500e9)
-        out, _, _ = run([mtask(K)] + cands, {NAME: (same, st)})
-        assert out == {NAME: [("take", K2)]}, out  # same disk: inputs are deducted here too, 55 − 20 leaves 35, the second 15
-        out, _, _ = run([mtask(K)] + cands, {NAME: (dict(same, blob_dev=2), st)})
-        assert out == {NAME: [("take", K2), ("take", K3)]}, out
         ok("reserve out_gb (default proto.OUT_GB) for every remote task (done but not fetched, and claimed this pass) and add back what they already wrote; "
-           "when blobs are on another disk, check inputs there; on the same disk, deduct together")
+           "inputs and outputs both count against the root's disk")
 
         out, why, _ = run([mtask(K)] + cands, {NAME: (None, st)})
         assert out == {} and why[NAME] == "unreachable", (out, why)
@@ -810,12 +789,22 @@ def test_refcount():
     assert not ST.overlaps("a/bc", {"a/b"}, ST.ancestors({"a/b"}))
     ok("reference counting: shared views and outputs holding other tasks' inputs are kept; a shared name prefix alone does not count")
 
+    st = dict(keys={NAME: {k: dict(v) for k, v in keys.items()}})
     seen = []
+
+    def drop(key):
+        seen.clear()
+        msgs = relay.execute(NAME, [dict(op="drop", key=key, rkey=key)], S0([]))
+        assert key not in st["keys"][NAME], (key, msgs)
+        return [d["paths"] for w, d in seen if w == "drop"], set(ST.cold_of(st, NAME))
     with patched(RM, op=lambda name, what, data=None, **kw: (seen.append((what, data)), 1)[1], rtq=lambda name, cmd: (0, "")), \
-            patched(ST, load_state=lambda: dict(keys={NAME: keys}), update_state=lambda fn: None):
-        msgs = relay.execute(NAME, [dict(op="drop", key="inf", rkey="inf")], S0([]))
-    assert seen == [("drop", dict(paths=["raw/A/img/a.dat", "res/X/tr/dataset.json"], logs="inf"))], (seen, msgs)
-    ok("drop removes only the paths computed as removable, plus its own log")
+            patched(ST, load_state=lambda: st, update_state=lambda fn: fn(st)):
+        assert drop("ev") == ([["an/X/frag_0/eval"]], {"raw/A/gt/a.dat"})
+        assert drop("inf") == ([["pred/X/tr/frag_0"]], {"raw/A/gt/a.dat", "raw/A/img/a.dat", "res/X/tr/dataset.json"})
+        assert drop("t1") == ([["res/X/tr/frag_1"]], {"raw/A/gt/a.dat", "raw/A/img/a.dat", "res/X/tr/dataset.json"})
+        assert drop("t0") == ([["res/X/tr/frag_0"]], {"raw/A/gt/a.dat", "raw/A/img/a.dat", "res/X/tr/dataset.json", "pre/X"})
+    ok("drop removes the task's outputs no other task uses at once (plus its own log); its inputs no other task uses go cold "
+       "(not removed); an input that is another task's output or input stays as it is")
 
 
 def test_drop_refused():
@@ -852,8 +841,9 @@ def test_drop_refused():
             seen.clear()
             relay.execute(NAME, acts2, S0([]))
             assert [w for w, _ in seen] == ["drop"] and K not in ST.load_state()["keys"].get(NAME, {}), (seen, ST.load_state())
+            assert set(ST.cold_of(ST.load_state(), NAME)) == set(record(K)["views"]), ST.load_state().get("cold")
         finally:
-            ST.update_state(lambda st: st.get("keys", {}).get(NAME, {}).pop(K, None))
+            ST.update_state(lambda st: (st.get("keys", {}).get(NAME, {}).pop(K, None), (st.get("cold") or {}).pop(NAME, None)))
     ok("remote refuses to drop (exit 3), or another failure/unreachable → remove no results and do not release; task already dropped (exit 4) → clean results as usual; "
        "task dropped but paths left → release as usual, record dropped, remove paths next pass")
 
@@ -1206,10 +1196,6 @@ def walk(d):
                   for dp, _, fs in os.walk(d) for f in fs)
 
 
-def nblobs():
-    return sum(1 for _, _, fs in os.walk(os.path.join(RROOT, "blobs")) for f in fs if not f.endswith(proto.BLOB_STAT))
-
-
 def test_e2e():
     TN.setup()
     sp = S.resolve("toy", dict(ds=TN.DS, frag="0"))
@@ -1261,48 +1247,48 @@ def test_e2e():
         and checks == [f"--machine {NAME} -O check"] * 2, (up, silent, paused, checks)
     ok("unreachable: an agent machine is checked through its agent (xssh --machine -O check), not its ssh; paused: not checked at all")
 
-    if os.path.exists(os.path.join(T, "srun_args")):
-        os.remove(os.path.join(T, "srun_args"))
-    assert RM.op(NAME, "missing", ["ab" * 32], job="-p cpu -t 10") == ["ab" * 32]
-    sa = open(os.path.join(T, "srun_args")).read()
-    assert f"-I{RM.proto.JOB_WAIT} -p cpu -t 10 -J " in sa and " bash -c " in sa, sa
-    open(os.path.join(T, "no_slot"), "w").close()
-    try:
-        RM.op(NAME, "missing", [], job="-p cpu")
-        raise AssertionError("expected NoSlot")
-    except RM.NoSlot:
-        pass
-    finally:
-        os.remove(os.path.join(T, "no_slot"))
-    ok("transfer_job: ingest runs in an srun CPU job (-I waits in the queue); no slot → NoSlot (no staging this time)")
+    real_store, sent = RM.store_op, []
+
+    def short(what, data, **kw):
+        if what != "push":
+            return real_store(what, data, **kw)
+        half = data["files"][:len(data["files"]) // 2]
+        sent.extend(r for r, _ in half)
+        real_store(what, dict(data, files=half), **kw)
+        return []
+    with patched(RM, store_op=short):
+        try:
+            RT.stage(NAME, sp["key"], nice=5, say=lambda m: None)
+            raise AssertionError("staging with files missing over there should fail")
+        except RT.RelayError as e:
+            assert "not over there after the transfer" in str(e), e
+    assert sent and relay.remote_status(NAME)["taskq"]["tasks"] == [] and sp["key"] not in ST.keys_of(ST.load_state(), NAME), sent
+    ok("copied halfway (the transfer left files out): place finds them missing, the stage fails, nothing is added to the remote queue or recorded")
 
     said = []
-    os.remove(os.path.join(T, "srun_args"))
     assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]
-    assert "-p test -J " in open(os.path.join(T, "srun_args")).read()  # ingest uses the machine table transfer_job
-    pre = os.path.join(RROOT, "data", "prepared", TN.DS)
-    links = [os.path.join(dp, f) for dp, _, fs in os.walk(pre) for f in fs]
-    assert links and all(os.path.islink(p) and os.path.isfile(p) for p in links), links
-    assert all(os.path.realpath(p).startswith(os.path.join(RROOT, "blobs") + "/") for p in links)
-    got = sorted({os.path.realpath(p) for p in links})
-    assert all(open(b + proto.BLOB_STAT).read() == SO.stamp(b) for b in got), got  # recorded while receiving: missing / view compare stats, read nothing
-    assert any("tunnel transfer" in x or "missing over there" in x for x in said), said
-    assert not os.path.exists(os.path.join(pre, proto.INCOMPLETE))
+    ex = real_store("export", dict(spec=sp))
+    nin = len(ex["files"])
+    assert f"{sp['key']}: {nin} input files, {nin - len(sent)} not over there yet" in said, said
+    D = os.path.join(RROOT, "data")
+    for rel, size, mtime, _ in ex["files"]:
+        x = os.lstat(os.path.join(D, rel))
+        assert stat.S_ISREG(x.st_mode) and (x.st_size, x.st_mtime_ns) == (size, mtime), rel
+    pre = os.path.join(D, "prepared", TN.DS)
     gt = sorted(os.listdir(os.path.join(pre, "gt")))
     assert gt == sorted(c + ".dat" for c in TN.CASES), gt
     assert open(os.path.join(pre, "gt", TN.CASES[0] + ".dat"), "rb").read() == b"gt" + TN.CASES[0].encode()
-    blobs = nblobs()
     rs = relay.remote_status(NAME)
     assert [(t["key"], t["state"]) for t in rs["taskq"]["tasks"]] == [(sp["key"], "free")], rs["taskq"]["tasks"]
     k = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
     assert k["views"] == [f"prepared/{TN.DS}"] and k["outs"] == [sp["out"]] and k["params"] == sp["params"], k
-    lk = ST.links_of(k)
-    assert "links" not in k and lk and all(SO.HASH_RE.fullmatch(h) for h in lk.values()) and ST.links_id(lk) == k["linkset"], k
+    assert ST.files_of(k) == sorted(f[0] for f in ex["files"]) and "links" not in k, k
     db = HDB.connect()
-    assert [i for (i,) in db.execute("SELECT id FROM linkset")] == [k["linkset"]]
+    assert [i for (i,) in db.execute("SELECT id FROM linkset")] == [k["files"]]
     db.close()
-    assert os.path.isfile(os.path.join(HROOT, proto.ROOT["hashes"])) and not os.path.exists(os.path.join(TN.ROOT, ".relay_in"))
-    ok(f"staging: {blobs} files stored by content, symlinks at the same paths as the store, key and params unchanged, added to the remote queue; sha256 cached in the store state/hashes.db; input links kept in a link set named by the key record")
+    assert not os.path.exists(os.path.join(TN.ROOT, ".relay_in"))
+    ok(f"staging resumed: only the {nin - len(sent)} files not there yet were sent; inputs are regular files at the store's relative paths with its size and mtime; "
+       "added to the remote queue once place found them all; key and params unchanged; the input file list is stored once, named by the record")
 
     rq = os.path.join(RROOT, "queue", "tasks.jsonl")
     recs = [json.loads(x) for x in open(rq) if x.strip()]
@@ -1347,14 +1333,14 @@ def test_e2e():
         RT.resend(NAME, say=said.append)
     finally:
         RM.store_op = real_op
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (links)" in m for m in said), said
+    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (files)" in m for m in said), said
     RT.resend(NAME, say=lambda m: None)
     assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == want
     ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → the recorded params; inputs changed since staging → not replaced")
 
     said.clear()
-    assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"] and nblobs() == blobs
-    assert any("0 missing over there" in m for m in said), said
+    assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]
+    assert f"{sp['key']}: {nin} input files, 0 not over there yet" in said, said
     recs = [json.loads(x) for x in open(rq) if x.strip()]
     assert len(recs) == 1, recs
     ok("staging again: no retransfer and no duplicate add")
@@ -1403,7 +1389,8 @@ def test_e2e():
     TN.wj(os.path.join(os.path.dirname(rout), "plans.json"), {})
     g0 = os.path.join(pre, "gt", TN.CASES[0] + ".dat")
     os.makedirs(os.path.join(rout, "refs"))
-    os.symlink(os.path.realpath(g0), os.path.join(rout, "refs", "blob.dat"))  # an unpacked input (points straight at a blob)
+    os.symlink(os.path.realpath(g0), os.path.join(rout, "refs", "abs.dat"))
+    os.symlink(os.path.join(T, "nodelocal", os.path.relpath(g0, D)), os.path.join(rout, "refs", "local.dat"))  # a node-local copy of the input
     os.symlink(os.path.relpath(g0, os.path.join(rout, "refs")), os.path.join(rout, "refs", "view.dat"))  # an input in a view
     os.symlink("../final.ckpt", os.path.join(rout, "refs", "best.ckpt"))  # one in the outputs
     log = S.safe(sp["key"]) + "__12345_part1.log"
@@ -1438,11 +1425,11 @@ def test_e2e():
     assert logs == [log], logs
     ok("fetch: same relative paths, latest.ckpt not fetched, parent json and part logs included, temp dirs removed")
     gin = os.path.join(TN.ROOT, "prepared", TN.DS, "gt", TN.CASES[0] + ".dat")
-    for f in ("blob.dat", "view.dat"):
+    for f in ("abs.dat", "view.dat", "local.dat"):
         p = os.path.join(out, "refs", f)
         assert os.readlink(p) == os.path.relpath(gin, os.path.dirname(p)) and os.path.samefile(p, gin), (f, os.readlink(p))
     assert os.readlink(os.path.join(out, "refs", "best.ckpt")) == "../final.ckpt"
-    ok("fetch with symlinks: links to inputs (straight to a blob or into a view) become relative links to that input on the store; output links stay as is")
+    ok("fetch with symlinks: links to inputs (absolute, relative, or into a node-local copy of this task's inputs) become relative links to that input on the store; output links stay as is")
 
     RT.lookup = gone
     try:
@@ -1468,11 +1455,13 @@ def test_e2e():
 
 def test_e2e_path(pre):
     """A generic task under a different name: it shares the remote side with the training view above, and staging touches
-    only its own views; a partial fetch is not done."""
+    only its own inputs; a partial fetch is not done; dropped inputs go cold, come back on restaging, and cleanup removes them.
+    → its spec."""
     before = walk(pre)
     sp = TN.path_setup()
     RT.lookup = lambda k: sp
-    rk = RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
+    said = []
+    rk = RT.stage(NAME, sp["key"], add=False, say=said.append)
     k = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
     D = os.path.join(RROOT, "data")
     assert rk == sp["key"] and k["views"] == ["proj/inputs/cohortA"], k
@@ -1481,16 +1470,16 @@ def test_e2e_path(pre):
     assert open(os.path.join(D, "proj/inputs/cohortA", "y_0000.dat"), "rb").read() == b"yy"
     assert open(os.path.join(D, "proj/inputs/cohortA", "a", "x_0000.dat"), "rb").read() == b"xa"
     assert open(os.path.join(D, "raw/Set/c2/c2-seg.dat"), "rb").read() == b"sc2"
-    assert not os.path.exists(os.path.join(D, "proj/inputs/cohortA", proto.INCOMPLETE))
     assert walk(pre) == before, "the training view was modified"
-    TN.wb(os.path.join(D, "proj/inputs/cohortA", "stray.txt"), b"?")
-    blob = next(os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(RROOT, "blobs")) for f in fs if not f.endswith(proto.BLOB_STAT))
-    os.symlink(blob, os.path.join(D, "proj/inputs/cohortA", "stale"))
-    RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
-    assert not os.path.lexists(os.path.join(D, "proj/inputs/cohortA", "stale"))
-    assert os.path.exists(os.path.join(D, "proj/inputs/cohortA", "stray.txt"))  # not a link into blobs: leave it alone
-    os.remove(os.path.join(D, "proj/inputs/cohortA", "stray.txt"))
-    ok("generic plugin staging: dirs are views; files and expanded globs go to the same paths; only extra links into blobs are removed from a view; the training view is untouched")
+    nin = int(next(m for m in said if " input files, " in m).split(": ")[1].split()[0])
+    seg = os.path.join(D, "raw/Set/c2/c2-seg.dat")
+    os.utime(seg, ns=(0, os.stat(seg).st_mtime_ns + 10 ** 9))
+    said.clear()
+    RT.stage(NAME, sp["key"], add=False, say=said.append)
+    assert f"{sp['key']}: {nin} input files, 1 not over there yet" in said and open(seg, "rb").read() == b"sc2", said
+    assert os.stat(seg).st_mtime_ns == os.stat(os.path.join(TN.ROOT, "raw/Set/c2/c2-seg.dat")).st_mtime_ns
+    ok("generic plugin staging: dirs are views; files and expanded globs go to the same paths; the training view is untouched; "
+       "restaging sends only a file whose size or mtime differs over there")
 
     TN.wb(os.path.join(D, sp["out"], "a.csv"), b"1")
     TN.wb(os.path.join(D, os.path.dirname(sp["out"]), "plans.json"), b"{}")
@@ -1520,12 +1509,26 @@ def test_e2e_path(pre):
 
     keys = ST.keys_of(ST.load_state(), NAME)
     tk = next(r for r in keys if r != sp["key"])
-    assert ST.droppable(keys, sp["key"], ST.paths_of(keys[sp["key"]])) == sorted(ST.paths_of(keys[sp["key"]]))
+    mine = ST.inputs_of(keys[sp["key"]]) - ST.paths_of(keys[tk])
     RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
-    assert not os.path.lexists(os.path.join(D, "raw/Set/c1/c1-seg.dat")) and not os.path.exists(os.path.join(D, "proj/inputs"))
-    assert not os.path.exists(os.path.join(D, sp["out"])) and os.listdir(pre) and sp["key"] not in ST.keys_of(ST.load_state(), NAME)
+    assert not os.path.exists(os.path.join(D, sp["out"])) and sp["key"] not in ST.keys_of(ST.load_state(), NAME)
     assert not [f for f in os.listdir(os.path.join(D, "logs", "tasks")) if f.startswith(S.safe(sp["key"]))]
-    ok(f"drop: its exclusive inputs, outputs and logs are removed, empty parents removed; another task's ({tk}) views are untouched")
+    assert os.path.isfile(os.path.join(D, "raw/Set/c1/c1-seg.dat")) and set(ST.cold_of(ST.load_state(), NAME)) == mine, ST.load_state().get("cold")
+    ok(f"drop: its outputs and logs are removed at once; its inputs stay over there and go cold; another task's ({tk}) views are untouched")
+
+    said.clear()
+    RT.stage(NAME, sp["key"], add=False, say=said.append)
+    assert f"{sp['key']}: {nin} input files, 0 not over there yet" in said and not ST.cold_of(ST.load_state(), NAME), (said, ST.load_state().get("cold"))
+    ok("staging a task whose inputs are cold takes them out of cold and sends nothing")
+
+    RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
+    assert relay.cleanup(NAME, dict(free=10 ** 18)) == ([], False) and os.path.isfile(os.path.join(D, "raw/Set/c1/c1-seg.dat"))
+    notes, freed = relay.cleanup(NAME, dict(free=0))
+    assert freed and f"cleanup: removed {len(mine)} unused input paths" in notes[0], notes
+    assert not os.path.lexists(os.path.join(D, "raw/Set/c1/c1-seg.dat")) and not os.path.exists(os.path.join(D, "proj/inputs")) and os.listdir(pre)
+    assert not ST.cold_of(ST.load_state(), NAME), ST.load_state().get("cold")
+    ok("cleanup: with enough free space nothing goes; below the soft limit the cold inputs are removed (empty parents too) and leave cold; "
+       "the other task's inputs stay")
 
     for bad in ("/etc", "a/../../x", "in"):
         try:
@@ -1534,17 +1537,7 @@ def test_e2e_path(pre):
         except relay.RelayError:
             pass
     ok("paths to remove or build stay inside the data dir and are at least two levels deep")
-
-
-def other_disk(R):
-    """A temp dir not on R's disk (/dev/shm); None when unavailable."""
-    if not os.path.isdir("/dev/shm"):
-        return None
-    d = tempfile.mkdtemp(prefix="test_relay_", dir="/dev/shm")
-    if os.stat(d).st_dev == os.stat(R).st_dev:
-        shutil.rmtree(d)
-        return None
-    return d
+    return sp
 
 
 def test_outputs_used():
@@ -1570,35 +1563,8 @@ def test_outputs_used():
     ok("status out_used: walks only the queued tasks' out dirs (hard links once, symlinks not counted); other results, missing and bad paths ignored")
 
 
-def test_status_blob_disk():
-    """Status: blobs on another disk → blob_free is the free space on that disk."""
-    B0 = os.path.join(RROOT, "blobs")
-    shm = other_disk(RROOT)
-    if not shm:
-        print("SKIP: no other disk available (/dev/shm)")
-        return
-    arg = {}
-    saved = B0 + ".save"
-    os.rename(B0, saved)
-    try:
-        os.makedirs(os.path.join(shm, "xx"))
-        with open(os.path.join(shm, "xx", "xx1"), "wb") as f:
-            f.write(b"x" * 3_000_000)
-        os.symlink(shm, B0)
-        f0 = shutil.disk_usage(shm).free  # other processes write to /dev/shm too: bracket the reading
-        st = RM.op(NAME, "status", arg)
-        f1 = shutil.disk_usage(shm).free
-        assert min(f0, f1) - 1e6 < st["blob_free"] < max(f0, f1) + 1e6 and st["blob_dev"] != st["dev"] and st["sched_raw"] is None, (st, f0, f1)
-    finally:
-        os.remove(B0)
-        os.rename(saved, B0)
-        shutil.rmtree(shm)
-    ok("status: blobs on another disk → blob_free is the free space on that disk")
-
-
 def test_env_remote():
-    """End to end (fake ssh): status reads env marker files; a pre-build space check writes .building / .failed;
-    ensure_blobs puts store files into blobs."""
+    """End to end (fake ssh): status reads env marker files; a pre-build space check writes .building / .failed."""
     EV = relay.EV
     with mpatch(NAME, envs={"base": ("spec", "cu128")}):
         h = EV.vhash("base", "cu128")
@@ -1617,17 +1583,6 @@ def test_env_remote():
         assert st == {"base": "no space"}, st
         os.remove(os.path.join(sd, "base.failed"))
     ok("remote side: writes .building or .failed nospace based on required space; status reads it back")
-    src = os.path.join(T, "envblob.bin")
-    open(src, "wb").write(b"wheel-bytes")
-    hh = SO.hashes(HROOT, [src])[src]
-    assert hh == relay.C.sha256(src) and SO.hashes(HROOT, [src]) == {src: hh}
-    said = []
-    got = RT.ensure_blobs(NAME, {hh: [None, os.path.getsize(src), src]}, say=said.append)
-    assert got == {hh: f"{RM.root(NAME)}/{proto.blob(hh)}"} and open(os.path.join(RROOT, proto.blob(hh)), "rb").read() == b"wheel-bytes"
-    said.clear()
-    assert RT.ensure_blobs(NAME, {hh: [None, os.path.getsize(src), src]}, say=said.append) == got
-    assert any("0 missing over there" in m for m in said), said
-    ok("ensure_blobs: puts store files into remote blobs, transfers nothing already present, returns remote paths")
 
 
 def test_env_problem():
@@ -1666,14 +1621,14 @@ def test_env_problem():
         ok("check failed, no space, spec changed are listed; only building: recorded, not pushed (level info); all ready: no problem")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         calls = []
-        with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
+        ST.update_state(lambda st: st.setdefault("cold", {}).update({NAME: {"zz/new/a": 2.0, "zz/old/b": 1.0}}))
+        with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), \
-                patched(ST, gc=lambda *a, **kw: calls.append(kw["orphans"]) or dict(freed=0, removed_views=[], removed_blobs=0, free=0)):
-            store = M.store()
-            relay.prepare(ts, store, False)
-            relay.prepare(ts, NAME, False) if NAME != store else None
-            assert calls and not any(calls), calls
-        ok("a pass never sweeps the store's blobs for orphans (prepare's cleanup skips it; taskq internal sweep does it)")
+                patched(ST, gc=lambda *a, **kw: calls.append(a[:2] + a[3:]) or dict(freed=2e9, removed=a[1], free=2e9)):
+            c = relay.prepare(ts, NAME, False)
+        assert calls == [(NAME, ["zz/old/b", "zz/new/a"], 0)] and not ST.cold_of(ST.load_state(), NAME), (calls, ST.load_state().get("cold"))
+        assert any("cleanup: removed 2 unused input paths, freed 2 GB, 2 GB free" in n for n in c["notes"]), c["notes"]
+        ok("each pass runs the cleanup: cold inputs oldest first with the machine's free space; removed ones leave cold")
         open(os.path.join(T, "master_down"), "w").close()
         try:
             c = relay.prepare(ts, NAME, False)
@@ -1746,78 +1701,33 @@ def run_op(what, R, data, wait=True):
     return r.returncode, S.json_in(r.stdout), r.stderr
 
 
-def put_blob(R, body):
-    """Put a blob into R's blobs (record size and mtime, as after ingest) → sha256."""
-    import hashlib
-    h = hashlib.sha256(body).hexdigest()
-    p = os.path.join(R, proto.blob(h))
-    TN.wb(p, body)
-    SO.record(R, h)
-    return h
-
-
 def blocked_on_lock(pid):
     """This process is waiting for a lock in /proc/locks (a "->" line)."""
     with open("/proc/locks") as f:
         return any(ln.split()[1] == "->" and ln.split()[5] == str(pid) for ln in f if len(ln.split()) > 5)
 
 
-def test_view_lock():
-    """Only one view builds over there at a time (two parts of one dataset building views at once would delete each other's
-    .incomplete)."""
+def test_place_lock():
+    """place waits for the data lock while another holds it (cleanup removing files), then writes the texts and checks the files."""
     import fcntl
-    R = fixture.tmpdir(dir=T, prefix="vl_")
+    R = fixture.tmpdir(dir=T, prefix="pl_")
     os.makedirs(os.path.join(R, "state"))
-    lk = open(os.path.join(R, proto.ROOT["view_lock"]), "w")
+    TN.wb(os.path.join(R, "data", "prepared/D1/a.dat"), b"a")
+    x = os.stat(os.path.join(R, "data", "prepared/D1/a.dat"))
+    lk = open(os.path.join(R, proto.ROOT["data_lock"]), "w")
     fcntl.flock(lk, fcntl.LOCK_EX)
-    p = run_op("view", R, dict(views=["prepared/D1"], links={}, texts={"prepared/D1/a.json": "e30="}), wait=False)
+    p = run_op("place", R, dict(texts={"prepared/D1/a.json": "e30="}, files=[["prepared/D1/a.dat", x.st_size, x.st_mtime_ns], ["prepared/D1/b.dat", 1, 1]]), wait=False)
     t0 = time.time()
     while p.poll() is None and time.time() - t0 < 30 and not blocked_on_lock(p.pid):
         time.sleep(0.05)
     waited = p.poll() is None and blocked_on_lock(p.pid)
     fcntl.flock(lk, fcntl.LOCK_UN)
     lk.close()
+    out = S.json_in(p.stdout.read())
     p.wait(timeout=30)
-    d = os.path.join(R, "data", "prepared/D1")
-    assert waited and p.returncode == 0 and open(os.path.join(d, "a.json")).read() == "{}" and not os.path.exists(os.path.join(d, proto.INCOMPLETE))
-    ok("view build: waits for the lock while another builds, then removes .incomplete")
-
-
-def test_view_no_overwrite():
-    """A view never overwrites a real file: another real file at a path (output written over there) → fail, leave the file
-    alone, keep .incomplete (not built); if it is the blob itself (same inode, previous step's output ingested on the same disk)
-    → leave it and build as usual. Missing blob → exit without placing anything."""
-    R = fixture.tmpdir(dir=T, prefix="vo_")
-    D = os.path.join(R, "data")
-    h, h2 = put_blob(R, b"input-a"), put_blob(R, b"input-b")
-    links = {"prepared/D1/a.dat": h}
-    assert run_op("view", R, dict(views=["prepared/D1"], links=links, texts={}))[:2] == (0, 1)
-    TN.wb(os.path.join(D, "prepared/D1/out.dat"), b"real output")
-    rc, _, err = run_op("view", R, dict(views=["prepared/D1", "prepared/D2"], links=dict(links, **{"prepared/D1/out.dat": h2, "prepared/D2/b.dat": h2}),
-                                        texts={}))
-    assert rc != 0 and "not overwriting" in err and "out.dat" in err, (rc, err)
-    assert open(os.path.join(D, "prepared/D1/out.dat"), "rb").read() == b"real output" and not os.path.islink(os.path.join(D, "prepared/D1/out.dat"))
-    assert os.path.exists(os.path.join(D, "prepared/D1", proto.INCOMPLETE))
-    assert sorted(os.listdir(os.path.join(D, "prepared/D2"))) == ["b.dat"], os.listdir(os.path.join(D, "prepared/D2"))
-    shutil.rmtree(os.path.join(D, "prepared/D2"))
-    os.remove(os.path.join(D, "prepared/D1/out.dat"))
-    os.link(os.path.join(R, proto.blob(h2)), os.path.join(D, "prepared/D1/out.dat"))
-    assert run_op("view", R, dict(views=["prepared/D1"], links=dict(links, **{"prepared/D1/out.dat": h2}), texts={}))[0] == 0
-    assert not os.path.islink(os.path.join(D, "prepared/D1/out.dat")) and not os.path.exists(os.path.join(D, "prepared/D1", proto.INCOMPLETE))
-    ok("a view does not overwrite real files: another real file there → fail, leave it, that view is not built (keeps .incomplete), while other views in the same run build and "
-       "lose .incomplete; if it is the blob itself (hard link) → leave it")
-    os.remove(os.path.join(D, "prepared/D1/out.dat"))
-    TN.wb(os.path.join(D, "prepared/D1/out.dat"), b"input-b")
-    assert run_op("view", R, dict(views=["prepared/D1"], links=dict(links, **{"prepared/D1/out.dat": h2}), texts={}))[0] == 0
-    assert not os.path.islink(os.path.join(D, "prepared/D1/out.dat")) and not os.path.exists(os.path.join(D, "prepared/D1", proto.INCOMPLETE))
-    ok("a real file with the blob's content (another task's copy of a shared input) → leave it and build")
-
-    before = walk(os.path.join(D, "prepared/D1"))
-    rc, _, err = run_op("view", R, dict(views=["prepared/D1"], links=dict(links, **{"prepared/D1/b.dat": "cd" + "0" * 62}),
-                                        texts={"prepared/D1/x.json": "e30="}))
-    assert rc != 0 and "missing blob" in err, (rc, err)
-    assert walk(os.path.join(D, "prepared/D1")) == before, walk(os.path.join(D, "prepared/D1"))
-    ok("view build with a missing blob: exit without writing .incomplete or changing the old view (restage rebuilds it)")
+    assert waited and p.returncode == 0 and out == dict(missing=["prepared/D1/b.dat"]), (waited, p.returncode, out)
+    assert open(os.path.join(R, "data", "prepared/D1/a.json")).read() == "{}"
+    ok("place: waits for the data lock while another holds it, then writes the texts and reports the files not there")
 
 
 def test_export_plugin_error():
@@ -1842,9 +1752,9 @@ def test_list():
     open(os.path.join(out, "part", "a"), "w").close()
     spec = dict(key="k", out="out/k", done=["check/DONE"])
 
-    def run(outs, s=spec, links=None):
+    def run(outs, s=spec, inputs=()):
         o = S.outputs(s)
-        return run_op("list", R, dict(out=s["out"], done=o["done"], exclude=o["exclude"], extra=o["extra"], outs=outs, key="k", links=links or {}))
+        return run_op("list", R, dict(out=s["out"], done=o["done"], exclude=o["exclude"], extra=o["extra"], outs=outs, key="k", inputs=list(inputs)))
     rc, res, err = run(["out/k", "out/none"])
     assert rc == 0 and res["done"] and sorted(i[0] for i in res["items"]) == ["out/k/check/DONE", "out/k/part/a"], (rc, res, err)
     for done, want in (("check/DONE", True), (["x|check/DONE"], True), (["check/DONE", "x"], False), ([], True)):
@@ -1852,26 +1762,25 @@ def test_list():
         assert res["done"] is want, (done, res)
     ok("list before fetch: the done decision matches spec.is_done (string, a|b, missing item, empty done); missing output dirs are skipped")
 
-    h, h2 = put_blob(R, b"in"), put_blob(R, b"stray")
-    TN.wb(os.path.join(D, "prepared/D1/a.dat"), b"")
-    os.remove(os.path.join(D, "prepared/D1/a.dat"))
-    os.symlink(os.path.join(R, proto.blob(h)), os.path.join(D, "prepared/D1/a.dat"))
-    os.symlink(os.path.join(R, proto.blob(h)), os.path.join(out, "l_blob"))
+    TN.wb(os.path.join(D, "prepared/D1/a.dat"), b"in")
+    local = os.path.join(T, "nodelocal_ls")
+    os.symlink(os.path.join(D, "prepared/D1/a.dat"), os.path.join(out, "l_abs"))
     os.symlink("../../prepared/D1/a.dat", os.path.join(out, "l_view"))
     os.symlink("check/DONE", os.path.join(out, "l_own"))
     os.symlink("part", os.path.join(out, "l_dir"))
-    os.symlink(os.path.join(R, proto.blob(h2)), os.path.join(out, "l_stray"))
+    os.symlink(os.path.join(local, "prepared/D1/a.dat"), os.path.join(out, "l_local"))
+    os.symlink(os.path.join(local, "prepared/D1/b.dat"), os.path.join(out, "l_stray"))
     os.symlink("/etc/hostname", os.path.join(out, "l_out"))
     os.symlink("/etc/hostname", os.path.join(out, "l_skip.tmp"))  # excluded names (exclude, half-written): skip links too, not bad
     os.symlink("part", os.path.join(out, "x_dir"))
-    rc, res, err = run(["out/k"], dict(spec, fetch=dict(exclude=["x_*"])), links={"prepared/D1/a.dat": h})
-    assert rc == 0 and sorted(res["links"]) == [["out/k/l_blob", "prepared/D1/a.dat"], ["out/k/l_dir", "out/k/part"],
+    rc, res, err = run(["out/k"], dict(spec, fetch=dict(exclude=["x_*"])), inputs=["prepared/D1/a.dat"])
+    assert rc == 0 and sorted(res["links"]) == [["out/k/l_abs", "prepared/D1/a.dat"], ["out/k/l_dir", "out/k/part"], ["out/k/l_local", "prepared/D1/a.dat"],
                                                  ["out/k/l_own", "out/k/check/DONE"], ["out/k/l_view", "prepared/D1/a.dat"]], (res, err)
     assert sorted(res["bad"]) == ["out/k/l_out", "out/k/l_stray"] and not any(i[0].startswith("out/k/l_") for i in res["items"]), res
-    for f in ("l_blob", "l_view", "l_own", "l_dir", "l_stray", "l_out", "l_skip.tmp", "x_dir"):
+    for f in ("l_abs", "l_view", "l_own", "l_dir", "l_local", "l_stray", "l_out", "l_skip.tmp", "x_dir"):
         os.remove(os.path.join(out, f))
-    ok("list before fetch: output symlinks become logical paths (blob links map back through this task's views to the input path; data-dir links by path); "
-       "other blobs and paths outside the data dir → bad; excluded or half-written names are filtered first and their links not fetched")
+    ok("list before fetch: output symlinks become logical paths (data-dir links by path; links into a copy elsewhere ending in one of this task's inputs as that input); "
+       "other paths outside the data dir → bad; excluded or half-written names are filtered first and their links not fetched")
 
     if os.geteuid() == 0:  # root reads a mode-0 dir anyway
         print("SKIP: list before fetch: unreadable subdir (running as root)")
@@ -1902,67 +1811,6 @@ def test_logs_exact():
     ok("part logs are recognized as <key>__<job>_part<N>.log: logs of a key that extends the prefix (a/b and a/b/c) are not fetched or removed")
 
 
-def test_ingest():
-    """Ingest into blobs: same disk with matching size and sha256 → hard link in and record; when blobs are on another disk, do
-    not read the source or compute sha256, just skip. When a hard-link source was modified in place the blob changed too:
-    missing notices it, drops the record and blob (source untouched), and a later ingest checks the new content."""
-    import hashlib
-    body = os.urandom(5000)
-    h = hashlib.sha256(body).hexdigest()
-    R = fixture.tmpdir(dir=T, prefix="ing_")
-    src = os.path.join(R, "data", "res", "ck.pth")
-    TN.wb(src, body)
-    srcs = [os.path.join(R, "data")]
-    assert run_op("ingest", R, dict(srcs=srcs, files={h: ["res/ck.pth", 4999]}))[:2] == (0, [])
-    assert run_op("ingest", R, dict(srcs=srcs, files={"ab" * 32: ["res/ck.pth", 5000]}))[:2] == (0, [])
-    assert run_op("ingest", R, dict(srcs=srcs, files={h: [None, 5000]}))[:2] == (0, [])
-    rc, got, err = run_op("ingest", R, dict(srcs=srcs, files={h: ["res/ck.pth", 5000]}))
-    b = os.path.join(R, proto.blob(h))
-    assert rc == 0 and got == [h] and os.path.samefile(b, src) and os.path.isfile(b + proto.BLOB_STAT), (rc, got, err)
-    assert run_op("missing", R, [h])[:2] == (0, [])
-    ok("ingest: same disk with matching size and sha256 is hard-linked in and size/mtime recorded; size or sha256 mismatches and missing relative paths are not taken")
-
-    with open(src, "r+b") as f:  # modify the source in place (same size): the blob is the same inode and changes too
-        f.write(b"Z" * 10)
-    rc, miss, err = run_op("missing", R, [h])
-    assert rc == 0 and miss == [h] and "dropping it to re-ingest" in err, (rc, miss, err)
-    assert not os.path.lexists(b) and not os.path.lexists(b + proto.BLOB_STAT) and open(src, "rb").read(10) == b"Z" * 10
-    assert run_op("ingest", R, dict(srcs=srcs, files={h: ["res/ck.pth", 5000]}))[:2] == (0, [])  # content no longer matches h: skip (the store resends)
-    TN.wb(src, body)
-    assert run_op("ingest", R, dict(srcs=srcs, files={h: ["res/ck.pth", 5000]}))[:2] == (0, [h])
-    assert run_op("missing", R, [h])[:2] == (0, []) and open(b, "rb").read() == body
-    ok("a hard-link source modified in place: missing notices it and drops the blob and record (source untouched); mismatched content is not taken, matching content is ingested again")
-
-    os.remove(b + proto.BLOB_STAT)  # a blob from before records existed: missing does not hash it, ingest checks and records it
-    assert run_op("missing", R, [h])[:2] == (0, [h]) and os.path.isfile(b)
-    assert run_op("ingest", R, dict(srcs=[], files={h: [None, 5000]}))[:2] == (0, [h]) and os.path.isfile(b + proto.BLOB_STAT)
-    assert run_op("missing", R, [h])[:2] == (0, [])
-    os.remove(b + proto.BLOB_STAT)
-    with open(b, "r+b") as f:
-        f.write(b"Y" * 10)
-    assert run_op("ingest", R, dict(srcs=[], files={h: [None, 5000]}))[:2] == (0, []) and not os.path.lexists(b)
-    ok("a blob without a record: missing reports it without hashing; ingest checks it and records it, or drops it on a mismatch")
-
-    R2 = fixture.tmpdir(dir=T, prefix="ing2_")
-    shm = other_disk(R2)
-    if not shm:
-        print("SKIP: no other disk available (/dev/shm)")
-        return
-    try:
-        os.symlink(shm, os.path.join(R2, "blobs"))
-        src2 = os.path.join(R2, "data", "res", "ck.pth")
-        TN.wb(src2, body)
-        os.chmod(src2, 0)  # reading it fails
-        try:
-            rc, got, err = run_op("ingest", R2, dict(srcs=[os.path.join(R2, "data")], files={h: ["res/ck.pth", 5000]}))
-        finally:
-            os.chmod(src2, 0o644)
-        assert rc == 0 and got == [] and not os.listdir(shm), (rc, got, err)
-    finally:
-        shutil.rmtree(shm)
-    ok("ingest: with blobs on another disk, do not read the source or compute sha256, just skip (the store sends it)")
-
-
 def test_bundle_since():
     """A new bundle (the code changed) records bundle_since; the same bundle rebuilt (pruned dir) does not move it."""
     built = iter([("b1", T), ("b1", T), ("b2", T)])
@@ -1983,64 +1831,49 @@ def test_bundle_since():
     ok("bundle_since moves only when the wanted bundle changes")
 
 
-def test_parallel_same_target():
-    """Two stagings sending the same new file to one executor at once (hub processes, here threads): blob work for one executor
-    runs one at a time, so the file is pushed once and the second finds it there (no "changed since ingest", no second push
-    replacing a blob under the first one's view)."""
+def test_parallel_same_target(sp):
+    """Two stagings of tasks with the same inputs on one executor at once (hub processes, here threads): input work for one
+    executor runs one at a time, so the files are pushed once and the second finds them there."""
     import threading
-    src = os.path.join(T, "shared.bin")
-    open(src, "wb").write(os.urandom(4096))
-    hh = relay.C.sha256(src)
-    files = {hh: [None, os.path.getsize(src), src]}
-    calls, real, got, errs = [], RM.op, [], []
+    RT.lookup = lambda k: sp
+    calls, real_op, real_store, errs = [], RM.op, RM.store_op, []
 
-    def op(name, what, data=None, **kw):
-        calls.append(("start", what, threading.get_ident()))
-        if what == "push":
-            time.sleep(0.5)  # a slow transfer: the other staging would ask "missing" in the meantime
-        try:
-            return real(name, what, data, **kw)
-        finally:
-            calls.append(("end", what, threading.get_ident()))
+    def op(name, what, *a, **kw):
+        r = real_op(name, what, *a, **kw)
+        if what == "have":
+            calls.append(("have", len(r), threading.get_ident()))
+        return r
+
+    def store_op(what, data, **kw):
+        if what != "push":
+            return real_store(what, data, **kw)
+        calls.append(("push", len(data["files"]), threading.get_ident()))
+        time.sleep(0.5)  # a slow transfer: the other staging would ask "have" in the meantime
+        r = real_store(what, data, **kw)
+        calls.append(("pushed", 0, threading.get_ident()))
+        return r
 
     def one():
         try:
-            got.append(RT.ensure_blobs(NAME, files, say=lambda m: None))
+            RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
         except Exception as e:  # noqa: BLE001
             errs.append(e)
-    with patched(RM, op=op):
+    with patched(RM, op=op, store_op=store_op):
         ths = [threading.Thread(target=one) for _ in range(2)]
         for t in ths:
             t.start()
         for t in ths:
             t.join()
-    pushes = [c for c in calls if c[:2] == ("start", "push")]
-    first_end = next(i for i, c in enumerate(calls) if c[:2] == ("end", "push"))
-    later = [c for c in calls[first_end:] if c[:2] == ("start", "missing")]
-    assert not errs and len(got) == 2 and got[0] == got[1], (errs, got)
-    assert len(pushes) == 1 and len(later) == 1 and later[0][2] != pushes[0][2], calls
-    assert open(os.path.join(RROOT, proto.blob(hh)), "rb").read() == open(src, "rb").read()
-    with RT.target_lock(NAME), RT.target_lock(NAME):  # nested in one thread: no self-deadlock
-        pass
-    ok("two stagings sending the same file to one executor at once: one at a time, pushed once, both get the blob")
-
-
-def test_pin_refresh():
-    """While staging, rewrite the pin periodically (remote cleanup honours pins for 12 hours) and clear it when done."""
-    import threading
-    pins = []
-    done = threading.Event()
-    ex = dict(params={}, views=[], outs=[], cleanup=[], texts={}, files=[["a/b.dat", "h1", 1, "a/b.dat", "/x/b.dat"]])
-    with patched(RT, PIN_EVERY=0.05, lookup=lambda key: {}, unwanted=lambda *a: False,
-                 _stage=lambda *a: (time.sleep(0.4), done.set(), "k")[2]), \
-            patched(RM, op=lambda name, what, data=None, **kw: pins.append(data["hashes"]) if what == "pin" else None,
-                    store_op=lambda what, data, **kw: ex if what == "export" else None):
-        assert RT.stage(NAME, "k", 0) == "k"
-    assert done.is_set() and len(pins) >= 4 and all(p == ["h1"] for p in pins[:-1]) and pins[-1] is None, pins
-    n = len(pins)
-    time.sleep(0.2)
-    assert len(pins) == n, "no more writes after staging ends"
-    ok("the pin is rewritten while staging, cleared when done and not written again")
+    try:
+        assert not errs, errs
+        assert [c[:2] for c in calls] == [("have", calls[0][1]), ("push", calls[0][1]), ("pushed", 0), ("have", 0)] and calls[0][1] > 0, calls
+        assert calls[3][2] != calls[0][2], calls
+        with RT.target_lock(NAME), RT.target_lock(NAME):  # nested in one thread: no self-deadlock
+            pass
+    finally:
+        RT.drop_remote(NAME, sp["key"], sp["key"], gone=True)
+        relay.cleanup(NAME, dict(free=0))
+    ok("two stagings of the same inputs to one executor at once: one at a time, pushed once, the second finds them there")
 
 
 # ---------------- 5. pushing bundles ----------------
@@ -2176,19 +2009,15 @@ if __name__ == "__main__":
     test_place()
     test_run_lines()
     test_err_tail()
-    test_e2e_path(test_e2e())
+    psp = test_e2e_path(test_e2e())
     test_outputs_used()
-    test_status_blob_disk()
     test_env_remote()
     test_env_problem()
-    test_view_lock()
-    test_view_no_overwrite()
+    test_place_lock()
     test_export_plugin_error()
     test_list()
     test_logs_exact()
-    test_ingest()
-    test_pin_refresh()
-    test_parallel_same_target()
+    test_parallel_same_target(psp)
     test_bundle_since()
     test_deploy_cleanup()
     test_deploy_safety()

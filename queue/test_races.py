@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Concurrency and half-failed cases: lock takeover, cleanup racing stage for pins, and lock wait timeouts.
-Run: python3 queue/test_races.py [lock|lock_noowner|gc_pin|db_race] (all without arguments,
+"""Concurrency and half-failed cases: lock takeover, cleanup racing a staging, and lock wait timeouts.
+Run: python3 queue/test_races.py [lock|lock_noowner|gc_stage|db_race] (all without arguments,
 each reported separately).
 Everything is in temp dirs: HOME, TASKQ_STATE and TASKQ_DIR point there, with fixture config and test_relay's fake ssh; no network."""
 import json
@@ -123,33 +123,41 @@ def _lock_noowner(base):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def test_gc_pin():
-    """Cleanup reads the pins, then stage writes one (stage runs as a hub job, parallel to the pass's cleanup):
-    stage's missing already saw this blob as present and will not send it, cleanup deletes it anyway -> the view lacks a blob.
-    Cleanup must check pins once more before deleting each blob."""
-    R = os.path.join(TMP, "gcroot")
-    h = "ab" + "0" * 62
-    os.makedirs(os.path.join(R, "blobs", h[:2]))
-    os.makedirs(os.path.join(R, "data", "views", "v"))
-    os.makedirs(os.path.join(R, "state", "pins"))
-    blob = os.path.join(R, "blobs", h[:2], h)
-    with open(blob, "wb") as f:
-        f.write(b"x" * 1000)
-    old = time.time() - 3 * 86400
-    os.utime(blob, (old, old))
-    pin = os.path.join(R, "state", "pins", "stage_k.json")
-    B = os.path.join(R, "blobs")
-    code = (f"import os,json,sys\nsys.path.insert(0,{HERE!r})\nimport site_ops\n_w=os.walk\n"
-            f"def _walk(top,*a,**k):\n"
-            f"    if os.path.realpath(top)==os.path.realpath({B!r}) and not os.path.exists({pin!r}):\n"
-            f"        json.dump([{h!r}],open({pin!r},'w'))\n"  # stage writes the pin after cleanup read pins and starts choosing blobs
-            f"    return _w(top,*a,**k)\n"
-            f"os.walk=_walk\nsite_ops.main(['gc'])\n")
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ, TASKQ_ROOT=R),
-                       input=json.dumps(dict(soft_gb=1e6, keep=[], free=0, views=[], scan=["views/v"])))
-    assert r.returncode == 0, r.stderr
-    assert os.path.exists(pin), "the hook did not fire"
-    assert os.path.exists(blob), (f"stage pinned while cleanup was running and cleanup still deleted the blob: {r.stdout.strip()}")
+def test_gc_stage():
+    """Cleanup runs in the pass while a staging (a hub job) holds the executor's input lock between have and place: a file have
+    found there may still be listed cold (another task's drop put it there after the staging warmed it), so cleanup must not
+    remove anything until the staging has recorded its task; after that the record keeps the path, and only other cold paths go."""
+    name, held, go = "site-res", os.path.join(TMP, "held"), os.path.join(TMP, "go")
+    code = (f"import os,sys,time\nsys.path.insert(0,{HERE!r})\nimport relay_transfer as RT\n"
+            f"with RT.target_lock({name!r}):\n    open({held!r},'w').close()\n"
+            f"    while not os.path.exists({go!r}):\n        time.sleep(0.02)\n")
+    p = subprocess.Popen([sys.executable, "-c", code], env=os.environ.copy())
+    ST, RT, relay = TR.ST, TR.RT, TR.relay
+    calls = []
+    try:
+        for _ in range(500):
+            if os.path.exists(held) or p.poll() is not None:
+                break
+            time.sleep(0.02)
+        assert os.path.exists(held), "the staging process did not take the lock"
+        ST.update_state(lambda st: st.setdefault("cold", {}).update({name: {"ds/x": 1.0, "old/y": 2.0}}))
+        with TR.patched(relay.RM, op=lambda n, what, data=None, **kw: calls.append((n, what, data)) or dict(freed=0, removed=data["cold"], free=0)):
+            with RT.target_lock(name, wait=False) as mine:
+                assert mine is False, "the lock is held by the staging process"
+            assert relay.cleanup(name, dict(free=0)) == ([], False) and not calls, calls
+            ST.update_state(lambda st: (ST.warm(st, name, ["ds/x"]), st.setdefault("keys", {}).setdefault(name, {}).update(
+                {"k/race": dict(recipe="r", params={}, views=[], placed=["ds/x"], outs=[], cleanup=[])})))
+            open(go, "w").close()
+            p.wait(timeout=30)
+            ST.update_state(lambda st: st["cold"][name].update({"ds/x": 0.5}))
+            msgs, freed = relay.cleanup(name, dict(free=0))
+            assert [c[2]["cold"] for c in calls] == [["old/y"]] and freed, (calls, msgs)
+            assert ST.cold_of(ST.load_state(), name) == {"ds/x": 0.5}, ST.load_state().get("cold")
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        ST.update_state(lambda st: ((st.get("keys") or {}).get(name, {}).pop("k/race", None), (st.get("cold") or {}).pop(name, None)))
 
 
 def test_db_race():
@@ -199,7 +207,7 @@ def test_db_race():
     assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND name='{k0.replace('/', '__')}'"), (waited, rc, out)
 
 
-TESTS = dict(lock=test_lock, lock_noowner=test_lock_noowner, gc_pin=test_gc_pin, db_race=test_db_race)
+TESTS = dict(lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(TESTS)

@@ -79,7 +79,7 @@ def setup():
 
 def test_train():
     sp = S.resolve("toy", dict(ds=DS, frag="0", cfg="custom"))
-    assert sp["pick"] == sp["verify"] == "toy" and N.view_roots() == ["prepared"], N.view_roots()
+    assert sp["pick"] == sp["verify"] == "toy"
     ex = N.export(sp, ROOT)
     base = f"prepared/{DS}"
     assert ex["params"] == sp["params"] and ex["views"] == [base] and ex["texts"] == {}, ex
