@@ -509,7 +509,9 @@ count from zero again. When `DRAIN_FAILS` different tasks fail on one executor w
 since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, and a pushed problem stands until `taskq drain <machine> --clear`. Inside one job, the worker's own guards
 stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a job
-whose tasks fail shortly after start stops claiming.
+whose tasks fail shortly after start stops claiming. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
+started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
+is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `feed.py`.

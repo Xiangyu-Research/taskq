@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Test the worker's OOM evidence (consume.py): the OOM kill count of its cgroup, read when a run starts and when it stalls or
+fails, turns the failure reason into one the hub classes as out of memory (automatic retry).
+
+    python3 queue/test_consume_oom.py
+"""
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "testdata"))
+import fixture  # noqa: E402
+fixture.use()
+T = fixture.tmpdir()
+sys.path.insert(0, HERE)
+import consume as C  # noqa: E402
+import proto  # noqa: E402
+
+fails = 0
+
+
+def ok(what, cond, got=None):
+    global fails
+    print(("PASS: " if cond else "FAIL: ") + what + ("" if cond or got is None else f" (got {got!r})"))
+    fails += 0 if cond else 1
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+v2 = os.path.join(T, "v2")
+write(os.path.join(v2, "proc"), "0::/slurm/job_1/step_batch/task_0\n")
+write(os.path.join(v2, "root/slurm/job_1/step_batch/task_0/memory.events"), "low 0\nhigh 0\nmax 9\noom 3\noom_kill 2\n")
+ok("cgroup v2: oom_kill of this process's cgroup", C.oom_kills(os.path.join(v2, "proc"), os.path.join(v2, "root")) == 2)
+
+v1 = os.path.join(T, "v1")
+write(os.path.join(v1, "proc"), "12:cpu,cpuacct:/job_1\n4:memory:/job_1/step_batch\n0::/\n")
+write(os.path.join(v1, "root/memory/job_1/step_batch/memory.oom_control"), "oom_kill_disable 0\nunder_oom 0\noom_kill 5\n")
+ok("cgroup v1: oom_kill from the memory controller's oom_control", C.oom_kills(os.path.join(v1, "proc"), os.path.join(v1, "root")) == 5)
+
+ok("unreadable cgroup: None", C.oom_kills(os.path.join(T, "none"), os.path.join(T, "none")) is None)
+write(os.path.join(T, "bare", "proc"), "0::/x\n")
+ok("cgroup without memory files: None", C.oom_kills(os.path.join(T, "bare", "proc"), os.path.join(T, "bare", "root")) is None)
+
+count = [4]
+C.oom_kills = lambda *a: count[0]
+w = C.Worker.__new__(C.Worker)
+r = C.Run(1, "a/b", sid=2)
+ok("a run records the job's OOM kill count when it starts", r.ooms == 4)
+ok("no OOM kill since the run started: no note", w.oom_note(r) == "")
+stall = {"lines": ["Epoch 849", f"{proto.STALL_LINE} 2026-12-01 01:11:50: log and output dir unchanged for 30 minutes, job 7 stopped it",
+                   "Terminated"], "why": "stalled (2 times within 7 d)"}
+ok("a stall without OOM evidence is an error (needs you)", proto.fail_class(stall) == "error")
+count[0] = 6
+note = w.oom_note(r)
+ok("two OOM kills since the run started: the note says so", "2 processes" in note and "OOM killer" in note, note)
+ok("a stall with OOM evidence is out of memory (retried by itself)",
+   proto.fail_class(dict(stall, why=stall["why"] + note)) == "oom" and "oom" in proto.RETRY_CLASSES)
+ok("a signal death with OOM evidence is out of memory too",
+   proto.fail_class({"lines": [], "why": "killed by SIGKILL (exit code 137), not stopped by the worker" + note}) == "oom")
+ok("no run (cannot start run_task.sh): no note", w.oom_note(None) == "")
+
+w.t0 = w.changed = 1
+w.excl, w.later, w.fail_at, w.tok, w.idle_since, w.zomb = [], {}, [], {}, 0, {}
+w.runs = {1: r}
+h = json.loads(json.dumps(w.handoff()))
+ok("the handoff carries each run's OOM kill count", h["tasks"][0]["ooms"] == 4 and set(h["tasks"][0]) == set(proto.HANDOFF_TASK))
+t = dict(h["tasks"][0])
+del t["ooms"]
+count[0] = 9
+r2 = C.Run(int(t["pid"]), t["key"], ooms=t.get("ooms"))
+ok("a run handed over by an older worker counts OOM kills from the handoff on", r2.ooms == 9 and w.oom_note(r2) == "")
+
+print("all passed" if not fails else f"{fails} failed")
+sys.exit(1 if fails else 0)

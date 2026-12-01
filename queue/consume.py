@@ -102,6 +102,35 @@ def tree(pid):
     return out
 
 
+def oom_kills(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """Processes of this cgroup (a Slurm job, a session) killed by an out-of-memory killer so far: memory.events (cgroup v2) or
+    memory.oom_control (v1) of this process's own cgroup; unreadable -> None."""
+    try:
+        with open(proc) as f:
+            rows = [ln.rstrip("\n").split(":", 2) for ln in f]
+    except OSError:
+        return None
+    for row in rows:
+        if len(row) != 3:
+            continue
+        ctl, path = row[1], row[2]
+        if ctl == "":
+            p = os.path.join(root + path, "memory.events")
+        elif "memory" in ctl.split(","):
+            p = os.path.join(root, "memory" + path, "memory.oom_control")
+        else:
+            continue
+        try:
+            with open(p) as f:
+                for ln in f:
+                    k, _, v = ln.partition(" ")
+                    if k == "oom_kill" and v.strip().isdigit():
+                        return int(v)
+        except OSError:
+            continue
+    return None
+
+
 def signame(rc):
     """Exit code of a death by signal (128 + n, as the shell and run_task.sh report it) → the signal's name; None for any other code."""
     try:
@@ -139,8 +168,9 @@ def hook(p, name):
 class Run:
     """A run_task.sh and the training it started."""
 
-    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None):
+    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None, ooms=None):
         self.pid, self.key, self.proc = pid, key, proc
+        self.ooms = ooms if ooms is not None else oom_kills()
         self.started = started if started is not None else time.time()
         self.outdir, self.safe, self.jtag = outdir or "", safe or proto.safe(key), jtag or ""
         self.stalled, self.why, self.sid = stalled, why or "", sid
@@ -388,8 +418,16 @@ class Worker:
         self.fail_at = [t for t in self.fail_at if now - t < self.FAIL_WINDOW]
         self.own = len(self.fail_at)
 
-    def fail(self, key, why, ran):
-        self.tq("release", key, "--failed", why)
+    def oom_note(self, r):
+        """The OOM kills in this job since r started, as text for a failure reason (proto.FAIL_CLASSES reads it as out of memory)."""
+        n = oom_kills()
+        if r is None or n is None or r.ooms is None or n <= r.ooms:
+            return ""
+        d = n - r.ooms
+        return f"; out of memory: {d} process{'es' if d > 1 else ''} of this job killed by the OOM killer since it started"
+
+    def fail(self, key, why, ran, r=None):
+        self.tq("release", key, "--failed", why + self.oom_note(r))
         if ran >= self.EARLY_FAIL:
             return
         self.fail_at.append(time.time())
@@ -412,10 +450,11 @@ class Worker:
             pass
         return n
 
-    def release_stalled(self, key, n, ran):
+    def release_stalled(self, r, ran):
+        key, n = r.key, self.stalls(r.safe)
         if n >= self.STALL_FAILS:
             say(f"{key} stalled again within {proto.span(proto.STALL_WINDOW)} ({n} times); recording a failure")
-            self.fail(key, f"stalled ({n} times within {proto.span(proto.STALL_WINDOW)})", ran)
+            self.fail(key, f"stalled ({n} times within {proto.span(proto.STALL_WINDOW)})", ran, r)
         else:
             self.tq("release", key)
             self.exclude(key)
@@ -672,7 +711,7 @@ class Worker:
     # ---------- bundle switch ----------
     def handoff(self):
         tasks = [dict(pid=r.pid, key=r.key, token=self.tok.get(r.key) or None, started=r.started, outdir=r.outdir, safe=r.safe,
-                      jtag=r.jtag, stalled=r.stalled, why=r.why, sid=r.sid, zomb=z, ended=r.ended)
+                      jtag=r.jtag, stalled=r.stalled, why=r.why, sid=r.sid, zomb=z, ended=r.ended, ooms=r.ooms)
                  for z, rs in ((False, self.runs), (True, self.zomb)) for r in rs.values()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.runs else self.idle_since, tasks=tasks)
@@ -698,7 +737,7 @@ class Worker:
                 say(f"idle time carried over: idle for {int(time.time()) - s} s")
             for t in d.get("tasks") or []:
                 r = Run(int(t["pid"]), t["key"], started=t.get("started"), outdir=t.get("outdir"), safe=t.get("safe"),
-                        jtag=t.get("jtag"), stalled=t.get("stalled"), why=t.get("why"), sid=t.get("sid"))
+                        jtag=t.get("jtag"), stalled=t.get("stalled"), why=t.get("why"), sid=t.get("sid"), ooms=t.get("ooms"))
                 r.ended = bool(t.get("ended"))
                 if t.get("token"):
                     self.tok[r.key] = t["token"]
@@ -758,7 +797,7 @@ class Worker:
                 say(f"{key} stopped (the claim is no longer this job's; not releasing)")
             elif r.why == "stall":
                 say(f"stalled {key} stopped; releasing, this job will not claim it again")
-                self.release_stalled(key, self.stalls(r.safe), ran)
+                self.release_stalled(r, ran)
             elif r.stalled:
                 say(f"{key} stopped; releasing")
                 self.tq("release", key)
@@ -792,10 +831,10 @@ class Worker:
                 self.later[key] = time.time() + proto.UNREADABLE_WAIT
             elif rc == X["run_not_done"]:
                 say(f"{key} command ended normally but training is not done; releasing and recording a failure")
-                self.fail(key, "exit code 0 but not done", ran)
+                self.fail(key, "exit code 0 but not done", ran, r)
             elif signame(rc):  # run_term (143) included: run_task.sh or the training got SIGTERM, but not from this worker
                 say(f"{key} was killed by {signame(rc)} (run_task.sh exit code {rc}), not stopped by this worker (an out-of-memory killer, an admin, ...); releasing and recording a failure")
-                self.fail(key, f"killed by {signame(rc)} (exit code {rc}), not stopped by the worker", ran)
+                self.fail(key, f"killed by {signame(rc)} (exit code {rc}), not stopped by the worker", ran, r)
             else:
                 say(f"{key} training failed (run_task.sh exit code {rc}); releasing and recording a failure")
                 extra = ""
@@ -806,7 +845,7 @@ class Worker:
                         extra = (": " + re.sub(r"^[-0-9: ]*", "", last))[:300] if last else ""
                     except OSError:
                         pass
-                self.fail(key, f"exit code {rc}{extra}", ran)
+                self.fail(key, f"exit code {rc}{extra}", ran, r)
         for pid, r in list(self.zomb.items()):
             if self.alive(r):
                 continue
@@ -815,11 +854,11 @@ class Worker:
                 say(f"unstoppable {r.key} finally stopped (the claim is no longer this job's; not releasing)")
             elif r.why == "stall":
                 say(f"unstoppable {r.key} finally stopped; releasing")
-                self.release_stalled(r.key, self.stalls(r.safe), 0)
+                self.release_stalled(r, 0)
             elif r.why == "signal":
                 sig = signame(r.rc) or "a signal"
                 say(f"{r.key} finally stopped; releasing and recording a failure (its run_task.sh was killed by {sig}, not by this worker)")
-                self.fail(r.key, f"run_task.sh killed by {sig} while training ran, not stopped by the worker", now - r.started)
+                self.fail(r.key, f"run_task.sh killed by {sig} while training ran, not stopped by the worker", now - r.started, r)
             else:
                 say(f"unstoppable {r.key} finally stopped; releasing")
                 self.tq("release", r.key)
@@ -839,10 +878,11 @@ class Worker:
             q = self.quiet_since(r)
             if q is None or q < self.STALL_MAX:
                 continue
-            say(f"{r.key}: log and output dir unchanged for {q // 60} minutes; treating it as stalled: stopping, releasing, claiming the next")
+            oom = self.oom_note(r)
+            say(f"{r.key}: log and output dir unchanged for {q // 60} minutes{oom}; treating it as stalled: stopping, releasing, claiming the next")
             try:
                 with open(self.task_log(r), "a") as f:
-                    f.write(f"{proto.STALL_LINE} {ts()}: log and output dir unchanged for {q // 60} minutes, job {self.W} stopped it\n")
+                    f.write(f"{proto.STALL_LINE} {ts()}: log and output dir unchanged for {q // 60} minutes, job {self.W} stopped it{oom}\n")
             except OSError:
                 pass
             r.stalled, r.why = now, "stall"
