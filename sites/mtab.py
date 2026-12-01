@@ -51,6 +51,11 @@ def machine(name):
     return schema.defaults(schema.MACHINE_FIELDS, MACHINES[name])
 
 
+def label(name):
+    """The machine's label; a name not in the table as it is."""
+    return MACHINES[name]["label"] if name in MACHINES else name
+
+
 def expand(path):
     return os.path.expanduser(path)
 

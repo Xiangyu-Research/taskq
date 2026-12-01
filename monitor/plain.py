@@ -138,12 +138,11 @@ def problem(pid, p):
     (set by health.py and relay.py); when data is missing or unmatched, fall back to p["msg"]."""
     msg, part, d = p["msg"], pid.split(":"), p.get("data") or {}
     kind = part[0]
-    L = lambda n: M.MACHINES[n]["label"] if n in M.MACHINES else n  # noqa: E731
     try:
         if kind == "down":
-            return f"Cannot read the status of {L(part[1])}: the network is down or its storage is stuck, so it is unknown whether its jobs are still running"
+            return f"Cannot read the status of {M.label(part[1])}: the network is down or its storage is stuck, so it is unknown whether its jobs are still running"
         if kind == "unread" and "n" in d:
-            return f"{d['n']} tasks on {L(part[1])} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue"
+            return f"{d['n']} tasks on {M.label(part[1])} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue"
         if kind == "tqblocked":
             key = d.get("key") or pid[len("tqblocked:"):]
             return f"{key_name(key)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own"
@@ -151,21 +150,21 @@ def problem(pid, p):
             key = d.get("key") or pid[len("tqroom:"):]
             return f"{key_name(key)}: no executor it can go to has enough disk space, so it will not start until space is freed"
         if kind == "taskq":
-            return f"Cannot read the task queue on {L(part[1])}, so its jobs are unknown"
+            return f"Cannot read the task queue on {M.label(part[1])}, so its jobs are unknown"
         if kind == "collect":
-            return f"Collecting job status on {L(part[1])} failed; results are unknown this pass and no task is released"
+            return f"Collecting job status on {M.label(part[1])} failed; results are unknown this pass and no task is released"
         if kind == "disk":
-            what = f"{L(part[1])} {d['path']} has only {d['free_gb']:.0f} GB left"
+            what = f"{M.label(part[1])} {d['path']} has only {d['free_gb']:.0f} GB left"
             return f"{what}; if the disk fills, jobs and archiving fail"
         if kind == "gpulog":
-            return f"GPU usage logging on {L(part[1])} stopped (does not affect jobs)"
+            return f"GPU usage logging on {M.label(part[1])} stopped (does not affect jobs)"
         if kind == "boot":
-            return (f"{L(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}"
+            return (f"{M.label(part[1])} rebooted at {(d.get('time') or pid.split(':', 2)[2])[5:16]}"
                     + (proto.REBOOT_RESIDENT if part[1] in M.MACHINES and M.resident(part[1]) else ""))
         if kind == "advance" and part[1] == "error":
             return "The automatic scheduler failed: finished tasks will not queue their downstream steps"
         if kind == "site":  # executor (relay.py): site:<machine>:<sub>[:<key>]
-            site, sub, key = L(part[1]), part[2], ":".join(part[3:])
+            site, sub, key = M.label(part[1]), part[2], ":".join(part[3:])
             if sub == "down":
                 return f"Cannot read {site}, so it is unknown whether the jobs assigned to it are still running"
             if sub == "env":
@@ -188,9 +187,9 @@ def problem(pid, p):
                 return f"{site} is running {key_name(key)}, but the hub queue has not assigned it there; it may be training twice"
         if kind == "relayadd":
             what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive").get(d.get("step"), "next step")
-            return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {L(M.hub())}; {L(part[1])} will wait, the next pass retries"
+            return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {M.label(M.hub())}; {M.label(part[1])} will wait, the next pass retries"
         if kind == "topup":
-            return f"Submitting more jobs to {L(part[1])} failed; its queue will slowly drain"
+            return f"Submitting more jobs to {M.label(part[1])} failed; its queue will slowly drain"
         if kind == "advance":
             return f"{_who(':'.join(part[2:]))} {step_name(part[1])} failed and stopped; this result will be delayed"
     except Exception:  # noqa: BLE001
