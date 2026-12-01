@@ -42,6 +42,7 @@ NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
+RETRY = float(os.environ.get("TUNNEL_RETRY", 10))
 SSH = shlex.split(os.environ.get("TUNNEL_SSH", os.path.join(HERE, "xssh")))
 LOCK = os.environ.get("TUNNEL_LOCK")
 IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
@@ -906,7 +907,7 @@ def retry(f, what):
             return f()
         except Exception as e:
             err = e
-            time.sleep(10 * (i + 1))
+            time.sleep(RETRY * (i + 1))
     print(f"failed {what}: {getattr(err, 'stderr', '') or err}", flush=True)
     return None
 
@@ -1007,7 +1008,7 @@ def remote_send(plan):
             except Exception as e:
                 err = e
                 local.c = None
-                time.sleep(10 * (i + 1))
+                time.sleep(RETRY * (i + 1))
         raise IOError(err)
 
     def one(item):
