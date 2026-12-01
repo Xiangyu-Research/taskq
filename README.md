@@ -245,6 +245,7 @@ and `bin/taskq` mean the full suite):
 | `queue/relay_store.py`, `queue/site_ops.py` | `test_relay_store.py`, `test_relay.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
 | `sites/names.py` | `test_names.py` |
+| `queue/ws_merge.py` | `test_ws_merge.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py` |
 | `queue/archive_task.sh` | `test_archive_task.sh` |

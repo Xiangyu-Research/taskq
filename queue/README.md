@@ -576,7 +576,7 @@ directly in it. `taskq show <key>` prints a step's commands; `taskq status` show
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
 operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`;
-for the store, `done`, `probe`, `rm`, `export`, `pull`, `collect`, `archive`; and `push` for sending files.
+for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
 

@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, list,
-                                drop, gc, env_mark, done, probe, rm, export, pull, collect, facts, archive, push
+                                drop, gc, env_mark, done, probe, rm, export, pull, sent, collect, facts, archive, push
 """
 import base64
 import fcntl
