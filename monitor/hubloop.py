@@ -1,24 +1,8 @@
 #!/usr/bin/env python3
-"""The hub loop, inside taskq hub run (polled once a second): a scheduling pass (taskq internal pass, a subprocess in its own
-process group) when something woke it and every PASS_EVERY, and the hub's few timers.
+"""The hub loop, inside taskq hub run (polled once a second): scheduling passes, one at a time, and the hub's timers
+(queue/README.md "The hub loop").
 
     taskq hub poke [--wait]    ask for a pass now (--wait: until it has run, then print how it ended)
-
-A pass starts for a wake file in <state>/wake (each a reason, logged and given to the pass as --why):
-  cmd      a command that changed the queue ran on the hub (bin/taskq writes cmd.<command>.<nonce>)
-  poke     taskq hub poke (poke.<nonce>)
-  job      a hub job ended (queue/jobs.py writes job.<id>.<nonce>)
-and PASS_EVERY after the last scheduling pass started, whether or not anything woke it; and at the start of hub run. A wake
-git.<nonce> makes no pass: it makes the git timer due now (a command waiting for the hub's clone to have a commit, reach).
-Wakes gather for DEBOUNCE s, and a pass starts at least PASS_GAP s after the last one ended; one pass at a time, and what
-arrives during a pass makes the next one. A pass running longer than PASS_MAX is killed and pushed; after a crash or a kill
-the reasons are kept and tried again after CRASH_BACKOFF (doubling), sooner for taskq hub poke.
-
-Timers (last runs kept in hub-run.json): progress (a --progress pass every PROGRESS_EVERY while tasks run), git (every
-GIT_EVERY, between passes: taskq self update and skills/link.sh when the core's origin moved, the hub's project clone reset to
-its origin when that moved, then hub run starts again in place; pushed after GIT_ALERT of failures), housekeep (a --housekeep
-pass every HOUSEKEEP_EVERY), heartbeat (TASKQ_HEARTBEAT fetched every HEARTBEAT_EVERY while passes succeed). What the loop
-notices but only a pass can report (failing git checks) goes into hub-run.json loop.alerts, which the pass raises.
 """
 import argparse
 import json

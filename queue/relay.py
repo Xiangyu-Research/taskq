@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Relay for executors (machines with a root and scheduler in machines.py, resident or Slurm): the hub claims tasks for an
-executor from the hub queue, stages inputs at the same relative paths as the store data dir, adds them to the executor's own
-queue, fetches results back to the store and archives them. The hub only coordinates: data moves directly between the store
-and the executor (relay_transfer.py), and executors never talk to each other. Remote commands and the root layout are in
-relay_remote.py, hub-side bookkeeping and remote cleanup in relay_store.py.
-
-Every scheduling pass (monitor/health.py) calls run_all (the only entry point for sending tasks): read remote state with one ssh; plan stage/fetch/archive/release per task; then assign unclaimed tasks to
-executors; finally execute the plan and top up worker jobs. See queue/README.md for the full flow.
+"""Relay for executors: the hub claims tasks for an executor, stages their inputs, adds them to its queue, fetches results back
+to the store and archives them (queue/README.md "Sending tasks: relay -> refill.choose", "Data: inputs, cleanup, fetching").
+Every scheduling pass calls run_all, the only entry point for sending tasks. Data moves in relay_transfer.py, remote commands and
+the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup in relay_store.py.
 
     taskq plan                                     what a pass would do now (its dry run), sending included
     taskq internal stage <name> <key> --nice N [--no-add]   stage inputs and add to the remote queue (--no-add: only stage, clear the missing-input marker)

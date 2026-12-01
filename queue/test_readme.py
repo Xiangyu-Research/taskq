@@ -1,6 +1,6 @@
 """The READMEs match the code: README.md's command table matches bin/taskq's TREE; field tables are not pasted (taskq machines
-fields prints every schema.py table); the files in the "which files to test after a change" table exist and every test file is
-listed there or is a source file's own test_<name>; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown() and the exit-code table states proto.EXIT's codes. Reads only the core's own
+fields prints every schema.py table); the files in CLAUDE.md's "which files to test after a change" table exist and every test
+file is listed there or is a source file's own test_<name>; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown() and the exit-code table states proto.EXIT's codes. Reads only the core's own
 files; runs sites/mtab.py fields with the fixed config in queue/testdata/.
 """
 import glob
@@ -125,9 +125,10 @@ ok("README.md's exit-code table states each proto.EXIT code in its command's row
 extra = [(r, sorted(rows.get(r, ()))) for r in EXIT_EXACT if rows.get(r) != {proto.EXIT[k] for k in EXIT_ROWS[r]}]
 ok("README.md's exit-code table: worker next, run_task.sh and spec.py done list exactly proto.EXIT's codes", not extra, extra)
 
-# ---------------- "which files to test after a change" ----------------
-blocks = between(TEXT["README.md"], "<!-- tests -->", "<!-- /tests -->")
-ok("README.md has one test table (<!-- tests --> ... <!-- /tests -->)", len(blocks) == 1)
+# ---------------- "which files to test after a change" (CLAUDE.md) ----------------
+DEV = read("CLAUDE.md")
+blocks = between(DEV, "<!-- tests -->", "<!-- /tests -->")
+ok("CLAUDE.md has one test table (<!-- tests --> ... <!-- /tests -->)", len(blocks) == 1)
 table = blocks[0] if blocks else ""
 DIRS = ("queue", "sites", "sync", "monitor")
 tests = {os.path.basename(p) for d in DIRS for p in glob.glob(os.path.join(CORE, d, "test_*")) if p.endswith((".py", ".sh"))}
@@ -135,7 +136,7 @@ srcnames = {os.path.splitext(os.path.basename(p))[0] for d in DIRS for p in glob
             if p.endswith((".py", ".sh")) and not os.path.basename(p).startswith("test_")}
 own = {t for t in tests if os.path.splitext(t)[0][len("test_"):] in srcnames}
 named = set(re.findall(r"`(test_\w+\.(?:py|sh))`", table))
-ok("README.md states the rule for a file's own test (test_<its name>.py or .sh)", "`test_<its name>.py` or `.sh`" in TEXT["README.md"])
+ok("CLAUDE.md states the rule for a file's own test (test_<its name>.py or .sh)", "`test_<its name>.py` or `.sh`" in DEV)
 ok(f"every test file in the test table exists, not found: {sorted(named - tests)}", not named - tests)
 ok(f"every test file is in the test table or is a source file's own test_<name>, unlisted: {sorted(tests - named - own)}",
    not tests - named - own)

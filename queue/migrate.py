@@ -2,38 +2,13 @@
 
     taskq self migrate [--list | --apply]
 
-Every place records the format its state is in (proto.FORMAT_FILE): the hub state dir and each executor and store root; no
-stamp is format 0. STEPS holds one numbered one-shot step per format: step N rewrites a place from format N-1 to N (its hub
-part on the hub, its root part in each root) and then records N in that place's stamp, so no step runs twice. Steps up to
-MIN_FORMAT are deleted once every place is past them; state that old is refused (migrate with an older taskq first). With no
-step left (MIN_FORMAT == proto.FORMAT) every place in proto.FORMAT has nothing to do.
+What it lists and changes: queue/README.md "Format cutovers".
 
 A format change bumps proto.FORMAT and, in the same commit, appends Step(proto.FORMAT, what, hub=..., root=...) to STEPS with
 the functions it needs: hub(ctx, say, dry) runs on the hub (ctx: home, the state dir, which holds the hub database), root(ctx, say,
 dry) in each root (ctx: root; queue, an executor's queue dir or None; busy, the safe names of its claimed tasks; data, its data
 dir and, on the store, the store's). Each only says what it would change when dry, finds nothing to do on state already
 rewritten, and raises Stop when it cannot be done.
-
-Without --apply (or with --list) it only lists: each place's format (roots read over ssh), the steps each still needs, what
-the hub's steps would change and the hub database's schema (db.VERSION; none yet, current, older (DB_STEPS lists what upgrading
-it changes; older than MIN_SCHEMA stops --apply) or newer than this code, which stops --apply). Nothing is written anywhere: no bundle built or pushed, no lock taken, no database opened
-for writing. With --apply:
-  1. hold the pass lock (no scheduling pass runs meanwhile; taskq hub run should be stopped anyway);
-  2. snapshot the hub database and the stamp into <state dir>/snapshots/<time>-format<N>/ (the newest
-     proto.SNAPSHOT_KEEP stay);
-  3. create the hub database if there is none (db.connect(create=True); a real pass does the same), or bring an older schema
-     to db.VERSION (DB_STEPS, in one transaction);
-  4. each root behind: push the new bundle beside the one in use and run `migrate.py root` from it there (relay_remote.op):
-     an executor switches to it with its unclaimed tasks set aside for a moment (hold_and_switch; claimed tasks keep running
-     under their workers), runs the root steps under the queue lock and records each format reached;
-  5. the hub steps, each followed by the hub's stamp.
-Every root is read and the hub steps are checked before anything changes: a root that cannot be reached, or a hub step that
-cannot be done, stops the run with nothing changed. A run stopped later leaves each place at the last format it reached; run
-it again to continue. Run again after a full run, it does nothing.
-
-Until a place is stamped with this code's format, scheduling passes refuse to run and workers of this code claim nothing
-there (common.format_problem); workers of older bundles never read the stamp. Cutover: stop taskq hub run, push the code,
-(switch executors with taskq site bundle, or let this do it), taskq self migrate --apply, start taskq hub run again.
 """
 import argparse
 import contextlib

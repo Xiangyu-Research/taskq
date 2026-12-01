@@ -31,7 +31,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 
 1. Is it still there: `taskq plan`. One that has gone was usually transient (a fetch just finished, a job just changed part); explain why and stop.
 2. Follow the problem id (`<kind>:<machine or key>...`, kinds in `proto.ALERTS`):
-   - `site:<machine>:...`, an executor (claiming, transfers, job submission, workers not starting, fetches, disk cleanup): `taskq site status <machine>`, `taskq plan`, and `taskq events --source relay --site <machine>`. `--site` and `site` commands take a machine name or label. Relay events recorded before `site` was filled in have it empty: for those use `--grep <machine label>`.
+   - `site:<machine>:...`, an executor (claiming, transfers, job submission, workers not starting, fetches, disk cleanup): `taskq site status <machine>`, `taskq plan`, and `taskq events --source relay --site <machine>`. `--site` and `site` commands take a machine name or label.
    - `site:<machine>:env`, spec envs there that are not ready (each with its state; tasks using them are not sent there): nothing builds them by itself. Remove the cause (a stale lock, no space), then `taskq site env <machine>` starts one hub job that builds them; `taskq jobs log <id>` says why a build failed, `taskq site env <machine> -n` lists the states.
    - `taskq:<hub>`, `tqoff:<hub>`, `tqblocked:` (the hub queue): `taskq status --all`, `taskq show <key>`, `taskq switches`.
    - `advance:` or a stalled step after a task finished: `taskq events --source advance`, `taskq show <key> --log`, `taskq plan`, then `taskq jobs log <id>` for that step's hub job.

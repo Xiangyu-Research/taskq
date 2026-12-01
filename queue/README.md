@@ -55,7 +55,7 @@ RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file)
 results), `backup` (archive). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
 resident, slurm; see "Executor types"):
 
-- `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The core names workers
+- `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The resident type names workers
   in order: with a GPU it is `gpu<number>`, without it `cpu` (`cpu<number>` when several); the id is `<machine>-<name>`, also the
   name of the job the worker runs as (see "Jobs").
 - `scheduler="slurm"`: write `jobs=dict(gpu=...)` (sbatch options, plus `qos` and `slots`; Slurm executors run only GPU worker jobs).
@@ -180,10 +180,12 @@ again.
 Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `--why`):
 
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
-  `TASKQ_PASS`), run on the hub, writes one when it ends (`hubstate.poke`); so does `taskq hub poke`.
+  `TASKQ_PASS`), run on the hub, writes one when it ends (`cmd.<command>.<nonce>`, `hubstate.poke`); so does `taskq hub poke`
+  (`poke.<nonce>`).
 - **hub jobs**: a hub job started by a pass (a transfer, fetch or archive: `refill.add`) writes one when it
-  ends (`jobs.py`).
-- A wake of kind `git` (a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git step due now.
+  ends (`job.<id>.<nonce>`, `jobs.py`).
+- A wake of kind `git` (`git.<nonce>`: a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git
+  step due now.
 
 Everything else is found by the next pass, at most `PASS_EVERY` later: what changed on an executor (each pass reads them), a
 retry wait ending (a failed task's, a resident worker's restart, a failed transfer's), a switch or an intent's deadline ending, an executor that could not be read (reported once
@@ -194,9 +196,9 @@ shared home on several login nodes, where the agent's lock does not hold) are se
 processes that called in the agent's `info.json`, and reported under the same problem.
 
 Bursts and failures: wakes gather for `DEBOUNCE` after the first, and a pass starts at least `PASS_GAP` after the last one ended;
-what arrives during a pass makes the next one. A pass that fails is tried again after `CRASH_BACKOFF`, doubling each time (sooner
-for `taskq hub poke`); one longer than `PASS_SLOW` is reported (`health:slow`), and one still running after `PASS_MAX` is killed and
-reported.
+what arrives during a pass makes the next one. A pass longer than `PASS_SLOW` is reported (`health:slow`), and one still running
+after `PASS_MAX` is killed and reported. A pass that fails or is killed keeps its reasons and is tried again after `CRASH_BACKOFF`,
+doubling each time (sooner for `taskq hub poke`).
 
 The loop's own timers (last runs in `<state>/hub-run.json`, carried across restarts):
 
@@ -651,10 +653,13 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
 - The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock and the hub loop ("The hub loop"), in the foreground,
   as the main process of its container (`deploy/hub/`) or of a service on a bare host. Every `HUB_STEP` it runs `taskq site setup` when
   needed (the first step, after one that failed), steps the clock (`@reboot` once per boot of its host or start of its container),
-  starts the file server again when it does not answer on the transfer bind, and
-  records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`). When `taskq self update`
+  starts the file server again when it does not answer on the transfer bind as ours, and
+  records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`);
+  a part that fails is logged and tried again at the next step. When `taskq self update`
   brings new code it starts itself again in place, once the new code loads; the file server and the hub's jobs keep running. SIGTERM
-  stops the file server. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
+  (or SIGINT) stops the file server and exits 0; the hub's jobs keep running (a container stop ends them, and the next passes start
+  the lost ones again). One runs per account (`hub-run.lock`), and it refuses to start where this machine is not the hub or the
+  project is not the hub's repo in the machine table. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
   it, and it does not exit when idle. A pass only reports it (`agent:<hub>`, after a few minutes) and does not start it. `taskq check` reports a
   hub with `agent=True`.
 
@@ -690,8 +695,8 @@ its own:
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`) or 4 (`not_found`).
-- **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v4/` says the API version and who is
-  signed in; `GET /ui/api/v4/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
+- **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v5/` (`proto.API_PATH`) says the API version and who is
+  signed in; `GET /ui/api/v5/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
   hub's live project (`~/.config/taskq/live.json`, so it follows `taskq self update` without a restart), kept `API_CACHE` for
   later requests, at most 4 made at once, each within `API_TIMEOUT`. When a new one does not come within `API_WAIT` (a cold or
   busy disk), the request gets the document kept from before instead, when it is at most `API_STALE` old, while the new one is
@@ -786,12 +791,10 @@ changes; older than `migrate.MIN_SCHEMA` stops `--apply`) or newer than this cod
 nothing changes), holds the pass lock (`proto.PASS`), copies the hub database and stamp to `<state dir>/snapshots/<time>-format<N>/`
 (the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database if there is none or brings an older schema up (`DB_STEPS`, in one
 transaction; until then passes refuse and hub commands fail with "taskq self migrate lists how to upgrade it"), migrates each root that is behind from the new
-bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
-it does nothing; a root that was unreachable is migrated on a later run.
-
-A format change bumps `proto.FORMAT` and adds its step in the same commit; steps up to `migrate.MIN_FORMAT` are deleted once every place
-is past them. The cutover: stop `taskq hub run`, push the code, (switch executors with `taskq site bundle`, or let migrate do it), `taskq
-self migrate --apply`, start `taskq hub run` again.
+bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running; its steps run under
+the queue lock and record each format reached), then the hub's steps, each followed by the hub's stamp. A run stopped partway leaves
+each place at the last format it reached: run it again to continue. After a full run it does nothing. Steps up to
+`migrate.MIN_FORMAT` are deleted once every place is past them; state that old is refused (migrate it with an older taskq first).
 
 ## File layout
 
@@ -811,7 +814,12 @@ Hub state dir: `relay/` (bundles and stage locks), `health/` (the pass lock `pro
 hub run`'s heartbeat and loop state) and `hub-run.lock`, `wake/` (one empty file per reason for a pass), `taskq.db` (the hub queue, `queue/qstore.py`; events, problems, progress, results on the store; and the hub's bookkeeping, `queue/hubstate.py`:
 what relay last read on each executor, relay's placement record per staged task, each
 distinct list of staged input files once, and each executor's cold input paths; the daily upkeep compacts it when mostly free pages), `format` (on-disk format stamp),
-`snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc.
+`snapshots/` (taken by `taskq self migrate --apply`), `wheelhouse/`, `tunnel*` etc., and:
+
+- `last/`: one JSON file per logged or pushed value (`common.changed`), so an unchanged one is not logged or pushed again;
+- `envlock/`: the Python and micromamba `taskq env lock` unpacks to resolve locks, and micromamba's package index cache;
+- `slurm_eta/` (`proto.ETA`): one dir per Slurm partition with `taskq site eta`'s queue snapshots, predictions and the starts and
+  ends it saw.
 
 Core source:
 
@@ -827,14 +835,4 @@ Core source:
 
 ## Adding things
 
-- **New field**: add it to the table in `queue/schema.py` (`taskq check` verifies it and `taskq machines fields` prints it) and read it
-  where used.
-- **New command**: add it to `bin/taskq`'s `TREE` and `SECTIONS`, then add a row to the command table in `../README.md` (`queue/test_readme.py` checks).
-- **New on-disk name, constant, exit code, env var**: add it only in `queue/proto.py`.
-- **New executor difference**: write a consumer plugin in the core's `queue/consumers/` (imported in `consume.plugin_list`); do not add a
-  per-machine path in `consume.py`.
-- **New scheduling method**: add an executor type in the core's `sites/` registered in `executors.BUILTIN`, implementing the interface in `sites/executors.py`; the core never branches on the `scheduler` value.
-- **New result path**: count actual files on disk; write marker files last; while a transfer is running it is not done and the source is not
-  cleaned up; add a "copied halfway" test.
-- **Project-specific things** (model, dataset, machine name, path): put them in the project's config and plugins; when the core lacks an
-  expression, add a general mechanism with tests (`queue/test_core_clean.py` checks).
+Where a new field, command, constant, executor difference, scheduling method or result path goes: `../CLAUDE.md` "Style".

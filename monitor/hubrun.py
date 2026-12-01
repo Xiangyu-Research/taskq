@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
-"""taskq hub run: keep the hub's own services running and schedule, in the foreground. The main process of the hub's container
-(deploy/hub/) or of a service on a bare host: nothing else runs the hub's clock or its scheduling passes.
+"""taskq hub run: keep the hub's own services running and schedule, in the foreground (the main process of the hub's container,
+deploy/hub/, or of a service on a bare host).
 
     taskq hub run            run until SIGTERM or SIGINT
     taskq hub run --check    exit 0 when a hub run is up here and its last step is recent (the container's health check)
 
-Once a minute, one step:
-  setup   taskq site setup for this machine (queue/setup.sh: this machine's clock entries): at the first step and after one
-          that failed
-  clock   this machine's timed commands (the entries setup wrote, run as an agent runs them: sync/agent.py clock_tick), with
-          @reboot meaning once per boot of the machine or start of the hub's container (boot)
-  server  the file server on this machine's transfer bind (the hub API, the web console, agents' mailboxes, transfers): started
-          again when it does not answer as ours
-  code    the scheduler code changed (taskq self update): this command starts itself again in place once the new code loads;
-          the hub's jobs and the file server keep running
-and records itself in <state>/hub-run.json (HEARTBEAT fields). Each part's failure is logged and tried again at the next step.
-Every second, the hub loop (monitor/hubloop.py): a scheduling pass when something woke it and every few minutes, and the hub's timers; it starts
-with a pass, and starts this command again in place after resetting the hub's project clone to its origin.
-Stop (SIGTERM, SIGINT): the file server stopped by its pid file, exit 0 (the hub's jobs keep running; a container stop ends
-them, and the next passes start the lost ones again). One per account (lock <state>/hub-run.lock); refused where this machine is not the hub, or the project
-it runs with is not the hub's repo in the machine table.
+What it runs each HUB_STEP, how it stops and the hub loop it holds: queue/README.md "Agents" (the hub takes no agent) and
+"The hub loop".
 """
 import argparse
 import fcntl
