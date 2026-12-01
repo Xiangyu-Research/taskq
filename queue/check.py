@@ -82,7 +82,7 @@ def _strs(v):
 
 def _sched():
     """Executor types (sites/executors.py)."""
-    return list(cfg.executors().types())
+    return list(cfg.executors().TYPES)
 
 
 def _etype(t):

@@ -2,8 +2,8 @@
 set -uo pipefail
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # real path: entered through code/current, stay pinned to the bundle it started with
 eval "$(python3 "$HERE/proto.py" sh)"; [[ -n ${TQ_SAFE:-} ]] || { echo "cannot read $HERE/proto.py" >&2; exit 1; }
-CORE=$(cd "$HERE/.." && pwd)  # scheduler code root; the user's repo root REPO (TASKQ_REPO, else as in cfg.py)
-if [[ -n ${TASKQ_REPO:-} ]]; then REPO=$TASKQ_REPO; elif [[ $CORE == */scripts/taskq ]]; then REPO=${CORE%/scripts/taskq}; else eval "$(python3 "$CORE/queue/project.py" sh 2> /dev/null)"; REPO=${TASKQ_REPO:-$CORE}; fi
+CORE=$(cd "$HERE/.." && pwd)
+[[ -n ${TASKQ_REPO:-} || $CORE == */scripts/taskq ]] || eval "$(python3 "$CORE/queue/project.py" sh 2> /dev/null)"
 read -r CONDA_BASE CONDA_ENV < <(python3 "$CORE/sites/mtab.py" get . conda) || true
 if [[ ! -f ${CONDA_BASE:-}/etc/profile.d/conda.sh ]]; then
     echo "the machine table (machines.py) has no conda for this machine (${CONDA_BASE:-none})" >&2

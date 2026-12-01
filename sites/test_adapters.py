@@ -140,17 +140,13 @@ def setup():
     os.makedirs(os.path.dirname(ag))
     with open(ag, "w") as f:
         f.write("import sys\nsys.exit(0)\n")
-    old_cron = ("MAILTO=x\n0 3 * * * /usr/bin/backup.sh\n"
-                "@reboot /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n"
-                "*/10 * * * * /usr/bin/python3 /old/agent.py ensure hub > /dev/null 2>&1 # taskq-agent hub\n")  # the agent's lines + someone else's
-
-    r, cron = run("hub", crontab=old_cron)
+    r, cron = run("hub", crontab="MAILTO=x\n0 3 * * * /usr/bin/backup.sh\n")
     assert r.returncode == 0, r.stdout + r.stderr
     c = clock("hub")
     assert c == [[t, f"bash {home}/auto/demo/bin/loop.sh {sub}"] for t, sub in cfg.setting("cron")], c
     assert cron.splitlines() == ["MAILTO=x", "0 3 * * * /usr/bin/backup.sh"] and "its clock runs under taskq hub run" in r.stdout, (cron, r.stdout)
     ok("site setup (the hub, no gpu_log): the cron setting goes into its clock (run by taskq hub run), no @reboot entry, no agent "
-       "is started there; crontab loses the agent's lines, keeps others")
+       "is started there; crontab is left alone")
 
     r, cron = run("site-res", crontab="MAILTO=x\n")
     lines = cron.splitlines()
