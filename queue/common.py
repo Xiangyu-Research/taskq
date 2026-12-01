@@ -280,7 +280,7 @@ def run_on(name, cmd, timeout=120, input=None):
 def changed(name, value):
     """value differs from the recorded one -> record it and return True; same -> False. Stored at last/<name>.json in the state dir (such as ~/.local/state/taskq/last/)."""
     import re
-    d = os.path.expanduser(os.environ.get("TASKQ_LAST") or _cfg().state("last", expand=False))  # env var for tests only
+    d = os.path.expanduser(os.environ.get("TASKQ_LAST") or _cfg().state(_proto().LAST, expand=False))  # env var for tests only
     p = os.path.join(d, re.sub(r"[^\w.-]", "_", name) + ".json")
     try:
         if json.load(open(p)) == value:

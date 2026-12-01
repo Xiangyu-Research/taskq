@@ -133,7 +133,7 @@ spec the same way. Any other param the recipe does not list is an error.
 
 ### Plugins
 
-Plugins are found by filename in the plugins dir (`.taskq.toml`'s `plugins`); only these names are read per kind, and they import only
+Plugins are found by filename in the plugins dirs (`.taskq.toml`'s `plugins` list, or `TASKQ_PLUGINS`, several separated by `:`); only these names are read per kind, and they import only
 `taskq_api` (`queue/taskq_api.py`). Plugins dirs inside the repo are carried in the executor bundle without listing them:
 
 | file | exports | purpose |

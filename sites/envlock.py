@@ -264,7 +264,7 @@ class Locker:
         """The lock's python entry → that Python, unpacked once under the state dir's envlock/ (it runs pip's resolver; a
         bundled pip older than PIP_MIN is upgraded there, which leaves the env built from the tarball as it is)."""
         e["sha256"], e["size"] = self.fetch(e["url"], e["sha256"])
-        d = os.path.join(self.home, "envlock", f"python-{e['version']}-{e['sha256'][:12]}")
+        d = os.path.join(self.home, P.ENVLOCK_TOOLS, f"python-{e['version']}-{e['sha256'][:12]}")
         py = os.path.join(d, "bin", "python3")
         if not os.path.isfile(py):
             self.log(f"unpacking Python {e['version']} ({d})")
@@ -305,7 +305,7 @@ class Locker:
             finally:
                 os.remove(tmp)
             md5 = hashlib.md5(open(self.path(h), "rb").read()).hexdigest()
-            d = os.path.join(self.home, "envlock", f"micromamba-{h[:12]}")
+            d = os.path.join(self.home, P.ENVLOCK_TOOLS, f"micromamba-{h[:12]}")
             if not os.path.isfile(os.path.join(d, "bin", "micromamba")):
                 try:
                     unpack(self.path(h), d, members={"bin/micromamba"})
@@ -317,11 +317,11 @@ class Locker:
     # ---------- conda packages ----------
     def conda_solve(self, sp, floor):
         mm = self.micromamba()[1]
-        cmd = [mm, "create", "--dry-run", "--json", "-p", os.path.join(self.home, "envlock", "none"), "--platform", CONDA_SUBDIR]
+        cmd = [mm, "create", "--dry-run", "--json", "-p", os.path.join(self.home, P.ENVLOCK_TOOLS, "none"), "--platform", CONDA_SUBDIR]
         for c in sp.get("channels") or []:
             cmd += ["-c", c]
         cmd += ["--override-channels"] + [str(x) for x in sp.get("conda") or []]
-        env = dict(CONDA_OVERRIDE_GLIBC=floor, MAMBA_ROOT_PREFIX=os.path.join(self.home, "envlock", "mamba"))  # repodata only; a dry run downloads nothing
+        env = dict(CONDA_OVERRIDE_GLIBC=floor, MAMBA_ROOT_PREFIX=os.path.join(self.home, P.ENVLOCK_TOOLS, "mamba"))  # repodata only; a dry run downloads nothing
         rc, out, err = self.run(cmd, env)
         try:
             d = json.loads(out)

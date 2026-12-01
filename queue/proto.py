@@ -555,7 +555,7 @@ ENV = dict(
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
     TASKQ_CONFIG=("run", "config dir (machines.py); when unset the project's .taskq.toml config, or <project>/config without .taskq.toml (cfg.py)"),
-    TASKQ_PLUGINS=("run", "plugins dir; when unset the project's .taskq.toml plugins (cfg.py)"),
+    TASKQ_PLUGINS=("run", "plugins dirs, several separated by :; when unset the project's .taskq.toml plugins (cfg.py)"),
     TASKQ_STATE=("run", "root of the state dir; when unset the state setting in .taskq.toml (cfg.py)"),
     TASKQ_REPO=("run", "the user's repo root; when unset: <repo> if the core is embedded in <repo>/scripts/taskq, otherwise project.py finds the project, else the core itself"),
     TASKQ_PROJECT=("run", "the user's project root (with .taskq.toml, whose settings cfg.py reads); when unset searches upward from the current dir (project.py)"),
@@ -688,6 +688,7 @@ ETA_FILES = dict(raw="raw", pred="predictions.jsonl", starts="starts.json", runn
 
 # ---------------- env locks (sites/envlock.py) ----------------
 WHEELHOUSE = "wheelhouse"      # under the state dir: each locked file wheelhouse/<first 2 of sha256>/<sha256>
+ENVLOCK_TOOLS = "envlock"      # under the state dir: the standalone Python and micromamba that taskq env lock unpacks
 LOCK_SUFFIX = ".lock.json"     # lock next to an env description <name>.<variant>.lock.json
 LOCK_FORMAT = 2
 LOCK_TOP = ("format", "name", "variant", "spec_sha256", "platform", "base", "python", "micromamba", "conda", "pip", "tools", "created")
@@ -746,6 +747,7 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "retr
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
+LAST = "last"  # under the state dir: <name>.json, the last recorded value of common.changed
 DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (have → push → place) at a time
 PASS = "pass"  # in the passes' state dir (<state>/health): pass.lock is held (flock) by the running pass (and by self migrate), one at a time; text "pid start-time"
