@@ -1,27 +1,18 @@
 #!/bin/bash
-# Back up a task fetched to the store onto the backup machine (role backup in the table; to its backup dir when set, else its data
-# dir) and verify it. Runs on the store (queue/site_ops.py's archive; the hub's relay queues relay_archive in the IO group); the
-# data dir is TASKQ_DATA.
-#   archive_task.sh --spec <resolved spec JSON> [--dry-run]
-#   archive_task.sh --spec - [--dry-run]     the spec on stdin (site_ops passes it so: a spec never goes on a command line)
-# Result dirs and files to back up come from the task's outputs (queue/spec.py outputs --stdin): outs, extra files in the parent,
-# and part logs.
-# Steps:
-#   1. store -> backup machine: outs, extra files in the parent, part logs (<data dir>/logs/tasks/<key filename>__*).
-#      Files on the backup that differ are overwritten from the store (such as results compressed on the store); extra files on the
-#      backup are not deleted.
-#   2. verify: every file on the store exists on the backup with the same size and mtime (just transferred by rsync, which checked
-#      checksums; do not read a lot from the backup's login node).
-# Exit non-zero on mismatch (the pass reports it).
+# Back up a task fetched to the store onto the backup machine (role backup; its backup dir when set, else its data dir) and verify
+# it. Runs on the store (site_ops.py archive); the data dir is TASKQ_DATA.
+#   archive_task.sh --spec <resolved spec JSON>|- [--dry-run]     - : the spec on stdin (a spec never goes on a command line)
+# Files: the task's outputs (spec.py outputs): every file under outs, extra files next to out, part logs. They go through
+# tunnel.py push (skipped when the backup has the same size and mtime), markers (the manifest, done markers) last, then one listing
+# of the backup checks size and mtime of every file. Files only on the backup stay. Exit 1 when not fetched, not copied or different.
 set -euo pipefail
 USAGE="usage: archive_task.sh --spec <spec JSON>|- [--dry-run]"
 [[ ${1:-} == --spec && -n ${2:-} ]] || { echo "$USAGE" >&2; exit 2; }
 SPEC=$2 DRY=${3:-}
-if [[ $SPEC == - ]]; then SPEC=$(cat); exec < /dev/null; fi  # read the spec first; nothing after reads this stdin
-CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)  # scheduler core root
+if [[ $SPEC == - ]]; then SPEC=$(cat); exec < /dev/null; fi
+CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 M="python3 $CORE/sites/mtab.py"
-XSSH=$CORE/sync/xssh  # machines by name: ssh, or the backup machine's resident agent (sync/agent_box.py)
-export RSYNC_RSH=$XSSH
+T=(python3 "$CORE/sync/tunnel.py")
 HOST=$($M names store | head -1)
 LD=${TASKQ_DATA:?run on the store: TASKQ_DATA is the data dir of the store}
 BK=$($M backups | grep -vx "$HOST" | head -1)
@@ -30,40 +21,54 @@ BKD=$($M get "$BK" backup 2> /dev/null || $M get "$BK" data)
 SH=$(python3 "$CORE/queue/spec.py" outputs --stdin --sh <<< "$SPEC") || { echo "bad spec (spec.py outputs failed, above)" >&2; exit 2; }
 eval "$SH"
 (( ARCHIVE )) || { echo "the recipe for $KEY does not archive (no archive in the spec)" >&2; exit 2; }
-OUT=${OUTS[0]}
-PARENT=$(dirname "$OUT") SRC=$LD/$OUT
+SRC=$LD/${OUTS[0]}
 log() { echo "$(date '+%F %T') $*"; }
 [[ -d $SRC ]] && (cd "$SRC" && eval "$TEST") || { log "this task is not fully fetched on $HOST: $SRC"; exit 1; }
-RB=(python3 "$CORE/sync/tunnel.py" rsync -rlt --partial)
-[[ $DRY == --dry-run ]] && RB+=(-n --itemize-changes)
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+python3 "$CORE/queue/spec.py" outputs --stdin <<< "$SPEC" | python3 -c '
+import json, os, sys
+core, ld, w = sys.argv[1:]
+sys.path.insert(0, os.path.join(core, "queue"))
+import fnmatch, proto as P
+o = json.load(sys.stdin)
+out = o["outs"][0]
+par = os.path.dirname(out)
+def files(d, keep=lambda n: True):
+    for top, _, names in os.walk(os.path.join(ld, d)):
+        for n in names:
+            p = os.path.join(top, n)
+            if keep(n) and not n.endswith(".tunnelpart") and os.path.isfile(p):
+                yield os.path.relpath(p, ld)
+got = {r for d in o["outs"] for r in files(d)}
+if par:
+    got |= {os.path.join(par, n) for n in os.listdir(os.path.join(ld, par)) if any(fnmatch.fnmatch(n, x) for x in o["extra"])
+            and os.path.isfile(os.path.join(ld, par, n))}
+if o["logs"]:
+    d, b = os.path.split(o["logs"])
+    if os.path.isdir(os.path.join(ld, d)):
+        got |= {os.path.join(d, n) for n in os.listdir(os.path.join(ld, d)) if n.startswith(b) and P.SAFE not in n[len(b):]}
+marks = {os.path.normpath(os.path.join(out, a)) for item in o["done"] for a in item} | {os.path.join(out, P.MANIFEST)}
+for name, rels in (("data", got - marks), ("markers", got & marks), ("all", got)):
+    with open(os.path.join(w, name), "w") as f:
+        f.writelines(r + "\n" for r in sorted(rels))
+' "$CORE" "$LD" "$W"
+N=$(wc -l < "$W/all")
 
-log "1. backup: ${OUTS[*]} ($HOST -> $BK)"
-[[ $DRY == --dry-run ]] || "$XSSH" "$BK" "mkdir -p ${OUTS[*]/#/$BKD/} $BKD/logs/tasks"
-for x in ${EXTRA[@]+"${EXTRA[@]}"}; do
-    compgen -G "$LD/$PARENT/$x" > /dev/null && "${RB[@]}" "$LD/$PARENT/"$x "$BK:$BKD/$PARENT/"
-done
-for o in "${OUTS[@]}"; do
-    [[ -d $LD/$o ]] && "${RB[@]}" "$LD/$o/" "$BK:$BKD/$o/"
-done
-SEGS=()
-for f in "$LD/$LOGS"*; do  # only this task's: a prefix followed by another __ is a different, longer key
-    [[ -e $f && ${f#"$LD/$LOGS"} != *__* ]] && SEGS+=("$f")
-done
-(( ${#SEGS[@]} )) && "${RB[@]}" "${SEGS[@]}" "$BK:$BKD/logs/tasks/"
-
-log "2. verify"
-diffs() {  # list mismatches (files to transfer: pull >, push <; dirs or links to create: c); an rsync error (such as unreachable) exits the script
-    local out
-    out=$(rsync "$@") || { log "rsync failed during verify (exit $?)" >&2; return 1; }
-    grep -E '^(<|>|c)' <<< "$out" || true
-}
-bad_bk=
-for o in "${OUTS[@]}"; do
-    [[ -d $LD/$o ]] && bad_bk+=$(diffs -rltn --itemize-changes "$LD/$o/" "$BK:$BKD/$o/")
-done
 if [[ $DRY == --dry-run ]]; then
-    log "(dry-run: nothing backed up on $BK yet, skipping its verify)"
-elif [[ -n $bad_bk ]]; then
-    log "the copy on $BK differs from $HOST:"; echo "$bad_bk" | head -20; exit 1
+    rc=0; diff=$("${T[@]}" check "$BK" "$LD" "$BKD" "$W/all") || rc=$?
+    (( rc == 0 || ${#diff} )) || { log "cannot list the copy on $BK"; exit 1; }
+    log "(dry-run) $HOST -> $BK: would copy $(grep -c . <<< "$diff" || true) of $N files"
+    [[ -z $diff ]] || head -20 <<< "$diff"
+    exit 0
 fi
+log "1. backup: $N files of ${OUTS[*]} ($HOST -> $BK:$BKD)"
+for part in data markers; do
+    [[ -s $W/$part ]] || continue
+    "${T[@]}" push "$BK" "$LD" "$BKD" "$W/$part" || { log "backup to $BK failed (tunnel.py push exit $?, above)"; exit 1; }
+done
+log "2. verify (size and mtime of every file on $BK)"
+rc=0; diff=$("${T[@]}" check "$BK" "$LD" "$BKD" "$W/all") || rc=$?
+(( rc == 0 || ${#diff} )) || { log "cannot list the copy on $BK"; exit 1; }
+[[ -z $diff ]] || { log "the copy on $BK differs from $HOST:"; head -20 <<< "$diff"; exit 1; }
 log "the copy on $HOST is backed up to $BK and verified"

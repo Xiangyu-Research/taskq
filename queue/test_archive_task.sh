@@ -1,13 +1,13 @@
 #!/bin/bash
-# Tests for archive_task.sh: the store (data dir TASKQ_DATA) and backup machine are temp dirs, fake ssh runs locally, the
-# store has no file service (so no tunnel), nothing goes online.
+# Tests for archive_task.sh: the store (data dir TASKQ_DATA) and backup machine are temp dirs, fake ssh runs locally, the file
+# server listens on 127.0.0.1 only, nothing goes online.
 #   bash queue/test_archive_task.sh
 set -u
-command -v rsync > /dev/null || { echo "SKIP:no rsync on PATH (archive_task.sh copies and verifies with it)"; exit 77; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/testdata/fixture.sh"
 T=$(mktemp -d)
-trap 'chmod -R u+w "${T:?}" 2> /dev/null; rm -rf "${T:?}"' EXIT
+stop_srv() { local p; p=$(cat "$T/tunnel_srv/serve.pid" 2> /dev/null) && kill "$p" 2> /dev/null; }
+trap 'stop_srv; chmod -R u+w "${T:?}" 2> /dev/null; rm -rf "${T:?}"' EXIT
 ok=1
 check() { if eval "$2"; then echo "PASS:$1"; else echo "FAIL:$1"; ok=0; fi; }
 
@@ -20,35 +20,35 @@ p = f"{t}/config/machines.py"
 s = open(p).read()
 inj = f"""
 import socket
-MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r}, transfer=None)
-MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r})
+MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r})
+MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r}, conda=None)
 """
 open(p, "w").write(s + inj)
 EOF
-cat > "$T/bin/ssh" << 'EOF'
+# fake ssh; $T/fail holds error (every MD5 of final.ckpt on the backup is wrong) or silent (the transfer on the backup claims
+# every file was already there and transfers nothing)
+cat > "$T/bin/ssh" << EOF
 #!/bin/bash
-while [[ ${1:-} == -* ]]; do case $1 in -o|-p|-i|-l) shift 2 ;; *) shift ;; esac; done
-case ${1:-} in t-backup) ;; *) echo "fake ssh: unknown machine ${1:-}" >&2; exit 255 ;; esac
+while [[ \${1:-} == -* ]]; do case \$1 in -o|-p|-i|-l) shift 2 ;; *) shift ;; esac; done
+case \${1:-} in site-slurm|t-backup) ;; *) echo "fake ssh: unknown machine \${1:-}" >&2; exit 255 ;; esac
 shift
-cd "$HOME" && exec bash -c "$*"
-EOF
-# fake rsync: $T/fail holds error (transfer to the backup broke) or silent (claims done but transfers nothing); checks (-n) work as usual
-cat > "$T/bin/rsync" << EOF
-#!/bin/bash
 mode=\$(cat "$T/fail" 2> /dev/null)
-dry=0
-for a in "\$@"; do [[ \$a == --dry-run || \$a =~ ^-[a-zA-Z]*n[a-zA-Z]*\$ ]] && dry=1; done
-if [[ -n \$mode && \${@: -1} == site-slurm:* && \$dry == 0 ]]; then
-    [[ \$mode == silent ]] && exit 0
-    echo "fake rsync: transfer broke halfway" >&2; exit 12
+[[ \$mode == error ]] && export TUNNEL_TEST_BADMD5=\$(cat "$T/badrel")
+if [[ \$mode == silent && \$* =~ nohup\ bash\ ([^ ]+)/run\.sh ]]; then
+    wd=\${BASH_REMATCH[1]}
+    cd "\$HOME" && cd "\$wd" && python3 -c 'import json; [print(f[0] + "\\t=") for f in json.load(open("plan.json"))["files"]]' > results.tsv && touch done
+    exit 0
 fi
-exec $(command -v rsync) "\$@"
+cd "\$HOME" && exec bash -c "\$*"
 EOF
-chmod +x "$T/bin/ssh" "$T/bin/rsync"
+chmod +x "$T/bin/ssh"
+PORT=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fixture; print(fixture.free_port(12000, 14000))' "$HERE/testdata")
 export TASKQ_CONFIG=$T/config HOME=$T/home PATH=$T/bin:$PATH TASKQ_DATA=$T/hub TASKQ_STATE=$T/state TASKQ_DIR=$T/taskq \
-       TUNNEL_URL=http://127.0.0.1:9 TUNNEL_SSH=$T/bin/ssh
+       TUNNEL_URL=http://127.0.0.1:$PORT TUNNEL_BIND=127.0.0.1:$PORT TUNNEL_LOCK=$T/lock TUNNEL_IDLE=3 TUNNEL_POLL=0.1 \
+       TUNNEL_SSH=$T/bin/ssh
 
 KEY=D101_alpha/V_save/0 OUT=results/D101_alpha/V_save__PlanM__full/frag_0 SAFE=D101_alpha__V_save__0
+echo "$OUT/final.ckpt" > "$T/badrel"
 GOOD=$(head -c 20000 /dev/urandom | base64)
 # archive spec: the one the hub resolved and sent to the store through site_ops archive (spec.sendable)
 SPEC=$(cd "$HERE" && python3 -c 'import sys, json; sys.path.insert(0, "."); import spec as S; print(json.dumps(S.sendable(S.lookup(sys.argv[1]))))' "$KEY")
@@ -61,6 +61,7 @@ world() {
     echo val > "$T/hub/$OUT/check/val.dat"
     echo "$GOOD" > "$T/hub/$OUT/final.ckpt"
     echo log > "$T/hub/$OUT/train_log_1.txt"
+    echo '{}' > "$T/hub/$OUT/MANIFEST.json"
     echo plans > "$T/hub/$(dirname "$OUT")/plans.json"
     echo seg > "$T/hub/logs/tasks/${SAFE}__w-1_part1.log"
     echo other > "$T/hub/logs/tasks/${SAFE}__x__w-1_part1.log"  # another task with a longer key (D101_alpha/V_save/0/x)
@@ -76,11 +77,13 @@ A() { bash "$HERE/archive_task.sh" --spec "$SPEC" "$@"; }
 
 world
 A --dry-run > "$T/o0" 2>&1; rc=$?
-check "dry-run: exit 0, nothing written to the backup" "(( rc == 0 )) && [[ -z \$(ls -A '$T/bk') ]]"
+check "dry-run: exit 0, nothing written to the backup, says what it would copy" "(( rc == 0 )) && [[ -z \$(ls -A '$T/bk') ]] && grep -q 'would copy 7 of 7 files' '$T/o0' && grep -q final.ckpt '$T/o0'"
 
 world
 A > "$T/o1" 2>&1; rc=$?
-check "normal: exit 0, backup matches the store; a longer-key task's part log is not included" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$T/bk/$OUT' > /dev/null && cmp -s '$T/hub/logs/tasks/${SAFE}__w-1_part1.log' '$T/bk/logs/tasks/${SAFE}__w-1_part1.log' && [[ -f $T/bk/results/D101_alpha/V_save__PlanM__full/plans.json && ! -e $T/bk/logs/tasks/${SAFE}__x__w-1_part1.log ]]"
+check "normal: exit 0, backup matches the store with the same mtimes; a longer-key task's part log is not included" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$T/bk/$OUT' > /dev/null && [[ \$(stat -c %Y '$T/bk/$OUT/final.ckpt') == \$(stat -c %Y '$T/hub/$OUT/final.ckpt') ]] && cmp -s '$T/hub/logs/tasks/${SAFE}__w-1_part1.log' '$T/bk/logs/tasks/${SAFE}__w-1_part1.log' && [[ -f $T/bk/results/D101_alpha/V_save__PlanM__full/plans.json && ! -e $T/bk/logs/tasks/${SAFE}__x__w-1_part1.log ]]"
+A --dry-run > "$T/o1b" 2>&1; rc=$?
+check "dry-run after a backup: nothing to copy" "(( rc == 0 )) && grep -q 'would copy 0 of 7 files' '$T/o1b'"
 
 world
 bash "$HERE/archive_task.sh" hub "$KEY" > "$T/o2" 2>&1; rc=$?
@@ -100,6 +103,11 @@ check "half a file with the same name on the backup: completed and verified, exi
 world; half; echo error > "$T/fail"
 A > "$T/o4" 2>&1; rc=$?
 check "completing a half file fails: exit non-zero" "(( rc != 0 ))"
+
+world; echo "$OUT/check/val.dat" > "$T/badrel"; echo error > "$T/fail"
+A > "$T/o4b" 2>&1; rc=$?
+echo "$OUT/final.ckpt" > "$T/badrel"
+check "a data file fails: exit 1, markers (done files, manifest) not written on the backup" "(( rc == 1 )) && [[ -f $T/bk/$OUT/train_log_1.txt && ! -e $T/bk/$OUT/final.ckpt && ! -e $T/bk/$OUT/check/summary.json && ! -e $T/bk/$OUT/MANIFEST.json ]]"
 
 world; half; rm "$T/bk/$OUT/check/val.dat"; echo silent > "$T/fail"
 A > "$T/o5" 2>&1; rc=$?
