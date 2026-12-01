@@ -368,8 +368,8 @@ def main():
     assert M.machine_of_jobtag(f"{w['id']}-20261107120001") == lab and M.machine_of_jobtag(cw["id"]) == lab
     ok("mtab.machine_of_jobtag: a resident worker's job name (worker id-time) and the worker id itself → that machine")
     sl = M.workers("site-slurm")
-    assert [(x["id"], x["kind"]) for x in sl] == [("site-slurm-gpu", "gpu"), ("site-slurm-cpu", "cpu")]
-    assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu", "cpu") and M.kinds("site-slurm2") == ("gpu",) \
+    assert [(x["id"], x["kind"]) for x in sl] == [("site-slurm-gpu", "gpu")]
+    assert M.kinds("site-res") == ("gpu", "cpu") and M.kinds("site-slurm") == ("gpu",) and M.kinds("site-slurm2") == ("gpu",) \
         and M.kinds("hub") == () and M.workers("site-res", "cpu") == [cw]
     assert M.executors() == ["site-res", "site-slurm", "site-slurm2"] and not M.is_exec("hub")
     ok("mtab.kinds / executors: resident reads workers, Slurm reads jobs; an executor has root and scheduler")
@@ -398,12 +398,12 @@ def main():
     try:
         M.MACHINES["site-slurm2"]["jobs"] = dict(old, gpu=dict(old["gpu"], qos={"long": ("3-00:00:00", 0), "normal": "1-00:00:00"}))
         pr = SL.probe("site-slurm2")
-        assert "for q in long normal;" in pr and "CPU|" not in pr
+        assert "for q in long normal;" in pr and "%o" not in pr
         st = SL.status("site-slurm2", Fake([("sacctmgr", (0, "QOS|long|10|8|1\nQOS|normal||1|0\n"))]))
-        assert st == dict(counts={"long": (10, 8, 1), "normal": (None, 1, 0)}, cpu=None, free=None), st
+        assert st == dict(counts={"long": (10, 8, 1), "normal": (None, 1, 0)}), st
         assert SL.status("site-slurm2", Fake([("sacctmgr", (255, "ssh"))])) is None
-        assert SL.parse("QOS|long|10||0\nCPU|2\nALL|10|7\n") == dict(counts={}, cpu=2, free=3)
-        ok("slurm.status / parse: each QOS's limit, job count and queued count; the CPU and ALL lines; unreadable → None")
+        assert SL.parse("QOS|long|10||0\n") == dict(counts={})
+        ok("slurm.status / parse: each QOS's limit, job count and queued count (no squeue command column); unreadable → None")
         assert SL.squeue("101|w|RUNNING|1:00|long|n1\n\n") == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
         ok("slurm.squeue: split each line on |, skip blank lines")
 
@@ -442,11 +442,14 @@ def main():
         os.chmod(os.path.join(fb, "sbatch"), 0o755)
         env = dict(PATH=fb + ":/usr/bin:/bin", HOME=sh)
         for name, kind, want, slots in (("site-slurm", "gpu", ["--partition=gpu-a", "--gres=gpu:a:1"], None),
-                                        ("site-slurm", "cpu", ["--partition=cpu-b"], None),
+                                        ("site-slurm", "gpu", ["--partition=gpu-a", "--gres=gpu:1"], "no gres"),
                                         ("site-slurm2", "gpu", ["--partition=gpu-a", "--gres=gpu:a:1", "--cpus-per-task=30", "--mem=60G"], None),
                                         ("site-slurm2", "gpu", ["--partition=gpu-a", "--gres=gpu:a:1", "--cpus-per-task=30", "--mem=60G"], 2)):
             jobs = M.MACHINES[name]["jobs"]
-            if slots:
+            if slots == "no gres":
+                M.MACHINES[name]["jobs"] = dict(jobs, gpu={k: v for k, v in jobs["gpu"].items() if k != "gres"})
+                slots = None
+            elif slots:
                 M.MACHINES[name]["jobs"] = dict(jobs, **{kind: dict(jobs[kind], slots=slots)})
             try:
                 r = subprocess.run(["bash", "-c", SL.submit_cmd(name, "long", "3-00:00:00", kind)], env=env, capture_output=True, text=True)
@@ -461,18 +464,19 @@ def main():
             assert a[:2] == ["--parsable", "-J"] and "--qos=long" in a and "--time=3-00:00:00" in a and f"--chdir={R_}" in a, a
             assert f"--output={logs}/%x_%j.out" in a and os.path.isdir(logs), a
             assert f"--export=ALL,TASKQ_ROOT={R_},TASKQ_MACHINE={name}" in a and not any("TASKQ_SLOTS" in x for x in a), a
-            assert all(x in a for x in want) and a[-2:] == [f"{cur}/{QR}/{SL.FILES[kind]}", f"{cur}/{QR}/worker_start.sh"], a
+            assert all(x in a for x in want) and "--nodes=1" in a and a[-1] == f'--wrap=exec bash "{R_}"/{proto.ROOT["current"]}/{QR}/worker_start.sh', a
             assert not any("slots" in x for x in a if x.startswith("--") and not x.startswith("--export=")), a
             assert [w["slots"] for w in wk] == [slots or 1], wk
-        ok("slurm.submit_cmd: submits the core's fixed worker.sbatch / cpu_worker.sbatch, partition, cards, cpus, memory (jobs), QOS, time limit, logs, "
-           "TASKQ_ROOT and TASKQ_MACHINE on the command line; worker_start.sh is found through code/current only when the job starts; "
-           "the log dir is created first")
+        start = os.path.join(R_, proto.ROOT["current"], QR, "worker_start.sh")
+        os.makedirs(os.path.dirname(start))
+        with open(start, "w") as f:
+            f.write('echo "started $0"\n')
+        r = subprocess.run(["sh", "-c", a[-1].split("=", 1)[1]], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip() == f"started {start}", r
+        ok("slurm.submit_cmd: sbatch --wrap with no script file: one node, partition, cards (gpu:1 unless the jobs entry says), cpus, memory (jobs), "
+           "QOS, time limit, logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; the wrap (run by sh, as Slurm does) starts "
+           "worker_start.sh found through code/current only when the job starts; the log dir is created first")
         ok("slurm jobs entry slots: in mtab.workers (default 1), where the worker reads it; neither an sbatch option nor passed as TASKQ_SLOTS")
-        assert SL.kind_of(f"/home/user/a/q/code/current/{QR}/worker.sbatch") == "gpu" and SL.kind_of("cpu_worker.sbatch") == "cpu" \
-            and SL.kind_of("/bin/sh") is None and SL.kind_of("/x/worker.sbatch.bak") is None and SL.kind_of(None) is None
-        pr = SL.probe("site-slurm")
-        assert "-n " not in pr and "%o" in pr and "cpu_worker[.]sbatch" in pr
-        ok("slurm.kind_of / probe: workers are told apart by the submitted script, not by job name")
         fake = Fake([("sbatch", (1, "QOSMaxSubmitJobPerUserLimit"))])
         res = SL.start_workers("site-slurm2", [("long", "1", 3, "gpu"), ("normal", "1", 1, "gpu")], fake)
         assert [r["ids"] for r in res] == [[], []] and res[0]["err"] == "QOSMaxSubmitJobPerUserLimit" and len(fake.calls) == 2

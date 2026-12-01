@@ -57,13 +57,11 @@ def child():
     keep = RM.rsh
     RM.rsh = lambda name, cmd, **kw: got.append(cmd) or (0, "123\n", "")
     try:
-        relay.submit("site-slurm", [("normal", "1:00:00", 1, "gpu"), ("normal", "1:00:00", 1, "cpu")])
+        relay.submit("site-slurm", [("normal", "1:00:00", 1, "gpu")])
     finally:
         RM.rsh = keep
-    remote["submit GPU job"], remote["submit CPU job"] = got
-    cur = f'"$R"/{proto.ROOT["current"]}'
-    assert f"{cur}/{BC}/queue/worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[0], got
-    assert f"{cur}/{BC}/queue/cpu_worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[1], got
+    remote["submit GPU job"], = got
+    assert f'--wrap="exec bash \\"$R\\"/{proto.ROOT["current"]}/{BC}/queue/worker_start.sh"' in got[0], got
     remote["resident worker"] = RS.worker_cmd("site-res", M.workers("site-res")[0])
     assert f"{BC}/queue/worker_start.sh" in remote["resident worker"] and f"{BC}/queue/jobs.py start" in remote["resident worker"]
     for what, text in remote.items():

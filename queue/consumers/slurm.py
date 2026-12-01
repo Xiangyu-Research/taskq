@@ -1,5 +1,6 @@
-"""Worker in a Slurm job: the job id is the worker name, slots from this machine's jobs entry for its device, read from the
-machine table when the job starts (default 1); memory from the allocation, plus time limit, node-local staging dir, and exit after IDLE_MAX seconds idle."""
+"""Worker in a Slurm job: the job id is the worker name, slots from this machine's jobs gpu entry, read from the machine table
+when the job starts (default 1); memory from the allocation, plus time limit, node-local staging dir, exit after IDLE_MAX seconds
+idle, and stop claiming (then end) once 2 tasks failed shortly after starting within FAIL_WINDOW (one bad node)."""
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ def setup(w):
     w.W = e["SLURM_JOB_ID"]
     w.mem_mb = int(e.get("SLURM_MEM_PER_NODE") or 0) or int(e.get("SLURM_MEM_PER_CPU") or 0) * w.ncpu
     w.slots = int(w.table_worker(lambda x: x["kind"] == w.device).get("slots") or 1)
+    w.MAX_OWN_FAIL = 2
     w.term_rc, w.term_why = 143, "likely the time limit"
     w.end_text = "not known yet, checking later"
     w.get_end = end_time
@@ -58,8 +60,6 @@ def idle(w, why, now, since, err_since):
         w.say("too many failures on this job; ending the job")
     elif w.left() <= w.MIN_LEFT:
         w.say(f"less than {m(w.MIN_LEFT)} minutes left; ending the job")
-    elif why == "nothing" and w.device == "cpu":
-        w.say("nothing running and no claimable tasks; ending the job")
     elif why == "nothing" and now - since >= w.IDLE_MAX:
         w.say(f"waited {m(now - since)} minutes with no claimable tasks; ending the job and giving the GPU back")
     elif why == "error" and now - err_since >= w.ERR_MAX:

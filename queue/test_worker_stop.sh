@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for the worker in a Slurm job (worker_start.sh → consume.py, like test_worker.sh): stop signal, stopping one task, CPU worker, failures shortly after start, training killed from outside
+# Simulated tests for the worker in a Slurm job (worker_start.sh → consume.py, like test_worker.sh): stop signal, stopping one task, CPU worker (resident) beside a GPU job, failures shortly after start, training killed from outside
 #   bash queue/test_worker_stop.sh        WORKER_TEST_ONLY="3 4b" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -135,7 +135,7 @@ check "from other workers: untouched for 7 days deleted, newer kept" '[[ ! -e $L
 check "SIGKILL: the worker's background processes exit too" '[[ $gone == 1 ]]'
 fi
 
-# 4b. CPU worker (WORKER_DEVICE=cpu): claims only device=cpu, one at a time, no GPU records; a GPU worker does not claim device=cpu
+# 4b. CPU worker (site-res's resident one, WORKER_DEVICE=cpu): claims only device=cpu, one at a time, no GPU records; a GPU job does not claim device=cpu
 if want 4b; then
 reset
 table << EOF
@@ -143,10 +143,10 @@ t/g base
 t/c1 base cpu
 t/c2 base cpu
 EOF
-SLURM_JOB_ID=900207 WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w4b.out" 2>&1
+TASKQ_MACHINE=site-res WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4b.out" 2>&1
 check "CPU worker: two CPU-only tasks finish one after the other, GPU tasks untouched" '[[ $(grep -c "^end .* t/c" $T/train.log) == 2 ]] && ! grep -q "t/g" $T/train.log'
-check "CPU worker: one at a time, no GPU records" '[[ $(head -2 $T/train.log | grep -c ^start) == 1 && ! -e $TASKQ_DATA/logs/workers/worker_900207_gpu.csv ]] && grep -q "worker (cpu).*at most 1 at once" $T/w4b.out'
-check "CPU worker: ends when nothing is claimable, does not idle" 'grep -q "nothing running and no claimable tasks; ending the job" $T/w4b.out && ! grep -q "waiting, checking every" $T/w4b.out'
+check "CPU worker: one at a time, no GPU records" '[[ $(head -2 $T/train.log | grep -c ^start) == 1 && ! -e $TASKQ_DATA/logs/workers/worker_site-res-cpu_gpu.csv ]] && grep -q "worker (cpu).*at most 1 at once" $T/w4b.out'
+check "CPU worker: exits once nothing is claimable for IDLE_EXIT" 'grep -q "nothing running for 0 minutes; exiting" $T/w4b.out'
 check "CPU worker: its slots read from the machine table (no !!; in a bundle, the packaged config found through .taskq.toml)" '! grep -q "^.*!!.*machine table" $T/w4b.out'
 SLURM_JOB_ID=900208 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4c.out" 2>&1
 check "GPU worker: trains only tasks that need a GPU" 'grep -q "^end .* t/g" $T/train.log && [[ $(grep -c "^start .* t/c" $T/train.log) == 2 ]]'

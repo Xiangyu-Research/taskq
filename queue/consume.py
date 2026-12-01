@@ -209,7 +209,7 @@ class Worker:
         self.IDLE_MAX = num("TASKQ_IDLE_MAX", 2400)
         self.IDLE_POLL = num("TASKQ_IDLE_POLL", 60)
         self.IDLE_EXIT = num("TASKQ_IDLE_EXIT", 1800)
-        self.MAX_OWN_FAIL = 2
+        self.MAX_OWN_FAIL = float("inf")
         self.EARLY_FAIL = num("TASKQ_EARLY_FAIL", 600)
         self.FAIL_WINDOW = num("TASKQ_FAIL_WINDOW", 3600)
         self.STALL_MAX = num("TASKQ_STALL_MAX", 1800)

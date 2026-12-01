@@ -224,18 +224,9 @@ def test_slurm_topup_ready():
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
     subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
-    with mpatch("site-slurm", jobs=jobs_qos("site-slurm", gpu={"long": ("3-00:00:00", 0)})):
-        subs, why, _ = relay.topup("site-slurm", dict(taskq=cpu), run=probe("QOS|long|10|0|0\nCPU|0\nALL|10|3\n"))
-        assert subs == [("normal", "08:00:00", 1, "cpu")], (subs, why)
-        subs, why, _ = relay.topup("site-slurm", dict(taskq=dict(two, tasks=two["tasks"] + cpu["tasks"])), run=probe("QOS|long|10|0|0\nCPU|1\nALL|10|3\n"))
-        assert subs == [("long", "3-00:00:00", 10, "gpu")] and "CPU: 1 already" in why, (subs, why)
-    with mpatch("site-slurm", jobs=jobs_qos("site-slurm", cpu=None)):
-        subs, why, _ = relay.topup("site-slurm", dict(taskq=cpu), run=probe("QOS|long|10|0|0\n"))
-        assert subs == [] and "CPU" not in why, (subs, why)
     with mpatch(NAME, jobs=jobs_qos(NAME, gpu=None)):
         assert relay.topup(NAME, dict(taskq=two), run=probe("")) == ([], "no jobs kind has a qos in the machine table", {})
-    ok("Slurm executor: a cpu jobs kind with a qos (site-slurm) submits CPU workers for pure CPU tasks; without that qos it does not; "
-       "a machine whose jobs kinds have no qos submits nothing")
+    ok("Slurm executor: pure CPU tasks submit no jobs; a machine whose jobs gpu entry has no qos submits nothing")
 
 
 def mtask(key, state="claimed", worker=NAME, nice=5, since=1000.0, order=1, inputs=None, **kw):
@@ -730,9 +721,9 @@ def test_assign():
         ctask = lambda key, nice=3: dict(mtask(key, "free", None, nice=nice), spec=dict(mtask(key)["spec"], device="cpu"))  # noqa: E731
         out, why, _ = run([mtask(K), ctask(E1), ctask(E2, 4)], {NAME: (RS(rtask(K, "free")), st)})
         assert out == {NAME: []} and "no task in the queue can go to it" in why[NAME], (out, why)
-        out, why, _ = run([mtask(K), ctask(E1), ctask(E2, 4)] + cands, {NAME: (RS(rtask(K, "free")), st), "site-slurm": (RS(), {})})
-        assert out == {NAME: [], "site-slurm": [("take", E1), ("take", K2), ("take", E2), ("take", K3)]}, out
-        ok("pure CPU tasks go only to machines with a CPU worker (site-slurm); GPU and CPU each reserve ready slots independently")
+        out, why, _ = run([mtask(K), ctask(E1), ctask(E2, 4)] + cands, {NAME: (RS(rtask(K, "free")), st), "site-res": (RS(), {})})
+        assert out == {NAME: [], "site-res": [("take", E1), ("take", K2), ("take", E2), ("take", K3)]}, out
+        ok("pure CPU tasks go only to machines with a CPU worker (site-res); GPU and CPU each reserve ready slots independently")
 
         both = lambda a=None, b=None: {NAME: (a or RS(), {}), "site-slurm": (b or RS(), {})}  # noqa: E731
         out, _, _ = run(cands[:1], both())
@@ -1089,10 +1080,6 @@ def test_adapters_in_relay():
         assert not stuck and len(seen) == 2 and all(re.search(r"sbatch --parsable -J \S+ --qos=long --time=1:00:00 --chdir=", c) for _, c in seen), seen
         assert all(c.startswith(f"R={relay.R.q(RM.root(NAME))}; ") for _, c in seen), seen
         seen.clear()
-        msgs, stuck = relay.submit("site-slurm", [("normal", "08:00:00", 1, "cpu")])
-        assert not stuck and len(seen) == 1 and "--qos=normal --time=08:00:00" in seen[0][1] and "cpu_worker.sbatch" in seen[0][1] \
-            and "CPU worker" in msgs[0], (seen, msgs)
-        seen.clear()
         cw = M.workers("site-res")[2]
         msgs, stuck = relay.submit("site-res", [g1, cw])
         assert not stuck and len(seen) == 2 and all(re.search(rf"/jobs\.py start \S+ --name {re.escape(w['id'])} -- ", c) for w, (_, c) in zip((g1, cw), seen)) \
@@ -1105,10 +1092,8 @@ def test_adapters_in_relay():
         assert list(stuck) == [f"site:site-res:worker:{g1['id']}", f"site:site-res:worker:{cw['id']}"], stuck
         _, stuck = relay.submit(NAME, [("long", "1:00:00", 1, "gpu")])
         assert list(stuck) == [f"topup:{NAME}:long"], stuck
-        _, stuck = relay.submit("site-slurm", [("normal", "08:00:00", 1, "cpu")])
-        assert list(stuck) == ["topup:site-slurm:normal:cpu"], stuck
     ok("relay: one ssh reads raw output and the hub parses it with adapters (this machine's worker groups); starting workers and submitting jobs use adapters; "
-       "one already running counts as started; alert ids: resident by worker, Slurm GPU unchanged and CPU with :cpu")
+       "one already running counts as started; alert ids: resident by worker, Slurm by QOS")
 
 
 # ---------------- 2. order when moving fetched results into the data dir ----------------

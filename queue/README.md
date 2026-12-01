@@ -59,9 +59,9 @@ resident, slurm; see "Executor types"):
 - `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The core names workers
   in order: with a GPU it is `gpu<number>`, without it `cpu` (`cpu<number>` when several); the id is `<machine>-<name>`, also the
   name of the job the worker runs as (see "Jobs").
-- `scheduler="slurm"`: write `jobs=dict(gpu=..., cpu=...)` (sbatch options, plus `qos` and `slots`). `qos` says how many jobs and
-  how long: gpu `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus the reserve; cpu
-  `(QOS, time limit, most jobs)` submits only while pure-CPU tasks wait. A kind without `qos` submits no jobs.
+- `scheduler="slurm"`: write `jobs=dict(gpu=...)` (sbatch options, plus `qos` and `slots`; Slurm executors run only GPU worker jobs).
+  `qos` says how many jobs and how long: `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus
+  the reserve. Without `qos` it submits no jobs.
   An entry's `slots` (default 1) is how many trainings one job runs at once (not an sbatch option: the worker reads the entry from the
   machine table when the job starts, so a change applies to jobs already queued); each
   task then gets its share of the job's cores and memory.
@@ -363,7 +363,7 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | env var | set by | meaning |
 |---|---|---|
 | `WORKER_ID` | the resident worker command (`sites/mtab.py` worker_env) | the worker's name, `<machine>-<worker>`; a Slurm worker takes its job id instead |
-| `WORKER_DEVICE` | the resident worker command; `queue/cpu_worker.sbatch` sets `cpu` | which tasks the worker claims: `gpu` (unset) or `cpu` |
+| `WORKER_DEVICE` | the resident worker command | which tasks the worker claims: `gpu` (unset) or `cpu` |
 | `CUDA_VISIBLE_DEVICES` | the resident worker command | the worker's GPU (the machine table worker's `gpu`) |
 | `TASK_GPU_IDLE` | the resident worker command | minutes no one else may have used the GPU in the GPU usage records before a task starts (the worker's `idle`): the `gpu_idle` plugin checks it before claiming, `run_task.sh` started by hand waits for it |
 | `TASK_WAIT_GPU` | `spec.py shell` in `run_task.sh` | most minutes `run_task.sh` waits for a busy GPU, from the task's `res.wait_gpu` (empty = wait forever); it replaces the worker's `wait` that the resident worker command sets |
@@ -407,7 +407,7 @@ of what has stopped, runs `on_exit` and exits 1.
 
 | plugin | what it does |
 |---|---|
-| `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), job time limit, node-local staging dir, exit after an idle period |
+| `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), job time limit, node-local staging dir, exit after an idle period or after tasks fail shortly after start |
 | `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
 | `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs; an entry past its end time no longer counts |
@@ -434,11 +434,11 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 
 #### Workers in Slurm jobs
 
-The hub tops up Slurm executors in each pass through `refill.slurm_plan` (`sites/slurm.py` submits `queue/worker.sbatch` or
-`queue/cpu_worker.sbatch`): when the machine has tasks needing a GPU (ready and unclaimed, or training), fill every QOS quota in
-the machine's `jobs` gpu `qos` so queued jobs keep accumulating queue time; pure CPU tasks are submitted up to the limit in its cpu `qos`.
-The job's argument is `R/code/current/.../worker_start.sh`; `current` is resolved when the job starts, so it uses the bundle of that
-moment; a worker switches to a new `current` only when claiming a new task.
+The hub tops up Slurm executors in each pass through `refill.slurm_plan` (`sites/slurm.py` submits the jobs): when the machine
+has tasks needing a GPU (ready and unclaimed, or training), fill every QOS quota in the machine's `jobs` gpu `qos` so queued jobs
+keep accumulating queue time. Slurm executors run only GPU worker jobs; pure CPU tasks go to resident CPU workers.
+Each job is `sbatch --wrap 'exec bash R/code/current/.../worker_start.sh'`, every option on the command line; `current` is resolved
+when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
 When inputs must be copied to node-local disk (`res.local_inputs`), the copy runs in the background after training starts
 (`queue/inputs.py`). The node-local dir must be a private dir of this account (created 0700; one made by another account, or a link,
 means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up. A local copy sits at
@@ -505,8 +505,9 @@ pattern its log lines or reason match; none: `error`):
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
 since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, and a pushed problem stands until `taskq drain <machine> --clear`. Inside one job, the worker's own guards
-stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a job
-whose tasks fail shortly after start stops claiming. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
+stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a
+Slurm job whose tasks fail shortly after start (two failing within 10 minutes of starting, inside an hour) stops claiming and ends,
+so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 

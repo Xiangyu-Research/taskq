@@ -36,7 +36,7 @@ MACHINE_FIELDS = {
     "root": ("str?", None, "root (data, pkgs, code, queue, state, tmp); executors and the store need it"),
     "scheduler": ("sched?", None, "executor type: resident (workers that stay up, each a job under the root), slurm (submit worker jobs) or one from the executors plugin"),
     "workers": ("workers", (), "resident executor: this machine's workers, each see WORKER_FIELDS"),
-    "jobs": ("jobs", {}, "slurm executor: {gpu|cpu: sbatch options dict(partition, gres, cpus, mem), plus two that are not sbatch options: slots, how many trainings one job runs at once (default 1), and qos, gpu {QOS: (time limit per job, jobs left for others)}, cpu (QOS, time limit, most jobs); a kind without qos submits no jobs}"),
+    "jobs": ("jobs", {}, "slurm executor: {gpu: sbatch options dict(partition, gres (default gpu:1), cpus, mem), plus two that are not sbatch options: slots, how many trainings one job runs at once (default 1), and qos, {QOS: (time limit per job, jobs left for others)}; without qos it submits no jobs}"),
     "ready": ("int", 1, "executor: how many unclaimed tasks to keep ready there (per worker kind)"),
     "gpu_pad": ("triple?", None, "slurm: (floor, target, high) MiB for the worker job's own GPU pad"),
     "job_names": ("str?", None, "slurm: job name style (STYLES in sites/slurm.py); None = pair"),

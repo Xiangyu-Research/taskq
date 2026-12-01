@@ -228,7 +228,7 @@ def test_bundle(T):
     for f in B.RUNTIME:
         if os.path.isfile(os.path.join(CORE, f)):
             assert f"{B.BC}/{f}" in files, f"{f} is not in the bundle (not tracked by git?)"
-    for f in (f"{BQ}/site_ops.py", f"{BQ}/schema.py", f"{BQ}/worker.sbatch", f"{BQ}/cpu_worker.sbatch", f"{BQ}/worker_start.sh",
+    for f in (f"{BQ}/site_ops.py", f"{BQ}/schema.py", f"{BQ}/worker_start.sh",
               f"{BQ}/testdata/bin/toy_train.sh", STEP, f"{BQ}/testdata/exps/demo/experiments.py", B.VERSION, B.PROJECT_FILE):
         assert f in files, f
     remote = set()  # scripts the core runs over there through relay_remote.op(script=...): they must be in the bundle
@@ -382,7 +382,7 @@ def checks_in(text, ids):
 
 
 def test_worker_in_bundle(T):
-    """The bundled worker.sbatch, worker_start.sh, consume.py, run_task.sh and taskq.py run a few test_worker*.sh cases:
+    """The bundled worker_start.sh, consume.py, run_task.sh and taskq.py run a few test_worker*.sh cases:
     Slurm job invocation, claim, run, release (1), release on a stop signal (3), CPU worker (4b), bundle switch (6e), enough to
     show that config as packaged, .taskq.toml, taskq.py invocation and bundles all work; other cases test worker logic unrelated
     to bundling and run those files separately. Three files run at once."""

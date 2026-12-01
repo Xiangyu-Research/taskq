@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, data_sizes) and the
-Slurm top-up rules (topup_plan, cpu_plan, slurm_plan), using fake queue state and contacting no machine.
+Slurm top-up rules (topup_plan, slurm_plan), using fake queue state and contacting no machine.
 
     python3 queue/test_refill.py
 """
@@ -76,34 +76,18 @@ ok("no GPU tasks: add none", p == [] and "no GPU tasks" in why)
 ok("slurm.parse: needs 5 fields, one short counts as unreadable", R.SL.parse("QOS|long|10|3|1\nQOS|normal|10|2\n")["counts"] == {"long": (10, 3, 1)})
 ok("duplicates of sites/slurm.py removed from refill", not any(hasattr(R, f) for f in ("topup_probe", "parse_qos")))
 
-# CPU-only tasks (device=cpu): GPU workers are not topped up for them; CPU workers only when such tasks exist
+# CPU-only tasks (device=cpu): GPU workers are not topped up for them
 K_EV = "eval/D101_alpha/x/frag_0"
 ev_spec = dict(key=K_EV, env="base", place=["site-slurm"], device="cpu")
 cpu_q = [tq(K_T14, 0, 1, "done"), dict(tq(K_EV, -100, 2), spec=ev_spec), dict(tq(K_EV + "b", -100, 3), spec=dict(ev_spec, key=K_EV + "b"))]
 cq = snap(queue=cpu_q)["taskq"]["hub"]
 p, why = R.topup_plan(cq, {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 2)})
 ok("only unclaimed CPU-only tasks: no GPU worker top-up", p == [] and "GPU tasks" in why)
-ok("2 CPU-only tasks, max 1, 0 present: add 1 CPU worker", R.cpu_plan(cq, 0, ("normal", "08:00:00", 1), 5) == ([("normal", "08:00:00", 1, "cpu")], ""))
-ok("max 3: add 2, one per task", R.cpu_plan(cq, 0, ("normal", "08:00:00", 3), 5)[0] == [("normal", "08:00:00", 2, "cpu")])
-ok("1 CPU worker already: add none", R.cpu_plan(cq, 1, ("normal", "08:00:00", 1), 5)[0] == [])
-ok("cannot read CPU worker job count: add none", R.cpu_plan(cq, None, ("normal", "08:00:00", 1), 5)[0] == [])
-ok("no CPU-only tasks: add none", R.cpu_plan(snap()["taskq"]["hub"], 0, ("normal", "08:00:00", 1), 5)[0] == [])
-ok("queue paused: add none", R.cpu_plan(cq | {"paused": True}, 0, ("normal", "08:00:00", 1), 5)[0] == [])
-ok("max 3, only 1 submit slot left: add 1", R.cpu_plan(cq, 0, ("normal", "08:00:00", 3), 1)[0] == [("normal", "08:00:00", 1, "cpu")])
-ok("no submit slots left: add none", R.cpu_plan(cq, 0, ("normal", "08:00:00", 3), 0) == ([], "no submit slots left"))
-ok("cannot read slots left: add none", R.cpu_plan(cq, 0, ("normal", "08:00:00", 3), None)[0] == [])
 
-CONF = dict(gpu={"long": ("3-00:00:00", 2)}, cpu=("normal", "08:00:00", 1))
-ST0 = dict(counts={"long": (10, 0, 0)}, cpu=0, free=5)
+CONF = dict(gpu={"long": ("3-00:00:00", 2)})
+ST0 = dict(counts={"long": (10, 0, 0)})
 for q_ in (cq, snap()["taskq"]["hub"]):
-    p, why = R.slurm_plan(q_, ST0, CONF)
-    g, gwhy = R.topup_plan(q_, ST0["counts"], CONF["gpu"])
-    c, cwhy = R.cpu_plan(q_, 0, CONF["cpu"], 5)
-    ok(f"slurm_plan = topup_plan + cpu_plan ({p})", p == g + c and why == (gwhy if c else "; ".join(x for x in (gwhy, f"CPU: {cwhy}") if x)))
-p, why = R.slurm_plan(cq, ST0, dict(cpu=CONF["cpu"]))
-ok("slurm_plan: a machine with only cpu quota adds CPU workers only", p == [("normal", "08:00:00", 1, "cpu")] and why == "")
-p, why = R.slurm_plan(snap()["taskq"]["hub"], ST0, dict(cpu=CONF["cpu"]))
-ok("slurm_plan: no CPU-only tasks, say why", p == [] and why == "CPU: no unclaimed CPU-only tasks")
+    ok(f"slurm_plan = topup_plan of the gpu qos ({q_ is cq})", R.slurm_plan(q_, ST0, CONF) == R.topup_plan(q_, ST0["counts"], CONF["gpu"]))
 
 
 # ---------------- sending tasks: choose ----------------
@@ -125,7 +109,7 @@ def pick(tasks, sites, **kw):
 
 
 ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places("demo", {}) == ["site-res", "site-slurm", "site-slurm2"])
-ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-res", "site-slurm"])
+ok("places: CPU-only goes only to executors with CPU workers", R.places("demo", dict(device="cpu")) == ["site-res"])
 ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places("x", dict(step="infer")) == ["site-slurm", "site-res"])
 ok("places: then intersected with the spec's place", R.places("x", dict(step="infer", place=["site-res"])) == ["site-res"])
 ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
@@ -201,8 +185,8 @@ got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-r
 ok("nice < 0 does not take a slot", got == {"n/1": "site-res", "n/2": "site-res"})
 got, res = pick([ctq("e/1", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})
-got, _ = pick([ctq("k/c", device="cpu")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1, cpu=1))])
-ok("executor without this worker kind is not used", got == {"k/c": "site-slurm"})
+got, _ = pick([ctq("k/g")], [site("site-res", dict(cpu=1)), site("site-slurm", dict(gpu=1))])
+ok("executor without this worker kind is not used", got == {"k/g": "site-slurm"})
 got, res = pick([ctq("b/1")], [site("site-res", dict(gpu=1), block=lambda k, sp: "bundle cannot read it"), site("site-slurm", dict(gpu=1))])
 ok("blocked executor is not used", got == {"b/1": "site-slurm"})
 ok("nice beats half-done", list(pick([ctq("o/1", nice=60), ctq("o/2", nice=50, order=2)], [site("site-res", dict(gpu=1))],
@@ -214,13 +198,7 @@ held = R.holders({"site-res": {"h/c": {"ran": True}}, "site-slurm": {"h/b": {"re
 ok("holders: only executors with progress that are usable now", held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
 probe = R.SL.probe("site-slurm")
-ok("job-count probe uses the jobs kinds' qos and recognises the CPU worker by the script submitted",
-   "show qos normal " in probe and "cpu_worker[.]sbatch" in probe and "for q in long;" in probe)
-
-
-for f in R.SL.FILES.values():
-    ok(f"{f} does not write --job-name (the job name is random at submit time)",
-       not any(ln.startswith("#SBATCH --job-name") for ln in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))))
+ok("job-count probe uses the jobs gpu qos and reads no squeue command column", "for q in long;" in probe and "%o" not in probe)
 
 # files on that side unreadable (spec.collect stuck): count as progress, do not hand out as new
 st = {"src": {"site-slurm": {"tasks": {}, "stuck": ["k/1"]}, "hub": {"tasks": {}}}}
