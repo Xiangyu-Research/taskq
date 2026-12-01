@@ -329,7 +329,7 @@ EXIT = dict(
     # run_task.sh
     run_done=0, run_failed=1, run_bad=2, run_not_done=3, run_missing=4, run_unreadable=5, run_term=143,
     # spec.py done
-    done_yes=0, done_no=1, done_bad=2, done_unreadable=5,
+    done_yes=0, done_no=1, done_unreadable=5,
     # taskq internal pass: another pass holds the pass lock (taskq hub run tries again shortly)
     pass_busy=76,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)

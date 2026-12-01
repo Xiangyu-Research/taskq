@@ -34,12 +34,6 @@ def exec_rel(path, data):
     return f"{P.ABS}/{path.lstrip('/')}"
 
 
-def store_path(rel, data):
-    """A path relative to the data dir as the store sees it: proto.ABS/<p> is /<p>, anything else is under `data`."""
-    head, _, rest = rel.partition("/")
-    return "/" + rest if head == P.ABS and rest else os.path.join(data, rel)
-
-
 def done_rel(step):
     """The done marker of a step, relative to the workspace dir (and to its copy)."""
     return f"{P.WS_DONE}/{step}"
