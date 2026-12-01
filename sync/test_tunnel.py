@@ -53,9 +53,9 @@ HOST, HOST2 = "plainhost", "plainhost2"  # machines with no root (like a backup 
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:
     f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
             f"for h in ({HOST!r}, {HOST2!r}):\n"
-            "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h, transfer_job='-p x')\n")
+            "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h)\n")
 PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_port
-ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, RSYNC_RSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
+ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
            TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="3", PATH=os.environ["PATH"], PYTHONPATH=T)
 FAILS = []
@@ -71,13 +71,16 @@ def run(*args, env=None):
     return subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=env or ENV, capture_output=True, text=True)
 
 
+MT = 1_700_000_000_123_456_789
+
+
 def make(root, files):
     for rel, n in files.items():
         p = os.path.join(root, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
             f.write(os.urandom(n))
-        os.utime(p, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+        os.utime(p, ns=(MT, MT))
 
 
 def same(a, b, rels):
@@ -112,30 +115,95 @@ ok("push: no .tunnelpart left, work dir there deleted", not any(p.endswith(".tun
 r = run("push", HOST, src, "st/pushed", lst)
 ok("push again: existing files skipped, still all match", r.returncode == 0 and same(src, dst, FILES) and "4 files match" in r.stdout)
 
+tp = os.path.join(dst, "top.pth")
+other = os.urandom(FILES["top.pth"])
+open(tp, "wb").write(other)
+os.utime(tp, ns=(MT, MT))
+os.chmod(os.path.join(dst, "z.bin"), 0o600)
+os.utime(os.path.join(dst, "z.bin"), ns=(MT + 1, MT + 1))
+os.unlink(os.path.join(dst, "a/b/y.bin"))
+os.symlink(os.path.join(src, "a/b/y.bin"), os.path.join(dst, "a/b/y.bin"))
+r = run("push", HOST, src, "st/pushed", lst)
+ok("push: a file there with the source's size and mtime is skipped without reading (its bytes are not compared)",
+   r.returncode == 0 and open(tp, "rb").read() == other)
+ok("push: a file there with another mtime, or a symlink, is replaced by the source's bytes, mtime and mode",
+   same(src, dst, ["z.bin", "a/b/y.bin"]) and not os.path.islink(os.path.join(dst, "a/b/y.bin"))
+   and os.stat(os.path.join(dst, "z.bin")).st_mode & 0o777 == os.stat(os.path.join(src, "z.bin")).st_mode & 0o777)
+
 shutil.rmtree(dst)
 r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
-ok("push checksum mismatch: 3 retry rounds still bad → exit 1, that file deleted there, the rest stay", r.returncode == 1 and not os.path.exists(os.path.join(dst, "a/x.bin"))
-   and same(src, dst, [f for f in FILES if f != "a/x.bin"]) and "retry 1 missing (round 3)" in r.stdout and "round 4" not in r.stdout)
+ok("push MD5 mismatch: never put in place, 3 retry rounds still bad → exit 1, no file or .tunnelpart there, the rest stay",
+   r.returncode == 1 and not os.path.exists(os.path.join(dst, "a/x.bin")) and not os.path.exists(os.path.join(dst, "a/x.bin.tunnelpart"))
+   and same(src, dst, [f for f in FILES if f != "a/x.bin"]) and "retry 1 missing (round 3)" in r.stdout and "round 4" not in r.stdout
+   and "is not that of the bytes sent" in r.stdout)
 
 shutil.rmtree(dst)
 r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_TEST_DROP="a/x.bin,z.bin"))
 ok("push first round drops two: retry only those in the same run, exit 0, all match", r.returncode == 0 and same(src, dst, FILES)
    and "retry 2 missing (round 1)" in r.stdout and "round 2" not in r.stdout and "4 files match" in r.stdout)
 
+# copied halfway: a transfer stopped while a/x.bin is coming (here its download stalls halfway, then the transfer process and the
+# other side's process are killed) leaves that file only as .tunnelpart, every file at its own name complete; the next run
+# completes it and leaves the files already there as they are
+STOP_BIN, STOP_PIDS = os.path.join(T, "stop_bin"), os.path.join(T, "stop_pids")
+os.makedirs(STOP_BIN)
+with open(os.path.join(STOP_BIN, "curl"), "w") as f:
+    f.write("""#!/bin/bash
+cfg=$(cat)
+out=$(sed -n 's/^output = "\\(.*\\)"$/\\1/p' <<< "$cfg")
+if [[ "$out" == */a/x.bin.tunnelpart ]]; then
+  head -c 1000000 /dev/zero > "$out"
+  echo "$PPID $$" > STOP_PIDS
+  exec sleep 60
+fi
+exec REAL_CURL "$@" <<< "$cfg"
+""".replace("STOP_PIDS", STOP_PIDS).replace("REAL_CURL", shutil.which("curl")))
+os.chmod(os.path.join(STOP_BIN, "curl"), 0o755)
 shutil.rmtree(dst)
-r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_MIN_JOB="1"))
-ok("push wants a compute-node download and srun is unavailable: fall back to the login node, all match", r.returncode == 0 and same(src, dst, FILES))
+rest = [f for f in FILES if f != "a/x.bin"]
+p = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), "push", HOST, src, "st/pushed", lst],
+                     env=dict(ENV, PATH=STOP_BIN + ":" + ENV["PATH"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(600):
+    if os.path.exists(STOP_PIDS) and all(os.path.exists(os.path.join(dst, f)) for f in rest):
+        break
+    time.sleep(0.05)
+p.kill()
+p.wait()
+for pid in map(int, open(STOP_PIDS).read().split()):
+    os.kill(pid, signal.SIGKILL)
+time.sleep(0.5)
+for d_ in os.listdir(RWD):
+    shutil.rmtree(os.path.join(RWD, d_))
+ino = {f: os.stat(os.path.join(dst, f)).st_ino for f in rest}
+ok("copied halfway: the file being sent is only a .tunnelpart, the files at their own names are complete",
+   not os.path.exists(os.path.join(dst, "a/x.bin")) and os.path.getsize(os.path.join(dst, "a/x.bin.tunnelpart")) == 1_000_000 and same(src, dst, rest))
+r = run("push", HOST, src, "st/pushed", lst)
+ok("copied halfway, run again: completed, no .tunnelpart left, the files already there not sent again (same inode)",
+   r.returncode == 0 and same(src, dst, FILES) and not any(p_.endswith(".tunnelpart") for p_ in tree(dst))
+   and all(os.stat(os.path.join(dst, f)).st_ino == ino[f] for f in rest))
 
 # pull: "the other side" → hub, in chunks (1 MB each, so the 2.5 MB file takes 3)
 rsrc = os.path.join(HOME, "st/remote")
 make(rsrc, FILES)
 items = os.path.join(T, "items")
-open(items, "w").write("".join(f"{r_}\t{n}\n" for r_, n in FILES.items()))
+open(items, "w").write("".join(f"{r_}\t{n}\t{MT}\n" for r_, n in FILES.items()))
 pdst = os.path.join(T, "pulled")
 r = run("pull", HOST, "st/remote", pdst, items)
 ok("pull exit code 0", r.returncode == 0)
 ok("pull content and mtime match (including chunked and empty files)", same(rsrc, pdst, FILES))
 ok("pull leaves no .tunnelpart", not any(p.endswith(".tunnelpart") for p in tree(pdst)))
+pp = os.path.join(pdst, "top.pth")
+other = os.urandom(FILES["top.pth"])
+open(pp, "wb").write(other)
+os.utime(pp, ns=(MT, MT))
+r = run("pull", HOST, "st/remote", pdst, items)
+ok("pull again: files here with the listed size and mtime are skipped (not read, nothing goes through the tunnel)",
+   r.returncode == 0 and open(pp, "rb").read() == other and "tunnel transfer" not in r.stdout)
+os.unlink(pp)
+open(items + "2", "w").write(f"top.pth\t{FILES['top.pth']}\t{MT + 5}\nz.bin\t0\t{MT}\n")
+r = run("pull", HOST, "st/remote", pdst, items + "2")
+ok("pull: a file there no longer as listed (another mtime) fails every round, nothing put in place",
+   r.returncode == 1 and not os.path.exists(pp) and "changed since it was listed" in r.stdout and "retry 1 missing (round 3)" in r.stdout)
 
 shutil.rmtree(pdst)
 r = run("pull", HOST, "st/remote", pdst, items, env=dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
@@ -206,8 +274,20 @@ ok("_fetch: the plan's mode 0o6755 is placed as 0o755, content right (the token 
 
 sv = tunnel.Session({"a/x.bin": (xs.st_size, xs.st_mtime_ns, 0o644)}, src=src)
 cu, ct = sv.open(), sv.token
+
+
+def sent_md5():
+    try:
+        return urllib.request.urlopen(urllib.request.Request(cu + "/a/x.bin?md5=1", headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct}))).read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+before = sent_md5()
 gr = urllib.request.urlopen(urllib.request.Request(cu + "/a/x.bin?r=" + tunnel.RUN, headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct})))
 gb, gcc = gr.read(), gr.headers.get("Cache-Control", "")
+ok("?md5: 404 before the file was sent in full, then the MD5 of the bytes sent",
+   before == 404 and sent_md5() == hashlib.md5(open(os.path.join(src, "a/x.bin"), "rb").read()).hexdigest())
 try:
     urllib.request.urlopen(urllib.request.Request(cu + "/nope.png", headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct})))
     ncc = ""
@@ -217,44 +297,70 @@ sv.close()
 ok("downloads say no-store (a CDN must not answer one transfer's file from another's cache); the per-run query is ignored by the server",
    gb == open(os.path.join(src, "a/x.bin"), "rb").read() and "no-store" in gcc and "no-store" in ncc and len(tunnel.RUN) == 16)
 
-# rsync stand-in (needs the real rsync)
-if not shutil.which("rsync", path=ENV["PATH"]):
-    print("SKIP:no rsync on PATH: the rsync stand-in checks are not run")
-else:
-    big = {"frag/check/c1.prob": 1_500_000, "frag/check/c2.prob": 700_000, "frag/final.ckpt": 400_000, "frag/plans.json": 50}
-    rs = os.path.join(HOME, "st/res")
-    make(rs, big)
-    loc = os.path.join(T, "hub/res/frag")
-    r = run("rsync", "-rlt", "--partial", "--stats", "--include=/*/", "--exclude=/*", "plainhost:st/res/frag/", loc + "/")
-    inner = [f for f in big if f.count("/") > 1]
-    ok("stand-in pull, first pass (top-level files excluded): subdirs complete, marker file final.ckpt not there", r.returncode == 0
-       and same(os.path.join(rs, "frag"), loc, [f[5:] for f in inner]) and not os.path.exists(os.path.join(loc, "final.ckpt")))
-    ok("stand-in pull: data over the tunnel (rsync sent 0 bytes over ssh)", "tunnel transfer" in r.stdout and "Literal data: 0 bytes" in r.stdout)
-    ok("stand-in pull: staging dir deleted", not [d for d in os.listdir(os.path.dirname(loc)) if d.startswith(".tunnel_stage_")])
-    r = run("rsync", "-rlt", "--partial", "plainhost:st/res/frag/", loc + "/")
-    ok("stand-in pull, second pass: everything there", r.returncode == 0 and same(os.path.join(rs, "frag"), loc, [f[5:] for f in big]))
+# taskq copy: one side is <machine or ssh name>:<path>; a file or a tree by relative path through push / pull
+CP = {"sub1/a.nii.gz": 1000, "sub1/b.txt": 20, "sub2/c.nii.gz": 3000, "sub2/cache": 5, "cache/d.nii.gz": 40, "logs/x.log": 7, "top.json": 2}
+csrc = os.path.join(T, "csrc", "proj")
+make(csrc, CP)
 
-    shutil.rmtree(loc)
-    r = run("rsync", "-rlt", "--partial", "plainhost:st/res/frag/", loc + "/", env=dict(ENV, TUNNEL_TEST_BADMD5="check/c1.prob"))
-    ok("stand-in pull: bad files from the tunnel are filled in by rsync over ssh", r.returncode == 0 and same(os.path.join(rs, "frag"), loc, [f[5:] for f in big]))
 
-    bsrc = os.path.join(T, "hub/arch/frag")
-    make(bsrc, {k[5:]: v for k, v in big.items()})
-    r = run("rsync", "-rlt", "--partial", "--ignore-existing", "--stats", bsrc + "/", "plainhost:~/st/arch/frag/")
-    rdst = os.path.join(HOME, "st/arch/frag")
-    ok("stand-in push (target starting with ~/): all match, data over the tunnel", r.returncode == 0 and same(bsrc, rdst, [f[5:] for f in big])
-       and "Literal data: 0 bytes" in r.stdout and not os.path.exists(os.path.join(HOME, "~")))
-    ok("stand-in push: staging dir there deleted", not [d for d in os.listdir(os.path.dirname(rdst)) if d.startswith(".tunnel_stage_")])
+def cp(*a, env=ENV):
+    return run("copy", *a, env=env)
 
-    r = run("rsync", "-rltR", bsrc + "/./final.ckpt", "plainhost:st/arch3/")
-    ok("with -R: plain rsync", r.returncode == 0 and "tunnel transfer" not in r.stdout and os.path.isfile(os.path.join(HOME, "st/arch3/final.ckpt")))
-    make(os.path.join(HOME, "nx"), {"f.bin": 10})
-    r = run("rsync", "-rlt", "--stats", "elsewhere:nx/", os.path.join(T, "nx/"))
-    ok("a host not in the machine table: plain rsync", r.returncode == 0 and "tunnel transfer" not in r.stdout
-       and os.path.isfile(os.path.join(T, "nx/f.bin")))
-    r = run("rsync", "-rlt", "--stats", "--partial", f"{HOST2}:nx/", os.path.join(T, "nx2/"))
-    ok("a machine without the tunnel field goes through the tunnel too (the field is not read)", r.returncode == 0
-       and "tunnel transfer" in r.stdout and "Literal data: 0 bytes" in r.stdout and os.path.isfile(os.path.join(T, "nx2/f.bin")))
+
+r = cp(csrc, f"{HOST}:st/cp")
+cpdst = os.path.join(HOME, "st/cp/proj")
+ok("copy push, a dir without a trailing /: lands as DST/<its name>, content and mtime match", r.returncode == 0 and tree(cpdst) == sorted(CP)
+   and same(csrc, cpdst, CP) and f"copied {len(CP)} files" in r.stdout)
+r = cp(csrc, f"{HOST}:st/cp")
+ok("copy push again: every file skipped (same size and mtime), nothing goes through the tunnel", r.returncode == 0
+   and "copied 0 files" in r.stdout and f"skipped {len(CP)}" in r.stdout and "tunnel transfer" not in r.stdout)
+os.utime(os.path.join(csrc, "top.json"), ns=(MT + 10, MT + 10))
+r = cp("-n", csrc, f"{HOST}:st/cp")
+ok("copy -n push: prints only the changed file (as it lands under DST), copies nothing", r.returncode == 0
+   and r.stdout.splitlines() == ["proj/top.json", "would copy 1 files (0.00 GB), skip 6"] and os.stat(os.path.join(cpdst, "top.json")).st_mtime_ns == MT)
+os.utime(os.path.join(csrc, "top.json"), ns=(MT, MT))
+r = cp("--exclude", "cache/", "--exclude", "*.log", csrc + "/", f"{HOST}:st/cp2")
+keep = [f for f in CP if not f.startswith(("cache/", "logs/"))]
+ok("copy push, a trailing / (the contents into DST), --exclude on any path component, with a trailing / directories only (the file sub2/cache stays)",
+   r.returncode == 0 and tree(os.path.join(HOME, "st/cp2")) == sorted(keep) and same(csrc, os.path.join(HOME, "st/cp2"), keep))
+
+cpull = os.path.join(T, "cpull")
+three = ["sub1/a.nii.gz", "sub1/b.txt", "top.json"]
+r = cp("--only", "sub1", "--only", "*.json", f"{HOST}:st/cp/proj/", cpull)
+ok("copy pull, --only on any path component: a top-level dir with everything under it, and a name pattern", r.returncode == 0
+   and tree(cpull) == three and same(cpdst, cpull, three))
+r = cp("--only", "*.nii.gz", "--exclude", "sub2", f"{HOST}:st/cp/proj/", os.path.join(T, "cpull2"))
+ok("copy pull: --exclude wins over --only", r.returncode == 0 and tree(os.path.join(T, "cpull2")) == ["cache/d.nii.gz", "sub1/a.nii.gz"])
+r = cp("-n", f"{HOST}:st/cp/proj/", cpull)
+ok("copy -n pull: lists the files not here yet, copies nothing", r.returncode == 0
+   and r.stdout.splitlines()[:-1] == sorted(set(CP) - set(three)) and tree(cpull) == three)
+bt = os.path.join(cpull, "sub1/b.txt")
+open(bt, "w").write("newer here")
+os.utime(bt, ns=(MT + 10 ** 9, MT + 10 ** 9))
+r = cp("-u", "--only", "sub1", f"{HOST}:st/cp/proj/", cpull)
+ok("copy -u: a file newer at DST is skipped", r.returncode == 0 and open(bt).read() == "newer here" and "skipped 2" in r.stdout)
+r = cp("--only", "sub1", f"{HOST}:st/cp/proj/", cpull)
+ok("copy without -u: a file that differs at DST is replaced, newer there or not", r.returncode == 0 and same(cpdst, cpull, ["sub1/b.txt"]))
+
+r = cp(os.path.join(csrc, "top.json"), f"me@{HOST2}:st/cpf")
+ok("copy a file SRC into the dir DST; the other side named by its ssh name (user@ allowed)", r.returncode == 0
+   and same(csrc, os.path.join(HOME, "st/cpf"), ["top.json"]) and f"to {HOST2}:st/cpf" in r.stdout)
+r = cp(csrc + "/", f"{HOST}:st/cp3", env=dict(ENV, TUNNEL_TEST_BADMD5="top.json"))
+ok("copy: a file still mismatched after the retries → exit 1, counted in the summary", r.returncode == 1
+   and "1 missing or mismatched" in r.stdout and not os.path.exists(os.path.join(HOME, "st/cp3/top.json")))
+chub, chub2 = os.path.join(T, "chub"), os.path.join(T, "chub2")
+r = cp(csrc + "/", f"hub:{chub}")
+ok("copy to the same machine (no ssh): hard links, content and mtime match", r.returncode == 0 and same(csrc, chub, CP)
+   and os.stat(os.path.join(chub, "sub2/c.nii.gz")).st_ino == os.stat(os.path.join(csrc, "sub2/c.nii.gz")).st_ino)
+r = cp(f"hub:{chub}/", chub2)
+ok("copy from the same machine: copied (not linked), content and mtime match", r.returncode == 0 and same(csrc, chub2, CP)
+   and os.stat(os.path.join(chub2, "sub2/c.nii.gz")).st_ino != os.stat(os.path.join(csrc, "sub2/c.nii.gz")).st_ino)
+r = cp(csrc, os.path.join(T, "x"))
+ok("copy with no remote side: usage error (exit 2)", r.returncode == 2 and "exactly one of SRC and DST" in r.stderr)
+r = cp(csrc, "nowhere:x")
+ok("copy to a name that is neither a machine nor an ssh name: exit 2, says so", r.returncode == 2 and "nowhere is neither" in r.stderr)
+r = cp(f"{HOST}:st/none", os.path.join(T, "x"))
+ok("copy from a path that does not exist: exit 1, says so", r.returncode == 1 and "no such file or directory" in r.stderr)
 
 
 wd, fbin = os.path.join(T, "wd"), os.path.join(T, "fbin")
@@ -461,17 +567,36 @@ ok("a non-https address for the file server: the transfer refuses before making 
 lsrc, ldst = os.path.join(T, "lsrc"), os.path.join(T, "lhome_dst")
 make(lsrc, FILES)
 os.chmod(os.path.join(lsrc, "a/b/y.bin"), 0o600)
-bad = tunnel.push("hub", lsrc, ldst, list(FILES))
-ok("local push: all match, mode kept, hard-linked on the same disk, no .tunnelpart", not bad and same(lsrc, ldst, FILES)
-   and os.stat(os.path.join(ldst, "a/b/y.bin")).st_mode & 0o777 == 0o600
+os.symlink(os.path.join(lsrc, "top.pth"), os.path.join(lsrc, "link.pth"))
+bad = tunnel.push("hub", lsrc, ldst, [*FILES, "link.pth"])
+ok("local push: all match, hard-linked on the same disk (a source symlink followed: its target linked), no .tunnelpart", not bad
+   and same(lsrc, ldst, [*FILES, "link.pth"]) and os.stat(os.path.join(ldst, "a/b/y.bin")).st_mode & 0o777 == 0o600
    and os.stat(os.path.join(ldst, "a/x.bin")).st_ino == os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
-   and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
+   and os.stat(os.path.join(ldst, "link.pth")).st_ino == os.stat(os.path.join(lsrc, "top.pth")).st_ino
+   and not os.path.islink(os.path.join(ldst, "link.pth")) and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
+lcp = os.path.join(T, "lcopied")
+real_link = tunnel.os.link
+tunnel.os.link = lambda a, b: (_ for _ in ()).throw(OSError("test: another disk"))
+md5s = []
+real_md5 = tunnel.md5_of
+tunnel.md5_of = lambda p_: md5s.append(p_) or real_md5(p_)
+try:
+    bad = tunnel.push("hub", lsrc, lcp, list(FILES))
+finally:
+    tunnel.os.link, tunnel.md5_of = real_link, real_md5
+ok("local push where a hard link fails (another disk): copied, MD5 of the copy compared with the source's, mode and mtime set",
+   not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
+   and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
+   and os.path.join(lsrc, "a/x.bin") in md5s and os.path.join(lcp, "a/x.bin.tunnelpart") in md5s)
+LITEMS = [(r_, n, MT) for r_, n in FILES.items()]
 lpull = os.path.join(T, "lpull")
-bad = tunnel.pull("hub", lsrc, lpull, [(r, n) for r, n in FILES.items()])
-ok("local pull: all match (copied, not hard-linked)", not bad and same(lsrc, lpull, FILES)
+bad = tunnel.pull("hub", lsrc, lpull, LITEMS)
+ok("local pull: all match, mtime set (copied, not hard-linked)", not bad and same(lsrc, lpull, FILES)
    and os.stat(os.path.join(lpull, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)
+bad = tunnel.pull("hub", lsrc, lpull, [("top.pth", FILES["top.pth"], MT + 1)])
+ok("local pull: a source file no longer as listed (another mtime) is not copied", bad == ["top.pth"])
 
-real_copy = tunnel.shutil.copy2
+real_copy = tunnel.shutil.copyfile
 
 
 def half_copy(a, b):  # interrupted halfway: half written, then an error
@@ -483,13 +608,14 @@ def half_copy(a, b):  # interrupted halfway: half written, then an error
 shutil.rmtree(lpull)
 os.makedirs(os.path.join(lpull, "a"))
 open(os.path.join(lpull, "a/x.bin.tunnelpart"), "wb").write(b"old")  # partial left by a previous kill
-tunnel.shutil.copy2 = half_copy
-bad = tunnel.pull("hub", lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
-tunnel.shutil.copy2 = real_copy
+two = [("a/x.bin", FILES["a/x.bin"], MT), ("top.pth", FILES["top.pth"], MT)]
+tunnel.shutil.copyfile = half_copy
+bad = tunnel.pull("hub", lsrc, lpull, two)
+tunnel.shutil.copyfile = real_copy
 ok("local copy interrupted halfway: reported not copied (caller does not count it done), no partial at the target, .tunnelpart removed", sorted(bad) == ["a/x.bin", "top.pth"]
    and not os.path.exists(os.path.join(lpull, "a/x.bin")) and not os.path.exists(os.path.join(lpull, "top.pth"))
    and not any(p.endswith(".tunnelpart") for p in tree(lpull)))
-bad = tunnel.pull("hub", lsrc, lpull, [("a/x.bin", FILES["a/x.bin"]), ("top.pth", FILES["top.pth"])])
+bad = tunnel.pull("hub", lsrc, lpull, two)
 ok("local copy after a half-copy: completed", not bad and same(lsrc, lpull, ["a/x.bin", "top.pth"]))
 
 events, real_fsync, real_replace = [], tunnel.os.fsync, tunnel.os.replace
@@ -497,7 +623,7 @@ tunnel.os.fsync = lambda fd: (events.append(("sync", os.readlink(f"/proc/self/fd
 tunnel.os.replace = lambda a, b: (events.append(("move", os.path.realpath(a))), real_replace(a, b))[1]
 try:
     shutil.rmtree(lpull)
-    bad = tunnel.pull("hub", lsrc, lpull, [(r, n) for r, n in FILES.items()])
+    bad = tunnel.pull("hub", lsrc, lpull, LITEMS)
 finally:
     tunnel.os.fsync, tunnel.os.replace = real_fsync, real_replace
 moves = [a for k, a in events if k == "move" and a.endswith(".tunnelpart")]
@@ -505,151 +631,23 @@ ok("received files are flushed to disk before they get their final name (after a
    not bad and same(lsrc, lpull, FILES) and len(moves) == len(FILES)
    and all(("sync", a) in events and events.index(("sync", a)) < events.index(("move", a)) for a in moves))
 
-# push with sums and stat (how site_ops push sends blobs): the receiving side checks each file's sha256 in the read that checks
-# its MD5 and writes the record next to it once it is in place; a file whose content is not its sha256 is never placed
-SUMS ={r: hashlib.sha256(open(os.path.join(src, r), "rb").read()).hexdigest() for r in FILES}
-STAT = (".st", "{size} {mtime_ns}")
 
 
-def recorded(root, rels):
-    """Every file has a record holding its size and mtime as they are now, and nothing else is left next to it."""
-    for r in rels:
-        p = os.path.join(root, r)
-        try:
-            rec = open(p + STAT[0]).read()
-        except OSError:
-            return False
-        if rec != f"{os.stat(p).st_size} {os.stat(p).st_mtime_ns}":
-            return False
-    return not any(p.endswith(".tunnelpart") for p in tree(root))
+def listed(*a):
+    code = f"import json, tunnel; print(json.dumps(tunnel.listing(*{a!r})))"
+    return json.loads(subprocess.run([sys.executable, "-c", code], cwd=HERE, env=ENV, capture_output=True, text=True).stdout or "null")
 
 
-def push_sums(dst_rel, sums, env=ENV):
-    code = (f"import json, tunnel; print('BAD=' + json.dumps(tunnel.push({HOST!r}, {src!r}, {dst_rel!r}, {sorted(FILES)!r}, "
-            f"sums={sums!r}, stat={STAT!r})))")
-    r = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True)
-    line = next((ln for ln in r.stdout.splitlines() if ln.startswith("BAD=")), "BAD=null")
-    return json.loads(line[4:]), r.stdout + r.stderr
-
-
-sdst = os.path.join(HOME, "st/blobs")
-os.makedirs(os.path.join(sdst, "a"))
-with open(os.path.join(sdst, "a/x.bin.tunnelpart"), "wb") as f:  # a previous transfer cut halfway
-    f.write(open(os.path.join(src, "a/x.bin"), "rb").read()[:1000])
-bad, out = push_sums("st/blobs", SUMS)
-ok(f"push with sums: all placed, each with its record (size and mtime as placed), the half-transferred part replaced ({bad})",
-   bad == [] and same(src, sdst, FILES) and recorded(sdst, FILES) and not os.path.exists(os.path.join(sdst, "a/x.bin.tunnelpart.st")))
-bad, out = push_sums("st/blobs", SUMS)
-ok("push with sums again: files already there are checked and recorded again, still all match", bad == [] and recorded(sdst, FILES))
-shutil.rmtree(sdst)
-bad, out = push_sums("st/blobs", dict(SUMS, **{"a/x.bin": "0" * 64}))
-ok(f"push with sums: a file that is not its sha256 (changed at the source) is not placed, has no record and is not sent again; "
-   f"the rest are placed and recorded ({bad})", bad == ["a/x.bin"] and not os.path.lexists(os.path.join(sdst, "a/x.bin"))
-   and not os.path.lexists(os.path.join(sdst, "a/x.bin.st")) and "round 1" not in out and "changed at the source" in out
-   and recorded(sdst, [r for r in FILES if r != "a/x.bin"]))
-shutil.rmtree(sdst)
-bad, out = push_sums("st/blobs", SUMS, env=dict(ENV, TUNNEL_TEST_DROP="z.bin"))
-ok("push with sums: a file that did not arrive in the first round gets its record once it does", bad == [] and recorded(sdst, FILES)
-   and "retry 1 missing (round 1)" in out)
-shutil.rmtree(sdst)
-bad, out = push_sums("st/blobs", SUMS, env=dict(ENV, TUNNEL_TEST_BADMD5="top.pth"))
-ok("push with sums: a file that does not match its MD5 after every round is deleted there with its record",
-   bad == ["top.pth"] and not os.path.lexists(os.path.join(sdst, "top.pth")) and not os.path.lexists(os.path.join(sdst, "top.pth.st"))
-   and recorded(sdst, [r for r in FILES if r != "top.pth"]))
-
-lb = os.path.join(T, "lblobs")
-bad = tunnel.push("hub", src, lb, list(FILES), sums=SUMS, stat=STAT)
-ok("local push with sums: hard-linked, checked and recorded", not bad and same(src, lb, FILES) and recorded(lb, FILES)
-   and os.stat(os.path.join(lb, "a/x.bin")).st_ino == os.stat(os.path.join(src, "a/x.bin")).st_ino)
-shutil.rmtree(lb)
-real_link = tunnel.os.link
-tunnel.os.link = lambda a, b: (_ for _ in ()).throw(OSError("test: another disk"))
-tunnel.shutil.copy2 = half_copy
-try:
-    bad = tunnel.push("hub", src, lb, list(FILES), sums=SUMS, stat=STAT)
-    ok("local push with sums, copy interrupted halfway: not placed, no record, no partial", sorted(bad) == sorted(FILES)
-       and not [p for p in tree(lb) if not p.endswith("/")])
-    tunnel.shutil.copy2 = real_copy
-    bad = tunnel.push("hub", src, lb, list(FILES), sums=dict(SUMS, **{"top.pth": "0" * 64}), stat=STAT)
-    ok("local push with sums, copied: a file that is not its sha256 is not placed and has no record; the rest are recorded",
-       bad == ["top.pth"] and not os.path.lexists(os.path.join(lb, "top.pth")) and not os.path.lexists(os.path.join(lb, "top.pth.st"))
-       and recorded(lb, [r for r in FILES if r != "top.pth"]))
-finally:
-    tunnel.os.link, tunnel.shutil.copy2 = real_link, real_copy
-
-# the standing temporary tunnel: its address is read from cloudflared's metrics server (here a stand-in on 127.0.0.1)
-import http.server  # noqa: E402
-import threading  # noqa: E402
-
-QS = dict(ready=0, host="", up=True)
-
-
-class Metrics(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if not QS["up"]:
-            self.send_response(500)
-            self.end_headers()
-            return
-        body, code = {"/ready": (dict(status=200 if QS["ready"] else 503, readyConnections=QS["ready"], connectorId="x"), 200 if QS["ready"] else 503),
-                      "/quicktunnel": (dict(hostname=QS["host"]), 200)}.get(self.path, ({}, 404))
-        self.send_response(code)
-        self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
-
-    def log_message(self, *a):
-        pass
-
-
-ms = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Metrics)
-threading.Thread(target=ms.serve_forever, daemon=True).start()
-MURL = f"http://127.0.0.1:{ms.server_address[1]}"
-os.environ["http_proxy"] = os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
-
-
-def quick(wait=0):
-    try:
-        return tunnel.quick_url(MURL, wait=wait)
-    except RuntimeError as e:
-        return f"error: {e}"
-
-
-QS.update(ready=4, host="abc-def.trycloudflare.com")
-ok("quick_url: https and the host name from /quicktunnel once /ready counts a connection; no proxy for the metrics server",
-   quick() == "https://abc-def.trycloudflare.com")
-QS.update(ready=0)
-t0 = time.time()
-r = quick(wait=3)
-ok(f"quick_url: no connection yet → waits, then says so ({r})", r.startswith("error:") and "no connection to Cloudflare yet" in r and time.time() - t0 >= 2)
-QS.update(ready=4, host="")
-ok("quick_url: no host name → error", "no host name" in quick())
-QS.update(host="evil.com/x")
-ok("quick_url: a host name with more than a name in it → error", "no host name" in quick())
-QS.update(up=False)
-ok("quick_url: metrics server errors → error, not ready", "not ready" in quick())
-ms.shutdown()
-ms.server_close()
-ok("quick_url: nothing listening → error naming the metrics address", MURL in quick())
-for k in ("http_proxy", "HTTP_PROXY"):
-    os.environ.pop(k, None)
-QS.update(up=True, ready=1, host="q.trycloudflare.com")
-tries = []
-real_quick, real_url = tunnel.quick_url, os.environ.pop("TUNNEL_URL")
-tunnel.quick_url = lambda *a, **k: tries.append(1) or ENV["TUNNEL_URL"]
-try:
-    sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srvq"))
-    got = sv.open(quick=True)
-    sv.close()
-    ok("Session.open(quick=True): the address quick_url reports, read for this try, and the server answers through it", got == ENV["TUNNEL_URL"] and len(tries) == 1)
-    tunnel.quick_url = lambda *a, **k: "http://example.com"
-    sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srvq"))
-    try:
-        sv.open(quick=True)
-        ok("Session.open(quick=True): an address that is not https is refused", False)
-    except RuntimeError as e:
-        ok("Session.open(quick=True): an address that is not https is refused", "not https" in str(e))
-    sv.close()
-finally:
-    tunnel.quick_url, os.environ["TUNNEL_URL"] = real_quick, real_url
+ok("listing over ssh: every regular file under the path with its size and mtime",
+   listed(HOST, "st/cp/proj") == ["dir", {r_: [n, MT] for r_, n in CP.items()}])
+ok("listing: only the rels asked for (a missing one left out); a file path; a missing path",
+   listed(HOST, "st/cp/proj", ["top.json", "nope"]) == ["dir", {"top.json": [2, MT]}]
+   and listed(HOST, "st/cp/proj/top.json") == ["file", {"": [2, MT]}] and listed(HOST, "st/none") == ["none", {}])
+os.utime(os.path.join(cpdst, "top.json"), ns=(MT + 1, MT + 1))
+open(os.path.join(T, "clist"), "w").write("sub1/b.txt\ntop.json\nlogs/x.log\n")
+os.unlink(os.path.join(cpdst, "logs/x.log"))
+r = run("check", HOST, csrc, "st/cp/proj", os.path.join(T, "clist"))
+ok("check: prints the listed files missing there or with another mtime, exit 1", r.returncode == 1 and r.stdout.split() == ["top.json", "logs/x.log"])
 
 # only taskq hub run starts or replaces the file server: a dry run never does, and where a hub run is up no other process does
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))

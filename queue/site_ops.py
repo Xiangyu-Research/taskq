@@ -719,8 +719,7 @@ def op_push(A):
             q = os.path.join(tmp, rels[h])
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
-        bad = T.push(A["to"], tmp, f"{troot}/{proto.ROOT['blobs']}", sorted(rels.values()),
-                     sums={rels[h]: h for h in A["files"]}, stat=(proto.BLOB_STAT, proto.BLOB_STAMP))
+        bad = T.push(A["to"], tmp, f"{troot}/{proto.ROOT['blobs']}", sorted(rels.values()))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     back = {v: k for k, v in rels.items()}
@@ -803,7 +802,7 @@ def op_pull(A):
                 want.pop(rel)
             else:
                 os.remove(p)
-    todo = [(r, v[0]) for r, v in want.items()]
+    todo = [(r, v[0], v[1]) for r, v in want.items()]
     bad = T.pull(A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, todo) if todo else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")

@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """Transfer large files between this machine (the store, or the hub when sending env bundles) and other machines over a
 Cloudflare tunnel from here. The other side opens the connection and runs no service; this machine's address is its
-`transfer` entry in the machine table (temporary: `quick`). push: the other side downloads from the file server here
-(on Slurm a large transfer can download on a CPU node, see `transfer_job`); pull: it uploads in 90 MB chunks (Cloudflare
-caps one request at 100 MB). Transfers for one machine run one at a time; different machines share one file server process.
+`transfer` entry in the machine table. push: the other side downloads from the file server here; pull: it uploads in 90 MB
+chunks (Cloudflare caps one request at 100 MB). The other side's part runs where its ssh lands (the login node on Slurm).
+A file already at the target with the source's size and mtime is skipped without reading; any other file is written to
+<name>.tunnelpart, checked by size and MD5, flushed, renamed into place and given the source's mtime. Transfers for one
+machine run one at a time; different machines share one file server process.
 
-  taskq tunnel rsync <rsync args> <source> <target>  drop-in rsync (the remote side named by machine or ssh name; a machine
-                                                     name needs RSYNC_RSH=xssh): transfer the files through the tunnel to a staging
-                                                     dir next to the target, run rsync as usual (with --link-dest, so
-                                                     matching files do not go over ssh), then delete the staging dir
+  taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
-  tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes" per line
+  tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
+  tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 """
 import fcntl
+import fnmatch
 import hashlib
 import hmac
 import http.client
 import http.server
+import inspect
 import json
 import os
 import re
@@ -24,6 +26,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -36,7 +39,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
 CHUNK = int(os.environ.get("TUNNEL_CHUNK", 90 * 2 ** 20))
 NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
-MIN_JOB = float(os.environ.get("TUNNEL_MIN_JOB", 1e9))
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
@@ -46,15 +48,13 @@ IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
 EXITING = 3  # seconds our server that is exiting (idle) may still hold bind without answering; "other" only if it lasts
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
 UA = {"User-Agent": "xfer/1"}
-QUICK_HOST, QUICK_READY = "/quicktunnel", "/ready"  # cloudflared metrics server: the quick tunnel's host name; its connection count
-QUICK_WAIT = 120
-STAGE_RE = re.compile(r"\.tunnel_stage_[0-9a-f]{12}$")
 # file server protocol (this file runs on both sides; the other side gets it from the transfer process each run):
-# a session's token travels in TOKEN_HEADER, never in the URL (paths are /<relpath>, only those in the session's list);
+# a session's token travels in TOKEN_HEADER, never in the URL (paths are /<relpath>, only those in the session's list;
+# /<relpath>?md5 answers the MD5 of the bytes last sent of it in full);
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 14  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (gone in 13); 6: actions (POST) for devices (gone in 10); 7: slow answers are 503, which Cloudflare passes on (it replaces 502 and 504); 8: runs for signed-in devices (gone in 13); 9: a document slow to make is answered with the one kept from before, with its Age; 10: no actions, hub API 2; 11: hub API 3; 12: taskq jobs, pueue commands gone, hub API 3; 13: no devices or runs, people read only, hub API 4; 14: agents' info.json keeps the last few processes that called (two agents taking turns), hub API 4
+SERVER_VERSION = 15  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (gone in 13); 6: actions (POST) for devices (gone in 10); 7: slow answers are 503, which Cloudflare passes on (it replaces 502 and 504); 8: runs for signed-in devices (gone in 13); 9: a document slow to make is answered with the one kept from before, with its Age; 10: no actions, hub API 2; 11: hub API 3; 12: taskq jobs, pueue commands gone, hub API 3; 13: no devices or runs, people read only, hub API 4; 14: agents' info.json keeps the last few processes that called (two agents taking turns), hub API 4; 15: a session's file with ?md5 answers the MD5 of the bytes last sent of it in full (the receiver checks before it renames), hub API 4
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -110,21 +110,20 @@ def rq(path):
 
 
 def md5_of(path):
-    return digests(path)[0]
-
-
-def digests(path, sha=False):
-    """A file's MD5, and its sha256 in the same read when sha -> (md5, sha256 or None)."""
-    m, s = hashlib.md5(), hashlib.sha256() if sha else None
+    m = hashlib.md5()
     with open(path, "rb") as f:
         while b := f.read(1 << 20):
             m.update(b)
-            if s:
-                s.update(b)
-    return m.hexdigest(), s.hexdigest() if s else None
+    return m.hexdigest()
 
 
-SHA_BAD = "sha256-differs"  # a received file's result when its content is not the sha256 it was sent as (changed at the source)
+def same(path, size, mtime):
+    """Whether path is a regular file (a symlink is not) with this size and mtime (ns): already there, not read."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == int(size) and st.st_mtime_ns == int(mtime)
 
 
 def settle(part, path):
@@ -138,21 +137,6 @@ def settle(part, path):
     os.replace(part, path)
 
 
-def put_record(path, stat):
-    """stat (suffix, format): the file in place was just checked against its sha256 -> write <path><suffix> holding format
-    filled with its size and mtime (ns), via a temp name and flushed (the receiver of blobs: a later check compares these
-    cheap facts instead of reading the file again)."""
-    suffix, fmt = stat
-    st = os.stat(path)
-    rec = path + suffix
-    tmp = rec + ".tunnelpart"
-    with open(tmp, "w") as f:
-        f.write(fmt.format(size=st.st_size, mtime_ns=st.st_mtime_ns))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, rec)
-
-
 # ---------------- file server on this machine ----------------
 # All transfers share one file server process on bind (_serve): the first transfer starts it, another starts it again if
 # it died, and it exits after IDLE seconds without sessions (never while a hub run is up: that one alone starts it then).
@@ -163,7 +147,7 @@ def put_record(path, stat):
 # first makes sure the server there is ours (probe), and never hands a session to another.
 
 def url_ok(url):
-    """The file server's public address (the store's transfer, a quick tunnel, TUNNEL_URL): https, since session tokens and files
+    """The file server's public address (the store's transfer, TUNNEL_URL): https, since session tokens and files
     cross the network; plain http only to this machine."""
     u = urllib.parse.urlsplit(str(url))
     return bool(u.hostname) and (u.scheme == "https" or u.scheme == "http" and u.hostname in LOCAL_HOSTS)
@@ -250,7 +234,7 @@ class Served:
         self.src, self.dst, self.chunk, self.pid = d.get("src"), d.get("dst"), d.get("chunk", CHUNK), d["pid"]
         self.out = path[:-len(".json")] + ".out"
         self.lock = threading.Lock()
-        self.pending, self.flushed = 0, time.time()
+        self.pending, self.flushed, self.sent = 0, time.time(), {}
 
     def emit(self, *ev):
         fd = os.open(self.out, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -359,11 +343,13 @@ def handler(reg, key, box=None, web=None):
                     return  # a browser at the public address, sent on to the console
                 n = self.headers.get(CHALLENGE_HEADER) or ""
                 return self.reply(200, f"ok {LEVEL} {proof(key, n)}".encode() if NONCE_RE.fullmatch(n) else b"ok")
-            S, rel, _ = self.session()
+            S, rel, q = self.session()
             if S is not None and rel == "":
                 return self.reply(200, b"ok")  # the transfer process checks that the server knows this session
             if S is None or S.src is None or rel not in S.files:
                 return self.reply(404)
+            if "md5" in q:
+                return self.reply(200, S.sent[rel].encode()) if rel in S.sent else self.reply(404)
             size = S.files[rel][0]
             h, n = hashlib.md5(), 0
             with open(os.path.join(S.src, rel), "rb") as f:
@@ -372,13 +358,16 @@ def handler(reg, key, box=None, web=None):
                 self.send_header("Cache-Control", NO_CACHE)
                 self.end_headers()
                 while n < size and (b := f.read(min(1 << 20, size - n))):
-                    self.wfile.write(b)
                     h.update(b)
                     n += len(b)
+                    if n == size:
+                        S.sent[rel] = h.hexdigest()  # before the last bytes go out: the receiver asks right after them
+                    self.wfile.write(b)
                     S.touch(len(b))
             S.touch(0, flush=True)
             if n == size:
-                S.emit("S", rel, h.hexdigest())
+                S.sent[rel] = h.hexdigest()
+                S.emit("S", rel, S.sent[rel])
 
         def do_HEAD(self):
             if not self.routed("HEAD"):
@@ -570,29 +559,20 @@ class Session:
     def ensure(self):
         return ensure_server(self.bind, self.dir, self.key)
 
-    def open(self, quick=False):
-        """→ address for the other side. quick: the standing temporary tunnel's current address (this machine's quick, for an
-        executor with quick_tunnel) instead of this machine's fixed address; read again on each try, since it changes when that
-        tunnel restarts. The session is asked for through the address only once the server on bind answers as ours."""
-        quick = quick and "TUNNEL_URL" not in os.environ
-        for attempt in range(3 if quick else 1):
-            self.ensure()
-            if quick:
-                self.url = quick_url()
-                if not url_ok(self.url):
-                    raise RuntimeError(f"the temporary tunnel address {self.url} is not https; not using it")
-            wait = 0.2
-            for _ in range(60 if quick else 30):
-                try:
-                    if self.ensure() and urllib.request.urlopen(urllib.request.Request(
-                            f"{self.url}/", headers={**UA, TOKEN_HEADER: self.token}), timeout=10).read() == b"ok":
-                        return self.url
-                except RuntimeError:
-                    raise
-                except Exception:
-                    pass
-                time.sleep(wait)
-                wait = min(2 * wait, 2)
+    def open(self):
+        """→ address for the other side, once the server on bind answers as ours and knows this session through the address."""
+        wait = 0.2
+        for _ in range(30):
+            try:
+                if self.ensure() and urllib.request.urlopen(urllib.request.Request(
+                        f"{self.url}/", headers={**UA, TOKEN_HEADER: self.token}), timeout=10).read() == b"ok":
+                    return self.url
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            time.sleep(wait)
+            wait = min(2 * wait, 2)
         if not may_start():
             raise RuntimeError(f"the file server on {self.bind} does not answer as this taskq version, and only taskq hub run starts "
                                f"or replaces it here")
@@ -644,36 +624,6 @@ def here():
     return M.machine(me)
 
 
-def quick_url(metrics=None, wait=QUICK_WAIT):
-    """The standing temporary tunnel's current public address → https://<host>: read from the metrics server of its cloudflared
-    (metrics: default this machine's quick) once that has a connection to Cloudflare. Not ready within wait seconds, no answer
-    or no host name → RuntimeError."""
-    base = (metrics or here()["quick"]).rstrip("/")
-    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    def get(path):
-        try:
-            with direct.open(base + path, timeout=10) as r:
-                return json.load(r)
-        except urllib.error.HTTPError as e:  # /ready answers 503 with the same fields until a connection is up
-            return json.loads(e.read() or b"{}")
-    end, why = time.time() + wait, "no answer"
-    while True:
-        try:
-            if not get(QUICK_READY).get("readyConnections"):
-                why = "no connection to Cloudflare yet"
-            else:
-                host = get(QUICK_HOST).get("hostname") or ""
-                if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host):
-                    return f"https://{host}"
-                why = f"no host name ({host!r})"
-        except (OSError, ValueError) as e:
-            why = f"no answer ({e})"
-        if time.time() >= end:
-            raise RuntimeError(f"the temporary tunnel (metrics at {base}) is not ready after {wait} s: {why}")
-        time.sleep(2)
-
-
 def lock_path(name=None):
     base = os.path.expanduser(LOCK) if LOCK is not None else account_state("tunnel_push.lock")
     return base if name is None else f"{base}.{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}"
@@ -698,31 +648,25 @@ def status_cmd(wd):
             f"elif [ -e done ]; then echo done; else echo dead; fi; grep '^at ' log 2> /dev/null | tail -1")
 
 
+def pyx(m):
+    """The other side's python: its conda's if it has one, else python3."""
+    return m["conda"][0] + "/bin/python3" if m.get("conda") else "python3"
+
+
 def run_remote(name, mode, plan, serve, total):
     """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
-    results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else in the state dir.
-    Python: the machine's conda if it has one, else python3."""
+    results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else in the state dir."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import proto
     m = entry(name)
-    pyx = m["conda"][0] + "/bin/python3" if m.get("conda") else "python3"
     with open(__file__) as f:
         src = f.read()
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else state("tunnel", expand=False)
-    job = m.get("transfer_job") if mode == "_fetch" and total >= MIN_JOB else None
     script = "xfer.py"
     wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
     ssh(name, f"cat > {wd}/{script}", input=src)
     ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
-    run = [f"cd {wd}"]
-    if job:
-        t = max(30, int(total / 5e6 / 60) + 10)
-        sys.path.insert(0, os.path.join(CORE, "sites"))
-        import slurm  # random job name each time
-        run.append(f"srun -I{proto.JOB_WAIT} {job} -t {t} -J {slurm.jobname(m.get('job_names'))} {pyx} {script} {mode} plan.json >> log 2>&1")
-    run.append(f"grep -q '^complete' log 2> /dev/null || {pyx} {script} {mode} plan.json >> log 2>&1")
-    run.append("touch done")
-    ssh(name, f"cat > {wd}/run.sh", input="\n".join(run) + "\n")
+    ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\n{pyx(m)} {script} {mode} plan.json >> log 2>&1\ntouch done\n")
     serve.ensure()
     ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
     t0, seen, where, wait = time.time(), time.time(), "", 2
@@ -766,47 +710,36 @@ def home_path(p):
     return os.path.join(os.path.expanduser("~"), os.path.expanduser(p))
 
 
-def local_copy(src, dst, rels, link=False, sums=None, stat=None):
-    """Executor on the same machine as this one: copy src/<rel> → dst/<rel> here directly, no tunnel.
-    Write to .tunnelpart in the same dir, check the size (push also checks MD5), keep mtime and mode, flush, then rename; skip
-    files that exist with the same size and mtime. link (push): try a hard link first (blobs are named by content and
-    never change, same as ingest), copy and check MD5 if on another disk. sums {rel: sha256} (push): check the sha256 instead,
-    an existing file too, and with stat write its record once in place (put_record). Return the files not copied (partials
-    removed)."""
-    bad, sums = [], sums or {}
-    for r in rels:
+def local_copy(src, dst, files, link=False):
+    """Executor on the same machine as this one: src/<rel> → dst/<rel> here directly, no tunnel. files {rel: (size, mtime_ns,
+    ...)}: the source as stat'ed or listed (a source file no longer like that fails). A file there with that size and mtime
+    is skipped (not read). link (push): a hard link when on the same filesystem, checked to be the source's inode and size;
+    else a copy whose MD5 is compared with the source's, given the source's mode and mtime. Written to .tunnelpart in the
+    same dir, flushed, then renamed. Return the files not copied (partials removed)."""
+    bad = []
+    for r, (size, mtime, *_) in files.items():
         a, b = os.path.join(src, r), os.path.join(dst, r)
         part = b + ".tunnelpart"
         try:
             st = os.stat(a)
-            if os.path.isfile(b) and os.stat(b).st_size == st.st_size and os.stat(b).st_mtime_ns == st.st_mtime_ns:
-                if r in sums:
-                    if digests(b, True)[1] != sums[r]:
-                        raise IOError("the file there does not match its sha256")
-                    if stat:
-                        put_record(b, stat)
+            if (st.st_size, st.st_mtime_ns) != (size, mtime):
+                raise IOError("changed since it was listed")
+            if same(b, size, mtime):
                 continue
             os.makedirs(os.path.dirname(b), exist_ok=True)
             if os.path.lexists(part):
                 os.unlink(part)
-            try:
-                if not link:
-                    raise OSError
-                os.link(os.path.realpath(a), part)
-                linked = True
-            except OSError:
-                shutil.copy2(a, part)
-                linked = False
-            if os.path.getsize(part) != st.st_size:
-                raise IOError(f"copied only {os.path.getsize(part)} / {st.st_size} bytes")
-            if r in sums:
-                if digests(part, True)[1] != sums[r]:
-                    raise IOError("content does not match its sha256 (changed at the source?)")
-            elif link and not linked and md5_of(part) != md5_of(a):
-                raise IOError("MD5 mismatch")
+            if link and os.stat(os.path.dirname(part)).st_dev == st.st_dev and hard_link(os.path.realpath(a), part):
+                got = os.stat(part)
+                if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
+                    raise IOError("the hard link is not the source file")
+            else:
+                shutil.copyfile(a, part)
+                if os.path.getsize(part) != size or md5_of(part) != md5_of(a):
+                    raise IOError("the copy's size or MD5 differs from the source's")
+                os.chmod(part, st.st_mode & MODE_BITS)
+                os.utime(part, ns=(mtime, mtime))
             settle(part, b)
-            if r in sums and stat:
-                put_record(b, stat)
         except OSError as e:
             log(f"failed {r}: {e}")
             bad.append(r)
@@ -816,11 +749,18 @@ def local_copy(src, dst, rels, link=False, sums=None, stat=None):
     return bad
 
 
-def push(name, src, dst, rels, sums=None, stat=None):
-    """This machine's src/<rel> → dst/<rel> on machine name (dst relative to its home, or absolute). Retry files that
-    did not arrive or do not match a few times (ROUNDS); return the ones still bad (already deleted). sums {rel: sha256}: the receiving side also computes each file's sha256 in the same read as its MD5;
-    a file whose content is not its sha256 is bad and not sent again in this run (the source changed). stat (suffix, format):
-    then it writes a record next to each file that matches (put_record), and a bad file's record is deleted with it."""
+def hard_link(a, b):
+    try:
+        os.link(a, b)
+        return True
+    except OSError:
+        return False
+
+
+def push(name, src, dst, rels):
+    """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
+    A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
+    match a few times (ROUNDS); return the ones still bad (deleted there)."""
     files = {}
     for r in rels:
         st = os.stat(os.path.join(src, r))
@@ -828,22 +768,20 @@ def push(name, src, dst, rels, sums=None, stat=None):
     total = sum(v[0] for v in files.values())
     if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
-        return local_copy(src, home_path(dst), rels, link=True, sums=sums, stat=stat)
-    sums = {r: sums[r] for r in files if r in (sums or {})}
+        return local_copy(src, home_path(dst), files, link=True)
     lk = take_lock(name)
     serve = Session(files, src=src)
     try:
-        url = serve.open(quick=bool(entry(name).get("quick_tunnel")))
+        url = serve.open()
         log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB to {name}:{dst}")
-        t0, bad, wrong = time.time(), list(files), []
+        t0, bad = time.time(), list(files)
         for k in range(ROUNDS + 1):
             if k:
                 log(f"retry {len(bad)} missing (round {k})")
             serve.poll()
             for r in bad:
                 serve.sent.pop(r, None)
-            plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad],
-                        sums={r: sums[r] for r in bad if r in sums}, stat=stat)
+            plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad])
             try:
                 res, stop = run_remote(name, "_fetch", plan, serve, sum(files[r][0] for r in bad)), False
             except RuntimeError as e:
@@ -852,18 +790,12 @@ def push(name, src, dst, rels, sums=None, stat=None):
                 log(f"retry failed ({e}), not retrying again")
                 res, stop = {}, True
             serve.poll()
-            bad = [r for r in bad if res.get(r) != (serve.sent.get(r) or md5_of(os.path.join(src, r)))]
+            bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
             if bad:
-                gone = bad + [r + stat[0] for r in bad] if stat else bad
-                ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(r) for r in gone), check=False)
-            for r in bad:
-                if (res.get(r) or "").startswith(SHA_BAD):
-                    log(f"failed {r}: its content is not the sha256 it was sent as (changed at the source?), not sending it again")
-                    wrong.append(r)
-            bad = [r for r in bad if r not in wrong]
+                gone = [g for r in bad for g in (r, r + ".tunnelpart")]
+                ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
             if not bad or stop:
                 break
-        bad += wrong
     finally:
         serve.close()
         lk.close()
@@ -873,17 +805,22 @@ def push(name, src, dst, rels, sums=None, stat=None):
 
 
 def pull(name, src, dst, items):
-    """src/<rel> on machine name → dst/<rel> here. items: [(rel, bytes)]. Retry files that did not arrive a few times (ROUNDS); return the ones still missing."""
-    files = {r: (int(n),) for r, n in items}
-    total = sum(v[0] for v in files.values())
+    """src/<rel> on machine name → dst/<rel> here. items: [(rel, size, mtime_ns)] as listed there (a file no longer like that
+    fails). A file here with that size and mtime is skipped; a received one gets that mtime. Retry files that did not
+    arrive a few times (ROUNDS); return the ones still missing."""
+    files = {r: (int(n), int(m)) for r, n, m in items}
     os.makedirs(dst, exist_ok=True)
     if local(name):
-        log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB from {src}")
-        return local_copy(home_path(src), dst, list(files))
+        log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB from {src}")
+        return local_copy(home_path(src), dst, files)
+    files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v)}
+    if not files:
+        return []
+    total = sum(v[0] for v in files.values())
     lk = take_lock(name)
     serve = Session(files, dst=dst)
     try:
-        url = serve.open(quick=bool(entry(name).get("quick_tunnel")))
+        url = serve.open()
         log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB from {name}:{src}")
         t0, bad = time.time(), list(files)
         for k in range(ROUNDS + 1):
@@ -892,7 +829,7 @@ def pull(name, src, dst, items):
             serve.poll()
             for r in bad:
                 serve.done.pop(r, None)
-            plan = dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR, round=k, files=[[r, files[r][0]] for r in bad])
+            plan = dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad])
             try:
                 run_remote(name, "_send", plan, serve, sum(files[r][0] for r in bad))
                 stop = False
@@ -917,6 +854,54 @@ def pull(name, src, dst, items):
     return bad
 
 
+def scan(top, rels=None):
+    """Regular files under top (symlinks to files followed, symlinked dirs not entered, .tunnelpart files left out) →
+    (kind, {rel: [size, mtime_ns]}), kind "dir", "file" (top is a file: its entry under "") or "none". rels: only these
+    under top (any not a regular file left out). Also runs on the other side (listing)."""
+    import os
+    import stat
+
+    def st(p):
+        try:
+            s = os.stat(p)
+        except OSError:
+            return None
+        return [s.st_size, s.st_mtime_ns] if stat.S_ISREG(s.st_mode) else None
+    if rels is not None:
+        got = {r: st(os.path.join(top, r)) for r in rels}
+        return "dir", {r: v for r, v in got.items() if v}
+    if os.path.isdir(top):
+        out = {}
+        for d, _, names in os.walk(top):
+            for n in names:
+                p = os.path.join(d, n)
+                v = None if n.endswith(".tunnelpart") else st(p)
+                if v:
+                    out[os.path.relpath(p, top)] = v
+        return "dir", out
+    v = st(top)
+    return ("file", {"": v}) if v else ("none", {})
+
+
+def listing(name, path, rels=None):
+    """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
+    mtime_ns)})."""
+    path = path or "."
+    if local(name):
+        kind, got = scan(home_path(path), rels)
+    else:
+        code = inspect.getsource(scan) + "import json, sys\nprint(json.dumps(scan(sys.argv[1], json.load(sys.stdin))))\n"
+        kind, got = json.loads(ssh(name, f"{pyx(entry(name))} -c {shlex.quote(code)} {rq(path)}", input=json.dumps(rels)))
+    return kind, {r: tuple(v) for r, v in got.items()}
+
+
+def check(name, here_dir, there, rels):
+    """The rels whose file at there/<rel> on machine name is missing or differs in size or mtime from here_dir/<rel>."""
+    _, mine = scan(here_dir, rels)
+    _, theirs = listing(name, there, rels)
+    return [r for r in rels if r not in mine or theirs.get(r) != tuple(mine[r])]
+
+
 # ---------------- remote side ----------------
 
 def retry(f, what):
@@ -931,54 +916,54 @@ def retry(f, what):
 
 
 def remote_fetch(plan):
-    """Download the plan's files; results.tsv gets each one's MD5. With sums {rel: sha256} the same read computes its sha256: a
-    file that does not match is not put in place (SHA_BAD instead of its MD5); one that does gets its record when the plan has
-    stat (put_record, only once the file is complete and in place)."""
+    """Download the plan's files. One already there with the same size and mtime is not read ("=" in results.tsv); any other is
+    put in place only when its size and MD5 match what the server sent (its MD5 in results.tsv)."""
     root = home_path(plan["root"])
     out = open("results.tsv", "a")
     lock = threading.Lock()
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
     drop = (os.environ.get("TUNNEL_TEST_DROP") or "").split(",") if not plan.get("round") else []
-    sums, stat = plan.get("sums") or {}, plan.get("stat")
+
+    def curl(rel, query, output=None):
+        cfg = {"url": plan["base"] + "/" + urllib.parse.quote(rel) + "?" + query, "user-agent": UA["User-Agent"]}
+        if output:
+            cfg["output"] = output
+        if plan.get("token"):
+            cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
+        cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
+        return subprocess.run(["curl", "-sSf", "--retry", "5", "--retry-all-errors", "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
+                              input=cfg, text=True, check=True, capture_output=True).stdout  # address and token stay out of the process list
 
     def one(item):
         rel, size, mtime, mode = item
         p = os.path.join(root, rel)
+        part = p + ".tunnelpart"
         if rel in drop:
             print(f"failed {rel}: test", flush=True)
             return
-        if os.path.isfile(p) and os.stat(p).st_size == size and os.stat(p).st_mtime_ns == mtime:
-            digest, sha = digests(p, rel in sums)
+        if same(p, size, mtime):
+            digest = "="
         else:
             def get():
                 os.makedirs(os.path.dirname(p), exist_ok=True)
-                cfg = {"url": plan["base"] + "/" + urllib.parse.quote(rel) + "?r=" + RUN, "user-agent": UA["User-Agent"], "output": p + ".tunnelpart"}
-                if plan.get("token"):
-                    cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
-                cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
-                subprocess.run(["curl", "-sSf", "--retry", "5", "--retry-all-errors", "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
-                               input=cfg, text=True, check=True, capture_output=True)  # address and token stay out of the process list
-                n = os.path.getsize(p + ".tunnelpart")
+                curl(rel, "r=" + RUN, part)
+                n = os.path.getsize(part)
                 if n != size:
                     raise IOError(f"received only {n} / {size} bytes")
-                digest, sha = digests(p + ".tunnelpart", rel in sums)
-                if sha is not None and sha != sums[rel]:
-                    os.unlink(p + ".tunnelpart")  # not this content: never put in place
-                    return digest, sha
-                os.chmod(p + ".tunnelpart", mode & MODE_BITS)
-                os.utime(p + ".tunnelpart", ns=(mtime, mtime))
-                settle(p + ".tunnelpart", p)
-                return digest, sha
+                return md5_of(part), curl(rel, "md5=1").strip()
             got = retry(get, rel)
             if got is None:
                 return
-            digest, sha = got
-        if sha is not None and sha != sums[rel]:
-            digest = f"{SHA_BAD} {sha}"
-        elif sha is not None and stat:
-            put_record(p, stat)
-        if rel == bad:
-            digest = "0" * 32
+            digest, sent = got
+            if rel == bad:
+                digest = "0" * 32
+            if digest != sent:
+                os.unlink(part)
+                print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
+                return
+            os.chmod(part, mode & MODE_BITS)
+            os.utime(part, ns=(mtime, mtime))
+            settle(part, p)
         with lock:
             out.write(f"{rel}\t{digest}\n")
             out.flush()
@@ -1030,15 +1015,15 @@ def remote_send(plan):
         raise IOError(err)
 
     def one(item):
-        rel, size = item
+        rel, size, mtime = item
         p = os.path.join(root, rel)
         if rel in drop:
             print(f"failed {rel}: test", flush=True)
             return
         try:
             st = os.stat(p)
-            if st.st_size != size:
-                raise IOError(f"size changed ({st.st_size}, list has {size})")
+            if (st.st_size, st.st_mtime_ns) != (size, mtime):
+                raise IOError(f"changed since it was listed (size {st.st_size}, mtime {st.st_mtime_ns}; list has {size}, {mtime})")
             h, off = hashlib.md5(), 0
             with open(p, "rb") as f:
                 while True:
@@ -1060,87 +1045,65 @@ def remote_send(plan):
     print("complete", flush=True)
 
 
-# ---------------- rsync stand-in ----------------
+# ---------------- taskq copy ----------------
 
-VALUE_OPTS = {"-e", "--rsh", "-f", "--filter", "--exclude", "--include", "--files-from", "-T", "--temp-dir",
-              "--link-dest", "--copy-dest", "--compare-dest", "--out-format", "--log-file", "-M", "--remote-option"}
-NO_TUNNEL = {"-R", "--relative", "-n", "--dry-run", "--list-only", "--files-from", "--link-dest", "--copy-dest", "--compare-dest", "-e", "--rsh"}
-
-
-def split_args(args):
-    opts, pos, i = [], [], 0
-    while i < len(args):
-        a = args[i]
-        if a.startswith("-") and pos:
-            return None
-        if a in VALUE_OPTS:
-            opts += args[i:i + 2]
-            i += 2
-            continue
-        (opts if a.startswith("-") else pos).append(a)
-        i += 1
-    return opts, pos
+def picked(rel, pats):
+    """Whether a component of rel matches one of pats (fnmatch; a pattern ending in / matches directory components only)."""
+    parts = rel.split("/")
+    return any(fnmatch.fnmatchcase(c, p.rstrip("/")) for p in pats for c in (parts[:-1] if p.endswith("/") else parts))
 
 
-def plain(args):
-    os.execvp("rsync", ["rsync"] + args)
-
-
-def wrap(args):
-    sp = split_args(args)
-    if not sp or len(sp[1]) != 2:
-        plain(args)
-    opts, (src, dst) = sp
-    flags = {o.split("=", 1)[0] for o in opts}
-    if flags & NO_TUNNEL or any(re.fullmatch(r"-[a-zA-Z]*[Rn][a-zA-Z]*", o) for o in opts):
-        plain(args)
-    M = machines()
-    me = M.whoami()
-    if me is None or not M.machine(me).get("transfer"):  # no file server on this machine: run rsync as is
-        plain(args)
-    rs, rd = (re.match(r"^([^/:]+):(.*)$", x) for x in (src, dst))
+def copy_main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog=f"{os.path.basename(sys.argv[0])} copy", usage="%(prog)s [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST",
+        description="Copy a file or a directory tree between this machine and another one through the tunnel (push or pull by "
+                    "relative path; the same machine: hard link or local copy). Exactly one of SRC and DST is <machine or ssh "
+                    "name>:<path> (relative to home there, or absolute). A directory SRC lands in DST as DST/<its name>, or "
+                    "its contents do with a trailing /; a file SRC goes into the directory DST. A file at DST with the same "
+                    "size and mtime is skipped. Exits 1 when any file is still missing or mismatched.")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be copied, copy nothing")
+    ap.add_argument("-u", "--update", action="store_true", help="also skip a file whose copy at DST is newer (mtime) than the source")
+    ap.add_argument("--exclude", action="append", default=[], metavar="PAT",
+                    help="leave out files with a path component matching PAT (fnmatch; with a trailing /, directories only)")
+    ap.add_argument("--only", action="append", default=[], metavar="PAT",
+                    help="copy only files with a path component matching PAT (matched like --exclude, which wins)")
+    ap.add_argument("src", metavar="SRC")
+    ap.add_argument("dst", metavar="DST")
+    a = ap.parse_args(argv)
+    rs, rd = (re.match(r"^([^/:]+):(.*)$", x) for x in (a.src, a.dst))
     if bool(rs) == bool(rd):
-        plain(args)
+        ap.error("exactly one of SRC and DST is <machine or ssh name>:<path>")
+    M = machines()
     host = (rs or rd).group(1)
     name = host if host in M.MACHINES else next((n for n, m in M.MACHINES.items() if m.get("ssh") in (host, host.split("@", 1)[-1])), None)
-    way = "pull" if rs else "push"
-    if name is None or local(name):
-        plain(args)
-    r = subprocess.run(["rsync"] + opts + ["-n", "--out-format=%i\t%l\t%n", src, dst], capture_output=True, text=True)
-    if r.returncode:
-        plain(args)
-    items = []
-    for ln in r.stdout.splitlines():
-        p = ln.split("\t", 2)
-        if len(p) == 3 and len(p[0]) > 1 and p[0][0] in "<>" and p[0][1] == "f":
-            items.append((p[2], int(p[1])))
-    if not items:
-        plain(args)
-    sroot = rs.group(2) if rs else src
-    if not sroot.endswith("/"):
-        plain(args)
-    dpath = (rd.group(2) if rd else dst).rstrip("/")
-    if not dpath or dpath in (".", ".."):
-        plain(args)
-    sname = f".tunnel_stage_{secrets.token_hex(6)}"
-    stage = os.path.join(os.path.dirname(dpath), sname)
-    try:
-        if way == "pull":
-            pull(name, sroot, stage, items)
-        else:
-            ssh(name, "mkdir -p " + rq(stage))
-            push(name, sroot, stage, [i[0] for i in items])
-    except Exception as e:
-        log(f"tunnel transfer failed ({e}), sending everything with rsync over ssh")
-    try:
-        rc = subprocess.run(["rsync"] + opts + [f"--link-dest=../{sname}", src, dst]).returncode
-    finally:
-        assert STAGE_RE.search(stage)
-        if way == "pull":
-            shutil.rmtree(stage, ignore_errors=True)
-        else:
-            ssh(name, "rm -rf " + rq(stage), check=False)
-    return rc
+    if name is None:
+        ap.error(f"{host} is neither a machine nor a machine's ssh name in the machine table")
+    spath, dpath = (rs.group(2) if rs else os.path.expanduser(a.src)), (rd.group(2) if rd else os.path.expanduser(a.dst))
+    kind, found = listing(name, spath) if rs else scan(spath or ".")
+    if kind == "none":
+        print(f"{ap.prog}: {a.src}: no such file or directory", file=sys.stderr)
+        return 1
+    base = os.path.basename(spath.rstrip("/"))
+    if kind == "file" or not (spath.endswith("/") or base in ("", ".", "..", "~")):
+        sroot, pre = os.path.dirname(spath.rstrip("/")) or ".", base + "/"
+    else:
+        sroot, pre = spath or ".", ""
+    src = {(pre + r).rstrip("/"): v for r, v in found.items()}
+    src = {r: v for r, v in src.items() if not picked(r, a.exclude) and (not a.only or picked(r, a.only))}
+    _, have = (scan(dpath or ".", list(src)) if rs else listing(name, dpath, list(src)))
+    todo = sorted(r for r, v in src.items() if not (tuple(have.get(r, ())) == tuple(v) or a.update and r in have and have[r][1] > v[1]))
+    gb = sum(src[r][0] for r in todo) / 1e9
+    if a.dry_run:
+        for r in todo:
+            print(r)
+        print(f"would copy {len(todo)} files ({gb:.2f} GB), skip {len(src) - len(todo)}")
+        return 0
+    bad = []
+    if todo:
+        bad = pull(name, sroot, dpath, [(r, *src[r]) for r in todo]) if rs else push(name, sroot, dpath, todo)
+    print(f"copied {len(todo) - len(bad)} files ({gb:.2f} GB), skipped {len(src) - len(todo)}, {len(bad)} missing or mismatched")
+    return 1 if bad else 0
 
 
 def main(argv):
@@ -1148,15 +1111,15 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     cmd, a = argv[0], argv[1:]
-    helps = ("-h", "--help")
-    if cmd in helps or (cmd == "rsync" and a[:1] and a[0] in helps) or (cmd in ("push", "pull") and set(a) & set(helps)):
-        print(__doc__.strip())  # --help does nothing (rsync only takes the first argument right after it; a later -h belongs to rsync)
+    if cmd == "copy":
+        try:
+            return copy_main(a)
+        except RuntimeError as e:
+            print(f"{os.path.basename(sys.argv[0])} copy: {e}", file=sys.stderr)
+            return 1
+    if cmd in ("-h", "--help") or (cmd in ("push", "pull", "check") and set(a) & {"-h", "--help"}):
+        print(__doc__.strip())
         return 0
-    if cmd == "rsync":
-        if not a:
-            print(__doc__.strip(), file=sys.stderr)
-            return 2
-        return wrap(a)
     if cmd == "_serve" and len(a) == 2:
         return serve_main(*a)
     if cmd in ("_fetch", "_send"):
@@ -1164,7 +1127,7 @@ def main(argv):
         plan = json.load(open(a[0]))
         (remote_fetch if cmd == "_fetch" else remote_send)(plan)
         return 0
-    if cmd in ("push", "pull") and len(a) == 4:
+    if cmd in ("push", "pull", "check") and len(a) == 4:
         M = machines()
         from proto import EXIT
         prog = f"{os.path.basename(sys.argv[0])} {cmd}"
@@ -1181,9 +1144,18 @@ def main(argv):
         except OSError as e:
             print(f"{prog}: cannot read list {a[3]}: {e.strerror}", file=sys.stderr)
             return 2
-        if cmd == "push":
-            return 1 if push(a[0], a[1], a[2], lines) else 0
-        return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
+        try:
+            if cmd == "push":
+                return 1 if push(a[0], a[1], a[2], lines) else 0
+            if cmd == "pull":
+                return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
+            diff = check(a[0], a[1], a[2], lines)
+        except RuntimeError as e:
+            print(f"{prog}: {e}", file=sys.stderr)
+            return 1
+        for r in diff:
+            print(r)
+        return 1 if diff else 0
     print(__doc__, file=sys.stderr)
     return 2
 
