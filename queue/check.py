@@ -359,11 +359,6 @@ def check_locks(r, M, names):
 def check_project(r):
     M = cfg.mtab()
     g = "project"
-    left = os.path.join(cfg.config_dir(), "policy.py")
-    if os.path.isfile(left):
-        r.bad(g, f"{left} is no longer read: settings go in .taskq.toml (taskq machines fields PROJECT_FIELDS), ready and Slurm QOS "
-                 f"in machines.py (ready, each jobs kind's qos), PLACE and labels in the experiment table (step place, label, quiet), "
-                 f"PAUSE and HOLD are switches (taskq pause, taskq hold); move what it holds there and delete it")
     try:
         conf = cfg.project_conf()
     except Exception as e:  # noqa: BLE001

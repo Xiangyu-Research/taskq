@@ -5,7 +5,7 @@ description: Check a taskq project across the hub and every executor, and handle
 
 # Check a taskq project and handle alerts
 
-Goal: answer "how is it going, does anything need me, when will it finish" within minutes, and when something is wrong, separate false alarms from real faults and fix real ones so work resumes by itself. The check itself is read only; only the handling section changes anything. Alerts come from the hub's scheduling passes, which `taskq hub run` starts every few minutes and when a command or a hub job wakes it. The core's `queue/README.md` has the full "Where to look when something is wrong" table.
+Goal: answer "how is it going, does anything need me, when will it finish" within minutes, and when something is wrong, separate false alarms from real faults and fix real ones so work resumes by itself. The check itself is read only; only the handling section changes anything. Alerts come from the hub's scheduling passes, which `taskq hub run` starts every few minutes and when a command or a hub job wakes it.
 
 ## Project notes
 
@@ -16,12 +16,16 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 1. In the project repo: `git pull --rebase --autostash`, then `git log --oneline -15` to see what other sessions just changed (another session may already be on a fault).
 2. Everything at once: `taskq plan`. It uses the same checks as a real pass, prints each problem (`[level/kind] id + text`) and what a pass would do now, pushes nothing and changes no file.
 3. Details, only as needed:
-   - All tasks with state, machine, progress and expected finish: `taskq status --all`. The hub queue: `taskq status`.
-   - One executor's queue, disk, bundle and jobs: `taskq site status <machine>`; a resident executor's workers: `taskq jobs <machine>`; the hub's transfers, fetches, archives and env builds: `taskq jobs`. Use a name from `taskq machines names` or the label shown in event text.
-   - What the scheduler did recently: `taskq events --since <time>`, filtered with `--source relay|feed|advance|health|notify|note`.
-   - Problems and how long they have lasted: `taskq problems --all` (`--json` for every field), `taskq events --source health --since 1d`. Problems with the same cause (such as one disk short for many tasks) are one line in the push and one item in `taskq status`, "+N more with the same cause"; `taskq problems --json` gives each one's `cause` and `members`.
-   - One task: `taskq show <key>` first (state, claim, marks, failures and retry times, why the last pass sent it nowhere, switches, intents, events, the end of the last failed run's log, a suggested next command), then `taskq show <key> --spec` (spec, failure and skip records), `taskq show <key> --log` (each training part, events, its hub jobs), `taskq progress --key <key>` as needed.
+   - All tasks with state, machine, progress and expected finish: `taskq status --all`. The hub queue: `taskq status`. What a state word means: `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`), which `taskq status`, `taskq status --all --json` (`word`, `where`) and each pass's progress snapshot all use.
+   - One executor's queue, disk, bundle and jobs: `taskq site status <machine>`; a resident executor's workers: `taskq jobs <machine>`; its envs: `taskq site env <machine> -n`; the hub's transfers, fetches, archives and env builds: `taskq jobs` (`--all`: every job kept), one job's output: `taskq jobs log <id> [<machine>]`. Use a name from `taskq machines names` or the label shown in event text. What relay last read on an executor is its `site` row in the hub database.
+   - What the scheduler did recently: `taskq events --since <time>` (without `--since`, `-n` or `--key`: the last `EVENTS_BACK`; `-f` follows it), filtered with `--source relay|feed|advance|health|notify|note`, `--key`, `--site`.
+   - Problems and how long they have lasted: `taskq problems --all` (also info problems, ones not yet due for a push and every notice, including those waiting for `--at`; `--json` for every field), `taskq events --source health --since 1d`. Problems with the same cause (such as one disk short for many tasks) are one line in the push and one item in `taskq status`, "+N more with the same cause"; `taskq problems --json` gives each one's `cause` and `members`.
+   - One task: `taskq show <key>` first (state, claim, marks, failures and retry times, why the last pass sent it nowhere, switches, intents, events, the end of the last failed run's log, a suggested next command), then `taskq show <key> --spec` (spec, failure and skip records), `taskq show <key> --log` (each training part, events, its hub jobs), `taskq progress --key <key>` as needed. Each real pass stores why it sent a task nowhere in the hub database's meta `placement`.
    - Switches in force (queue off, drained workers or machines, pauses, with reason and end time): `taskq switches`; who changed them: `taskq events --source switch`.
+   - The hub loop: `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, when the next periodic pass starts, failures; `last_pass`; `timers`).
+   - Agents: `taskq site agent status` (when each last called the hub); the agent's own log is `~/.local/state/taskq/agent-<machine>.log` on that machine, and its clock's commands (`@reboot` included) log to `agent-<machine>.clock.log` next to it.
+   - Logs on an executor (under its root): the worker's own (worker, GPU pad, Slurm job output) in `data/logs/workers/` (`taskq jobs log <id> <machine>` for a resident worker); training output in the part log `data/logs/tasks/<key>__<job>_part<part>.log` (the fetch brings it to the same place in the store). GPU usage records are in each machine's state dir (its root's `state/` when it has one).
+   - Whether config is right: `taskq check` (`--quick` does not contact the store).
 
 ## When something is wrong
 

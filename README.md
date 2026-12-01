@@ -5,13 +5,9 @@ joined through a machine table that claim tasks from the queue, train, and relea
 sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed, and executor
 disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
 
-On the hub, `taskq hub run` runs a scheduling pass every `PASS_EVERY` and when woken: check every machine, push problems, queue
-downstream steps, send tasks to executors, top up workers, and fetch results. A command that changes the queue wakes it, as does a
-hub job (a transfer, a fetch) ending; everything else (a task ending on an executor, a retry wait or a switch ending) is found by
-the next pass. One pass runs at a time; a slow pass is reported and one that hangs is
-killed, a broken config or a crashing pass is pushed, and with `TASKQ_HEARTBEAT` set on the hub it fetches that URL while its passes
-succeed, so an outside service notices when they stop. How the hub loop works and its timings are in [`queue/README.md`](queue/README.md)
-("The hub loop", "Timings"). The scheduler knows no specific model or training code: how a kind of task runs,
+On the hub, `taskq hub run` runs a scheduling pass every `PASS_EVERY` and whenever a command that changes the queue or a hub job
+wakes it: check every machine, push problems, queue downstream steps, send tasks to executors, top up workers, and fetch results
+([`queue/README.md`](queue/README.md) "The hub loop", "Timings"). The scheduler knows no specific model or training code: how a kind of task runs,
 which env and data it needs, and how it counts as done all live in the project's recipes (plugins) and experiment table; how many
 tasks share a GPU and when to yield memory follows live state (GPU utilisation, memory, failure records).
 
@@ -55,10 +51,7 @@ advance = false
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
 `.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
-(the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo. On another machine
-on the hub's host, the commands that run on the hub run in its container (queue/README.md "Commands on the hub"). Read-only commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) and `taskq plan` never migrate
-the hub database: when it is older than the code running them (a checkout ahead of the installed taskq), they read a migrated private
-copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass of the installed code.
+(the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo.
 
 | file | what it holds |
 |---|---|
@@ -73,7 +66,8 @@ copy (`TASKQ_DRY`, `db.dry_path`) and leave the database to the next real pass o
 ## Commands
 
 `taskq --help` lists everything; `taskq <command> --help` (or `taskq help <command>`) shows one command.
-Read-only commands only read; commands that change the queue run on the hub. Commands with `--json` print one JSON line (fields in `queue/proto.py`).
+Commands that read or change the hub queue run on the hub; on another machine on its host they run in its container, and read-only
+ones never migrate the hub database (queue/README.md "Commands on the hub"). Commands with `--json` print one JSON line (fields in `queue/proto.py`).
 
 <!-- commands -->
 
@@ -213,20 +207,19 @@ job `ssh` starts a local sshd (key made on the fly) and runs `test_real_ssh.py` 
 GitHub settings (a branch rule requiring the `test` check): then a change goes to a branch first, and reaches `main` (goes live) only
 once CI has passed on it.
 
-Which tests to run after changing which file (run the full suite once at the end of a change; shared files such as `queue/proto.py`
-and `bin/taskq` mean the full suite):
+Which tests to run after changing which file: always the file's own test, `test_<its name>.py` or `.sh` (`taskq self test <name>`
+finds it), plus those in the table (run the full suite once at the end of a change; shared files such as `queue/proto.py` and
+`bin/taskq` mean the full suite):
 
 <!-- tests -->
 | changed | run |
 |---|---|
 | `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py` |
 | `monitor/show.py` | `test_show.py`, `test_relay_store.py`, `test_ws.py` |
-| `queue/run_tests.py` | `test_run_tests.py` |
 | `README.md`, `queue/README.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
 | `queue/proto.py` | `test_protocol.py`, `test_core_clean.py`, then the full suite |
 | any core file (no specific project, machine or path) | `test_core_clean.py` |
 | `queue/cfg.py`, `queue/project.py`, `sites/mtab.py` | `test_cfg.py`, `test_common.py` |
-| `queue/common.py` | `test_common.py` |
 | `queue/jobs.py` | `test_jobs.py`, `test_adapters.py`, `test_executors.py` |
 | `queue/check.py` | `test_check.py`, `test_example.py` |
 | `example/` | `test_example.py` |
@@ -237,37 +230,27 @@ and `bin/taskq` mean the full suite):
 | `queue/spec.py`, `queue/recipes.py` | `test_spec.py` |
 | `queue/experiments.py` | `test_experiments_cli.py`, `test_example.py` |
 | `queue/flow/` | `test_flow_compile.py`, `test_advance.py` |
-| `queue/advance.py` | `test_advance.py` |
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
-| `queue/feed.py` | `test_feed.py` |
 | `queue/refill.py` | `test_refill.py`, `test_relay.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py` | `test_relay_store.py`, `test_relay.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
-| `sites/names.py` | `test_names.py` |
 | `queue/ws_merge.py` | `test_ws_merge.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py` |
-| `queue/archive_task.sh` | `test_archive_task.sh` |
 | `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py` |
-| `queue/cli_json.py` | `test_cli_json.py` |
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
-| `sites/slurm_eta.py` | `test_slurm_eta.py` |
 | `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh`, `queue/worker.sbatch`, `queue/cpu_worker.sbatch` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain) |
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
-| `sites/envlock.py` | `test_envlock.py` |
-| `sync/tunnel.py` | `test_tunnel.py` |
 | `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py` |
 | `monitor/health.py`, `monitor/notice.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
-| `monitor/overview.py` | `test_overview.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
 | `monitor/hubapi.py` | `test_hubapi.py`, `test_web.py` |
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py` |
-| `monitor/gpu_log.sh` | `test_gpu_log.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
 | commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts) |
@@ -290,13 +273,18 @@ The fixed test config [`queue/testdata/`](queue/testdata/) shows every field in 
 
 - One version only: pushing to `main` is going live; `taskq hub run` sees the new commit within `GIT_EVERY` and runs `taskq self update`,
   executor bundles are rebuilt and pushed by the next pass, and running workers switch bundles when they go idle.
-- On-disk names, time constants, task states, exit codes, field tables, alert formats and `TASKQ_*` env vars are defined only in
-  `queue/proto.py`; when a format changes, `proto.FORMAT` goes up and the rewrite of old state goes into `taskq self migrate` as that
-  version's step, run once in one cutover (see [`queue/README.md`](queue/README.md)'s "Format cutovers").
-- Commands with `--json` print one JSON line with a `version`; fields are add-only. Commands the hub reads back over ssh
-  (`taskq status --json`, `taskq spec collect --json`) put that line behind `@@JSON `.
-- Changes that go live without a cutover do not change the arguments and exit codes of `taskq worker next/beat/release` (running workers
-  and queued Slurm jobs use them).
+- On-disk names, time constants, task states, exit codes, field tables, alert formats and `TASKQ_*` env vars (`proto.ENV`) are defined
+  only in `queue/proto.py`; the rest of the core writes no such literals (`queue/test_protocol.py` checks).
+- When a format changes (on-disk layout, queue, marker files, JSON fields, bundles), `proto.FORMAT` goes up and the rewrite of old state
+  goes into `taskq self migrate` as that version's step, run once in one cutover (see [`queue/README.md`](queue/README.md)'s "Format
+  cutovers"); code keeps no branch reading the old format.
+- Commands with `--json` print one JSON line with a `version`, its fields in `proto.py`; fields are add-only. Commands the hub reads back
+  over ssh (`taskq status --json`, `taskq spec collect --json`) put that line behind `@@JSON `, and the hub reads only that line.
+- `taskq worker`, `taskq spec` and `taskq internal` are for workers, programs on executors and the scheduler itself. Changes that go live
+  without a cutover do not change the arguments and exit codes of `taskq worker next/beat/release` (running workers and queued Slurm
+  jobs use them), the versioned `status --json` and `spec collect --json`, or the launcher path inside a bundle (queued Slurm jobs find
+  it at the same path under `code/current` when they start).
+- Half-written files end in `.tmp` and are renamed when done.
 
 Exit codes (`proto.EXIT`):
 

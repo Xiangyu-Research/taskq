@@ -1,6 +1,6 @@
 # How taskq works
 
-The overview, install, command table, tests and exit codes are in [`../README.md`](../README.md). This file covers config fields, how
+The overview, install, command table, tests, conventions and exit codes are in [`../README.md`](../README.md). This file covers config fields, how
 each part runs, where files live, and how to add things.
 
 ## Structure
@@ -47,8 +47,7 @@ each part runs, where files live, and how to add things.
 Config lives in three places: the project file `.taskq.toml` (settings), the machine table `machines.py` in the config dir, and
 the experiment tables (each step's executors and wording). Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
-RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors; a leftover `policy.py` in the config dir is reported
-with where each of its parts now goes).
+RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
 
 ### Machine table
 
@@ -153,23 +152,10 @@ percentage, and from the points each pass sees (kept under the data dir in `logs
 finish time, in `taskq status --all` and `taskq progress`, carried to the hub like training progress. A task with its own reader
 ignores the file.
 
-## Where to look when something is wrong
+## Problems
 
-| want to know | look at |
-|---|---|
-| what is wrong now | `taskq problems` (the "Needs you" list of `taskq status`, each item with its id, then due notices; `--all` also lists info problems, ones not yet due for a push and every notice, including those waiting for `--at`) |
-| what happened | `taskq events` (the last `EVENTS_BACK` unless `--since`, `-n` or `--key`; `--key`, `--site` with a machine name or label, `--source`, `-f`; relay lines carry their machine in `site`); `taskq events -f` follows it as it grows; each machine's @reboot output `on_boot.log` (in `logs/`) and GPU usage records are in its own state dir: its root's `state/` when it has one) |
-| a machine or worker gets nothing, the queue is off | `taskq switches` (drains, pauses, holds, queue off, with reason and end), `taskq events --source switch` |
-| one task | `taskq show <key>` (everything on one page: state, claim, marks, failures and retry times, why the last pass sent it nowhere — each real pass stores the assignment's reasons in the hub database's meta `placement` — switches, intents, recent events, the end of the last failed run's log, a suggested next command), `taskq show <key> --spec` (spec, state, failure and skip records), `taskq show <key> --log` (each part, events, its hub jobs), `taskq progress --key <key>` (each change of hub queue state, progress, machine or word) |
-| what a state word means | `queue/taskstate.py` holds the one rule (words in `proto.TASK_WORDS`): `taskq status`, `taskq status --all --json` (`word`, `where`) and the progress snapshot of each pass all use it |
-| what a pass would do now | `taskq plan` (read-only: the problems, downstream steps and sending of one pass) |
-| what the hub loop is doing | `taskq hub run --check`; `<state>/hub-run.json` (`loop`: idle or in a pass, the reasons waiting, when the next periodic pass starts, failures; `last_pass`; `timers`); `taskq events --source health` (what passes pushed and revived, the daily upkeep) |
-| a machine's agent | `taskq site agent status` (when each agent last called the hub); on that machine `~/.local/state/taskq/agent-<machine>.log` |
-| the hub's transfers, fetches, archives, env builds | `taskq jobs` (running, failed and lost ones, and those ended in the last hour; `--all`: every job kept), `taskq jobs log <id>` (its output) |
-| one executor | `taskq site status <machine>` (name or label; `bundle`, `resend` and `env` too, `site setup` takes the name only; its queue, in the format of `taskq status --queue`, disk, code and jobs), `taskq jobs <machine>` (a resident executor's workers), `taskq site env <machine> -n` (envs); what relay last read there is a `site` row in the hub database |
-| the worker itself | `data/logs/workers/` under the executor root (worker, GPU pad, Slurm job output); `taskq jobs log <id> <machine>` for a resident worker |
-| training output | part log `data/logs/tasks/<key>__<job>_part<part>.log` (on the executor; the fetch brings it to the same place in the store) |
-| whether config is right | `taskq check` (`--quick` does not contact the store) |
+Which command or file answers what (what is wrong now, what happened, one task, one executor, the hub loop, agents, logs) is in the
+taskq-check skill ([`../skills/taskq-check/SKILL.md`](../skills/taskq-check/SKILL.md)).
 
 Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each problem is kept and listed on its own and disappears on its
 own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
@@ -513,7 +499,7 @@ is classed `oom`: a data loader killed for memory often leaves training waiting 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `feed.py`.
 
-#### Bundle gate
+#### Check on add
 
 `taskq add` on the hub already refuses a spec that could only fail on an executor (`check.preflight`): a `{name}` left unfilled in
 `cmd` or `inputs_cmd` (`{data}` and `{repo}` are filled there), or a repo file named there that the bundle built from `origin/main`
@@ -624,17 +610,17 @@ is stopped and replaced.
 
 Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
 polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
-(`xssh <machine> <command>`, `rsync -e xssh <machine>:<path>`; `--machine <machine>` and plain ssh names work too; `taskq check`
+(`xssh <machine> <command>`; `--machine <machine>` and plain ssh names work too; `taskq check`
 reports a machine name that is also another machine's ssh name). For a machine with `agent=True` in the machine table it goes to
 that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh at the machine's `ssh`.
 Only the store can use agents (they call its file service); elsewhere xssh goes to the machine's `ssh`, and to a machine without
 ssh exits 255.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
-first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs (so
-`rsync -e xssh` works), and reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops
-the command. An agent not seen for `AGENT_STALE` is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and
-`-O check` answers for an ssh master the same way.
+first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs, and
+reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops the command. An agent not
+seen for `AGENT_STALE` is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and `-O check` answers for an
+ssh master the same way.
 The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
 has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_master`: opening another could fail its sign-in).
 
@@ -681,14 +667,17 @@ docker container on a machine's host (the hub's `container` in the machine table
 `taskq` on that host runs such a command in the container instead, as typed: `docker exec -i [-t] -e TASKQ_BY=<user>@<host>
 <container> taskq --project <the hub's repo> <command> <arguments>` (`proto.HUB_EXEC`), so stdin, the output and the exit code
 are the command's own and Ctrl-C stops it. Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
-executor's own queue), outside a project, or for `--help`, which runs here.
+executor's own queue), outside a project, or for `--help`, which runs here. A core checkout run by its path (not the installed
+taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.
 
 The command runs in the hub's clone of origin/main, not in the checkout it was typed in. A command that changes something (one
 `HUB_COMMANDS` calls `change`, or a read one with an option that changes, `HUB_RAISES`) typed in a git checkout is refused unless
 the checkout's HEAD is on origin/main (`push it first`); otherwise it carries the checkout's origin and commit (`TASKQ_AT`), and
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
 step now (wake kind `git`) and waits for it, at most `GIT_WAIT`. A checkout of another repo than the one the hub runs is
-refused. Read commands run at once (`TASKQ_DRY`). Changes not committed in the config dir or the experiment table are not
+refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
+never migrate the hub database: when it is older than the code running them, they read a migrated private copy (`TASKQ_DRY`,
+`db.dry_path`) and leave the database to the next real pass. Changes not committed in the config dir or the experiment table are not
 used. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
 
 #### The web console
@@ -715,13 +704,13 @@ its own:
   when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of every task to filter and sort, and one
   page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
-- **Text** (`monitor/views.py`): what `taskq status` (with `--all`, `<machine>` or `<words>`) and `taskq problems` print, drawn
+- **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
   from the documents alone, so the console and the commands show the same.
 
 Who gets in:
 
 - Only requests that come from a front proxy that signs people in and carry the signed-in person in `Remote-User`; everything
-  else under `/ui/` gets 404, so neither the temporary tunnel addresses nor the listen address have a console. The proxy must
+  else under `/ui/` gets 404, so the listen address has no console. The proxy must
   route every path under `/ui` through its sign-in and set `Remote-User` itself (overwriting one the caller sent). Transfers and
   agents are untouched: they never use `/ui/` and need no sign-in.
 - Turn it on: set the hub's `ui_proxy` to the proxy's IP address or addresses, as the file service sees them (the hub must be
@@ -833,20 +822,6 @@ Core source:
 | `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
 | `sync/` | tunnel transfer |
 | `monitor/` | `taskq hub run` and its loop, the scheduling pass, pushes, GPU usage records, state summaries |
-
-## Command line and conventions
-
-- The protocol lives only in `queue/proto.py`: on-disk names, time constants, task states, exit codes (table in [`../README.md`](../README.md)'s
-  "Conventions"), field tables, alert formats, `TASKQ_*` env vars (`proto.ENV`). The rest of the core writes no such literals
-  (`queue/test_protocol.py` checks).
-- When a format changes (on-disk layout, queue, marker files, JSON fields, bundles), bump `proto.FORMAT` and put the rewrite of old state
-  into `taskq self migrate` as that version's step; it runs once in the cutover. Code keeps no branch reading the old format.
-- `--json` prints one JSON line, field tables in `proto.py`, with a `version`; frozen commands read back over ssh (`taskq status --json`,
-  `taskq spec collect --json`) put that line behind `@@JSON `, and the hub reads only that line.
-- `taskq worker`, `taskq spec` and `taskq internal` are for workers, programs on executors and the scheduler itself. Changes that go live
-  without a cutover do not change `worker next/beat/release` arguments and exit codes, the versioned `status --json` and `spec collect --json`
-  (fields add-only), or the launcher path inside a bundle (queued Slurm jobs find it at the same path under `code/current` when they start).
-- Half-written files end in `.tmp` and are renamed when done.
 
 ## Adding things
 
