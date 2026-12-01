@@ -55,7 +55,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 15  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (gone in 13); 6: actions (POST) for devices (gone in 10); 7: slow answers are 503, which Cloudflare passes on (it replaces 502 and 504); 8: runs for signed-in devices (gone in 13); 9: a document slow to make is answered with the one kept from before, with its Age; 10: no actions, hub API 2; 11: hub API 3; 12: taskq jobs, pueue commands gone, hub API 3; 13: no devices or runs, people read only, hub API 4; 14: agents' info.json keeps the last few processes that called (two agents taking turns), hub API 4; 15: a session's file with ?md5 answers the MD5 of the bytes last sent of it in full (the receiver checks before it renames), hub API 4
+SERVER_VERSION = 15  # raise it whenever what the server answers changes; 15: hub API 4
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console

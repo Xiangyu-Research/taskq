@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Resident agent: runs on every machine the hub drives (the hub's own machine too) and only connects out, to the hub's file
-server (sync/tunnel.py) over HTTPS. It long-polls the hub's mailbox for commands, runs each in bash like an ssh login would,
-streams stdin in and stdout / stderr back, and reports the exit code. The hub side (mailbox, server routes, the ssh stand-in
-xssh) is sync/agent_box.py; the protocol is in the README ("Agents").
+"""Resident agent: runs on every machine the hub drives and only connects out, to the hub's file server (sync/tunnel.py) over
+HTTPS. It long-polls the hub's mailbox for commands, runs each in bash like an ssh login would, streams stdin in and stdout /
+stderr back, and reports the exit code. The hub side (mailbox, server routes, the ssh stand-in xssh) is sync/agent_box.py; the
+protocol is in the README ("Agents").
 
     agent.py ensure <machine>        start the agent in the background unless one already runs (cron, every minute)
     agent.py run <machine>           the agent itself (foreground; holds the lock)
