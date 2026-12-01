@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
+import common as C  # noqa: E402
 import mtab as M  # noqa: E402
 
 METHOD = 2  # raise by one whenever the simulation rules change
@@ -59,21 +60,12 @@ def load_json(d, name, default):
 
 
 def save_json(d, name, obj):
-    tmp = os.path.join(d, F[name] + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, os.path.join(d, F[name]))
+    C.write_json(os.path.join(d, F[name]), obj, indent=None)
 
 
 def reachable(name):
     import relay_remote as RR
     return not RR.unreachable(name)
-
-
-def rsh(name, cmd):
-    import relay_remote as RR
-    rc, out, err = RR.rsh(name, cmd, timeout=FETCH_TIMEOUT)
-    return rc, out, err
 
 
 def site_users(sites):
@@ -82,7 +74,7 @@ def site_users(sites):
     cache = load_json(d, "users", {})
     for name in sites:
         if name not in cache and reachable(name):
-            rc, out, _ = rsh(name, "echo $USER")
+            rc, out, _ = C.run_on(name, "echo $USER", FETCH_TIMEOUT)
             if rc == 0 and out.strip():
                 cache[name] = out.strip().splitlines()[-1]
     save_json(d, "users", cache)
@@ -99,7 +91,7 @@ def fetch_cmd(partition):
 
 
 def fetch(name, partition):
-    rc, out, err = rsh(name, fetch_cmd(partition))
+    rc, out, err = C.run_on(name, fetch_cmd(partition), FETCH_TIMEOUT)
     if rc != 0 or "@@CONF" not in out:
         sys.exit(f"taskq site eta: reading {partition} through {name} failed: {(err or out).strip()[-500:]}")
     return out

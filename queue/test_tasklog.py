@@ -84,8 +84,9 @@ ok("only this task's parts (8, by start time)", [a["job"] for a in A] ==
    ["1001", "1002", "site-res-gpu1-202611030900", "1004", "1005", "1006", "1007", "1008"], [a["job"] for a in A])
 st = {a["job"]: a["state"] for a in A}
 ok("states", st == {"1001": "stalled", "1002": "ended", "site-res-gpu1-202611030900": "not_done", "1004": "not_started", "1005": "done",
-                    "1006": "running", "1007": "gpu_busy", "1008": "unreadable"}, st)
+                    "1006": "running", "1007": "ended", "1008": "unreadable"}, st)
 ok("every state has a description", all(a["state"] in proto.TASKLOG_STATES for a in A))
+ok("a GPU-busy line from an older run_task.sh is an ordinary line: its time is the last, no end", (A[6]["end"], A[6]["last"]) == (None, "2026-11-05 11:30:00"), A[6])
 a = A[2]
 ok("job name without part number, part, host, env, code, start", (a["job"], a["part"], a["host"], a["env"], a["code"], a["start"]) ==
    ("site-res-gpu1-202611030900", 2, "node1", "base", "abc1234", "2026-11-03 09:00:00"), a)

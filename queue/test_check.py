@@ -8,7 +8,6 @@ site_ops probe).
 import copy
 import os
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,7 +21,7 @@ ok = fixture.ok
 
 
 def run(*a, env=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "check.py"), *a], capture_output=True, text=True, env={**os.environ, **(env or {})})
+    r = fixture.run(os.path.join(HERE, "check.py"), *a, env={**os.environ, **(env or {})})
     return r.returncode, r.stdout, r.stderr
 
 

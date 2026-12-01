@@ -46,7 +46,7 @@ FAKE = os.path.join(T, "fake_ssh")
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
-os.environ.update(RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
+os.environ.update(TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
                   TUNNEL_POLL="0.1", TUNNEL_LOCK=os.path.join(T, "lock"),
                   TASKQ_LAST=os.path.join(T, "last"),
                   PATH=BIN + ":" + os.environ["PATH"])
@@ -1747,15 +1747,13 @@ def test_err_tail():
 # ---------------- 4. single site_ops operations ----------------
 def run_op(what, R, data, wait=True):
     """Run one site_ops.py operation locally (root R) → (exit code, result, stderr); wait=False → the process."""
-    argv = [sys.executable, os.path.join(HERE, "site_ops.py"), what]
-    env = dict(os.environ, TASKQ_ROOT=R)
-    if not wait:
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p.stdin.write(json.dumps(data))
-        p.stdin.close()
-        return p
-    r = subprocess.run(argv, input=json.dumps(data), capture_output=True, text=True, env=env)
-    return r.returncode, S.json_in(r.stdout), r.stderr
+    if wait:
+        return fixture.site_op(what, R, data)
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, "site_ops.py"), what], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=dict(os.environ, TASKQ_ROOT=R))
+    p.stdin.write(json.dumps(data))
+    p.stdin.close()
+    return p
 
 
 def blocked_on_lock(pid):
@@ -1773,7 +1771,7 @@ def test_place_lock():
     x = os.stat(os.path.join(R, "data", "prepared/D1/a.dat"))
     lk = open(os.path.join(R, proto.ROOT["data_lock"]), "w")
     fcntl.flock(lk, fcntl.LOCK_EX)
-    p = run_op("place", R, dict(texts={"prepared/D1/a.json": "e30="}, files=[["prepared/D1/a.dat", x.st_size, x.st_mtime_ns], ["prepared/D1/b.dat", 1, 1]]), wait=False)
+    p = run_op("place", R, dict(texts={"prepared/D1/a.json": "e30=", "prepared/D2/note.txt": "aGk="}, files=[["prepared/D1/a.dat", x.st_size, x.st_mtime_ns], ["prepared/D1/b.dat", 1, 1]]), wait=False)
     t0 = time.time()
     while p.poll() is None and time.time() - t0 < 30 and not blocked_on_lock(p.pid):
         time.sleep(0.05)
@@ -1783,8 +1781,9 @@ def test_place_lock():
     out = S.json_in(p.stdout.read())
     p.wait(timeout=30)
     assert waited and p.returncode == 0 and out == dict(missing=["prepared/D1/b.dat"]), (waited, p.returncode, out)
-    assert open(os.path.join(R, "data", "prepared/D1/a.json")).read() == "{}"
-    ok("place: waits for the data lock while another holds it, then writes the texts and reports the files not there")
+    assert open(os.path.join(R, "data", "prepared/D1/a.json")).read() == "{}" and open(os.path.join(R, "data", "prepared/D2/note.txt")).read() == "hi"
+    assert not [f for dp, _, fs in os.walk(os.path.join(R, "data")) for f in fs if f.endswith(".tmp")]
+    ok("place: waits for the data lock while another holds it, then writes the texts (no temp file left) and reports the files not there")
 
 
 def test_export_plugin_error():
@@ -1980,14 +1979,14 @@ def test_deploy_safety():
     r = fixture.tmpdir(dir=T, prefix="ds_")
     with mpatch(NAME, root=r):
         relay.deploy(NAME, "good", src)
-        os.environ["RELAY_SSH"] = cut
+        os.environ["TASKQ_SSH"] = cut
         try:
             relay.deploy(NAME, "half", src)
             raise AssertionError("a partial transfer should fail")
         except RuntimeError:
             pass
         finally:
-            os.environ["RELAY_SSH"] = FAKE
+            os.environ["TASKQ_SSH"] = FAKE
         assert os.readlink(os.path.join(r, "code", "current")) == "good" and not os.path.exists(os.path.join(r, "code", "half")), \
             os.listdir(os.path.join(r, "code"))
         ok("push bundle: partial transfer → fail, install nothing, leave current alone")

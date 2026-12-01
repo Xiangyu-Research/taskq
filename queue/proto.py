@@ -142,7 +142,7 @@ def task_log(key, job, part=1, kind="part"):
 
 
 # ---------------- JSON read back over ssh ----------------
-JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / json_in)
+JSON_MARK = "@@JSON "  # only the line starting with it is read (spec.json_out / common.json_in)
 
 # ---------------- time (seconds) ----------------
 STALE_BEAT = 20 * 60   # a claim whose heartbeat has not been renewed for this long is stale
@@ -549,6 +549,7 @@ ENV = dict(
     TASKQ_AGENT_CODE=("test", "the agent.py the hub serves instead of sync/agent.py (tests only)"),
     TASKQ_AGENT_URL=("test", "the hub address taskq site agent install gives the agent instead of the store's transfer (tests only)"),
     TASKQ_REAL_SSH=("test", "the ssh xssh runs for machines without an agent (default ssh; tests point it at a fake)"),
+    TASKQ_SSH=("test", "replaces xssh as the ssh command for machines without an agent (common.ssh_argv; tests point it at a fake ssh)"),
     TASKQ_DATA=("run", "this process's data dir (run_task.sh, worker_start.sh set it from cfg.data_dir for the task's command); when unset cfg.data_dir derives it from TASKQ_ROOT or the store's data"),
     TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, Slurm job submission, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
@@ -711,15 +712,12 @@ LOG_ENDED_FMT = "command ended (exit %s), %s"  # command, exit code, rest
 LOG_ENDED_RE = r"command ended \(exit (-?\d+)\), (.*)"
 LOG_NOT_STARTED_FMT = "not started: %s"
 LOG_NOT_STARTED_RE = r"not started: (.*)"
-LOG_GPU_BUSY_FMT = "GPU %s busy%s, not running"
-LOG_GPU_BUSY_RE = r"GPU \S+ busy.*not running"
 LOG_UNREADABLE = "disk unreadable"           # prefix of the ENDED rest when the data dir cannot be read
 # full part-log line regexes: each writer format above plus the timestamp run_task.sh puts in front; readers use these
 LOG_TS = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
 LOG_LINE_TS = r"^" + LOG_TS + r"(?:\.\d+)?:? ?(.*)$"
 LOG_ENDED = r"^" + LOG_TS + r" " + LOG_ENDED_RE + r"$"
 LOG_NOT_STARTED = r"^" + LOG_TS + r" " + LOG_NOT_STARTED_RE + r"$"
-LOG_GPU_BUSY = r"^" + LOG_TS + r" " + LOG_GPU_BUSY_RE + r"$"
 LOG_STALLED = r"^" + STALL_LINE + r" " + LOG_TS + r":? ?(.*)$"
 TASKLOG_TOP = ("version", "key", "data", "attempts", "events", "jobs")
 TASKLOG_ATTEMPT = ("file", "path", "job", "machine", "host", "part", "env", "code", "start", "end", "last", "state", "exit", "note")
@@ -730,7 +728,6 @@ TASKLOG_STATES = dict(
     failed="command failed (exit is the exit code)",
     unreadable="disk unreadable, cannot tell whether training finished",
     not_started="did not start (note is the reason)",
-    gpu_busy="GPU was busy, gave up waiting",
     stalled="stopped by the worker as stalled",
     running="log updated within FRESH_LOG, still running",
     ended="no end record (stopped, released or the job ended)",

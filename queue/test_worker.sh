@@ -21,7 +21,7 @@ t/b alt
 t/c base
 t/d base
 EOF
-FAKE_SECS=3 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 sh -c "exec bash \"$HERE/worker_start.sh\"" > "$T/w1.out" 2>&1
+FAKE_SECS=1.5 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 sh -c "exec bash \"$HERE/worker_start.sh\"" > "$T/w1.out" 2>&1
 check "Slurm job: all four finish" '[[ $(grep -c ^end $T/train.log) == 4 ]]'
 check "Slurm job: the first two start together while the GPU is not busy" '[[ $(head -2 $T/train.log | grep -c ^start) == 2 ]]'
 check "env per task: alt uses its venv, base uses base0 (not alt)" \
@@ -46,7 +46,7 @@ fi
 if want 1c; then
 reset
 : > "$TASKQ_DIR/tasks.jsonl"
-SLURM_JOB_ID=900103 TASKQ_IDLE_MAX=8 timeout 60 bash "$HERE/worker_start.sh" > "$T/w1c.out" 2>&1 &
+SLURM_JOB_ID=900103 TASKQ_IDLE_MAX=5 timeout 60 bash "$HERE/worker_start.sh" > "$T/w1c.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "no claimable tasks; waiting, checking every" $T/w1c.out'
 sleep 1

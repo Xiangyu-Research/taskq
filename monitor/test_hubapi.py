@@ -6,8 +6,6 @@
      object and exit 2 / 4.
     python3 monitor/test_hubapi.py
 """
-import contextlib
-import io
 import json
 import os
 import sys
@@ -48,12 +46,7 @@ def train(epochs, total=1000, last=NOW, per_10=600):
 
 
 def hub(*a):
-    raw, err = io.BytesIO(), io.StringIO()
-    out = io.TextIOWrapper(raw, encoding="ascii", errors="strict")  # the document goes out as UTF-8 whatever the locale
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = HA.main(list(a))
-    out.flush()
-    return rc, raw.getvalue().decode(), err.getvalue()
+    return fixture.capture(HA.main, list(a), encoding="ascii")  # the document goes out as UTF-8 whatever the locale
 
 
 # ---- 1 ----

@@ -4,7 +4,6 @@ store or the executor (relay_remote.op / store_op, queue/site_ops.py), and data 
 hub's disk. Inputs are plain files at the store data dir's relative paths under R/data, shared by path between the tasks
 on one executor; a file counts as there when it has the store's size and mtime."""
 import contextlib
-import fcntl
 import json
 import os
 import shlex
@@ -117,16 +116,12 @@ def target_lock(name, say=print, wait=True):
     """Input work for one executor (have → push → place → record, and cleanup's gc) runs one at a time across hub processes:
     cleanup never removes a file a staging has just found there. Yields True once held; wait=False yields False at once when
     another holds it."""
-    os.makedirs(ST.DIR, exist_ok=True)
-    with open(os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name))), "a") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if not wait:
-                yield False
-                return
-            say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it")
-            fcntl.flock(f, fcntl.LOCK_EX)
+    f = C.flock(os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name))), wait,
+                lambda: say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it"))
+    if f is None:
+        yield False
+        return
+    with f:
         yield True
 
 

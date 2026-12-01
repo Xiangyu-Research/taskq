@@ -38,10 +38,10 @@ def atomic_put(path, make):
             os.remove(tmp)
 
 
-def atomic_write(path, data):
-    """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes."""
+def atomic_write(path, data, mode=0o666):
+    """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes; mode: as os.open's (umask applies; 0o600 for keys and records only this account may read)."""
     def make(tmp):
-        with open(tmp, "wb") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
             f.write(data.encode() if isinstance(data, str) else data)
             f.flush()
             os.fsync(f.fileno())
@@ -88,6 +88,31 @@ def atomic_copy(src, dst, link=False):
     return bool(linked)
 
 
+def flock(path, wait=True, waiting=None):
+    """Open path (made, with its dir, when missing) and take an exclusive flock on it -> the open file; the lock goes when it is
+    closed or the process ends. Held by another: wait=False -> None at once; else waiting() when given, then wait for it."""
+    import fcntl
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not wait:
+            f.close()
+            return None
+        if waiting:
+            waiting()
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def pass_lock_path():
+    """The scheduling pass lock (proto.PASS): passes and taskq self migrate hold it (flock), one at a time."""
+    return os.path.join(_cfg().state("health"), _proto().PASS + ".lock")
+
+
 def write_json(path, obj, indent=1):
     atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=indent))
 
@@ -126,6 +151,35 @@ def private_dir(path):
         return True
     finally:
         os.close(fd)
+
+
+def exists(p):
+    """The path exists (also after following symlinks); errors other than "not there" (an unreadable disk) propagate."""
+    try:
+        os.stat(p)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def q(path):
+    """Shell form of a path: a leading ~ is left for the other side to expand (roots carry no user name), the rest is quoted."""
+    import shlex
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def json_in(out):
+    """The proto.JSON_MARK line in a command's output -> object; no such line or cannot parse -> None."""
+    mark = _proto().JSON_MARK
+    line = next((ln[len(mark):] for ln in out.splitlines() if ln.startswith(mark)), None)
+    try:
+        return json.loads(line) if line is not None else None
+    except ValueError:
+        return None
 
 
 def inside(path, base):
@@ -171,7 +225,12 @@ def du(paths, skip_top=(), follow=False):
 # ---------------- Run commands (locally or over ssh) ----------------
 # ssh stand-in: machines with agent=True go through their resident agent, the rest through ssh (sync/agent_box.py)
 XSSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync", "xssh")
-SSH = [XSSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+
+def ssh_argv():
+    """The ssh command line for machines reached over ssh: xssh, or the fake ssh TASKQ_SSH names (tests only)."""
+    return [os.environ.get("TASKQ_SSH") or XSSH, *SSH_OPTS]
 
 
 def remote_timeout(cmd, timeout):
@@ -179,14 +238,14 @@ def remote_timeout(cmd, timeout):
     return f"timeout -k 10 {max(int(timeout) - 15, 10)} {cmd}"
 
 
-def run(cmd, host=None, timeout=120, input=None, ssh=None):
+def run(cmd, host=None, timeout=120, input=None):
     """Run a command -> (exit code, stdout, stderr). A list runs locally; a string runs via bash -c locally, or on host (ssh name)
     when given. Timeout or failed to start -> (124, "", reason). A broken ssh returns 255. Remote commands are also limited there
     (remote_timeout), so no stuck process is left behind."""
     import shlex
     import subprocess
     if isinstance(cmd, str):
-        cmd = ["bash", "-c", cmd] if host is None else (ssh or SSH) + [host, remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
+        cmd = ["bash", "-c", cmd] if host is None else ssh_argv() + [host, remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)]
     elif host is not None:
         raise ValueError("list commands run locally only")
     try:
@@ -196,22 +255,22 @@ def run(cmd, host=None, timeout=120, input=None, ssh=None):
         return _proto().EXIT["timeout"], "", str(e)
 
 
-def argv_on(name, cmd, timeout=300, ssh=None):
+def argv_on(name, cmd, timeout=300):
     """Argument list that runs one shell command on machine name, as mtab.via says: here in the home dir with the hub-only
-    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh: the ssh argument
-    list, default SSH). Away from here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
+    variables removed (proto.HUB_ONLY_ENV), as a login over ssh has it; through its agent; or over ssh (ssh_argv). Away from
+    here the command is also limited there (remote_timeout). mtab.Unreachable propagates."""
     import shlex
     how, to = _cfg().mtab().via(name)
     if how == "here":
         return ["env", *[a for v in _proto().HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
     wrapped = remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
-    return [XSSH, "--machine", to, wrapped] if how == "agent" else (ssh or SSH) + [to, wrapped]
+    return [XSSH, "--machine", to, wrapped] if how == "agent" else ssh_argv() + [to, wrapped]
 
 
-def run_on(name, cmd, timeout=120, input=None, ssh=None):
+def run_on(name, cmd, timeout=120, input=None):
     """Run one shell command on machine name (argv_on) -> (exit code, stdout, stderr) as run(); no way there -> (255, "", why)."""
     try:
-        argv = argv_on(name, cmd, timeout, ssh)
+        argv = argv_on(name, cmd, timeout)
     except LookupError as e:
         return 255, "", str(e)
     return run(argv, None, timeout, input=input)

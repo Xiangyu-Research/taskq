@@ -14,7 +14,7 @@ import os
 import sys
 import time
 import types
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -45,10 +45,8 @@ def evs():
 
 
 def cli(*a):
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        rc = SW.main(list(a))
-    return rc, out.getvalue() + err.getvalue()
+    rc, out, err = fixture.capture(SW.main, list(a))
+    return rc, out + err
 
 
 # 1. no database, then set / clear / expiry

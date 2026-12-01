@@ -26,7 +26,7 @@ t/h base
 t/f base
 EOF
 bundle
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 3) TASKQ_SLOTS=1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=8 FAKE_FAIL=t/f \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 3) TASKQ_SLOTS=1 TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 FAKE_SECS=4 FAKE_FAIL=t/f \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/wh.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "started" $T/wh.out) == 2 ]]'
@@ -48,7 +48,7 @@ t/s2 base
 EOF
 bundle
 printf 'raise RuntimeError("broken")\n' > "$T/code/b/scripts/taskq/queue/consumers/slurm.py"
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 FAKE_SECS=3 \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 FAKE_SECS=3 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/whs.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "started t/s (" $T/whs.out'
@@ -64,7 +64,7 @@ reset
 table << EOF
 t/r base
 EOF
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=3 FAKE_FAIL=t/r \
+(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=2 FAKE_FAIL=t/r \
   exec bash "$HERE/worker_start.sh") > "$T/wr.out" 2>&1 &
 wpid=$!
 waitfor 60 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
@@ -78,16 +78,16 @@ reset
 table < /dev/null
 bundle
 t0=$(date +%s)
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=14 \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=7 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/whi.out" 2>&1 &
 wpid=$!
-waitfor 10 '(( $(date +%s) - t0 >= 7 ))'
+waitfor 10 '(( $(date +%s) - t0 >= 4 ))'
 ln -sfn b "$T/code/current"
 waitfor 20 'grep -q "new bundle start" $T/whi.out'
 t1=$(date +%s)
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 t2=$(date +%s)
-check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next pass starts it again" && (( t2 - t1 < 11 && t2 - t0 < 22 ))'
+check "idle switch: idle time carried over, exits once idle for IDLE_EXIT in total" '[[ $rc == 0 ]] && grep -q "idle time carried over: idle for" $T/whi.out && sed -n "/new bundle start/,\$p" $T/whi.out | grep -q "exiting (the next pass starts it again" && (( t2 - t1 < 6 && t2 - t0 < 11 ))'
 fi
 
 # idle. waiting for a free GPU (gpu_idle): no claims while someone else is on it or nvidia-smi cannot tell (do not exit), claim once free; run_task.sh itself does not check the GPU
@@ -100,15 +100,15 @@ mkdir -p "$T/bini"
 printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "99999999, 900" ;;\n    *query-gpu=index,memory.used*) echo "1, 0" ;;\nesac\nexit 0\n' \
   "$T/smifail" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
 touch "$T/busy"
-(WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 \
+(WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 \
   PATH=$T/bini:$PATH exec bash "$HERE/worker_start.sh") > "$T/widle.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "GPU 1 busy, waiting for it (waited 0 minutes)" $T/widle.out'
-sleep 4
+sleep 2
 check "someone else's process on the GPU: no claim, and no idle exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
 rm -f "$T/busy"; touch "$T/smifail"
 waitfor 20 'grep -q "GPU 1 cannot be checked (nvidia-smi failed for GPU 1); not claiming until it can" $T/widle.out'
-sleep 2
+sleep 1
 check "nvidia-smi fails: the GPU does not count as free, no claim, no exit" 'kill -0 $wpid && [[ ! -s $T/train.log && $(nclaims) == 0 ]]'
 rm -f "$T/smifail"
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
@@ -131,7 +131,7 @@ open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/s", exp=None, recipe=
 EOT
 eval "$(python3 "$HERE/proto.py" sh)"
 mkdir -p "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" "$T/bins"; printf '#!/bin/bash\nexit 1\n' > "$T/bins/squeue"; chmod +x "$T/bins/squeue"
-(TASKQ_CONFIG=$FIXTURE_CFG TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900300 SLURM_MEM_PER_NODE=65536 TASKQ_IDLE_MAX=2 TASKQ_GPU_PAD_BASE=$T/nopad PATH=$T/bins:$PATH \
+(TASKQ_CONFIG=$FIXTURE_CFG TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900300 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad PATH=$T/bins:$PATH \
   exec bash "$HERE/worker_start.sh") > "$T/wslurm.out" 2>&1
 rc=$?
 n=$(python3 -c "import os; print(len(os.sched_getaffinity(0)))")
@@ -139,7 +139,7 @@ check "Slurm: job id as the name, 1 slot when the jobs entry sets no slots (what
 check "Slurm: local staging dir (TASKQ_STAGE_ROOT) handed to run_task.sh, removed at the end" '[[ $(cat $T/stage) == "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" && ! -e $TMPDIR/${TQ_STAGE_DIR_PREFIX}900300 ]]'
 # a job on a machine whose jobs entry says slots=2: the worker reads it from the machine table; a TASKQ_SLOTS in the
 # environment (a login shell's, carried by --export=ALL) changes nothing
-(TASKQ_SLOTS=1 TASKQ_CONFIG=$(slots_cfg 2) TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900302 SLURM_MEM_PER_NODE=65536 TASKQ_IDLE_MAX=2 TASKQ_GPU_PAD_BASE=$T/nopad \
+(TASKQ_SLOTS=1 TASKQ_CONFIG=$(slots_cfg 2) TASKQ_MACHINE=site-slurm SLURM_JOB_ID=900302 SLURM_MEM_PER_NODE=65536 TASKQ_GPU_PAD_BASE=$T/nopad \
   PATH=$T/bins:$PATH exec bash "$HERE/worker_start.sh") > "$T/wslurm2.out" 2>&1
 check "Slurm: the job takes the slots of its machine table jobs entry (slots=2), not a TASKQ_SLOTS=1 in the environment" 'grep -q "job 900302 @ .*at most 2 at once" $T/wslurm2.out || { tail -5 $T/wslurm2.out; false; }'
 fi
@@ -179,10 +179,10 @@ active = setup = before_start = broken
 EOT
 rm -f "$T/open" "$T/sabotage" "$T/exited" "$T/envseen"
 (export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$K/queue/worker_start.sh") > "$T/wk.out" 2>&1 &
+ WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$K/queue/worker_start.sh") > "$T/wk.out" 2>&1 &
 wpid=$!
 waitfor 20 'grep -q "consumer plugin shaky: admit failed (RuntimeError: admit broken); not claiming now" $T/wk.out'
-sleep 4
+sleep 2
 check "hooks raise: active and setup logged with plugin and hook, plugin kept; failing admit holds claims, no exit; each error logged once" \
   'kill -0 $wpid && [[ $(nclaims) == 0 && ! -e $T/envseen ]] && grep -q "consumer plugin shaky: active failed (RuntimeError: broken on purpose); using the plugin anyway" $T/wk.out && grep -q "consumer plugin shaky: setup failed (RuntimeError: broken on purpose); keeping the plugin" $T/wk.out && [[ $(grep -c "shaky: tick failed" $T/wk.out) == 1 && $(grep -c "shaky: admit failed" $T/wk.out) == 1 ]]'
 touch "$T/open"
@@ -195,7 +195,7 @@ t/x base
 EOF
 rm -f "$T/sabotage" "$T/exited"
 (export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
- WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_SECS=60 exec bash "$K/queue/worker_start.sh") > "$T/wk2.out" 2>&1 &
+ WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_SECS=60 exec bash "$K/queue/worker_start.sh") > "$T/wk2.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "^start .* t/x" $T/train.log'
 touch "$T/sabotage"
@@ -337,7 +337,7 @@ params = dict(key="t/sec", cmd=cmd, env="base", out="runs/t/sec", done=["DONE"],
 open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/sec", exp=None, recipe="command", params=params,
                                    spec=S.sendable(S.resolve("command", params)))) + "\n")
 EOT
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/wsec.out" 2>&1
+(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$HERE/worker_start.sh") > "$T/wsec.out" 2>&1
 rc=$?
 check "spec with a token: done, the command gets it, run_task.sh's command line is only --stdin, nothing running holds the token on its command line" \
   '[[ $rc == 0 && $(cat $T/token_seen) == "$SECRET" ]] && grep -q "done t/sec" $T/wsec.out && [[ $(cat $T/rt_cmdline) == "bash $HERE/run_task.sh --stdin " ]] && ! grep -q "$SECRET" $T/ps_seen'

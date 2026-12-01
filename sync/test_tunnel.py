@@ -9,7 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
 import fixture  # noqa: E402
 
 fixture.use()
-T = tempfile.mkdtemp(prefix="test_tunnel_")
+T = fixture.tmpdir(prefix="test_tunnel_")
 SRV = os.path.join(T, "tunnel_srv")  # shared file server dir (next to TUNNEL_LOCK)
 
 
@@ -31,14 +31,13 @@ def server_pid():
         return None
 
 
-def cleanup():  # stop the server this test started and remove the temp dir even if the test fails midway
+def cleanup():  # stop the server this test started even if the test fails midway
     pid = server_pid()
     if pid:
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-    shutil.rmtree(T, ignore_errors=True)
 
 
 atexit.register(cleanup)
@@ -47,24 +46,28 @@ RWD = os.path.join(HOME, ".local/state/taskq/tunnel")  # work dir on the other s
 os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
-    f.write('#!/bin/bash\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\ncd "$HOME" && exec bash -c "$*"\n')
+    f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\ncd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
+os.makedirs(os.path.join(T, "bin"))
+with open(os.path.join(T, "bin", "curl"), "w") as f:
+    f.write(f'#!/bin/bash\nexec {shutil.which("curl")} --retry-delay 1 "$@"\n')
+os.chmod(os.path.join(T, "bin", "curl"), 0o755)
 HOST, HOST2 = "plainhost", "plainhost2"  # machines with no root (like a backup machine; sitecustomize adds them to the machine table in child processes)
 with open(os.path.join(T, "sitecustomize.py"), "w") as f:
     f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
             f"for h in ({HOST!r}, {HOST2!r}):\n"
             "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h)\n")
 PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_port
-ENV = dict(os.environ, HOME=HOME, TUNNEL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
+ENV = dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
-           TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="3", PATH=os.environ["PATH"], PYTHONPATH=T)
+           TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="1.5", TUNNEL_RETRY="0.2", PATH=os.path.join(T, "bin") + ":" + os.environ["PATH"], PYTHONPATH=T)
 
 
 ok = fixture.ok
 
 
 def run(*args, env=None):
-    return subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), *args], env=env or ENV, capture_output=True, text=True)
+    return fixture.run(os.path.join(HERE, "tunnel.py"), *args, env=env or ENV)
 
 
 MT = 1_700_000_000_123_456_789
@@ -406,8 +409,8 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "tunnel.py"), "_send", pl
 ok("_send prints at/complete in English", r.returncode == 0 and r.stdout.startswith(f"at {os.uname().nodename}: upload\n")
    and r.stdout.rstrip().endswith("complete"))
 
-# different machines transfer at once, the same machine queues, a dead server is fine (the fake ssh takes 0.5 s per command, so a transfer takes seconds)
-SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.5")
+# different machines transfer at once, the same machine queues, a dead server is fine (the fake ssh takes 0.2 s per command, so a transfer takes seconds)
+SLOW = dict(ENV, TUNNEL_TEST_SSH_SLEEP="0.2")
 
 
 def start(*args, env=SLOW):
@@ -503,6 +506,7 @@ srv.serve_forever()
 def fake(*args, **env):
     log_ = os.path.join(T, f"fake_{len(os.listdir(T))}.log")
     p = subprocess.Popen([sys.executable, FAKE_SRV, *args], env=dict(ENV, FAKE_LOG=log_, **env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=p.wait, daemon=True).start()
     for _ in range(100):
         try:
             urllib.request.urlopen(urllib.request.Request(f"http://{args[-2]}/", headers=tunnel.UA), timeout=1).read()

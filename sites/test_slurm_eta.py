@@ -9,7 +9,6 @@ import io
 import os
 import shutil
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -18,7 +17,7 @@ sys.path.insert(0, os.path.join(CORE, "queue", "testdata"))
 import fixture  # noqa: E402
 
 fixture.use()
-TMP = tempfile.mkdtemp(prefix="taskq_eta_")
+TMP = fixture.tmpdir(prefix="taskq_eta_")
 os.environ["TASKQ_STATE"] = TMP
 import slurm_eta as E  # noqa: E402
 import proto  # noqa: E402
@@ -110,12 +109,12 @@ shutil.rmtree(os.path.join(TMP, proto.ETA))
 calls = []
 
 
-def fake_rsh(name, cmd):
+def fake_run_on(name, cmd, timeout=120, input=None):
     calls.append(name)
     return (0, "me\n", "") if cmd == "echo $USER" else (0, RAW, "")
 
 
-E.rsh, E.reachable = fake_rsh, (lambda name: name == "site-slurm2")
+E.C.run_on, E.reachable = fake_run_on, (lambda name: name == "site-slurm2")
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
     rc = E.main([])
@@ -132,5 +131,4 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
     rc = E.main([])
 ok("no machine reachable: exit 1 with the reason", rc == 1 and "no machine reachable" in err.getvalue())
 
-shutil.rmtree(TMP, ignore_errors=True)
 fixture.finish()

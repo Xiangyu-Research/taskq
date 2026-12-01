@@ -40,7 +40,7 @@ def env_of(where):
 
 
 def tq(where, *a):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *a], env=env_of(where), capture_output=True, text=True)
+    r = fixture.run(os.path.join(HERE, "taskq.py"), *a, env=env_of(where))
     return r.returncode, r.stdout + r.stderr
 
 

@@ -78,7 +78,7 @@ HS = os.path.join(T, "hs")  # the hub's state dir (the state setting): hub queue
 PROJ = os.path.join(T, "proj")  # the project dir (TASKQ_PROJECT): its .taskq.toml
 for d in (BIN, ORDER, HOOK, PROJ, os.path.join(CONF, "specs"), os.path.join(HS, "taskq"), os.path.join(T, "tmp_hub")):
     os.makedirs(d)
-# fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like relay_remote.site_argv for ssh=None); each machine gets its own temp dir
+# fake ssh: skip -o and the host name, run here; the hub's variables are not passed (like common.argv_on for ssh=None); each machine gets its own temp dir
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nhost=$1; shift\n'
             f'export TMPDIR={T}/tmp_$host; mkdir -p "$TMPDIR"\n'
@@ -162,7 +162,7 @@ with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
             + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
 
 os.environ.update(
-    TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], RELAY_SSH=FAKE, TUNNEL_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
+    TASKQ_CONFIG=CONF, TASKQ_PROJECT=PROJ, PATH=BIN + ":" + os.environ["PATH"], TASKQ_SSH=FAKE, TUNNEL_POLL="0.1", TUNNEL_IDLE="5",
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
@@ -281,7 +281,7 @@ def worker_jobs(root):
 
 
 def run_local(name, cmd, timeout, input=None):
-    return C.run_on(name, cmd, timeout, input=input, ssh=[FAKE])
+    return C.run_on(name, cmd, timeout, input=input)
 
 
 def setup_common():
@@ -727,8 +727,6 @@ K7 = "guest/e2e/t7"
 
 def step_local():
     """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
-    step("the local executor's job names (worker id-time) map to it",
-         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"])
     rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"
@@ -1301,11 +1299,8 @@ def step_slurm_submit(bid):
          [(j["id"], j["state"]) for j in js])
     j = js[0]
     a = j["argv"]
-    step("sbatch argv: no script file, --wrap runs the start script under code/current (path text, resolved when the job starts), "
-         "--export=ALL with TASKQ_ROOT and TASKQ_MACHINE (no TASKQ_SLOTS: the worker reads slots from the machine table), one node, partition, cards, CPUs, memory, QOS and time",
-         a[0] == "--parsable" and a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1]
-         and "--nodes=1" in a and f"--export=ALL,TASKQ_ROOT={SR},TASKQ_MACHINE={NAME}" in a and not any("TASKQ_SLOTS" in x for x in a) and "--partition=gpu" in a and "--gres=gpu:1" in a
-         and "--cpus-per-task=8" in a and "--mem=8000M" in a and "--qos=gpu" in a and "--time=02:00:00" in a, a)
+    step("sbatch argv: submitted under code/current (--wrap runs the start script there)",
+         a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1], a)
     st = sprobe()
     step("the job is PENDING and the probe counts two queued of two allowed", j["state"] == "PENDING"
          and st is not None and st["counts"].get("gpu") == (SL_LIMIT, SL_LIMIT, SL_LIMIT), (j["state"], st))

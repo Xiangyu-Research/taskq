@@ -12,7 +12,6 @@ machine run one at a time; different machines share one file server process.
   tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
   tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 """
-import fcntl
 import fnmatch
 import hashlib
 import hmac
@@ -42,7 +41,7 @@ NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
 ROUNDS = 3  # retry missing or mismatched files within the same run (a few drop when there are many)
 POLL = float(os.environ.get("TUNNEL_POLL", 60))
-SSH = shlex.split(os.environ.get("TUNNEL_SSH", os.path.join(HERE, "xssh")))
+RETRY = float(os.environ.get("TUNNEL_RETRY", 10))
 LOCK = os.environ.get("TUNNEL_LOCK")
 IDLE = float(os.environ.get("TUNNEL_IDLE", 300))
 EXITING = 3  # seconds our server that is exiting (idle) may still hold bind without answering; "other" only if it lasts
@@ -74,6 +73,13 @@ def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
 
 
+def core():
+    """queue/common.py, imported on first use: the other side runs this file alone."""
+    sys.path.insert(0, os.path.join(CORE, "queue"))
+    import common
+    return common
+
+
 def machines():
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import cfg
@@ -98,16 +104,12 @@ def account_state(*parts):
 
 
 def ssh(name, cmd, check=True, input=None, timeout=300):
-    """Run one short command on machine name (xssh <name>), bounded there too so a hang in storage leaves no process."""
-    r = subprocess.run(SSH + [name, f"timeout -k 10 {timeout - 15} bash -c {shlex.quote(cmd)}"], input=input, capture_output=True, text=True,
-                       timeout=timeout)
-    if check and r.returncode:
-        raise RuntimeError(f"ssh {name} failed ({r.returncode}): {r.stderr.strip()[-300:]}")
-    return r.stdout
-
-
-def rq(path):
-    return "~/" + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+    """Run one short command on machine name (common.run_on, bounded there too) → its output; it fails → RuntimeError with
+    check, else the output it gave ("" on a timeout)."""
+    rc, out, err = core().run_on(name, cmd, timeout, input=input)
+    if check and rc:
+        raise RuntimeError(f"ssh {name} failed ({rc}): {err.strip()[-300:]}")
+    return out
 
 
 def md5_of(path):
@@ -475,9 +477,7 @@ def serve_main(bind, d):
 
 def srv_dir():
     d = os.path.join(os.path.dirname(os.path.expanduser(LOCK)), "tunnel_srv") if LOCK is not None else account_state("tunnel_srv")
-    sys.path.insert(0, os.path.join(CORE, "queue"))
-    import common
-    if not common.private_dir(d):
+    if not core().private_dir(d):
         raise RuntimeError(f"{d} is not a private dir of this account; not using the file server")
     return d
 
@@ -632,15 +632,7 @@ def lock_path(name=None):
 
 def take_lock(name):
     """Transfers for one machine run one at a time; different machines run at once. → the held lock (released when the process exits)."""
-    path = lock_path(name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    f = open(path, "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log(f"another tunnel transfer to {name} is running, waiting for it")
-        fcntl.flock(f, fcntl.LOCK_EX)
-    return f
+    return core().flock(lock_path(name), waiting=lambda: log(f"another tunnel transfer to {name} is running, waiting for it"))
 
 
 def status_cmd(wd):
@@ -802,7 +794,7 @@ def push(name, src, dst, rels, link=True):
             bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
             if bad:
                 gone = [g for r in bad for g in (r, r + ".tunnelpart")]
-                ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
+                ssh(name, "cd " + core().q(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
             return bad
         bad = rounds(name, "_fetch", serve, files, dict(base=url, token=serve.token, root=dst, npar=NPAR), serve.sent, still)
     finally:
@@ -883,7 +875,7 @@ def listing(name, path, rels=None):
         kind, got = scan(home_path(path), rels)
     else:
         code = inspect.getsource(scan) + "import json, sys\nprint(json.dumps(scan(sys.argv[1], json.load(sys.stdin))))\n"
-        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {rq(path)}", input=json.dumps(rels)))
+        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(path)}", input=json.dumps(rels)))
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
@@ -906,7 +898,7 @@ def retry(f, what):
             return f()
         except Exception as e:
             err = e
-            time.sleep(10 * (i + 1))
+            time.sleep(RETRY * (i + 1))
     print(f"failed {what}: {getattr(err, 'stderr', '') or err}", flush=True)
     return None
 
@@ -1007,7 +999,7 @@ def remote_send(plan):
             except Exception as e:
                 err = e
                 local.c = None
-                time.sleep(10 * (i + 1))
+                time.sleep(RETRY * (i + 1))
         raise IOError(err)
 
     def one(item):

@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
 
 DRIVER = sys.argv[1:2] in (["--run"], ["--run-real"])
-if DRIVER:  # child process started by this file: environment (HOME, TASKQ_DB, RELAY_SSH, TQM_T) set by the parent
+if DRIVER:  # child process started by this file: environment (HOME, TASKQ_DB, TASKQ_SSH, TQM_T) set by the parent
     fixture.use()
     T = os.environ["TQM_T"]
 else:
@@ -166,7 +166,7 @@ if DRIVER:
         install_fake(migrate)
     sys.exit(migrate.main(sys.argv[2:]))
 
-os.environ["RELAY_SSH"] = FAKE_SSH
+os.environ["TASKQ_SSH"] = FAKE_SSH
 import common as C  # noqa: E402
 import migrate as MG  # noqa: E402
 import db as DB  # noqa: E402
@@ -282,8 +282,7 @@ def taskq_cli(*args):
 
 
 def run(*args, real=False):
-    r = subprocess.run([sys.executable, os.path.abspath(__file__), "--run-real" if real else "--run", *args],
-                       capture_output=True, text=True, timeout=900)
+    r = fixture.run(os.path.abspath(__file__), "--run-real" if real else "--run", *args, timeout=900)
     return r.returncode, r.stdout, r.stderr
 
 

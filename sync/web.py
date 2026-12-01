@@ -40,6 +40,7 @@ from collections import namedtuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
+import common as C  # noqa: E402
 import project  # noqa: E402
 import proto as P  # noqa: E402
 
@@ -256,10 +257,7 @@ def record(d, proxies):
     if not want:
         os.unlink(p)
         return True
-    tmp = f"{p}.{os.getpid()}.tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(dict(proxies=want), f)
-    os.replace(tmp, p)
+    C.atomic_write(p, json.dumps(dict(proxies=want)), mode=0o600)
     return True
 
 

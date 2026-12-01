@@ -16,7 +16,6 @@ queue is a temp state dir and taskq.py add really runs.
 """
 import contextlib
 import io
-import json
 import os
 import subprocess
 import sys

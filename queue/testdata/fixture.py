@@ -111,6 +111,34 @@ def tmpdir(**kw):
     return d
 
 
+def run(script, *args, **kw):
+    """Python script with args in a child process, text output captured -> CompletedProcess; kw goes to subprocess.run."""
+    return subprocess.run([sys.executable, script, *args], capture_output=True, text=True, **kw)
+
+
+def capture(fn, *args, encoding="utf-8"):
+    """fn(*args) with stdout (a byte buffer, text written as encoding) and stderr captured -> (its result, stdout, stderr)."""
+    import contextlib
+    import io
+    raw, err = io.BytesIO(), io.StringIO()
+    out = io.TextIOWrapper(raw, encoding=encoding)
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = fn(*args)
+    out.flush()
+    return rc, raw.getvalue().decode(), err.getvalue()
+
+
+def site_op(what, root, data=None, env=None, **kw):
+    """One site_ops.py operation run locally on root, as relay_remote.op runs it -> (exit code, @@JSON result, stderr)."""
+    import json
+    if os.path.dirname(FIX) not in sys.path:
+        sys.path.insert(0, os.path.dirname(FIX))
+    import spec
+    r = run(os.path.join(os.path.dirname(FIX), "site_ops.py"), what, input=json.dumps(data),
+            env=dict(os.environ, TASKQ_ROOT=root, **(env or {})), **kw)
+    return r.returncode, spec.json_in(r.stdout), r.stderr
+
+
 def store_bundle(root, plugins=(), config=None):
     """Hand-built bundle for running store operations (site_ops.py) for real: scripts/taskq in root (the store's expanded root)
     /code/current links to this core, and .taskq.toml points at config (default TASKQ_CONFIG) and PLUGINS plus plugins (hub-only

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for common.py: remote command time limits, private dirs, backup_down. Temp files, no machines.
+"""Tests for common.py: remote command time limits, private dirs, atomic writes with a mode, locks, backup_down. Temp files, no machines.
     python3 queue/test_common.py
 """
 import os
@@ -50,6 +50,21 @@ try:
 finally:
     os.getuid = _getuid
 ok("private_dir: another account's dir -> False, left as it is", other and stat.S_IMODE(os.lstat(pd).st_mode) == 0o700)
+
+# atomic_write with a mode; flock: held -> None at once (wait=False), or waiting() said before waiting
+kp = os.path.join(T, "keys", "k")
+C.atomic_write(kp, "secret", mode=0o600)
+ok("atomic_write: mode given -> the file has it, no temp file left", stat.S_IMODE(os.stat(kp).st_mode) == 0o600
+   and open(kp).read() == "secret" and os.listdir(os.path.dirname(kp)) == ["k"])
+lp = os.path.join(T, "locks", "x.lock")
+held = C.flock(lp)
+said = []
+ok("flock: held elsewhere -> None at once with wait=False, nothing said", C.flock(lp, wait=False, waiting=lambda: said.append(1)) is None and not said)
+_t = __import__("threading").Timer(0.3, held.close)
+_t.start()
+got = C.flock(lp, waiting=lambda: said.append(1))
+ok("flock: held elsewhere -> waiting() once, then held when the other lets go", got is not None and said == [1])
+got.close()
 
 # backup_down: backup paused or unreachable this time -> reason (relay.py then does not queue archives)
 fixture.use()

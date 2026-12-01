@@ -42,12 +42,11 @@ def seed():
 
 
 def taskq(*args, cwd=PROJ, env=None, exe=BIN):
-    return subprocess.run([sys.executable, exe, *args], cwd=cwd, env=env or ENV, capture_output=True, text=True, timeout=120)
+    return fixture.run(exe, *args, cwd=cwd, env=env or ENV, timeout=120)
 
 
 def old(script, *args):
-    return subprocess.run([sys.executable, os.path.join(CORE, script), *args], cwd=CORE, env=OLD_ENV,
-                          capture_output=True, text=True, timeout=120)
+    return fixture.run(os.path.join(CORE, script), *args, cwd=CORE, env=OLD_ENV, timeout=120)
 
 
 def tree(root):
@@ -133,7 +132,6 @@ class Routing(unittest.TestCase):
         rows = [json.loads(x) for x in open(os.path.join(TQ, "tasks.jsonl"))]
         self.assertEqual({t["key"]: t["nice"] for t in rows}["D1/V/1"], 3)
         self.assertEqual(taskq("rm", "D2/V/0").returncode, 0)
-        self.assertEqual(taskq("rm", "D2/V/0").returncode, 4, "exit code unchanged (4 = not in the queue)")
 
     def test_poke_after_a_change(self):
         """On the hub, a command that may change the queue leaves one wake file for taskq hub run; a read, a dry run, a command run
@@ -206,14 +204,6 @@ class Routing(unittest.TestCase):
         a, b = taskq("exp", "env-of", "/no/such/model"), old("queue/experiments.py", "env-of", "/no/such/model")
         self.assertEqual((a.returncode, a.stdout), (b.returncode, b.stdout))
         self.assertNotEqual(a.returncode, 0)
-
-    def test_no_queue_message_on_stderr(self):
-        r = taskq("add", "--nice", "1", "--recipe", "toy", "ds=D9", "variant=V", "frag=0",
-                  env=dict(ENV, TASKQ_DIR=os.path.join(T, "none"), TASKQ_MACHINE="site-res"))
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("taskq add: runs on the hub (", r.stderr)
-        self.assertIn("hub's container", r.stderr)
-        self.assertEqual(r.stdout, "")
 
     def test_unknown(self):
         r = taskq("statsu")

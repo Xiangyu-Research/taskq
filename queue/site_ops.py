@@ -8,7 +8,6 @@ only what they need, and progress goes to stderr.
                                 drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive, push
 """
 import base64
-import fcntl
 import fnmatch
 import glob
 import json
@@ -50,26 +49,13 @@ def rel_ok(r, depth=1):
     return r
 
 
-def exists(p):
-    """The path exists (also after following symlinks)."""
-    try:
-        os.stat(p)
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-
-
 def done_missing(D, out, done):
     """proto.done_missing for files under data dir D / out (done: proto.done_items form)."""
-    return proto.done_missing(done, lambda a: exists(os.path.join(D, out, a)))
+    return proto.done_missing(done, lambda a: C.exists(os.path.join(D, out, a)))
 
 
 def lock(R):
-    p = os.path.join(R, proto.ROOT["data_lock"])
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    f = open(p, "w")
-    fcntl.flock(f, fcntl.LOCK_EX)
-    return f
+    return C.flock(os.path.join(R, proto.ROOT["data_lock"]))
 
 
 # ---------------- inputs ----------------
@@ -224,11 +210,7 @@ def op_drop(A):
 def versioned(args, inp=None):
     """A versioned command in the same bundle (taskq.py status --json, spec.py collect --json) → its result without version."""
     p = subprocess.run([sys.executable, os.path.join(HERE, args[0])] + args[1:], input=inp, capture_output=True, text=True)
-    line = next((x[len(proto.JSON_MARK):] for x in p.stdout.splitlines() if x.startswith(proto.JSON_MARK)), None)
-    try:
-        r = json.loads(line) if p.returncode == 0 and line is not None else None
-    except ValueError:
-        r = None
+    r = C.json_in(p.stdout) if p.returncode == 0 else None
     if not isinstance(r, dict) or not isinstance(r.get("version"), int):
         raise Bad("%s: %s %s" % (" ".join(args), p.returncode, (p.stderr or p.stdout).strip()[-300:]))
     r.pop("version")
