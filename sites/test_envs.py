@@ -183,7 +183,6 @@ ok("unreachable or the read failed → None", E.states("tsite", run_op=failed) i
 
 # ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
 import contextlib  # noqa: E402
-import io  # noqa: E402
 import envs_cli  # noqa: E402
 import jobs  # noqa: E402
 

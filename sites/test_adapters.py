@@ -23,7 +23,6 @@ import remote as R  # noqa: E402
 import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
 import mtab as M  # noqa: E402
-import executors as EX  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
 import jobs as J  # noqa: E402
@@ -453,7 +452,6 @@ def main():
                 M.MACHINES[name]["jobs"] = jobs
             a = open(os.path.join(sh, "sbatch.argv")).read().splitlines()
             R_ = os.path.join(sh, "q")
-            cur = f"{R_}/{proto.ROOT['current']}"
             logs = f"{R_}/{proto.ROOT['data']}/{proto.WORKER_LOGS}"
             assert r.returncode == 0 and r.stdout.strip() == "4713", r
             assert a[:2] == ["--parsable", "-J"] and "--qos=long" in a and "--time=3-00:00:00" in a and f"--chdir={R_}" in a, a

@@ -429,7 +429,6 @@ ok("relay.py import failed: relay:code and relay:error reported, the pass still 
 
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
-import time  # noqa: E402
 gathered, pushed = [], []
 H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
