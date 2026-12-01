@@ -61,11 +61,7 @@ def make_key(d, m):
         return k
     for sub in ("inbox", "run"):
         os.makedirs(mailbox(d, m, sub), mode=0o700, exist_ok=True)
-    p = mailbox(d, m, "key")
-    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(secrets.token_hex(32))
-    os.replace(p + ".tmp", p)
+    write_atomic(mailbox(d, m, "key"), secrets.token_hex(32).encode())
     return read_key(d, m)
 
 

@@ -245,8 +245,9 @@ with tempfile.TemporaryDirectory() as d:
     t[0] += 10
     p.step()
     p._write_ready()
-    ok("links planted at the pad's temp names and at .start: not followed (the file they point at unchanged, a .start link is no signal)",
-       open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv and os.path.islink(f"{base}.mib.{os.getpid()}.tmp"))
+    ok("links planted at the pad's temp names and at .start: not followed (the file they point at unchanged, the pad's files written "
+       "afresh, a .start link is no signal)", open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv
+       and not os.path.lexists(f"{base}.mib.{os.getpid()}.tmp") and os.path.isfile(base + ".mib") and not os.path.islink(base + ".mib"))
     G.time.time = time.time
 
 b = FakeBackend(fallback=True)

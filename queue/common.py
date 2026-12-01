@@ -38,10 +38,10 @@ def atomic_put(path, make):
             os.remove(tmp)
 
 
-def atomic_write(path, data):
-    """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes."""
+def atomic_write(path, data, mode=0o666):
+    """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes; mode: as os.open's (umask applies; 0o600 for keys and records only this account may read)."""
     def make(tmp):
-        with open(tmp, "wb") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
             f.write(data.encode() if isinstance(data, str) else data)
             f.flush()
             os.fsync(f.fileno())

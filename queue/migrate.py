@@ -120,11 +120,7 @@ def hold_and_switch(R, Q, name, say):
             taskq.write_tasks([t for t in tasks if safe(t["key"]) not in busy], hp)
             taskq.write_tasks([t for t in tasks if safe(t["key"]) in busy], tp)
         C.atomic_write(os.path.join(R, proto.ROOT["machine"]), name + "\n")
-        tmp = f"{cur}.tmp.{os.getpid()}"
-        if os.path.lexists(tmp):
-            os.remove(tmp)
-        os.symlink(os.path.basename(b), tmp)
-        os.replace(tmp, cur)
+        C.atomic_link(os.path.basename(b), cur)
     say(f"bundle switched to {os.path.basename(b)}; {len(taskq.read_tasks(hp))} unclaimed tasks set aside for {hold:g} s")
     time.sleep(hold)
 

@@ -498,10 +498,7 @@ def mark_live():
         return
     path = os.path.expanduser(proto.LIVE)
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path + ".tmp", "w") as f:
-            json.dump(dict(repo=os.path.realpath(root), origin=project.origin(root), t=int(time.time())), f)
-        os.replace(path + ".tmp", path)
+        C.atomic_write(path, json.dumps(dict(repo=os.path.realpath(root), origin=project.origin(root), t=int(time.time()))))
     except OSError as e:
         print(f"{path} not written: {e}", file=sys.stderr)
 

@@ -173,13 +173,8 @@ class Pad:
         """Write <base><name> through a temp name of this process, never following a link (O_NOFOLLOW)."""
         if not self.c.base:
             return
-        p = self.c.base + name
-        tmp = f"{p}.{os.getpid()}.tmp"
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(text)
-            os.replace(tmp, p)
+            C.atomic_write(self.c.base + name, text, mode=0o600)
         except OSError:
             pass
 

@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cfg  # noqa: E402
 cfg.use_config()
 import proto  # noqa: E402
+import common as C  # noqa: E402
 import mtab as M  # noqa: E402
 
 METHOD = 2  # raise by one whenever the simulation rules change
@@ -59,10 +60,7 @@ def load_json(d, name, default):
 
 
 def save_json(d, name, obj):
-    tmp = os.path.join(d, F[name] + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(obj, f)
-    os.replace(tmp, os.path.join(d, F[name]))
+    C.write_json(os.path.join(d, F[name]), obj, indent=None)
 
 
 def reachable(name):
