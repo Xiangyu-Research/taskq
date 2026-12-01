@@ -23,7 +23,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from push import push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
+from push import once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 NT = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
@@ -50,26 +50,11 @@ else:
 
 
 def broken(msg, key, dry=False):
-    """The pass cannot do its work (msg): print it; push it once (the same msg is not pushed again: hub database meta key;
-    in quiet hours wait until they end). Without a usable database (the config itself is broken) it is pushed by every pass."""
+    """The pass cannot do its work (msg): print it and push it once (push.once under key)."""
     print(msg, file=sys.stderr)
-    if dry or quiet(datetime.now()):
-        return
-    try:
-        db = NT.open_db() if NT is not None else None
-        w = db is not None and NT.D.writable(db)
-    except Exception:  # noqa: BLE001
-        db, w = None, False
-    if w and NT.D.get_meta(db, key) == msg:
-        return
-    try:
-        push(msg, priority="high", tags="warning")
-    except Exception as e:  # noqa: BLE001  not recorded: tried again next pass
-        print(f"push failed: {e}", file=sys.stderr)
-        return
-    if w:
-        with NT.D.tx(db):
-            NT.D.set_meta(db, key, msg)
+    err = None if dry else once(key, msg, datetime.now())
+    if err:
+        print(err, file=sys.stderr)
 
 
 def load_failed(e, dry=False):
@@ -532,14 +517,7 @@ def format_refused(dry):
     if dry:
         print(f"note: {why}; this plan reads state in another format", file=sys.stderr)
         return False
-    msg = f"Scheduling stopped: {why}. Nothing is checked, sent or fetched until then."
-    print(msg, file=sys.stderr)
-    if not quiet(datetime.now()) and C.changed("format_refused", msg):
-        try:
-            push(msg, priority="high", tags="warning")
-        except Exception as e:  # noqa: BLE001  not pushed: try again next pass
-            print(f"push failed: {e}", file=sys.stderr)
-            C.changed("format_refused", None)
+    broken(f"Scheduling stopped: {why}. Nothing is checked, sent or fetched until then.", "format_refused")
     return True
 
 
@@ -614,7 +592,7 @@ def one_pass(a):
     import events
     db = NT.open_db(write=not a.dry_run)
     if not a.dry_run and db is not None and NT.D.writable(db):
-        NT.D.set_meta(db, "load_error", None)
+        C.changed("load_error", None)
         try:
             events.flush(db)
         except Exception as e:  # noqa: BLE001
@@ -730,7 +708,7 @@ def one_pass(a):
                 NT.D.set_meta(db, "pass_took", round(time.time() - t0))
                 NT.D.set_meta(db, "pass_steps", steps)
                 NT.D.set_meta(db, "pass_running", running(s))
-                NT.D.set_meta(db, "crash_error", None)
+            C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)
     if not a.dry_run:

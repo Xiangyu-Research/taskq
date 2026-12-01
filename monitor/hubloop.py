@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -38,6 +39,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto as P  # noqa: E402
 import hubstate as HS  # noqa: E402
+import push as PU  # noqa: E402
 
 TIMERS = ("progress", "git", "housekeep", "heartbeat")
 HOUR = 3600
@@ -156,7 +158,7 @@ class Loop:
         self.last_start = self.last_end = self.retry_at = 0.0
         self.fails, self.running = 0, 0
         self.git_fail = self.git_result = None
-        self.alerts, self.pushed, self.restart = {}, None, False
+        self.alerts, self.restart = {}, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
         beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"))
         self.publish(now)
@@ -233,7 +235,9 @@ class Loop:
             rc = "killed"
             msg = f"A scheduling pass ran longer than {P.PASS_MAX // 60} min and was stopped (it ran for: {pr['why'][:200]})"
             self.log(msg)
-            self.push(msg, now)
+            err = PU.once("pass_killed", msg, datetime.fromtimestamp(now))
+            if err:
+                self.log(err)
         self.proc, self.last_end = None, now
         self.busy += took
         if rc == 0:
@@ -268,18 +272,6 @@ class Loop:
         except Exception as e:  # noqa: BLE001
             self.log(f"the running tasks' count not read: {e}")
         self.running = running or 0
-
-    def push(self, msg, now):
-        """Push msg once (not again while it stays the same; in quiet hours not at all, the next pass reports what is left)."""
-        from datetime import datetime
-        import push as PU
-        if msg == self.pushed or PU.quiet(datetime.fromtimestamp(now)):
-            return
-        try:
-            PU.push(msg, priority="high", tags="warning")
-            self.pushed = msg
-        except Exception as e:  # noqa: BLE001
-            self.log(f"push failed: {e}")
 
     def maybe_start(self, now):
         if self.git is not None or now - self.last_end < P.PASS_GAP:

@@ -174,7 +174,7 @@ lp.retry_at = 0
 settle(lp)
 ok("after the backoff: the kept reasons run, the failures reset", lp.fails == 0 and "taskq set" in whys()[-1], (lp.fails, whys()[-1]))
 pushed = []
-HL.Loop.push = lambda self, msg, now: pushed.append(msg)
+HL.PU.once = lambda key, msg, now=None: pushed.append(msg)
 ctl(sleep=60)
 time.sleep(P.PASS_GAP)
 HS.poke("cmd", "hold")
