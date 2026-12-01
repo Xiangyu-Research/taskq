@@ -331,6 +331,9 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     why = RM.unreachable(name)
     if why:
         raise EnvError(f"{name} is not reachable now ({why}), not building this time")
+    hm = M.MACHINES[M.hub()]
+    if relay and (not hm.get("root") or (m.get("ssh") and not hm.get("transfer"))):
+        raise EnvError(f"the hub ({M.hub()}) needs root{' and transfer' if m.get('ssh') else ''} to put {env}'s packages on {name}")
     import common as C
     run = run or C.run_on
     h = vhash(env, v)

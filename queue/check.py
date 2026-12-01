@@ -217,7 +217,7 @@ def check_machines(r):
         hm = M.MACHINES[hub]
         for k in ("root", "transfer") if any(M.MACHINES[n].get("ssh") and n != hub for n in locked) else ("root",):
             if not hm.get(k):
-                r.bad(g, f"hub ({hub}) needs {k}: {', '.join(locked)} use locked envs, bundles are in the hub's wheelhouse and sent by the hub")
+                r.bad(g, f"hub ({hub}) needs {k}: {', '.join(locked)} use locked envs, whose packages are in the hub's wheelhouse and sent by the hub")
     for n, m in M.MACHINES.items():
         where = f"MACHINES[{n!r}]"
         if m.get("scheduler") and not m.get("root"):

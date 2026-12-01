@@ -139,8 +139,9 @@ elif LAYOUT == "together":
     EXPS = None
     SD = HD  # the store's data dir
 else:
-    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, worker_env="sys", envs=ENVS,
-                workers=[dict(gpu="1")], ready=2, budget=(0, 0))
+    # the hub has no root or transfer, so it cannot put a spec env's packages on an executor: toy is a hand-made env here
+    SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, worker_env="sys",
+                envs=dict(ENVS, toy=("venv", VENV)), workers=[dict(gpu="1")], ready=2, budget=(0, 0))
     SR, SD = os.path.join(T, "sr"), os.path.join(T, "sd")  # the store's root, data dir
     MACHINES = {
         "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub",)),
@@ -149,7 +150,7 @@ else:
         NAME: SITE,
     }
     EXPS = os.path.join(T, "exps", "e2e", "experiments.py")
-UNBUILT = {n for n, m in MACHINES.items() if "toy" in (m.get("envs") or {})}  # their env problem is expected until toy is built there
+UNBUILT = {n for n, m in MACHINES.items() if (m.get("envs") or {}).get("toy") == "spec"}  # their env problem is expected until toy is built there
 ENV_PROBLEMS = {}
 with open(os.path.join(CONF, "machines.py"), "w") as f:
     f.write(f'"""Machine table for the end-to-end test ({LAYOUT}): written by test_e2e.py."""\nMACHINES = {MACHINES!r}\n')
@@ -1512,13 +1513,20 @@ def files_under(d, skip=()):
 def main_store():
     bid = setup_common()
     setup_store()
-    add_sheets(f"{T}/sheets/job.json")
     step_deploy(bid)
     r = subprocess.run([sys.executable, os.path.join(CORE, "queue", "taskq.py"), "status", "--json"], capture_output=True, text=True)
     step("the hub is not the store and has no data dir: the hub queue state is computed on the store (site_ops facts) and readable (taskq status --json)",
          r.returncode == 0 and S.json_in(r.stdout) is not None, (r.stdout + r.stderr).strip()[-300:])
-    rc, out = build_toy(NAME, run=run_local)
-    step("toy built on the executor from its spec", rc == 0, out)
+    M.MACHINES[NAME]["envs"] = ENVS
+    try:
+        E.build(NAME, "toy", run=run_local)
+        got = None
+    except E.EnvError as e:
+        got = str(e)
+    M.MACHINES[NAME]["envs"] = SITE["envs"]
+    step("a spec env on an executor: the hub without root or transfer cannot put its packages there, and says so",
+         got == f"the hub (hub) needs root and transfer to put toy's packages on {NAME}", got)
+    add_sheets(f"{T}/sheets/job.json")
     n0 = len(LOG)
 
     def finished():
