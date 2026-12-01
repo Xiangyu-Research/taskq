@@ -9,7 +9,7 @@ Read only, except the fixes the project's rules allow without asking. Cancelling
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `<project root>/.claude/taskq/slurm.md` exists, read it first: it holds the cluster's limits (cancellation rules, memory floor, per-user GPUs, submit slots, QOS time limits), the project's own rules and the improvement record of the start prediction, and wins over this file. Machine names and partitions come from `taskq machines names` and the machine table (`jobs.gpu`).
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `<project root>/.claude/taskq/slurm.md` exists, read it first: it holds the cluster's limits (cancellation rules, memory floor, per-user GPUs, submit slots, QOS time limits) and the project's own rules, and wins over this file. Machine names and partitions come from `taskq machines names` and the machine table (`jobs.gpu`).
 
 ## Utilisation
 
@@ -53,7 +53,7 @@ When "Looking back" shows our jobs missed by more than about two hours, or a run
 1. Find the miss: the kept snapshot from before the start is in the state dir under `slurm_eta/<partition>/raw/`. `taskq site eta --replay <file>` reruns it and keeps nothing.
 2. Work out which rule was wrong (end-time estimate, priority growth, per-user limit, backfill reservation, dependency, a hold reason) by comparing the simulated timeline with the starts recorded later.
 3. Change `sites/slurm_eta.py` in the taskq dev checkout, raise `METHOD` by one, and run `taskq site eta --backtest` before and after: keep the change only if both "everyone" and "ours" do not get worse. Add a case to `sites/test_slurm_eta.py`.
-4. Release through `taskq-ship`. Write the change and the backtest numbers before and after into the project's `.claude/taskq/slurm.md` (improvement record).
+4. Release through `taskq-ship`. The commit message is the record: it carries the change and the backtest numbers before and after.
 
 ### Assumptions of the method
 

@@ -1,6 +1,6 @@
 """The READMEs match the code: README.md's command table matches bin/taskq's TREE; field tables are not pasted (taskq machines
 fields prints every schema.py table); the files in the "which files to test after a change" table exist and every test file is
-listed; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own
+listed there or is a source file's own test_<name>; core paths mentioned in the READMEs exist; the timings table matches proto.timings_markdown(). Reads only the core's own
 files; runs sites/mtab.py fields with the fixed config in queue/testdata/.
 """
 import glob
@@ -111,11 +111,16 @@ ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(prot
 blocks = between(TEXT["README.md"], "<!-- tests -->", "<!-- /tests -->")
 ok("README.md has one test table (<!-- tests --> ... <!-- /tests -->)", len(blocks) == 1)
 table = blocks[0] if blocks else ""
-tests = {os.path.basename(p) for d in ("queue", "sites", "sync", "monitor") for p in glob.glob(os.path.join(CORE, d, "test_*"))
-         if p.endswith((".py", ".sh"))}
+DIRS = ("queue", "sites", "sync", "monitor")
+tests = {os.path.basename(p) for d in DIRS for p in glob.glob(os.path.join(CORE, d, "test_*")) if p.endswith((".py", ".sh"))}
+srcnames = {os.path.splitext(os.path.basename(p))[0] for d in DIRS for p in glob.glob(os.path.join(CORE, d, "*"))
+            if p.endswith((".py", ".sh")) and not os.path.basename(p).startswith("test_")}
+own = {t for t in tests if os.path.splitext(t)[0][len("test_"):] in srcnames}
 named = set(re.findall(r"`(test_\w+\.(?:py|sh))`", table))
+ok("README.md states the rule for a file's own test (test_<its name>.py or .sh)", "`test_<its name>.py` or `.sh`" in TEXT["README.md"])
 ok(f"every test file in the test table exists, not found: {sorted(named - tests)}", not named - tests)
-ok(f"every test file appears in the test table at least once, unlisted: {sorted(tests - named)}", not tests - named)
+ok(f"every test file is in the test table or is a source file's own test_<name>, unlisted: {sorted(tests - named - own)}",
+   not tests - named - own)
 srcs = [p for p in re.findall(r"`([\w./-]+)`", table) if "/" in p]
 ok(f"every source file and dir in the test table exists, not found: {[p for p in srcs if not os.path.exists(os.path.join(CORE, p))]}",
    srcs and all(os.path.exists(os.path.join(CORE, p)) for p in srcs))

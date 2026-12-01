@@ -17,7 +17,7 @@ the core, never other core modules.
                      VERIFY   {name: function(spec, src, root)} checks fetched results (a recipe's or step's verify; optional)
                      PICK     {name: function(spec, root) -> [files]} which files of the input dirs to send (a recipe's pick; optional)
   labels.py          PLAN_TITLES  function() -> {analysis number: title} (a hub job label <number> or <number>_... becomes "analysis <number> <title>")
-  readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, sent to other machines over ssh)
+  readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, carried to executors in the bundle)
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
 """
 import importlib.util

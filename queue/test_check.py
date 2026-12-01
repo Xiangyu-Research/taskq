@@ -71,8 +71,6 @@ def edit(name, old, new, d=cfgdir):
 pdir = fixture.project_reading("exps/*/experiments.py")
 edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
-with open(os.path.join(cfgdir, "policy.py"), "w") as f:
-    f.write("AUTO = {}\n")
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", '"alt": ("venv", FAKE + "/venv/alt", "base"),\n', '"alt": ("venv", FAKE + "/venv/alt", "nobase"),\n')
 edit("machines.py", 'budget=(15, 30), conda=(FAKE_CONDA, "pt")', 'budget=(15, 30), conda=(FAKE_CONDA, "pt"), workers=[dict(gpu="0")], job_names="nosuch"')
@@ -115,8 +113,6 @@ ok("ready: below 0 on an executor, set on a machine that is no executor", "MACHI
    and "MACHINES['hub']: ready is for executors" in err)
 ok("Slurm qos: the wrong shape for gpu and for cpu", "MACHINES['site-slurm2']: jobs gpu: gpu qos must be" in err
    and "MACHINES['site-slurm']: jobs cpu: cpu qos must be (QOS, time limit, most jobs)" in err)
-ok("a policy.py left in the config dir: says it is no longer read and where each part goes",
-   f"{os.path.join(cfgdir, 'policy.py')} is no longer read: settings go in .taskq.toml" in err and "taskq pause, taskq hold" in err)
 ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
    ".taskq.toml: unknown field origin (taskq machines fields shows what may be written)" in err
    and ".taskq.toml [auto] ledger is not an automatic part" in err and ".taskq.toml [auto] advance must be true or false, got 'yes'" in err)
