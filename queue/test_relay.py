@@ -2027,7 +2027,7 @@ def test_deploy_safety():
 
 
 def test_site_status_format():
-    """taskq site status prints an executor's queue in the one format of taskq status --queue (taskq.queue_text)."""
+    """taskq site status prints an executor's queue in the one queue format (taskq.queue_text)."""
     import taskq
     sp = dict(env="e1")
     rs = dict(taskq=dict(enabled=True, tasks=[dict(key="a/b", nice=3, state="claimed", note="", spec=sp),

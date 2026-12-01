@@ -13,7 +13,7 @@ executors; finally execute the plan and top up worker jobs. See queue/README.md 
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
     taskq internal archive <key>                   back up this task's store results to the backup machine and verify
     taskq site bundle <name> [--commit C]          build a bundle, push it and switch current
-    taskq site status <name>                       remote queue (the format of taskq status --queue), disk, code and jobs
+    taskq site status <name>                       remote queue (taskq.queue_text), disk, code and jobs
     taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, archive, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones

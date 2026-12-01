@@ -662,7 +662,7 @@ def status(names, as_json=False):
     return 0
 
 
-USAGE = """taskq site agent install <machine>... [--no-cron]   put the agent there (ssh once; the hub's own machine: here) and start it
+USAGE = """taskq site agent install <machine>... [--no-cron]   put the agent there (ssh once) and start it
 taskq site agent start <machine>...                  start it again over ssh (when cron cannot)
 taskq site agent status [<machine>...] [--json]      when each agent last called the hub, its host, python and version"""
 

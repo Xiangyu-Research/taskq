@@ -14,7 +14,8 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
   go idle; batch such changes (comments included) into one push.
 - Never edit a running shell script in place (Write / Edit and `sed -i` both count): write a temp file and `mv` it over.
 - Before releasing a new scheduler script, run it once in a clean environment: `env -i HOME=$HOME PATH=/usr/bin:/bin bin/taskq --project <user repo> plan`
-  (the dry-run form), not only the unit tests.
+  (the dry-run form), not only the unit tests. `plan` runs on the hub: where the hub runs in a container, run it there (`docker exec`,
+  from a checkout at a path the container sees).
 
 ## Skills
 
