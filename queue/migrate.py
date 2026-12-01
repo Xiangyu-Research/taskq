@@ -36,10 +36,13 @@ there (common.format_problem); workers of older bundles never read the stamp. Cu
 """
 import argparse
 import contextlib
+import errno
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -97,6 +100,18 @@ OLD_RELAY_ROWS = ("orphans_at", "held")
 OLD_INTENTS = ("now", "after")
 OLD_NOW_STOP = "(taskq now)"
 OLD_SKIP_FAILED = "failed on "
+# step 7: the content-addressed input path, as format 6 spelled it
+OLD_BLOBS = "blobs"
+OLD_BLOB_NAME = re.compile(r"[0-9a-f]{64}")
+OLD_BLOB_STAT = ".st"
+OLD_PINS = "pins"
+OLD_HASHES = "hashes.db"
+OLD_VIEW_LOCK = "view.lock"
+OLD_INCOMPLETE = ".incomplete"
+OLD_LINKSET = "linkset"
+OLD_VIEWS = "views"
+TMP7 = ".format7" + proto.TMP
+SWEEP7_S = 600
 
 
 def params4(p):
@@ -280,11 +295,245 @@ def root4(ctx, say, dry):
         + (", ".join(os.path.relpath(p, ctx["root"]) for p in files + dirs) or "no old switch files or dirs"))
 
 
+def size7(n):
+    return next((f"{n / f:.1f} {u}" for u, f in (("GB", 1e9), ("MB", 1e6), ("kB", 1e3)) if n >= f), f"{n} B")
+
+
+def to_file7(p, t, st, copy):
+    """Replace symlink p by a hard link of its target t (stat st), or by a copy (temp, fsync, mtime kept) when copy is set or the
+    link is refused; one rename, so p is never missing -> whether it copied."""
+    tmp = p + TMP7
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    try:
+        if not copy:
+            try:
+                os.link(t, tmp)
+            except OSError as e:
+                if e.errno not in (errno.EXDEV, errno.EMLINK, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+                copy = True
+        if copy:
+            with open(t, "rb") as fi, open(tmp, "wb") as fo:
+                shutil.copyfileobj(fi, fo, 1 << 22)
+                fo.flush()
+                os.fsync(fo.fileno())
+            if os.path.getsize(tmp) != st.st_size:
+                raise OSError(errno.EIO, f"copied {os.path.getsize(tmp)} of {st.st_size} bytes")
+            os.chmod(tmp, stat.S_IMODE(st.st_mode))
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.rename(tmp, p)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+    return copy
+
+
+def links7(D, B, R, dry):
+    """Every symlink under data dir D resolving to a file in blobs dir B becomes a real file (to_file7). -> counts; keep: (dev,
+    inode) of the blobs a dry run would link (they stay in use); markers: the half-built view markers (in dirs two levels deep
+    or more, where views are)."""
+    pre = tuple({os.path.join(x, OLD_BLOBS) + "/" for x in (R, os.path.realpath(R))} | {os.path.realpath(B) + "/"})
+    rb = os.path.realpath(B) + "/"
+    n = dict(linked=0, copied=0, copy_bytes=0, other=0, dangling=[], failed=[], keep=set(), markers=[])
+    stack = [D] if os.path.isdir(D) else []
+    while stack:
+        d = stack.pop()
+        try:
+            ents = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            n["failed"].append(f"{os.path.relpath(d, D)}: {e.strerror}")
+            continue
+        dev = None
+        for e in ents:
+            if not e.is_symlink():
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                elif e.name == OLD_INCOMPLETE and os.sep in os.path.relpath(d, D) and e.is_file(follow_symlinks=False):
+                    n["markers"].append(e.path)
+                continue
+            rel = os.path.relpath(e.path, D)
+            try:
+                t = os.path.normpath(os.path.join(d, os.readlink(e.path)))
+            except FileNotFoundError:
+                continue
+            if not t.startswith(pre):
+                t = os.path.realpath(e.path)
+                if not t.startswith(rb):
+                    n["other"] += 1
+                    continue
+            try:
+                st = os.stat(t)
+            except (FileNotFoundError, NotADirectoryError):
+                n["dangling"].append(f"{rel} -> {t}")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                n["other"] += 1
+                continue
+            if dev is None:
+                dev = os.stat(d).st_dev
+            copy = st.st_dev != dev
+            if not dry:
+                try:
+                    copy = to_file7(e.path, t, st, copy)
+                except OSError as x:
+                    n["failed"].append(f"{rel}: {x.strerror or x}")
+                    continue
+            elif not copy:
+                n["keep"].add((st.st_dev, st.st_ino))
+            n["copied" if copy else "linked"] += 1
+            n["copy_bytes"] += st.st_size if copy else 0
+    return n
+
+
+def sweep7(B, keep, dry, until):
+    """Under blobs dir B remove the blob files with one link (no data path uses them; keep: (dev, inode) to leave), every record,
+    temp files (other names with a dot) and the dirs left empty, until time.monotonic() passes until -> counts."""
+    n = dict(blobs=0, bytes=0, records=0, temps=0, kept=0, kept_bytes=0, cut=False)
+    stack = [B] if os.path.isdir(B) else []
+    while stack:
+        d = stack.pop()
+        try:
+            ents = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        for e in ents:
+            if time.monotonic() >= until:
+                n["cut"] = True
+                return n
+            if e.is_dir(follow_symlinks=False):
+                stack.append(e.path)
+                continue
+            if e.name.endswith(OLD_BLOB_STAT):
+                kind = "records"
+            elif OLD_BLOB_NAME.fullmatch(e.name):
+                try:
+                    x = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(x.st_mode) or x.st_nlink > 1 or (x.st_dev, x.st_ino) in keep:
+                    n["kept"] += 1
+                    n["kept_bytes"] += x.st_size
+                    continue
+                kind = "blobs"
+                n["bytes"] += x.st_size
+            elif "." in e.name:
+                kind = "temps"
+            else:
+                continue
+            n[kind] += 1
+            if not dry:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(e.path)
+        if not dry and d != B:
+            with contextlib.suppress(OSError):
+                os.rmdir(d)
+    return n
+
+
+def root7(ctx, say, dry):
+    R = ctx["root"]
+    D, B, S = (os.path.join(R, x) for x in (proto.ROOT["data"], OLD_BLOBS, proto.ROOT["state"]))
+    w = "would be " if dry else ""
+    n = links7(D, B, R, dry)
+    say(f"data: {n['linked']} symlinks into {OLD_BLOBS}/ {w}replaced by a hard link of their blob"
+        + (f", {n['copied']} by a copy ({size7(n['copy_bytes'])}, another filesystem)" if n["copied"] else "")
+        + f"; {n['other']} symlinks elsewhere left")
+    if n["dangling"]:
+        say(f"data: {len(n['dangling'])} dangling symlinks into {OLD_BLOBS}/ left: " + "; ".join(n["dangling"][:5]))
+    if n["failed"]:
+        msg = f"{len(n['failed'])} paths under {D} could not be read or rewritten: " + "; ".join(n["failed"][:5])
+        if not dry:
+            raise Stop(msg + f" (nothing removed from {OLD_BLOBS}/ yet; fix them, then run again)")
+        say("data: " + msg)
+    if not dry:
+        for p in n["markers"]:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(p)
+    say(f"data: {len(n['markers'])} half-built view markers ({OLD_INCOMPLETE}) {w}removed")
+    old = [os.path.join(S, x) for x in (OLD_PINS, OLD_VIEW_LOCK, *(OLD_HASHES + y for y in ("", "-wal", "-shm", "-journal")))]
+    old = [p for p in old if os.path.lexists(p)]
+    if not dry:
+        for p in old:
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+    say(f"state: {w}removed: " + (", ".join(os.path.relpath(p, R) for p in old) or "nothing (none there)"))
+    if not os.path.isdir(B):
+        say(f"{OLD_BLOBS}: none here")
+        return
+    s = sweep7(B, n["keep"], dry, time.monotonic() + SWEEP7_S)
+    say(f"{OLD_BLOBS}: {s['blobs']} blob files no data path uses {w}removed ({size7(s['bytes'])}), {s['records']} records "
+        f"({OLD_BLOB_STAT}) and {s['temps']} temp files {w}removed"
+        + (f"; stopped after {SWEEP7_S} s, the rest goes with {B}" if s["cut"] else ""))
+    left = "" if s["cut"] else f"{s['kept']} files ({size7(s['kept_bytes'])}) {'would stay' if dry else 'stay'}: hard links of data files; "
+    say(f"{OLD_BLOBS}: {left}remove {B} by hand once the trainings started before the cutover have ended")
+
+
+def hub7(ctx, say, dry):
+    import db as D
+    import relay_store as ST
+    n = dict(sets=0, recs=0, cold=0, used=0, views=False)
+    db = D.connect(ro=dry)
+    if db is not None:
+        def dump(v):
+            return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+
+        try:
+            with D.tx(db) if not dry else contextlib.nullcontext():
+                for i, body in db.execute("SELECT id, links FROM linkset").fetchall():
+                    v = json.loads(body)
+                    if isinstance(v, dict):
+                        n["sets"] += 1
+                        if not dry:
+                            db.execute("UPDATE linkset SET links=? WHERE id=?", (dump(sorted(v)), i))
+                used = {}
+                for site, key, body in db.execute("SELECT site, key, body FROM placed").fetchall():
+                    b = json.loads(body)
+                    used.setdefault(site, set()).update(*(b.get(f) or [] for f in ("views", "placed", "outs", "cleanup")))
+                    if OLD_LINKSET in b:
+                        n["recs"] += 1
+                        if not dry:
+                            db.execute("UPDATE placed SET body=? WHERE site=? AND key=?",
+                                       (dump({"files" if k == OLD_LINKSET else k: v for k, v in b.items()}), site, key))
+                row = db.execute("SELECT body FROM relay WHERE name=?", (OLD_VIEWS,)).fetchone()
+                if row:
+                    n["views"] = True
+                    c = db.execute("SELECT body FROM relay WHERE name='cold'").fetchone()
+                    cold = json.loads(c[0]) if c else {}
+                    for m, vs in json.loads(row[0]).items():
+                        u = used.get(m, set())
+                        anc = ST.ancestors(u)
+                        for rel, t in vs.items():
+                            if ST.overlaps(rel, u, anc):
+                                n["used"] += 1
+                            else:
+                                n["cold"] += 1
+                                cold.setdefault(m, {}).setdefault(rel, t)
+                    if not dry:
+                        if cold:
+                            db.execute("INSERT INTO relay(name, body) VALUES('cold', ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body",
+                                       (dump(cold),))
+                        db.execute("DELETE FROM relay WHERE name=?", (OLD_VIEWS,))
+        finally:
+            db.close()
+    w = "would be " if dry else ""
+    say(f"hub database: {n['sets']} input link sets {w}rewritten to their sorted paths, {n['recs']} key records "
+        f"{'would have' if dry else 'had'} {OLD_LINKSET} renamed to files (same id)")
+    say("hub database: view registry " + (f"{w}removed: {n['cold']} views no key record uses {w}moved to cold (time kept), "
+                                           f"{n['used']} still used by a key record dropped" if n["views"] else "already gone"))
+
+
 STEPS = [Step(4, "release 2: smoke tasks, executor switch files, per-machine failure records, retired logs and locks removed; "
                  "task params relay -> verify, machines -> place", hub=hub4, root=root4),
          Step(5, "hub jobs and resident workers: the hub's record of seen pueue tasks and its pueue-add scripts removed", hub=hub5),
          Step(6, "hub loop without watches or due times: the hub's watch.json, its meta pass_due and old wake files, the agents' "
-                 "watch files removed", hub=hub6, root=root6)]
+                 "watch files removed", hub=hub6, root=root6),
+         Step(7, "inputs as plain files by path: each data symlink into the blobs becomes a hard link of its blob; unused blobs, their "
+                 "records, pins, view markers, the view lock and the sha256 cache removed; input link sets become path lists, the view "
+                 "registry becomes cold paths",
+              hub=hub7, root=root7)]
 assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
 
 

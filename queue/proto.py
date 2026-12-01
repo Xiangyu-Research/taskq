@@ -47,7 +47,7 @@ MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers
 # this code run only where the stamp says exactly FORMAT (common.format_problem); taskq self migrate runs the numbered steps
 # up to FORMAT and writes the stamps. No stamp is format 0 (state from before stamps). A format change bumps FORMAT and adds
 # its step to migrate.STEPS in the same commit; code of older bundles does not read the stamp.
-FORMAT = 6
+FORMAT = 7
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
 SNAPSHOTS = "snapshots"  # under the hub state dir: <time>-format<N>/ copies of the hub database and stamp self migrate takes before applying
