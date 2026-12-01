@@ -883,7 +883,7 @@ def main(argv):
         return _main(cmd, args)
     except SpecError as e:
         print(f"spec.py: {e}", file=sys.stderr)
-        return 2
+        return P.EXIT["done_bad"]
     except OSError as e:
         if cmd != "done":
             raise
