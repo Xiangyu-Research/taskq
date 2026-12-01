@@ -346,7 +346,7 @@ def rtask(inputs, local, **e):
     args = ["command", "key=t/one", "env=stats", "out=jobs/t", "done=DONE", f"inputs={json.dumps(inputs)}",
             f"res={json.dumps(dict(local_inputs=local))}",
             'cmd=cat "$TASK_INPUTS_ROOT/in/ds1/dataset.json" > "$TASKQ_DATA/jobs/t/seen"; echo "$TASK_INPUTS_ROOT" > "$TASKQ_DATA/jobs/t/root"; touch "$TASKQ_DATA/jobs/t/DONE"']
-    envx = dict(os.environ, TASKQ_DATA=DATA, RUN_TASK_TRIES="1", TMPDIR=TMP, PATH=BIN + ":" + os.environ["PATH"], STAGE_KEEP_GB="0", **e)
+    envx = dict(os.environ, TASKQ_DATA=DATA, TASK_JOBTAG="t-1", TMPDIR=TMP, PATH=BIN + ":" + os.environ["PATH"], STAGE_KEEP_GB="0", **e)
     envx.pop("SLURM_JOB_ID", None)
     envx.update(e)
     shutil.rmtree(OUT, ignore_errors=True)

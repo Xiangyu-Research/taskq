@@ -95,18 +95,12 @@ reset; source_it "$T/bin" SLURM_JOB_ID=1003
 sleep 0.3; check "no CUDA_VISIBLE_DEVICES: does not start" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1004 CUDA_VISIBLE_DEVICES=0 SLURM_STEP_ID=1
 sleep 0.3; check "srun step: does not start" test "$(lines)" -eq 0
-reset; source_it "$T/bin" SLURM_JOB_ID=1005 CUDA_VISIBLE_DEVICES=0 TASKQ_TEST_FAKEBIN=1
-sleep 0.3; check "test env TASKQ_TEST_FAKEBIN: does not start" test "$(lines)" -eq 0
-reset; source_it "$T/bin" SLURM_JOB_ID=1006 CUDA_VISIBLE_DEVICES=0 QUEUE_TEST_DIR=$T
-sleep 0.3; check "test env QUEUE_TEST_DIR: does not start" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1014 CUDA_VISIBLE_DEVICES=0 TASKQ_CONFIG=$T/conf_nopad \
     TASKQ_GPU_PAD_FLOOR_MIB=1 TASKQ_GPU_PAD_TARGET_MIB=2 TASKQ_GPU_PAD_HIGH_MIB=3
 sleep 0.3; check "no gpu_pad in the machine table: does not start (thresholds in the environment are not read)" test "$(lines)" -eq 0
 reset; source_it "$T/bin" SLURM_JOB_ID=1015 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD_FLOOR_MIB=9 FAKE_PAD_ENV=1
 waitfor 20 '(( $(lines) >= 1 ))'; sleep 0.3
 check "thresholds from the machine table gpu_pad: starts with them" bash -c "test $(lines) -eq 1 && grep -q 'floor=1 target=2 high=3' '$T/args'"
-reset; source_it "$T/bin" SLURM_JOB_ID=1007 CUDA_VISIBLE_DEVICES=0 TASKQ_GPU_PAD=0
-sleep 0.3; check "TASKQ_GPU_PAD=0: does not start" test "$(lines)" -eq 0
 reset; mkdir -p "$(dirname "$SWITCH")"; echo "$OFF" > "$SWITCH"
 source_it "$T/bin" SLURM_JOB_ID=1008 CUDA_VISIBLE_DEVICES=0
 sleep 0.3; check "switched off by the hub (taskq pad off, in the root's overrides file): does not start" test "$(lines)" -eq 0

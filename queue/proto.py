@@ -104,7 +104,7 @@ PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent (spec.eta_at
 DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
 STALL_LINE = "STALLED"         # a part log line starting with it = stopped by the worker as stalled (consume.py writes and counts)
 
-# ---------------- GPU usage records (monitor/gpu_log.sh writes; run_task.sh's TASK_GPU_IDLE and the pass read) ----------------
+# ---------------- GPU usage records (monitor/gpu_log.sh writes; the pass reads) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
 GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs, so a second start exits
@@ -563,7 +563,6 @@ ENV = dict(
     TASKQ_HEARTBEAT=("run", "hub deployment: URL taskq hub run fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop"),
     TASKQ_HOME=("run", "where install.sh clones taskq (default HOME_DIR)"),
     TASKQ_ORIGIN=("run", "where install.sh clones from (default the GitHub repo)"),
-    TASKQ_GPU_PAD=("run", "0 = no GPU pad for this job (set by inference and analysis scripts)"),
     TASKQ_GPU_PAD_STARTED=("run", "GPU pad already started (set by gpu_pad_start.sh to avoid starting twice)"),
     TASKQ_LIB=("run", "the scheduler core's queue/ dir (run_task.sh sets it for the task's command and puts the core's bin/ first on PATH)"),
     TASKQ_TASK=("run", "key of the task whose command this process runs (run_task.sh sets it for the command); hub queue edits (HUB_EDITS) and hub database writes (note, notify, notice) refuse to write under the executor root TASKQ_ROOT points at when it is set"),
@@ -572,10 +571,9 @@ ENV = dict(
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, Slurm job submission, relay_remote.prefix and clock entries); when unset the unique hostname match"),
-    TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
+    TASKQ_HEAD_CMD=("test", "replaces the worker's look at code/current (a new bundle): its output stands for the bundle in use"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
-    TASKQ_TEST_FAKEBIN=("test", "dir holding fake commands"),
     TASKQ_LAST=("test", "replaces the state dir's last"),
     TASKQ_LOCK_WAIT=("test", "retry interval while waiting for a lock (seconds, default 0.5)"),
     TASKQ_LOCK_KEEP=("test", "how often a held queue lock is touched (seconds, default 30)"),
@@ -593,7 +591,6 @@ HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_
 HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms")  # ooms: the
 # job's OOM kill count when the run started (absent from an older worker: counted from the handoff)
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK); worker_start.sh keeps going without a worker env when set")
-ENV["TASKQ_ADMITTED"] = ("run", "1 = the consumer checked the GPU before claiming (gpu_idle plugin); run_task.sh no longer waits for it")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
@@ -606,10 +603,10 @@ HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", 
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
 ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
-# gpu_pad.py arguments (test), defaults on its command line
-for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB", "CHUNK_MIB", "MIN_FREE_MIB", "MIN_TRAIN_MIB", "MIN_TOTAL_MIB", "INTERVAL",
-           "SETTLE", "START_HOLD", "RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
-    ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad.py argument, default on its command line")
+for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB"):
+    ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad threshold from the machine table's gpu_pad (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
+for _k in ("RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
+    ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad_start.sh restart setting, default in it")
 
 # ---------------- env vars of workers and tasks (not TASKQ_*: a task's own command reads several of them) ----------------
 # role -> (name, kind as in ENV, who sets it and what it means). A worker inherits them from its launcher, run_task.sh from the worker,
@@ -619,29 +616,21 @@ RUN_ENV = dict(
     worker=("WORKER_ID", "run", "the worker's name: its machine table id <machine>-<worker> (its resident worker command sets it, "
                                 "sites/mtab.worker_env); a Slurm worker takes its job id instead"),
     device=("WORKER_DEVICE", "run", "gpu or cpu: which tasks the worker claims (resident worker command); unset = gpu"),
-    gpu_idle=("TASK_GPU_IDLE", "run", "minutes no one else may have used the worker's GPU in the GPU usage records before a task starts: "
-                                      "the machine table worker's idle (resident worker command); the gpu_idle plugin checks it before "
-                                      "claiming, run_task.sh started by hand waits for it"),
-    wait_gpu=("TASK_WAIT_GPU", "run", "most minutes run_task.sh waits for a busy GPU: spec.py shell sets it from the task's res.wait_gpu "
-                                      "(empty = wait forever); the resident worker command sets the machine table worker's wait"),
     key=("TASK_KEY", "run", "the task's name: the worker sets it for run_task.sh (spec.py shell sets it there too)"),
     jobtag=("TASK_JOBTAG", "run", "the job name in the task's part log name and first line: the worker's name, plus -<start time> for a "
-                                  "resident worker (the worker sets it); set = started by a worker: one try, and the training stops once "
-                                  "the worker is gone; unset = <hostname>-<time>"),
+                                  "resident worker (the worker sets it; run_task.sh does not start without it); the training stops once "
+                                  "the worker is gone"),
     part=("TASK_PART", "run", "the part number in the part log name (the worker sets 1); unset = 1"),
     cpus=("TASK_CPUS", "run", "cores for this task: the worker's cores divided by its slots (the worker sets it)"),
     inputs_root=("TASK_INPUTS_ROOT", "run", "where the task's command reads its inputs, at the same relative paths as in the data dir: "
                                             "the data dir, or a node-local copy (res.local_inputs with TASKQ_STAGE_ROOT); run_task.sh sets it"),
     test_gpu=("WORKER_TEST_GPU", "test", "replaces the GPU records the gpu_share plugin reads: average utilisation, records, MiB used, MiB total"),
-    tries=("RUN_TASK_TRIES", "test", "replaces how many times run_task.sh tries a failing command"),
-    poll=("RUN_TASK_POLL", "test", "replaces run_task.sh's wait before trying again (seconds)"),
-    gpu_poll=("RUN_TASK_GPU_POLL", "test", "replaces how often run_task.sh checks a busy GPU (seconds)"),
     stop_wait=("RUN_TASK_STOP_WAIT", "test", "replaces how long run_task.sh waits for stopped training before forcing it (seconds)"),
     boss_poll=("RUN_TASK_BOSS_POLL", "test", "replaces how often run_task.sh's watcher checks that its worker is still there (seconds)"),
 )
 RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
 # shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out and safe from it too
-SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE", wait_gpu="TASK_WAIT_GPU",
+SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
                   inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS")
 
 
@@ -681,8 +670,8 @@ ENV_STATE = dict(
     not_spec="not spec-built",
 )
 
-# ---------------- env build marker files (sites/envs.py's build script and site_ops.py env_mark write them; envs.py and site_ops.py
-# env_states read them) ----------------
+# ---------------- env build marker files (sites/envs.py's build script and site_ops.py env_mark write them; site_ops.py
+# env_states reads them) ----------------
 # <env><suffix> in the marker dir (an executor's ROOT["envs_ok"]): ok holds the hash built; building and failed one line in the formats below
 ENV_MARK = dict(ok=".ok", failed=".failed", building=".building", log=".log")
 ENV_BUILDING_FMT = "%s %d"            # .building: hash, start time (epoch seconds)
@@ -889,7 +878,7 @@ def sh_vars():
            "TQ_STALE_BEAT": STALE_BEAT, "TQ_FRESH_LOG": FRESH_LOG, "TQ_BEAT": BEAT,
            "TQ_GPU_LOG_FILE": GPU_LOG_FILE, "TQ_GPU_LOG_PID": GPU_LOG_PID, "TQ_PROGRESS_FILE": PROGRESS_FILE,
            "TQ_LOG_HEAD_FMT": LOG_HEAD_FMT, "TQ_LOG_ENDED_FMT": LOG_ENDED_FMT, "TQ_LOG_NOT_STARTED_FMT": LOG_NOT_STARTED_FMT,
-           "TQ_LOG_GPU_BUSY_FMT": LOG_GPU_BUSY_FMT, "TQ_LOG_UNREADABLE": LOG_UNREADABLE}
+           "TQ_LOG_UNREADABLE": LOG_UNREADABLE}
     out.update({f"TQ_GPU_PAD_{x[1:].upper()}": x for x in GPU_PAD_FILES})  # TQ_GPU_PAD_MIB, _READY, _START
     out["TQ_LOG_PART"] = LOG_PART
     out["TQ_GPU_PAD_DIR"] = GPU_PAD_DIR

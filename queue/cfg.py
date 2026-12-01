@@ -293,7 +293,7 @@ def cron(machine=None):
 
 
 def gpu_log_dir():
-    """This machine's GPU usage records (monitor/gpu_log.sh writes, TASK_GPU_IDLE reads): GPU_LOG_DIR > GPU_LOG_SUB in
+    """This machine's GPU usage records (monitor/gpu_log.sh writes them): GPU_LOG_DIR > GPU_LOG_SUB in
     this machine's own state dir (machine_state)."""
     return os.path.expanduser(os.environ.get("GPU_LOG_DIR") or "") or machine_state(_proto().GPU_LOG_SUB)
 

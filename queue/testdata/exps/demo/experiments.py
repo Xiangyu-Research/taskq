@@ -30,7 +30,7 @@ T0_ENS = "demo/analysis/D101_alpha/V_save__PlanM__full/" + ENS_TAG  # t0's ensem
 T18_ENS = "demo/analysis/D132_alpha_s18/V_save__PlanM__full/" + ENS_TAG
 
 # ---------------- per-part steps (after) ----------------
-INFER = dict(name="infer", place=["site-slurm", "site-res"], label="inference", quiet=True, nice=-100, env="base", verify="toy_infer", res=dict(wait_gpu=120), out_gb=75,
+INFER = dict(name="infer", place=["site-slurm", "site-res"], label="inference", quiet=True, nice=-100, env="base", verify="toy_infer", out_gb=75,
              cmd="bash " + QR + "/testdata/bin/infer_task.sh {data}/" + M + " {frag}",
              out="preds/{model}/frag_{frag}", done="MANIFEST.json", temp="*/*.prob",
              inputs=[M + "/frag_{frag}/final.ckpt", M + "/dataset.json", M + "/plans.json", "raw/holdout/A/inputs"],

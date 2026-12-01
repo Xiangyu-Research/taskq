@@ -34,7 +34,7 @@ MACHINES = {
                        conda=(FAKE_CONDA, "w0"), envs={"base": ("conda", "w0"), "alt": ("venv", FAKE + "/venv/alt", "base"),
                                                        "alt2": ("venv", FAKE + "/venv/alt2", "base"), "stats": ("conda", "stats0")},
                        workers=[dict(gpu="1"),
-                                dict(gpu="0", idle=60),
+                                dict(gpu="0"),
                                 dict(cpus=8)],
                        disk=("/mnt/disk1", 40, 15), gpu_log=True, budget=(100, 50),
                        task_vars=WS_TASK_VARS, ready=2),

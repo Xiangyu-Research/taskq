@@ -52,7 +52,7 @@ S = proto.safe(KEY)
 write(f"{S}__1001_part1.log", head(1001, 1) + "2026-11-01 10:00:05 start\nEpoch 3\n"
       f"{proto.STALL_LINE} 2026-11-01 12:00:00: log and output dir unchanged for 30 minutes, job 1001 stopped it\n")
 write(f"{S}__1002_part1.log", head(1002, 1, t="2026-11-02 08:00:00") + "2026-11-02 09:00:00 some output\n")
-write(f"{S}__gpu-host-202611030900_part2.log", head("gpu-host-202611030900", 2, t="2026-11-03 09:00:00")
+write(f"{S}__site-res-gpu1-202611030900_part2.log", head("site-res-gpu1-202611030900", 2, t="2026-11-03 09:00:00")
       + "2026-11-03 09:10:00 command ended (exit 1), not done (attempt 1)\n2026-11-03 09:15:00 command ended (exit 0), not done (attempt 2)\n")
 write(f"{S}__1004_part1.log", head(1004, 1, t="2026-11-04 08:00:00", env="unknown") + "2026-11-04 08:00:00 not started: this machine has no env x\n")
 write(f"{S}__1005_part1.log", head(1005, 1, t="2026-11-05 07:00:00") + f"{proto.DONE_LINE} 2026-11-05 09:30:00\n")
@@ -87,16 +87,16 @@ while any(j["state"] == "running" for j in jobs.jobs(JD)) and time.time() - t0 <
 r = L.collect(KEY, D)
 A = r["attempts"]
 ok("only this task's parts (8, by start time)", [a["job"] for a in A] ==
-   ["1001", "1002", "gpu-host-202611030900", "1004", "1005", "1006", "1007", "1008"], [a["job"] for a in A])
+   ["1001", "1002", "site-res-gpu1-202611030900", "1004", "1005", "1006", "1007", "1008"], [a["job"] for a in A])
 st = {a["job"]: a["state"] for a in A}
-ok("states", st == {"1001": "stalled", "1002": "ended", "gpu-host-202611030900": "not_done", "1004": "not_started", "1005": "done",
+ok("states", st == {"1001": "stalled", "1002": "ended", "site-res-gpu1-202611030900": "not_done", "1004": "not_started", "1005": "done",
                     "1006": "running", "1007": "gpu_busy", "1008": "unreadable"}, st)
 ok("every state has a description", all(a["state"] in proto.TASKLOG_STATES for a in A))
 a = A[2]
 ok("job name without part number, part, host, env, code, start", (a["job"], a["part"], a["host"], a["env"], a["code"], a["start"]) ==
-   ("gpu-host-202611030900", 2, "node1", "base", "abc1234", "2026-11-03 09:00:00"), a)
+   ("site-res-gpu1-202611030900", 2, "node1", "base", "abc1234", "2026-11-03 09:00:00"), a)
 ok("several command ends: the last one wins", (a["exit"], a["end"]) == (0, "2026-11-03 09:15:00"), a)
-ok("machine label from the job name (plain numbers are the shared prefix of Slurm labels, others by hostname)", A[0]["machine"] == "Slurm" and a["machine"] == "res", (A[0]["machine"], a["machine"]))
+ok("machine label from the job name (plain numbers are the shared prefix of Slurm labels, a resident worker id-time is its machine)", A[0]["machine"] == "Slurm" and a["machine"] == "res", (A[0]["machine"], a["machine"]))
 ok("stalled: end time and reason", (A[0]["end"], A[0]["note"]) == ("2026-11-01 12:00:00", "log and output dir unchanged for 30 minutes, job 1001 stopped it"), A[0])
 ok("no end: last is the last line with a time", (A[1]["end"], A[1]["last"]) == (None, "2026-11-02 09:00:00"), A[1])
 ok("not started: reason", A[3]["note"] == "this machine has no env x" and A[3]["env"] == "unknown", A[3])
@@ -122,7 +122,7 @@ env["TASKQ_DATA"] = D
 p = subprocess.run([sys.executable, tq, "log", KEY], capture_output=True, text=True, env=env)
 ok("taskq log without --data: refused (taskq show --log is the everyday form)", p.returncode == 2 and "--data" in p.stderr, p.stderr)
 p = subprocess.run([sys.executable, tq, "show", KEY, "--log"], capture_output=True, text=True, env=env)
-ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job gpu-host-202611030900 (res)" in p.stdout
+ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job site-res-gpu1-202611030900 (res)" in p.stdout
    and "stopped by the worker as stalled" in p.stdout and "3 event log rows about it" in p.stdout
    and "1 hub jobs (output: taskq jobs log <id>):" in p.stdout and f"job {J1}  failed 3  relay_fetch:{KEY}  (fetch from site-res)" in p.stdout,
    p.stdout + p.stderr)

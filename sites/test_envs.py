@@ -146,19 +146,26 @@ ok("the generated script passes bash -n", all(subprocess.run(["bash", "-n"], inp
                                 for n in ("base", "alt")))
 
 # ---------- states ----------
-def fake(txt):
-    return lambda name, cmd, timeout, input=None: (0, txt, "")
+def fake(rows):
+    def op(name, what, data, timeout=None):
+        assert what == "env_states" and data["env_root"] == M.env_root(name) and sorted(data["envs"]) == ["alt", "base"], (what, data)
+        return dict(envs_st={k: dict(dict(ok="", failed="", building="", active=False), **v) for k, v in rows.items()}, now=now)
+    return op
+
+
+def failed(name, what, data, timeout=None):
+    raise RuntimeError("env_states failed")
 
 
 now = 2_000_000_000
-st = E.states("tsite", run=fake(f"ENV|base|{h}|||1\nENV|alt||||0\nNOW|{now}\n"))
+st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, active=True), alt={})))
 ok("states: ok, not built, a conda one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
 uh = M.spec_hash("alt")
-st = E.states("tsite", run=fake(f"ENV|base|{'0'*64}|||1\nENV|alt||{uh}||0\nNOW|{now}\n"))
+st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt=dict(failed=uh))))
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
-st = E.states("tsite", run=fake(f"ENV|base|||{h} {now - 60}|0\nENV|alt|||{uh} {now - 7 * 3600}|0\nNOW|{now}\n"))
+st = E.states("tsite", run_op=fake(dict(base=dict(building=f"{h} {now - 60}"), alt=dict(building=f"{uh} {now - 7 * 3600}"))))
 ok("states: building, building for a long time", st["base"] == "building" and st["alt"] == "building (may have stopped)")
-ok("unreachable → None", E.states("tsite", run=lambda *a, **k: (255, "", "")) is None)
+ok("unreachable or the read failed → None", E.states("tsite", run_op=failed) is None)
 
 # ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
 import contextlib  # noqa: E402

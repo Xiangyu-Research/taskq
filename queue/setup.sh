@@ -58,14 +58,9 @@ printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.
     | python3 "$CORE/sync/agent.py" clock "$me"
 AG=${TASKQ_AGENT_HOME:-$HOME}/.local/share/taskq/agent.py hub=
 [[ " $($M names hub) " == *" $me "* ]] && hub=1
-if command -v crontab > /dev/null; then
-    cur=$(crontab -l 2> /dev/null || true)
-    new=$(printf '%s\n' "$cur" | { if [[ -n $hub ]]; then grep -v -- "# taskq-agent $me\$"; else cat; fi; } || true)
-    [[ $new == "$cur" ]] || printf '%s\n' "$new" | crontab -
-    if [[ -z $hub && -f $AG ]]; then
-        python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)" "$AG"
-        python3 "$AG" ensure "$me" || echo "$me: the agent did not start" >&2
-    fi
+if [[ -z $hub && -f $AG ]] && command -v crontab > /dev/null; then
+    python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)" "$AG"
+    python3 "$AG" ensure "$me" || echo "$me: the agent did not start" >&2
 fi
 if [[ -n $hub ]]; then echo "$me: the hub, its clock runs under taskq hub run"
 elif [[ ! -f $AG ]]; then echo "$me: no agent installed, its clock does not run until taskq site agent install $me (on the hub)" >&2; fi

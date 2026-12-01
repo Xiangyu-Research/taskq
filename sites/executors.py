@@ -2,11 +2,11 @@
 that implements it: resident (sites/resident.py, workers that stay up) and slurm (sites/slurm.py, worker jobs). The core reaches
 a type only through of(name) and get(type). Standard library only: site_ops.py loads it on the executor.
 
-Every type provides the names in INTERFACE (run: fn(command) -> (exit code, output), run on that machine; m: its table entry):
+Every type provides (run: fn(command) -> (exit code, output), run on that machine; m: its table entry):
   RESIDENT                     True when its workers are resident, one per workers entry of the table (slots);
                                only such types may write workers
   check(name, m)               -> [problem]: what this type needs in the entry as written (taskq check)
-  workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots, idle, wait)] (mtab.workers; m with defaults)
+  workers(name, m)             -> [dict(name, id, kind, gpu, cpus, slots)] (mtab.workers; m with defaults)
   status_args(name)            -> {arg: value} the hub adds to site_ops status's args
   read_status(A)               -> raw scheduler state (JSON-able) or None; runs on the executor inside site_ops status (A: its args)
   parse_status(name, raw)      -> {field: value} merged into the remote status (relay.parse_sched; raw is never None); a
@@ -30,33 +30,22 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 
-BUILTIN = {"resident": "resident", "slurm": "slurm"}  # type -> module in sites/, imported when first used
-INTERFACE = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start",
-             "env_launch", "worker_cmd")
-TYPES = dict(BUILTIN)
-
-
-def types():
-    """{type: module (or its module name until it is used)}."""
-    return TYPES
+TYPES = {t: importlib.import_module(t) for t in ("resident", "slurm")}
 
 
 def get(t):
-    """The module of type t; None or not registered -> None."""
-    v = types().get(t) if t is not None else None
-    if isinstance(v, str):
-        v = TYPES[t] = importlib.import_module(v)
-    return v
+    """The module of type t; None or not a type -> None."""
+    return TYPES.get(t)
 
 
 def of(name):
     """The type module of machine name (by its scheduler); no scheduler -> None, an unregistered one -> LookupError."""
     t = cfg.mtab().MACHINES[name].get("scheduler")
-    if t is not None and t not in types():
-        raise LookupError(f"{name}: scheduler {t!r} is not an executor type ({', '.join(types())})")
+    if t is not None and t not in TYPES:
+        raise LookupError(f"{name}: scheduler {t!r} is not an executor type ({', '.join(TYPES)})")
     return get(t)
 
 
 def resident():
     """Types whose workers are resident (RESIDENT)."""
-    return [t for t in types() if getattr(get(t), "RESIDENT", False)]
+    return [t for t, x in TYPES.items() if x.RESIDENT]

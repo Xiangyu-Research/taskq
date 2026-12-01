@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm, code updates, bundles, gpu_stats / pad_now
+# Simulated tests for the worker (worker_start.sh → consume.py, like test_worker.sh): resident outside Slurm, bundles, gpu_stats / pad_now
 #   bash queue/test_worker_code.sh        WORKER_TEST_ONLY="6 6e" runs only these cases
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,19 +10,17 @@ T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor
 source "$HERE/testdata/worker_harness.sh"
-HEADCMD="cat $T/head"
 
 # 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
-#    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming (RUN_TASK_TRIES=1: outside Slurm run_task.sh retries 3 times itself); exit 0 when the commit changes with nothing running, and wait for training to finish when it changes while running
+#    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming
 if want 6; then
 mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,memory.used* ]] && echo "1, 0"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
-echo a > "$T/head"
 reset
 table << EOF
 t/a base
 t/b base
 EOF
-(TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=1 TASKQ_HEAD_CMD=$HEADCMD PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
+(TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=1 PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
 wpid=$!
 waitfor 60 '[[ $(grep -c ^end $T/train.log) == 2 ]]'
 check "outside Slurm: one at a time per slots (no second even when the GPU is idle), both finish one after the other" '[[ $(sed -n 2p $T/train.log) == end* && $(grep -c ^end $T/train.log) == 2 ]] && grep -q "job site-res-gpu1 @ .*at most 1 at once.*time limit none" $T/w6.out'
@@ -35,34 +33,16 @@ waitfor 20 'grep -q "queue error" $T/w6.out'
 sleep $(( TASKQ_ERR_MAX + 1 ))
 check "outside Slurm: does not exit when the queue keeps failing past ERR_MAX" 'kill -0 $wpid 2> /dev/null && grep -q "queue error" $T/w6.out && ! grep -q "queue kept failing" $T/w6.out'
 mv "$TASKQ_DIR/tasks.jsonl.bak" "$TASKQ_DIR/tasks.jsonl"
-echo b > "$T/head"
-waitfor 15 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "outside Slurm: exits when the commit changes while idle (exit 0)" '[[ $rc == 0 ]] && grep -q "code updated" $T/w6.out && grep -q "exiting; relay.py restarts it with the new code" $T/w6.out'
+kill -TERM $wpid; wait $wpid 2> /dev/null
 fi
 
 if want 6d; then
 reset
 : > "$TASKQ_DIR/tasks.jsonl"
-echo b > "$T/head"
-(WORKER_ID=site-res-gpu1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 TASKQ_HEAD_CMD=$HEADCMD exec bash "$HERE/worker_start.sh") > "$T/w6d.out" 2>&1 &
+(WORKER_ID=site-res-gpu1 TASKQ_IDLE_POLL=1 TASKQ_IDLE_EXIT=2 exec bash "$HERE/worker_start.sh") > "$T/w6d.out" 2>&1 &
 wpid=$!
 waitfor 20 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "outside Slurm: exits after idling past IDLE_EXIT (exit 0)" '[[ $rc == 0 ]] && grep -q "exiting (the next pass starts it again when there are tasks ready)" $T/w6d.out'
-fi
-
-if want 6b; then
-reset
-table << EOF
-t/c base
-t/d base
-EOF
-echo a > "$T/head"
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_SECS=3 TASKQ_HEAD_CMD=$HEADCMD exec bash "$HERE/worker_start.sh") > "$T/w6b.out" 2>&1 &
-wpid=$!
-waitfor 30 'grep -q "^start .* t/c" $T/train.log'
-echo b > "$T/head"
-waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "outside Slurm: code changes while training; finishes, claims no next task, exits" '[[ $rc == 0 ]] && grep -q "^end .* t/c" $T/train.log && ! grep -q "t/d" $T/train.log && grep -q "code updated" $T/w6b.out && [[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'
 fi
 
 if want 6c; then
@@ -72,8 +52,7 @@ t/a base
 t/b base
 t/c base
 EOF
-echo a > "$T/head"
-(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 RUN_TASK_TRIES=1 FAKE_FAIL="t/a t/b" TASKQ_HEAD_CMD=$HEADCMD exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
+(WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=1 FAKE_FAIL="t/a t/b" exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "^fail" $T/train.log) == 2 ]]'
 waitfor 30 'grep -q "^end .* t/c" $T/train.log'

@@ -351,13 +351,10 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `WORKER_ID` | the resident worker command (`sites/mtab.py` worker_env) | the worker's name, `<machine>-<worker>`; a Slurm worker takes its job id instead |
 | `WORKER_DEVICE` | the resident worker command | which tasks the worker claims: `gpu` (unset) or `cpu` |
 | `CUDA_VISIBLE_DEVICES` | the resident worker command | the worker's GPU (the machine table worker's `gpu`) |
-| `TASK_GPU_IDLE` | the resident worker command | minutes no one else may have used the GPU in the GPU usage records before a task starts (the worker's `idle`): the `gpu_idle` plugin checks it before claiming, `run_task.sh` started by hand waits for it |
-| `TASK_WAIT_GPU` | `spec.py shell` in `run_task.sh` | most minutes `run_task.sh` waits for a busy GPU, from the task's `res.wait_gpu` (empty = wait forever); it replaces the worker's `wait` that the resident worker command sets |
 | `TASK_KEY` | the worker | the task's name |
-| `TASK_JOBTAG` | the worker | the job name in the part log name and first line: the worker's name, plus `-<start time>` for a resident worker; set means started by a worker (one try, and the training stops once the worker is gone); unset: `<hostname>-<time>` |
+| `TASK_JOBTAG` | the worker | the job name in the part log name and first line: the worker's name, plus `-<start time>` for a resident worker; `run_task.sh` does not start without it, and its training stops once the worker is gone |
 | `TASK_PART` | the worker | the part number in the part log name (`1`; unset: `1`) |
 | `TASK_CPUS` | the worker | cores for this task: the worker's cores divided by its slots |
-| `TASKQ_ADMITTED` | the worker | `1`: the worker checked the GPU before claiming, `run_task.sh` does not wait for it again |
 | `TASKQ_STAGE_ROOT` | the `slurm` consumer plugin | node-local staging root: with `res.local_inputs` the inputs are copied there |
 | `TASK_INPUTS_ROOT` | `run_task.sh` | where the command reads its inputs, at the same relative paths as in the data dir: the data dir, or the node-local copy |
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
@@ -365,9 +362,10 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASKQ_TASK` | `run_task.sh` | the task's key; with `TASKQ_ROOT` set, hub queue and database edits from the command are refused (see "Task queues") |
 | the spec's `vars`, the machine table's `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value) |
 
-`RUN_TASK_TRIES`, `RUN_TASK_POLL`, `RUN_TASK_GPU_POLL`, `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace
-timings and GPU records in tests only. The shell variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...)
-are in `proto.SHELL_VARS`.
+`RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
+variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
+`run_task.sh` runs the command once: the worker checks the GPU before claiming and handles a failure. A task's `res.wait_gpu` is
+accepted and ignored; it goes at the workspace cutover.
 
 #### Consumers
 
@@ -397,7 +395,7 @@ of what has stopped, runs `on_exit` and exits 1.
 | `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
 | `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
 | `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs; an entry past its end time no longer counts |
-| `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there and the usage records show no one else in the last `idle` minutes; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free (`run_task.sh` waits the same way when started by hand) |
+| `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free |
 | `gpu_share` | a second task on one GPU: after the first has trained for a while, claim another when average utilisation is low and half the memory is still free |
 
 How many tasks share a GPU and when to top up follow only this live state, never a model classification.
@@ -562,7 +560,7 @@ directly in it. `taskq show <key>` prints a step's commands; `taskq status` show
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`;
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
 for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
@@ -731,8 +729,8 @@ The pad and the worker talk through files in this account's private dir on the n
 account, never through a link.
 Switched off while the executor root's `R/state/overrides.json` has a `gpu_pad` entry in force (`taskq pad off <machine>`, see "Day-to-day switches"):
 `gpu_pad_start.sh` starts no pad (`gpu_pad.py off`) and does not restart one that exits, and a running pad releases its memory and exits.
-The thresholds come only from the machine table's `gpu_pad`; gpu_pad.py's other settings (chunk size, intervals, retries) are
-`TASKQ_GPU_PAD_*` env vars.
+The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` passes them as `TASKQ_GPU_PAD_FLOOR_MIB` / `TARGET_MIB` /
+`HIGH_MIB`); gpu_pad.py's other settings (chunk size, intervals) are its command-line options, with the defaults in its `Config`.
 
 ### Envs
 

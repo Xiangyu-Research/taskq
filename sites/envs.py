@@ -397,27 +397,6 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
 
 
 # ---------------- states ----------------
-STATUS_SH = rf'''for n in "$@"; do
-  ok=$(head -n1 "$SD/$n{MK['ok']}" 2>/dev/null | tr -d '|' || true); fl=$(head -n1 "$SD/$n{MK['failed']}" 2>/dev/null | tr -d '|' || true)
-  bd=$(head -n1 "$SD/$n{MK['building']}" 2>/dev/null | tr -d '|' || true); ln=0; [[ -e $ROOT/$n/.activate ]] && ln=1
-  echo "ENV|$n|$ok|$fl|$bd|$ln"
-done
-echo "NOW|$(date +%s)"
-'''
-
-
-def rows_of(txt):
-    """STATUS_SH's output → ({env: dict(ok, failed, building, active)}, the time over there)."""
-    now, rows = time.time(), {}
-    for ln in txt.splitlines():
-        p = ln.split("|")
-        if p[0] == "NOW" and len(p) > 1 and p[1].isdigit():
-            now = int(p[1])
-        elif p[0] == "ENV" and len(p) == 6:
-            rows[p[1]] = dict(ok=p[2], failed=p[3], building=p[4], active=p[5] == "1")
-    return rows, now
-
-
 def classify(rows, want, now):
     """{env: the remote marker files} + {env: variant} → {env: state} (values in proto.ENV_STATE)."""
     out = {}
@@ -438,23 +417,22 @@ def classify(rows, want, now):
     return out
 
 
-def read_rows(name, envs_, run=None):
-    """→ (the remote marker files, the time over there); unreachable (relay_remote.unreachable) → None. run: as build takes it."""
-    m = M.machine(name)
+def read_rows(name, envs_, run_op=None):
+    """→ (the marker files there, as site_ops env_states reads them; the time over there); unreachable
+    (relay_remote.unreachable) or failed → None. run_op replaces relay_remote.op (tests)."""
     if not envs_:
         return {}, time.time()
     import relay_remote as RM
-    if run is None and RM.unreachable(name):
+    if run_op is None and RM.unreachable(name):
         return None
-    import common as C
-    run = run or C.run_on
-    sh = f"ROOT={sh_path(M.env_root(name))}; SD={sh_path(state_dir(m))}\n" + STATUS_SH
-    cmd = f"bash -s -- {' '.join(shlex.quote(s) for s in envs_)}"
-    rc, txt, _ = run(name, cmd, 120, input=sh)
-    return None if rc else rows_of(txt)
+    try:
+        r = (run_op or RM.op)(name, "env_states", dict(env_root=M.env_root(name), envs=list(envs_)), timeout=120)
+    except RuntimeError:
+        return None
+    return r["envs_st"], r["now"]
 
 
-def states(name, run=None):
+def states(name, run_op=None):
     """→ {env: state}, read only: the spec envs this machine needs (wanted, base envs first, then spec entries without a spec);
     conda / venv entries: not spec-built. Unreachable → None."""
     m = M.machine(name)
@@ -464,7 +442,7 @@ def states(name, run=None):
     want.update({k: M.spec_variant(name, k) for k, e in envs.items() if M.is_spec(e) and k not in want})
     if not want:
         return out
-    got = read_rows(name, list(want), run)
+    got = read_rows(name, list(want), run_op)
     if got is None:
         return None
     out.update(classify(got[0], want, got[1]))
@@ -499,8 +477,8 @@ def wanted(name):
 
 
 def not_ready(name, rows, now):
-    """{env: state} of the envs this machine needs (wanted) that are not ok; rows, now: the marker files read there (the
-    status read's envs_st, or read_rows)."""
+    """{env: state} of the envs this machine needs (wanted) that are not ok; rows, now: the marker files read there (site_ops
+    env_states: the status read's envs_st, or read_rows)."""
     return {k: s for k, s in classify(rows, wanted(name), now).items() if s != ES["ok"]}
 
 

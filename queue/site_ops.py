@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, list,
-                                drop, gc, env_mark, done, probe, rm, export, pull, sent, collect, facts, archive, push
+                                drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive, push
 """
 import base64
 import fcntl
@@ -244,9 +244,8 @@ def op_states(A):
 
 
 def env_states(R, A):
+    """{env: dict(active, ok, failed, building)}: the marker files of the envs A names (A: env_root, envs)."""
     ed = sub(R, "envs_ok")
-    sfx = proto.ENV_MARK["ok"]
-    oks = {f[:-len(sfx)]: open(os.path.join(ed, f)).read().strip() for f in (os.listdir(ed) if os.path.isdir(ed) else []) if f.endswith(sfx)}
     st = {}
     er = os.path.expanduser(A.get("env_root") or sub(R, "envs"))
     for n in A.get("envs") or []:
@@ -256,7 +255,12 @@ def env_states(R, A):
                 d[x] = open(os.path.join(ed, n + proto.ENV_MARK[x])).readline().strip()
             except OSError:
                 d[x] = ""
-    return oks, st
+    return st
+
+
+def op_env_states(A):
+    """A: env_root, envs → dict(envs_st: env_states, now)."""
+    return dict(envs_st=env_states(root(), A), now=int(time.time()))
 
 
 def executor_type(t):
@@ -292,11 +296,11 @@ def op_status(A):
         raw = executor_type(A.get("sched")).read_status(A)
     except Exception:
         raw = None
-    oks, envs_st = env_states(R, A)
+    envs_st = env_states(R, A)
     free = shutil.disk_usage(R).free
     out_used = outputs_used(sub(R, "data"), sp)
     return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
-                envs_ok=oks, envs_st=envs_st, now=int(time.time()), out_used=out_used,
+                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"]}, envs_st=envs_st, now=int(time.time()), out_used=out_used,
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 

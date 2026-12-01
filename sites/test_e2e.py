@@ -169,7 +169,7 @@ os.environ.update(
     TMPDIR=os.path.join(T, "tmp_hub"),  # temp files left by stopped workers go with T
     # test switches for worker (consume.py) and run_task.sh: shorter waits
     TASKQ_POLL="1", TASKQ_IDLE_POLL="1", TASKQ_PATIENCE="0", TASKQ_IDLE_EXIT="6", TASKQ_STOP_POLL="1", TASKQ_STOP_WAIT="5",
-    TASKQ_HEAD_CMD="echo same", RUN_TASK_POLL="1",
+    TASKQ_HEAD_CMD="echo same",
     E2E_ORDER=ORDER, PYTHONPATH=HOOK)
 for v in ("TASKQ_DIR", "TASKQ_DATA", "TASKQ_ROOT", "TASKQ_MACHINE", "TASKQ_STATE", "TUNNEL_LOCK", "TUNNEL_URL", "TUNNEL_BIND"):
     os.environ.pop(v, None)
@@ -481,7 +481,7 @@ def step_env_gate():
     out = add_sheets(f"{T}/sheets/job.json")
     bt = hub_tasks()
     step("5 tasks added, inputs sent whole (no pick)", sorted(bt) == KEYS and all(t["spec"]["pick"] is None for t in bt.values()), out)
-    st = E.states(NAME, run=run_local)
+    st = E.states(NAME)
     step("before the env is built: toy not built", st == {"sys": "not spec-built", "toy": "not built"}, st)
     check()
     bt, rs = hub_tasks(), relay.remote_status(NAME)
@@ -499,7 +499,7 @@ def step_env_gate():
     a = M.activate(NAME, "toy")
     r = subprocess.run(["bash", "-c", a + "\npython -c 'import numpy,sys; print(sys.prefix)'"], capture_output=True, text=True)
     step("after activation the built venv is used and numpy imports", r.returncode == 0 and "/envs/toy-" in r.stdout, r.stdout + r.stderr)
-    st = E.states(NAME, run=run_local)
+    st = E.states(NAME)
     step("state: toy ok", st["toy"] == "ok", st)
 
 
@@ -703,9 +703,8 @@ K7 = "guest/e2e/t7"
 
 def step_local():
     """The hub is also store and executor (ssh=None): no fake ssh, no tunnel, inputs are hard links of the store's files on the same disk."""
-    step("the local executor's job names (worker id-time; hostname-time when started by hand) map to it",
-         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"]
-         and M.machine_of_jobtag(socket.gethostname().split(".")[0] + "-1107") == "hub")
+    step("the local executor's job names (worker id-time) map to it",
+         M.machine_of_jobtag(M.workers(HUB)[0]["id"] + "-20261107120000") == M.MACHINES[HUB]["label"])
     rc, out = build_toy(HUB)  # no run given: run here per the machine table (ssh=None)
     step("local executor: build the env from its spec (under its own root)", rc == 0 and os.path.isfile(os.path.join(HR, "state/envs/toy.ok")), out)
     out_t7 = "{data}/guest/e2e/r/t7"
