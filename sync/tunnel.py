@@ -55,7 +55,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 15  # 3: /agent/ routes (sync/agent_box.py), stays up while agents have mailboxes; 4: hub API and web console (sync/web.py), stays up while a front proxy is recorded for them; 5: the hub API for devices (gone in 13); 6: actions (POST) for devices (gone in 10); 7: slow answers are 503, which Cloudflare passes on (it replaces 502 and 504); 8: runs for signed-in devices (gone in 13); 9: a document slow to make is answered with the one kept from before, with its Age; 10: no actions, hub API 2; 11: hub API 3; 12: taskq jobs, pueue commands gone, hub API 3; 13: no devices or runs, people read only, hub API 4; 14: agents' info.json keeps the last few processes that called (two agents taking turns), hub API 4; 15: a session's file with ?md5 answers the MD5 of the bytes last sent of it in full (the receiver checks before it renames), hub API 4
+SERVER_VERSION = 15  # raise it whenever what the server answers changes; 15: hub API 4
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -758,6 +758,32 @@ def hard_link(a, b):
         return False
 
 
+def rounds(name, mode, serve, files, plan, got, still):
+    """Run mode on the other side for every file, then again for those still(bad, results) leaves, up to ROUNDS more times (a retry
+    that cannot run ends them; the first round raises) → the files still bad. got: the session's record of each file, cleared
+    for the files a round sends again."""
+    bad = list(files)
+    for k in range(ROUNDS + 1):
+        if k:
+            log(f"retry {len(bad)} missing (round {k})")
+        serve.poll()
+        for r in bad:
+            got.pop(r, None)
+        plan.update(round=k, files=[[r, *files[r]] for r in bad])
+        try:
+            res, stop = run_remote(name, mode, plan, serve, sum(files[r][0] for r in bad)), False
+        except RuntimeError as e:
+            if not k:
+                raise
+            log(f"retry failed ({e}), not retrying again")
+            res, stop = {}, True
+        serve.poll()
+        bad = still(bad, res)
+        if not bad or stop:
+            break
+    return bad
+
+
 def push(name, src, dst, rels):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
@@ -775,28 +801,15 @@ def push(name, src, dst, rels):
     try:
         url = serve.open()
         log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB to {name}:{dst}")
-        t0, bad = time.time(), list(files)
-        for k in range(ROUNDS + 1):
-            if k:
-                log(f"retry {len(bad)} missing (round {k})")
-            serve.poll()
-            for r in bad:
-                serve.sent.pop(r, None)
-            plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad])
-            try:
-                res, stop = run_remote(name, "_fetch", plan, serve, sum(files[r][0] for r in bad)), False
-            except RuntimeError as e:
-                if not k:
-                    raise
-                log(f"retry failed ({e}), not retrying again")
-                res, stop = {}, True
-            serve.poll()
+        t0 = time.time()
+
+        def still(bad, res):
             bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
             if bad:
                 gone = [g for r in bad for g in (r, r + ".tunnelpart")]
                 ssh(name, "cd " + rq(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
-            if not bad or stop:
-                break
+            return bad
+        bad = rounds(name, "_fetch", serve, files, dict(base=url, token=serve.token, root=dst, npar=NPAR), serve.sent, still)
     finally:
         serve.close()
         lk.close()
@@ -823,26 +836,9 @@ def pull(name, src, dst, items):
     try:
         url = serve.open()
         log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB from {name}:{src}")
-        t0, bad = time.time(), list(files)
-        for k in range(ROUNDS + 1):
-            if k:
-                log(f"retry {len(bad)} missing (round {k})")
-            serve.poll()
-            for r in bad:
-                serve.done.pop(r, None)
-            plan = dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR, round=k, files=[[r, *files[r]] for r in bad])
-            try:
-                run_remote(name, "_send", plan, serve, sum(files[r][0] for r in bad))
-                stop = False
-            except RuntimeError as e:
-                if not k:
-                    raise
-                log(f"retry failed ({e}), not retrying again")
-                stop = True
-            serve.poll()
-            bad = [r for r in bad if not serve.done.get(r)]
-            if not bad or stop:
-                break
+        t0 = time.time()
+        bad = rounds(name, "_send", serve, files, dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR), serve.done,
+                     lambda bad, res: [r for r in bad if not serve.done.get(r)])
     finally:
         serve.close()
         lk.close()

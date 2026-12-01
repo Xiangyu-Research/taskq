@@ -436,6 +436,8 @@ import time  # noqa: E402
 gathered, pushed = [], []
 H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
+import push as _PU  # noqa: E402
+_real_pu_push, _PU.push = _PU.push, lambda msg, **kw: pushed.append(msg)
 _real_dt = H.datetime
 
 
@@ -500,8 +502,11 @@ ok("a crash inside a pass: exit 1, pushed once (the same error is not pushed aga
    (rc_a, rc_b) == (1, 1) and len(pushed) == 1 and "crashed" in pushed[0] and "ZeroDivisionError" in pushed[0])
 H.gather = _real_gather
 H.main([])
-ok("the next good pass clears the crash mark (a new crash is pushed again)", NT.D.get_meta(NT.open_db(write=False), "crash_error") is None)
-H.push, H.datetime = _real_push, _real_dt
+H.gather = lambda observe=False: 1 / 0
+H.main([])
+ok("the next good pass clears the crash mark (a new crash is pushed again)", len(pushed) == 2, pushed)
+H.gather = _real_gather
+H.push, _PU.push, H.datetime = _real_push, _real_pu_push, _real_dt
 
 # ---------------- plain wording (plain.py): labels, task key -> experiment name + task short name ----------------
 import plain as PL  # noqa: E402
@@ -624,8 +629,8 @@ rc2, p2 = _health(_bad, 12)
 ok("a broken plugin: health exits non-zero, pushes once (with the bad file), the same error is not pushed again",
    rc1 != 0 and len(p1) == 1 and "zz_broken" in p1[0] and rc2 != 0 and len(p2) == 1)
 rc3, _ = _health(os.environ["TASKQ_PLUGINS"], 12, "--housekeep")  # the lightest real pass
-ok("plugins fixed: imports again, the load error mark is cleared",
-   rc3 == 0 and NT.D.get_meta(NT.open_db(write=False), "load_error") is None)
+_rc3b, p3 = _health(_bad, 12)
+ok("plugins fixed: imports again, the load error mark is cleared (the same error is pushed again)", rc3 == 0 and len(p3) == 2, _health.err[-600:])
 shutil.rmtree(os.path.join(_lt, "home"))
 if os.path.exists(os.path.join(_lt, "pushed.log")):
     os.remove(os.path.join(_lt, "pushed.log"))

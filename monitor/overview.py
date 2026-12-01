@@ -108,7 +108,6 @@ def build(s, relay=None):
     """gather() result -> summary (proto.OVERVIEW_TOP). relay: executor progress (default: what relay.py last read, hubstate.sites)."""
     now = s.get("now") or datetime.now()
     hub = M.hub()
-    L = lambda n: (M.MACHINES.get(n) or {}).get("label", n)  # noqa: E731
     q = (s.get("taskq") or {}).get(hub)
     queue = list((q or {}).get("tasks") or []) if q and q.get("enabled") else []
     rank = {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != proto.S_DONE)}
@@ -118,13 +117,13 @@ def build(s, relay=None):
     sources, src_info = {}, []
     for n in seen:
         if n in (s.get("src") or {}):
-            sources[("machine", n)] = dict(s["src"][n], name=n, label=L(n))
-            src_info.append(dict(name=n, label=L(n), kind="machine", time=None))
+            sources[("machine", n)] = dict(s["src"][n], name=n, label=M.label(n))
+            src_info.append(dict(name=n, label=M.label(n), kind="machine", time=None))
     for lab, r in (relay if relay is not None else relay_sources(now.timestamp())).items():
         sources[("relay", r.get("name") or lab)] = dict(r, label=lab)
         src_info.append(dict(name=r.get("name"), label=lab, kind="relay", time=r.get("time")))
     seglogs = list({x["name"]: x for src in sources.values() for x in src.get("seglogs") or []}.values())
-    machines = [dict(name=n, label=L(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
+    machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
                      gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
     words = TS.compute(queue, HS.sites(), stored(), now)
     tasks = []

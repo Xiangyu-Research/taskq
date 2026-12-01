@@ -15,6 +15,7 @@ import os
 import sys
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
@@ -69,6 +70,26 @@ def push(msg, title=None, priority="default", tags=""):
         head["Authorization"] = "Bearer " + open(tf).read().strip()
     req = urllib.request.Request(f"{base}/{urllib.parse.quote(topic)}?{q}", data=msg.encode(), method="POST", headers=head)
     urllib.request.urlopen(req, timeout=30).read()
+
+
+def once(key, msg, now=None):
+    """Push msg as a warning unless now is within the quiet hours or msg is what was last pushed under key (common.changed; when
+    that cannot be kept, as with a broken config, every time) -> why the push failed (not kept: tried again next time), or None."""
+    import common as C
+    if quiet(now or datetime.now()):
+        return None
+    try:
+        if not C.changed(key, msg):
+            return None
+    except Exception:  # noqa: BLE001
+        key = None
+    try:
+        push(msg, priority="high", tags="warning")
+    except Exception as e:  # noqa: BLE001
+        if key:
+            C.changed(key, None)
+        return f"push failed: {e}"
+    return None
 
 
 def main(argv):

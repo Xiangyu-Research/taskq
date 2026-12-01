@@ -31,14 +31,6 @@ import views  # noqa: E402
 from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
-def label(n):
-    return (M.MACHINES.get(n) or {}).get("label", n)
-
-
-def when(ts, now):
-    return views.when(ts, now.timestamp())
-
-
 # ---------------- reading ----------------
 def read_local(now, full=()):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, notices, changes, failed, stored);
@@ -61,7 +53,7 @@ def read_local(now, full=()):
 # ---------------- building ----------------
 def held_why(h, now):
     """A task an executor's queue refused (relay_transfer.refuse) -> why, in words."""
-    since = f", since {when(h['since'], now)}" if h.get("since") else ""
+    since = f", since {views.when(h['since'], now.timestamp())}" if h.get("since") else ""
     return f"its bundle {h.get('bundle')} cannot read the spec ({h.get('err')}); waits for its next bundle{since}"
 
 
@@ -96,12 +88,12 @@ def build(d, now):
             if t and t["where"] == n and t["word"] == OVERDUE:
                 last = f", last progress {t['last']:%m-%d %H:%M}" if t["last"] else ""
                 attention.append(dict(id=f"overdue:{k}", since=None,
-                                      text=f"{k} on {label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
+                                      text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
         mine = [t for t in tasks.values() if t["where"] == n]
         count = {w: sum(t["word"] == w for t in mine) for w in ORDER}
         slots = sum(w.get("slots") or 1 for w in M.workers(n)) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else None
         jobs = [j[2] for j in r.get("squeue") or []]
-        machines.append(dict(name=n, label=label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
+        machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
                              stale=not r or age >= proto.SITE_FRESH,
                              count=count, slots=slots,
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
@@ -109,7 +101,7 @@ def build(d, now):
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
         if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (taskq pause)
             attention.append(dict(id=f"stale:{n}", since=None,
-                                  text=f"no news from {label(n)} for {views.ago(age)} (last recorded {when(r['time'], now)})"))
+                                  text=f"no news from {M.label(n)} for {views.ago(age)} (last recorded {views.when(r['time'], now.timestamp())})"))
     steps = {}
     for t in tasks.values():
         s = steps.setdefault(t["step"], dict(total=0, **{w: 0 for w in ORDER}))
