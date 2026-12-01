@@ -115,6 +115,18 @@ PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent 
 # ---------------- boot ----------------
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
+# ---------------- workspaces (queue/ws.py): a task is a workspace dir; each step runs its commands in a copy of it and the workspace dir comes back ----------------
+WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.WS_FIELDS; its steps schema.WS_STEP_FIELDS)
+WS_DIR = ".taskq"             # taskq's own files inside a workspace (never sent; what comes back under it is merged like any file)
+WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command once every command exited 0; in the workspace dir, written last once the step is back
+WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]]} (rel to the workspace dir)
+WS_IN = ".taskq/in"           # in the workspace dir: files coming back land here first, then move into place
+WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
+WS_FROM = ".from-"            # <name>.from-<machine>: the executor's version of a file changed on both sides (the workspace's stays)
+WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
+WS_RECIPE = "ws"              # the recipe of workspace steps (queue/recipes.py)
+ABS = "abs"                   # a path outside the store data dir sits under <data dir>/abs/<path without the leading /> on executors
+
 # ---------------- key -> filename ----------------
 SAFE = "__"
 

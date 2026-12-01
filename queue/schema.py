@@ -147,8 +147,24 @@ RECIPE_FIELDS = {
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
     "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): its place is the step's, read from the experiment table"),
     "out_gb": ("num?", None, "roughly how many GB of output (leaves room when choosing a machine); None = proto.OUT_GB"),
+    "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and the whole copy comes back to the workspace dir"),
 }
 RECIPE_KEYS = ("params",)
+
+# ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
+WS_FIELDS = {
+    "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
+    "step": ("list", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
+}
+WS_STEP_FIELDS = {
+    "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),
+    "env": ("strs", REQUIRED, "env name (one or several: the worker must have all, the first is activated)"),
+    "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
+    "res": ("dict", {}, "resources, as a recipe's res"),
+    "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device"),
+    "out_gb": ("num?", None, "GB the workspace dir may grow by on the executor (leaves room when choosing a machine); None = proto.OUT_GB"),
+    "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
+}
 
 
 def defaults(table, entry):
@@ -163,4 +179,6 @@ TABLES = {  # taskq machines fields prints these
     "EXP_FIELDS": "experiments (EXPERIMENTS in each experiment table)",
     "STEP_FIELDS": "steps (after, group_after, FINAL in the experiment tables)",
     "RECIPE_FIELDS": "recipes (RECIPES in recipes.py)",
+    "WS_FIELDS": "a workspace's pipeline file (pipeline.toml at the top of the workspace dir)",
+    "WS_STEP_FIELDS": "the steps of a pipeline file ([[step]] tables)",
 }

@@ -22,6 +22,12 @@ RECIPES = {
         params=dict(key=REQUIRED, cmd=REQUIRED, env=REQUIRED, out=REQUIRED, done=REQUIRED),
         key="{key}", env="{env}", cmd="{cmd}", out="{out}", done="{done}",
     ),
+    # a workspace step (queue/ws.py params_for builds the params from the pipeline file)
+    "ws": dict(
+        params=dict(key=REQUIRED, ws=REQUIRED, step=REQUIRED, n=REQUIRED, cmd=REQUIRED, env=REQUIRED, out=REQUIRED, done=REQUIRED,
+                    label=None, name=None),
+        key="{key}", env="{env}", cmd="{cmd}", out="{out}", done="{done}", ws="{ws}", log=None,
+    ),
 }
 
 import cfg  # noqa: E402

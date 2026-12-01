@@ -47,7 +47,7 @@ each part runs, where files live, and how to add things.
 Config lives in three places: the project file `.taskq.toml` (settings), the machine table `machines.py` in the config dir, and
 the experiment tables (each step's executors and wording). Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
-RECIPE_FIELDS), and `taskq check` verifies against it (unknown fields are errors; a leftover `policy.py` in the config dir is reported
+RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors; a leftover `policy.py` in the config dir is reported
 with where each of its parts now goes).
 
 ### Machine table

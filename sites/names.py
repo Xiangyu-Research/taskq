@@ -12,11 +12,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of this scheduler code
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import common as C  # noqa: E402
+import proto as P  # noqa: E402
 import recipes as R  # noqa: E402
 import spec as S  # noqa: E402
 from taskq_api import RelayError, expand, listed_inputs, walk  # noqa: E402
 
-ABS = "abs"  # where inputs outside the store data dir go over there
+ABS = P.ABS  # where inputs outside the store data dir go over there
 
 
 def outs(spec):
