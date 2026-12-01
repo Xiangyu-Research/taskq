@@ -198,7 +198,6 @@ class Worker:
         self.end, self.end_text, self.get_end = 0, "none", None
         self.nvsel = []
         self.tag_each = False
-        self.restart_on_change = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_now = lambda: 0
         self.ADD_AFTER = num("TASKQ_ADD_AFTER", 900)
@@ -261,7 +260,7 @@ class Worker:
         os.makedirs(self.logdir, exist_ok=True)
         self.gpucsv = os.path.join(self.logdir, f"worker_{self.W}_gpu.csv")
         self.clean_old()
-        self.commit = self.code_name()
+        self.commit = os.path.basename(os.path.realpath(self.repo))
         self.head0 = self.head_now()
         self.idle_since = 0
         if self.bundle_cur():
@@ -293,21 +292,6 @@ class Worker:
         except Exception:  # noqa: BLE001
             return ""
 
-    def code_name(self):
-        top = (out_of(["git", "-C", self.repo, "rev-parse", "--show-toplevel"]) or "").strip()
-        if top and top == os.path.realpath(self.repo):
-            c = (out_of(["git", "-C", self.repo, "rev-parse", "--short", "HEAD"]) or "").strip() or "unknown"
-            try:
-                d = cfg.setting("code_dirs")
-            except Exception:  # noqa: BLE001
-                d = None
-            d = [d] if isinstance(d, str) else list(d or [])
-            if d and subprocess.run(["git", "-C", self.repo, "diff", "--quiet", "HEAD", "--", *d],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-                c += "+dirty"
-            return c
-        return os.path.basename(os.path.realpath(self.repo))
-
     def bundle_cur(self):
         c = os.path.join(os.path.dirname(self.repo), CURRENT)
         return os.path.realpath(c) if os.path.islink(c) else None
@@ -324,15 +308,12 @@ class Worker:
         cmd = os.environ.get("TASKQ_HEAD_CMD")
         if cmd:
             return (out_of(["bash", "-c", cmd]) or "").strip()
-        cur = self.bundle_cur()
-        if cur:
-            return cur
-        return (out_of(["git", "-C", self.repo, "rev-parse", "HEAD"]) or "").strip()
+        return self.bundle_cur()
 
     def code_changed(self, head):
         if not head or head == self.head0 or head in self.bad:
             return False
-        return bool(self.bundle_cur()) or self.restart_on_change
+        return bool(self.bundle_cur())
 
     def touch_repo(self):
         try:
@@ -934,7 +915,6 @@ class Worker:
                 self.gpu_gb = (int(g) + 512) // 1024
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
-        restart = False
         last_beat = time.time()
         err_since = 0
         self.idle_since = self.idle_since or int(time.time())
@@ -991,14 +971,9 @@ class Worker:
                 self.idle_since = 0
             else:
                 self.idle_since = self.idle_since or int(now)
-                if changed:
-                    if self.new_core():
-                        self.switch(head)
-                        changed = self.code_changed(head)
-                    elif self.restart_on_change and not self.zomb:
-                        say("code updated")
-                        restart = True
-                        break
+                if changed and self.new_core():
+                    self.switch(head)
+                    changed = self.code_changed(head)
                 d = self.idle_wait(why, now, err_since)
                 if d is None:
                     break
@@ -1007,8 +982,6 @@ class Worker:
             self.nap()
         self.let_go()
         self.finish()
-        if restart:
-            say("exiting; relay.py restarts it with the new code")
         sys.stdout.flush()
         return 0
 

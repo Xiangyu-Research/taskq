@@ -571,7 +571,7 @@ ENV = dict(
     TASKQ_PROG=("run", "command name bin/taskq passes to bash scripts (such as taskq site setup), used in usage and errors; scripts unset it after reading"),
     TASKQ_PASS=("run", "1 = this process is a scheduling pass or runs under one (taskq hub run sets it): commands it runs do not wake the hub again"),
     TASKQ_MACHINE=("run", "which machine in the machine table this is (set by resident worker commands, worker.sbatch, relay_remote.prefix and clock entries); when unset the unique hostname match"),
-    TASKQ_HEAD_CMD=("test", "replaces the command that reads the code version"),
+    TASKQ_HEAD_CMD=("test", "replaces the worker's look at code/current (a new bundle): its output stands for the bundle in use"),
     TASKQ_GPU_PAD_SCRIPT=("test", "replaces gpu_pad.py"),
     TASKQ_GPU_PAD_BASE=("test", "replaces the GPU pad handshake prefix (gpu_pad_base: <GPU_PAD_DIR><uid>/<job>)"),
     TASKQ_LAST=("test", "replaces the state dir's last"),

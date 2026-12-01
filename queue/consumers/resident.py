@@ -17,7 +17,6 @@ def setup(w):
     if cvd.isdigit():
         w.nvsel = ["-i", cvd]
     w.tag_each = True
-    w.restart_on_change = True
     w.said_idle = None
     w.idle_mark = None
 

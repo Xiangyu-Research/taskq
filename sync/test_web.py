@@ -387,7 +387,7 @@ os.makedirs(os.path.join(home, ".config", "taskq"))
 os.makedirs(proj)
 os.mkdir(E, 0o700)
 _conf = web.project.load(fixture.FIX)
-for _k in ("config", "plugins", "experiments", "bundle", "code_dirs"):
+for _k in ("config", "plugins", "experiments", "bundle"):
     if isinstance(_conf.get(_k), str):
         _conf[_k] = os.path.join(fixture.FIX, _conf[_k])
     elif _conf.get(_k):

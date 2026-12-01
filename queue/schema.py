@@ -65,7 +65,6 @@ PROJECT_FIELDS = {
     "bundle": ("strs", (), "extra dirs or files carried in the executor bundle"),
     "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards over paths from the project root)"),
     "bundle_check": ("str?", None, "check that the bundle compiles, using this machine's env python"),
-    "code_dirs": ("strs", (), "dirs watched for '+changes' after the code version in logs"),
     "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
     "cron": ("cron", (), "[[time, subcommand(, machine)], ...]: taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo (cloned from the hub repo's git origin when missing)"),
     "state": ("str", "~/.local/state/taskq/", "state dir"),
@@ -74,7 +73,7 @@ PROJECT_FIELDS = {
     "auto": ("auto", {k: True for k in AUTO_SWITCHES}, "[auto] table: which automatic parts are on (each true unless set false): " + ", ".join(AUTO_SWITCHES)),
     "quiet_hours": ("hours?", (22, 8), "[start hour, end hour], hub time: in between only urgent problems are pushed, the rest when they end; [] = push at any hour"),
 }
-PROJECT_PATHS = ("config", "plugins", "experiments", "bundle", "code_dirs")  # relative to the dir holding .taskq.toml
+PROJECT_PATHS = ("config", "plugins", "experiments", "bundle")  # relative to the dir holding .taskq.toml
 
 
 # ---------------- experiment table (each module in .taskq.toml's experiments: EXPERIMENTS, FINAL) ----------------

@@ -38,13 +38,7 @@ export TASKQ_DATA=$DATA
 ts() { date '+%F %T'; }
 JOBTAG=${TASK_JOBTAG:-$(hostname -s)-$(date +%Y%m%d%H%M)}
 PART=${TASK_PART:-1}
-if [[ $(git -C "$REPO" rev-parse --show-toplevel 2> /dev/null) == "$(readlink -f "$REPO")" ]]; then
-    COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)
-    CODE_DIRS=$(python3 "$HERE/cfg.py" get code_dirs 2> /dev/null)
-    [[ -z $CODE_DIRS ]] || git -C "$REPO" diff --quiet HEAD -- $CODE_DIRS 2> /dev/null || COMMIT="$COMMIT+dirty"
-else
-    COMMIT=$(basename "$(readlink -f "$REPO")")  # bundle (relay_bundle.py): the name is a content hash (16 chars)
-fi
+COMMIT=$(basename "$(readlink -f "$REPO")")
 spec_py() { python3 "$HERE/spec.py" "$1" --stdin <<< "$ARGS_JSON"; }  # spec.py shell / done with this task's arguments
 early() {  # stop before training: write the reason to stderr and this task's part log
     echo "$1" >&2
