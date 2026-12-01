@@ -11,7 +11,7 @@ each part runs, where files live, and how to add things.
                         taskq internal pass (monitor/health.py)
                         ├─ check every machine, push problems (monitor/plain.py, push.py), record them in the hub database (queue/db.py, events.py)
                         ├─ queue/advance.py   downstream steps: look at the store for finished work, add the next step to the hub queue
-                        └─ queue/feed.py → queue/relay.py   send tasks, transfer data, top up workers, fetch, archive
+                        └─ queue/relay.py   send tasks, transfer data, top up workers, fetch, archive
                                │   refill.choose: pick an executor for each unclaimed task
                                │   relay_remote.op / store_op: run an operation of queue/site_ops.py on that machine
            hub queue (queue/taskq.py, under the hub's state dir)
@@ -371,8 +371,8 @@ are in `proto.SHELL_VARS`.
 
 #### Consumers
 
-Differences between executor kinds live in consumer plugins, the core's `queue/consumers/` (in `consume.BUILTIN` order). Every hook
-(`consume.HOOKS`) is optional:
+Differences between executor kinds live in consumer plugins, the core's `queue/consumers/` (in `consume.plugin_list` order). Every hook
+is optional:
 
 | hook | when |
 |---|---|
@@ -431,9 +431,9 @@ means inputs are read in place), only this account's other job dirs on the node 
 the input's path relative to `R/data` and is used only while it is a regular file of this account, closed to others, with the original's
 size and mtime; a fresh copy is checked by MD5 before it is renamed into place.
 
-### Sending tasks: feed -> relay -> refill.choose
+### Sending tasks: relay -> refill.choose
 
-There is one entry point for sending tasks: each pass calls `run_all` in `queue/feed.py`, which hands off to `queue/relay.py`. Each pass:
+There is one entry point for sending tasks: each pass calls `run_all` in `queue/relay.py`. Each pass:
 
 1. **Read** (`prepare`): one ssh per unpaused executor reads its queue, each task's progress, jobs, free space, envs and bundle
    (`site_ops status`, one `@@JSON` line); when its bundle differs from the hub's, push the new one first and read again. When space is
@@ -450,8 +450,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      covers -> `failtail` (copied into the hub queue, then `EV_FAILED` logged);
    - stopped in the hub queue, stop undone, nice changed -> `rstop`, `rresume`, `rnice`; missing inputs there -> `restage`. These
      follow `taskq stop`, `rm`, `move`, `resume` and `nice`, which change only the hub queue; `rnice` sets only the stored nice of a
-     task queued or running there (a running task keeps running), and reads the hub queue's nice again just before sending
-     (`relay.hub_nice`): a pass can run for minutes, and a value `taskq nice` set meanwhile is not set back to the one the pass read;
+     task queued or running there (a running task keeps running); `taskq nice` changes only the hub queue, so a value set while a
+     pass runs reaches that queue at the next pass;
    - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
      and again before placing and adding), and the claim is released only once its staging has ended;
    - its spec refused by that queue at staging (`add` exits `EXIT["spec_refused"]`: its bundle cannot read it) -> the staged inputs are
@@ -498,7 +498,7 @@ started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line 
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
-name that is not an executor are reported by `feed.py`.
+name that is not an executor are reported by `relay.py`.
 
 #### Check on add
 
@@ -677,8 +677,8 @@ the checkout's HEAD is on origin/main (`push it first`); otherwise it carries th
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
 step now (wake kind `git`) and waits for it, at most `GIT_WAIT`. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
-never migrate the hub database: when it is older than the code running them, they read a migrated private copy (`TASKQ_DRY`,
-`db.dry_path`) and leave the database to the next real pass. Changes not committed in the config dir or the experiment table are not
+never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older
+than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. Changes not committed in the config dir or the experiment table are not
 used. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
 
 #### The web console
@@ -781,10 +781,10 @@ of older bundles do not read the stamp. A new root made by relay and a new hub (
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
 records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,
-what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, older, current, or newer than this code, which
+what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, current, or older or newer than this code, which
 stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
 nothing changes), holds the pass lock (`proto.PASS`), copies the hub database and stamp to `<state dir>/snapshots/<time>-format<N>/`
-(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database or brings its schema to this code's, migrates each root that is behind from the new
+(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database if there is none, migrates each root that is behind from the new
 bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running), then the hub. Run again,
 it does nothing; a root that was unreachable is migrated on a later run.
 
@@ -817,7 +817,7 @@ Core source:
 | dir | contents |
 |---|---|
 | `bin/taskq` | command line entry (`TREE`) |
-| `queue/` | queue, worker, task specs, scheduling (advance, feed, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
+| `queue/` | queue, worker, task specs, scheduling (advance, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
 | `queue/flow/` | experiment table -> instances and order |
 | `queue/consumers/` | consumer plugins |
 | `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
@@ -830,7 +830,7 @@ Core source:
   where used.
 - **New command**: add it to `bin/taskq`'s `TREE` and `SECTIONS`, then add a row to the command table in `../README.md` (`queue/test_readme.py` checks).
 - **New on-disk name, constant, exit code, env var**: add it only in `queue/proto.py`.
-- **New executor difference**: write a consumer plugin in the core's `queue/consumers/` (listed in `consume.BUILTIN`); do not add a
+- **New executor difference**: write a consumer plugin in the core's `queue/consumers/` (imported in `consume.plugin_list`); do not add a
   per-machine path in `consume.py`.
 - **New scheduling method**: add an executor type in the core's `sites/` registered in `executors.BUILTIN`, implementing the interface in `sites/executors.py`; the core never branches on the `scheduler` value.
 - **New result path**: count actual files on disk; write marker files last; while a transfer is running it is not done and the source is not

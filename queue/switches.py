@@ -48,7 +48,7 @@ def all_rows():
         return []
     try:
         rs = [dict(zip(COLS, r)) for r in c.execute(f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target")] \
-            if c is not None and D.has(c, "switch") else []
+            if c is not None else []
     except Exception:  # noqa: BLE001
         rs = []
     finally:

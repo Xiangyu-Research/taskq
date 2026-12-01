@@ -187,7 +187,7 @@ def check_machines(r):
         r.bad(g, f"{', '.join(clash)}: also another machine's ssh name; xssh takes a machine name first, so rename one of them")
     if st:
         sm = M.MACHINES[st]
-        for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles, the hashes cache and temp files go")):
+        for k, why in (("data", "data dir (home of results)"), ("root", "where site_ops bundles and temp files go")):
             if not sm.get(k):
                 r.bad(g, f"store ({st}) needs {k}: {why}")
         if remote and not sm.get("transfer"):
@@ -399,11 +399,6 @@ def check_labels(r):
         r.bad(g, f"merging the labels plugin into the core failed: {e}")
         return
     r.checked(g)
-    for m in cfg.plugins("labels"):
-        old = [k for k in ("STEPS", "QUIET") if k in vars(m)]
-        if old:
-            r.bad(g, f"{' and '.join(old)} in {m.__file__} are no longer read: step display names and steps left out of progress "
-                     f"reports are the experiment table's step fields label and quiet; move them there and delete {', '.join(old)}")
     if ns["PLAN_TITLES"]:
         try:
             got = ns["PLAN_TITLES"]()

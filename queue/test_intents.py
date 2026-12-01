@@ -73,7 +73,7 @@ K = keys()
 ok("five tasks in the hub queue", len(K) == 5, K)
 
 # ---- 1. rm ----
-tq("take", "--worker", "site-res", "--assign", K[0])
+tq("take", "--worker", "site-res", K[0])
 import contextlib  # noqa: E402
 import io  # noqa: E402
 b = io.StringIO()
@@ -89,7 +89,7 @@ ok("pass: still claimed, nothing removed", K[0] in keys() and it_of(K[0], "rm")[
 tq("release", "--worker", "site-res", K[0])
 lines, edited, stuck = I.run()
 ok("pass after the release: removed, intent done", K[0] not in keys() and it_of(K[0], "rm")["state"] == "done" and edited and not stuck)
-tq("take", "--worker", "site-res", "--assign", K[2])
+tq("take", "--worker", "site-res", K[2])
 cli("rm", K[2])
 tq("resume", K[2])
 I.run()
@@ -98,7 +98,7 @@ tq("release", "--worker", "site-res", K[2])
 
 # ---- 2. move ----
 k = K[2]
-tq("take", "--worker", "site-res", "--assign", k)
+tq("take", "--worker", "site-res", k)
 ok("move to a machine that is not an executor: refused", cli("move", k, "--to", "hub") == taskq.REFUSED and not I.rows(key=k))
 b = io.StringIO()
 with contextlib.redirect_stdout(b):
@@ -116,7 +116,7 @@ ok("pass while still claimed: still stopped, waiting", taskq.stopped_info(k) and
 tq("release", "--worker", "site-res", k)
 I.run()
 ok("pass after the release: our stop resumed, still active", not taskq.stopped_info(k) and it_of(k, "move")["state"] == I.ACTIVE)
-tq("take", "--worker", "site-slurm", "--assign", k)
+tq("take", "--worker", "site-slurm", k)
 I.run()
 ok("assigned to the target: done, only() empty", it_of(k, "move")["state"] == "done" and I.only() == {})
 tq("release", "--worker", "site-slurm", k)
@@ -125,7 +125,7 @@ ok("move of an unclaimed task: nothing stopped, sent only there", cli("move", k3
    and not taskq.stopped_info(k3) and I.only() == {k3: dict(to="site-slurm2", restart=False)})
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))
 ok("drop: the intent ends, only() empty", it_of(k3, "move")["state"] == "dropped" and I.only() == {})
-tq("take", "--worker", "site-res", "--assign", k3)
+tq("take", "--worker", "site-res", k3)
 cli("move", k3, "--to", "site-slurm")
 cli("intents", "--drop", str(it_of(k3, "move")["id"]))
 ok("drop of a move that stopped it: the stop is undone", not taskq.stopped_info(k3))
@@ -133,7 +133,7 @@ tq("release", "--worker", "site-res", k3)
 
 # ---- 3. dry passes, deadline, rm --exp ----
 kd = K[4]
-tq("take", "--worker", "site-res", "--assign", kd)
+tq("take", "--worker", "site-res", kd)
 cli("move", kd, "--to", "site-slurm")
 backdate(it_of(kd, "move"), proto.INTENT_KEEP + 60)
 _, _, stuck = I.run()
@@ -143,7 +143,7 @@ tq("release", "--worker", "site-res", kd)
 v1, v2, kn = K[2], K[3], K[4]
 for k in (v1, v2, kn):
     tq("release", "--worker", "site-res", k)
-tq("take", "--worker", "site-res", "--assign", kn)
+tq("take", "--worker", "site-res", kn)
 cli("rm", kn)
 tq("release", "--worker", "site-res", kn)
 lines, edited, _ = I.run(dry=True)
@@ -158,7 +158,7 @@ f0, f1 = "D101_alpha/V_m/0", "D101_alpha/V_m/1"
 ok("rm --exp -n: nothing removed", cli("rm", "--exp", "arch_m", "-n") == 0 and keys() == before and f0 in before)
 ok("rm: keys and --exp together, or --hold without --exp: refused", cli("rm", "--exp", "arch_m", f0) == 2 and cli("rm", "--hold", f0) == 2
    and keys() == before)
-tq("take", "--worker", "site-res", "--assign", f0)
+tq("take", "--worker", "site-res", f0)
 rc = cli("rm", "--exp", "arch_m", "--only", "frag=0,1", "--hold")
 rest = keys()
 ok("rm --exp --only: free ones of those params removed, the one in use left for an rm intent, the others stay",

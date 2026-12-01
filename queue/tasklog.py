@@ -127,8 +127,6 @@ def events(key):
     if db is None:
         return []
     try:
-        if not D.has(db, "log"):
-            return []
         return [dict(log=r["source"], time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["t"])), text=r["msg"])
                 for r in EV.query(db, key=key)]
     finally:

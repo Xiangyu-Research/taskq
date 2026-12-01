@@ -19,7 +19,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 
-TABLES = ("site", "placed", "linkset", "relay")  # db.SCHEMA 4
 _TX = threading.local()  # the connection of the update_relay running in this thread (put_files writes through it)
 
 
@@ -44,13 +43,12 @@ def _dump(v):
 
 
 def _read():
-    db = D.connect()
-    return db if db is not None and D.has(db, "placed") else (db.close() if db else None)
+    return D.connect()
 
 
 def _write():
     db = D.connect(create=True)
-    if db is None or not D.has(db, "placed") or not D.writable(db):
+    if db is None or not D.writable(db):
         if db is not None:
             db.close()
         raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
@@ -59,7 +57,7 @@ def _write():
 
 # ---------------- sites ----------------
 def sites():
-    """-> {executor: what relay last read there (time, label, tasks, seglogs, squeue, free, bundle, held, envs_ok)}."""
+    """-> {executor: what relay last read there (time, label, tasks, seglogs, squeue, bundle, held)}."""
     db = _read()
     if db is None:
         return {}

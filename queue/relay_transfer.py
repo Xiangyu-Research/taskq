@@ -9,7 +9,6 @@ import json
 import os
 import shlex
 import sys
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,18 +112,11 @@ def stage(name, key, nice=None, add=True, say=print):
     return key
 
 
-_tl = threading.local()  # .held: executors whose target_lock this thread holds
-
-
 @contextlib.contextmanager
 def target_lock(name, say=print, wait=True):
     """Input work for one executor (have → push → place → record, and cleanup's gc) runs one at a time across hub processes:
     cleanup never removes a file a staging has just found there. Yields True once held; wait=False yields False at once when
-    another holds it. Nested use in one thread does not lock again."""
-    held = _tl.__dict__.setdefault("held", set())
-    if name in held:
-        yield True
-        return
+    another holds it."""
     os.makedirs(ST.DIR, exist_ok=True)
     with open(os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name))), "a") as f:
         try:
@@ -135,11 +127,7 @@ def target_lock(name, say=print, wait=True):
                 return
             say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it")
             fcntl.flock(f, fcntl.LOCK_EX)
-        held.add(name)
-        try:
-            yield True
-        finally:
-            held.discard(name)
+        yield True
 
 
 def refused(st, name):
@@ -284,12 +272,12 @@ class PathsLeft(Exception):
     """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
 
 
-def drop_remote(name, key, rk, gone=False):
+def drop_remote(name, key, gone=False):
     """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
     paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
     low; staging reuses them). Finally its record goes → error text or None."""
     if not gone:
-        r = RM.rtq(name, f"remove -- {shlex.quote(rk)}")
+        r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
         if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
             return f"task not removed, paths left: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}"
         ST.update_state(lambda st: ((st.get("keys") or {}).get(name, {}).get(key) or {}).update(dropped=time.time()))
@@ -298,7 +286,7 @@ def drop_remote(name, key, rk, gone=False):
     ins = ST.inputs_of(k)
     paths = ST.droppable(keys, key, ST.paths_of(k) - ins)
     try:
-        RM.op(name, "drop", dict(paths=paths, logs=proto.safe(rk)))
+        RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key)))
     except (RuntimeError, OSError) as e:
         if not gone:
             raise PathsLeft(str(e)[-150:]) from e

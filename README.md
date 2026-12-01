@@ -67,7 +67,7 @@ Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ
 
 `taskq --help` lists everything; `taskq <command> --help` shows one command.
 Commands that read or change the hub queue run on the hub; on another machine on its host they run in its container, and read-only
-ones never migrate the hub database (queue/README.md "Commands on the hub"). Commands with `--json` print one JSON line (fields in `queue/proto.py`).
+ones never change the hub database (queue/README.md "Commands on the hub"). Commands with `--json` print one JSON line (fields in `queue/proto.py`).
 
 <!-- commands -->
 

@@ -187,11 +187,11 @@ def test_db_race():
         rc, out = done(tq("add", "--nice", "100", "--recipe", "toy", "ds=D113_delta", "variant=V_save", f"frag={f}"))
         assert rc == 0, out
     k0, k1 = sorted(r[0] for r in rows("SELECT key FROM task"))
-    res = [done(p) for p in [tq("take", "--worker", f"w{i}", "--assign", k0) for i in range(8)]]
+    res = [done(p) for p in [tq("take", "--worker", f"w{i}", k0) for i in range(8)]]
     won = [i for i, (rc, _) in enumerate(res) if rc == 0]
     claims = rows("SELECT info FROM claim")
     assert len(won) == 1 and len(claims) == 1 and json.loads(claims[0][0])["worker"] == f"w{won[0]}", (won, claims, res)
-    take, rm = tq("take", "--worker", "wx", "--assign", k1), tq("rm", k1)
+    take, rm = tq("take", "--worker", "wx", k1), tq("rm", k1)
     done(take), done(rm)
     task = rows(f"SELECT 1 FROM task WHERE key='{k1}'")
     claim = rows(f"SELECT 1 FROM claim WHERE name='{k1.replace('/', '__')}'")

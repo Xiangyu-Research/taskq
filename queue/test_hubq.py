@@ -83,20 +83,20 @@ def script(where):
     keys = sorted(t["key"] for t in status(where)["tasks"])
     k0, k1, k2, k3 = keys
     steps = [("stop", "--why", "paused by hand", k0),
-             ("take", "--worker", "siteA", "--assign", k1),
+             ("take", "--worker", "siteA", k1),
              ("beat", "--worker", "siteA", k1),
              ("release", "--worker", "siteA", "--failed", "boom: exit 1", k1),
-             ("take", "--worker", "siteB", "--assign", k2),
+             ("take", "--worker", "siteB", k2),
              ("release", "--worker", "siteB", "--skip", "no such env here", k2),
-             ("take", "--worker", "siteA", "--assign", k3),
+             ("take", "--worker", "siteA", k3),
              ("missing", "--worker", "siteA", "--why", "input x not found", k3),
              ("nice", "--nice", "7", k0),
              ("resume", k0),
              ("stop", "--why", "again", k0),
-             ("take", "--worker", "siteC", "--assign", k2),
+             ("take", "--worker", "siteC", k2),
              ("retry", k2),
              ("input-ok", k3),
-             ("take", "--worker", "siteA", "--assign", k1),
+             ("take", "--worker", "siteA", k1),
              ("rm", k3)]
     for a in steps:
         rcs.append(tq(where, *a)[0])
@@ -137,7 +137,7 @@ c.commit()
 c.close()
 a, b = norm(status(H)), norm(status(HD))
 ok("a claim made but never written, an hour old: the same state in both", a == b and a["tasks"][key]["state"] == b["tasks"][key]["state"], (a, b))
-ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", "--assign", key)[0] == 0
+ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", key)[0] == 0
    and status(HD)["tasks"][0]["worker"] == "siteZ")
 
 # ---- 3. hub_db() ----

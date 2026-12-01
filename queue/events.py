@@ -45,8 +45,6 @@ def add_many(rows, db=None):
         db = db or D.connect()
         if db is None:
             return
-        if not D.has(db, "log"):
-            raise OSError("database not migrated yet")
         _insert(db, rows)
     except Exception:  # noqa: BLE001
         try:
@@ -164,7 +162,7 @@ def failed_keys(site, since):
 
 def query(db, since=None, until=None, key=None, site=None, source=None, kind=None, level=None, grep=None, limit=None, after_id=None):
     """-> [row dicts with id], oldest first. key matches the key column; rows without a key match the text."""
-    if not D.has(db, "log"):
+    if db is None:
         return []
     w, a = [], []
     for col, v in (("site", site), ("source", source), ("kind", kind), ("level", level)):
@@ -300,7 +298,7 @@ def cmd_note(argv):
     if cfg.refuse_in_task("note", D.path()):
         return 2
     db = D.connect()
-    if db is None or not D.has(db, "log"):
+    if db is None:
         print(f"taskq note: no database at {D.path()} (run on the hub; `taskq self migrate --apply` creates it)", file=sys.stderr)
         return 1
     n = db.total_changes
@@ -334,7 +332,7 @@ def snapshot(db, tasks, t=None):
 def transitions(db, since, states):
     """Tasks that changed into one of states at or after since -> [dict(t, key, state)] oldest first. A task's first record is
     not a change; from no state (not in the hub queue) is."""
-    if not D.has(db, "progress"):
+    if db is None:
         return []
     marks = ",".join("?" * len(states))
     sql = ("SELECT t, key, state FROM (SELECT t, key, state, LAG(state, 1, ?) OVER (PARTITION BY key ORDER BY t) AS prev FROM progress)"
@@ -362,7 +360,7 @@ def set_stored(db, keys, t=None):
 
 def stored(db):
     """-> set of keys whose results were on the store at the last advance (empty before the first one)."""
-    return {k for (k,) in db.execute("SELECT key FROM stored")} if D.has(db, "stored") else set()
+    return {k for (k,) in db.execute("SELECT key FROM stored")} if db is not None else set()
 
 
 def progress_rows(db, key=None, since=None):
@@ -375,7 +373,7 @@ def progress_rows(db, key=None, since=None):
         a.append(since)
     sql = "SELECT t, key, state, progress, site, data FROM progress" + (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY t, key"
     return [dict(time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])), t=r[0], key=r[1], state=r[2], progress=r[3], site=r[4],
-                 data=json.loads(r[5]) if r[5] else None) for r in db.execute(sql, a)] if D.has(db, "progress") else []
+                 data=json.loads(r[5]) if r[5] else None) for r in db.execute(sql, a)] if db is not None else []
 
 
 def cmd_progress(argv):

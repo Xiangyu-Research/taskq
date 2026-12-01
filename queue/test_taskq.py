@@ -184,7 +184,7 @@ procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "taskq.py"), "next
 outs = [p.communicate()[0].strip() for p in procs]
 check("claiming at the same time, only one gets it", sum(1 for o in outs if o) == 1)
 
-# ---------------- take --assign, add, set-nice, kind any ----------------
+# ---------------- take, add, set-nice, kind any ----------------
 TQ2 = os.path.join(T, "taskq2")
 ENV2 = dict(ENV, TASKQ_DIR=TQ2)
 
@@ -217,23 +217,21 @@ check(f"set-nice: absent key exits {taskq.GONE}", rc == taskq.GONE)
 
 UM = "D101_alpha/V_m/0"
 SWK = "D101_alpha/V_s/0"
-rc, out = tq2("take", "--worker", "res-host", "--assign", UM)
+rc, out = tq2("take", "--worker", "res-host", UM)
 ci = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
-check("take --assign: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM) and ci["worker"] == "res-host" and ci["assigned"] == "res-host")
+check("take: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM) and ci["worker"] == "res-host" and ci["assigned"] == "res-host")
 rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("assigned to res-host: Slurm jobs do not claim it", rc == 10)
 ci["beat"] = time.time() - 3 * 86400
 json.dump(ci, open(os.path.join(TQ2, "claims", taskq.safe(UM), "info"), "w"))
 rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("assigned tasks do not expire: heartbeat 3 days ago still counts as claimed", rc == 10)
-rc, out = tq2("take", "--worker", "res-host", "--assign", UM)
+rc, out = tq2("take", "--worker", "res-host", UM)
 ci2 = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
 check("take on one already assigned to it: continues, claim time unchanged", rc == 0 and ci2["since"] == ci["since"] and time.time() - ci2["beat"] < 10)
-rc, out = tq2("take", "--worker", "other", "--assign", UM)
+rc, out = tq2("take", "--worker", "other", UM)
 check("take on one assigned to someone else: cannot assign (exit code 10)", rc == 10)
-rc, _ = tq2("take", "--worker", "res-host", UM)
-check("take without --assign: argument error", rc == 2)
-rc, _ = tq2("take", "--worker", "other", "--assign", "--from", "res-host", UM)
+rc, _ = tq2("take", "--worker", "other", "--from", "res-host", UM)
 check("take has no --from (an assigned task cannot be reassigned in the queue): argument error", rc == 2)
 rc, out = tq2("set", UM, "env=alt")
 check("set on a task assigned to an executor: says how to send the new spec there", rc == 0 and "taskq site resend res-host" in out)
@@ -252,13 +250,13 @@ tq2("set", UM, "env=")
 tq2("release", "--worker", "res-host", UM)
 rc, out = tq2("next", "--worker", "501", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("after release a Slurm job can claim it again", rc == 0 and out.startswith(UM))
-rc, out = tq2("take", "--worker", "res-host", "--assign", "D116_gamma/V_save/9")
+rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/9")
 check("take on a key not in the queue: exit code 10", rc == 10)
 d = part("D116_gamma", "V_save", "4")
 open(os.path.join(d, "final.ckpt"), "w").close()
 os.makedirs(os.path.join(d, "check"), exist_ok=True)
 open(os.path.join(d, "check", "summary.json"), "w").write("{}")
-rc, out = tq2("take", "--worker", "res-host", "--assign", "D116_gamma/V_save/4")
+rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/4")
 check("take on a done task: cannot claim", rc == 10 and "done" in out)
 rc, out = tq2("next", "--worker", "502", "--envs", ALL)
 check("kind any: claims any kind (gets V_s)", rc == 0 and out.startswith("D101_alpha/V_s/0"))
@@ -505,7 +503,7 @@ def tq4(*args, root=D4):
 
 rc, out, err = tq4("next", "--worker", "800", "--envs", ALL, root=os.path.join(T, "nosuch"))
 check("next: does not claim when the data dir cannot be read (exit code 12, says why)", rc == 12 and "cannot read" in err)
-rc, out, err = tq4("take", "--worker", "res-host", "--assign", ks4[2], root=os.path.join(T, "nosuch"))
+rc, out, err = tq4("take", "--worker", "res-host", ks4[2], root=os.path.join(T, "nosuch"))
 check("take: does not claim when the data dir cannot be read", rc == 10 and "cannot read" in out and not os.path.exists(os.path.join(TQ4, "claims", taskq.safe(ks4[2]))))
 rc, out, err = tq4("next", "--worker", "801", "--envs", ALL)
 check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and out.startswith(ks4[2]))
@@ -527,7 +525,7 @@ def tq5(*args):
 
 rc, out = tq5("next", "--worker", "900", "--envs", ALL)
 check("half claim: one just made (within 5 minutes) counts as being claimed, not taken", rc == 10)
-rc, out = tq5("take", "--worker", "res-host", "--assign", k5)
+rc, out = tq5("take", "--worker", "res-host", k5)
 check("half claim: take does not take a fresh one either", rc == 10)
 os.utime(half, (time.time() - 600,) * 2)
 rc, out = tq5("status")
@@ -538,7 +536,7 @@ check("half claim: claimed as usual after expiry, info written in full", rc == 0
 shutil.rmtree(half)
 os.makedirs(half)
 os.utime(half, (time.time() - 600,) * 2)
-rc, out = tq5("take", "--worker", "res-host", "--assign", k5)
+rc, out = tq5("take", "--worker", "res-host", k5)
 ci5 = json.load(open(os.path.join(half, "info")))
 check("half claim: take can also take an expired one", rc == 0 and ci5["worker"] == "res-host" and ci5["assigned"] == "res-host")
 check("writing info leaves no temp file", os.listdir(half) == ["info"])
@@ -588,7 +586,7 @@ s6 = st6()
 check("remove: several in one batch -> all removed, others untouched; ones already absent are skipped, exit code 0", rc == 0 and "infer/x/frag_4" not in s6
       and "eval/x/frag_4" not in s6 and kt in s6 and "free/z" in s6 and "not in queue: nosuch/key" in out)
 
-# ---------------- hub queue on the hub, assigning to an executor (take --assign) ----------------
+# ---------------- hub queue on the hub, assigning to an executor (take) ----------------
 TQ7 = os.path.join(T, "taskq7")
 os.makedirs(TQ7)
 kt7 = "D121_x/V_save/3"
@@ -610,28 +608,28 @@ def st7(d=TQ7):
     return {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
 
 
-rc, out = tq7("take", "--worker", "slurm-login", "--assign", "infer/x/frag_3")
+rc, out = tq7("take", "--worker", "slurm-login", "infer/x/frag_3")
 s7 = st7()
-check("take --assign: assigned -> claimed, records assigned", rc == 0 and s7["infer/x/frag_3"]["assigned"] == "slurm-login"
+check("take: assigned -> claimed, records assigned", rc == 0 and s7["infer/x/frag_3"]["assigned"] == "slurm-login"
       and s7["infer/x/frag_3"]["state"] == "claimed")
-rc, out = tq7("take", "--worker", "slurm-login", "--assign", kt7)
+rc, out = tq7("take", "--worker", "slurm-login", kt7)
 ci7 = json.load(open(os.path.join(TQ7, "claims", taskq.safe(kt7), "info")))
 ci7["beat"] = time.time() - 30 * 86400
 json.dump(ci7, open(os.path.join(TQ7, "claims", taskq.safe(kt7), "info"), "w"))
 s7 = st7()
-check("take --assign: assigned tasks do not expire (heartbeat 30 days ago still claimed)", rc == 0 and s7[kt7]["state"] == "claimed" and "ttl" not in ci7
+check("take: assigned tasks do not expire (heartbeat 30 days ago still claimed)", rc == 0 and s7[kt7]["state"] == "claimed" and "ttl" not in ci7
       and s7[kt7]["assigned"] == "slurm-login")
-rc, out = tq7("take", "--worker", "slurm-login", "--assign", kt7)
-check("take --assign: assigning one already its own succeeds again", rc == 0)
-rc, out = tq7("take", "--worker", "res-host", "--assign", kt7)
-check("take --assign: cannot assign one assigned to someone else", rc == 10)
+rc, out = tq7("take", "--worker", "slurm-login", kt7)
+check("take: assigning one already its own succeeds again", rc == 0)
+rc, out = tq7("take", "--worker", "res-host", kt7)
+check("take: cannot assign one assigned to someone else", rc == 10)
 rc, out = tq7("next", "--worker", "960", "--envs", ALL)
 check("workers do not claim tasks assigned in the hub queue", rc == 10)
 rc, out = tq7("remove", kt7, "infer/x/frag_3")
 check("remove: an assigned task is not removed, says stop first", rc == taskq.REFUSED and "stop it first" in out)
 rc, out = tq7("stop", kt7)
 check("stop: an assigned task says the hub stops it at its next pass", rc == 0 and "assigned to slurm-login" in out)
-rc, out = tq7("take", "--worker", "slurm-login", "--assign", kt7)  # stopped: even its current holder cannot claim it
+rc, out = tq7("take", "--worker", "slurm-login", kt7)  # stopped: even its current holder cannot claim it
 check("take: a stopped task (even one it holds) is not assigned", rc == 10 and "stopped" in out)
 tq7("resume", kt7)
 
@@ -713,7 +711,7 @@ rc, _, err = addc(dict(sheet, key="guest/alice/f", out="guest/alice/f"), nice="1
 check("the line fixed by hand: the queue can be changed again, and the write leaves no temp file behind",
       rc == 0 and len(taskq.read_tasks(tjf)) == 4 and sorted(os.listdir(TQF)) == sorted(set(os.listdir(TQF)) - {f for f in os.listdir(TQF) if "tmp" in f}))
 
-# ---------------- locks, take --assign, old-token release ----------------
+# ---------------- locks, take, old-token release ----------------
 TQR = os.path.join(T, "taskqr")
 os.makedirs(TQR)
 
@@ -825,12 +823,12 @@ kp, kc, kr = "r/prereq", "r/child", "r/rel"
 rows_r = [cmdtask(1, kp), cmdtask(2, kc), cmdtask(3, kr)]
 with open(os.path.join(TQR, "tasks.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in rows_r)
-rc, _ = tqr("take", "--worker", "A", "--assign", kc)
-rc2, out2 = tqr("take", "--worker", "B", "--assign", kc)
+rc, _ = tqr("take", "--worker", "A", kc)
+rc2, out2 = tqr("take", "--worker", "B", kc)
 ci = json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))
-check("take --assign: already assigned to A, B cannot take it (exit code 10), still A", rc == 0 and rc2 == 10 and ci["assigned"] == "A")
-rc, _ = tqr("take", "--worker", "A", "--assign", kc)
-check("take --assign: A assigning its own again succeeds", rc == 0 and json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))["assigned"] == "A")
+check("take: already assigned to A, B cannot take it (exit code 10), still A", rc == 0 and rc2 == 10 and ci["assigned"] == "A")
+rc, _ = tqr("take", "--worker", "A", kc)
+check("take: A assigning its own again succeeds", rc == 0 and json.load(open(os.path.join(TQR, "claims", taskq.safe(kc), "info")))["assigned"] == "A")
 
 rc, out = tqr("next", "--worker", "W", "--envs", ALL, "--exclude", kp)
 tok1 = out.splitlines()[-1] if rc == 0 else None
@@ -1274,8 +1272,8 @@ taskq.TQ = tq_orig
 TQN = os.path.join(T, "taskq_nice")
 ENVN = dict(ENV, TASKQ_DIR=TQN)
 write_jsonl(os.path.join(TQN, "tasks.jsonl"), [(1, 5, "D1_a/V_s/0"), (2, 5, "D1_a/V_s/1"), (3, 5, "D1_a/V_s/2")])
-subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "take", "--worker", "site-slurm2", "--assign", "D1_a/V_s/0"], env=ENVN, capture_output=True)
-subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "take", "--worker", "nosuch-machine", "--assign", "D1_a/V_s/2"], env=ENVN, capture_output=True)
+subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "take", "--worker", "site-slurm2", "D1_a/V_s/0"], env=ENVN, capture_output=True)
+subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "take", "--worker", "nosuch-machine", "D1_a/V_s/2"], env=ENVN, capture_output=True)
 contacted = []
 
 
@@ -1395,7 +1393,7 @@ XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
 rc, out = tqe(in_task, "add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE")
 rcs = [tqe(in_task, *c)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
-                                       ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "--assign", "x/h1"))]
+                                       ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
 check("inside a task's command on an executor: add and the other hub queue edits are refused (exit 2), the executor queue is unchanged",
       rc == X_NOQ and set(rcs) == {X_NOQ} and "edits the hub" in out and "j2/job" in out and "without TASKQ_ROOT" in out
       and not keys_in(XQ))

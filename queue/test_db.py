@@ -148,7 +148,8 @@ proto.DB_COMPACT = (0.5, 1 << 20)
 _n = D.compact(_c)
 proto.DB_COMPACT = _saved
 ok("compact: mostly free pages (a dropped table) -> VACUUM gives them back, tables kept",
-   _n > 10e6 and _c.execute("PRAGMA freelist_count").fetchone()[0] == 0 and D.has(_c, "log"))
+   _n > 10e6 and _c.execute("PRAGMA freelist_count").fetchone()[0] == 0
+   and _c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log'").fetchone())
 _c.close()
 
 ok("schema 2: no hash table in the hub database",
@@ -207,48 +208,45 @@ except RuntimeError as e:
 ok("hubstate writers on a newer database: refused with a clear error (not written to a schema they do not know)", refused)
 db.execute(f"PRAGMA user_version={D.VERSION}")
 
-# read-only runs (TASKQ_DRY): an older database is migrated in a private copy, never in place
+# read-only runs (TASKQ_DRY): no database yet -> a private one, never the real path
+NEW = os.path.join(T, "new", "taskq.db")
+os.makedirs(os.path.dirname(NEW))
+live_db = os.environ["TASKQ_DB"]
+os.environ.update(TASKQ_DB=NEW, TASKQ_DRY="1")
+cp = D.connect(create=True)
+copy = cp.execute("PRAGMA database_list").fetchone()[2]
+ok("TASKQ_DRY, no database yet: a private one at this code's schema; the real path is not made",
+   copy != NEW and cp.execute("PRAGMA user_version").fetchone()[0] == D.VERSION and not os.path.exists(NEW))
+with D.tx(cp):
+    D.set_meta(cp, "x", "changed")
+ok("TASKQ_DRY: later opens in this process (by the old path too, read-only too) and child processes get the same copy; writes stay in it",
+   D.connect(p=NEW, ro=True).execute("PRAGMA database_list").fetchone()[2] == copy and os.environ["TASKQ_DB"] == copy
+   and subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import db; print(db.path())"],
+                      capture_output=True, text=True).stdout.strip() == copy
+   and not os.path.exists(NEW))
+os.environ.pop("TASKQ_DRY")
+D._DRY.clear()
 OLD = os.path.join(T, "old", "taskq.db")
 os.makedirs(os.path.dirname(OLD))
 c = sqlite3.connect(OLD, isolation_level=None)
 c.executescript(D.SCHEMA)
-c.execute(f"PRAGMA user_version={D.UPGRADE[0]}")
-c.execute("""INSERT INTO meta VALUES ('x', '"kept"')""")
+c.execute(f"PRAGMA user_version={D.VERSION - 1}")
 c.close()
-live_db = os.environ["TASKQ_DB"]
-os.environ.update(TASKQ_DB=OLD, TASKQ_DRY="1")
-cp = D.connect(create=True)
-copy = cp.execute("PRAGMA database_list").fetchone()[2]
-old_v = lambda: sqlite3.connect(OLD).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
-ok("TASKQ_DRY, older database: a migrated copy with its rows; the database itself stays at its version",
-   copy != OLD and cp.execute("PRAGMA user_version").fetchone()[0] == D.VERSION and D.get_meta(cp, "x") == "kept"
-   and old_v() == D.UPGRADE[0])
-with D.tx(cp):
-    D.set_meta(cp, "x", "changed")
-ok("TASKQ_DRY: later opens in this process (by the old path too, read-only too) and child processes get the same copy; writes stay in it",
-   D.connect(p=OLD, ro=True).execute("PRAGMA database_list").fetchone()[2] == copy and os.environ["TASKQ_DB"] == copy
-   and subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import db; print(db.path())"],
-                      capture_output=True, text=True).stdout.strip() == copy
-   and sqlite3.connect(OLD).execute("SELECT v FROM meta WHERE k='x'").fetchone()[0] == '"kept"')
-os.environ.pop("TASKQ_DRY")
 os.environ["TASKQ_DB"] = OLD
+old_v = lambda: sqlite3.connect(OLD).execute("PRAGMA user_version").fetchone()[0]  # noqa: E731
+ok("a schema older than this code: plain and read-only opens get None", D.connect() is None and D.connect(ro=True) is None)
+for dry in ("", "1"):
+    os.environ["TASKQ_DRY"] = dry
+    D._DRY.clear()
+    try:
+        D.connect(create=True)
+        said = ""
+    except RuntimeError as e:
+        said = str(e)
+    ok(f"... create=True{' under TASKQ_DRY' if dry else ''}: refused with what to do, left as it is ({said})",
+       "older taskq" in said and old_v() == D.VERSION - 1)
+os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
-D.connect(create=True).close()
-ok("without TASKQ_DRY: migrated in place (a real pass)", old_v() == D.VERSION)
-ANCIENT = os.path.join(T, "ancient", "taskq.db")
-os.makedirs(os.path.dirname(ANCIENT))
-c = sqlite3.connect(ANCIENT, isolation_level=None)
-c.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
-c.execute(f"PRAGMA user_version={D.UPGRADE[0] - 1}")
-c.close()
-os.environ["TASKQ_DB"] = ANCIENT
-try:
-    D.connect(create=True)
-    said = ""
-except RuntimeError as e:
-    said = str(e)
-ok("a schema older than UPGRADE's: refused with what to do, left as it is",
-   "older taskq" in said and sqlite3.connect(ANCIENT).execute("PRAGMA user_version").fetchone()[0] == D.UPGRADE[0] - 1)
 os.environ["TASKQ_DB"] = live_db
 
 print("all passed" if not fails else f"{fails} failed")

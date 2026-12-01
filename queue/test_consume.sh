@@ -164,7 +164,7 @@ open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/k", exp=None, recipe=
                                    params=dict(key="t/k", cmd=cmd, env="base", out="runs/t/k", done=["DONE"], device="gpu"))) + "\n")
 EOT
 K=$T/corek; mkdir -p "$K"; cp -r "$CORE/." "$K/"
-sed -i 's/^BUILTIN = (\(.*\))$/BUILTIN = (\1, "shaky")/' "$K/queue/consume.py"
+sed -i 's/^\(    from consumers import .*\)$/\1, shaky/; s/, gpu_share)]$/, gpu_share, shaky)]/' "$K/queue/consume.py"
 cat > "$K/queue/consumers/shaky.py" << 'EOT'
 import os
 def broken(*a):

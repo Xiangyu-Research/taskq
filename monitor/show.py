@@ -63,7 +63,7 @@ def gather(key, q=None):
     if x is not None:
         sp = x.get("spec")
         try:
-            places = refill.places(x.get("recipe"), sp) if sp else []
+            places = refill.places(sp) if sp else []
         except Exception:  # noqa: BLE001
             places = []
         ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}

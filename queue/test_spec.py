@@ -245,7 +245,7 @@ ok("refill.site_progress: a checkpoint alone (no epochs) counts as progress", RF
    and not RF.site_progress(dict(final=False, runs=[dict(epochs_done=0)], resumable=False)))
 src = {"src": {"res-host": {"tasks": {"guest/x": dict(final=False, runs=[dict(epochs_done=0, end=None)], resumable=True)}},
                "slurm-login": {"tasks": {}}}}
-ok("refill.progress: a checkpoint alone counts as progress, per machine", RF.progress(src, "guest/x", "res-host") and not RF.progress(src, "guest/x", "slurm-login"))
+ok("refill.progress: a checkpoint alone counts as progress", RF.progress(src, "guest/x") and not RF.progress(src, "guest/y"))
 
 # ---------------- template values in commands, env var names ----------------
 ok("fill: {name} as is, {name:q} shell-quoted (one word); ${X} left to the shell; a plain word is not quoted",

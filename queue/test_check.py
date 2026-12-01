@@ -232,11 +232,6 @@ with open(os.path.join(lab, "labels.py"), "w", encoding="utf-8") as f:
     f.write('def PLAN_TITLES():\n    return {"X1": 3}\n')
 rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": lab})
 ok("labels plugin: PLAN_TITLES() not returning {number: title} strings is reported", rc == 1 and "must return {number: title}" in err)
-with open(os.path.join(lab, "labels.py"), "w", encoding="utf-8") as f:
-    f.write('STEPS = {"eval": "evaluation"}\nQUIET = ["eval"]\n\n\ndef PLAN_TITLES():\n    return {}\n')
-rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": lab})
-ok("labels plugin still exporting STEPS / QUIET: reported, pointing at the step fields label and quiet",
-   rc == 1 and "STEPS and QUIET in" in err and "step fields label and quiet" in err)
 imp = os.path.join(fixture.tmpdir(), "plugins")
 os.makedirs(imp)
 with open(os.path.join(imp, "bad_import.py"), "w", encoding="utf-8") as f:
