@@ -179,6 +179,18 @@ ok("when full: a more important task swaps in for a prepared unclaimed one (one 
    and [(a["key"], b["key"]) for a, b in sp_.swaps] == [("old/1", "w/1")] and "full" in res["why"]["w/2"])
 got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-res", dict(gpu=0))])
 ok("nice < 0 does not take a slot", got == {"n/1": "site-res", "n/2": "site-res"})
+got, _ = pick([ctq("u/a", nice=-1), ctq("n/a", order=2)], [site("site-res", dict(gpu=1))])
+ok("nice < 0 leaves the free slots of nice >= 0 tasks unchanged", got == {"u/a": "site-res", "n/a": "site-res"})
+got, _ = pick([ctq("u/1", nice=-1)], [site("site-res", dict(gpu=0)), site("site-slurm", dict(gpu=1))])
+ok("nice < 0: an executor with a free slot before a full preferred one", got == {"u/1": "site-slurm"})
+got, _ = pick([ctq(f"u/{i}", nice=-1, order=i) for i in range(7)],
+              [site("site-res", dict(gpu=1), cap=dict(gpu=1)), site("site-slurm", dict(gpu=2), cap=dict(gpu=2))])
+ok("nice < 0 batch: free slots in preference order, then the least loaded per ready slot, so it spreads instead of piling onto the first",
+   [got[f"u/{i}"] for i in range(7)] == ["site-res", "site-slurm", "site-slurm", "site-res", "site-slurm", "site-slurm", "site-res"])
+got, _ = pick([ctq("d/1"), ctq("d/2", nice=-1, order=2)], [site("site-res", dict(gpu=1), drained=dict(gpu="away")), site("site-slurm", dict(gpu=1))])
+ok("drained kind: never sent there, whatever the nice; the next executor takes it", got == {"d/1": "site-slurm", "d/2": "site-slurm"})
+got, res = pick([ctq("d/3"), ctq("d/4", device="cpu", order=2)], [site("site-res", dict(gpu=1, cpu=1), drained=dict(gpu="away"))])
+ok("drained kind: only that kind stops; the reason is in why", got == {"d/4": "site-res"} and "gpu workers drained (away)" in res["why"]["d/3"])
 got, res = pick([ctq("e/1", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})
 got, _ = pick([ctq("k/g")], [site("site-res", dict(cpu=1)), site("site-slurm", dict(gpu=1))])

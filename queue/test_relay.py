@@ -719,6 +719,22 @@ def test_assign():
         ok("several machines can take it: follow the step's place preference (absent = machine table order); skip one without room; prefer the machine that already has the inputs; "
            "never go to one that skipped it (skipped_by); if all possible ones skipped it → alert tqblocked and assign nothing")
 
+        def drains(*targets):
+            return patched(relay.switches, get=lambda name, target="", now=None: dict(why="away", until=None) if name == "drain" and target in targets else None)
+        urgent = mtask(K0, "free", None, nice=-100, order=5)
+        for t in ("site-slurm", "site-slurm/gpu"):
+            with drains(t):
+                out, why, _ = run([cands[0], urgent], both())
+            assert out == {NAME: [("take", K0), ("take", K2)], "site-slurm": []} and "drained (away)" in why["site-slurm"], (t, out, why)
+        with drains("site-res/gpu1"):
+            out, _, _ = run(cands[:1], {"site-res": (RS(), {})})
+        assert out == {"site-res": [("take", K2)]}, out
+        with drains("site-res/gpu1", "site-res/gpu0"):
+            out, why, _ = run(cands[:1], {"site-res": (RS(), {})})
+        assert out == {"site-res": []} and "gpu workers drained (away)" in why["site-res"], (out, why)
+        ok("a drained machine, or one whose workers of that kind are all drained, is assigned nothing of that kind, nice < 0 included; "
+           "the next machine takes it; one drained worker among several does not stop the machine")
+
         with mpatch(NAME, ssh="fake-shared"), mpatch("site-slurm", ssh="fake-shared"):
             small = RS(free=(30 + 10 + 10 + 5) * 1e9, dev=7)  # one task (inputs 10 + outputs 10) fits, two do not
             out, why, _ = run(cands[:2], {NAME: (small, {}), "site-slurm": (dict(small), {})})

@@ -95,20 +95,31 @@ def holders(fresh=None):
 
 class Site:
     """One executor's remaining room for this pass (relay.py builds it from that side's state).
-    room {kind: free slots} (nice < 0 does not take one); ready: inputs already there (relative to the data dir);
+    room {kind: free slots} (nice < 0 does not take one, see left and load); ready: inputs already there (relative to the data dir);
     envs: built envs; root: (disk id, GB free) of the root, which holds inputs and outputs (executors on one disk share
     the budget); its free space already has each task's out_gb deducted
     and the outputs it has written added back; keep: GB that must stay free after inputs and outputs (the second
     item of machines.py budget); block(key, spec) -> why this executor will not take it this pass; idle {kind: [dict(key, nice, out=its out_gb)]}:
     prepared but unclaimed tasks with no progress, the one most worth yielding first; when full, yield one per kind
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
-    whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help)."""
+    whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help);
+    drained {kind: why}: kinds drained there (taskq drain on the machine, or on every worker of that kind), which take no task;
+    cap {kind: the machine's ready}."""
 
-    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False):
+    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None, cap=None):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.root, self.keep, self.busy = root, keep, busy
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
-        self.take, self.swaps = [], []  # tasks taken this pass; [(yielded, swapped in)]
+        self.drained, self.cap = dict(drained or {}), dict(cap or {})
+        self.take, self.swaps, self.urgent = [], [], {}  # tasks taken this pass; [(yielded, swapped in)]; {kind: nice < 0 tasks taken}
+
+    def left(self, k):
+        """Free slots of kind k after this pass's nice < 0 tasks (which leave room for nice >= 0 tasks unchanged)."""
+        return self.room.get(k, 0) - self.urgent.get(k, 0)
+
+    def load(self, k):
+        """Tasks of kind k beyond its free slots per ready slot: lower = less loaded."""
+        return -self.left(k) / max(self.cap.get(k, 1), 1)
 
     def fit(self, t, sp, sizes, planned):
         """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
@@ -116,6 +127,8 @@ class Site:
         k = kind_of(sp)
         if k not in self.room:
             return Why("worker", f"no {k} worker")
+        if k in self.drained:
+            return Why("drained", f"{k} workers drained ({self.drained[k]})")
         envs = S.envs_of(sp)
         if not envs or not set(envs) <= self.envs:
             return Why("env", f"env {', '.join(sorted(set(envs) - self.envs)) or '(not set)'} not ready")
@@ -142,6 +155,8 @@ class Site:
             self.swaps.append((swap, t))
         elif t["nice"] >= 0:
             self.room[k] -= 1
+        else:
+            self.urgent[k] = self.urgent.get(k, 0) + 1
         self.ready |= set(send)
         self.take.append(t)
         return None
@@ -152,7 +167,8 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     and record it in sites[name].take / swaps. specs {key: (recipe, spec)}; held: holders() result; sizes: {input: GB
     or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
-    queue order.
+    queue order. A task with nice < 0 needs no free slot but goes to an executor with one first (Site.left), else to the least
+    loaded (Site.load), so a batch of them spreads over the executors instead of piling onto the first.
     -> dict(why={key: why it was not sent this pass} (text for display),
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
     nowhere=[keys whose every candidate released it as unable to run it (skips; taskq retry clears them)],
@@ -187,6 +203,9 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
             return
         data = sp.get("inputs") or []
         live.sort(key=lambda n: not all(p in sites[n].ready for p in data))  # inputs already there first; the rest by preference
+        if t["nice"] < 0:
+            k = kind_of(sp)
+            live.sort(key=lambda n: (sites[n].left(k) <= 0, max(sites[n].load(k), 0.0)))
         fails = []
         for n in live:
             r = sites[n].fit(t, sp, sizes, planned)

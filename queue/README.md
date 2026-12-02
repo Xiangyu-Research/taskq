@@ -470,8 +470,9 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop
    machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
    to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
-   worker kind, env ready, free slot (ready unclaimed below the machine's `ready`, negative nice does not count; when full it may swap out one
-   without progress), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
+   worker kind not drained (`taskq drain` on the machine or on every worker of that kind), env ready, free slot (ready unclaimed below the
+   machine's `ready`; when full it may swap out one without progress; negative nice needs none, but goes to a machine with a free slot
+   first, else to the one with the fewest tasks beyond its free slots per `ready`, so a batch spreads over the machines), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
    not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.

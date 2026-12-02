@@ -463,7 +463,8 @@ def site_for(name, rs, st, mtq):
     """This machine's room this pass → refill.Site.
     Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count against the machine's ready per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
-    staged) and add back what they have already written (out_used)."""
+    staged) and add back what they have already written (out_used). A kind drained there (the machine, or every worker of that
+    kind) takes no task."""
     c, kinds, keys = RM.conf(name), M.kinds(name), ST.keys_of(st, name)
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
     spec = {t["key"]: t.get("spec") or {} for t in rs["taskq"]["tasks"]}
@@ -500,8 +501,10 @@ def site_for(name, rs, st, mtq):
         if rf and rf.get("bundle") == rs.get("bundle"):
             return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
         return None
+    drained = {k: switches.machine_drained(name, [w["name"] for w in M.workers(name, k)]) for k in kinds}
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
-                       M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on))
+                       M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on),
+                       drained={k: switches.why(d) for k, d in drained.items() if d}, cap={k: R.ready(name) for k in kinds})
     return site
 
 
@@ -564,8 +567,9 @@ def assign(s, ctxs, stuck=None, placed=None):
         ops += [dict(op="take", key=t["key"], nice=t["nice"]) for t in site.take]
         out[n] = ops
         if not out[n]:
-            mine = sorted({r for pairs in res["by_site"].values() for site, r in pairs if site == n})
-            why[n] = ", ".join(mine[:3]) or "no task in the queue can go to it"
+            mine = sorted({r for pairs in res["by_site"].values() for m, r in pairs if m == n})
+            why[n] = (", ".join(mine[:3]) or ", ".join(f"{k} workers drained ({w})" for k, w in site.drained.items())
+                      or "no task in the queue can go to it")
     return out, why
 
 
