@@ -337,6 +337,13 @@ def step_move(it, rd):
     return None, None
 
 
+def _waits_for_room(it):
+    """A move whose task is free in the hub queue (released, or never claimed) and stopped by no one: all that is left is queueing for
+    room on its target, so its deadline only lifts the pin and is no fault."""
+    k = it["key"]
+    return it["kind"] == "move" and not it["args"].get("stopped") and not _claim(k) and not taskq.stopped_info(k)
+
+
 STEPS = dict(rm=step_rm, move=step_move)
 
 
@@ -349,12 +356,14 @@ def run(dry=False, kinds=None):
         return [], False, {}
     rd, stuck = Round(dry), {}
     for it in its:
-        n0 = len(rd.lines)
+        n0, quiet = len(rd.lines), False
         try:
             state, note = STEPS[it["kind"]](it, rd)
             if state is None and rd.now > (it["deadline"] or rd.now + 1):
+                quiet, h = _waits_for_room(it), f"{(rd.now - it['t']) / 3600:.0f} h"
                 undo(it, rd)
-                state, note = "expired", f"gave up after {(rd.now - it['t']) / 3600:.0f} h: {it['note']}"
+                state, note = "expired", (f"no room on {it['args']['to']} within {h}; no longer sent only there" if quiet
+                                          else f"gave up after {h}: {it['note']}")
         except Exception as e:  # noqa: BLE001  one intent's error stays with it
             state, note = None, None
             stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']}: its step failed this pass ({type(e).__name__}: {e})"[:300]
@@ -363,9 +372,10 @@ def run(dry=False, kinds=None):
             if state or note:
                 rd.lines.append(f"{it['kind']} {it['key']}: {state or 'active'}: {note or it['note']}")
             continue
+        alert = state == "failed" or (state == "expired" and not quiet)
         if state or note:
-            save(db, it, state, note, level="warn" if state in ("failed", "expired") else None)
-        if state in ("failed", "expired"):
+            save(db, it, state, note, level="warn" if alert else None)
+        if alert:
             stuck[proto.alert_id("intent", it["id"])] = f"taskq {it['kind']} {it['key']} {state}: {it['note']} (taskq intents --all)"[:400]
     return rd.lines, rd.edits > 0, stuck
 

@@ -308,8 +308,9 @@ params (a way to resend a not-yet-started task with changed params).
 
 Operations that need more than one pass are rows of the hub database's `intent` table (`queue/intents.py`), advanced by every
 pass before sending (rm intents again after it) and each change of state logged as an `EV_INTENT` event; `taskq intents` lists
-them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires, undoes its stop and
-is reported once (`intent:<id>`).
+them, `--drop ID` gives one up and undoes the stop it made. An intent not finished by its deadline (`INTENT_KEEP`) expires and undoes its stop;
+it is reported once (`intent:<id>`) unless it is a move whose task already waits free in the hub queue, stopped by no one: then only
+the pin to its target is lifted, and the task goes wherever it can like any other.
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
   does this for the experiment's tasks in the hub queue (the next advance queues again what the experiment table still wants); `-n`

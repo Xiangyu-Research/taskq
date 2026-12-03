@@ -3,7 +3,8 @@
 with the fixture config; no executor is contacted (the pass carries stops there).
   1. rm: unclaimed removed at once; in use stopped in the hub queue only, removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
-  3. dry passes change nothing; a move past its deadline expires; rm --exp: -n lists, --only.
+  3. dry passes change nothing; a move past its deadline expires, alerting only while its task is still held or stopped; rm --exp: -n
+     lists, --only.
     python3 queue/test_intents.py
 """
 import os
@@ -135,6 +136,23 @@ _, _, stuck = I.run()
 ok("a move past its deadline: expired, alerted, its stop undone", it_of(kd, "move")["state"] == "expired"
    and proto.alert_id("intent", it_of(kd, "move")["id"]) in stuck and not taskq.stopped_info(kd))
 tq("release", "--worker", "site-res", kd)
+tq("take", "--worker", "site-res", kd)
+cli("move", kd, "--to", "site-slurm")
+tq("release", "--worker", "site-res", kd)
+I.run()
+backdate(it_of(kd, "move"), proto.INTENT_KEEP + 60)
+_, _, stuck = I.run()
+mv = it_of(kd, "move")
+ok("a released move past its deadline, only waiting for room on its target: expired, the pin lifted, no alert",
+   mv["state"] == "expired" and "no room on site-slurm" in mv["note"] and I.only() == {} and not stuck and not taskq.stopped_info(kd), (mv, stuck))
+k3 = K[3]
+cli("move", k3, "--to", "site-slurm2")
+tq("stop", "--why", "someone else", "--", k3)
+backdate(it_of(k3, "move"), proto.INTENT_KEEP + 60)
+_, _, stuck = I.run()
+ok("an unclaimed move past its deadline whose task someone else stopped: alerted",
+   it_of(k3, "move")["state"] == "expired" and proto.alert_id("intent", it_of(k3, "move")["id"]) in stuck, stuck)
+tq("resume", k3)
 v1, v2, kn = K[2], K[3], K[4]
 for k in (v1, v2, kn):
     tq("release", "--worker", "site-res", k)
