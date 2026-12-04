@@ -457,18 +457,19 @@ def main():
             assert a[:2] == ["--parsable", "-J"] and "--qos=long" in a and "--time=3-00:00:00" in a and f"--chdir={R_}" in a, a
             assert f"--output={logs}/%x_%j.out" in a and os.path.isdir(logs), a
             assert f"--export=ALL,TASKQ_ROOT={R_},TASKQ_MACHINE={name}" in a and not any("TASKQ_SLOTS" in x for x in a), a
-            assert all(x in a for x in want) and "--nodes=1" in a and a[-1] == f'--wrap=exec bash "{R_}"/{proto.ROOT["current"]}/{QR}/worker_start.sh', a
+            assert all(x in a for x in want) and "--nodes=1" in a and a[-2:] == [f"{R_}/{proto.ROOT['current']}/{QR}/{f}" for f in ("worker.sbatch", "worker_start.sh")], a
             assert not any("slots" in x for x in a if x.startswith("--") and not x.startswith("--export=")), a
             assert [w["slots"] for w in wk] == [slots or 1], wk
         start = os.path.join(R_, proto.ROOT["current"], QR, "worker_start.sh")
         os.makedirs(os.path.dirname(start))
         with open(start, "w") as f:
             f.write('echo "started $0"\n')
-        r = subprocess.run(["sh", "-c", a[-1].split("=", 1)[1]], env=env, capture_output=True, text=True)
+        shutil.copy2(os.path.join(CORE, "queue", "worker.sbatch"), a[-2])
+        r = subprocess.run(["bash", a[-2], a[-1]], env=env, capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.strip() == f"started {start}", r
-        ok("slurm.submit_cmd: sbatch --wrap with no script file: one node, partition, cards (gpu:1 unless the jobs entry says), cpus, memory (jobs), "
-           "QOS, time limit, logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; the wrap (run by sh, as Slurm does) starts "
-           "worker_start.sh found through code/current only when the job starts; the log dir is created first")
+        ok("slurm.submit_cmd: sbatch with the job script file (never --wrap): one node, partition, cards (gpu:1 unless the jobs entry says), cpus, "
+           "memory (jobs), QOS, time limit, logs, TASKQ_ROOT and TASKQ_MACHINE on the command line; worker.sbatch starts worker_start.sh "
+           "found through code/current only when the job starts; the log dir is created first")
         ok("slurm jobs entry slots: in mtab.workers (default 1), where the worker reads it; neither an sbatch option nor passed as TASKQ_SLOTS")
         fake = Fake([("sbatch", (1, "QOSMaxSubmitJobPerUserLimit"))])
         res = SL.start_workers("site-slurm2", [("long", "1", 3, "gpu"), ("normal", "1", 1, "gpu")], fake)

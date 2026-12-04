@@ -1299,8 +1299,8 @@ def step_slurm_submit(bid):
          [(j["id"], j["state"]) for j in js])
     j = js[0]
     a = j["argv"]
-    step("sbatch argv: submitted under code/current (--wrap runs the start script there)",
-         a[-1].startswith("--wrap=exec bash ") and a[-1].endswith("/queue/worker_start.sh") and "/code/current/" in a[-1], a)
+    step("sbatch argv: the job script and the start script, both under code/current",
+         a[-2].endswith("/queue/worker.sbatch") and a[-1].endswith("/queue/worker_start.sh") and all("/code/current/" in x for x in a[-2:]), a)
     st = sprobe()
     step("the job is PENDING and the probe counts two queued of two allowed", j["state"] == "PENDING"
          and st is not None and st["counts"].get("gpu") == (SL_LIMIT, SL_LIMIT, SL_LIMIT), (j["state"], st))

@@ -424,7 +424,8 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 The hub tops up Slurm executors in each pass through `refill.slurm_plan` (`sites/slurm.py` submits the jobs): when the machine
 has tasks needing a GPU (ready and unclaimed, or training), fill every QOS quota in the machine's `jobs` gpu `qos` so queued jobs
 keep accumulating queue time. Slurm executors run only GPU worker jobs; pure CPU tasks go to resident CPU workers.
-Each job is `sbatch --wrap 'exec bash R/code/current/.../worker_start.sh'`, every option on the command line; `current` is resolved
+Each job is `sbatch R/code/current/.../queue/worker.sbatch R/code/current/.../worker_start.sh`, every option on the command line (a script
+file, not `--wrap`: one cluster cancels every job without a script after an hour in the queue); `current` is resolved
 when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
 When inputs must be copied to node-local disk (`res.local_inputs`), the copy runs in the background after training starts
 (`queue/inputs.py`). The node-local dir must be a private dir of this account (created 0700; one made by another account, or a link,

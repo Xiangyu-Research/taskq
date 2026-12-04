@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simulated tests for the worker in a Slurm job (sbatch --wrap → worker_start.sh → consume.py): temporary fake queue (TASKQ_DIR), temp data dir, fake job id,
+# Simulated tests for the worker in a Slurm job (worker.sbatch → worker_start.sh → consume.py): temporary fake queue (TASKQ_DIR), temp data dir, fake job id,
 # tasks run fake training through the command recipe (sleep a few seconds, then write the done file); this machine is site-slurm from the test machine table (testdata/config),
 # and envs are activated as it says: fake venvs (base is base0, alt). No Slurm, no GPU.
 # These are the basic claim, train and release cases; stop and failure cases are in test_worker_stop.sh, resident and bundle cases in test_worker_code.sh.
@@ -12,7 +12,7 @@ trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-slurm   # this machine is a Slurm executor (the worker runs inside the job)
 source "$HERE/testdata/worker_harness.sh"
 
-# 1. how a Slurm job starts (its --wrap, run by sh: exec bash <worker_start.sh under code/current>): claim in order; 2 per GPU when it is not busy and memory is free; env per task
+# 1. how a Slurm job starts (worker.sbatch <worker_start.sh under code/current>): claim in order; 2 per GPU when it is not busy and memory is free; env per task
 if want 1; then
 reset
 table << EOF
@@ -21,7 +21,7 @@ t/b alt
 t/c base
 t/d base
 EOF
-FAKE_SECS=1.5 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 sh -c "exec bash \"$HERE/worker_start.sh\"" > "$T/w1.out" 2>&1
+FAKE_SECS=1.5 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 bash "$HERE/worker.sbatch" "$HERE/worker_start.sh" > "$T/w1.out" 2>&1
 check "Slurm job: all four finish" '[[ $(grep -c ^end $T/train.log) == 4 ]]'
 check "Slurm job: the first two start together while the GPU is not busy" '[[ $(head -2 $T/train.log | grep -c ^start) == 2 ]]'
 check "env per task: alt uses its venv, base uses base0 (not alt)" \

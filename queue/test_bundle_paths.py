@@ -61,7 +61,8 @@ def child():
     finally:
         RM.rsh = keep
     remote["submit GPU job"], = got
-    assert f'--wrap="exec bash \\"$R\\"/{proto.ROOT["current"]}/{BC}/queue/worker_start.sh"' in got[0], got
+    cur = f'"$R"/{proto.ROOT["current"]}'
+    assert f"{cur}/{BC}/queue/worker.sbatch {cur}/{BC}/queue/worker_start.sh" in got[0], got
     remote["resident worker"] = RS.worker_cmd("site-res", M.workers("site-res")[0])
     assert f"{BC}/queue/worker_start.sh" in remote["resident worker"] and f"{BC}/queue/jobs.py start" in remote["resident worker"]
     for what, text in remote.items():

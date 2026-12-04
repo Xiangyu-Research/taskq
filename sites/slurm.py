@@ -1,6 +1,6 @@
 """The Slurm executor type (machines with scheduler="slurm"; interface in executors.py): read job counts per QOS, share slots,
-submit GPU worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them: sbatch --wrap
-starts worker_start.sh under the root's code/current when the job starts (so it uses that bundle), with partition, cards,
+submit GPU worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them: the job script
+queue/worker.sbatch starts worker_start.sh under the root's code/current when the job starts (so it uses that bundle), with partition, cards,
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
 import os
@@ -169,6 +169,7 @@ def worker_cmd(name, w):
 
 def submit_cmd(name, qos, time_, kind):
     """The command that submits one GPU worker job (run over there): one node and gpu:1 unless the jobs entry says otherwise.
+    A job script file, not --wrap: on one cluster every job without a script was cancelled by the system after an hour in the queue.
     A leading ~ in the root is left for the other side to expand (assigned to R first)."""
     m = M.machine(name)
     job = dict(nodes=1, gres="gpu:1") | dict(m["jobs"][kind] or {})
@@ -176,9 +177,10 @@ def submit_cmd(name, qos, time_, kind):
     job.pop("qos", None)
     opts = " ".join(f"--{'cpus-per-task' if k == 'cpus' else k}={shlex.quote(str(v))}" for k, v in job.items() if v is not None)
     logs = f'"$R"/{proto.ROOT["data"]}/{proto.WORKER_LOGS}'
+    cur = f'"$R"/{proto.ROOT["current"]}'
     return (f"R={R.q(m['root'].rstrip('/'))}; mkdir -p {logs} && sbatch --parsable -J {jobname(m.get('job_names'))} --qos={shlex.quote(qos)} "
             f"--time={shlex.quote(time_)} --chdir=\"$R\" --output={logs}/%x_%j.out --export=ALL,TASKQ_ROOT=\"$R\",TASKQ_MACHINE={shlex.quote(name)} "
-            f"{opts} --wrap=\"exec bash \\\"$R\\\"/{proto.ROOT['current']}/{cfg.bundle_rel('queue', 'worker_start.sh')}\"")
+            f"{opts} {cur}/{cfg.bundle_rel('queue', 'worker.sbatch')} {cur}/{cfg.bundle_rel('queue', 'worker_start.sh')}")
 
 
 def start_workers(name, subs, run):
