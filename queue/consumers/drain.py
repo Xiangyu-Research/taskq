@@ -1,6 +1,8 @@
 """Drain (taskq drain on the hub, which writes <root>/ROOT["overrides"] here): while this worker (WORKER_ID) or the whole machine
-("*") is drained, claim nothing; "on": stop what is running, release it and exit 0; "soft": exit once nothing is running. An
-entry past its until no longer counts, so a drain ends on time even when the hub cannot reach the machine."""
+("*") is drained, claim nothing; "on": stop what is running, release it and exit 0; "soft": exit once nothing is running, except
+under an automatic drain (by proto.DRAIN_BY), where the worker's idle rule decides, so a job that starts or goes idle meanwhile waits
+for it to clear instead of giving up its place at once. An entry past its until no longer counts, so a drain ends on time even when
+the hub cannot reach the machine."""
 import json
 import os
 import time
@@ -43,7 +45,7 @@ def tick(w):
         return
     busy = bool(w.runs or w.zomb)
     if e.get("value") == "soft":
-        if not busy:
+        if not busy and e.get("by") != proto.DRAIN_BY:
             w.shutdown(f"{why(e)}; nothing running, exiting", 0)
     elif busy:
         w.shutdown(f"{why(e)}; stopping training and releasing tasks", 0)

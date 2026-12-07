@@ -103,12 +103,12 @@ def queue_off():
 
 
 def site_doc(machine, worker_ids, now=None):
-    """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why}}}.
+    """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why, by}}}.
     worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
     for r in rows(now):
         m, _, w = r["target"].partition("/")
-        e = dict(value=r["value"], until=r["until"], why=r["why"])
+        e = dict(value=r["value"], until=r["until"], why=r["why"], by=r.get("by") or "")
         if r["name"] == "drain" and m == machine and (not w or w in worker_ids):
             d.setdefault("drain", {})[worker_ids[w] if w else "*"] = e
     return d

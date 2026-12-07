@@ -103,7 +103,7 @@ force; `proto.SWITCHES` lists the kinds:
 | `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
-(`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time and reason); a
+(`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
 write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time travels with the entry, so a drain ends
 on time even while the hub cannot reach the machine.
 
@@ -397,7 +397,7 @@ of what has stopped, runs `on_exit` and exits 1.
 | `slurm` | in a Slurm job: job id as the worker name, concurrency from the jobs entry's `slots` (read when the job starts, default 1), job time limit, node-local staging dir, exit after an idle period or after tasks fail shortly after start |
 | `resident` | resident worker (a job named by its worker id): worker id as the name, cores and concurrency from the machine table's worker, exit after an idle period (exit 0, a pass starts it again when there is work for it) |
 | `gpu_pad` | with a GPU pad: grow it to floor before training, subtract its memory when computing free GPU memory |
-| `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs; an entry past its end time no longer counts |
+| `drain` | `taskq drain` (the hub writes `ROOT["overrides"]` over there): while this worker or its whole machine is drained, claim nothing; `on`: stop and release current tasks and exit 0; `soft`: exit once nothing runs, except under an automatic drain, where the worker's idle rule decides (a Slurm job waits up to `TASKQ_IDLE_MAX` for it to clear); an entry past its end time no longer counts |
 | `gpu_idle` | claim only when, on every GPU in `CUDA_VISIBLE_DEVICES` (by index or UUID), no one else's processes are there; a GPU nvidia-smi cannot tell about (missing, failing, timing out, unreadable output) is not free |
 | `gpu_share` | a second task on one GPU: after the first has trained for a while, claim another when average utilisation is low and half the memory is still free |
 
@@ -493,7 +493,9 @@ pattern its log lines or reason match; none: `error`):
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
 since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
-nothing new goes there, and a pushed problem stands until `taskq drain <machine> --clear`. Inside one job, the worker's own guards
+nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
+place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
+`taskq drain <machine> --clear`. Inside one job, the worker's own guards
 stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a
 Slurm job whose tasks fail shortly after start (two failing within 10 minutes of starting, inside an hour) stops claiming and ends,
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run

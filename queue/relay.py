@@ -445,7 +445,7 @@ def plan(s, name, rs, st, now=None):
     d = dict(why=acts[-1]["why"], by=proto.DRAIN_BY) if bad else switches.get("drain", name, now) or {}
     if d.get("by") == proto.DRAIN_BY:
         stuck[alert_id("site", name, "drained")] = alert(f"{L} was drained automatically ({d['why']}): running tasks finish, nothing new goes"
-                                                         f" there. Check the machine (disk, GPU, env); once fixed: taskq drain {name} --clear",
+                                                         f" there, idle workers wait for it to clear up to their idle limit. Check the machine (disk, GPU, env); once fixed: taskq drain {name} --clear",
                                                          machine=name, why=d["why"])
     return acts, stuck
 

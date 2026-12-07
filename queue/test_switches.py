@@ -100,6 +100,7 @@ g0 = ws["gpu0"]
 SW.put("drain", "site-res/gpu0", "on", why_="someone needs the card")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()})
 ok("site_doc: keyed by worker id", list(doc.get("drain", {})) == [g0["id"]] and doc["drain"][g0["id"]]["value"] == "on", doc)
+ok("site_doc: says who set it", doc["drain"][g0["id"]]["by"] == SW.get("drain", "site-res/gpu0")["by"] != "", doc)
 ok("one worker drained: machine not drained", SW.machine_drained("site-res", list(ws)) is None)
 import refill  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(kind="gpu"), kind="gpu")]))
@@ -173,6 +174,11 @@ ok("plugin soft: running → keeps going", calls == [] and DP.admit(w) == "drain
 w.runs = {}
 DP.tick(w)
 ok("plugin soft: idle → exit 0", calls and calls[-1][1] == 0)
+calls.clear()
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump({"drain": {"*": dict(value="soft", until=None, why="3 failed", by=proto.DRAIN_BY)}}, f)
+DP.tick(w)
+ok("plugin automatic soft: idle → stays, claims nothing (its idle rule decides)", calls == [] and "3 failed" in (DP.admit(w) or ""), calls)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump({"drain": {"*": dict(value="on", until=time.time() - 1, why="")}}, f)
 ok("plugin: ended entry no longer counts", DP.admit(w) is None)
