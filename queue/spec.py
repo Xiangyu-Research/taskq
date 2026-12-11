@@ -321,7 +321,12 @@ def parse_kv(args):
         if "=" not in a:
             raise SpecError(f"a param must be written k=v: {a}")
         k, v = a.split("=", 1)
-        out[k] = json.loads(v) if v[:1] and v[:1] in "[{" else v
+        out[k] = v
+        if v[:1] in ("[", "{"):
+            try:
+                out[k] = json.loads(v)
+            except ValueError:
+                pass
     return out
 
 

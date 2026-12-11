@@ -326,6 +326,8 @@ os.stat = real_stat
 # ---------------- command-line args round-trip ----------------
 args = S.kv_args("command", {"key": "a", "done": ["x", "y|z"]})
 ok("kv_args -> parse_kv round-trips (lists as JSON)", S.parse_kv(args[1:]) == {"key": "a", "done": ["x", "y|z"]})
+args = S.kv_args("command", {"key": "{ds}_r25", "tag": "[draft", "e": ""})
+ok("a value starting with { or [ that is not JSON stays text", S.parse_kv(args[1:]) == {"key": "{ds}_r25", "tag": "[draft", "e": ""})
 
 # ---------------- outputs (out, done, fetch, archive are interpreted only here) ----------------
 o = S.outputs(dict(key="a/b/0", out="/res/a//b/", done="x|y", fetch=dict(also=["pred/a/"], exclude=["big.pth"], extra=["*.json"]),
