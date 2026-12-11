@@ -124,6 +124,8 @@ TYPES = {  # type name -> (check, how to write it)
     "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
     "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
     "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
+    "strmaps": (lambda v: isinstance(v, dict) and all(TYPES["strmap"][0](x) for x in v.values()), "tables [<name>] of string = string"),
+    "strsmap": (lambda v: isinstance(v, dict) and all(_strs(x) for x in v.values()), "a table of <name> = a string or a list of strings"),
     "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
     "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu"} and all(isinstance(o, dict) for o in v.values())
              and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
@@ -362,6 +364,7 @@ def check_locks(r, M, names):
 
 # ---------------- project file ----------------
 def check_project(r):
+    import spec as S
     M = cfg.mtab()
     g = "project"
     try:
@@ -386,6 +389,14 @@ def check_project(r):
             r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn!r}, not a machine")
         elif conf.get("entry") and not M.MACHINES[mn].get("repo"):
             r.bad(g, f".taskq.toml cron entry {list(e)!r} runs on {mn}, which has no repo to run entry from")
+    for k in ("task_vars", "task_unset"):
+        v = conf.get(k) or {}
+        for mn, names in sorted(v.items()) if TYPES[schema.PROJECT_FIELDS[k][0]][0](v) else ():
+            if mn not in every:
+                r.bad(g, f".taskq.toml {k} names {mn!r}, not a machine in the machine table")
+            bad = [x for x in ([names] if isinstance(names, str) else names) if not S.VAR_NAME.fullmatch(x)]
+            if bad:
+                r.bad(g, f".taskq.toml {k} {mn}: not shell variable names (letters, digits and _, not starting with a digit): {', '.join(map(repr, bad))}")
 
 
 # ---------------- plugins ----------------

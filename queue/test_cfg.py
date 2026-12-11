@@ -386,14 +386,19 @@ ok("project.parse (without tomllib): strings, lists, empty lists, comments, blan
 ok("project.parse: true / false, integers, nested arrays over several lines, [table] headers",
    project.parse('a = true\nb = -3\nc = [["x", "y"],\n  ["z"]]\n[auto]\nrevive = false\n')
    == {"a": True, "b": -3, "c": [["x", "y"], ["z"]], "auto": {"revive": False}})
-for bad in ("x = {a = 1}\n", "[auto]\n[auto]\n", "x = 1\nx = 2\n", 'x = "a" y\n'):
+ok("project.parse: [table.sub] headers make nested tables, beside a key in the parent table",
+   project.parse('[tv.site-res]\nA = "1"\n[ tv . b ]\nB = "2"\n[tu]\nm = ["X"]\n')
+   == {"tv": {"site-res": {"A": "1"}, "b": {"B": "2"}}, "tu": {"m": ["X"]}})
+for bad in ("x = {a = 1}\n", "[auto]\n[auto]\n", "x = 1\nx = 2\n", 'x = "a" y\n', "[a.b]\n[a.b]\n", "x = 1\n[x.y]\n",
+            "[a]\nb = 1\n[a.b]\n", "[a.b]\n[a]\nb = 1\n"):
     try:
         project.parse(bad)
         ok(f"project.parse: {bad!r} is an error", False)
     except ValueError as e:
         ok(f"project.parse: {bad!r} is an error (names the line)", "line " in str(e))
-ok("project.dump: loads back to the same", project.parse(project.dump({"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}}))
-   == {"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}})
+_d = {"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}, "tv": {"m-1": {"A": "1"}, "m2": {}}, "tu": {"m": ["X"]}}
+ok("project.dump: loads back to the same (nested tables as [a.b])", project.parse(project.dump(_d)) == _d == project.loads(project.dump(_d))
+   and "[tv.m-1]" in project.dump(_d) and "[tv]" not in project.dump(_d))
 ok("project.env_of: TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS (: separated)",
    project.env_of(PJ) == {"TASKQ_REPO": PJ, "TASKQ_PROJECT": PJ, "TASKQ_CONFIG": os.path.join(PJ, "conf"),
                           "TASKQ_PLUGINS": os.path.join(PJ, "p1") + ":" + os.path.join(PJ, "p/two")})

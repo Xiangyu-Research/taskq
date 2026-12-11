@@ -40,7 +40,7 @@ def machine_json(n):
     return dict(name=n, label=m["label"], scheduler=m["scheduler"], roles=list(M.roles(n)), executor=M.is_exec(n),
                 paused=M.paused(n), kinds=list(M.kinds(n)), workers=ws, worker_cmds=cmds,
                 root=m["root"], root_q=R.q(m["root"]) if m["root"] else None, ready_envs=sorted(M.ready_envs(n)),
-                activate={e: M.activate(n, e) for e in m["envs"] or {}}, task_sh=S.machine_vars(m))
+                activate={e: M.activate(n, e) for e in m["envs"] or {}}, task_sh=S.machine_vars(n))
 
 
 def spec_json(env):

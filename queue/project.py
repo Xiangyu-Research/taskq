@@ -43,7 +43,7 @@ def find(explicit=None, start=None):
 _ESC = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 _BASIC = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 _KEY = re.compile(r"([A-Za-z0-9_-]+)[ \t]*=[ \t]*")
-_HEAD = re.compile(r"\[[ \t]*([A-Za-z0-9_-]+)[ \t]*\]")
+_HEAD = re.compile(r"\[[ \t]*([A-Za-z0-9_-]+(?:[ \t]*\.[ \t]*[A-Za-z0-9_-]+)*)[ \t]*\]")
 _ATOM = re.compile(r"(true|false|[+-]?\d[\d_]*)(?=[ \t\r\n,\]#]|$)")
 
 
@@ -54,10 +54,10 @@ def _unq(s):
 
 def parse(text):
     """The part of TOML a .taskq.toml uses, for when tomllib is absent (Python < 3.11): key = value with strings ("..." or
-    '...'), true / false, integers and arrays of them (nested, over several lines), [table] headers, comments. Anything else is
-    an error naming the line."""
+    '...'), true / false, integers and arrays of them (nested, over several lines), [table] and [table.sub] headers, comments.
+    Anything else is an error naming the line."""
     out, n = {}, len(text)
-    tab = out
+    tab, heads = out, set()
 
     def err(p, what):
         raise ValueError(f"{NAME} line {text.count(chr(10), 0, p) + 1}: {what}")
@@ -111,9 +111,15 @@ def parse(text):
             return out
         m = _HEAD.match(text, p)
         if m:
-            if m.group(1) in out:
-                err(p, f"{m.group(1)} defined twice")
-            tab = out[m.group(1)] = {}
+            path = tuple(x.strip() for x in m.group(1).split("."))
+            if path in heads:
+                err(p, f"{'.'.join(path)} defined twice")
+            heads.add(path)
+            tab = out
+            for k in path:
+                tab = tab.setdefault(k, {})
+                if not isinstance(tab, dict):
+                    err(p, f"{k} is not a table")
         else:
             m = _KEY.match(text, p)
             if not m:
@@ -127,7 +133,7 @@ def parse(text):
 
 
 def dump(d):
-    """{key: str, bool, int, list of them, or a table {key: ...}} -> TOML text (tables last)."""
+    """{key: str, bool, int, list of them, or a table {key: ...} (nested ones too)} -> TOML text (tables last, [a.b] for nested)."""
     def val(v):
         if isinstance(v, bool):
             return "true" if v else "false"
@@ -138,8 +144,13 @@ def dump(d):
         if isinstance(v, (list, tuple)):
             return "[" + ", ".join(val(x) for x in v) + "]"
         raise TypeError(f"{NAME} cannot hold {v!r}")
-    top = "".join(f"{k} = {val(v)}\n" for k, v in d.items() if not isinstance(v, dict))
-    return top + "".join(f"\n[{k}]\n" + "".join(f"{a} = {val(b)}\n" for a, b in v.items()) for k, v in d.items() if isinstance(v, dict))
+
+    def table(t, path):
+        plain = "".join(f"{k} = {val(v)}\n" for k, v in t.items() if not isinstance(v, dict))
+        sub = [(k, v) for k, v in t.items() if isinstance(v, dict)]
+        head = f"\n[{'.'.join(path)}]\n" if path and (plain or not sub) else ""
+        return head + plain + "".join(table(v, path + (k,)) for k, v in sub)
+    return table(d, ())
 
 
 def loads(text):
