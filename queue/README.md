@@ -563,6 +563,15 @@ in the hub queue and whose copy is on no executor any more (no relay record), at
 so later steps can be changed while earlier ones run. A pipeline file that no longer reads is a `ws:pipeline` problem and nothing is
 queued; `taskq plan` lists what it would queue.
 
+`taskq patch <dir> [file...] [-n]` sends the files changed in the workspace since its current step went out (against
+`.taskq/sent.json`, the list its copy was sent with), or only the named files or dirs, into that step's copy: the store pushes them
+under the copy's `.taskq/in`, then the executor's `ws_patch` moves each into place under its lock, except a file whose version in the
+copy is no longer the one sent (the step changed it: kept and named); a file the copy already has in that version is not sent again.
+The sent list then records the new versions, so these files come back without side files, and the task's events record the patch. A
+file deleted in the workspace stays in the copy. A step that has finished there is not patched; a running one keeps what it has read
+already (`taskq stop`, then `taskq resume` starts it again); a failed one runs with the new files on `taskq retry`. An executor whose
+bundle has no `ws_patch` yet refuses, and the command says to try again once it has switched bundle.
+
 What a workspace may hold: no links (copy the file into the workspace instead), only readable regular files and dirs, and no whitespace,
 control characters, `*`, `?` or `[` in its names; its own path has none of these or braces, and it is not the store's data dir or a dir
 directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it.
@@ -571,7 +580,7 @@ directly in it. `taskq show <key>` prints a step's commands; `taskq status` show
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`, `env_states`, `ws_patch`;
 for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching

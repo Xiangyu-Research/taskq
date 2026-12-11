@@ -359,8 +359,147 @@ def advance(s, dry=False, say=None, tq=None, relay=None):
     return did, stuck
 
 
+def to_patch(path, sent, names=()):
+    """The workspace dir's files against what its step's copy was sent with (sent: proto.WS_SENT) -> (send {rel: [size, mtime ns]}: the
+    files whose version is not the one sent, only those under names (paths, or relative to the workspace dir) when given; gone: sent
+    files no longer here). A name that is no file or dir of the workspace, or a workspace that cannot be sent -> WsError."""
+    import ws_merge as W
+    try:
+        now = {r: e for r, e in W.scan(path).items() if isinstance(e, list)}
+    except (W.Unsent, OSError) as e:
+        raise WsError(str(e)) from None
+    have = {f[0]: f[1:] for f in sent.get("files") or []}
+    pick = set(now)
+    if names:
+        pick = set()
+        for n in names:
+            rels = [os.path.relpath(os.path.realpath(c), path) for c in ([n] if os.path.isabs(n) else [n, os.path.join(path, n)])
+                    if os.path.exists(c)]
+            rel = next((r for r in rels if r != ".." and not r.startswith("../")), None)
+            hit = {r for r in now if rel in (".", r) or r.startswith(f"{rel}/")} if rel else set()
+            if not hit:
+                raise WsError(f"{n} is no file or dir of {path} (taskq's own {P.WS_DIR} is never sent)")
+            pick |= hit
+    return {r: now[r] for r in sorted(pick) if not W.same(now[r], have.get(r))}, sorted(set(have) - set(now))
+
+
+def patch(argv):
+    """taskq patch <dir> [file...] [-n]: send the files of a workspace changed since its step went out (or the named ones) into that step's
+    copy on its executor and record them as sent, so the copy comes back without side files for them."""
+    import argparse
+    import sys
+    import relay_remote as RM
+    import relay_store as ST
+    import relay_transfer as RT
+    import taskq
+    import ws_merge as W
+    ap = argparse.ArgumentParser(prog="taskq patch", description="send the files of a workspace changed since its current step went "
+                                 "to an executor into that step's copy there (the copy then comes back without side files for them)")
+    ap.add_argument("dir", help=f"the workspace dir ({P.WS_FILE} at its top)")
+    ap.add_argument("files", nargs="*", help="only these files or dirs (paths, or relative to the workspace dir); default: every file "
+                    "changed since the step went out")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="only show what would be sent")
+    a = ap.parse_args(argv)
+    if taskq.off_hub("patch"):
+        return P.EXIT["no_queue"]
+    path = os.path.realpath(a.dir)
+
+    def refuse(msg, rc=P.EXIT["refused"]):
+        print(f"taskq patch: {msg}", file=sys.stderr)
+        return rc
+    sent = W.read_sent(path)
+    if sent is None:
+        return refuse(f"no step of {path} is at an executor (no {P.WS_SENT}): nothing to patch")
+    key, to = key_of(path, sent["step"]), sent["to"]
+    rec = ST.keys_of(ST.load_state(), to).get(key)
+    if not rec or not rec.get("outs"):
+        return refuse(f"{key}: the hub has no record of its copy on {to} (back already, or not staged yet): nothing to patch")
+    try:
+        send, gone = to_patch(path, sent, a.files)
+        L = RM.conf(to)["label"]
+    except WsError as e:
+        return refuse(e, P.EXIT["spec_refused"])
+    except KeyError:
+        return refuse(f"{key} was sent to {to}, which is not in the machine table any more")
+    if gone and not a.files:
+        print(f"deleted here, left in the copy on {L}: {', '.join(gone)}")
+    if not send:
+        print(f"{key}: nothing to send, " + ("the named files are" if a.files else "every file is") + f" as sent to {L}")
+        return 0
+    why = RM.unreachable(to)
+    if why:
+        return refuse(f"{L} cannot be reached now ({why}); nothing sent", 1)
+    have = {f[0]: f[1:] for f in sent.get("files") or []}
+    out = rec["outs"][0]
+    args = dict(key=key, out=out, files=[[r, *e, have.get(r)] for r, e in send.items()])
+
+    def op(extra):
+        try:
+            return RM.op(to, "ws_patch", dict(args, **extra)), None
+        except RuntimeError as e:
+            old = isinstance(e, RM.OldBundle) or "usage: site_ops.py" in str(e)
+            return None, refuse(f"the code in use on {L} cannot patch a copy yet: try again after {L} switches to the current bundle "
+                                "(an executor switches when its workers are idle)" if old else e, 1)
+    chk, rc = op({})
+    if chk is None:
+        return rc
+    if chk["state"] is None:
+        return refuse(f"{key} is not in the {L} queue (staging it may not have ended): nothing sent")
+    if chk["state"] == P.S_DONE:
+        return refuse(f"{key} has finished on {L} and its copy comes back with a coming pass: nothing sent")
+    for r in chk["changed"]:
+        print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
+    todo = [f for f in args["files"] if f[0] not in chk["changed"] and f[0] not in chk["there"]]
+    where = f"{L}:{RM.root(to)}/{P.ROOT['data']}/{out}"
+    if a.dry_run:
+        print(f"{key}: would replace {len(todo)} files in its copy on {where}" + (" (running there)" if chk["state"] == P.S_CLAIMED else "")
+              + "".join(f"\n  {f[0]}" for f in todo) + "".join(f"\n  {r} (already there, only recorded as sent)" for r in chk["there"]))
+        return 0
+    if not todo and not chk["there"]:
+        return refuse(f"{key}: nothing sent")
+    res = dict(state=chk["state"], moved=[], changed=[], missing=[])
+    if todo:
+        try:
+            bad = RM.store_op("push", dict(to=to, files=[[f"{out}/{P.WS_IN}/{f[0]}", os.path.join(path, f[0])] for f in todo],
+                                           into="data", copy=True), timeout=RT.MOVE_TIMEOUT)
+        except RuntimeError as e:
+            return refuse(f"sending to {L} failed, nothing replaced: {e}", 1)
+        if bad:
+            return refuse(f"{len(bad)} files did not reach {L} ({', '.join(bad[:3])}), nothing replaced: run taskq patch again", 1)
+        res, rc = op(dict(files=todo, apply=True))
+        if res is None:
+            return rc
+    for r in res["changed"]:
+        print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
+    for r in res["missing"]:
+        print(f"{r}: changed here while it was being sent, not replaced: run taskq patch again")
+    done = res["moved"] + chk["there"]
+    if done:
+        if W.read_sent(path) != sent:
+            return refuse(f"{key}: its copy came back or was sent again meanwhile; {P.WS_SENT} left as it is", 1)
+        have.update({r: send[r] for r in done})
+        try:
+            RM.store_op("sent", dict(sent, ws=path, files=[[r, *e] for r, e in sorted(have.items())]))
+        except RuntimeError as e:
+            return refuse(f"the copy on {L} has the files, but {P.WS_SENT} was not updated ({e}): run taskq patch again", 1)
+    if chk["there"]:
+        print(f"{key}: already in its copy on {L}, now recorded as sent: {', '.join(chk['there'])}")
+    if res["moved"]:
+        print(f"{key}: replaced {len(res['moved'])} files in its copy on {where}" + "".join(f"\n  {r}" for r in res["moved"]))
+        import events
+        events.add("ws", f"taskq patch: replaced {len(res['moved'])} files in the copy on {L}: {', '.join(res['moved'][:10])}", key=key, site=to)
+    if res["moved"] and res["state"] == P.S_CLAIMED:
+        print(f"warning: {key} is running on {L}: what it has read already stays the old version; to start it again with these files: "
+              f"taskq stop {key}, and once it shows stopped, taskq resume {key}", file=sys.stderr)
+    elif done and res["state"] == P.S_FAILED:
+        print(f"{key} failed on {L}: taskq retry {key} runs it again now with these files")
+    return 1 if res["missing"] else P.EXIT["refused"] if res["changed"] or chk["changed"] else 0
+
+
 def main(argv):
     if argv[:1] == ["submit"]:
         return submit(argv[1:])
+    if argv[:1] == ["patch"]:
+        return patch(argv[1:])
     print(__doc__.strip())
     return 2
