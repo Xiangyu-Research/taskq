@@ -1040,7 +1040,7 @@ def test_paused():
     executors."""
     seen = []
     s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
-    ctx = lambda n: dict(rs={}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
+    ctx = lambda n: dict(rs=None if n == "site-res" else {}, st={}, acts=[], stuck={}, notes=[])  # noqa: E731
     with paused_as(NAME), \
             patched(relay, prepare=lambda s, n, dry: (seen.append(n), ctx(n))[1],
                     assign=lambda s, ctxs, stuck, placed=None: (seen.append(("assign", sorted(ctxs))), ({}, {}))[1],
@@ -1048,7 +1048,12 @@ def test_paused():
         relay.run_all(s, dry=True)
         assert NAME not in seen and ("assign", sorted(n for n in M.executors() if n != NAME)) in seen, seen
         assert ("finish", NAME) not in seen and ("finish", "site-res") in seen, seen
-    ok("paused executors (taskq pause): no read, assignment or job submission")
+        assert s["unread"] == ["site-res"], s["unread"]
+        s2 = {"ok": {}, "taskq": {}}
+        relay.run_all(s2, dry=True)
+        assert s2["unread"] == [n for n in M.executors() if n != NAME], s2
+    ok("paused executors (taskq pause): no read, assignment or job submission; s[unread] names the executors whose status could not be"
+       " read (all but the paused ones when the hub queue cannot be read)")
 
 
 def test_nobody():

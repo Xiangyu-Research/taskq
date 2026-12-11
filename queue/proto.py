@@ -217,8 +217,9 @@ GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origi
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
-PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
-                             # back later it is a new problem (pushed again)
+PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
+                             # again (unless it got worse); back later it is a new problem (pushed again)
+PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row did not find it; until then it stays listed as it was
 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
@@ -473,12 +474,15 @@ ALERTS = dict(
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
     ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; add: adding failed; error: the step raised)
 )
+# types found by reading one machine (its probe or its status; the machine: the id's machine part, else the data's): while a pass cannot
+# read that machine, the last pass's ones stand as they were instead of going away (health.update)
+READ_ALERTS = ("disk", "gpulog", "boot", "site", "relayfetch", "relaystage", "relayadd")
 
 
 # how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems
 # (a problem's data push overrides it: alert_push).
 # cause: a template over the id's parts (named as in ALERTS) and the problem's data; problems with the same cause go out as one
-# line, pushed again only when their number doubles or their level rises (a cause unseen for PROBLEM_KEEP starts over);
+# line, pushed again only when their number doubles or their level rises (a cause whose problems are all gone starts over);
 # a template whose fields are missing falls back to the id
 ALERT_RULES = dict(
     posted=dict(push=False),

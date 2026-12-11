@@ -156,7 +156,10 @@ Which command or file answers what (what is wrong now, what happened, one task, 
 taskq-check skill ([`../skills/taskq-check/SKILL.md`](../skills/taskq-check/SKILL.md)).
 
 Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each problem is kept and listed on its own and disappears on its
-own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
+own when fixed: once `PROBLEM_GONE_PASSES` passes in a row did not find it. A problem read from one machine (kinds in
+`proto.READ_ALERTS`: its probe or its status) stands as it was while a pass cannot read that machine (a status read past
+`SITE_STATUS_TIMEOUT`, an agent that has not called), and one that comes back within `PROBLEM_KEEP` of going is listed again but not
+pushed again unless its level rose. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
 job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming

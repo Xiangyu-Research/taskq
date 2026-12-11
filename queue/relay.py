@@ -777,7 +777,7 @@ def run_all(s, dry=False, times=None):
     """Called by health.py → (messages, stuck {problem id: text}). Read and prepare each executor (prepare), assign unclaimed
     hub tasks to them in one go (assign), then act per machine (finish). times: a dict that gets each part's seconds
     (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare; the store and other code_only machines
-    got theirs at the start of the pass (update_code)."""
+    got theirs at the start of the pass (update_code). s["unread"]: the executors whose status this pass could not read."""
     events, stuck, ctxs = [], nobody((s.get("taskq") or {}).get(M.hub())), {}
     times = {} if times is None else times
     t0 = [time.time()]
@@ -786,6 +786,7 @@ def run_all(s, dry=False, times=None):
         t = time.time()
         times[part] = round(t - t0[0], 1)
         t0[0] = t
+    s["unread"] = [n for n in M.executors() if not M.paused(n)]
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
     for name in M.executors():
@@ -796,6 +797,7 @@ def run_all(s, dry=False, times=None):
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
         lap(f"prepare:{name}")
+    s["unread"] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
     placed = {}
     try:
         more, why = assign(s, ctxs, stuck, placed)
