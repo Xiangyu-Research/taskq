@@ -420,11 +420,12 @@ def poke(cmd, argv, kind):
         say(f"taskq hub run not told about this change: {e}")
 
 
-def in_hub(cmd, argv, kind, here, root):
+def in_hub(cmd, argv, kind, here, root, typed=True):
     """The command line that runs this one in the hub's container (proto.HUB_EXEC) when this machine shares the hub's host
     (both ssh None, the hub's container set), else None: with --here, in a task on its executor's queue (TASKQ_ROOT), on the
     hub, or for a command that runs where it is typed. Raises ValueError when it changes something and this checkout's commit
-    is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME)."""
+    is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME). typed=False:
+    root is the hub's project used for want of one where the command was typed, so no commit of it is waited for."""
     if kind is None or here or os.environ.get("TASKQ_ROOT") or not has_config():
         return None
     import mtab
@@ -436,14 +437,13 @@ def in_hub(cmd, argv, kind, here, root):
     h = mtab.machine(hub)
     if not h.get("container") or h.get("ssh") or mtab.machine(me).get("ssh"):
         return None
-    home = os.environ.get("TASKQ_HOME") or os.path.expanduser(proto.HOME_DIR)
-    if os.path.realpath(CORE) != os.path.realpath(home):
+    if not installed():
         raise ValueError(f"runs on the hub, and on this host the installed taskq runs it in the hub's container ({h['container']}); "
                          f"this is the checkout {CORE}: run the installed taskq, or this checkout inside the container")
     env = {"TASKQ_BY": load("switches").by()}
     if "COLUMNS" in os.environ:
         env["COLUMNS"] = os.environ["COLUMNS"]
-    r = git("rev-parse", "HEAD", at=root) if kind == "change" and root else None
+    r = git("rev-parse", "HEAD", at=root) if kind == "change" and root and typed else None
     head = r.stdout.strip() if r and r.returncode == 0 else ""
     if head:
         if git("merge-base", "--is-ancestor", "HEAD", "origin/main", at=root).returncode:
@@ -457,16 +457,60 @@ def in_hub(cmd, argv, kind, here, root):
 
 
 def use_project(explicit):
-    """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout)."""
+    """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout).
+    -> (root, whether it is the hub's project for want of one here: hub_project)."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import project
     root = project.find(explicit)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     if given and not os.path.isfile(os.path.join(root, project.NAME)):
         raise ValueError(f"{root} has no {project.NAME}")
-    if root:
-        project.export(root, force=bool(explicit))
-    return root
+    hub = None if root else hub_project()
+    if root or hub:
+        project.export(root or hub, force=bool(explicit))
+    return root or hub, bool(hub)
+
+
+def installed():
+    """This core is the installed one (TASKQ_HOME, else proto.HOME_DIR), not a checkout or a bundle."""
+    import proto
+    return os.path.realpath(CORE) == os.path.realpath(os.environ.get("TASKQ_HOME") or os.path.expanduser(proto.HOME_DIR))
+
+
+def hub_project():
+    """The hub's project as this machine knows it (proto.LIVE on the hub, else proto.HUB_PROJECT) when this core is the installed
+    one and that dir still holds .taskq.toml, else None."""
+    import json
+    import project
+    import proto
+    if not installed():
+        return None
+    for p in (proto.LIVE, proto.HUB_PROJECT):
+        try:
+            with open(os.path.expanduser(p)) as f:
+                repo = json.load(f).get("repo")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(repo, str) and os.path.isfile(os.path.join(repo, project.NAME)):
+            return repo
+    return None
+
+
+def remember_hub(root):
+    """Record root as the project whose commands this machine runs in the hub's container (proto.HUB_PROJECT), when it changed."""
+    import json
+    import proto
+    p = os.path.expanduser(proto.HUB_PROJECT)
+    try:
+        with open(p) as f:
+            if json.load(f).get("repo") == root:
+                return
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        load("common").write_json(p, {"repo": root})
+    except OSError:
+        pass
 
 
 def has_config():
@@ -525,15 +569,17 @@ def main(argv):
     if not (node.project(rest) if callable(node.project) else node.project):
         return node.fn(rest, prog)
     try:
-        root = use_project(explicit)
-        hub = in_hub(cmd, rest, kind, here, root)
+        root, fell = use_project(explicit)
+        hub = in_hub(cmd, rest, kind, here, root, typed=not fell)
     except ValueError as e:
         print(f"taskq {cmd}: {e}", file=sys.stderr)
         return USAGE
     if hub:
+        remember_hub(root)
         os.execvp(hub[0], hub)
     if not has_config():
-        say("no project found: pass --project DIR, or run in a dir with .taskq.toml (or below it)")
+        say(f"no project found: no .taskq.toml in {os.getcwd()} or above it, and no hub project recorded on this machine; "
+            "pass --project DIR (or set TASKQ_PROJECT) with the project's dir")
         return USAGE
     at = os.environ.pop("TASKQ_AT", None)
     if at and kind == "change":

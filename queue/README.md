@@ -679,7 +679,8 @@ docker container on a machine's host (the hub's `container` in the machine table
 `taskq` on that host runs such a command in the container instead, as typed: `docker exec -i [-t] -e TASKQ_BY=<user>@<host>
 <container> taskq --project <the hub's repo> <command> <arguments>` (`proto.HUB_EXEC`), so stdin, the output and the exit code
 are the command's own and Ctrl-C stops it. Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
-executor's own queue), outside a project, or for `--help`, which runs here. A core checkout run by its path (not the installed
+executor's own queue), outside a project, or for `--help`, which runs here. Each time, it records the project it was typed in
+(`proto.HUB_PROJECT`), which a command typed outside any project then uses, carrying no commit. A core checkout run by its path (not the installed
 taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.
 
 The command runs in the hub's clone of origin/main, not in the checkout it was typed in. A command that changes something (one

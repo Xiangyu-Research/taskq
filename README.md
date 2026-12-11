@@ -50,7 +50,9 @@ advance = false
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
-`.taskq.toml`. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
+`.taskq.toml` > the hub's project as this machine knows it (installed taskq only): `~/.config/taskq/live.json` on the hub, else
+`~/.config/taskq/hub-project.json`, the project whose commands this machine last ran in the hub's container. So a command typed in a
+workspace dir works. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
 (the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo.
 
 | file | what it holds |

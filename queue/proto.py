@@ -193,6 +193,8 @@ FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago whil
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
 HOME_DIR = "~/.local/share/taskq"  # where install.sh clones taskq unless TASKQ_HOME says otherwise; bin/taskq forwards to the hub's container only from there
 LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents there (sync/web.py)
+HUB_PROJECT = "~/.config/taskq/hub-project.json"  # {repo}: the project bin/taskq last ran a command of in the hub's container from
+# (in_hub); a command typed where no project is found uses it, or LIVE on the hub itself
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
 PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waited behind it
 PASS_MAX = 30 * 60           # hub run kills a pass still running after this long

@@ -391,6 +391,14 @@ class HubCommands(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "push it first"):
                     m.in_hub("add", ["x"], "change", False, repo)
                 self.assertIsNotNone(m.in_hub("status", [], "read", False, repo), "a read needs no pushed commit")
+                self.assertNotIn("TASKQ_AT", " ".join(m.in_hub("add", ["x"], "change", False, repo, typed=False)),
+                                 "the hub's project used for want of one here: no commit to wait for")
+            home = os.path.join(T, "fwd-home")
+            with mock.patch.dict(os.environ, HOME=home):
+                m.remember_hub(repo)
+                m.remember_hub(repo)
+                with open(os.path.join(home, ".config", "taskq", "hub-project.json")) as f:
+                    self.assertEqual(json.load(f), {"repo": repo})
 
 
 class Project(unittest.TestCase):
@@ -410,9 +418,32 @@ class Project(unittest.TestCase):
         r = taskq("status", cwd=empty)
         self.assertEqual(r.returncode, 2)
         self.assertIn("no project found", r.stderr)
+        self.assertIn("pass --project DIR", r.stderr)
         self.assertEqual(taskq("path", "api", cwd=empty).returncode, 0, "path api needs no project")
         self.assertEqual(taskq("path", "db", cwd=empty).returncode, 2, "path db does")
 
+
+    @unittest.skipIf(CORE.endswith(os.path.join("scripts", "taskq")), "when embedded in a repo, the old layout can find the config")
+    def test_hub_project(self):
+        """No project found where the command is typed: the installed core uses the hub's project this machine has recorded
+        (proto.LIVE on the hub, proto.HUB_PROJECT where commands went into the hub's container), and says nothing about it."""
+        seed()
+        empty, home = os.path.join(T, "ws-dir"), os.path.join(T, "hub-home")
+        rec = os.path.join(home, ".config", "taskq")
+        os.makedirs(empty, exist_ok=True)
+        os.makedirs(rec, exist_ok=True)
+        want = taskq("status", "--json").stdout
+        env = dict(ENV, HOME=home, TASKQ_HOME=CORE)
+        for name in ("hub-project.json", "live.json"):
+            with open(os.path.join(rec, name), "w") as f:
+                json.dump({"repo": PROJ}, f)
+            r = taskq("status", "--json", cwd=empty, env=env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""), name)
+            self.assertIn("no project found", taskq("status", cwd=empty, env=dict(env, TASKQ_HOME=T)).stderr, "a checkout's core: no fallback")
+            os.remove(os.path.join(rec, name))
+        with open(os.path.join(rec, "hub-project.json"), "w") as f:
+            json.dump({"repo": empty}, f)
+        self.assertIn("no project found", taskq("status", cwd=empty, env=env).stderr, "a recorded dir without .taskq.toml")
 
     def test_older_database_left_alone(self):
         """A hub database older than this code is never changed: read-only commands, taskq plan and a command that changes
