@@ -9,11 +9,11 @@ Goal: new work in the hub queue that runs and continues through its later steps 
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `<project root>/.claude/taskq/add.md` exists, read it first and follow it: it says where the experiment table is, what each entry needs, how inputs and environments are prepared, which project tests to run and where the decision is recorded. It wins over this file on project matters.
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `~/.config/taskq/notes/add.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/add.md` exists, read it and follow it: it says where the experiment table is, what each entry needs, how inputs and environments are prepared, which project tests to run and where the decision is recorded. It wins over this file and the site notes on project matters.
 
 ## Steps
 
-1. `git pull --rebase --autostash` in the project repo; read recent commits for changes to the experiment table, machine table and `.taskq.toml`.
+1. `git pull --rebase --autostash` in the project repo; read recent commits for changes to the experiment table and `.taskq.toml`, and the current machine table (`taskq machines show`).
 2. Add the entry to the experiment table (`experiments` in the project's `.taskq.toml`; fields: `taskq machines fields EXP_FIELDS STEP_FIELDS`). Reuse an existing entry's shape; keep ids stable, they are the task keys.
 3. Prepare what the entry needs, per the project notes (inputs on the hub, env spec, step scripts).
 4. Check: `taskq check` (table, recipes, plugins, project settings), the project's own tests from the notes, and `taskq add --exp <id> -n` to see the tasks it would add.

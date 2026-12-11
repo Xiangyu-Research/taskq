@@ -140,14 +140,12 @@ def auto(name):
 
 
 def config_dir():
-    """Config dir: TASKQ_CONFIG > .taskq.toml's config > <project>/config when there is no .taskq.toml."""
+    """Config dir: TASKQ_CONFIG > .taskq.toml's config > the site settings dir (proto.CONFIG_DIR)."""
     v = os.environ.get("TASKQ_CONFIG")
     if v:
         return os.path.expanduser(v)
-    conf = project_conf()
-    if conf is None:
-        return os.path.join(project_dir(), "config")
-    return os.path.normpath(os.path.join(project_dir(), conf.get("config", ".")))
+    c = (project_conf() or {}).get("config")
+    return os.path.normpath(os.path.join(project_dir(), os.path.expanduser(c))) if c else os.path.expanduser(_proto().CONFIG_DIR)
 
 
 def mtab():

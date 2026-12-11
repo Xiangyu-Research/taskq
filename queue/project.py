@@ -166,11 +166,11 @@ def _plugins(v):
 
 def env_of(root):
     """The project's env vars {name: value}: always TASKQ_REPO and TASKQ_PROJECT; TASKQ_CONFIG and TASKQ_PLUGINS only when
-    .taskq.toml states them."""
+    .taskq.toml states them (without config, cfg.py takes the site settings dir)."""
     conf = load(root)
     out = {"TASKQ_REPO": root, "TASKQ_PROJECT": root}
-    if "config" in conf:
-        out["TASKQ_CONFIG"] = os.path.join(root, conf["config"])
+    if conf.get("config"):
+        out["TASKQ_CONFIG"] = os.path.join(root, os.path.expanduser(conf["config"]))
     if "plugins" in conf:
         out["TASKQ_PLUGINS"] = os.pathsep.join(os.path.join(root, p) for p in _plugins(conf["plugins"]))
     return out

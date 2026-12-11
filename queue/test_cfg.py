@@ -42,9 +42,10 @@ def write(path, text):
 
 # config dir
 setenv(TASKQ_CONFIG=None)
-ok("TASKQ_CONFIG unset -> the repo's config/", cfg.config_dir() == os.path.join(cfg.REPO, "config"))
+SITE = os.path.join(HOME, ".config", "taskq")  # the site settings dir
+ok("TASKQ_CONFIG unset, no project naming one -> the site settings dir ~/.config/taskq", cfg.config_dir() == SITE)
 setenv(TASKQ_CONFIG="")
-ok("TASKQ_CONFIG empty -> the repo's config/", cfg.config_dir() == os.path.join(cfg.REPO, "config"))
+ok("TASKQ_CONFIG empty -> the site settings dir", cfg.config_dir() == SITE)
 setenv(TASKQ_CONFIG="~/cfgx")
 ok("TASKQ_CONFIG expands ~", cfg.config_dir() == os.path.join(HOME, "cfgx"))
 setenv(TASKQ_CONFIG="rel/cfg")
@@ -432,7 +433,7 @@ def cfg_in(cwd, code, layout="alone", **env):
     d = os.path.join(T, "disc_" + layout, "scripts/taskq/queue" if layout == "embed" else "queue")
     if not os.path.isdir(d):
         os.makedirs(d)
-        for n in ("cfg.py", "project.py"):
+        for n in ("cfg.py", "project.py", "proto.py"):
             with open(os.path.join(HERE, n)) as src, open(os.path.join(d, n), "w") as dst:
                 dst.write(src.read())
     e = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
@@ -450,19 +451,25 @@ ok("cfg: TASKQ_PROJECT is honoured too", cfg_in(T, "cfg.REPO", TASKQ_PROJECT=PJ)
 ok("cfg: TASKQ_REPO beats searching upwards", cfg_in(os.path.join(PJ, "a"), "cfg.REPO", TASKQ_REPO=T) == repr(T))
 ok("cfg: TASKQ_CONFIG and TASKQ_PLUGINS beat .taskq.toml",
    cfg_in(PJ, "(cfg.config_dir(), cfg.plugin_dirs())", TASKQ_CONFIG="/c", TASKQ_PLUGINS="/p") == repr(("/c", ["/p"])))
-ok("cfg: no project found -> the core itself; without .taskq.toml config is in config/ and there are no plugins",
+ok("cfg: no project found -> the core itself; config is the site settings dir and there are no plugins",
    cfg_in(T, "(cfg.REPO, cfg.config_dir(), cfg.plugin_dirs())")
-   == repr((ALONE, os.path.join(ALONE, "config"), [])))
+   == repr((ALONE, SITE, [])))
 write(os.path.join(T, "proj_e", ".taskq.toml"), "")
-ok("cfg: .taskq.toml without config, plugins -> the project root, no plugins",
-   cfg_in(os.path.join(T, "proj_e"), "(cfg.config_dir(), cfg.plugin_dirs())") == repr((os.path.join(T, "proj_e"), [])))
+ok("cfg: .taskq.toml without config, plugins -> the site settings dir, no plugins",
+   cfg_in(os.path.join(T, "proj_e"), "(cfg.config_dir(), cfg.plugin_dirs())") == repr((SITE, [])))
+write(os.path.join(T, "proj_h", ".taskq.toml"), 'config = "~/site2"\n')
+sys.path.insert(0, HERE)
+import project  # noqa: E402
+ok("cfg: a project's config may start with ~ (expanded); project.py exports the same dir",
+   cfg_in(os.path.join(T, "proj_h"), "cfg.config_dir()") == repr(os.path.join(HOME, "site2"))
+   == repr(project.env_of(os.path.join(T, "proj_h"))["TASKQ_CONFIG"]) and "TASKQ_CONFIG" not in project.env_of(os.path.join(T, "proj_e")))
 EMB = os.path.join(T, "disc_embed")
 write(os.path.join(EMB, ".taskq.toml"), 'config = "cfgdir"\n')
 ok("cfg: embedded in <repo>/scripts/taskq means that repo (no searching upwards); the repo root .taskq.toml is still read",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, os.path.join(EMB, "cfgdir"))))
 os.remove(os.path.join(EMB, ".taskq.toml"))
-ok("cfg: embedded, no .taskq.toml at the repo root -> <repo>/config",
-   cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, os.path.join(EMB, "config"))))
+ok("cfg: embedded, no .taskq.toml at the repo root -> the site settings dir",
+   cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, SITE)))
 
 setenv(TASKQ_PLUGINS=None, TASKQ_CONFIG=None)
 fixture.finish()

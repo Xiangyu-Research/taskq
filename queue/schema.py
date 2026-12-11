@@ -58,7 +58,7 @@ WORKER_FIELDS = {
 AUTO_SWITCHES = proto.AUTO_SWITCHES
 
 PROJECT_FIELDS = {
-    "config": ("str", ".", "config dir (machines.py, specs/); without a .taskq.toml, config/"),
+    "config": ("str?", None, f"config dir (machines.py, specs/); None = the site settings dir {proto.CONFIG_DIR}"),
     "plugins": ("strs", (), "plugin dirs"),
     "experiments": ("str?", None, "wildcard path of the experiment tables"),
     "bundle": ("strs", (), "extra dirs or files carried in the executor bundle"),

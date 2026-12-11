@@ -11,7 +11,8 @@ wakes it: check every machine, push problems, queue downstream steps, send tasks
 which env and data it needs, and how it counts as done all live in the project's recipes (plugins) and experiment table; how many
 tasks share a GPU and when to yield memory follows live state (GPU utilisation, memory, failure records).
 
-A project uses it through only four things: a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins dir, and the command line.
+A project uses it through only four things: a project file (`.taskq.toml`), a config dir (`machines.py`; by default the site settings
+dir `~/.config/taskq`, shared by every project on the machine), a plugins dir, and the command line.
 Mechanisms, config fields and how to write plugins are in [`queue/README.md`](queue/README.md).
 
 ## Install
@@ -26,7 +27,9 @@ source. Repeating is fine: an existing install is updated (`taskq self update`, 
 Claude Code skills for operating taskq are in [`skills/`](skills/): `taskq-check` (check, alerts and failures), `taskq-ship` (releasing
 changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm executors: next GPU, utilisation, cancellation risk, priority). `install.sh` runs `skills/link.sh`, which links them into `~/.claude/skills` when `~/.claude` exists;
 run it again after an update that adds or removes a skill (on the hub, `taskq hub run` runs it after each `taskq self update` it does). The skills hold only what
-is general; a project adds its own notes in `.claude/taskq/<skill name without taskq->.md` (`check.md`, `add.md`, ...), which each skill reads first.
+is general; the site's notes on its machines and operations go in `~/.config/taskq/notes/<skill name without taskq->.md` (`check.md`,
+`add.md`, ...), valid for every project and for workspaces with no project, and a project adds its own in `.claude/taskq/<same name>`.
+Each skill reads the site note first, then the project's, which wins on project matters.
 
 Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
 `<config>/specs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
@@ -40,7 +43,7 @@ Put a `.taskq.toml` in the project root: the project's settings (`taskq machines
 project root), e.g.
 
 ```toml
-config = "config"                         # the dir holding machines.py
+config = "config"                         # the dir holding machines.py (default ~/.config/taskq)
 plugins = ["plugins"]                     # plugins dir (recipes.py, labels.py, readers/)
 experiments = "exps/*/experiments.py"     # experiment tables
 bundle = ["exps", "plugins"]              # project dirs carried in executor bundles
@@ -52,7 +55,9 @@ advance = false
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
 `.taskq.toml` > the hub's project as this machine knows it (installed taskq only): `~/.config/taskq/live.json` on the hub, else
 `~/.config/taskq/hub-project.json`, the project whose commands this machine last ran in the hub's container. So a command typed in a
-workspace dir works. The config dir can also be set with `TASKQ_CONFIG`. Each pass on the hub writes `~/.config/taskq/live.json`
+workspace dir works. The config dir is `TASKQ_CONFIG` when set, else the project file's `config`, else the site settings dir
+`~/.config/taskq`: a plain dir (not a repo) holding the machine table, `specs/` and the site's notes (`notes/`) next to the small
+state files taskq writes there; executor bundles carry its `*.py` and `specs/`. Each pass on the hub writes `~/.config/taskq/live.json`
 (the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo.
 
 | file | what it holds |

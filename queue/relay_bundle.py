@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Code bundles for executors: one bundle for all executors, named by content hash.
-It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml and config dir, and the code
-under the project's bundle setting (minus bundle_skip). Nothing is generated or rewritten: TASKQ_MACHINE and TASKQ_ROOT
+It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml and config dir (one outside the
+repo: its *.py and specs/ under config/, which the bundle's .taskq.toml names), and the code
+under the project's bundle setting (minus bundle_skip). Nothing is generated per machine: TASKQ_MACHINE and TASKQ_ROOT
 tell it which machine and root to use (cfg.py). A bundle is checked by compiling, bash -n and a secret scan; building is
 content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_KEEP (prune).
 
@@ -306,12 +307,34 @@ def project_file(commit):
 
 
 def config_files():
-    """When the config dir is outside the repo (TASKQ_CONFIG): its top-level .py files as is → {path in the bundle: (content
-    bytes, executable)}; when inside the repo, TOPS brings it in → {}."""
+    """When the config dir is outside the repo (the site settings dir, TASKQ_CONFIG): its top-level .py files and every file under
+    specs/ (env specs, checks, locks) as is → {path in the bundle: (content bytes, executable)}; its other files (state, notes)
+    stay out. When inside the repo, TOPS brings it in → {}."""
     if config_in_repo():
         return {}
     d = cfg.config_dir()
-    return {conf_path(f): (open(os.path.join(d, f), "rb").read(), False) for f in sorted(os.listdir(d)) if f.endswith(".py")}
+    names = [f for f in sorted(os.listdir(d)) if f.endswith(".py") and os.path.isfile(os.path.join(d, f))]
+    for top, dirs, fs in os.walk(os.path.join(d, "specs")):
+        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+        names += [os.path.relpath(os.path.join(top, f), d) for f in sorted(fs) if os.path.isfile(os.path.join(top, f))]
+    out = {}
+    for f in names:
+        with open(os.path.join(d, f), "rb") as fh:
+            out[conf_path(f.replace(os.sep, "/"))] = (fh.read(), False)
+    return out
+
+
+def project_text(commit):
+    """The bundle's .taskq.toml: the repo's own at commit, with config pointed at conf_rel() when the config dir is outside the
+    repo (config_files copies it there); generated (gen_project) when the repo has none."""
+    toml = project_file(commit) if own_project() else None
+    if toml is None:
+        return gen_project(rules(commit)[0])
+    if config_in_repo():
+        return toml
+    P = cfg._project()
+    conf = P.loads(toml)
+    return P.dump({"config": conf_rel() or ".", **{k: v for k, v in conf.items() if k != "config"}})
 
 
 def gen_project(tops=None):
@@ -366,9 +389,9 @@ def contents(commit="origin/main", core=CORE_REF):
             raise BundleError(f"{path} is not UTF-8: {err}") from None
         out[path] = (text, exe or path.endswith(".sh"))
     if conf_path("machines.py") not in out:
-        raise BundleError(f"the bundle has no config dir machines.py ({conf_path('machines.py')}): the config dir must be tracked by git")
-    toml = project_file(commit) if own_project() else None
-    out[PROJECT_FILE] = (toml if toml is not None else gen_project(rules(commit)[0]), False)
+        raise BundleError(f"the bundle has no {conf_path('machines.py')}: the config dir {cfg.config_dir()} has no machines.py"
+                          + (" tracked by git" if config_in_repo() else ""))
+    out[PROJECT_FILE] = (project_text(commit), False)
     hits = secret_hits(out)
     if hits:
         raise BundleError("the bundle contains something that looks like a secret: " + "; ".join(f"{f}:{n} {w}…" for f, n, w in hits[:10]))

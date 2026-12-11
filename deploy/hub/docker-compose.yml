@@ -26,6 +26,7 @@ services:
     volumes:
       - ./home:${HUB_HOME:-/home/${HUB_USER}}
       - ${HUB_SSH_DIR:?set HUB_SSH_DIR in .env}:${HUB_HOME:-/home/${HUB_USER}}/.ssh:ro
+      - ${HUB_CONFIG_DIR:?set HUB_CONFIG_DIR in .env}:${HUB_HOME:-/home/${HUB_USER}}/.config/taskq
       - ${HUB_DATA:?set HUB_DATA in .env}:${HUB_DATA}
     security_opt:
       - no-new-privileges:true

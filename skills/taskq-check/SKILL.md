@@ -9,7 +9,7 @@ Goal: answer "how is it going, does anything need me, when will it finish" withi
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. Commands that read or change the hub queue run on the hub; on another machine of the hub's host `taskq` runs them in the hub's container, in the hub's own clone of the project (`--here` runs one on this machine instead), and one that changes something needs this checkout's commit pushed first. If `<project root>/.claude/taskq/check.md` exists, read it first and follow it: it adds the project's own checks, report format and rules on what to fix alone and what to ask about, and wins over this file on project matters.
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. Commands that read or change the hub queue run on the hub; on another machine of the hub's host `taskq` runs them in the hub's container, in the hub's own clone of the project (`--here` runs one on this machine instead), and one that changes something needs this checkout's commit pushed first. If `~/.config/taskq/notes/check.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/check.md` exists, read it and follow it: it adds the project's own checks, report format and rules on what to fix alone and what to ask about, and wins over this file and the site notes on project matters.
 
 ## Check (send what can run in parallel together)
 

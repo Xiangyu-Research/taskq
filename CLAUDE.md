@@ -23,8 +23,9 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
 ## Skills
 
 - `skills/taskq-*` are Claude Code skills, held to the same rule as the core (`test_core_clean.py` scans them): nothing about a specific
-  project or machine. Project specifics go in that project's `.claude/taskq/<check|triage|ship>.md`. Skills and `skills/link.sh` are not in
-  executor bundles, so changing them does not change the bundle. When a command or convention they mention changes, update them too.
+  project or machine. Project specifics go in that project's `.claude/taskq/<add|check|ship|slurm>.md`; site specifics (machines,
+  operations) go in `~/.config/taskq/notes/<same name>`. Skills and `skills/link.sh` are not in executor bundles, so changing them
+  does not change the bundle. When a command or convention they mention changes, update them too.
 
 ## Tests
 

@@ -38,14 +38,19 @@ each part runs, where files live, and how to add things.
   store's data dir: neither may be the other or inside it (`taskq check`), or finished results there would count as already on the
   store and the executor's copy, the only one, would be deleted.
 - Executors run bundles built by the hub (`queue/relay_bundle.py`: the core files executors need go into `scripts/taskq/` inside the
-  bundle, plus the project's config dir and the dirs listed in `.taskq.toml`'s `bundle`, minus `bundle_skip`, both read from
-  `.taskq.toml` at the commit being bundled); the bundle name is a content hash; it is pushed to
-  `R/code/<bundle>` and `R/code/current` points at the one in use.
+  bundle, plus the config dir (one outside the repo: its `*.py` and `specs/`) and the dirs listed in `.taskq.toml`'s `bundle`,
+  minus `bundle_skip`, both read from `.taskq.toml` at the commit being bundled); the bundle name is a content hash; it is pushed
+  to `R/code/<bundle>` and `R/code/current` points at the one in use.
 
 ## Switches and config
 
 Config lives in three places: the project file `.taskq.toml` (settings), the machine table `machines.py` in the config dir, and
-the experiment tables (each step's executors and wording). Fields, types, defaults and meanings are in `queue/schema.py`:
+the experiment tables (each step's executors and wording). The config dir is `TASKQ_CONFIG` when set, else the project file's
+`config`, else the site settings dir `~/.config/taskq` (`proto.CONFIG_DIR`): one plain dir per machine, not a repo, shared by every
+project and by workspaces with no project, holding the machine table, the env specs `specs/` (with their checks and locks) and the
+site's notes `notes/` that the skills read, next to the small state files taskq writes there (`live.json`, `ntfy_topic`,
+`agent-*.json`). It is read as it is, so a change applies from the next command or pass; a bundle carries its `*.py` and `specs/`
+under `config/` (nothing else from it), and the bundle's `.taskq.toml` names that place. Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
 RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
 
@@ -781,8 +786,8 @@ step now (wake kind `git`), which runs at once or when the running pass ends, an
 early, saying why, when that step failed or ended without the commit. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
 never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older
-than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. Changes not committed in the config dir or the experiment table are not
-used. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
+than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. Changes not committed in the experiment table (or in a config dir inside the repo) are not
+used; the site settings dir is read as it is. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
 
 #### The web console
 

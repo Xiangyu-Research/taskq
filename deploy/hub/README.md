@@ -26,8 +26,9 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_PROJECT_ORIGIN` | where to clone it from when missing |
 | `HUB_TASKQ_ORIGIN` | where to clone the scheduler code from (default the GitHub repo) |
 | `HUB_SSH_DIR` | the host's `~/.ssh`, mounted read-only: keys, config and known hosts for ssh to executors and git |
+| `HUB_CONFIG_DIR` | the host's `~/.config/taskq`, the site settings dir, mounted read-write at the hub's own `~/.config/taskq`: the hub reads the machine table, `specs/` and `notes/` there with no `TASKQ_CONFIG`, and writes its own state files there (`live.json`, `ntfy_topic`, its clock) |
 | `HUB_DATA` | a host directory mounted at the same path: the hub's root and data, and the roots of executors on this host |
-| `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `home/.config/taskq/ntfy_topic`, an access token in `home/.config/taskq/ntfy_token` |
+| `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `HUB_CONFIG_DIR/ntfy_topic`, an access token in `HUB_CONFIG_DIR/ntfy_token` |
 | `HUB_PUSH_DETAIL` | `0`: pushes say only how many items need attention, never task names, paths or error text |
 | `HUB_HEARTBEAT` | URL `taskq hub run` fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop |
 
@@ -42,7 +43,7 @@ Another machine-table machine on the same host (`ssh=None`, such as the host as 
 files but not its processes. Its root must lie inside `HUB_DATA`, where both see the same paths, so transfers between them stay
 local copies.
 
-`taskq env lock` runs where it is typed, not in the container (it writes the lock into the checkout it runs in), and needs only Python
+`taskq env lock` runs where it is typed, not in the container (it writes the lock next to the env spec in the config dir), and needs only Python
 and network access: on the host, set `TASKQ_STATE` to the volume's `home/.local/state/taskq` so the files it fetches land in the hub's
 wheelhouse.
 

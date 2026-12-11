@@ -217,6 +217,7 @@ SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as curren
 FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
 HOME_DIR = "~/.local/share/taskq"  # where install.sh clones taskq unless TASKQ_HOME says otherwise; bin/taskq forwards to the hub's container only from there
+CONFIG_DIR = "~/.config/taskq"  # the site settings dir: the config dir (machines.py, specs/) unless TASKQ_CONFIG or the project file names one; notes/ holds the site notes skills read
 LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents there (sync/web.py)
 HUB_PROJECT = "~/.config/taskq/hub-project.json"  # {repo}: the project bin/taskq last ran a command of in the hub's container from
 # (in_hub); a command typed where no project is found uses it, or LIVE on the hub itself
@@ -590,7 +591,7 @@ ENV = dict(
     TASKQ_ROOT=("run", "process on an executor: this machine's root (set by resident worker commands, Slurm job submission, relay_remote.prefix); queue, state and data dir derive from it (cfg.state, cfg.data_dir)"),
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
-    TASKQ_CONFIG=("run", "config dir (machines.py); when unset the project's .taskq.toml config, or <project>/config without .taskq.toml (cfg.py)"),
+    TASKQ_CONFIG=("run", "config dir (machines.py, specs/); when unset the project's .taskq.toml config, else CONFIG_DIR (cfg.py)"),
     TASKQ_PLUGINS=("run", "plugins dirs, several separated by :; when unset the project's .taskq.toml plugins (cfg.py)"),
     TASKQ_STATE=("run", "root of the state dir; when unset the state setting in .taskq.toml (cfg.py)"),
     TASKQ_REPO=("run", "the user's repo root; when unset: <repo> if the core is embedded in <repo>/scripts/taskq, otherwise project.py finds the project, else the core itself"),
