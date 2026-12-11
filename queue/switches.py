@@ -89,13 +89,19 @@ def drained(machine, worker=None, now=None):
     return (get("drain", f"{machine}/{worker}", now) if worker else None) or get("drain", machine, now)
 
 
-def machine_drained(machine, workers=(), now=None):
-    """The whole machine is drained, or each of its workers (names) is → the first of those switches; else None."""
+def drain_rows(machine, workers=(), now=None):
+    """The drain switches that leave none of workers (names) on machine usable: the whole machine's, else one per worker when each
+    has one; else []."""
     r = get("drain", machine, now)
     if r or not workers:
-        return r
+        return [r] if r else []
     rs = [get("drain", f"{machine}/{w}", now) for w in workers]
-    return rs[0] if all(rs) else None
+    return rs if all(rs) else []
+
+
+def machine_drained(machine, workers=(), now=None):
+    """The whole machine is drained, or each of its workers (names) is → the first of those switches; else None."""
+    return next(iter(drain_rows(machine, workers, now)), None)
 
 
 def queue_off():

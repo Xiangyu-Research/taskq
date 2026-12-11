@@ -144,18 +144,23 @@ def retried(key, site, since):
         db.close()
 
 
-def failed_keys(site, since):
-    """Keys of the tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed; no database
-    -> set()."""
+def failures(site, since):
+    """Tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed -> {key: the data of its latest
+    failure event (why, cls, group)}; no database -> {}."""
     db = D.connect(ro=True)
     if db is None:
-        return set()
+        return {}
     try:
         for r in query(db, since=since, site=site, source="switch"):
             d = json.loads(r.get("data") or "{}")
             if d.get("name") == "drain" and d.get("target") == site:
                 since = max(since, r["t"])
-        return {r["key"] for r in query(db, since=since, site=site, kind=proto.EV_FAILED) if r.get("key") and r["t"] >= since}
+        out = {}
+        for r in query(db, since=since, site=site, kind=proto.EV_FAILED):
+            if r.get("key") and r["t"] >= since:
+                d = json.loads(r.get("data") or "{}")
+                out[r["key"]] = d if isinstance(d, dict) else {}
+        return out
     finally:
         db.close()
 

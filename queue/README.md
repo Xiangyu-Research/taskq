@@ -156,9 +156,13 @@ Which command or file answers what (what is wrong now, what happened, one task, 
 taskq-check skill ([`../skills/taskq-check/SKILL.md`](../skills/taskq-check/SKILL.md)).
 
 Problem ids are `<kind>:<machine or key>...` (kinds in `proto.ALERTS`); each problem is kept and listed on its own and disappears on its
-own when fixed. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
+own when fixed: once `PROBLEM_GONE_PASSES` passes in a row did not find it. A problem read from one machine (kinds in
+`proto.READ_ALERTS`: its probe or its status) stands as it was while a pass cannot read that machine (a status read past
+`SITE_STATUS_TIMEOUT`, an agent that has not called), and one that comes back within `PROBLEM_KEEP` of going is listed again but not
+pushed again unless its level rose. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
-rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
+rises, and `taskq status` lists them as one item. Each push is one event (`taskq events --source notify`, kind `proto.EV_PUSH`:
+the problem names and the first line of the text). `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
 job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming
 `taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. A problem
 can also be posted by hand (`taskq problems post <name> [--push] [--at T] [text...]`, `monitor/problems.py`): `posted:<name>`, kept
@@ -241,8 +245,9 @@ table). This file and `../README.md` refer to them by name.
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
 | `XFER_WAITS` | 0 s, 0 s | a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again) |
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
-| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
+| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
+| `STRANDED_WAIT` | 6 h | a task waiting on an executor where no worker can run it (each worker of its kind drained with no end time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no progress there, else a problem naming taskq move (relay.stranded) |
 | `BEAT` | 5 min | worker heartbeat interval |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
 | `FRESH_LOG` | 15 min | a part log updated within this long counts as still running (not claimed) |
@@ -490,11 +495,12 @@ pattern its log lines or reason match; none: `error`):
 | class | what the hub does |
 | --- | --- |
 | `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `RETRY_WAITS` (measured from the failure or the last retry), runs `taskq.py forget` there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
-| `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`) |
+| `stall`, `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`); `stall`: the part log has the worker's `proto.STALL_LINE` (it stalled again within `STALL_WINDOW`) |
 
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
-since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
+since its drain last changed; classes in `proto.DRAIN_SKIP`, `stall` and `oom`, lie in the task and do not count, and the tasks of
+one workspace dir or of one experiment count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
 `taskq drain <machine> --clear`. Inside one job, the worker's own guards
@@ -503,6 +509,13 @@ Slurm job whose tasks fail shortly after start (two failing within 10 minutes of
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
+
+A task claimed for an executor where no worker can run it for `STRANDED_WAIT` (every worker of its kind drained with no end time,
+no worker of its kind there, or the executor paused with no end time; counted from the claim or the latest of those switches) is
+handled by `relay.stranded` in `assign`: staged there, unclaimed and with no progress there or on the store, it is dropped there and
+released into the hub queue like a swap (the release is a relay event with the reason); half-done, it stays and a problem
+`site:<executor>:stranded:<key>` names the drain to clear and `taskq move <key> --to <executor> --restart`; on a paused executor
+(not read, its workers may still run it) only that problem, asking to clear the pause. A drain or pause with an end time waits for it.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.

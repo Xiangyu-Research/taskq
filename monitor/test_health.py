@@ -351,16 +351,24 @@ def run(P, now):
 A = {f"disk:{PH}": dict(msg="res disk", level="normal", kind="state", after=0, data=dict(path="/data", free_gb=12.0))}
 U = {"db:hub": dict(msg="cannot write the hub database", level="urgent", kind="state", after=0)}
 day1 = datetime(2026, 10, 16, 12, 0)
+import events as _EVP  # noqa: E402
+_pev = lambda: _EVP.query(_wdb, source="notify", kind=H.proto.EV_PUSH)  # noqa: E731
+_before = len(_pev())
 out = run(A, day1)
 ok("a new daytime problem: one push in plain words", len(out) == 1 and out[0][0] == f"{H.NAME}: needs attention" and "disk fills" in out[0][1])
-ok("the same problem is not pushed twice", run(A, day1 + timedelta(minutes=30)) == [])
+_pe = _pev()[_before:]
+ok("each push is one event (source notify, kind push): the problem names and the text's first line",
+   len(_pe) == 1 and json.loads(_pe[0]["data"])["problems"] == [f"disk:{PH}"] and _pe[0]["msg"].startswith(f"pushed disk:{PH}: ")
+   and out[0][1].splitlines()[0] in _pe[0]["msg"] and json.loads(_pe[0]["data"])["title"] == out[0][0], _pe)
+ok("the same problem is not pushed twice", run(A, day1 + timedelta(minutes=30)) == [] and len(_pev()) == _before + 1)
 ok("no push after recovery", run({}, day1 + timedelta(hours=1)) == [])
-ok("a normal problem at night is not pushed", run(A, datetime(2026, 10, 16, 23, 0)) == [])
-out = run({**A, **U}, datetime(2026, 10, 17, 1, 0))
+N = {"disk:hub": dict(A[f"disk:{PH}"])}
+ok("a normal problem at night is not pushed", run(N, datetime(2026, 10, 16, 23, 0)) == [])
+out = run({**N, **U}, datetime(2026, 10, 17, 1, 0))
 ok("an urgent problem at night is pushed at once", len(out) == 1 and out[0][0] == f"{H.NAME}: urgent" and "cannot write" in out[0][1])
-out = run({**A, **U}, datetime(2026, 10, 17, 8, 5))
+out = run({**N, **U}, datetime(2026, 10, 17, 8, 5))
 ok("the first morning check pushes what was held at night", len(out) == 1 and "disk fills" in out[0][1] and "cannot write" not in out[0][1])
-ok("no push after it was pushed", run(A, datetime(2026, 10, 17, 8, 35)) == [])
+ok("no push after it was pushed", run(N, datetime(2026, 10, 17, 8, 35)) == [])
 D = {"down:site-slurm": dict(msg="Slurm unreachable", level="normal", kind="state", after=60)}
 ok("a problem that must last a while is not pushed when it first appears", run({**A, **D}, datetime(2026, 10, 17, 9, 0)) == [])
 out = run({**A, **D}, datetime(2026, 10, 17, 10, 0))
@@ -373,23 +381,55 @@ ok("info level is not pushed", run(INFOS, datetime(2026, 10, 17, 11, 0)) == [])
 F = {"down:site-slurm": dict(msg="Slurm unreachable", level="normal", kind="state", after=0)}
 d3 = datetime(2026, 10, 18, 12, 0)
 out = run(F, d3)
-ok("flapping: gone for a pass and back within PROBLEM_KEEP -> not pushed again (keeps when it started)",
-   len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and run(F, d3 + timedelta(hours=1)) == []
-   and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00")
-ok("back after PROBLEM_KEEP: a new problem, pushed again", run({}, d3 + timedelta(hours=2)) == []
-   and len(run(F, d3 + timedelta(hours=2, seconds=H.proto.PROBLEM_KEEP + 60))) == 1)
-d4 = datetime(2026, 10, 19, 12, 0)
+ok("missed by one pass: still listed as it was, and back it is the same problem (not pushed again, keeps when it started)",
+   len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and PR.problems(_wdb)[0]["down:site-slurm"].get("absent") == 1
+   and run(F, d3 + timedelta(hours=1)) == [] and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00"
+   and "absent" not in PR.problems(_wdb)[0]["down:site-slurm"])
+ok("missed by PROBLEM_GONE_PASSES passes in a row: gone", H.proto.PROBLEM_GONE_PASSES == 2 and run({}, d3 + timedelta(hours=2)) == []
+   and run({}, d3 + timedelta(hours=2, minutes=5)) == [] and "down:site-slurm" not in PR.problems(_wdb)[0])
+_back = run(F, d3 + timedelta(hours=3))
+ok("gone and back within PROBLEM_KEEP: listed again, not pushed again; when it started counts anew", _back == []
+   and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 15:00" and PR.problems(_wdb)[0]["down:site-slurm"]["active"])
+D9 = {"down:site-slurm": dict(F["down:site-slurm"], after=60)}
+run({}, d3 + timedelta(hours=4)), run({}, d3 + timedelta(hours=4, minutes=5))
+run(D9, d3 + timedelta(hours=5))
+ok("a problem with a delay (after) that comes back waits that delay again before it is listed",
+   not PR.problems(_wdb)[0]["down:site-slurm"]["active"])
+run({}, d3 + timedelta(hours=6)), run({}, d3 + timedelta(hours=6, minutes=5))
+ok("back after PROBLEM_KEEP: a new problem, pushed again", H.proto.PROBLEM_KEEP >= 24 * 3600
+   and len(run(F, d3 + timedelta(hours=6, seconds=H.proto.PROBLEM_KEEP + 600))) == 1)
+d4 = datetime(2026, 10, 20, 12, 0)
 out1 = run(A, d4)
 out2 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(minutes=30))
 out3 = run({k: dict(v, level="urgent") for k, v in A.items()}, d4 + timedelta(hours=1))
 ok("a pushed problem that gets worse (disk normal -> urgent) is pushed again, once", len(out1) == 1 and len(out2) == 1
    and out2[0][0] == f"{H.NAME}: urgent" and out3 == [])
 EV = {f"boot:{PH}:2026-10-19 13:00:00": dict(msg="res rebooted", level="normal", kind="event", after=0)}
-ok("an event (happened once) that comes back after going away is pushed again", len(run(EV, d4 + timedelta(hours=2))) == 1
-   and run({}, d4 + timedelta(hours=2, minutes=30)) == [] and len(run(EV, d4 + timedelta(hours=3))) == 1)
+ok("an event (happened once) that comes back within PROBLEM_KEEP after going away is listed but not pushed again",
+   len(run(EV, d4 + timedelta(hours=2))) == 1 and run({}, d4 + timedelta(hours=2, minutes=30)) == []
+   and run({}, d4 + timedelta(hours=2, minutes=35)) == [] and run(EV, d4 + timedelta(hours=3)) == [] and f"boot:{PH}:2026-10-19 13:00:00" in PR.problems(_wdb)[0])
+SF = {f"site:{PH}:fail:a@1": dict(msg="a@1 failed", level="normal", kind="state", after=0, data=dict(key="a@1")),
+      f"relayfetch:b": dict(msg="fetch b failed", level="normal", kind="state", after=0, data=dict(machine=PH)),
+      f"disk:{PH}": dict(A[f"disk:{PH}"]), f"site:{PH}:down": dict(msg="cannot read", level="normal", kind="state", after=0)}
+dU = d4 + timedelta(hours=4)
+_o = run(SF, dU)
+sent.clear()
+for i in range(1, 4):
+    H.update({}, dU + timedelta(minutes=5 * i), _wdb, unseen={PH})
+_kept = PR.problems(_wdb)[0]
+ok("while a machine cannot be read (probe or status), the problems read from it stand as they were for any number of passes,"
+   " not pushed again; the one saying it cannot be read goes as usual",
+   len(_o) == 1 and sent == [] and all(k in _kept and not _kept[k].get("absent") for k in SF if k != f"site:{PH}:down")
+   and f"site:{PH}:down" not in _kept and _kept[f"site:{PH}:fail:a@1"]["first"] == dU.strftime("%Y-%m-%d %H:%M"))
+run({}, dU + timedelta(minutes=30)), run({}, dU + timedelta(minutes=35))
+ok("read again and not found for PROBLEM_GONE_PASSES passes: gone", not [k for k in PR.problems(_wdb)[0] if k in SF])
+_s = dict(ok={"hub": True, PH: False}, unread=["site-slurm"])
+ok("machines a pass could not read: its probe failed or the relay could not read its status; paused ones left out",
+   H.unseen(_s) == {PH, "site-slurm"} and (pause(PH), H.unseen(_s))[1] == {"site-slurm"})
+pause(PH, False)
 ROOM = {f"tqroom:k{i}": dict(msg=f"k{i}: no room", level="normal", kind="state", after=0, data=dict(key=f"k{i}", places=["b", "a"]))
         for i in range(192)}
-d5 = datetime(2026, 10, 20, 12, 0)
+d5 = datetime(2026, 10, 21, 14, 0)
 out = run({**ROOM, **F}, d5)
 ok("192 problems with one cause: one line in one push, with how many share it", len(out) == 1 and " (2 items)" in out[0][0]
    and out[0][1].count("+191 more with the same cause") == 1 and out[0][1].count("\n- ") == 1)
@@ -401,8 +441,8 @@ ok("more problems with a cause already pushed: not pushed until they double", ru
 MORE2 = {f"tqroom:n{i}": dict(ROOM["tqroom:k0"], data=dict(key=f"n{i}", places=["a", "b"])) for i in range(50)}
 out = run({**ROOM, **MORE, **MORE2}, d5 + timedelta(hours=1))
 ok("pushed again once they double (192 -> 392)", len(out) == 1 and "+391 more" in out[0][1])
-ok("a pass without the cause ends it: the next one is pushed", run({}, d5 + timedelta(hours=2)) == []
-   and len(run({"tqroom:z": ROOM["tqroom:k0"]}, d5 + timedelta(hours=3))) == 1)
+ok("passes without the cause end it: the next one is pushed", run({}, d5 + timedelta(hours=2)) == []
+   and run({}, d5 + timedelta(hours=2, minutes=5)) == [] and len(run({"tqroom:z": ROOM["tqroom:k0"]}, d5 + timedelta(hours=3))) == 1)
 
 
 def posted(name, text, push=False):
@@ -424,7 +464,7 @@ PR.clear(_wdb, "board"), PR.clear(_wdb, "ring")
 import types  # noqa: E402
 got = {}
 relay_calls = []
-H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False: got.update(P))
+H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(): got.update(P))
 rl = types.ModuleType("relay")
 rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
@@ -456,6 +496,12 @@ H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
 import push as _PU  # noqa: E402
 _real_pu_push, _PU.push = _PU.push, lambda msg, **kw: pushed.append(msg)
+_before = len(_pev())
+_PU.once("pass_killed", "A scheduling pass ran too long\nmore", datetime(2026, 11, 3, 12, 0))
+_pe = _pev()
+ok("push.once (the hub loop's own pushes) is logged as one push event too", len(_pe) == _before + 1 and pushed[-1].startswith("A scheduling")
+   and _pe[-1]["msg"] == "pushed pass_killed: A scheduling pass ran too long" and json.loads(_pe[-1]["data"])["problems"] == ["pass_killed"], _pe[-1:])
+pushed.clear()
 _real_dt = H.datetime
 
 

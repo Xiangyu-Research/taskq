@@ -50,6 +50,7 @@ import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
+import ws  # noqa: E402
 import envs as EV  # noqa: E402
 import jobs  # noqa: E402
 
@@ -305,7 +306,7 @@ def plan(s, name, rs, st, now=None):
                 at = taskq.fail_time(a.get("fail_tail")) if a["state"] == proto.S_FAILED else None
                 asked = at is not None and events.retried(key, name, at)
                 if newer_tail(a.get("fail_tail"), t.get("fail_tail")) and not asked:
-                    acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name)))
+                    acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
             if t["state"] == "done":
                 ft = io_job(s, "relay_fetch", key, t.get("since") or 0)
                 at = io_job(s, "relay_archive", key, t.get("since") or 0)
@@ -438,7 +439,7 @@ def plan(s, name, rs, st, now=None):
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real not in mk and real not in rt and k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
-    bad = auto_drain(name, now, {x["key"] for x in acts if x["op"] == "failtail"})
+    bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group")) for x in acts if x["op"] == "failtail"})
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
@@ -450,13 +451,23 @@ def plan(s, name, rs, st, now=None):
     return acts, stuck
 
 
-def auto_drain(name, now, new=()):
-    """Different tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this pass)
-    -> sorted keys once they reach proto.DRAIN_FAILS and name is not drained already, else []."""
+def auto_drain(name, now, new=None):
+    """Tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this pass: {key: dict(cls,
+    group)}), leaving out classes in proto.DRAIN_SKIP, one per group -> sorted keys once they reach proto.DRAIN_FAILS and name is not
+    drained already, else []."""
     if switches.get("drain", name, now):
         return []
-    keys = set(new) | events.failed_keys(name, now - proto.DRAIN_WINDOW)
-    return sorted(keys) if len(keys) >= proto.DRAIN_FAILS else []
+    groups = {}
+    for k, d in sorted({**events.failures(name, now - proto.DRAIN_WINDOW), **(new or {})}.items()):
+        if d.get("cls") not in proto.DRAIN_SKIP:
+            groups.setdefault(d.get("group") or k, k)
+    return sorted(groups.values()) if len(groups) >= proto.DRAIN_FAILS else []
+
+
+def fail_group(t):
+    """A hub queue task -> what its failures count as for auto_drain: its workspace dir, else its experiment, else its key."""
+    w = ws.parse_key(t["key"])
+    return w[0] if w else f"exp:{t['exp']}" if t.get("exp") else t["key"]
 
 
 def site_for(name, rs, st, mtq):
@@ -559,8 +570,10 @@ def assign(s, ctxs, stuck=None, placed=None):
         stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({res['why'][k]}); free space or lower this step's out_gb", after=60, key=k,
                                              places=refill.places(specs[k][1]))
     out = {}
+    back, st_ = stranded(s, ctxs)
+    stuck.update(st_)
     for n, site in sites.items():
-        ops = []
+        ops = back.get(n, [])
         for w, t in site.swaps:
             ops += [dict(op="drop", key=w["key"]),
                     dict(op="release", key=w["key"], why=f"yielded to higher-priority {t['key']} (nice {t['nice']} < {w['nice']})")]
@@ -571,6 +584,67 @@ def assign(s, ctxs, stuck=None, placed=None):
             why[n] = (", ".join(mine[:3]) or ", ".join(f"{k} workers drained ({w})" for k, w in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
+
+
+def stranded(s, ctxs, now=None):
+    """Tasks claimed for an executor where no worker can run them (every worker of their kind drained with no end time, none of
+    their kind, or the executor paused with no end time) for proto.STRANDED_WAIT -> ({executor: [drop, release]} for those that
+    wait there unclaimed with no progress, {problem id: alert} for half-done ones and for those on a paused executor (its state
+    cannot be read and its workers may still run them)). Not yet staged, or with other actions this pass: left for a later pass."""
+    now = now or time.time()
+    mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
+    back, stuck = {}, {}
+    for n in M.executors():
+        mine = [t for t in mtq.get("tasks", []) if t.get("worker") == n and t["state"] in (proto.S_CLAIMED, proto.S_BUSY) and t.get("spec")]
+        if not mine:
+            continue
+        L, p = RM.conf(n)["label"], switches.get("pause", n, now)
+        if p:
+            for t in mine if not p.get("until") else []:
+                h = (now - max(t.get("since") or 0, p["t"])) / 3600
+                if h * 3600 >= proto.STRANDED_WAIT:
+                    stuck[alert_id("site", n, "stranded", t["key"])] = alert(
+                        f"{t['key']} waits on {L}, paused for {h:.0f} h ({switches.why(p)}): the hub cannot see it, move it or hand it back"
+                        f" until the pause is cleared (taskq pause {n} --clear)",
+                        machine=n, key=t["key"], hours=round(h, 1), paused=True)
+            continue
+        c = ctxs.get(n) or {}
+        if c.get("rs") is None:
+            continue
+        rt = {a["key"]: a for a in c["rs"]["taskq"]["tasks"]}
+        keys, view = ST.keys_of(c["st"], n), site_view(n, c["rs"], c["st"])
+        busy = {a["key"] for a in c.get("acts") or [] if a["op"] != "beat"}
+        for t in mine:
+            key = t["key"]
+            a = rt.get(key) if key in keys else None
+            if a is None or key in busy or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now):
+                continue
+            k = refill.kind_of(t["spec"])
+            ws_ = [w["name"] for w in M.workers(n, k)]
+            rows = switches.drain_rows(n, ws_, now) if ws_ else []
+            if ws_ and (not rows or any(r.get("until") for r in rows)):
+                continue
+            h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
+            if h * 3600 < proto.STRANDED_WAIT:
+                continue
+            why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})" if rows else f"{L} has no {k} worker"
+            try:
+                half = refill.site_progress(view.get(key)) or refill.progress(s, key)
+            except Exception:  # noqa: BLE001
+                half = True
+            if not half:
+                back.setdefault(n, []).extend([dict(op="drop", key=key), dict(op="release", key=key, why=f"{why}; handed back to the hub queue")])
+                continue
+            try:
+                to = [x for x in refill.places(t["spec"]) if x != n]
+            except Exception:  # noqa: BLE001
+                to = []
+            stuck[alert_id("site", n, "stranded", key)] = alert(
+                f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0]['target']} --clear) or start" if rows else "Start")
+                + f" it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
+                + (f"; it can also go to {', '.join(to[1:])})" if to[1:] else ")"), machine=n, key=key, kind=k,
+                hours=round(h, 1), drained=[r["target"] for r in rows], to=to)
+    return back, stuck
 
 
 def topup(name, rs, run=None):
@@ -639,7 +713,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     continue
                 why, cls = taskq.tail_reason(a["tail"]), proto.fail_class(a["tail"])
                 events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
-                           data=dict(why=why or None, cls=cls))
+                           data=dict(why=why or None, cls=cls, group=a.get("group")))
             elif a["op"] == "drain":
                 try:
                     switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)
@@ -766,7 +840,7 @@ def run_all(s, dry=False, times=None):
     """Called by health.py → (messages, stuck {problem id: text}). Read and prepare each executor (prepare), assign unclaimed
     hub tasks to them in one go (assign), then act per machine (finish). times: a dict that gets each part's seconds
     (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare; the store and other code_only machines
-    got theirs at the start of the pass (update_code)."""
+    got theirs at the start of the pass (update_code). s["unread"]: the executors whose status this pass could not read."""
     events, stuck, ctxs = [], nobody((s.get("taskq") or {}).get(M.hub())), {}
     times = {} if times is None else times
     t0 = [time.time()]
@@ -775,6 +849,7 @@ def run_all(s, dry=False, times=None):
         t = time.time()
         times[part] = round(t - t0[0], 1)
         t0[0] = t
+    s["unread"] = [n for n in M.executors() if not M.paused(n)]
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
     for name in M.executors():
@@ -785,6 +860,7 @@ def run_all(s, dry=False, times=None):
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
         lap(f"prepare:{name}")
+    s["unread"] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
     placed = {}
     try:
         more, why = assign(s, ctxs, stuck, placed)

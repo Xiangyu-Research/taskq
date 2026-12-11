@@ -23,7 +23,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from push import once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
+from push import logged, once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 PR = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
@@ -331,14 +331,15 @@ def cause_line(ids, cur):
     return text if len(ids) == 1 else f"{text} (+{len(ids) - 1} more with the same cause; taskq problems lists them)"
 
 
-def update(P, now, db, dry=False):
+def update(P, now, db, dry=False, unseen=()):
     """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
     message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
-    without any of them ends it (a state problem back within PROBLEM_KEEP is still not pushed again). In quiet hours only urgent
-    ones are pushed; the rest go with a pass when they end."""
+    without any of them ends it. A problem stays listed as it was until PROBLEM_GONE_PASSES passes in a row miss it, and while
+    the machine it was read from is in unseen (this pass could not read it); one back within PROBLEM_KEEP of going is listed
+    but not pushed again. In quiet hours only urgent ones are pushed; the rest go with a pass when they end."""
     old = PR.problems(db)[0] if db else {}
     for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
-        if proto.alert_type(pid) == "posted":
+        if proto.alert_type(pid) == "posted" or pid not in P and unread_from(pid, o, unseen):
             P.setdefault(pid, {k: o[k] for k in ("msg", "level", "kind", "after", "data", "posted") if k in o})
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
@@ -346,26 +347,33 @@ def update(P, now, db, dry=False):
     causes = PR.D.get_meta(db, "notified_causes", {}) if db else {}
     log, cur, groups = [], {}, {}
     for pid, p in P.items():
-        o = old.get(pid) or gone.get(pid) or {}  # a state problem gone for a while (flapping) keeps when it started and whether it was pushed
+        o = old.get(pid) or {}
+        was = o or gone.get(pid) or {}
         p["first"] = o.get("first", stamp)
-        p["notified"] = o.get("notified", False) and RANK.get(p["level"], 1) <= RANK.get(o.get("level"), 1)  # worse than when pushed: push again
+        p["notified"] = was.get("notified", False) and RANK.get(p["level"], 1) <= RANK.get(was.get("level"), 1)  # worse than when pushed: push again
         first = datetime.strptime(p["first"], "%Y-%m-%d %H:%M")
         p["active"] = (now - first).total_seconds() / 60 >= p["after"]
         p["cause"] = proto.alert_cause(pid, p.get("data"))
         p["push"] = proto.alert_push(pid, p.get("data")) and p["level"] != "info"
-        if p["active"] and p["push"]:
-            groups.setdefault(p["cause"], []).append(pid)
         if pid not in old:
             log.append(f"new problem {pid}: {p['msg']}")
         cur[pid] = p
+    for pid, o in old.items():
+        if pid in cur:
+            continue
+        n = o.get("absent", 0) + 1
+        if n < proto.PROBLEM_GONE_PASSES:
+            cur[pid] = dict(o, absent=n, cause=o.get("cause") or proto.alert_cause(pid, o.get("data")))
+        else:
+            log.append(f"gone {pid}")
+    for pid, p in cur.items():
+        if p.get("active") and p.get("push"):
+            groups.setdefault(p["cause"], []).append(pid)
     for pid, p in cur.items():
         p["members"] = len(groups.get(p["cause"], ())) or 1
-    for pid in old:
-        if pid not in cur:
-            log.append(f"gone {pid}")
     causes, msgs = {c: v for c, v in causes.items() if c in groups}, []
     for c, ids in sorted(groups.items()):
-        fresh = [k for k in ids if not cur[k]["notified"]]
+        fresh = [k for k in ids if not cur[k].get("notified") and not cur[k].get("absent")]
         if not fresh:
             continue
         if quiet(now) and not any(cur[k]["level"] == "urgent" for k in fresh):
@@ -383,9 +391,10 @@ def update(P, now, db, dry=False):
             if msgs:
                 urgent = any(lvl == RANK["urgent"] for _, _, lvl in msgs)
                 texts = [cause_line(ids, cur) for _, ids, _ in msgs]
-                push(texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts),
-                     title=(f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else ""),
-                     priority="high" if urgent else "default", tags="rotating_light" if urgent else "warning")
+                text = texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts)
+                title = (f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else "")
+                push(text, title=title, priority="high" if urgent else "default", tags="rotating_light" if urgent else "warning")
+                logged([k for _, ids, _ in msgs for k in ids], text, title, "high" if urgent else "default", db=db)
                 for c, ids, lvl in msgs:
                     for k in ids:
                         cur[k]["notified"] = True
@@ -396,7 +405,7 @@ def update(P, now, db, dry=False):
         if db is not None and PR.D.writable(db):
             PR.save_problems(db, cur, stamp)
             gone = {**{k: v for k, v in gone.items() if k not in cur},
-                    **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and v.get("kind") == "state"}}
+                    **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and proto.alert_type(k) != "posted"}}
             with PR.D.tx(db):
                 PR.D.set_meta(db, "gone_problems", gone)
                 PR.D.set_meta(db, "notified_causes", causes)
@@ -413,6 +422,23 @@ def progress_snapshot(s, db):
     tasks = [dict(key=t["key"], state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
                   data=dict(epochs=(t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for t in overview.build(s)["tasks"]]
     return events.snapshot(db, tasks)
+
+
+def unread_from(pid, p, unseen):
+    """Whether problem pid (body p) was found by reading a machine in unseen (proto.READ_ALERTS), other than the one saying that
+    machine cannot be read."""
+    if not unseen or proto.alert_type(pid) not in proto.READ_ALERTS:
+        return False
+    parts = proto.alert_parts(pid)
+    m = parts.get("machine") or (p.get("data") or {}).get("machine")
+    return m in unseen and not (proto.alert_type(pid) == "site" and parts.get("sub") == "down")
+
+
+def unseen(s):
+    """Machines this pass could not read: the probe failed, or the relay could not read its status (s["unread"]); paused ones
+    are left out (their problems go)."""
+    return {n for n in [*(k for k, ok in (s.get("ok") or {}).items() if not ok), *(s.get("unread") or ())]
+            if n in M.MACHINES and not M.paused(n)}
 
 
 def from_step(v):
@@ -688,7 +714,7 @@ def one_pass(a):
     if not a.dry_run and (db is None or not PR.D.writable(db)):
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every pass will push these problems again", level="urgent")
-    update(P, s["now"], db, dry=a.dry_run)
+    update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s))
     lap("push")
     if not a.dry_run and db is not None and PR.D.writable(db):
         try:

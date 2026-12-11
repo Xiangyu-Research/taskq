@@ -172,11 +172,17 @@ WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started
 XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
 DRAIN_FAILS = 3              # this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last
-                             # changed) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
+                             # changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all)
+                             # drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
 DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
+DRAIN_SKIP = ("stall", "oom")  # failure classes that lie in the task rather than the machine: not counted towards DRAIN_FAILS
+STRANDED_WAIT = 6 * 3600     # a task waiting on an executor where no worker can run it (each worker of its kind drained with no end
+                             # time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no
+                             # progress there, else a problem naming taskq move (relay.stranded)
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
+                ("stall", r"(?m)^" + STALL_LINE + r" "),
                 ("missing", r"No such file or directory|FileNotFoundError|does not exist"),
                 ("killed", r"\bKilled\b|SIGKILL|SIGTERM|signal 9|DUE TO TIME LIMIT|CANCELLED"))
 
@@ -216,14 +222,15 @@ GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origi
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
-PROBLEM_KEEP = 6 * 3600      # a state problem that went away is remembered this long: back within it (flapping) it is not pushed again;
-                             # back later it is a new problem (pushed again)
+PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
+                             # again (unless it got worse); back later it is a new problem (pushed again)
+PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row did not find it; until then it stays listed as it was
 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
            "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
-           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
+           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW")
@@ -473,12 +480,15 @@ ALERTS = dict(
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
     ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; add: adding failed; error: the step raised)
 )
+# types found by reading one machine (its probe or its status; the machine: the id's machine part, else the data's): while a pass cannot
+# read that machine, the last pass's ones stand as they were instead of going away (health.update)
+READ_ALERTS = ("disk", "gpulog", "boot", "site", "relayfetch", "relaystage", "relayadd")
 
 
 # how each alert type is pushed (health.update; a type not listed: pushed, its own cause). push=False: only listed by taskq problems
 # (a problem's data push overrides it: alert_push).
 # cause: a template over the id's parts (named as in ALERTS) and the problem's data; problems with the same cause go out as one
-# line, pushed again only when their number doubles or their level rises (a cause unseen for PROBLEM_KEEP starts over);
+# line, pushed again only when their number doubles or their level rises (a cause whose problems are all gone starts over);
 # a template whose fields are missing falls back to the id
 ALERT_RULES = dict(
     posted=dict(push=False),
@@ -761,6 +771,7 @@ EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copi
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
+EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows
