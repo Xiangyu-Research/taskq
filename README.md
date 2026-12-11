@@ -150,7 +150,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq check` | check the whole project (config, plugins, experiment table, all tasks) |
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them) |
 | `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass when woken and every `PASS_EVERY`, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
-| `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, then print how it ended) |
+| `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
 | `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
 | `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |

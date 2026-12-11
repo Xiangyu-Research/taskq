@@ -196,17 +196,19 @@ shared home on several login nodes, where the agent's lock does not hold) are se
 processes that called in the agent's `info.json`, and reported under the same problem.
 
 Bursts and failures: wakes gather for `DEBOUNCE` after the first, and a pass starts at least `PASS_GAP` after the last one ended;
-what arrives during a pass makes the next one. A pass longer than `PASS_SLOW` is reported (`health:slow`), and one still running
-after `PASS_MAX` is killed and reported. A pass that fails or is killed keeps its reasons and is tried again after `CRASH_BACKOFF`,
-doubling each time (sooner for `taskq hub poke`).
+what arrives during a pass makes the next one. A pass that finds the pass lock held elsewhere (exit `pass_busy`) is tried again after
+`PASS_GAP`, its wake files listed by the pass that runs, so `taskq hub poke --wait` waits through it. A pass longer than `PASS_SLOW`
+is reported (`health:slow`), and one still running after `PASS_MAX` is killed and reported. A pass that fails or is killed keeps its
+reasons and is tried again after `CRASH_BACKOFF`, doubling each time (sooner for `taskq hub poke`).
 
 The loop's own timers (last runs in `<state>/hub-run.json`, carried across restarts):
 
 - **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
   progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
-- **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; when
-  the origin of the hub's project clone moved, fetch, reset the clone hard to `origin/main` and start `taskq hub run` again in place.
-  Checks that keep failing are reported after `GIT_ALERT` (`health:git`).
+- **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; then
+  fetch the hub's project clone, and when it is behind its `origin/main`, reset it hard to that and start `taskq hub run` again in
+  place. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
+  (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
 
@@ -664,7 +666,8 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   starts the file server again when it does not answer on the transfer bind as ours, and
   records itself in `<state>/hub-run.json` (`taskq hub run --check`, the container's health check, fails once that is older than `HUB_LATE`);
   a part that fails is logged and tried again at the next step. When `taskq self update`
-  brings new code it starts itself again in place, once the new code loads; the file server and the hub's jobs keep running. SIGTERM
+  brings new code it starts itself again in place, once the new code loads and no pass or git step runs (it starts no new pass
+  meanwhile); the file server and the hub's jobs keep running. SIGTERM
   (or SIGINT) stops the file server and exits 0; the hub's jobs keep running (a container stop ends them, and the next passes start
   the lost ones again). One runs per account (`hub-run.lock`), and it refuses to start where this machine is not the hub or the
   project is not the hub's repo in the machine table. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
@@ -687,7 +690,8 @@ The command runs in the hub's clone of origin/main, not in the checkout it was t
 `HUB_COMMANDS` calls `change`, or a read one with an option that changes, `HUB_RAISES`) typed in a git checkout is refused unless
 the checkout's HEAD is on origin/main (`push it first`); otherwise it carries the checkout's origin and commit (`TASKQ_AT`), and
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
-step now (wake kind `git`) and waits for it, at most `GIT_WAIT`. A checkout of another repo than the one the hub runs is
+step now (wake kind `git`), which runs at once or when the running pass ends, and waits for it, at most `GIT_WAIT`; it stops
+early, saying why, when that step failed or ended without the commit. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
 never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older
 than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. Changes not committed in the config dir or the experiment table are not

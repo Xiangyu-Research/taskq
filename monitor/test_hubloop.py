@@ -8,7 +8,9 @@ script that records its arguments and ends as told; timings are shortened. Nothi
   3. a crash keeps the reasons and backs off; the lock held elsewhere is retried without backing off; a hang is killed at
      PASS_MAX and pushed once;
   4. timers: housekeep and progress passes (progress only while tasks run), their last runs survive a restart;
-  5. a git wake makes the git step due, no pass; reach waits for the hub's clone to have a command's commit (TASKQ_AT).
+  5. a git wake makes the git step due, no pass; reach waits for the hub's clone to have a command's commit (TASKQ_AT), and
+     stops early when the git step it asked for failed or ended without it; the git step fetches and resets the clone;
+  6. taskq hub poke --wait waits while another pass holds the lock.
     python3 monitor/test_hubloop.py
 """
 import json
@@ -161,7 +163,7 @@ ok("a crash: the reasons are kept, one failure counted, the next try waits CRASH
 run(lp, 1)
 ok("no new pass while backing off", len(passes()) == n0 + 1)
 ctl(rc=P.EXIT["pass_busy"])
-HS.poke("poke")
+pk = HS.poke("poke")
 run(lp, 1.5)
 ok("taskq hub poke goes through the backoff; the lock held elsewhere (exit pass_busy): no failure counted, the reasons kept",
    len(passes()) == n0 + 2 and lp.fails == 1 and "taskq set" in lp.dirty and "taskq hub poke" in lp.dirty, (lp.fails, lp.dirty))
@@ -169,6 +171,7 @@ ctl()
 lp.retry_at = 0
 settle(lp)
 ok("after the backoff: the kept reasons run, the failures reset", lp.fails == 0 and "taskq set" in whys()[-1], (lp.fails, whys()[-1]))
+ok("the wake files of a pass that found the lock held are listed by the pass that runs", pk in beat["last_pass"]["names"], beat["last_pass"])
 pushed = []
 HL.PU.once = lambda key, msg, now=None: pushed.append(msg)
 ctl(sleep=60)
@@ -252,8 +255,73 @@ t0 = time.time()
 ok("reach: waits until the git step brings the commit, after asking for it with a git wake",
    reach(f"example.com/lab/demo {B}") is None and time.time() - t0 < 10 and any(n.startswith("git.") for n in os.listdir(HL.cfg.state(P.WAKE))))
 git("reset", "-q", "--hard", A)
-P.GIT_WAIT = 1
-ok("reach: not within GIT_WAIT: refused, naming the commit", B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
+P.GIT_WAIT = 3
+
+
+def stepped(after, error=None):
+    t = time.time() + after
+    with open(HL.state_file(), "w") as f:
+        json.dump(dict(git=dict(start=t, end=t + 0.1, error=error)), f)
+
+
+stepped(-10)
+ok("reach: not within GIT_WAIT: refused, naming the commit; a git step from before it asked does not count",
+   "did not reach " + B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
+P.GIT_WAIT = 30
+for err, want in (("boom", "syncing it failed: boom"), (None, "synced with its origin's main, does not have")):
+    threading.Timer(0.5, stepped, (0, err)).start()
+    t0 = time.time()
+    got = reach(f"example.com/lab/demo {B}") or ""
+    ok(f"reach: the git step it asked for ended {'failing' if err else 'without the commit'}: refused at once, saying so",
+       want in got and time.time() - t0 < 8, got)
+os.remove(HL.state_file())
+lp.git_start, lp.git_result = 100.0, dict(core=False, project=False)
+lp.git_done(105.0)
+g1 = dict(beat["git"])
+lp.git_result = RuntimeError("no network")
+lp.git_done(106.0)
+ok("each git step's start, end and error go into hub-run.json (reach reads them)",
+   g1 == dict(start=100.0, end=105.0, error=None) and beat["git"]["error"] == "no network", (g1, beat["git"]))
+ORIGIN, OTHER = os.path.join(HOME, "origin.git"), os.path.join(HOME, "other")
+subprocess.run(["git", "init", "-q", "--bare", ORIGIN], check=True)
+subprocess.run(["git", "-C", ORIGIN, "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+git("remote", "set-url", "origin", ORIGIN)
+git("push", "-q", "origin", "HEAD:main")
+subprocess.run(["git", "clone", "-q", ORIGIN, OTHER], check=True, capture_output=True)
+subprocess.run(["git", "-C", OTHER, "commit", "-q", "--allow-empty", "-m", "c"], env=G, check=True)
+subprocess.run(["git", "-C", OTHER, "push", "-q", "origin", "HEAD:main"], env=G, check=True, capture_output=True)
+C = subprocess.run(["git", "-C", OTHER, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+real_rh = HL.remote_head
+HL.remote_head = lambda d: ("same", "same")
+moved = HL.git_sync(CLONE)
+ok("git step: the project clone fetched and reset to its origin's main when behind, left alone when not",
+   moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
+HL.remote_head = real_rh
+
+# ---- 6 ----
+beat3 = {}
+
+
+def save3():
+    with open(HL.state_file(), "w") as f:
+        json.dump(beat3, f)
+
+
+ctl()
+lp3, logs3 = HL.Loop(beat3, save3, [].append, time.time(), timers=()), []
+lp3.log, lp3.pass_cmd = logs3.append, [sys.executable, FAKE]
+settle(lp3)
+time.sleep(P.PASS_GAP)
+ctl(rc=P.EXIT["pass_busy"])
+res = []
+th = threading.Thread(target=lambda: res.append(HL.main(["--wait"])))
+th.start()
+run(lp3, 2.5)
+ctl()
+run(lp3, 3)
+th.join(10)
+ok("taskq hub poke --wait while another pass holds the lock: waits for it, then reports the pass that ran",
+   res == [0] and any("holds the lock" in x for x in logs3), (res, logs3))
 HL.cfg.hub_run = real_up
 
 fixture.finish()

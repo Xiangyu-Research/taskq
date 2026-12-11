@@ -5,8 +5,8 @@ place are stand-ins, so nothing is started and no machine is contacted.
   2. step: setup at the first step and after a failed one; the clock with @reboot once per boot (the kernel's boot and the
      start of pid 1); the file server; the heartbeat; --check on it;
   3. the main loop (the hub loop a stand-in, polled every second; a step once a minute): code that changed but does not load is
-     not started, code that loads is (in place), as is a loop asking for it (the project clone changed); SIGTERM stops the
-     file server, leaves the hub's jobs running and exits 0. The hub loop itself: test_hubloop.py.
+     not started, code that loads is (in place), as is a loop asking for it (the project clone changed), both once no pass
+     runs; SIGTERM stops the file server, leaves the hub's jobs running and exits 0. The hub loop itself: test_hubloop.py.
     python3 monitor/test_hubrun.py
 """
 import fcntl
@@ -130,17 +130,17 @@ HR.reap(keep={kid})
 ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 
 # ---- 3 ----
-codes, execs, shut, polls = [], [], [], []
+codes, execs, shut, polls, at_exec = [], [], [], [], []
 real_execv, real_run, real_time = os.execv, HR.subprocess.run, HR.time
 HR.code = lambda: codes.pop(0) if codes else "same"
 HR.stop_server = lambda bind: shut.append(("server", bind))
 
 
 class FakeLoop:
-    restart_at = None
+    restart_at, busy = None, 0
 
     def __init__(self, beat, save, log, now, prev=None):
-        self.restart, self.n = False, 0
+        self.restart, self.n, self.proc, self.git = False, 0, None, None
 
     def children(self):
         return set()
@@ -148,7 +148,8 @@ class FakeLoop:
     def poll(self, now):
         polls.append(now)
         self.n += 1
-        self.restart = self.n == FakeLoop.restart_at
+        self.proc = "pass" if self.n <= FakeLoop.busy else None
+        self.restart = self.restart or self.n == FakeLoop.restart_at
 
 
 class Clock:
@@ -175,6 +176,7 @@ def fake_run(argv, **kw):
 
 def fake_execv(exe, argv):
     execs.append(argv)
+    at_exec.append(len(polls))
     os.kill(os.getpid(), signal.SIGTERM)
     real_time.sleep(5)
 
@@ -209,6 +211,16 @@ try:
     rc, out, _ = quiet(HR.main, [])
     ok("the hub loop asks to start again (its project clone changed) and the code loads: in place", rc == 0 and len(execs) == 1
        and "the project clone changed: starting again in place" in out, (rc, execs, out))
+    execs[:], polls[:], at_exec[:], FakeLoop.restart_at, FakeLoop.busy, HR.time = [], [], [], None, 4, Clock(10)
+    codes[:] = ["a", "b"]
+    rc, out, _ = quiet(HR.main, [])
+    ok("code that changed while a pass runs: in place once the pass has ended, not before", rc == 0 and at_exec == [5]
+       and "scheduler code changed (a -> b)" in out, (rc, at_exec, out))
+    execs[:], polls[:], at_exec[:], FakeLoop.restart_at, HR.time = [], [], [], 2, Clock(10)
+    rc, out, _ = quiet(HR.main, [])
+    ok("the project clone changed while a pass runs: in place once it has ended", rc == 0 and at_exec == [5]
+       and "the project clone changed" in out, (rc, at_exec, out))
+    FakeLoop.restart_at, FakeLoop.busy = None, 0
 finally:
     sys.argv = was_argv
     HR.os.execv, HR.time, HR.subprocess.run = real_execv, real_time, real_run

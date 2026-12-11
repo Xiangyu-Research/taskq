@@ -74,9 +74,17 @@ def remote_head(d):
     return r.stdout.split()[0], h.stdout.strip()
 
 
+def run_git(d, *args):
+    """git -C d <args> -> its output; raises RuntimeError."""
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=600)
+    if r.returncode:
+        raise RuntimeError(f"git {args[0]} in {d}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return r.stdout.strip()
+
+
 def git_sync(repo):
-    """T:git: the core's origin moved -> taskq self update and skills/link.sh; the hub's project clone's origin moved -> fetch and
-    reset it to origin/main -> dict(core=moved, project=moved), raises RuntimeError."""
+    """T:git: the core's origin moved -> taskq self update and skills/link.sh; the hub's project clone, fetched, behind its
+    origin/main -> reset to it -> dict(core=moved, project=moved), raises RuntimeError."""
     out = dict(core=False, project=False)
     far, here = remote_head(CORE)
     if far != here:
@@ -85,12 +93,9 @@ def git_sync(repo):
             raise RuntimeError(f"taskq self update: {(r.stderr or r.stdout).strip()[-200:]}")
         subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
         out["core"] = True
-    far, here = remote_head(repo)
-    if far != here:
-        for c in (["fetch", "-q", "origin"], ["reset", "-q", "--hard", "origin/main"]):
-            r = subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True, timeout=600)
-            if r.returncode:
-                raise RuntimeError(f"git {c[0]} in {repo}: {(r.stderr or r.stdout).strip()[-200:]}")
+    run_git(repo, "fetch", "-q", "origin")
+    if run_git(repo, "rev-parse", "origin/main") != run_git(repo, "rev-parse", "HEAD"):
+        run_git(repo, "reset", "-q", "--hard", "origin/main")
         out["project"] = True
     return out
 
@@ -98,7 +103,7 @@ def git_sync(repo):
 def reach(at, root):
     """TASKQ_AT on the hub ("<origin> <commit>" of the checkout a command was typed in): return once root, the hub's clone, has
     the commit, asking the loop for its git step when it does not yet; raises RuntimeError for another project's checkout, when
-    taskq hub run is not up, or after GIT_WAIT."""
+    taskq hub run is not up, when the git step asked for failed or ended without the commit, or after GIT_WAIT."""
     import project
     origin, _, commit = at.rpartition(" ")
     mine = project.origin(root)
@@ -112,13 +117,24 @@ def reach(at, root):
         return
     if cfg.hub_run() is None:
         raise RuntimeError(f"the hub's clone does not have {commit[:12]}, and taskq hub run, which syncs it, is not up")
+    asked = time.time()
     HS.poke("git")
-    print(f"taskq: waiting for the hub's clone to reach {commit[:12]} (taskq hub run syncs it between passes; at most "
-          f"{P.GIT_WAIT // 60} min)", file=sys.stderr)
-    end = time.time() + P.GIT_WAIT
+    lo = read_state().get("loop") or {}
+    busy = lo.get("state") == "pass" and lo.get("since")
+    when = f"once the pass running since {datetime.fromtimestamp(lo['since']):%H:%M} ends" if busy else "now"
+    print(f"taskq: waiting for the hub's clone to reach {commit[:12]} (taskq hub run syncs it {when}; at most {P.GIT_WAIT // 60} min)",
+          file=sys.stderr)
+    end = asked + P.GIT_WAIT
     while time.time() < end:
         time.sleep(2)
         if has():
+            return
+        g = read_state().get("git") or {}
+        if (g.get("start") or 0) >= asked and g.get("end"):
+            if g.get("error"):
+                raise RuntimeError(f"the hub's clone does not have {commit[:12]}: syncing it failed: {g['error']}")
+            if not has():
+                raise RuntimeError(f"the hub's clone, synced with its origin's main, does not have {commit[:12]}")
             return
     raise RuntimeError(f"the hub's clone did not reach {commit[:12]} within {P.GIT_WAIT // 60} min (taskq hub run --check; its log says why)")
 
@@ -142,9 +158,10 @@ class Loop:
         self.last_start = self.last_end = self.retry_at = 0.0
         self.fails, self.running = 0, 0
         self.git_fail = self.git_result = None
+        self.git_start, self.carried = 0.0, []
         self.alerts, self.restart = {}, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
-        beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"))
+        beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"), git=(prev or {}).get("git"))
         self.publish(now)
 
     def children(self):
@@ -192,7 +209,7 @@ class Loop:
     def start(self, mode, now):
         reasons, names, why = {}, [], {"progress": "progress timer", "housekeep": "daily upkeep"}.get(mode)
         if mode == "schedule":
-            reasons, names = self.dirty, sorted(self.wakes)
+            reasons, names, self.carried = self.dirty, sorted(self.wakes) + self.carried, []
             for n in names:
                 try:
                     os.unlink(os.path.join(cfg.state(P.WAKE), n))
@@ -232,6 +249,7 @@ class Loop:
             for r, t in pr["reasons"].items():
                 self.dirty.setdefault(r, t)
             if rc == P.EXIT["pass_busy"]:
+                self.carried += pr["names"]
                 self.log("another pass holds the lock (taskq self migrate?): trying again shortly")
             else:
                 self.fails += 1
@@ -278,7 +296,7 @@ class Loop:
             self.git = None
             self.git_done(now)
         if self.git is None and self.proc is None and self.due_timer("git", P.GIT_EVERY, now):
-            self.timers["git"] = now
+            self.timers["git"] = self.git_start = now
             self.git_result = None
             self.git = threading.Thread(target=self._git, daemon=True)
             self.git.start()
@@ -297,11 +315,14 @@ class Loop:
 
     def git_done(self, now):
         r, pid = self.git_result, P.alert_id("health", "git")
-        if isinstance(r, Exception) or r is None:
+        failed = isinstance(r, Exception) or r is None
+        self.beat["git"] = dict(start=round(self.git_start, 3), end=round(now, 3), error=str(r)[-300:] if failed else None)
+        if failed:
             self.log(f"syncing the hub's clones failed: {r}")
             self.git_fail = self.git_fail or now
             if now - self.git_fail > P.GIT_ALERT:
                 self.alert(pid, f"The hub cannot sync its taskq and project clones for {(now - self.git_fail) / HOUR:.0f} h: {r}", now)
+            self.save()
             return
         self.git_fail = None
         self.clear(pid, now)
@@ -324,7 +345,8 @@ class Loop:
 
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq hub poke", description="ask taskq hub run on this hub for a scheduling pass now")
-    ap.add_argument("--wait", action="store_true", help="wait until that pass has run, then print how it ended (exit 1 when it failed)")
+    ap.add_argument("--wait", action="store_true", help="wait until that pass has run (also while another pass holds the lock), then "
+                                                        "print how it ended (exit 1 when it failed)")
     a = ap.parse_args(argv)
     up = cfg.hub_run()
     if up is None and a.wait:
@@ -334,10 +356,14 @@ def main(argv):
     if not a.wait:
         print("asked taskq hub run for a pass" if up else "taskq hub run is not up here: the pass runs when it starts")
         return 0
-    end = time.time() + 2 * P.PASS_MAX + 120
+    end, held = time.time() + 2 * P.PASS_MAX + 120, False
     while time.time() < end:
         lp = read_state().get("last_pass") or {}
-        if name in (lp.get("names") or []):
+        if name in (lp.get("names") or []) and lp.get("rc") == P.EXIT["pass_busy"]:
+            if not held:
+                print("taskq hub poke: another pass holds the lock; waiting for it", file=sys.stderr)
+            held = True
+        elif name in (lp.get("names") or []):
             print(f"pass ({lp['mode']}) for {lp['why']}: {'done' if lp['rc'] == 0 else 'ended with ' + str(lp['rc'])} in {lp['took']} s")
             return 0 if lp["rc"] == 0 else 1
         if cfg.hub_run() is None:

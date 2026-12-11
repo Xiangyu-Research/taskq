@@ -847,7 +847,7 @@ UI_FRONT = "serve.front"
 # taskq --project <the hub's repo> <words> <arguments>; elsewhere the commands that need the hub refuse (taskq.off_hub).
 # A command that changes something, typed in a checkout of the project, is refused there while that checkout's commit is not
 # on its origin/main, and runs on the hub once the hub's clone has it (TASKQ_AT): it asks the hub loop for a git step and
-# waits up to GIT_WAIT
+# waits for it (hub-run.json git), up to GIT_WAIT
 HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",

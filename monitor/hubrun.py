@@ -27,7 +27,7 @@ import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
 SETUP_TIMEOUT = 900
-HEARTBEAT = ("pid", "started", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers")
+HEARTBEAT = ("pid", "started", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers", "git")
 
 
 class Stop(BaseException):
@@ -216,22 +216,27 @@ def locked(me, fd):
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
         loop = Loop(beat, save, log, time.time(), prev=HL.read_state())
-        next_step = 0
+        next_step, moved = 0, None
         while True:
             now = time.time()
             if now >= next_step:
                 step(me, beat, bind, now, loop.children())
                 next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
                 new = code()
-                if new and fp and new != fp:
+                if new and fp and new != fp and not moved:
                     if loads():
-                        restart(f"scheduler code changed ({fp[:12]} -> {new[:12]})")
-                    log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
-                    fp = new
+                        moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
+                        loop.restart = True
+                    else:
+                        log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
+                        fp = new
             loop.poll(now)
-            if loop.restart and loads():
-                restart("the project clone changed")
-            loop.restart = False
+            if (moved or loop.restart) and loop.proc is None and loop.git is None:
+                if moved:
+                    restart(moved)
+                if loads():
+                    restart("the project clone changed")
+                loop.restart = False
             time.sleep(1 - time.time() % 1)
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
