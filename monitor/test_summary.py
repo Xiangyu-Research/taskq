@@ -114,6 +114,17 @@ ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its q
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
 ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and "1 running, 1 overdue, 1 failed" in x
                                                              for x in txt.splitlines()), txt)
+_one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"not_queued": 1}),
+                                                     ("a4", {"failed": 1}), ("a5", {"running": 1}), ("ws/", {"done": 1}))]
+_pl = V.summary(dict(S, steps=S["steps"] + _one)).splitlines()
+_pl = _pl[_pl.index("Progress (done / all)") + 1:]
+ok("progress: steps of one task that is done or not queued yet share an \"other steps\" row at the end; one failed or running, "
+   "or a workspace dir, keeps its own", _pl[0].startswith("  toy ") and not any(x.startswith(("  a1 ", "  a2 ", "  a3 ")) for x in _pl)
+   and any(x.startswith("  a4 ") and "1 failed" in x for x in _pl) and any(x.startswith("  a5 ") for x in _pl)
+   and any(x.startswith("  ws/ ") for x in _pl)
+   and [x for x in _pl if "other steps" in x][0].split() == ["other", "steps", "(3)", "2", "/", "3", "1", "not", "queued", "yet"]
+   and _pl.index([x for x in _pl if "other steps" in x][0]) == len([x for x in _pl if x.startswith("  ")]) - 1, _pl)
+ok("progress: a single step of one task keeps its own row", V.lone_steps([("b", {"done": 1}, 1)]) == [("b", {"done": 1}, 1)])
 TD = HA.tasks(NOW, d)
 lst = V.listing(TD, TD["tasks"], "every task")
 ok("listing: grouped by state in screen order, overdue first, with each task's machine",

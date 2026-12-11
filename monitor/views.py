@@ -105,10 +105,22 @@ def summary(doc):
         out += ["", f"Due in the next {hours} hours ({len(doc['soon'])})"]
         out += [f"  {when(t['eta'], now):<12} {label(doc, t['where']):<7} {t['key']}" for t in doc["soon"]]
     out += ["", "Progress (done / all)"]
-    out += progress(doc, [(s["step"], s["count"], s["total"]) for s in doc["steps"]])
+    out += progress(doc, lone_steps([(s["step"], s["count"], s["total"]) for s in doc["steps"]]))
     out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed"]
     out.append("More: taskq status --all | taskq status <parts of a key or label> | taskq site status <machine>")
     return "\n".join(out)
+
+
+def lone_steps(rows):
+    """Progress rows -> the same, with the steps of one task that is done or not queued yet in one "other steps" row at the end
+    (when there are several); rows of workspace dirs (ending in "/") stay."""
+    lone = [r for r in rows if r[2] == 1 and not r[0].endswith("/") and set(r[1]) <= {"done", "not_queued"}]
+    if len(lone) < 2:
+        return rows
+    c = Counter()
+    for r in lone:
+        c.update(r[1])
+    return [r for r in rows if r not in lone] + [(f"other steps ({len(lone)})", dict(c), len(lone))]
 
 
 def progress(doc, rows):

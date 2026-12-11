@@ -566,7 +566,9 @@ control characters, `*`, `?` or `[` in its names; its own path has none of these
 directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it. Its Progress counts
 workspace steps by dir, not by label: rows start one level below the common parent of all workspace dirs, and the row with most
 tasks is split into the level below while the rows stay within `SUMMARY_DIRS` (`queue/taskstate.py`). `taskq status <words>`
-matches labels as well as keys and counts the matches per dir holding their workspaces.
+matches labels as well as keys and counts the matches per dir holding their workspaces. Other steps of a single task that is done
+or not queued yet share one "other steps" row at the end; one with a task running, waiting, failed or otherwise unfinished keeps its
+own.
 
 ### Store and site_ops
 
