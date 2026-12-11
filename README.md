@@ -79,6 +79,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 |---|---|
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq submit` | queue a workspace dir (`pipeline.toml` at its top): its first step without a done marker; each later step is queued once the one before is back; no step is sent while a workspace in its `after` or one its links point into has steps left (`--nice`, `-n`: only show; queue/README.md "Workspaces") |
+| `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
@@ -212,6 +213,7 @@ Exit codes (`proto.EXIT`):
 | `taskq show`, `set`, `stop`, `nice`, `add --exp` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
 | `taskq add` | 2 a spec it cannot read (`--update-only`: one line starting `cannot replace: ` for each) |
 | `taskq submit` | 0 queued (or shown, `-n`); 2 the workspace cannot be queued (the reason on one line: no pipeline file, a field, a link that cannot be sent, a name, its place, a cycle through `after` and links); 3 one of its steps is in the hub queue and not done, or the step to queue is there as done though its done marker is missing; 6 every step is done |
+| `taskq patch` | 0 sent (or nothing changed, or shown with `-n`); 1 the executor cannot be reached, a file did not arrive, or the code in use there cannot patch yet (try again once it switches bundle); 2 a named file is not in the workspace; 3 nothing to patch (no step out, the step finished there) or a file was kept because the step changed it over there |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance |
 | `taskq status` | 1 queue unreadable |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |

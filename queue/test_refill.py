@@ -138,6 +138,21 @@ got, _ = pick([ctq("o/1")], [site("site-res", dict(gpu=1)), site("site-slurm", d
 ok("only (taskq move): sent only to that executor, whatever the preference", got == {"o/1": "site-slurm"})
 got, res = pick([ctq("o/2")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=0))], only={"o/2": dict(to="site-slurm", restart=False)})
 ok("only, that executor full: waits for it", got == {} and "site-slurm: full" in res["why"]["o/2"])
+ok("job_hours: a Slurm executor's longest qos time limit, a resident one has none",
+   (R.job_hours("site-slurm"), R.job_hours("site-res"), R.job_hours("nosuch")) == (72, None, None))
+def three():
+    return [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=2)), site("site-slurm2", dict(gpu=1))]
+
+
+got, res = pick([ctq("l/1", hours=80, place=["site-slurm", "site-res"])], three())
+ok("hours above an executor's job time limit: sent where it fits (resident) instead", got == {"l/1": "site-res"})
+got, res = pick([ctq("l/2", hours="80", place=["site-slurm", "site-slurm2"])], three())
+ok("hours above every allowed executor's job time limit: not sent, why names the limits and resumable",
+   got == {} and "needs about 80 h" in res["why"]["l/2"] and "site-slurm (72 h)" in res["why"]["l/2"]
+   and "resumable" in res["why"]["l/2"] and res["noroom"] == [])
+got, _ = pick([ctq("l/3", hours=80, resumable=True, place=["site-slurm"]), ctq("l/4", hours=80, resume=["ckpt*"], place=["site-slurm2"]),
+               ctq("l/5", hours=70, place=["site-slurm"])], three())
+ok("resumable (or resume set), or hours within the limit: sent as usual", got == {"l/3": "site-slurm", "l/4": "site-slurm2", "l/5": "site-slurm"})
 got, res = pick([ctq("o/3", step="p1")], [site("site-res", dict(gpu=1))], only={"o/3": dict(to="site-res", restart=False)})
 ok("only, an executor its step's place does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-res, which cannot take it"))
 got, _ = pick([ctq("o/4")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/4": ["site-slurm"]},

@@ -46,10 +46,11 @@ w = C.Worker.__new__(C.Worker)
 r = C.Run(1, "a/b", sid=2)
 ok("a run records the job's OOM kill count when it starts", r.ooms == 4)
 ok("no OOM kill since the run started: no note", w.oom_note(r) == "")
-stall = {"lines": ["Epoch 849", f"{proto.STALL_LINE} 2026-12-01 01:11:50: log and output dir unchanged for 30 minutes, job 7 stopped it",
-                   "Terminated"], "why": "stalled (2 times within 7 d)"}
-ok("a stall without OOM evidence is classed stall (needs you, not counted towards an automatic drain)",
+stall = {"lines": ["Epoch 849", f"{proto.STALL_LINE} 2026-12-01 01:11:50: stalled: no output for 95 min (limit 30 min), job 7 stopped it",
+                   "SIGTERM", "No such file or directory"], "why": "stalled: no output for 95 min (limit 30 min); stalled 2 times within 7 d"}
+ok("a stall without OOM evidence is class stall (needs you, not retried by itself, not counted towards an automatic drain), whatever the log's last lines say",
    proto.fail_class(stall) == "stall" and "stall" not in proto.RETRY_CLASSES and "stall" in proto.DRAIN_SKIP)
+ok("an older worker's stall reason stays an error", proto.fail_class(dict(stall, why="stalled (2 times within 7 d)", lines=["Epoch 849"])) == "error")
 count[0] = 6
 note = w.oom_note(r)
 ok("two OOM kills since the run started: the note says so", "2 processes" in note and "OOM killer" in note, note)
@@ -69,5 +70,20 @@ del t["ooms"]
 count[0] = 9
 r2 = C.Run(int(t["pid"]), t["key"], ooms=t.get("ooms"))
 ok("a run handed over by an older worker counts OOM kills from the handoff on", r2.ooms == 9 and w.oom_note(r2) == "")
+
+count[0] = 4
+w.STALL_MAX, w.STALL_FAILS, w.EARLY_FAIL, w.data, w.W = 1800, 2, 60, T, "7"
+r.quiet = 7200
+h = json.loads(json.dumps(w.handoff()))
+ok("the handoff carries each run's own stall limit; without it the worker's limit applies",
+   h["tasks"][0]["quiet"] == 7200 and w.limit(r) == 7200 and w.limit(C.Run(3, "a/c", ooms=0)) == 1800)
+ok("stall reason without a stall line in the part log: from the run's limit", w.stall_why(r) == "stalled: no output for 120 min (limit 120 min)")
+write(w.task_log(r), "Epoch 1\n" + f"{proto.STALL_LINE} 2026-12-01 01:11:50: stalled: no output for 95 min (limit 90 min), job 6 stopped it\n"
+      + f"{proto.STALL_LINE} 2026-12-02 01:11:50: stalled: no output for 131 min (limit 120 min), job 7 stopped it\n")
+calls = []
+w.tq = lambda *a, **k: calls.append(a) or 0
+w.release_stalled(r, 9000)
+ok("second stall within the window: a failure whose reason says it plainly (the last stall line's numbers)",
+   calls == [("release", "a/b", "--failed", "stalled: no output for 131 min (limit 120 min); stalled 2 times within 7 d")], calls)
 
 fixture.finish()

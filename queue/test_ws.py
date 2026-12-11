@@ -7,8 +7,8 @@ queue is a temp state dir and taskq.py add really runs.
      cmd, broken TOML, no pipeline file, a link into the workspace itself, bad characters in a name inside or in the path, the data dir
      itself or a dir directly in it;
   3. submit: -n changes nothing; the first step without a done marker is queued (out_gb from the workspace size, nice kept); refused
-     while a step is in the queue and not done, when every step is done, and for a broken workspace; bin/taskq makes a relative dir
-     absolute;
+     while a step is in the queue and not done, when every step is done, and for a broken workspace; quiet_min, hours and resumable
+     become params, hours above every allowed executor's job time limit warns; bin/taskq makes a relative dir absolute;
   4. advance: the next step is queued only when the step is done, its copy has no relay record and the next key is not held or queued;
      dry only reports; a broken or shortened pipeline file -> a ws:pipeline problem, nothing queued;
   5. status, show --spec and the queue text name the step as "<label>, step i/n";
@@ -206,6 +206,23 @@ for i in (2, 3):
     mark(W2, i)
 rc, out = submit(W2)
 ok(f"submit refuses when every step is done ({rc} {out.strip()})", rc == P.EXIT["ws_done"] and ws.key_of(W2, 1) not in queue())
+LONG = """[[step]]
+cmd = "python train.py"
+env = "e1"
+place = ["site-slurm", "site-slurm2"]
+quiet_min = 120
+hours = 80
+name = "train"
+"""
+WL = workspace("proj/wlong", LONG)
+rc, out = submit(WL, "-n")
+ok(f"submit: quiet_min and hours become the step's params; hours above every allowed executor's job time limit warns at once ({out.strip()})",
+   rc == 0 and "taskq submit: warning: step 1 (train) needs about 80 h, longer than one job may run on site-slurm (72 h), site-slurm2 (72 h)" in out
+   and "quiet_min 120, hours 80;" in out and ws.params_for(WL, 1, ws.load(WL, DATA)["steps"], DATA)["quiet_min"] == 120)
+rc, out = submit(workspace("proj/wlong2", LONG + "resumable = true\n"), "-n")
+ok(f"submit: resumable, no warning ({out.strip()})", rc == 0 and "warning" not in out and "resumable;" in out)
+rc, out = submit(workspace("proj/wlong3", LONG.replace("quiet_min = 120", "quiet_min = 0")), "-n")
+ok(f"submit refuses quiet_min 0 ({out.strip()})", rc == P.EXIT["spec_refused"] and "quiet_min must be a whole number of minutes" in out)
 CLI = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "submit", "w2", "-n"], cwd=os.path.join(DATA, "proj"),
                    capture_output=True, text=True, env=CLI)

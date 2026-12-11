@@ -103,6 +103,7 @@ PROGRESS_CACHE = "logs/progress.json"  # under the data dir: {out dir: [[time, d
 PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent (spec.eta_at uses the last 3 h)
 DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
 STALL_LINE = "STALLED"         # a part log line starting with it = stopped by the worker as stalled (consume.py writes and counts)
+STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a stall reads in that line and in the failure reason (class stall)
 
 # ---------------- GPU usage records (monitor/gpu_log.sh writes; the pass reads) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
@@ -121,7 +122,7 @@ WS_DIR = ".taskq"             # taskq's own files inside a workspace (never sent
 WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command once every command exited 0; in the workspace dir, written last once the step is back
 WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]], "links": [[rel, target rel to the data dir]]} (rel to the workspace dir)
 WS_LINKED = ".taskq/linked.json"  # in the workspace dir: the other workspaces its links point into, ["<dir>", ...], written when a step is queued; its steps wait for them as for pipeline after
-WS_IN = ".taskq/in"           # in the workspace dir: files coming back land here first, then move into place
+WS_IN = ".taskq/in"           # in the workspace dir: files coming back land here first, then move into place; in a copy: files taskq patch sends, likewise
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_FROM = ".from-"            # <name>.from-<machine>: the executor's version of a file changed on both sides (the workspace's stays)
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
@@ -619,8 +620,9 @@ for _k in ("ADD_AFTER", "UTIL_MAX", "MIN_LEFT", "PATIENCE", "ERR_MAX", "IDLE_MAX
 HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
 HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since")  # idle_since: when the worker went idle,
 # so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch
-HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms")  # ooms: the
-# job's OOM kill count when the run started (absent from an older worker: counted from the handoff)
+HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms", "quiet")  # ooms: the
+# job's OOM kill count when the run started (absent from an older worker: counted from the handoff); quiet: its stall limit in seconds
+# (absent: the worker's STALL_MAX)
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
@@ -660,9 +662,10 @@ RUN_ENV = dict(
     boss_poll=("RUN_TASK_BOSS_POLL", "test", "replaces how often run_task.sh's watcher checks that its worker is still there (seconds)"),
 )
 RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
-# shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out and safe from it too
+# shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out, safe and quiet (the spec's
+# quiet_min, empty when unset) from it too
 SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
-                  inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS")
+                  inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS", quiet="TASK_QUIET")
 
 
 # problems posted by hand (taskq problems post, monitor/problems.py): problem posted:<name>, kept until taskq problems clear;
@@ -882,7 +885,7 @@ HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
                            "events", "intents", "wait")},
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
-                             "add", "submit", "note", "notify", "plan", "hub poke", "queue", "site bundle",
+                             "add", "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal archive", "internal pass")},
 }

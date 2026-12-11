@@ -1342,6 +1342,10 @@ check("release --failed: failtail holds the end of the claim's part log (log tag
       and max(map(len, ft["lines"])) <= proto.FAIL_TAIL_WIDTH and "epoch 3:  55%|#####  |" in ft["lines"] and "step 79" in ft["lines"]
       and "step 0" not in ft["lines"] and sum(len(x) + 1 for x in ft["lines"]) <= proto.FAIL_TAIL_BYTES)
 check("the reason is the last line that is not the runner's own", taskq.tail_reason(ft) == "RuntimeError: CUDA out of memory")
+_st = dict(ft, lines=["epoch 3", "the command exited but left processes in its session, stopping them"],
+           why="stalled: no output for 95 min (limit 30 min); stalled 2 times within 7 d")
+check("a stall: the reason is the worker's own (no output for how long), not the last log line",
+      taskq.tail_reason(_st) == _st["why"] and proto.fail_class(_st) == "stall")
 check("release --failed with no part log: failtail holds the failure reason, no lines", rc2 == 0
       and json.load(open(xp("failtail", "x/t2")))["why"] == "exit 2 before the log" and json.load(open(xp("failtail", "x/t2")))["lines"] == [])
 st = sx()

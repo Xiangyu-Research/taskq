@@ -256,6 +256,13 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "-
 ok("same key added again: not duplicated", [t["key"] for t in S.json_in(r.stdout)["tasks"]].count("eval/t0_f1") == 1)
 sp = S.resolve("command", S.parse_kv(S.kv_args("command", A.queue_params(INST["infer/t0_f0"]))[1:]))
 ok("the step's spec becomes shell variables", bool(S.shell_lines(sp, "/d")))
+_inf = INST["infer/t0_f0"]
+_saved = _inf.step
+_inf.step = dict(_saved, quiet_min=90, hours=80, resumable=True)
+sp = S.resolve("command", S.parse_kv(S.kv_args("command", A.queue_params(_inf))[1:]))
+_inf.step = _saved
+ok("a step's quiet_min, hours and resumable reach its spec", (sp["quiet_min"], sp["hours"], sp["resumable"]) == (90, 80.0, True)
+   and "TASK_QUIET=90" in S.shell_lines(sp, "/d").splitlines())
 
 # ---- 7. sync: nice changes in the experiment table follow into the hub queue ----
 import experiments as E  # noqa: E402

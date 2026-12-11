@@ -60,6 +60,19 @@ def qos_of(name):
     return {k: o["qos"] for k, o in (M.machine(name)["jobs"] or {}).items() if (o or {}).get("qos")}
 
 
+def job_hours(name):
+    """Hours one worker job may run at most (the longest time limit in its qos); None = no limit known."""
+    import slurm_eta
+    lims = []
+    for q in qos_of(name).values():
+        for v in q.values():
+            try:
+                lims.append(slurm_eta.dur(v if isinstance(v, str) else v[0]))
+            except (ValueError, TypeError, IndexError):
+                lims.append(None)
+    return None if not lims or None in lims else max(lims) / 3600
+
+
 def _qos_bad(q):
     ok = isinstance(q, dict) and q and all(isinstance(k, str) and (isinstance(v, str) or (isinstance(v, (tuple, list)) and len(v) == 2
                                                                     and isinstance(v[0], str) and isinstance(v[1], int))) for k, v in q.items())

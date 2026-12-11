@@ -362,14 +362,17 @@ def fail_tail(key):
 
 
 def tail_reason(tail, width=200):
-    """The line of a failure tail that most likely says why: the last one that is not the runner's own end, stall or done line;
-    none: the reason release --failed gave."""
+    """The line of a failure tail that most likely says why: the reason release --failed gave when the worker stopped the task as
+    stalled, else the last line that is not the runner's own end, stall or done line; none: that reason."""
     import re
+    why = " ".join(((tail or {}).get("why") or "").split())[:width]
+    if re.search(dict(proto.FAIL_CLASSES)["stall"], why):
+        return why
     skip = [re.compile(proto.LOG_ENDED), re.compile(proto.LOG_STALLED), re.compile(r"^" + proto.LOG_TS + r"(?:\.\d+)?:? ?$")]
     for ln in reversed((tail or {}).get("lines") or []):
         if ln.strip() and not ln.startswith(proto.DONE_LINE) and not any(r.match(ln) for r in skip):
             return " ".join(ln.split())[:width]
-    return " ".join(((tail or {}).get("why") or "").split())[:width]
+    return why
 
 
 def fail_time(tail):

@@ -508,7 +508,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
    worker kind not drained (`taskq drain` on the machine or on every worker of that kind), env ready, free slot (ready unclaimed below the
    machine's `ready`; when full it may swap out one without progress; negative nice needs none, but goes to a machine with a free slot
-   first, else to the one with the fewest tasks beyond its free slots per `ready`, so a batch spreads over the machines), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
+   first, else to the one with the fewest tasks beyond its free slots per `ready`, so a batch spreads over the machines), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`).
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
    not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
@@ -531,7 +531,10 @@ one workspace dir or of one experiment count once), the hub drains it (`soft`, b
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
 `taskq drain <machine> --clear`. Inside one job, the worker's own guards
-stay: a task that stalls is released and not claimed again by that job (stalling again within `STALL_WINDOW` records a failure), and a
+stay: a task whose log and output dir did not change for its step's `quiet_min` (else the worker's 30 minutes) stalls: it is stopped,
+released and not claimed again by that job; stalling again within `STALL_WINDOW` records a failure whose reason says so
+(`proto.STALL_WHY`, e.g. "stalled: no output for 95 min (limit 30 min)"; class `stall`, also shown in alerts instead of the last
+log line). A
 Slurm job whose tasks fail shortly after start (two failing within 10 minutes of starting, inside an hour) stops claiming and ends,
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
@@ -589,7 +592,8 @@ it to an executor already holding the task). A nice set by hand differs from the
 
 A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
 step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), `env`, and
-optionally `device`, `res`, `place`, `out_gb` and `name` (WS_FIELDS and WS_STEP_FIELDS), and an optional top-level `after` (below). `taskq submit <dir> [--nice N] [-n]` reads it on
+optionally `device`, `res`, `place`, `out_gb`, `name`, `quiet_min`, `hours` and `resumable` (WS_FIELDS and WS_STEP_FIELDS; the last three as
+in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). `taskq submit <dir> [--nice N] [-n]` reads it on
 the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
 leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
 workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
@@ -627,11 +631,20 @@ on an executor; `taskq show` and `taskq plan` say "waiting for <dir> (k/n steps 
 stays held until that is fixed). `taskq submit` refuses an `after` entry that is not another workspace and a cycle through after and
 links.
 
+`taskq patch <dir> [file...] [-n]` sends the files changed in the workspace since its current step went out (against
+`.taskq/sent.json`, the list its copy was sent with), or only the named files or dirs, into that step's copy: the store pushes them
+under the copy's `.taskq/in`, then the executor's `ws_patch` moves each into place under its lock, except a file whose version in the
+copy is no longer the one sent (the step changed it: kept and named); a file the copy already has in that version is not sent again.
+The sent list then records the new versions, so these files come back without side files, and the task's events record the patch. A
+file deleted in the workspace stays in the copy. A step that has finished there is not patched; a running one keeps what it has read
+already (`taskq stop`, then `taskq resume` starts it again); a failed one runs with the new files on `taskq retry`. An executor whose
+bundle has no `ws_patch` yet refuses, and the command says to try again once it has switched bundle.
+
 ### Store and site_ops
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`, `ws_patch`;
 for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching

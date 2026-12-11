@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
-                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive,
+                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, ws_patch, collect, facts, archive,
                                 push
 """
 import base64
@@ -687,6 +687,50 @@ def op_sent(A):
         raise Bad(f"no workspace dir {A['ws']}")
     W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
     return True
+
+
+def op_ws_patch(A):
+    """key, out (a workspace copy here, relative to the data dir), files [[rel to the copy, size, mtime ns, its entry as sent or
+    None]] (taskq patch): without apply -> dict(state: key's state in this queue, there: the rels the copy already has in that version,
+    changed: the others whose version in the copy is no longer the one sent). apply: under the data lock each file the store pushed
+    under <copy>/proto.WS_IN with that size and mtime replaces the copy's, except where the copy changed since it was sent; the inbox
+    goes -> dict(state, moved, changed, missing)."""
+    import ws_merge as W
+    R = root()
+    out = rel_ok(A["out"], 2)
+    copy = os.path.join(sub(R, "data"), out)
+    if not os.path.isdir(copy):
+        raise Bad(f"no workspace copy {out} here")
+    files = [(rel_ok(f[0]), f[1], f[2], f[3]) for f in A["files"]]
+    if any(r == proto.WS_DIR or r.startswith(proto.WS_DIR + "/") for r, *_ in files):
+        raise Bad(f"taskq's own files ({proto.WS_DIR}) are not patched")
+    state = op_states(A).get(A["key"])
+
+    def changed(rel, was):
+        now = W.entry(os.path.join(copy, rel), copy)
+        return not W.same(now, was) if was else now is not None
+    if not A.get("apply"):
+        there = [r for r, size, mtime, _ in files if W.same(W.entry(os.path.join(copy, r), copy), [size, mtime])]
+        return dict(state=state, there=there, changed=[r for r, _, _, was in files if r not in there and changed(r, was)])
+    inbox = os.path.join(copy, proto.WS_IN)
+    moved, chg, miss = [], [], []
+    L = lock(R)
+    try:
+        for rel, size, mtime, was in files:
+            src = os.path.join(inbox, rel)
+            if not W.same(W.entry(src, inbox), [size, mtime]):
+                miss.append(rel)
+            elif changed(rel, was):
+                chg.append(rel)
+            else:
+                os.makedirs(os.path.dirname(os.path.join(copy, rel)), exist_ok=True)
+                os.replace(src, os.path.join(copy, rel))
+                moved.append(rel)
+        C.fsync_paths([os.path.join(copy, r) for r in moved] + W.dirs_up(copy, moved))
+    finally:
+        L.close()
+        shutil.rmtree(inbox, ignore_errors=True)
+    return dict(state=state, moved=moved, changed=chg, missing=miss)
 
 
 def op_collect(A):

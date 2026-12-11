@@ -158,8 +158,8 @@ def hook(p, name):
 class Run:
     """A run_task.sh and the training it started."""
 
-    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None, ooms=None):
-        self.pid, self.key, self.proc = pid, key, proc
+    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None, ooms=None, quiet=None):
+        self.pid, self.key, self.proc, self.quiet = pid, key, proc, quiet
         self.ooms = ooms if ooms is not None else oom_kills()
         self.started = started if started is not None else time.time()
         self.outdir, self.safe, self.jtag = outdir or "", safe or proto.safe(key), jtag or ""
@@ -416,11 +416,24 @@ class Worker:
             pass
         return n
 
+    def limit(self, r):
+        return r.quiet or self.STALL_MAX
+
+    def stall_why(self, r):
+        """The stall as this run's part log records it (proto.STALL_WHY), else as its limit gives it."""
+        rx = re.escape(proto.STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")
+        try:
+            with open(self.task_log(r), errors="replace") as f:
+                got = [m.group(0) for ln in f if ln.startswith(proto.STALL_LINE) for m in [re.search(rx, ln)] if m]
+        except OSError:
+            got = []
+        return got[-1] if got else proto.STALL_WHY.format(quiet=self.limit(r) // 60, limit=self.limit(r) // 60)
+
     def release_stalled(self, r, ran):
         key, n = r.key, self.stalls(r.safe)
         if n >= self.STALL_FAILS:
             say(f"{key} stalled again within {proto.span(proto.STALL_WINDOW)} ({n} times); recording a failure")
-            self.fail(key, f"stalled ({n} times within {proto.span(proto.STALL_WINDOW)})", ran, r)
+            self.fail(key, f"{self.stall_why(r)}; stalled {n} times within {proto.span(proto.STALL_WINDOW)}", ran, r)
         else:
             self.tq("release", key)
             self.exclude(key)
@@ -431,10 +444,10 @@ class Worker:
         m = (out_of(["timeout", "20", "stat", "-c", "%Y", self.task_log(r)]) or "").strip()
         if not m.isdigit():
             return None
-        age = now - int(m)
-        if age < self.STALL_MAX or not (r.outdir and os.path.isdir(r.outdir)):
+        age, lim = now - int(m), self.limit(r)
+        if age < lim or not (r.outdir and os.path.isdir(r.outdir)):
             return age
-        hit = out_of(["timeout", "60", "find", r.outdir, "-newermt", f"@{now - self.STALL_MAX}", "-print", "-quit"])
+        hit = out_of(["timeout", "60", "find", r.outdir, "-newermt", f"@{now - lim}", "-print", "-quit"])
         if hit is None:
             return None
         return 0 if hit.strip() else age
@@ -644,9 +657,9 @@ class Worker:
         self.changed = int(time.time())
         say(f"started {key} (pid {proc.pid})")  # the task name only: the spec does not go into logs either
         sh = out_of([PY, os.path.join(HERE, "spec.py"), "shell", "--stdin"], any_rc=True, input=arg) or ""
-        out_var, safe_var = proto.SHELL_VARS["out"], proto.SHELL_VARS["safe"]
+        out_var, safe_var, quiet_var = proto.SHELL_VARS["out"], proto.SHELL_VARS["safe"], proto.SHELL_VARS["quiet"]
         for ln in sh.split("\n"):
-            m = re.match(rf"({out_var}|{safe_var})=(.*)$", ln)
+            m = re.match(rf"({out_var}|{safe_var}|{quiet_var})=(.*)$", ln)
             if m:
                 try:
                     v = (shlex.split(m.group(2)) or [""])[0]
@@ -654,6 +667,8 @@ class Worker:
                     v = ""
                 if m.group(1) == out_var:
                     r.outdir = v
+                elif m.group(1) == quiet_var:
+                    r.quiet = int(v) * 60 if v.isdigit() and int(v) > 0 else None
                 elif v:
                     r.safe = v
 
@@ -677,7 +692,7 @@ class Worker:
     # ---------- bundle switch ----------
     def handoff(self):
         tasks = [dict(pid=r.pid, key=r.key, token=self.tok.get(r.key) or None, started=r.started, outdir=r.outdir, safe=r.safe,
-                      jtag=r.jtag, stalled=r.stalled, why=r.why, sid=r.sid, zomb=z, ended=r.ended, ooms=r.ooms)
+                      jtag=r.jtag, stalled=r.stalled, why=r.why, sid=r.sid, zomb=z, ended=r.ended, ooms=r.ooms, quiet=r.quiet)
                  for z, rs in ((False, self.runs), (True, self.zomb)) for r in rs.values()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.runs else self.idle_since, tasks=tasks)
@@ -703,7 +718,8 @@ class Worker:
                 say(f"idle time carried over: idle for {int(time.time()) - s} s")
             for t in d.get("tasks") or []:
                 r = Run(int(t["pid"]), t["key"], started=t.get("started"), outdir=t.get("outdir"), safe=t.get("safe"),
-                        jtag=t.get("jtag"), stalled=t.get("stalled"), why=t.get("why"), sid=t.get("sid"), ooms=t.get("ooms"))
+                        jtag=t.get("jtag"), stalled=t.get("stalled"), why=t.get("why"), sid=t.get("sid"), ooms=t.get("ooms"),
+                        quiet=t.get("quiet"))
                 r.ended = bool(t.get("ended"))
                 if t.get("token"):
                     self.tok[r.key] = t["token"]
@@ -839,16 +855,17 @@ class Worker:
                 elif now - r.stalled >= self.GIVEUP // 3:
                     self.stop_tree(r, signal.SIGKILL)
                 continue
-            if now - r.started < self.STALL_MAX:
+            lim = self.limit(r)
+            if now - r.started < lim:
                 continue
             q = self.quiet_since(r)
-            if q is None or q < self.STALL_MAX:
+            if q is None or q < lim:
                 continue
-            oom = self.oom_note(r)
-            say(f"{r.key}: log and output dir unchanged for {q // 60} minutes{oom}; treating it as stalled: stopping, releasing, claiming the next")
+            oom, why = self.oom_note(r), proto.STALL_WHY.format(quiet=q // 60, limit=lim // 60)
+            say(f"{r.key}: {why} (log and output dir unchanged){oom}; treating it as stalled: stopping, releasing, claiming the next")
             try:
                 with open(self.task_log(r), "a") as f:
-                    f.write(f"{proto.STALL_LINE} {ts()}: log and output dir unchanged for {q // 60} minutes, job {self.W} stopped it{oom}\n")
+                    f.write(f"{proto.STALL_LINE} {ts()}: {why}, job {self.W} stopped it{oom}\n")
             except OSError:
                 pass
             r.stalled, r.why = now, "stall"

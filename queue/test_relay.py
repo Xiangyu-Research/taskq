@@ -1828,6 +1828,112 @@ def test_ws_waits():
        "yet over there is handed back with it; once the other is done it is staged")
 
 
+def test_patch():
+    """taskq patch (ws.patch): files changed in a workspace after its step went out reach the copy over there and the sent list records
+    them, so the copy comes back without side files for them; a file the step changed over there is kept; -n changes nothing; a
+    finished step is refused; a running one gets a warning; an executor whose bundle lacks ws_patch refuses and says to try again."""
+    import ws as WS
+    import ws_merge as W
+    D = os.path.join(RROOT, "data")
+    ws = os.path.realpath(os.path.join(TN.ROOT, "proj", "wsP"))
+    t0 = time.time() - 100
+
+    def put(p, text, dt=0):
+        TN.wb(p, text.encode())
+        os.utime(p, (t0 + dt, t0 + dt))
+    for rel, text in (("run.sh", "v1"), ("cfg.txt", "c1"), ("old.txt", "o"), ("sub/a.txt", "a"), (proto.WS_FILE, "")):
+        put(os.path.join(ws, rel), text)
+    steps = [dict(cmd=["cat run.sh new.txt > out.txt"], env=["pt"], device="cpu")]
+    sp = S.resolve(proto.WS_RECIPE, WS.params_for(ws, 1, steps, TN.ROOT))
+    key, copy = sp["key"], os.path.join(D, sp["out"])
+    relay.taskq.ST().claim_new(key, dict(worker=NAME))
+    with patched(RT, lookup=lambda k: sp):
+        assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
+    sent0 = json.load(open(os.path.join(ws, proto.WS_SENT)))
+    real_op, L = RM.op, M.machine(NAME)["label"]
+
+    def run(*argv, state=None):
+        def op(name, what, data=None, *a, **kw):
+            r = real_op(name, what, data, *a, **kw)
+            return dict(r, state=state) if what == "ws_patch" and state else r
+        o = io.StringIO()
+        with patched(RM, op=op), contextlib.redirect_stdout(o), contextlib.redirect_stderr(o):
+            rc = WS.patch([ws, *argv])
+        return rc, o.getvalue()
+    put(os.path.join(ws, "run.sh"), "v22", 10)
+    put(os.path.join(ws, "new.txt"), "n", 10)
+    put(os.path.join(ws, "cfg.txt"), "c2", 10)
+    put(os.path.join(copy, "cfg.txt"), "step's", 20)
+    os.remove(os.path.join(ws, "old.txt"))
+    rc, out = run("-n")
+    assert rc == 0 and "would replace 2 files" in out and "\n  new.txt\n  run.sh" in out and "cfg.txt: changed in the copy" in out, out
+    assert f"left in the copy on {L}: old.txt" in out, out
+    assert open(os.path.join(copy, "run.sh")).read() == "v1" and not os.path.exists(os.path.join(copy, "new.txt"))
+    assert json.load(open(os.path.join(ws, proto.WS_SENT))) == sent0
+    ok("taskq patch -n: names the files it would send (changed or new since the step went out), the one the step changed over there "
+       "and the one deleted here; changes nothing")
+    rc, out = run(state=proto.S_CLAIMED)
+    assert rc == proto.EXIT["refused"] and f"replaced 2 files in its copy on {L}:{RROOT}/data/{sp['out']}" in out, out
+    assert f"warning: {key} is running on {L}" in out and f"taskq stop {key}" in out, out
+    assert [open(os.path.join(copy, r)).read() for r in ("run.sh", "new.txt", "cfg.txt")] == ["v22", "n", "step's"]
+    assert not os.path.exists(os.path.join(copy, proto.WS_IN)), "the inbox in the copy goes"
+    sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
+    have, now = {f[0]: f[1:] for f in sent["files"]}, W.scan(ws)
+    assert (sent["step"], sent["to"]) == (1, NAME) and have["run.sh"] == now["run.sh"] and have["new.txt"] == now["new.txt"], sent
+    assert have["cfg.txt"] == {f[0]: f[1:] for f in sent0["files"]}["cfg.txt"] and "old.txt" in have, sent
+    ok("taskq patch: changed and new files replace the copy's (its inbox goes), the sent list records their new versions, a file the "
+       "step changed over there is kept (exit 3), a running step gets a warning with taskq stop / resume")
+    rc, out = run()
+    assert rc == proto.EXIT["refused"] and "cfg.txt: changed in the copy" in out and "nothing sent" in out, out
+    rc, out = run("run.sh", "sub")
+    assert rc == 0 and "nothing to send, the named files are as sent" in out, out
+    rc, out = run("nope.txt")
+    assert rc == proto.EXIT["spec_refused"] and "nope.txt is no file or dir of" in out, out
+    put(os.path.join(ws, "sub/a.txt"), "a2", 30)
+    rc, out = run(os.path.join(ws, "sub"), state=proto.S_FAILED)
+    assert rc == 0 and "replaced 1 files" in out and "\n  sub/a.txt" in out and f"taskq retry {key} runs it again" in out, out
+    import events
+    evs = [e["msg"] for e in events.query(HDB.connect(), key=key, source="ws")]
+    assert evs[-1] == f"taskq patch: replaced 1 files in the copy on {L}: sub/a.txt" and len(evs) == 2, evs
+    ok("taskq patch again: only the kept file is left (nothing sent, exit 3); named files as sent: nothing to send; a name outside the "
+       "workspace: exit 2; a named dir sends the changed files under it; a failed step: says taskq retry runs it with them; each patch is an event of the task")
+    put(os.path.join(ws, "hand.txt"), "h", 35)
+    put(os.path.join(copy, "hand.txt"), "h", 35)
+    rc, out = run()
+    assert rc == proto.EXIT["refused"] and f"already in its copy on {L}, now recorded as sent: hand.txt" in out and "cfg.txt: changed" in out, out
+    assert "hand.txt" in {f[0] for f in json.load(open(os.path.join(ws, proto.WS_SENT)))["files"]} and "replaced" not in out.replace("not replaced", ""), out
+    ok("taskq patch: a file the copy already has in that version (copied by hand, mtime kept) is not sent, only recorded as sent")
+    so = os.path.join(RROOT, proto.ROOT["current"], BQ, "site_ops.py")
+    text = open(so).read()
+    os.chmod(so, 0o644)
+    with open(so, "w") as f:
+        f.write(text.replace("def op_ws_patch(", "def old_ws_patch("))
+    put(os.path.join(ws, "run.sh"), "v333", 40)
+    try:
+        rc, out = run()
+    finally:
+        with open(so, "w") as f:
+            f.write(text)
+    assert rc == 1 and f"try again after {L} switches to the current bundle" in out, out
+    rc, out = run(state=proto.S_DONE)
+    assert rc == proto.EXIT["refused"] and "has finished on" in out and open(os.path.join(copy, "run.sh")).read() == "v22", out
+    ok("taskq patch: an executor whose bundle has no ws_patch refuses and the command says to try again once it switches bundle; a step "
+       "that finished over there is not patched")
+    r = subprocess.run(["bash", "-c", sp["cmd"]], cwd=copy, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    with patched(RT, lookup=lambda k: sp):
+        RT.fetch(NAME, key, say=lambda m: None)
+    side = sorted(os.path.relpath(os.path.join(dp, f), ws) for dp, _, fs in os.walk(ws) for f in fs if proto.WS_FROM in f)
+    assert side == [f"cfg.txt{proto.WS_FROM}{NAME}"], side
+    assert [open(os.path.join(ws, r)).read() for r in ("out.txt", "run.sh", "new.txt", "sub/a.txt")] == ["v22n", "v333", "n", "a2"]
+    assert not os.path.exists(os.path.join(ws, "old.txt")) and os.path.exists(os.path.join(ws, proto.WS_DONE, "1"))
+    with patched(RT, lookup=lambda k: sp):
+        assert RT.drop_remote(NAME, key) is None
+    relay.taskq.ST().claim_drop(key)
+    ok("a patched copy comes back: the step's results are taken, the patched files cause no side file (only the file changed on both "
+       "sides gets one), a file changed here after the patch stays, a file deleted here stays deleted")
+
+
 def test_outputs_used():
     """Status out_used: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
     missing and bad paths are ignored."""
@@ -2315,7 +2421,10 @@ def test_job_fate():
                 and "was preempted after 2.0 h" in w[4], w
             ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
                "preemption without one counts towards JOB_CUTS")
-            assert ends(706, tl) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            with patched(RT, lookup=lambda k: dict(resumable=True)):
+                assert ends(707, tl) == 2 and len(runs) == 1
+            ok("job_fate: a time limit on a step that declares resumable (no checkpoint seen) counts towards JOB_CUTS instead of stopping it")
+            assert ends(706, tl) == 3 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             lines, p = one(RS(squeue=[job(504)]))
             assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no checkpoint" in p[cid]["msg"] \
                 and f"taskq resume {K}" in p[cid]["msg"], p
@@ -2483,6 +2592,7 @@ if __name__ == "__main__":
     test_ws()
     test_ws_links()
     test_ws_waits()
+    test_patch()
     test_outputs_used()
     test_env_remote()
     test_env_problem()
