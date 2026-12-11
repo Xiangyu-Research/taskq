@@ -102,6 +102,16 @@ doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()})
 ok("site_doc: keyed by worker id", list(doc.get("drain", {})) == [g0["id"]] and doc["drain"][g0["id"]]["value"] == "on", doc)
 ok("site_doc: says who set it", doc["drain"][g0["id"]]["by"] == SW.get("drain", "site-res/gpu0")["by"] != "", doc)
 ok("one worker drained: machine not drained", SW.machine_drained("site-res", list(ws)) is None)
+ok("drain_rows: one gpu worker of two drained leaves the kind usable; that worker alone is not",
+   SW.drain_rows("site-res", ["gpu0", "gpu1"]) == [] and [r["target"] for r in SW.drain_rows("site-res", ["gpu0"])] == ["site-res/gpu0"])
+SW.put("drain", "site-res/gpu1", "soft", until=time.time() + 3600)
+ok("drain_rows: every worker of the kind drained -> one row each, with their end times",
+   [(r["target"], bool(r["until"])) for r in SW.drain_rows("site-res", ["gpu0", "gpu1"])] == [("site-res/gpu0", False), ("site-res/gpu1", True)])
+SW.put("drain", "site-res", "soft")
+ok("drain_rows: the whole machine drained -> its row alone, also with no workers given",
+   [r["target"] for r in SW.drain_rows("site-res", ["gpu0", "gpu1"])] == ["site-res"] == [r["target"] for r in SW.drain_rows("site-res")])
+SW.drop("drain", "site-res")
+SW.drop("drain", "site-res/gpu1")
 import refill  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(kind="gpu"), kind="gpu")]))
 orig_unclaimed = refill.unclaimed

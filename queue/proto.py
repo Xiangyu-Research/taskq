@@ -176,6 +176,9 @@ DRAIN_FAILS = 3              # this many different tasks failing on one executor
                              # drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
 DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
 DRAIN_SKIP = ("stall", "oom")  # failure classes that lie in the task rather than the machine: not counted towards DRAIN_FAILS
+STRANDED_WAIT = 6 * 3600     # a task waiting on an executor where no worker can run it (each worker of its kind drained with no end
+                             # time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no
+                             # progress there, else a problem naming taskq move (relay.stranded)
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
@@ -225,7 +228,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
            "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
-           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
+           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW")

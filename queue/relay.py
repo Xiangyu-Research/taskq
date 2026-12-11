@@ -570,8 +570,10 @@ def assign(s, ctxs, stuck=None, placed=None):
         stuck[alert_id("tqroom", k)] = alert(f"{k}: no executor it can go to has room ({res['why'][k]}); free space or lower this step's out_gb", after=60, key=k,
                                              places=refill.places(specs[k][1]))
     out = {}
+    back, st_ = stranded(s, ctxs)
+    stuck.update(st_)
     for n, site in sites.items():
-        ops = []
+        ops = back.get(n, [])
         for w, t in site.swaps:
             ops += [dict(op="drop", key=w["key"]),
                     dict(op="release", key=w["key"], why=f"yielded to higher-priority {t['key']} (nice {t['nice']} < {w['nice']})")]
@@ -582,6 +584,67 @@ def assign(s, ctxs, stuck=None, placed=None):
             why[n] = (", ".join(mine[:3]) or ", ".join(f"{k} workers drained ({w})" for k, w in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
+
+
+def stranded(s, ctxs, now=None):
+    """Tasks claimed for an executor where no worker can run them (every worker of their kind drained with no end time, none of
+    their kind, or the executor paused with no end time) for proto.STRANDED_WAIT -> ({executor: [drop, release]} for those that
+    wait there unclaimed with no progress, {problem id: alert} for half-done ones and for those on a paused executor (its state
+    cannot be read and its workers may still run them)). Not yet staged, or with other actions this pass: left for a later pass."""
+    now = now or time.time()
+    mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
+    back, stuck = {}, {}
+    for n in M.executors():
+        mine = [t for t in mtq.get("tasks", []) if t.get("worker") == n and t["state"] in (proto.S_CLAIMED, proto.S_BUSY) and t.get("spec")]
+        if not mine:
+            continue
+        L, p = RM.conf(n)["label"], switches.get("pause", n, now)
+        if p:
+            for t in mine if not p.get("until") else []:
+                h = (now - max(t.get("since") or 0, p["t"])) / 3600
+                if h * 3600 >= proto.STRANDED_WAIT:
+                    stuck[alert_id("site", n, "stranded", t["key"])] = alert(
+                        f"{t['key']} waits on {L}, paused for {h:.0f} h ({switches.why(p)}): the hub cannot see it, move it or hand it back"
+                        f" until the pause is cleared (taskq pause {n} --clear)",
+                        machine=n, key=t["key"], hours=round(h, 1), paused=True)
+            continue
+        c = ctxs.get(n) or {}
+        if c.get("rs") is None:
+            continue
+        rt = {a["key"]: a for a in c["rs"]["taskq"]["tasks"]}
+        keys, view = ST.keys_of(c["st"], n), site_view(n, c["rs"], c["st"])
+        busy = {a["key"] for a in c.get("acts") or [] if a["op"] != "beat"}
+        for t in mine:
+            key = t["key"]
+            a = rt.get(key) if key in keys else None
+            if a is None or key in busy or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now):
+                continue
+            k = refill.kind_of(t["spec"])
+            ws_ = [w["name"] for w in M.workers(n, k)]
+            rows = switches.drain_rows(n, ws_, now) if ws_ else []
+            if ws_ and (not rows or any(r.get("until") for r in rows)):
+                continue
+            h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
+            if h * 3600 < proto.STRANDED_WAIT:
+                continue
+            why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})" if rows else f"{L} has no {k} worker"
+            try:
+                half = refill.site_progress(view.get(key)) or refill.progress(s, key)
+            except Exception:  # noqa: BLE001
+                half = True
+            if not half:
+                back.setdefault(n, []).extend([dict(op="drop", key=key), dict(op="release", key=key, why=f"{why}; handed back to the hub queue")])
+                continue
+            try:
+                to = [x for x in refill.places(t["spec"]) if x != n]
+            except Exception:  # noqa: BLE001
+                to = []
+            stuck[alert_id("site", n, "stranded", key)] = alert(
+                f"{key} is half-done on {L} and cannot go on there: {why}. Clear that (taskq drain {rows[0]['target'] if rows else n} --clear)"
+                f" or start it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
+                + (f"; it can also go to {', '.join(to[1:])})" if to[1:] else ")"), machine=n, key=key, kind=k,
+                hours=round(h, 1), drained=[r["target"] for r in rows], to=to)
+    return back, stuck
 
 
 def topup(name, rs, run=None):

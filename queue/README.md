@@ -244,6 +244,7 @@ table). This file and `../README.md` refer to them by name.
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
 | `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
+| `STRANDED_WAIT` | 6 h | a task waiting on an executor where no worker can run it (each worker of its kind drained with no end time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no progress there, else a problem naming taskq move (relay.stranded) |
 | `BEAT` | 5 min | worker heartbeat interval |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
 | `FRESH_LOG` | 15 min | a part log updated within this long counts as still running (not claimed) |
@@ -505,6 +506,13 @@ Slurm job whose tasks fail shortly after start (two failing within 10 minutes of
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
+
+A task claimed for an executor where no worker can run it for `STRANDED_WAIT` (every worker of its kind drained with no end time,
+no worker of its kind there, or the executor paused with no end time; counted from the claim or the latest of those switches) is
+handled by `relay.stranded` in `assign`: staged there, unclaimed and with no progress there or on the store, it is dropped there and
+released into the hub queue like a swap (the release is a relay event with the reason); half-done, it stays and a problem
+`site:<executor>:stranded:<key>` names the drain to clear and `taskq move <key> --to <executor> --restart`; on a paused executor
+(not read, its workers may still run it) only that problem, asking to clear the pause. A drain or pause with an end time waits for it.
 
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.

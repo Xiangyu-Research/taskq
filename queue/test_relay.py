@@ -1056,6 +1056,90 @@ def test_paused():
        " read (all but the paused ones when the hub queue cannot be read)")
 
 
+def test_stranded():
+    """A task claimed for an executor where no worker can run it (every worker of its kind drained with no end time, none of its
+    kind, or the executor paused) for proto.STRANDED_WAIT: handed back when it waits there with no progress, else a problem
+    naming the move command; drains with an end time wait for it."""
+    SW, K, H = relay.switches, "D1_x/tr/0", 3600
+    now = time.time()
+    W = proto.STRANDED_WAIT
+
+    def run(mt, rs=None, st=None, name=NAME, acts=(), src=None):
+        s = S0(mt)
+        s["src"].update(src or {})
+        ctxs = {name: dict(rs=RS(rtask(K, "free")) if rs is None else rs, st=keymap(K, name=name) if st is None else st, acts=list(acts))}
+        back, stuck = relay.stranded(s, ctxs, now)
+        return {n: [(a["op"], a["key"], a.get("why", "")) for a in v] for n, v in back.items()}, stuck
+
+    def drain(target, ago, until=None):
+        SW.put("drain", target, "soft", until=until, why_="card broken", now=now - ago)
+    old = mtask(K, since=now - W - 2 * H)
+    sid = proto.alert_id("site", NAME, "stranded", K)
+    with sites_as({}):
+        back, stuck = run([old])
+        assert back == {} and stuck == {}, (back, stuck)
+        drain(NAME, W + H)
+        back, stuck = run([old])
+        assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and stuck == {}, (back, stuck)
+        assert "every gpu worker on" in back[NAME][1][2] and "card broken" in back[NAME][1][2] and "handed back to the hub queue" in back[NAME][1][2], back
+        for t, rs, st, acts in [(mtask(K, since=now - H), None, None, ()), (old, RS(rtask(K, "claimed", "1")), None, ()),
+                                (old, RS(dict(rtask(K, "free", "1"), beat=now)), None, ()), (old, None, {}, ()),
+                                (old, None, None, [dict(op="fetch", key=K)]), (dict(old, state="done"), None, None, ())]:
+            assert run([t], rs, st, acts=acts) == ({}, {}), (t, rs, st, acts)
+        drain(NAME, H)
+        assert run([old]) == ({}, {})
+        drain(NAME, W + H, until=now + H)
+        assert run([old]) == ({}, {})
+        ok("stranded: a task staged on an executor drained with no end time for STRANDED_WAIT, waiting there unclaimed with no progress,"
+           " is dropped there and released with the reason; not before that (drain or claim younger), not while a worker holds it, before it"
+           " is staged, while other actions on it run, or when the drain has an end time")
+        drain(NAME, W + H)
+        for rs, src in [(RS(rtask(K, "free"), tasks={K: dict(runs=[dict(epochs_done=3)])}), None),
+                        (None, {"hub": dict(tasks={K: dict(resumable=True)})})]:
+            back, stuck = run([old], rs, src=src)
+            msg = stuck.get(sid, {}).get("msg", "")
+            assert back == {} and list(stuck) == [sid] and f"taskq move {K} --to site-res --restart; it can also go to site-slurm)" in msg \
+                and f"taskq drain {NAME} --clear" in msg and "half-done" in msg, (back, stuck)
+            assert stuck[sid]["data"]["drained"] == [NAME] and stuck[sid]["data"]["to"] == ["site-res", "site-slurm"], stuck
+        ok("stranded: a half-done one (progress over there or on the store) is not handed back: problem site:<executor>:stranded:<key>"
+           " naming the drain to clear and taskq move <key> --to <executor> --restart")
+        SW.drop("drain", NAME)
+        cpu = dict(old, spec=dict(old["spec"], device="cpu"))
+        back, stuck = run([cpu])
+        assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and "has no cpu worker" in back[NAME][1][2], back
+        assert run([dict(cpu, since=now - H)]) == ({}, {})
+        R2 = "site-res"
+        res = mtask(K, worker=R2, since=now - W - 2 * H)
+        drain(f"{R2}/gpu1", W + H)
+        assert run([res], name=R2) == ({}, {})
+        drain(f"{R2}/gpu0", W + H)
+        back, _ = run([res], name=R2)
+        assert [x[:2] for x in back[R2]] == [("drop", K), ("release", K)], back
+        SW.drop("drain", f"{R2}/gpu0")
+        SW.drop("drain", f"{R2}/gpu1")
+        ok("stranded: also when the executor has no worker of the task's kind, or every worker of that kind is drained one by one; one"
+           " drained worker among several is not enough")
+        SW.put("pause", NAME, "on", why_="maintenance", now=now - W - H)
+        s = S0([old])
+        back, stuck = relay.stranded(s, {}, now)
+        assert back == {} and list(stuck) == [sid] and stuck[sid]["data"]["paused"] and f"taskq pause {NAME} --clear" in stuck[sid]["msg"], stuck
+        SW.put("pause", NAME, "on", until=now + H, why_="maintenance", now=now - W - H)
+        assert relay.stranded(s, {}, now) == ({}, {})
+        SW.drop("pause", NAME)
+        ok("stranded: on an executor paused with no end time for STRANDED_WAIT only a problem (the hub cannot read it, and its workers may"
+           " still run the task); a pause with an end time waits for it")
+        drain(NAME, W + H)
+        with patched(relay.RM, store_op=lambda what, data, **kw: {}):
+            out, _ = relay.assign(S0([old]), {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})
+            assert [(a["op"], a["key"]) for a in out[NAME]] == [("drop", K), ("release", K)], out
+            st0 = S0([old])
+            st0["taskq"][Q]["enabled"] = False
+            assert relay.assign(st0, {NAME: dict(rs=RS(rtask(K, "free")), st=keymap(K))}, {}, {})[0] == {}
+        SW.drop("drain", NAME)
+        ok("stranded: assign adds the hand-back to that executor's actions (drop, then release: the usual release machinery); nothing"
+           " while the hub queue is off")
+
+
 def test_nobody():
     """Tasks in the hub queue assigned to a name that is not an executor (left after a rename or removal): feed:nobody with the
     release command, from run_all even when nothing else runs."""
@@ -2088,6 +2172,7 @@ if __name__ == "__main__":
     test_refcount()
     test_fresh_site()
     test_paused()
+    test_stranded()
     test_nobody()
     test_log_site()
     test_held_by()
