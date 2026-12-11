@@ -4,8 +4,9 @@ machine's root (local machines too). Root R is TASKQ_ROOT; store operations also
 only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
-                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place, list,
-                                drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive, push
+                                on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
+                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts, archive,
+                                push
 """
 import base64
 import fnmatch
@@ -89,6 +90,31 @@ def op_place(A):
         for rel, b in A["texts"].items():
             C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
         return dict(missing=absent(D, A["files"]))
+    finally:
+        L.close()
+
+
+def op_ws_links(A):
+    """out: a workspace step's copy; links [[link in the copy, target]] (relative to the data dir; the target placed like an input):
+    under the lock make each link (relative, temp link then rename) whose target is there → dict(missing=[targets not there])."""
+    R = root()
+    D = sub(R, "data")
+    out = rel_ok(A["out"], 2)
+    L = lock(R)
+    try:
+        miss = []
+        for rel, to in A["links"]:
+            r, t = rel_ok(rel), rel_ok(to, 2)
+            if not C.under(r, out) or r == out or C.under(t, out) or C.under(out, t):
+                raise Bad(f"link {r} -> {t}: the link must be inside the copy {out} and its target outside it")
+            p = os.path.join(D, r)
+            if not os.path.exists(os.path.join(D, t)):
+                miss.append(t)
+            elif os.path.isdir(p) and not os.path.islink(p):
+                raise Bad(f"{r} is a dir over there, it cannot become a link")
+            else:
+                C.atomic_link(os.path.relpath(os.path.join(D, t), os.path.dirname(p)), p)
+        return dict(missing=miss)
     finally:
         L.close()
 
@@ -444,7 +470,8 @@ def reach(name):
 
 def op_export(A):
     """spec: a resolved spec → what sending this task needs (sites/names.py export, on the store data dir):
-    dict(params, views, outs, cleanup, texts={relative path: base64}, files=[[relative path, bytes, mtime ns, real path on the store]])."""
+    dict(params, views, outs, cleanup, texts={relative path: base64}, files=[[relative path, bytes, mtime ns, real path on the store]],
+    links=[[link in a workspace copy, its target, real path on the store]])."""
     N = mods()[1]
     D = store_dir(A)
     ex = task_call(N.export, A["spec"], D)
@@ -453,7 +480,8 @@ def op_export(A):
         x = os.stat(p)
         files.append([rel, x.st_size, x.st_mtime_ns, p])
     texts = {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in ex["texts"].items()}
-    return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files)
+    return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files,
+                links=ex.get("links") or [])
 
 
 def op_push(A):
@@ -591,13 +619,16 @@ def reuse(inbox, want):
 def pull_ws(A, D, sp, S, T):
     """pull for a workspace step (queue/ws.py): the copy's listing over there (items and links under out) is merged into the workspace
     dir against what was sent (ws_merge.plan): the files needed land in its proto.WS_IN first, then move into place; part logs go to
-    the store's part log dir and the workspace's proto.WS_LOGS; the done markers come last → dict(files, links, deleted, conflicts)."""
+    the store's part log dir and the workspace's proto.WS_LOGS; the done markers come last → dict(files, links, deleted, conflicts).
+    Links sent with the copy (sent's links) stay as they are; a file or dir in their place over there, or anything that would be
+    written or deleted through a link in the workspace dir, stops the merge before anything is written."""
     import ws_merge as W
     ws, out, frm = sp["ws"], rel_ok(sp["out"], 2), A["frm"]
     sent = W.read_sent(ws)
     if sent is None:
         raise Bad(f"{sp['key']}: no {proto.WS_SENT} in {ws} (what its copy was sent with), cannot merge it back")
     o = S.outputs(sp)
+    sl = {r for r, _ in sent.get("links") or []}
     dev, logs, off = {}, {}, []
     for rel, size, mtime in A["items"]:
         r = rel_ok(rel)
@@ -612,6 +643,8 @@ def pull_ws(A, D, sp, S, T):
         raise Bad(f"files listed for {sp['key']} are not in its workspace copy: {off[:3]}")
     for rel, t in A["links"]:
         r, t = rel_ok(rel), rel_ok(t)
+        if C.under(r, out) and r != out and os.path.relpath(r, out) in sl:
+            continue
         if not C.under(r, out) or r == out or not C.under(t, out):
             raise Bad(f"{sp['key']}: link {rel} in the workspace copy points outside it ({t}); only links within the copy come back")
         if not W.own(os.path.relpath(r, out)):
@@ -620,10 +653,16 @@ def pull_ws(A, D, sp, S, T):
     miss = proto.done_missing(o["done"], lambda a: os.path.normpath(a) in listed)
     if miss:
         raise Bad(f"{sp['key']}: the workspace copy over there has no done marker {miss}")
+    odd = sorted(r for r in dev if any(C.under(r, x) for x in sl))
+    if odd:
+        raise Bad(f"{sp['key']}: {odd[0]} came back where a link was sent; a step must not replace a linked file or dir")
     have = {x[0]: list(x[1:]) for x in sent.get("files") or []}
     rels = set(dev) | set(have)
     local = {r: W.entry(os.path.join(ws, r), ws) for r in rels}
     p = W.plan(have, dev, local)
+    via = next(((r, v) for r in p["take"] + p["both"] + p["gone"] for v in [W.via_link(ws, r)] if v), None)
+    if via:
+        raise Bad(f"{sp['key']}: {via[0]} would be written or deleted through the link {via[1]} in {ws}; replace that link by a dir, then retry")
     need = {r: dev[r] for r in p["take"] if not isinstance(dev[r], str)}
     need.update({r: dev[r] for r in p["both"] if not isinstance(dev[r], str)
                  and not W.same(W.entry(os.path.join(ws, W.beside(r, frm)), ws), dev[r])})
@@ -642,11 +681,11 @@ def pull_ws(A, D, sp, S, T):
 
 
 def op_sent(A):
-    """ws, step, to, files [[rel to ws, size, mtime ns]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
+    """ws, step, to, files [[rel to ws, size, mtime ns]], links [[rel to ws, target rel to the data dir over there]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
     import ws_merge as W
     if not os.path.isdir(A["ws"]):
         raise Bad(f"no workspace dir {A['ws']}")
-    W.write_sent(A["ws"], A["step"], A["to"], A["files"])
+    W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
     return True
 
 

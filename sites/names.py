@@ -113,22 +113,43 @@ def _rel(spec, what, r, depth=1):
     return r
 
 
-def export_ws(spec):
+def export_ws(spec, root):
     """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; the whole
-    copy is its output."""
+    copy is its output. What a link in it points to goes to that path's own place over there (ws.exec_rel; a dir is a view), shared
+    like inputs; links lists [the link in the copy, that place, the real path on the store]."""
+    import ws as WS
     import ws_merge as W
     out = _rel(spec, "output dir", spec["out"], 2)
+    links = {}
     try:
-        files = W.scan(spec["ws"])
+        files = W.scan(spec["ws"], links)
+        got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
+        for r, t in sorted(links.items()):
+            to = _rel(spec, f"place of the link {r}", WS.exec_rel(t, root), 2)
+            if C.under(to, out) or C.under(out, to):
+                raise RelayError(f"{spec['key']}: the link {r} points to {t}, whose place over there ({to}) overlaps the copy ({out})")
+            if os.path.isdir(t):
+                fs = W.tree(t)
+                if not fs:
+                    raise RelayError(f"{spec['key']}: the link {r} points to the empty dir {t}")
+                got += [(f"{to}/{f}", p) for f, p in fs]
+                views.append(to)
+            else:
+                got.append((to, t))
+            ls.append([f"{out}/{r}", to, t])
     except (W.Unsent, OSError) as e:
         raise RelayError(f"{spec['key']}: {e}") from None
-    return dict(params=spec["params"], files=[(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], texts={}, views=[],
-                outs=[out], cleanup=[out])
+    seen = {}
+    for a, p in got:
+        if seen.setdefault(a, p) != p:
+            raise RelayError(f"{spec['key']}: {a} maps to two different files on the store ({seen[a]}, {p})")
+    return dict(params=spec["params"], files=list(seen.items()), texts={}, views=list(dict.fromkeys(views)), outs=[out], cleanup=[out],
+                links=ls)
 
 
 def export(spec, root):
     if spec.get("ws"):
-        return export_ws(spec)
+        return export_ws(spec, root)
     params, got, vs = _inputs(spec, root)
     files, seen = [], {}
     for a, p in got:

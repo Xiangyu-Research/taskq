@@ -74,9 +74,10 @@ def gather(key, q=None):
                    fail_tail=x.get("fail_tail"), places=places)
         pl = HS.placement()
         if pl:
-            out["placement"] = dict(time=hm(pl.get("t")), why=(pl.get("keys") or {}).get(key),
+            out["placement"] = dict(time=hm(pl.get("t")), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
                                     by_site=(pl.get("by_site") or {}).get(key) or [],
                                     sites={n: r for n, r in (pl.get("sites") or {}).items() if n in places and r})
+        out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay().get("in_use") or {}).items() if key in r}
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]
@@ -107,6 +108,9 @@ def suggest(o):
         if places and set(places) <= skipped:
             return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
         p = o.get("placement") or {}
+        if p.get("wait"):
+            return ("a workspace it waits for has a failed step: fix that one (its taskq show is named above); this one is sent once it has finished"
+                    if " failed (" in p["wait"] else "nothing: it is sent by itself once the workspaces it waits for have finished")
         if p.get("by_site") and all(r == "full" for _, r in p["by_site"]):
             return f"taskq nice --nice <N> {k} with N below the tasks ahead sends it first once an executor has room"
         return "it is sent at the next pass once an executor it can go to has room" if p.get("why") else None
@@ -128,6 +132,8 @@ def show(o):
             by = c.get("assigned") or c.get("host") or "?"
             lines.append(f"  claimed by {by}" + (f" worker {c['worker']}" if c.get("worker") and c["worker"] != by else "")
                          + (f" since {hm(c['since'])}" if c.get("since") else ""))
+        for n, why in sorted((o.get("in_use") or {}).items()):
+            lines.append(f"  held on {n}: {why}")
         if o.get("stopped"):
             lines.append(f"  stopped: {o['stopped'].strip()}")
         if o.get("input_since"):
