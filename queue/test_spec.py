@@ -289,8 +289,14 @@ ok("spec.py shell --spec: a bad vars name -> exit 2, no shell lines", _r.returnc
 _sv = dict(g, vars={"V": f"$(touch {_pw}) `id` ; x'y\"z"})
 _out = subprocess.run(["bash", "-c", S.shell_lines(_sv, "/d") + '\nprintf "%s" "$V"'], capture_output=True, text=True).stdout
 ok("shell lines: vars values stay literal when run_task.sh evaluates them", _out == f"$(touch {_pw}) `id` ; x'y\"z" and not os.path.exists(_pw))
-ok("machine table task_vars / task_unset: names that are not shell variable names are left out",
-   S.machine_vars({"task_vars": {"OK": "a b", "A;B": "1"}, "task_unset": ["Z", "X Y"]}) == ["unset Z", "[[ -n ${OK:-} ]] || export OK='a b'"])
+_ps = {"task_vars": {"m": {"OK": "a b", "A;B": "1"}, "o": {"O": "1"}}, "task_unset": {"m": ["Z", "X Y"], "o": "W"}}
+ok(".taskq.toml task_vars / task_unset: only the named machine's; names that are not shell variable names are left out; a workspace step gets neither",
+   S.machine_vars("m", settings=_ps) == ["unset Z", "[[ -n ${OK:-} ]] || export OK='a b'"]
+   and S.machine_vars("o", settings=_ps) == ["unset W", "[[ -n ${O:-} ]] || export O=1"]
+   and S.machine_vars("x", settings=_ps) == [] and S.machine_vars("m", ws=True, settings=_ps) == [])
+ok(".taskq.toml task_vars / task_unset: read from the project file for the machine named",
+   S.machine_vars("site-res") == ["unset DEMO_UNSET", "[[ -n ${DEMO_FAST:-} ]] || export DEMO_FAST=1",
+                                  "[[ -n ${DEMO_FAST_LOADER:-} ]] || export DEMO_FAST_LOADER=1"] and S.machine_vars("hub") == [])
 
 # ---------------- done check ----------------
 root = fixture.tmpdir()

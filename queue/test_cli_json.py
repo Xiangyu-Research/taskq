@@ -21,7 +21,8 @@ HOME, PROJ, DATA = (os.path.join(T, x) for x in ("home", "proj", "data"))
 for d in (HOME, PROJ, DATA):
     os.makedirs(d)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\nexperiments = "{fixture.EXPS}/*/experiments.py"\n')
+    tables = open(os.path.join(fixture.FIX, ".taskq.toml"), encoding="utf-8").read().split("\n[", 1)[1]
+    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\nexperiments = "{fixture.EXPS}/*/experiments.py"\n\n[{tables}')
 os.environ.update(HOME=HOME, TASKQ_DATA=DATA, TASKQ_REPO=PROJ)  # paths in commands are relative to the project, as bin/taskq finds it
 fixture.use()
 sys.path.insert(0, HERE)
@@ -77,7 +78,7 @@ try:
        and list(ms["site-res"]["worker_cmds"]) == ["site-res-gpu1", "site-res-gpu0", "site-res-cpu"]
        and ms["site-slurm"]["worker_cmds"] == {} and ms["hub"]["worker_cmds"] == {})
     ok("machines show: root in shell form (~ left for the other side to expand)", ms["site-slurm"]["root_q"] == R.q("~/q") and ms["hub"]["root_q"] == R.q("~/demo_root"))
-    ok("machines show: statements added to tasks (task_vars)", ms["site-res"]["task_sh"] == S.machine_vars(M.machine("site-res"))
+    ok("machines show: statements added to tasks (.taskq.toml task_vars, task_unset)", ms["site-res"]["task_sh"] == S.machine_vars("site-res")
        and any("DEMO_FAST=1" in x for x in ms["site-res"]["task_sh"]) and ms["hub"]["task_sh"] == [])
     specs = sorted(f[:-4] for f in os.listdir(os.path.join(fixture.CONFIG, "specs")) if f.endswith(".yml"))
     ok("machines show: env description hashes and base", sorted(d["specs"]) == specs

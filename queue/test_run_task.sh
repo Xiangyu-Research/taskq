@@ -130,24 +130,15 @@ $R command key=toy/l 'cmd=sleep 319 & echo $! > $TASKQ_DATA/toy/l/pid; touch $TA
 lp=$(cat "$T/toy/l/pid" 2> /dev/null)
 check "the command exits leaving a background process: it is stopped, done as usual" "(( rc == 0 )) && [[ -n '$lp' ]] && gone_in 5 $lp && grep -q 'left processes in its session' $T/logs/tasks/toy__l__test-1_part1.log"
 
-# machine table task_vars: exported to tasks (not workspace steps) only on this machine (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
-# in the test machine table site-res has task_vars (WS_TASK_VARS); the cfg_tv copy also gives it task_unset=("DEMO_UNSET",)
-mkdir -p "$T/cfg_tv"; cp -r "$TASKQ_CONFIG/." "$T/cfg_tv/"
-python3 - "$T/cfg_tv/machines.py" "$(dirname "$TASKQ_CONFIG")" << 'PY'
-import re, sys
-p, fx = sys.argv[1:]
-s = open(p).read()
-s = re.sub(r"^FAKE = .*$", "FAKE = " + repr(fx), s, count=1, flags=re.M)
-s += "MACHINES['site-res']['task_unset'] = ('DEMO_UNSET',)\n"
-open(p, "w").write(s)
-PY
-is_machine() { [[ $(TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=$1 python3 "$HERE/../sites/mtab.py" whoami) == "$1" ]]; }
+# .taskq.toml task_vars: exported to the project's tasks (not workspace steps) only on the machine named (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
+# the test project file gives site-res task_vars DEMO_FAST, DEMO_FAST_LOADER and task_unset DEMO_UNSET
+is_machine() { [[ $(TASKQ_MACHINE=$1 python3 "$HERE/../sites/mtab.py" whoami) == "$1" ]]; }
 VC='cmd=echo "${DEMO_FAST:-none}/${DEMO_FAST_LOADER:-none}" > $TASKQ_DATA/toy/v.vars; echo "${DEMO_UNSET:-none}" > $TASKQ_DATA/toy/v.unset; touch $TASKQ_DATA/toy/v/DONE'
-tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=$1 "${@:2}" $R command key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
-check "test machine table copy: TASKQ_MACHINE resolves to site-res / hub / site-slurm" "is_machine site-res && is_machine hub && is_machine site-slurm"
+tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_MACHINE=$1 "${@:2}" $R command key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
+check "test machine table: TASKQ_MACHINE resolves to site-res / hub / site-slurm" "is_machine site-res && is_machine hub && is_machine site-slurm"
 tvrun site-res; rc=$?
-check "site-res (task_vars in the machine table): exported to the task" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 1/1 ]]"
-check "site-res (task_unset in the machine table): set in the worker env, removed from the task" "[[ \$(cat $T/toy/v.unset) == none ]]"
+check "site-res (task_vars in .taskq.toml): exported to the task" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 1/1 ]]"
+check "site-res (task_unset in .taskq.toml): set in the worker env, removed from the task" "[[ \$(cat $T/toy/v.unset) == none ]]"
 tvrun site-res DEMO_FAST=0; rc=$?
 check "site-res: already set values kept, unset ones exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/1 ]]"
 tvrun hub; rc=$?
@@ -177,10 +168,10 @@ check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; t
 SPW2=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])
 import spec, ws
-st = [dict(cmd=["echo \"${DEMO_FAST:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt"], env=[], device="cpu", vars={"MINE": "x y", "WHERE": "{data}/w"})]
+st = [dict(cmd=["echo \"${DEMO_FAST:-none}/${DEMO_UNSET:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt"], env=[], device="cpu", vars={"MINE": "x y", "WHERE": "{data}/w"})]
 print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsy", 1, st, sys.argv[2]))))' "$HERE" "$T")
 mkdir -p "$T/abs/nowhere/wsy"
-env -u DEMO_FAST -u DEMO_FAST_LOADER -u DEMO_ACTIVE_VENV TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
-check "workspace step on a machine with task_vars: none of them, its own vars ({data} expanded), no env: nothing activated" \
-  "(( rc == 0 )) && [[ \$(cat $T/abs/nowhere/wsy/seen.txt) == 'none/none/x y/$T/w' ]]"
+env -u DEMO_FAST -u DEMO_FAST_LOADER -u DEMO_ACTIVE_VENV DEMO_UNSET=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
+check "workspace step on a machine with task_vars and task_unset: neither applies, its own vars ({data} expanded), no env: nothing activated" \
+  "(( rc == 0 )) && [[ \$(cat $T/abs/nowhere/wsy/seen.txt) == 'none/job/none/x y/$T/w' ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

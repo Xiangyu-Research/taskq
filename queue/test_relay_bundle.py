@@ -144,7 +144,7 @@ def test_rules_from_commit(T):
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     pf = os.path.join(d, B.PROJECT_FILE)
     with open(pf, "w") as f:
-        f.write('bundle = ["a"]\nbundle_skip = ["a/s.py"]\n')
+        f.write('bundle = ["a"]\nbundle_skip = ["a/s.py"]\n\n[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
     for a in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "c")):
         subprocess.run(["git", *a], cwd=d, env=env, check=True, capture_output=True)
     with open(pf, "w") as f:
@@ -153,11 +153,15 @@ def test_rules_from_commit(T):
     B.REPO, os.environ["TASKQ_PROJECT"] = d, d
     try:
         own, at_commit, wd = B.own_project(), B.rules("HEAD"), B.rules(None)
+        text = B.project_file("HEAD")
     finally:
         B.REPO, os.environ["TASKQ_PROJECT"] = saved, proj
     assert own and at_commit == (("a",), ("a/s.py",)) and wd == (B.TOPS, B.SKIP), (own, at_commit, wd)
+    pj = cfg._project()
+    assert pj.loads(text) == pj.parse(text) and pj.loads(text)["task_vars"] == {"m1": {"X": "1"}} \
+        and pj.loads(text)["task_unset"] == {"m2": ["Y"]}, text
     ok("bundle dirs and bundle_skip are read from the repo's own .taskq.toml at the bundled commit; commit None or a project file "
-       "elsewhere uses the loaded settings")
+       "elsewhere uses the loaded settings; the bundle takes that file as committed, task_vars and task_unset included")
 
 
 def test_secrets():
@@ -249,9 +253,12 @@ def test_bundle(T):
     conf = cfg._project().loads(toml)
     assert conf["config"] == B.conf_rel() and conf["plugins"] == [plug] and conf["name"] == "Demo" \
         and conf["experiments"] == cfg.setting("experiments") and "state" not in conf, toml
+    assert conf["task_vars"] == cfg.setting("task_vars") == {"site-res": {"DEMO_FAST": "1", "DEMO_FAST_LOADER": "1"}} \
+        and conf["task_unset"] == cfg.setting("task_unset") and conf == cfg._project().parse(toml), toml
     ok("bundle contents: worktree code and the config dir (machines.py) as is, nothing else generated or rewritten, "
        "no symlinks or old entry points; all of RUNTIME is there (including site_ops.py); VERSION is the core commit; .taskq.toml records "
-       "the config dir, plugin locations and the settings that are not their default (paths relative to the bundle root)")
+       "the config dir, plugin locations and the settings that are not their default (paths relative to the bundle root; task_vars and "
+       "task_unset as [table.sub] tables)")
     return bid, path
 
 
@@ -270,6 +277,15 @@ def test_in_bundle(T, bid, path):
     got = run(["python3", mp, "get", ".", "no_such_field"], env)
     assert got.returncode == 1 and "Traceback" not in got.stderr and "no_such_field" in got.stderr, got
     ok("mtab.py in the bundle: reads the machine table as packaged, recognizes this machine by TASKQ_MACHINE; a missing field is explained with exit 1")
+
+    sp = json.dumps(S.sendable(S.resolve("toy", dict(ds="D999_abcdef", frag="0"))))
+    own = {k: v for k, v in bare_env(TASKQ_ROOT=R).items() if k not in ("TASKQ_PROJECT", "TASKQ_REPO")}
+    sh = {m: subprocess.run(["python3", os.path.join(cur, BQ, "spec.py"), "shell", "--stdin"], input=sp, capture_output=True, text=True,
+                            env=dict(own, TASKQ_MACHINE=m)) for m in ("site-res", NAME)}
+    assert all(r.returncode == 0 for r in sh.values()), sh
+    assert "unset DEMO_UNSET" in sh["site-res"].stdout.splitlines() and "|| export DEMO_FAST=1" in sh["site-res"].stdout \
+        and not re.search("DEMO_FAST|DEMO_UNSET", sh[NAME].stdout), sh
+    ok("spec.py shell in the bundle, with only the bundle's .taskq.toml: task_vars and task_unset reach the machine they name, no other")
 
     tq = ["python3", os.path.join(cur, BQ, "taskq.py")]
 

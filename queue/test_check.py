@@ -64,6 +64,7 @@ def edit(name, old, new, d=cfgdir):
 pdir = fixture.project_reading("exps/*/experiments.py")
 edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
+edit(".taskq.toml", 'site-res = ["DEMO_UNSET"]\n', 'site-res = ["DEMO_UNSET", "1X"]\nnosuch = ["X"]\n\n[task_vars.nosuch2]\nY = "1"\n', d=pdir)
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
 edit("machines.py", 'dict(gpu="0"),', 'dict(gpu="0", window=("9:00", "17:00")),')
 edit("machines.py", 'dict(cpus=8)', 'dict(cpus=8, window=("23:00", "09:00"))')
@@ -115,6 +116,11 @@ ok("Slurm jobs: the wrong qos shape; a kind other than gpu (Slurm runs only GPU 
 ok(".taskq.toml: a field not in the schema (origin comes from git now), [auto] parts that do not exist or are not true / false",
    ".taskq.toml: unknown field origin (taskq machines fields shows what may be written)" in err
    and ".taskq.toml [auto] ledger is not an automatic part" in err and ".taskq.toml [auto] advance must be true or false, got 'yes'" in err)
+ok(".taskq.toml task_vars / task_unset: a machine not in the machine table, a name that is not a shell variable name",
+   ".taskq.toml task_unset names 'nosuch', not a machine in the machine table" in err
+   and ".taskq.toml task_vars names 'nosuch2', not a machine in the machine table" in err
+   and ".taskq.toml task_unset site-res: not shell variable names (letters, digits and _, not starting with a digit): '1X'" in err
+   and "site-res, not a machine" not in err and "DEMO_UNSET'" not in err)
 ok("problems on stderr, each group's result on stdout", "problems" in out and "ERROR [" not in out)
 
 # only one error: with no store the rest is still checked and the check itself does not fail
@@ -185,7 +191,7 @@ rc, err = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres
 rc2, err2 = machines_err(('gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)}', 'gres="gpu:a:1", slots=2, qos={"long": ("3-00:00:00", 4)}'))
 ok("a Slurm jobs entry's slots must be a positive int (0 reported, 2 fine)", rc == 1 and "slots=trainings at once" in err
    and rc2 == 0 and "slots" not in err2)
-rc, err = machines_err(("task_vars=WS_TASK_VARS, ready=2", "task_vars=WS_TASK_VARS, ready=0"))
+rc, err = machines_err(("budget=(100, 50), ready=2", "budget=(100, 50), ready=0"))
 ok(f"ready 0: fine ({err[-300:]})", rc == 0 and "ERROR [" not in err)
 
 # the store's data dir and an executor's data dir (<root>/data) on the same machine must not overlap either way: a worker's done

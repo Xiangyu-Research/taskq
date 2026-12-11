@@ -78,11 +78,16 @@ side to expand. An executor's `ready` (default 1) is how many unclaimed tasks wi
 `.taskq.toml` at the project root (TOML; fields in PROJECT_FIELDS, dirs relative to the project root): where the config dir, plugins
 and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`), the main loop `entry` and the `cron`
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
-pushed, and the `[auto]` table. Every command reads it again, so a pushed change applies from the next pass.
+pushed, the `[auto]` table, and env vars for the project's tasks per machine (`task_vars`, `task_unset`). Every command reads it
+again, so a pushed change applies from the next pass.
 
 - `[auto]`: `advance` (queue the next step after training), `revive` (start a machine's agent again when it stops calling the hub). Each is on unless set to `false`;
   a part that is off only records "what it would do" and changes nothing.
 - `cron`: `taskq site setup` clones the hub repo's git origin into the repo of each machine an entry names, when it is missing.
+- `[task_vars.<machine>]` (`NAME = "value"` lines) and `[task_unset]` (`<machine> = ["NAME", ...]`), keyed by machine table names:
+  on that machine `run_task.sh` first drops the `task_unset` names from the task's env (set for the whole job, the task computes its
+  own), then exports each `task_vars` entry not set (non-empty) already. They reach executors in the bundle's `.taskq.toml`; workspace
+  steps get neither. `taskq check` reports a machine name not in the machine table.
 
 Push settings belong to the hub's deployment, not the project: the channel name is in `~/.config/taskq/ntfy_topic` and an access token
 in `~/.config/taskq/ntfy_token` (files on the hub, not in the repo); `TASKQ_PUSH_URL` is the ntfy server (default https://ntfy.sh;
@@ -385,7 +390,7 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
 | `TASKQ_PROGRESS` | `run_task.sh` | where the task's command may write its progress: `<out>/PROGRESS.json` |
 | `TASKQ_TASK` | `run_task.sh` | the task's key; with `TASKQ_ROOT` set, hub queue and database edits from the command are refused (see "Task queues") |
-| the spec's `vars`, the machine table's `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value; no `task_vars` for a workspace step) |
+| the spec's `vars`, `.taskq.toml`'s `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value; neither for a workspace step) |
 
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
@@ -602,7 +607,7 @@ it to an executor already holding the task). A nice set by hand differs from the
 A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
 step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), and
 optionally `env` (none: the commands run in the worker's own shell), `vars`, `device`, `res`, `place`, `out_gb`, `name`, `quiet_min`, `hours` and `resumable` (WS_FIELDS and WS_STEP_FIELDS; `vars` and the last three as
-in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). A step never gets the machine table's `task_vars` (they are for the project's own tasks; `task_unset` still applies). `taskq submit <dir> [--nice N] [-n]` reads it on
+in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). A step gets neither `task_vars` nor `task_unset` (they are a project's settings). `taskq submit <dir> [--nice N] [-n]` reads it on
 the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
 leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
 workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets

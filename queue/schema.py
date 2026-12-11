@@ -42,8 +42,6 @@ MACHINE_FIELDS = {
     "envs": ("envs", {}, "{env name: 'spec' | ('spec', variant) | ('venv', dir)}: 'spec' envs are built from <config dir>/specs/<name>.yml; ('venv', dir) is a venv made by hand, activated by <dir>/bin/activate"),
     "worker_env": ("str?", None, "executor: env in envs the worker and its GPU pad run in (the pad needs torch); None = python3 from PATH, no GPU pad"),
     "budget": ("pair", (100, 50), "(start cleaning when the disk has less than this many GB free, keep at least this many GB free after a transfer)"),
-    "task_vars": ("strmap", {}, "extra env vars for the project's own tasks run on this machine (never for workspace steps)"),
-    "task_unset": ("strs", (), "env vars to drop from tasks run on this machine"),
 }
 
 # ---------------- one worker of a resident executor ----------------
@@ -70,6 +68,8 @@ PROJECT_FIELDS = {
     "glibc_floor": ("str?", None, "cap for env locks (micromamba solves and pip platforms); None = sites/envlock.py's GLIBC_FLOOR"),
     "auto": ("auto", {k: True for k in AUTO_SWITCHES}, "[auto] table: which automatic parts are on (each true unless set false): " + ", ".join(AUTO_SWITCHES)),
     "quiet_hours": ("hours?", (22, 8), "[start hour, end hour], hub time: in between only urgent problems are pushed, the rest when they end; [] = push at any hour"),
+    "task_vars": ("strmaps", {}, "[task_vars.<machine>] tables of NAME = \"value\": env vars set for this project's tasks run on that machine (a value already set is kept); never for workspace steps"),
+    "task_unset": ("strsmap", {}, "[task_unset] table of <machine> = [NAME, ...]: env vars dropped from this project's tasks run on that machine (set for the whole job, the task computes its own); never for workspace steps"),
 }
 PROJECT_PATHS = ("config", "plugins", "experiments", "bundle")  # relative to the dir holding .taskq.toml
 

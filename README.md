@@ -50,6 +50,12 @@ bundle = ["exps", "plugins"]              # project dirs carried in executor bun
 
 [auto]                                    # automatic parts, each on unless set false
 advance = false
+
+[task_vars.gpu-box]                       # env vars for this project's tasks on machine gpu-box
+FAST_LOADER = "1"
+
+[task_unset]                              # env vars dropped from this project's tasks, per machine
+cluster = ["OMP_NUM_THREADS"]
 ```
 
 Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for

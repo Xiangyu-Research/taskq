@@ -14,7 +14,6 @@ import re
 import socket
 
 FAKE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) if "__file__" in globals() else "/nonexistent"
-WS_TASK_VARS = {"DEMO_FAST": "1", "DEMO_FAST_LOADER": "1"}
 LOCAL = re.escape(socket.gethostname().split(".")[0])
 WS1_ROOT = "/mnt/disk1/datasets/ee09fdd2"
 
@@ -37,8 +36,7 @@ MACHINES = {
                        workers=[dict(gpu="1"),
                                 dict(gpu="0"),
                                 dict(cpus=8)],
-                       disk=("/mnt/disk1", 40, 15), gpu_log=True, budget=(100, 50),
-                       task_vars=WS_TASK_VARS, ready=2),
+                       disk=("/mnt/disk1", 40, 15), gpu_log=True, budget=(100, 50), ready=2),
     "site-slurm": dict(label="Slurm", hostname=r"(login|gpu|cpu)\d+", ssh="fake-slurm-login", scheduler="slurm", root="~/q",
                        budget=(15, 30), worker_env="base", envs=SLURM_ENVS,
                        roles=("backup",), backup="~/st/DEMO_DATA",
