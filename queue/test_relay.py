@@ -1108,6 +1108,9 @@ def test_stranded():
         back, stuck = run([cpu])
         assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and "has no cpu worker" in back[NAME][1][2], back
         assert run([dict(cpu, since=now - H)]) == ({}, {})
+        _, stuck = run([cpu], RS(rtask(K, "free"), tasks={K: dict(resumable=True)}))
+        assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "has no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
+            and "drain" not in stuck[sid]["msg"], stuck
         R2 = "site-res"
         res = mtask(K, worker=R2, since=now - W - 2 * H)
         drain(f"{R2}/gpu1", W + H)

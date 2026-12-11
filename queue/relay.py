@@ -640,8 +640,8 @@ def stranded(s, ctxs, now=None):
             except Exception:  # noqa: BLE001
                 to = []
             stuck[alert_id("site", n, "stranded", key)] = alert(
-                f"{key} is half-done on {L} and cannot go on there: {why}. Clear that (taskq drain {rows[0]['target'] if rows else n} --clear)"
-                f" or start it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
+                f"{key} is half-done on {L} and cannot go on there: {why}. " + (f"Clear the drain (taskq drain {rows[0]['target']} --clear) or start" if rows else "Start")
+                + f" it over elsewhere (taskq move {key} --to {to[0] if to else '<executor>'} --restart"
                 + (f"; it can also go to {', '.join(to[1:])})" if to[1:] else ")"), machine=n, key=key, kind=k,
                 hours=round(h, 1), drained=[r["target"] for r in rows], to=to)
     return back, stuck
