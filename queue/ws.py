@@ -70,7 +70,7 @@ def params_for(path, step, steps, data, label=None):
     s = steps[step - 1]
     p = dict(key=key_of(path, step), ws=path, step=step, n=len(steps), cmd=step_cmd(as_list(s["cmd"]), step),
              env=as_list(s["env"]), out=exec_rel(path, data), done=[done_rel(step)], device=s.get("device") or "gpu")
-    for k in ("res", "place", "out_gb"):
+    for k in ("res", "place", "out_gb", "vars"):
         if s.get(k):
             p[k] = s[k]
     p.update({k: s[k] for k in ("quiet_min", "hours", "resumable") if s.get(k) is not None and s.get(k) is not False})
@@ -129,10 +129,10 @@ def scan(path, links=None):
     return total
 
 
-def load(path, data=None):
+def load(path, data=None, doc=None):
     """Workspace dir (real absolute path) -> dict(label, steps, bytes): the pipeline file's fields with the defaults of schema.WS_FIELDS
     and WS_STEP_FIELDS filled (cmd, env and place as lists), bytes the size of its files. data: the store's data dir (None: read it
-    from the machine table). Anything that keeps it from being queued -> WsError."""
+    from the machine table); doc: the pipeline file's contents (None: read it). Anything that keeps it from being queued -> WsError."""
     import tomllib
     import check
     import schema
@@ -149,11 +149,12 @@ def load(path, data=None):
     if rel == "." or len(rel.split("/")) < 2:
         raise WsError(f"{path} is the store's data dir or directly in it: put the workspace at least one dir further down")
     f = os.path.join(path, P.WS_FILE)
-    if not os.path.isfile(f):
-        raise WsError(f"no {P.WS_FILE} in {path}")
+    if doc is None and not os.path.isfile(f):
+        raise WsError(f"no {P.WS_FILE} in {path} (taskq submit {path} --cmd <command> writes one)")
     try:
-        with open(f, "rb") as fh:
-            doc = tomllib.load(fh)
+        if doc is None:
+            with open(f, "rb") as fh:
+                doc = tomllib.load(fh)
     except OSError as e:
         raise WsError(f"cannot read {f}: {e.strerror}") from None
     except tomllib.TOMLDecodeError as e:
@@ -353,11 +354,13 @@ def title(t):
 
 def describe(nice, p):
     """What adding these params does, on one line."""
-    bits = [f"step {p['step']}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"], f"env {','.join(p['env'])}"]
+    bits = [f"step {p['step']}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
+            f"env {','.join(p['env'])}" if p["env"] else "no env"]
     if p.get("place"):
         bits.append(f"place {','.join(p['place'])}")
-    if p.get("res"):
-        bits.append("res " + ",".join(f"{k}={v}" for k, v in p["res"].items()))
+    for k in ("res", "vars"):
+        if p.get(k):
+            bits.append(f"{k} " + ",".join(f"{n}={v}" for n, v in p[k].items()))
     bits.append(f"out_gb {p['out_gb']}")
     bits += [f"{k} {p[k]}" for k in ("quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
@@ -385,16 +388,56 @@ def add(nice, p):
     return rc, (out + err).strip()
 
 
+def one_step(a):
+    """taskq submit's --cmd and the step flags (a) -> (pipeline file contents, its text): one step; a bad --var -> WsError."""
+    import tomllib
+    import spec as S
+    st = dict(cmd=a.cmd[0] if len(a.cmd) == 1 else a.cmd, device="gpu" if a.gpu else "cpu")
+    if a.env:
+        st["env"] = a.env[0] if len(a.env) == 1 else a.env
+    if a.hours is not None:
+        st["hours"] = int(a.hours) if a.hours.is_integer() else a.hours
+    if a.place:
+        st["place"] = a.place
+    for v in a.var or ():
+        if not S.VAR_NAME.fullmatch(v.partition("=")[0]) or "=" not in v:
+            raise WsError(f"--var {v}: write NAME=value (NAME: letters, digits and _, not starting with a digit)")
+        st.setdefault("vars", {})[v.partition("=")[0]] = v.partition("=")[2]
+
+    def val(v):
+        if isinstance(v, dict):
+            return "{" + ", ".join(f"{k} = {val(x)}" for k, x in v.items()) + "}"
+        return "[" + ", ".join(map(val, v)) + "]" if isinstance(v, list) else json.dumps(v, ensure_ascii=False)
+    doc, text = dict(step=[st]), "[[step]]\n" + "".join(f"{k} = {val(v)}\n" for k, v in st.items())
+    try:
+        same = tomllib.loads(text) == doc
+    except tomllib.TOMLDecodeError:
+        same = False
+    if not same:
+        raise WsError(f"the flags do not make a {P.WS_FILE} that reads back the same (a control character or a number that is not finite?)")
+    return doc, text
+
+
 def submit(argv):
-    """taskq submit <dir> [--nice N] [-n]: queue the first step of a workspace whose done marker is missing."""
+    """taskq submit <dir> [--nice N] [-n] [--cmd C [--gpu] [--env E] [--hours H] [--place P] [--var N=V]]: queue the first step of a
+    workspace whose done marker is missing; with --cmd, in a dir without a pipeline file, write a one-step one (one_step) first."""
     import argparse
     import sys
+    import schema
     import taskq
     ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
                                  f"({P.WS_DONE}/<step>); each later step is queued once the one before is back")
     ap.add_argument("dir", help=f"the workspace dir ({P.WS_FILE} at its top)")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
+    ap.add_argument("--cmd", action="append", help=f"the dir has no {P.WS_FILE}: write one with one step running this command with "
+                    "bash (again for more, run one after another) and the flags below, then queue it")
+    ap.add_argument("--gpu", action="store_true", help="with --cmd: the step needs a GPU (default: CPU only)")
+    ap.add_argument("--env", action="append", help="with --cmd: " + schema.WS_STEP_FIELDS["env"][2])
+    ap.add_argument("--hours", type=float, help="with --cmd: " + schema.WS_STEP_FIELDS["hours"][2])
+    ap.add_argument("--place", action="append", help="with --cmd: an executor it may run on (again for more, in preference order); "
+                    "none = any with a worker of its device")
+    ap.add_argument("--var", action="append", metavar="NAME=VALUE", help="with --cmd: an env var for its commands (again for more)")
     a = ap.parse_args(argv)
     if taskq.off_hub("submit"):
         return P.EXIT["no_queue"]
@@ -403,9 +446,19 @@ def submit(argv):
     def refuse(msg, rc):
         print(f"taskq submit: {msg}", file=sys.stderr)
         return rc
+    flags = [f"--{k}" for k in ("gpu", "env", "hours", "place", "var") if getattr(a, k) not in (None, False)]
+    if flags and not a.cmd:
+        return refuse(f"{', '.join(flags)} go with --cmd (the step it writes); without it {P.WS_FILE} says how the steps run",
+                      P.EXIT["spec_refused"])
+    new = None
     try:
         data = store_data()
-        w = load(path, data)
+        if a.cmd and os.path.lexists(os.path.join(path, P.WS_FILE)):
+            raise WsError(f"{path} has a {P.WS_FILE} already, which --cmd does not overwrite: run taskq submit {path} without --cmd "
+                          "to queue it as written, or change or delete that file")
+        if a.cmd:
+            new = one_step(a)
+        w = load(path, data, new and new[0])
         n = len(w["steps"])
         for i in range(1, n + 1):
             step_params(path, i, w, data)
@@ -426,9 +479,19 @@ def submit(argv):
         return refuse(f"{p['key']} is in the hub queue as done though {done_rel(i)} is missing: taskq rm {p['key']} first", P.EXIT["refused"])
     for ln in too_long(path, w, data):
         print(f"taskq submit: warning: {ln}", file=sys.stderr)
+    f = os.path.join(path, P.WS_FILE)
     if a.dry_run:
+        if new:
+            print(f"would write {f}:\n" + "".join(f"  {ln}\n" for ln in new[1].splitlines()), end="")
         print(f"would add {describe(a.nice, p)}")
         return 0
+    if new:
+        try:
+            with open(f, "x") as fh:
+                fh.write(new[1])
+        except OSError as e:
+            return refuse(f"cannot write {f}: {e.strerror}", P.EXIT["spec_refused"])
+        print(f"wrote {f}")
     put_linked(path, w["linked"])
     rc, out = add(a.nice, p)
     print(out, file=sys.stdout if rc == 0 else sys.stderr)

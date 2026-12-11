@@ -55,7 +55,7 @@ done_() { spec_py done; }
 done_; rc=$?
 (( rc == TQ_EXIT_DONE_YES )) && { echo "$(ts) already done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"; }
 (( rc == TQ_EXIT_DONE_UNREADABLE )) && { early "disk unreadable, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
-ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
+ACT=; [[ -z $TASK_ENV ]] || ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
 mkdir -p "$DATA/$TQ_TASK_LOGS" "$TASK_OUT"
 RUN_DIR=$REPO
 [[ ${TASK_WS:-0} == 1 ]] && RUN_DIR=$TASK_OUT

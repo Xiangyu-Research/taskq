@@ -42,7 +42,7 @@ MACHINE_FIELDS = {
     "envs": ("envs", {}, "{env name: 'spec' | ('spec', variant) | ('venv', dir)}: 'spec' envs are built from <config dir>/specs/<name>.yml; ('venv', dir) is a venv made by hand, activated by <dir>/bin/activate"),
     "worker_env": ("str?", None, "executor: env in envs the worker and its GPU pad run in (the pad needs torch); None = python3 from PATH, no GPU pad"),
     "budget": ("pair", (100, 50), "(start cleaning when the disk has less than this many GB free, keep at least this many GB free after a transfer)"),
-    "task_vars": ("strmap", {}, "extra env vars for tasks run on this machine"),
+    "task_vars": ("strmap", {}, "extra env vars for the project's own tasks run on this machine (never for workspace steps)"),
     "task_unset": ("strs", (), "env vars to drop from tasks run on this machine"),
 }
 
@@ -162,8 +162,9 @@ WS_FIELDS = {
 }
 WS_STEP_FIELDS = {
     "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),
-    "env": ("strs", REQUIRED, "env name (one or several: the worker must have all, the first is activated)"),
+    "env": ("strs", [], "env name (one or several: the worker must have all, the first is activated); none = the worker's own shell"),
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
+    "vars": ("strmap", {}, "env vars for its commands; values may use {data} (the executor's data dir), as a recipe's vars"),
     "res": ("dict", {}, "resources, as a recipe's res"),
     "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device"),
     "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),

@@ -156,8 +156,8 @@ class Site:
         if k in self.drained:
             return Why("drained", f"{k} workers drained ({self.drained[k]})")
         envs = S.envs_of(sp)
-        if not envs or not set(envs) <= self.envs:
-            return Why("env", f"env {', '.join(sorted(set(envs) - self.envs)) or '(not set)'} not ready")
+        if not set(envs) <= self.envs:
+            return Why("env", f"env {', '.join(sorted(set(envs) - self.envs))} not ready")
         swap = None
         if t["nice"] >= 0 and self.room[k] <= 0:
             swap = next((x for x in self.idle.get(k, []) if x["nice"] > t["nice"]), None)

@@ -15,7 +15,10 @@ queue is a temp state dir and taskq.py add really runs.
   6. links and after: links to a file or dir outside are fine (not counted in the size), dangling ones, ones into the workspace, to
      a dir holding it or to the data dir's top refused; after must name other workspaces; submit records the workspaces the links
      point into and refuses a cycle; the wait reasons (k/n steps done, none queued, a failed step, the last copy not removed, a
-     pipeline file that does not read) and taskq show's line and suggestion.
+     pipeline file that does not read) and taskq show's line and suggestion;
+  7. submit --cmd: -n shows the pipeline file it would write; it writes one step from the flags and queues it, the step's vars reach
+     the spec; refused in a dir with a pipeline file, for step flags without --cmd, and for a bad --var or hours; no --gpu and no
+     --env: a CPU step with no env; bin/taskq leaves the value of --env as typed.
     python3 queue/test_ws.py
 """
 import contextlib
@@ -349,5 +352,49 @@ HS.put_placement(dict(t=time.time(), keys={KL: why}, by_site={}, sites={}, waits
 r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "show", KL], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the wait as the reason of the last assignment, and nothing to do ({(r.stdout + r.stderr).strip()[-400:]})",
    r.returncode == 0 and f"): {why}" in r.stdout and "sent by itself once the workspaces it waits for have finished" in r.stdout)
+
+# ---- 7. the one-command form, vars, no env ----
+import spec as S  # noqa: E402
+import tomllib  # noqa: E402
+WC = os.path.join(DATA, "proj/wc")
+write(os.path.join(WC, "run.py"), "print(1)\n")
+FC, KC = os.path.join(WC, P.WS_FILE), ws.key_of(WC, 1)
+FLAGS = ("--cmd", "python run.py > out.txt", "--gpu", "--env", "e1", "--hours", 2, "--place", "site-res", "--var", "A=1 2", "--var", "B={data}/x")
+rc, out = submit(WC, *FLAGS, "-n")
+ok(f"submit --cmd -n: shows the pipeline file it would write and the step, writes nothing ({rc} {out.strip()})",
+   rc == 0 and f'would write {FC}:\n  [[step]]\n  cmd = "python run.py > out.txt"\n  device = "gpu"\n' in out
+   and f"would add {KC} (nice 0): step 1/1, gpu, env e1, place site-res, vars A=1 2,B={{data}}/x, out_gb 1, hours 2;" in out
+   and not os.path.exists(FC) and KC not in queue())
+rc, out = submit(WC, *FLAGS)
+t = queue().get(KC) or {}
+ok(f"submit --cmd: writes a one-step pipeline file from the flags, then queues it ({rc} {out.strip()})",
+   rc == 0 and f"wrote {FC}" in out and tomllib.load(open(FC, "rb")) == {"step": [dict(
+       cmd="python run.py > out.txt", device="gpu", env="e1", hours=2, place=["site-res"], vars={"A": "1 2", "B": "{data}/x"})]}
+   and t["params"].get("vars") == {"A": "1 2", "B": "{data}/x"} and t["params"].get("device") == "gpu")
+ok("the step's vars reach the spec, {data} left for the executor", S.resolve(P.WS_RECIPE, t["params"])["vars"] == {"A": "1 2", "B": "{data}/x"})
+ok("the dir now carries its run description: a plain load reads the step", ws.load(WC, DATA)["steps"][0]["cmd"] == ["python run.py > out.txt"])
+text = open(FC).read()
+rc, out = submit(WC, "--cmd", "true")
+ok(f"submit --cmd refuses a dir with a pipeline file, leaves it as it is ({rc} {out.strip()})",
+   rc == P.EXIT["spec_refused"] and "already" in out and "does not overwrite" in out and open(FC).read() == text)
+WN = os.path.join(DATA, "proj/wn")
+os.makedirs(WN)
+rc, out = submit(WN, "--gpu", "--env", "e1")
+ok(f"submit refuses step flags without --cmd ({out.strip()})", rc == P.EXIT["spec_refused"] and "--gpu, --env go with --cmd" in out)
+rc, out = submit(WN, "--cmd", "true", "-n")
+ok(f"submit --cmd without --gpu and --env: a CPU step with no env ({out.strip()})", rc == 0 and "step 1/1, cpu, no env, out_gb 1; true" in out)
+for bad, word in ((("--var", "1A=x"), "--var 1A=x"), (("--var", "A"), "--var A"), (("--var", "A={nope}"), "unknown {nope}"),
+                  (("--hours", "inf"), "reads back")):
+    rc, out = submit(WN, "--cmd", "true", *bad)
+    ok(f"submit --cmd refuses {' '.join(bad)}, writes nothing ({out.strip()})",
+       rc == P.EXIT["spec_refused"] and word in out and not os.path.exists(os.path.join(WN, P.WS_FILE)))
+why = refused(workspace("proj/wv", '[[step]]\ncmd = "a"\nvars = {A = 1}\n'))
+ok(f"load refuses a vars value that is not a string ({why})", why is not None and "vars" in why)
+W2L = os.path.join(DATA, "proj", "w2l")
+os.makedirs(W2L)
+r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "submit", "w2l", "--cmd", "true", "--env", "w2", "-n"],
+                   cwd=os.path.join(DATA, "proj"), capture_output=True, text=True, env=CLI)
+ok(f"bin/taskq submit: the value of --env stays as typed though a dir has that name ({r.returncode} {(r.stdout + r.stderr).strip()[-200:]})",
+   r.returncode == 0 and "cpu, env w2," in r.stdout)
 
 fixture.finish()
