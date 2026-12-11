@@ -161,7 +161,8 @@ own when fixed: once `PROBLEM_GONE_PASSES` passes in a row did not find it. A pr
 `SITE_STATUS_TIMEOUT`, an agent that has not called), and one that comes back within `PROBLEM_KEEP` of going is listed again but not
 pushed again unless its level rose. Pushes go by cause (`proto.ALERT_RULES`: a cause template per kind, and kinds never pushed): problems with the same
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
-rises, and `taskq status` lists them as one item. `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
+rises, and `taskq status` lists them as one item. Each push is one event (`taskq events --source notify`, kind `proto.EV_PUSH`:
+the problem names and the first line of the text). `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
 job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming
 `taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. A problem
 can also be posted by hand (`taskq problems post <name> [--push] [--at T] [text...]`, `monitor/problems.py`): `posted:<name>`, kept

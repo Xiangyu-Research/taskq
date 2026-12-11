@@ -768,6 +768,7 @@ EV_FAILED = "failed"  # event kind: a task failed on an executor (the relay copi
 EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<id> for a restarted resident worker; site: the executor)
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
+EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows

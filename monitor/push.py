@@ -72,6 +72,15 @@ def push(msg, title=None, priority="default", tags=""):
     urllib.request.urlopen(req, timeout=30).read()
 
 
+def logged(names, msg, title=None, priority="default", db=None):
+    """Log one push by the hub as one event (source notify, kind proto.EV_PUSH): the problem names and the text's first line."""
+    import events
+    first = next((x.strip() for x in str(msg).splitlines() if x.strip()), "")
+    shown = ", ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3 else "")
+    events.add("notify", f"pushed {shown}: {first[:200]}" if shown else f"pushed: {first[:200]}", db=db, kind=proto.EV_PUSH,
+               data=dict(problems=list(names), title=title, priority=priority))
+
+
 def once(key, msg, now=None):
     """Push msg as a warning unless now is within the quiet hours or msg is what was last pushed under key (common.changed; when
     that cannot be kept, as with a broken config, every time) -> why the push failed (not kept: tried again next time), or None."""
@@ -89,6 +98,7 @@ def once(key, msg, now=None):
         if key:
             C.changed(key, None)
         return f"push failed: {e}"
+    logged([key] if key else [], msg, priority="high")
     return None
 
 

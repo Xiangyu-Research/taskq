@@ -23,7 +23,7 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
-from push import once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
+from push import logged, once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 PR = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
@@ -391,9 +391,10 @@ def update(P, now, db, dry=False, unseen=()):
             if msgs:
                 urgent = any(lvl == RANK["urgent"] for _, _, lvl in msgs)
                 texts = [cause_line(ids, cur) for _, ids, _ in msgs]
-                push(texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts),
-                     title=(f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else ""),
-                     priority="high" if urgent else "default", tags="rotating_light" if urgent else "warning")
+                text = texts[0] if len(texts) == 1 else "\n".join("- " + t for t in texts)
+                title = (f"{NAME}: urgent" if urgent else f"{NAME}: needs attention") + (f" ({len(texts)} items)" if len(texts) > 1 else "")
+                push(text, title=title, priority="high" if urgent else "default", tags="rotating_light" if urgent else "warning")
+                logged([k for _, ids, _ in msgs for k in ids], text, title, "high" if urgent else "default", db=db)
                 for c, ids, lvl in msgs:
                     for k in ids:
                         cur[k]["notified"] = True

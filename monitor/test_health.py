@@ -351,9 +351,16 @@ def run(P, now):
 A = {f"disk:{PH}": dict(msg="res disk", level="normal", kind="state", after=0, data=dict(path="/data", free_gb=12.0))}
 U = {"db:hub": dict(msg="cannot write the hub database", level="urgent", kind="state", after=0)}
 day1 = datetime(2026, 10, 16, 12, 0)
+import events as _EVP  # noqa: E402
+_pev = lambda: _EVP.query(_wdb, source="notify", kind=H.proto.EV_PUSH)  # noqa: E731
+_before = len(_pev())
 out = run(A, day1)
 ok("a new daytime problem: one push in plain words", len(out) == 1 and out[0][0] == f"{H.NAME}: needs attention" and "disk fills" in out[0][1])
-ok("the same problem is not pushed twice", run(A, day1 + timedelta(minutes=30)) == [])
+_pe = _pev()[_before:]
+ok("each push is one event (source notify, kind push): the problem names and the text's first line",
+   len(_pe) == 1 and json.loads(_pe[0]["data"])["problems"] == [f"disk:{PH}"] and _pe[0]["msg"].startswith(f"pushed disk:{PH}: ")
+   and out[0][1].splitlines()[0] in _pe[0]["msg"] and json.loads(_pe[0]["data"])["title"] == out[0][0], _pe)
+ok("the same problem is not pushed twice", run(A, day1 + timedelta(minutes=30)) == [] and len(_pev()) == _before + 1)
 ok("no push after recovery", run({}, day1 + timedelta(hours=1)) == [])
 N = {"disk:hub": dict(A[f"disk:{PH}"])}
 ok("a normal problem at night is not pushed", run(N, datetime(2026, 10, 16, 23, 0)) == [])
@@ -489,6 +496,12 @@ H.gather = lambda observe=False: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
 import push as _PU  # noqa: E402
 _real_pu_push, _PU.push = _PU.push, lambda msg, **kw: pushed.append(msg)
+_before = len(_pev())
+_PU.once("pass_killed", "A scheduling pass ran too long\nmore", datetime(2026, 11, 3, 12, 0))
+_pe = _pev()
+ok("push.once (the hub loop's own pushes) is logged as one push event too", len(_pe) == _before + 1 and pushed[-1].startswith("A scheduling")
+   and _pe[-1]["msg"] == "pushed pass_killed: A scheduling pass ran too long" and json.loads(_pe[-1]["data"])["problems"] == ["pass_killed"], _pe[-1:])
+pushed.clear()
 _real_dt = H.datetime
 
 
