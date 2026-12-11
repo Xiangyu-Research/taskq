@@ -442,6 +442,7 @@ OVERVIEW_PROBLEM = ("id", "msg", "level", "kind", "first", "active", "notified",
                     "cause", "push", "members")  # cause: alert_cause (pushed as one line); push: this problem is pushed at all; members: problems with the same cause
 SUMMARY_WINDOW = 24 * 3600  # taskq status (monitor/summary.py): "due in the next" / "last" window
 SUMMARY_OVERDUE = 3600  # a running task this far past its estimated finish is listed under "Needs you"
+SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (queue/taskstate.py dir_rows: the biggest is split first)
 # where a task is, in plain words (queue/taskstate.py, the one rule; taskq status, taskq status --all --json word, the progress
 # snapshot); in this order on the screen
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", waiting="waiting there",
@@ -818,12 +819,14 @@ API_ATTENTION = ("id", "text", "since", "more")
 # until it switches bundles; running: [API_TASK] running or overdue there
 API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running")
 API_HELD = ("key", "why", "since")
-API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first
+API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
+# workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null
+            "title", "group")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
+# its workspace (queue/taskstate.py dir_rows), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show

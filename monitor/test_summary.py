@@ -141,10 +141,44 @@ _st = status(d, words=("res",))
 ok("status <word> that is a machine label: matched against keys like any word, no machine form", "tasks matching res" in _st[0]
    and "tasks on" not in _st[0] and _st[2] == ["tasks"], _st[0])
 _st = status(d, words=(RUN.split("/")[-1], RUN.split("/")[0]))
-ok("status <words>: the tasks whose key holds every word", "tasks matching" in _st[0] and RUN in _st[0] and _st[2] == ["tasks"], _st[0])
+ok("status <words>: the tasks whose key or label holds every word", "tasks matching" in _st[0] and RUN in _st[0] and _st[2] == ["tasks"], _st[0])
 _st = status(d, every=True)
 ok("status --all: every task", _st[0] == lst and _st[2] == ["tasks"])
 ok("status of an unreadable hub queue: exit 1", status(dict(d, queue=None))[1] == 1 and status(dict(d, queue=None), every=True)[1] == 1)
+_lim = TS.P.SUMMARY_DIRS
+TS.P.SUMMARY_DIRS = 3
+_F = TS.dir_rows(["/r/b1/m1/f0", "/r/b1/m1/f1", "/r/b1/m1/f2", "/r/b1/m2/f0", "/r/b2/x", "/t/demo"])
+ok("dir_rows: rows below the common parent, the biggest split while they fit; group: the parent, or the row when deeper",
+   [_F[x] for x in ("/r/b1/m1/f0", "/r/b1/m2/f0", "/r/b2/x", "/t/demo")]
+   == [("r/b1/", "r/b1/m1/"), ("r/b1/", "r/b1/m2/"), ("r/b2/", "r/b2/"), ("t/", "t/")] and TS.dir_rows([]) == {}, _F)
+ok("dir_rows: a single workspace is its own row; a workspace inside another one ends", TS.dir_rows(["/a/b"]) == {"/a/b": ("b/", "b/")}
+   and TS.dir_rows(["/r/a", "/r/a/b", "/r/c"])["/r/a/b"] == ("a/b/", "a/b/"))
+TS.P.SUMMARY_DIRS = 2
+
+
+def wsq(path, state, label):
+    k = path.lstrip("/") + TS.P.WS_SEP + "1"
+    return dict(q(k, state), spec=dict(key=k, recipe=TS.P.WS_RECIPE, params=dict(ws=path, step=1, n=1, label=label)))
+
+
+_W = [wsq("/ws/b1/m1/f0", "done", "L-alpha"), wsq("/ws/b1/m1/f1", "failed", "L-beta"), wsq("/ws/b1/m2/f0", "free", "L-gamma"),
+      wsq("/ws/b2/x", "done", "L-delta")]
+_dw = dict(d, queue=dict(queue, tasks=queue["tasks"] + _W))
+_sw = HA.summary(NOW, _dw)
+_rows = {s["step"]: s["total"] for s in _sw["steps"]}
+_tw = {t["key"]: t for t in HA.tasks(NOW, _dw)["tasks"]}
+ok("summary: workspace steps grouped into rows of dirs, not one row per label; other steps as before",
+   _rows.get("b1/") == 3 and _rows.get("b2/") == 1 and "toy" in _rows and not {"L-alpha", "L-beta"} & set(_rows), _rows)
+ok("API task: group of a workspace step, null for other tasks",
+   _tw[_W[0]["key"]]["group"] == "b1/m1/" and _tw[_W[3]["key"]]["group"] == "b2/" and _tw[RUN]["group"] is None)
+_st = status(_dw, words=("b1",))[0].splitlines()
+ok("status <words>: a total line, then a row per group, then the tasks by state",
+   _st[2] == "3 tasks: 1 done, 0 running, 1 waiting, 1 failed" and _st[3].startswith("  b1/m1/ ") and " 1 / 2 " in _st[3]
+   and "1 failed" in _st[3] and _st[4].startswith("  b1/m2/ ") and "1 waiting" in _st[4] and "failed (1)" in _st, _st)
+_st = status(_dw, words=("L-gamma",))[0]
+ok("status <words>: matched against the label too; one group: no group rows", "1 task: 0 done, 0 running, 1 waiting, 0 failed\n\n" in _st
+   and _W[2]["key"] in _st and _W[0]["key"] not in _st, _st)
+TS.P.SUMMARY_DIRS = _lim
 _pr = V.problems(S)
 ok("problems: as of the pass, what needs you with ids",
    _pr[0] == "as of the pass at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"] and "      posted:board (since " in "\n".join(_pr), _pr)

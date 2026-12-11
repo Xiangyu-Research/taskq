@@ -6,6 +6,7 @@ the words for where a task is come from the document.
 import os
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -104,21 +105,50 @@ def summary(doc):
         out += ["", f"Due in the next {hours} hours ({len(doc['soon'])})"]
         out += [f"  {when(t['eta'], now):<12} {label(doc, t['where']):<7} {t['key']}" for t in doc["soon"]]
     out += ["", "Progress (done / all)"]
-    for s in doc["steps"]:
-        c = s["count"].get
-        extra = [f"{c(w)} {word(doc, w)}" for w in (*ACTIVE, "failed", "missing") if c(w)]
-        left = sum(c(w, 0) for w in (*WAITS, "not_sent"))
-        extra += [f"{left} waiting"] if left else []
-        extra += [f"{c('not_queued')} not queued yet"] if c("not_queued") else []
-        out.append(f"  {s['step']:<10} {c('done', 0):>4} / {s['total']:<5}" + ("  " + ", ".join(extra) if extra else ""))
+    out += progress(doc, [(s["step"], s["count"], s["total"]) for s in doc["steps"]])
     out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed"]
-    out.append("More: taskq status --all | taskq status <part of a key> | taskq site status <machine>")
+    out.append("More: taskq status --all | taskq status <parts of a key or label> | taskq site status <machine>")
     return "\n".join(out)
 
 
-def listing(doc, tasks, title):
-    """API_TASKS and some of its tasks -> them grouped by where they are, each group by machine then key."""
+def progress(doc, rows):
+    """(name, {word: tasks}, all tasks) rows -> the lines of a Progress section: done / all, then what is not done."""
+    w = max([10] + [len(n) for n, _, _ in rows])
+    out = []
+    for name, count, total in rows:
+        c = count.get
+        extra = [f"{c(x)} {word(doc, x)}" for x in (*ACTIVE, "failed", "missing") if c(x)]
+        left = sum(c(x, 0) for x in (*WAITS, "not_sent"))
+        extra += [f"{left} waiting"] if left else []
+        extra += [f"{c('not_queued')} not queued yet"] if c("not_queued") else []
+        out.append((f"  {name:<{w}} {c('done', 0):>4} / {total:<5}" + ("  " + ", ".join(extra) if extra else "")).rstrip())
+    return out
+
+
+def totals(doc, tasks):
+    """API_TASKs -> one line: how many, done, running, waiting, failed, then any other word with tasks."""
+    c = Counter(t["word"] for t in tasks)
+    bits = [f"{c['done']} done", f"{sum(c[x] for x in ACTIVE)} running", f"{sum(c[x] for x in (*WAITS, 'not_sent'))} waiting",
+            f"{c['failed']} failed"]
+    bits += [f"{c[x]} {word(doc, x)}" for x in ("back", "missing", "stopped", "bad", "not_queued") if c[x]]
+    return f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}: " + ", ".join(bits)
+
+
+def groups(doc, tasks):
+    """API_TASKs -> the total line, then a Progress row per group when there are several (a workspace step's group: the dir
+    holding its workspace; other tasks: their step)."""
+    by = {}
+    for t in tasks:
+        by.setdefault(t.get("group") or t["step"], []).append(t)
+    rows = [(n, Counter(t["word"] for t in g), len(g)) for n, g in sorted(by.items())]
+    return ["", totals(doc, tasks)] + (progress(doc, rows) if len(rows) > 1 else [])
+
+
+def listing(doc, tasks, title, counted=False):
+    """API_TASKS and some of its tasks -> them grouped by where they are, each group by machine then key. counted=True: first
+    their counts (groups)."""
     out = [f"taskq  {stamp(doc['now'])}   {title}, as of the pass at {stamp(doc['checked'])}"]
+    out += groups(doc, tasks) if counted and tasks else []
     for w, text in doc["words"]:
         g = sorted((t for t in tasks if t["word"] == w), key=lambda t: (label(doc, t["where"]), t["key"]))
         if g:
@@ -127,7 +157,8 @@ def listing(doc, tasks, title):
 
 
 def status(get, every=False, words=()):
-    """taskq status. get: document name -> that document. -> (text, exit code: 1 when the hub queue could not be read)."""
+    """taskq status. get: document name -> that document; words: each in a task's key or title. -> (text, exit code: 1 when the
+    hub queue could not be read)."""
     if not every and not words:
         s = get("summary")
         return summary(s), 0 if s["queue_ok"] else 1
@@ -135,7 +166,8 @@ def status(get, every=False, words=()):
     rc = 0 if d.get("queue_ok", True) else 1
     if every:
         return listing(d, d["tasks"], "every task"), rc
-    return listing(d, [t for t in d["tasks"] if all(w in t["key"] for w in words)], "tasks matching " + " ".join(words)), rc
+    hit = [t for t in d["tasks"] if all(w in t["key"] or w in (t.get("title") or "") for w in words)]
+    return listing(d, hit, "tasks matching " + " ".join(words), counted=True), rc
 
 
 def doc_list():

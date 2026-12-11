@@ -68,7 +68,8 @@ def rower(d):
 
     def row(t):
         x = qt.get(t["key"]) or {}
-        return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], title=t.get("title"), word=NAME[t["word"]], where=t["where"],
+        return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], title=t.get("title"), group=t.get("group"),
+                                    word=NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
                                     rank=rank.get(t["key"]), note=x.get("note") or None))

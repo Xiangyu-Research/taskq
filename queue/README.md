@@ -561,7 +561,10 @@ queued; `taskq plan` lists what it would queue.
 
 What a workspace may hold: no links (copy the file into the workspace instead), only readable regular files and dirs, and no whitespace,
 control characters, `*`, `?` or `[` in its names; its own path has none of these or braces, and it is not the store's data dir or a dir
-directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it.
+directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it. Its Progress counts
+workspace steps by dir, not by label: rows start one level below the common parent of all workspace dirs, and the row with most
+tasks is split into the level below while the rows stay within `SUMMARY_DIRS` (`queue/taskstate.py`). `taskq status <words>`
+matches labels as well as keys and counts the matches per dir holding their workspaces.
 
 ### Store and site_ops
 

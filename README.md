@@ -80,7 +80,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
-| `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: matching tasks) |
+| `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: the tasks whose key or label holds every word, their counts first) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
 | `taskq retry` | run failed or skipped tasks again now: clears skips, the failure record here and its failed hub jobs; the hub's next pass clears the failure on the executor (<key>...; worker <machine>/<worker>: restart a failed resident worker) |

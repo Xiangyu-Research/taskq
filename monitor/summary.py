@@ -118,7 +118,7 @@ def main(argv):
     import hubapi
     ap = argparse.ArgumentParser(prog="taskq status", description="The summary (hub); --all: every task; <words>: matching tasks")
     ap.add_argument("--all", action="store_true", help="every task, grouped by state")
-    ap.add_argument("words", nargs="*", help="words every listed key must contain")
+    ap.add_argument("words", nargs="*", help="the tasks whose key or label holds every word: their counts (per dir of workspaces), then the tasks")
     a = ap.parse_args(argv)
     now = datetime.now()
     d = read_local(now)

@@ -278,7 +278,7 @@
       if (f.words.size && !f.words.has(t.word)) return false;
       if (f.step && t.step !== f.step) return false;
       if (!f.q) return true;
-      const hay = [t.key, t.exp, t.step, label(t.where), t.where, t.note, said(t.word)].filter(Boolean).join("\n").toLowerCase();
+      const hay = [t.key, t.exp, t.step, t.title, label(t.where), t.where, t.note, said(t.word)].filter(Boolean).join("\n").toLowerCase();
       return f.q.toLowerCase().split(/\s+/).every(w => hay.includes(w));
     }
 
