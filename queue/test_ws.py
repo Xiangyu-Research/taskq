@@ -4,21 +4,27 @@ queue is a temp state dir and taskq.py add really runs.
   1. key round trip; a step's commands survive step_cmd (braces too), run one after another, and write the done marker only when all
      exit 0;
   2. load: a good pipeline file (defaults filled, size counted, .taskq left out); refused: unknown field, wrong type, no steps, empty
-     cmd, broken TOML, no pipeline file, a link inside, bad characters in a name inside or in the path, the data dir itself or a dir
-     directly in it;
+     cmd, broken TOML, no pipeline file, a link into the workspace itself, bad characters in a name inside or in the path, the data dir
+     itself or a dir directly in it;
   3. submit: -n changes nothing; the first step without a done marker is queued (out_gb from the workspace size, nice kept); refused
      while a step is in the queue and not done, when every step is done, and for a broken workspace; bin/taskq makes a relative dir
      absolute;
   4. advance: the next step is queued only when the step is done, its copy has no relay record and the next key is not held or queued;
      dry only reports; a broken or shortened pipeline file -> a ws:pipeline problem, nothing queued;
-  5. status, show --spec and the queue text name the step as "<label>, step i/n".
+  5. status, show --spec and the queue text name the step as "<label>, step i/n";
+  6. links and after: links to a file or dir outside are fine (not counted in the size), dangling ones, ones into the workspace, to
+     a dir holding it or to the data dir's top refused; after must name other workspaces; submit records the workspaces the links
+     point into and refuses a cycle; the wait reasons (k/n steps done, none queued, a failed step, the last copy not removed, a
+     pipeline file that does not read) and taskq show's line and suggestion.
     python3 queue/test_ws.py
 """
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -152,7 +158,7 @@ ok(f"load refuses: no pipeline file ({why})", why is not None and P.WS_FILE in w
 W = workspace("proj/linked")
 os.symlink("train.py", os.path.join(W, "data.py"))
 why = refused(W)
-ok(f"load refuses: a link inside ({why})", why is not None and "link" in why and "copy the file into the workspace" in why)
+ok(f"load refuses: a link into the workspace itself ({why})", why is not None and "data.py" in why and "into the workspace itself" in why)
 W = workspace("proj/spaced", files=(("sub/a b.txt", ""),))
 why = refused(W)
 ok(f"load refuses: whitespace in a name inside ({why})", why is not None and "a b.txt" in why)
@@ -254,5 +260,77 @@ q = taskq.local_status(())
 q["tasks"] = [dict(t, state="queued") for t in q["tasks"]]
 text = taskq.queue_text(q)
 ok(f"queue text: each step's line names it ({text.splitlines()[2:3]})", "; demo, step 2/3 (infer)" in text)
+
+# ---- 6. links and after ----
+os.remove(os.path.join(DATA, P.WS_FILE))
+SMALL = '[[step]]\ncmd = "a"\nenv = "e1"\n'
+SHARED = os.path.join(DATA, "shared", "ds")
+write(os.path.join(SHARED, "a.txt"), "aaa")
+write(os.path.join(SHARED, "sub", "b.txt"), "bb")
+WB = workspace("proj/wb", SMALL, files=(("res/out.txt", "o"),))
+WL = workspace("proj/wl", 'after = ["../wb"]\n' + SMALL, files=())
+os.symlink(os.path.join(SHARED, "a.txt"), os.path.join(WL, "a.txt"))
+os.symlink("../../shared/ds", os.path.join(WL, "ds"))
+os.makedirs(os.path.join(WL, "in"))
+os.symlink(os.path.join(WB, "res"), os.path.join(WL, "in", "b_res"))
+w = ws.load(WL, DATA)
+ok(f"load: links to a file and a dir outside and into another workspace are fine, their bytes not counted ({w['links']}, {w['bytes']})",
+   w["links"] == {"a.txt": os.path.join(SHARED, "a.txt"), "ds": SHARED, "in/b_res": os.path.join(WB, "res")}
+   and w["bytes"] == len('after = ["../wb"]\n' + SMALL) and w["after"] == [WB] and w["linked"] == [WB])
+write(os.path.join(DATA, "top.txt"), "t")
+for i, (what, target, word) in enumerate((("a dangling link", "nowhere.txt", "does not exist"),
+                                          ("a link into the workspace", P.WS_FILE, "into the workspace itself"),
+                                          ("a link to a dir holding the workspace", os.path.join(DATA, "proj"), "holds the workspace"),
+                                          ("a link to a file directly in the data dir", os.path.join(DATA, "top.txt"), "directly in it"))):
+    W = workspace(f"proj/lk{i}", SMALL, files=())
+    os.symlink(target, os.path.join(W, "x"))
+    why = refused(W)
+    ok(f"load refuses {what} ({why})", why is not None and word in why)
+for i, (after, word) in enumerate((("../nopipe", "not a workspace"), (".", "is this workspace"))):
+    why = refused(workspace(f"proj/af{i}", f'after = ["{after}"]\n' + SMALL, files=()))
+    ok(f"load refuses after = {after} ({why})", why is not None and word in why)
+
+KL, KB = ws.key_of(WL, 1), ws.key_of(WB, 1)
+rc, out = submit(WL)
+ok(f"submit: a workspace with after and links is queued; the workspaces its links point into are recorded ({rc} {out.strip()[-100:]})",
+   rc == 0 and KL in queue() and json.load(open(os.path.join(WL, P.WS_LINKED))) == [WB])
+why = ws.wait_reasons([KL], list(queue().values()), set())
+ok(f"waits: the workspace in after has no step done and none queued ({why})",
+   why == {KL: f"waiting for {WB} (0/1 steps done; none of its steps is in the hub queue)"})
+submit(WB)
+why = ws.wait_reasons([KL], list(queue().values()), set())
+ok(f"waits: its step is queued ({why})", why == {KL: f"waiting for {WB} (0/1 steps done)"})
+why = ws.wait_reasons([KL], list(queue().values()), set(), failed={KB})
+ok(f"waits: its step failed over there ({why})", f"waiting for {WB}, whose step 1 failed (0/1 steps done; taskq show {KB})" == why[KL])
+mark(WB, 1)
+why = ws.wait_reasons([KL], list(queue().values()), {KB})
+ok(f"waits: every step done but its copy still has a relay record ({why})", "1/1 steps done; its last copy is not removed" in why[KL])
+ok("waits: every step done and no copy left -> sent", ws.wait_reasons([KL], list(queue().values()), set()) == {})
+good = open(os.path.join(WL, P.WS_FILE)).read()
+write(os.path.join(WL, P.WS_FILE), "[[step]\n")
+why = ws.wait_reasons([KL], list(queue().values()), set())
+ok(f"waits: its own pipeline file does not read -> held ({why})", why[KL].startswith("held: ") and P.WS_FILE in why[KL])
+write(os.path.join(WL, P.WS_FILE), good)
+
+write(os.path.join(WB, P.WS_FILE), 'after = ["../wl"]\n' + SMALL)
+rc, out = submit(WB, "-n")
+ok(f"submit refuses a cycle through after ({rc} {out.strip()})", rc == P.EXIT["spec_refused"] and "cycle" in out and WL in out)
+write(os.path.join(WB, P.WS_FILE), SMALL)
+WD = workspace("proj/wd", SMALL, files=())
+os.symlink(os.path.join(WL, P.WS_FILE), os.path.join(WD, "l_pipe"))
+rc, _ = submit(WD)
+write(os.path.join(WL, P.WS_FILE), 'after = ["../wb", "../wd"]\n' + SMALL)
+rc2, out = submit(WL, "-n")
+ok(f"submit refuses a cycle through a link into the other workspace ({rc2} {out.strip()})",
+   rc == 0 and rc2 == P.EXIT["spec_refused"] and "cycle" in out and WD in out)
+write(os.path.join(WL, P.WS_FILE), good)
+
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
+import hubstate as HS  # noqa: E402
+why = f"waiting for {WB} (0/1 steps done)"
+HS.put_placement(dict(t=time.time(), keys={KL: why}, by_site={}, sites={}, waits={KL: why}))
+r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "show", KL], capture_output=True, text=True, env=CLI)
+ok(f"taskq show: the wait as the reason of the last assignment, and nothing to do ({(r.stdout + r.stderr).strip()[-400:]})",
+   r.returncode == 0 and f"): {why}" in r.stdout and "sent by itself once the workspaces it waits for have finished" in r.stdout)
 
 fixture.finish()

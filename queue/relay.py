@@ -360,7 +360,11 @@ def plan(s, name, rs, st, now=None):
                     acts[-1:] = ([dict(op="drop", key=key, gone=True)] if key in keys else []) + [dict(
                         op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
                 elif sg is None or sg["state"] == "done" or retry:
-                    acts.append(dict(op="stage", key=key, nice=t["nice"]))
+                    w = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)]).get(key)
+                    if w:
+                        acts[-1:] = ([dict(op="drop", key=key, gone=True)] if key in keys else []) + [dict(op="release", key=key, why=w)]
+                    elif not in_use_by(st, name, key, keys, rt):
+                        acts.append(dict(op="stage", key=key, nice=t["nice"]))
                 elif failed(sg) and retry is False:
                     stuck[alert_id("relaystage", key)] = job_failed(sg, f"staging {key} to {L}", key, "claim kept", name, "stage")
                 continue
@@ -450,6 +454,21 @@ def plan(s, name, rs, st, now=None):
                                                          f" there, idle workers wait for it to clear up to their idle limit. Check the machine (disk, GPU, env); once fixed: taskq drain {name} --clear",
                                                          machine=name, why=d["why"])
     return acts, stuck
+
+
+def ws_waits(tasks, mtq, st, failed=()):
+    """Workspace steps among tasks that wait for another workspace (pipeline after, links into it: ws.wait_reasons) → {key: why}."""
+    keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
+    if not keys:
+        return {}
+    import ws as WS
+    return WS.wait_reasons(keys, (mtq or {}).get("tasks") or [], {k for recs in (st.get("keys") or {}).values() for k in recs}, failed)
+
+
+def in_use_by(st, name, key, keys, rt):
+    """Unfinished tasks on name whose inputs key's staging would replace (relay_transfer.hold) → their keys; [] when nothing holds it."""
+    h = RT.holds(st, name).get(key) or {}
+    return [b for b in h.get("by") or [] if b in keys and (rt.get(b) or {}).get("state") not in (None, "done")]
 
 
 def auto_drain(name, now, new=None):
@@ -544,6 +563,9 @@ def assign(s, ctxs, stuck=None, placed=None):
                 tasks.append(t)
         except Exception as e:  # noqa: BLE001
             bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
+    waits = ws_waits(tasks, mtq, ST.load_state(), {a["key"] for c in ctxs.values() if c.get("rs") for a in c["rs"]["taskq"]["tasks"]
+                                                   if a["state"] in (proto.S_FAILED, proto.S_BAD)})
+    tasks = [t for t in tasks if t["key"] not in waits]
     specs = {t["key"]: (t.get("recipe"), t["spec"]) for t in tasks}
     sites, why = {}, {}
     for n, c in ctxs.items():
@@ -560,7 +582,7 @@ def assign(s, ctxs, stuck=None, placed=None):
     import intents
     res = refill.choose(tasks, sites, specs, held_all(ctxs), sizes, only=intents.only())
     if placed is not None:
-        placed.update(keys=res["why"], by_site=res["by_site"])
+        placed.update(keys=dict(res["why"], **waits), by_site=res["by_site"], waits=waits)
     bad.update(res["errors"])
     for k, e in bad.items():
         stuck[alert_id("relaytask", k)] = alert(f"{k} cannot be sent to an executor ({e}); the other tasks are assigned as usual", key=k, error=e)
@@ -870,10 +892,13 @@ def run_all(s, dry=False, times=None):
         stuck[alert_id("relay", "assign")] = f"queue/relay.py assignment failed: {type(e).__name__}: {e}"[:300]
     if not dry:
         try:
-            HS.put_placement(dict(t=time.time(), keys=placed.get("keys") or {}, by_site=placed.get("by_site") or {}, sites=why))
+            HS.put_placement(dict(t=time.time(), keys=placed.get("keys") or {}, by_site=placed.get("by_site") or {}, sites=why,
+                                  waits=placed.get("waits") or {}))
         except Exception as e:  # noqa: BLE001
             events.append(f"placement reasons not recorded: {type(e).__name__}: {e}")
     lap("assign")
+    if dry:
+        events += [f"{k}: {w}; not sent" for k, w in sorted((placed.get("waits") or {}).items())]
     for name, c in ctxs.items():
         try:
             ev, st_ = finish(s, name, c, more.get(name, []), why.get(name, ""), dry)

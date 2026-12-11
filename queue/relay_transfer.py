@@ -58,11 +58,15 @@ def stage(name, key, nice=None, add=True, say=print):
     retried; the file lists and checks are bounded by meta_op). A task the hub queue no longer wants there (unwanted) is not sent:
     asked before the transfer, while waiting for the lock, and again once the data is over there, before anything is placed or
     added (→ None: the next pass decides what happens to it). Leaving
-    without a record puts its input paths no task uses back into cold, files pushed this time included."""
+    without a record puts its input paths no task uses back into cold, files pushed this time included. A workspace step that waits
+    for another workspace (waiting), or whose files would replace ones another unfinished task there reads (in_use, holds), is not
+    sent (→ None). A workspace copy's links are made (site_ops ws_links) once their targets are placed."""
     if add and unwanted(name, key, say):
         return None
     real = lookup(key)
     ex = meta_op(None, "export", dict(spec=real), 0)
+    if real.get("ws") and waiting(key, real["ws"], ex, say):
+        return None
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
     ST.update_state(lambda st: ST.warm(st, name, views + placed))
@@ -76,6 +80,10 @@ def stage(name, key, nice=None, add=True, say=print):
                 return None
             miss = meta_op(name, "have", dict(files=want), len(want))
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
+            users = in_use(name, key, miss, bool(real.get("ws"))) if miss else []
+            if users:
+                hold(name, key, users, say)
+                return None
             if miss:
                 bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data", copy=bool(real.get("ws"))),
                                   timeout=MOVE_TIMEOUT, say=say)
@@ -86,9 +94,14 @@ def stage(name, key, nice=None, add=True, say=print):
             left = meta_op(name, "place", dict(texts=ex["texts"], files=want), len(want) + len(ex["texts"]))["missing"]
             if left:
                 raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
+            if ex.get("links"):
+                left = meta_op(name, "ws_links", dict(out=outs[0], links=[[r, to] for r, to, _ in ex["links"]]), len(ex["links"]))["missing"]
+                if left:
+                    raise RelayError(f"{len(left)} link targets of {key} are not over there (will retry): {left[:3]}")
             say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
 
             def rec(st):
+                unhold(st, name, key)
                 ST.warm(st, name, views + placed)
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
                     recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
@@ -100,7 +113,8 @@ def stage(name, key, nice=None, add=True, say=print):
             ST.update_state(lambda st: ST.chill(st, name, views + placed))
     if real.get("ws"):
         RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                 files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"]]))
+                                 files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
+                                 links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
     if add:
         r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
         if r is not None and r[0] == proto.EXIT["spec_refused"]:
@@ -214,6 +228,61 @@ def refuse(name, key, err, say=print):
     ST.update_state(lambda st: (keep_refused(st, name, bid), st.setdefault("refused", {}).setdefault(name, {}).update(
         {key: dict(bundle=bid, err=err, since=time.time())})))
     say(f"the {RM.conf(name)['label']} queue (bundle {bid}) refused the spec for {key}: {err}; handed back until it switches bundles")
+
+
+def waiting(key, path, ex, say=print):
+    """A workspace step about to be sent (ex: its export): record the other workspaces its links point into now (ws.put_linked), then
+    → whether it waits for another workspace (ws.wait_reasons; the next pass hands it back, with the reason)."""
+    import ws as WS
+    WS.put_linked(path, sorted({o for o in (WS.owner(t) for _, _, t in ex.get("links") or []) if o and o != path}))
+    try:
+        if not WS.waits_of(path):
+            return False
+    except WS.WsError:
+        pass
+    relay = {k for recs in (ST.load_state().get("keys") or {}).values() for k in recs}
+    why = WS.wait_reasons([key], taskq.local_status(()).get("tasks") or [], relay).get(key)
+    if why:
+        say(f"{key}: {why}; not sending it")
+    return bool(why)
+
+
+def in_use(name, key, miss, ws):
+    """Files about to be (re)placed for key (miss) that another unfinished task on name reads (its views and placed inputs), when a
+    workspace step is on either side (a link's target changed while a task there still uses the old one) → those tasks."""
+    users = []
+    for r, k in ST.keys_of(ST.load_state(), name).items():
+        if r == key or not (ws or k.get("recipe") == proto.WS_RECIPE):
+            continue
+        ins, vs, outs = set(k.get("placed") or []), k.get("views") or [], k.get("outs") or []
+        if any((m in ins or any(C.under(m, v) for v in vs)) and not any(C.under(m, o) for o in outs) for m in miss):
+            users.append(r)
+    if not users:
+        return []
+    states = RM.op(name, "states", None)
+    return sorted(r for r in users if states.get(r) not in (None, "done"))
+
+
+def holds(st, name):
+    """Tasks whose staging to name waits for others there to finish (in_use) → {key: dict(by, why, since)}."""
+    return ((st or {}).get("in_use") or {}).get(name) or {}
+
+
+def hold(name, key, users, say=print):
+    why = f"files it needs changed on the store while {', '.join(users[:3])} on {RM.conf(name)['label']} still reads the old ones; sent once they finish"
+    ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}))
+    say(f"{key}: {why}")
+
+
+def unhold(st, name, key):
+    """Forget key's hold on name, and holds none of whose tasks is staged there any more."""
+    h, keys = holds(st, name), ST.keys_of(st, name)
+    for k in [k for k, v in h.items() if k == key or not any(b in keys for b in v.get("by") or [])]:
+        h.pop(k)
+    if "in_use" in st and not h:
+        st["in_use"].pop(name, None)
+        if not st["in_use"]:
+            st.pop("in_use")
 
 
 def check_overlap(name, key, paths):

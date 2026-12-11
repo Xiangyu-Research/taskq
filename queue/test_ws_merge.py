@@ -57,25 +57,55 @@ def test_scan(tmp):
     got = W.scan(ws)
     assert sorted(got) == ["a.txt", "sub/.taskq/c.txt", "sub/b.txt"] and got["a.txt"][0] == 5, got
     ok("scan: every file but the top-level .taskq dir (a nested one is the task's)")
-    os.symlink("a.txt", os.path.join(ws, "sub", "l.txt"))
-    try:
-        W.scan(ws)
-        raise AssertionError("a link should be refused")
-    except W.Unsent as e:
-        assert "sub/l.txt" in str(e) and "copy the file in" in str(e), e
-    os.remove(os.path.join(ws, "sub", "l.txt"))
-    os.symlink(tmp, os.path.join(ws, "dirlink"))
-    try:
-        W.scan(ws)
-        raise AssertionError("a dir link should be refused")
-    except W.Unsent as e:
-        assert "dirlink" in str(e), e
+    ds = os.path.join(tmp, "scan_ds")
+    for rel in ("x.txt", "d/y.txt"):
+        os.makedirs(os.path.dirname(os.path.join(ds, rel)), exist_ok=True)
+        open(os.path.join(ds, rel), "w").write(rel)
+    os.symlink(os.path.join(ds, "x.txt"), os.path.join(ws, "sub", "l.txt"))
+    os.symlink("../scan_ds", os.path.join(ws, "dirlink"))
+    links = {}
+    got = W.scan(ws, links)
+    assert sorted(got) == ["a.txt", "sub/.taskq/c.txt", "sub/b.txt"] and links == {"sub/l.txt": os.path.join(ds, "x.txt"), "dirlink": ds}, (got, links)
+    ok("scan: links to a file or dir outside are listed with their real targets, not as files")
+
+    def refused(target, word):
+        p = os.path.join(ws, "bad")
+        os.symlink(target, p)
+        try:
+            W.scan(ws)
+            raise AssertionError(f"a link to {target} should be refused")
+        except W.Unsent as e:
+            assert "bad" in str(e) and word in str(e), e
+        finally:
+            os.remove(p)
+    refused("a.txt", "into the workspace itself")
+    refused("sub", "into the workspace itself")
+    refused("nowhere", "does not exist")
+    refused(tmp, "holds the workspace")
+    os.makedirs(os.path.join(tmp, ".hid", "k"), exist_ok=True)
+    refused(os.path.join(tmp, ".hid", "k"), "hidden path")
     try:
         W.scan(os.path.join(tmp, "none"))
         raise AssertionError("a missing workspace dir should be refused")
     except W.Unsent as e:
         assert "no workspace dir" in str(e), e
-    ok("scan: a symlink (to a file or a dir) is refused with the way out; a missing workspace dir too")
+    ok("scan: a link into the workspace, to a dir holding it, to a hidden path, or dangling is refused with the way out; a missing workspace dir too")
+    os.symlink("../x.txt", os.path.join(ds, "d", "again.txt"))
+    os.symlink("..", os.path.join(ds, "d", "up"))
+    try:
+        W.tree(ds)
+        raise AssertionError("a link loop should be refused")
+    except W.Unsent as e:
+        assert "loop" in str(e), e
+    os.remove(os.path.join(ds, "d", "up"))
+    assert W.tree(ds) == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
+    os.symlink("gone.txt", os.path.join(ds, "dangle"))
+    try:
+        W.tree(ds)
+        raise AssertionError("a dangling link inside a linked dir should be refused")
+    except W.Unsent as e:
+        assert "does not exist" in str(e), e
+    ok("tree (a linked dir): every file, links followed to their real files; a loop or a dangling link inside is refused")
 
 
 class Rig:
@@ -205,6 +235,40 @@ def test_pull(tmp, inside):
     ok(f"pull ({where}): a link out of the copy, a listed path outside the copy, or no sent list -> refused")
 
 
+def test_pull_links(tmp):
+    g = Rig(tmp, "links", True)
+    g.send({"keep.txt": "k", "sub/x.txt": "x"})
+    shared = os.path.join(g.X, "shared", "ds")
+    os.makedirs(shared)
+    open(os.path.join(shared, "a.txt"), "w").write("a")
+    os.makedirs(os.path.join(g.copy, "in"))
+    os.symlink(os.path.relpath(shared, os.path.join(g.copy, "in")), os.path.join(g.copy, "in", "ds"))
+    os.makedirs(os.path.join(g.ws, "in"))
+    os.symlink("/somewhere/else/ds", os.path.join(g.ws, "in", "ds"))
+    sent = W.read_sent(g.ws)
+    W.write_sent(g.ws, 1, g.M.hub(), sent["files"], [["in/ds", "shared/ds"]])
+    g.put(g.copy, "keep.txt", "k2")
+    g.put(g.copy, ".taskq/done/1", "")
+    it, ln = g.listing()
+    assert [os.path.relpath(r, g.out) for r, _ in ln] == ["in/ds"], ln
+    rc, res, err = g.pull(items=it + [[os.path.join(g.out, "in", "ds", "new.txt"), 1, 0]])
+    assert rc and "came back where a link was sent" in err, err[-300:]
+    os.remove(os.path.join(g.ws, "sub", "x.txt"))
+    os.rmdir(os.path.join(g.ws, "sub"))
+    os.symlink(shared, os.path.join(g.ws, "sub"))
+    g.put(g.copy, "sub/x.txt", "x2")
+    rc, res, err = g.pull()
+    assert rc and "through the link sub" in err and open(os.path.join(shared, "a.txt")).read() == "a", err[-300:]
+    assert not os.path.exists(os.path.join(shared, "x.txt")), "nothing written through the local link"
+    os.remove(os.path.join(g.ws, "sub"))
+    g.put(g.ws, "sub/x.txt", "x", 1_000_000)
+    rc, res, err = g.pull()
+    assert rc == 0 and res["links"] == 0 and not res["conflicts"], (res, err[-300:])
+    assert os.readlink(os.path.join(g.ws, "in", "ds")) == "/somewhere/else/ds" and g.text("keep.txt") == "k2" and g.text("sub/x.txt") == "x2"
+    ok("pull with links sent: the links stay as they are here (not taken, not conflicts); a file back where a link was sent, or one "
+       "to write through a link in the workspace dir -> refused before anything is written")
+
+
 HOOK = '''import os, sys
 _n = int(os.environ.get("WS_TEST_STOP_AFTER") or 0)
 if _n and sys.argv and sys.argv[0].endswith("site_ops.py"):
@@ -260,6 +324,7 @@ def main():
         test_scan(tmp)
         test_pull(tmp, True)
         test_pull(tmp, False)
+        test_pull_links(tmp)
         test_halfway(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

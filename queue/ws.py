@@ -2,9 +2,12 @@
 schema.WS_STEP_FIELDS). Each step is one task in the hub queue (recipe proto.WS_RECIPE, key <workspace dir path without the leading />@<step>):
 the workspace dir is sent to the chosen executor (under its data dir at exec_rel), the step's commands run there one after another in that
 copy, and the whole copy comes back to the workspace dir, merged against what was sent (proto.WS_SENT); a done marker under proto.WS_DONE
-is written last. The next step is queued once the step before is back.
+is written last. The next step is queued once the step before is back. A link in the workspace dir is sent as a link to the file or
+dir it points to, which goes to that path's own place over there (exec_rel) and never comes back. Steps wait (are not sent) while a
+workspace in the pipeline's after, or one its links point into (proto.WS_LINKED), has steps left.
 """
 import base64
+import json
 import math
 import os
 import re
@@ -93,10 +96,11 @@ def store_data():
     return os.path.realpath(M.expand(M.data()))
 
 
-def scan(path):
-    """Every file and dir under the workspace dir (its own proto.WS_DIR left out) -> total bytes of its files; a link, a special file,
-    an unreadable file or dir, or a path with whitespace, control or wildcard characters -> WsError."""
-    total = 0
+def scan(path, links=None):
+    """Every file and dir under the workspace dir (its own proto.WS_DIR left out) -> total bytes of its files; its links go into the
+    dict links as {rel: real target} (ws_merge.link_target); a link that cannot be sent, a special file, an unreadable file or dir,
+    or a path with whitespace, control or wildcard characters -> WsError."""
+    total, links = 0, {} if links is None else links
 
     def fail(e):
         raise WsError(f"cannot read {e.filename}: {e.strerror}")
@@ -109,7 +113,8 @@ def scan(path):
             if _BAD_REL.search(rel):
                 raise WsError(f"{rel!r}: no whitespace, control characters, *, ? or [ in the names inside a workspace")
             if os.path.islink(p):
-                raise WsError(f"{rel} is a link: links come in a later version; copy the file into the workspace")
+                links[rel] = link_target(path, rel)
+                continue
             if name in ds:
                 if not os.access(p, os.R_OK | os.X_OK):
                     raise WsError(f"cannot read the dir {rel}")
@@ -138,7 +143,8 @@ def load(path, data=None):
     why = S.bad_key(key_of(path, 1))
     if why:
         raise WsError(f"{path} cannot be a task name: {why}")
-    rel = exec_rel(path, store_data() if data is None else data)
+    data = store_data() if data is None else data
+    rel = exec_rel(path, data)
     if rel == "." or len(rel.split("/")) < 2:
         raise WsError(f"{path} is the store's data dir or directly in it: put the workspace at least one dir further down")
     f = os.path.join(path, P.WS_FILE)
@@ -170,7 +176,142 @@ def load(path, data=None):
         st = schema.defaults(schema.WS_STEP_FIELDS, st)
         st.update(cmd=as_list(st["cmd"]), env=as_list(st["env"]), place=None if st["place"] is None else as_list(st["place"]))
         out.append(st)
-    return dict(label=doc.get("label"), steps=out, bytes=scan(path))
+    links = {}
+    w = dict(label=doc.get("label"), steps=out, bytes=scan(path, links))
+    w.update(waits_in(path, doc, links, data))
+    return w
+
+
+def link_target(path, rel):
+    import ws_merge as W
+    try:
+        return W.link_target(path, rel)
+    except W.Unsent as e:
+        raise WsError(str(e)) from None
+
+
+def owner(t):
+    """A real path -> the nearest dir at or above it with a pipeline file (the workspace it lies in), or None."""
+    d = t if os.path.isdir(t) else os.path.dirname(t)
+    while not os.path.isfile(os.path.join(d, P.WS_FILE)):
+        if d == "/":
+            return None
+        d = os.path.dirname(d)
+    return d
+
+
+def after_of(path, doc):
+    """A pipeline file's after (doc) -> real paths (relative ones from the workspace dir path)."""
+    return [os.path.realpath(os.path.join(path, a)) for a in as_list(doc.get("after"))]
+
+
+def waits_in(path, doc, links, data):
+    """The pipeline file's after (doc) and the workspace's links (scan) checked -> dict(after: real paths, links, linked: the other
+    workspaces the links point into). A dir in after that is not another workspace, or a link whose target has no place of its
+    own over there (exec_rel: the store's data dir or directly in it, or overlapping the copy) -> WsError."""
+    after = after_of(path, doc)
+    for a, d in zip(as_list(doc.get("after")), after):
+        if d == path:
+            raise WsError(f"after: {a} is this workspace")
+        if not os.path.isfile(os.path.join(d, P.WS_FILE)):
+            raise WsError(f"after: {a} is not a workspace (no {P.WS_FILE} in {d})")
+    out = exec_rel(path, data)
+    for rel, t in sorted(links.items()):
+        r = exec_rel(t, data)
+        if r == "." or len(r.split("/")) < 2:
+            raise WsError(f"{rel} links to {t}, the store's data dir or a path directly in it: link something further down")
+        if r == out or r.startswith(out + "/") or out.startswith(r + "/"):
+            raise WsError(f"{rel} links to {t}, whose place over there ({r}) overlaps the workspace's copy ({out})")
+    return dict(after=after, links=links, linked=sorted({o for o in map(owner, links.values()) if o and o != path}))
+
+
+def put_linked(path, dirs):
+    """Record the other workspaces the links of the workspace dir path point into (proto.WS_LINKED; its steps wait for them)."""
+    f = os.path.join(path, P.WS_LINKED)
+    if dirs or os.path.exists(f):
+        import ws_merge as W
+        W.write(f, json.dumps(sorted(dirs)))
+
+
+def waits_of(path):
+    """What the steps of the workspace dir path wait for, read now: its pipeline file's after and the workspaces its links point into
+    (proto.WS_LINKED) -> sorted real paths; a pipeline file or record that does not read -> WsError."""
+    import tomllib
+    try:
+        with open(os.path.join(path, P.WS_FILE), "rb") as fh:
+            doc = tomllib.load(fh)
+        with open(os.path.join(path, P.WS_LINKED)) as fh:
+            got = json.load(fh)
+    except FileNotFoundError as e:
+        if e.filename.endswith(P.WS_FILE):
+            raise WsError(f"no {P.WS_FILE} in {path}") from None
+        got = []
+    except (OSError, ValueError) as e:
+        raise WsError(f"cannot read {getattr(e, 'filename', None) or P.WS_FILE} in {path}: {e}") from None
+    a = doc.get("after", [])
+    if not (isinstance(a, str) or isinstance(a, list) and all(isinstance(x, str) for x in a)) or not isinstance(got, list):
+        raise WsError(f"{path}/{P.WS_FILE}: after is not a list of dirs")
+    return sorted((set(after_of(path, doc)) | set(got)) - {path})
+
+
+def cycle(path, w):
+    """WsError when following what workspaces wait for (the loaded w's after and linked, then each one's waits_of) leads back to path."""
+    todo, seen = [(d, [path, d]) for d in sorted(set(w["after"]) | set(w["linked"]))], set()
+    while todo:
+        d, trail = todo.pop()
+        if d == path:
+            raise WsError("after and links make a cycle (" + " -> ".join(trail) + "): none of them would ever be sent")
+        if d not in seen:
+            seen.add(d)
+            try:
+                todo += [(e, trail + [e]) for e in waits_of(d)]
+            except WsError:
+                pass
+
+
+def left(d, tasks, relay, failed):
+    """Why the workspace d holds back the ones waiting for it, or None once every step is done and no copy of it is left on an executor.
+    tasks: its steps' tasks in the hub queue; relay: keys with a relay record; failed: keys failed over there."""
+    import tomllib
+    try:
+        with open(os.path.join(d, P.WS_FILE), "rb") as fh:
+            st = tomllib.load(fh).get("step")
+        n = len(st) if isinstance(st, list) else 0
+    except FileNotFoundError:
+        return f"waiting for {d}, which is not a workspace (no {P.WS_FILE})"
+    except (OSError, ValueError) as e:
+        return f"waiting for {d}, whose {P.WS_FILE} does not read ({e})"
+    k = len(done_steps(d, n))
+    bad = sorted(t["key"] for t in tasks if t["key"] in failed or t.get("state") in (P.S_FAILED, P.S_BAD) or t.get("bad"))
+    if bad and k < n:
+        return f"waiting for {d}, whose step {parse_key(bad[0])[1]} failed ({k}/{n} steps done; taskq show {bad[0]})"
+    if k < n:
+        return f"waiting for {d} ({k}/{n} steps done{'' if tasks else '; none of its steps is in the hub queue'})"
+    if any((parse_key(r) or ("",))[0] == d for r in relay):
+        return f"waiting for {d} ({k}/{n} steps done; its last copy is not removed from the executor yet)"
+    return None
+
+
+def wait_reasons(keys, tasks, relay, failed=()):
+    """Workspace steps (task keys) -> {key: why it is not sent} for those whose workspace waits for another (waits_of, left).
+    tasks: the hub queue's tasks; relay: keys with a relay record; failed: keys failed on an executor."""
+    by, memo, out, failed = {}, {}, {}, set(failed)
+    for t in tasks:
+        x = parse_key(t["key"])
+        if x:
+            by.setdefault(x[0], []).append(t)
+    for key in keys:
+        path = parse_key(key)[0]
+        try:
+            dirs = waits_of(path)
+        except WsError as e:
+            out[key] = f"held: {e}"
+            continue
+        why = [memo[d] if d in memo else memo.setdefault(d, left(d, by.get(d, []), relay, failed)) for d in dirs]
+        why = [w for w in why if w]
+        if why:
+            out[key] = "; ".join(why)
+    return out
 
 
 def step_params(path, step, w, data):
@@ -252,6 +393,7 @@ def submit(argv):
         n = len(w["steps"])
         for i in range(1, n + 1):
             step_params(path, i, w, data)
+        cycle(path, w)
     except WsError as e:
         return refuse(e, P.EXIT["spec_refused"])
     done = done_steps(path, n)
@@ -269,6 +411,7 @@ def submit(argv):
     if a.dry_run:
         print(f"would add {describe(a.nice, p)}")
         return 0
+    put_linked(path, w["linked"])
     rc, out = add(a.nice, p)
     print(out, file=sys.stdout if rc == 0 else sys.stderr)
     return rc
@@ -316,6 +459,7 @@ def advance(s, dry=False, say=None, tq=None, relay=None):
             if len(w["steps"]) <= x["step"]:
                 raise WsError(f"{P.WS_FILE} has {len(w['steps'])} steps now")
             p = step_params(x["ws"], x["step"] + 1, w, data)
+            cycle(x["ws"], w)
         except WsError as e:
             stuck[P.alert_id("ws", "pipeline", t["key"])] = f"{x['ws']}: step {x['step'] + 1} not queued: {e}"
             continue
@@ -324,6 +468,7 @@ def advance(s, dry=False, say=None, tq=None, relay=None):
             did.append(f"would queue {nk}")
             lines.append(f"would queue {what}")
             continue
+        put_linked(x["ws"], w["linked"])
         rc, out = tq(t["nice"], p)
         if rc == 0:
             did.append(nk)

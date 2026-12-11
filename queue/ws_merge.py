@@ -1,7 +1,8 @@
 """Workspace copies coming back (queue/ws.py): what was sent (proto.WS_SENT), the copy's listing over there and the workspace dir as it
 is now -> what to take, keep beside (proto.WS_FROM) or delete, and putting that in place with the done markers last. Stdlib and proto
 only: it runs on the store.
-An entry is [size, mtime ns] for a file or the target (relative to the workspace dir) for a link; absent is None."""
+An entry is [size, mtime ns] for a file or the target (relative to the workspace dir) for a link; absent is None. A link the
+workspace dir holds was sent as a link to the file or dir it points to, placed beside the copy over there; it never comes back."""
 import json
 import os
 import shutil
@@ -20,12 +21,68 @@ def own(rel):
     return any(rel == x or rel.startswith(x + "/") for x in (P.WS_DONE, P.WS_IN, P.WS_SENT))
 
 
-def scan(ws):
-    """Files under the workspace dir ws except its top-level proto.WS_DIR -> {rel: [size, mtime ns]}; a symlink (file or dir) ->
-    Unsent; ws not a dir -> Unsent."""
+def link_target(ws, rel):
+    """The symlink rel in the workspace dir ws -> the real path it points to: a readable file or dir outside ws that does not hold
+    ws, not hidden and not holding the home dir; a dangling link or anything else -> Unsent with the reason."""
+    p = os.path.join(ws, rel)
+    t, w = os.path.realpath(p), os.path.realpath(ws)
+    if not os.path.exists(t):
+        raise Unsent(f"{rel} is a link to {os.readlink(p)}, which does not exist: fix or remove the link")
+    if t == w or t.startswith(w + "/"):
+        raise Unsent(f"{rel} is a link into the workspace itself ({t}): only links to files and dirs outside it can be sent")
+    if w.startswith(t.rstrip("/") + "/"):
+        raise Unsent(f"{rel} is a link to {t}, which holds the workspace: link something inside it instead")
+    home = os.path.realpath(os.path.expanduser("~"))
+    if any(c.startswith(".") for c in t.split("/")) or home == t or home.startswith(t.rstrip("/") + "/"):
+        raise Unsent(f"{rel} is a link to {t}: a hidden path or one holding the home dir is never sent")
+    if not os.path.isdir(t) and not os.path.isfile(t):
+        raise Unsent(f"{rel} is a link to {t}, which is not a regular file or dir")
+    if not os.access(t, os.R_OK | (os.X_OK if os.path.isdir(t) else 0)):
+        raise Unsent(f"{rel} is a link to {t}, which cannot be read")
+    return t
+
+
+def tree(top):
+    """Every file under the dir top, following links -> sorted [(rel, real path)]; an unreadable file or dir, a dangling link, a
+    link loop or anything but regular files and dirs -> Unsent."""
+    out = []
+
+    def walk(d, rel, chain):
+        r = os.path.realpath(d)
+        if r in chain:
+            raise Unsent(f"the links under {top} make a loop at {rel}")
+        try:
+            names = sorted(os.listdir(d))
+        except OSError as e:
+            raise Unsent(f"cannot read {d}: {e.strerror}") from None
+        for n in names:
+            p, q = os.path.join(d, n), f"{rel}/{n}" if rel else n
+            if os.path.isdir(p):
+                walk(p, q, chain | {r})
+            elif os.path.isfile(p):
+                if not os.access(p, os.R_OK):
+                    raise Unsent(f"cannot read {p}")
+                out.append((q, os.path.realpath(p)))
+            elif os.path.islink(p) and not os.path.exists(p):
+                raise Unsent(f"{p} is a link to {os.readlink(p)}, which does not exist")
+            else:
+                raise Unsent(f"{p} is not a regular file or dir")
+    walk(top, "", frozenset())
+    return out
+
+
+def via_link(ws, rel):
+    """The first dir above rel in the workspace dir ws that is a symlink (relative to ws), or None."""
+    parts = rel.split("/")[:-1]
+    return next(("/".join(parts[:i]) for i in range(1, len(parts) + 1) if os.path.islink(os.path.join(ws, *parts[:i]))), None)
+
+
+def scan(ws, links=None):
+    """Files under the workspace dir ws except its top-level proto.WS_DIR -> {rel: [size, mtime ns]}; its symlinks (to files or dirs)
+    go into the dict links as {rel: real target} (link_target: one that cannot be sent -> Unsent); ws not a dir -> Unsent."""
     if not os.path.isdir(ws) or os.path.islink(ws):
         raise Unsent(f"no workspace dir {ws}")
-    files, links = {}, []
+    files, links = {}, {} if links is None else links
 
     def raise_(e):
         raise e
@@ -37,11 +94,9 @@ def scan(ws):
             rel = os.path.relpath(p, ws)
             x = os.lstat(p)
             if stat.S_ISLNK(x.st_mode):
-                links.append(rel)
+                links[rel] = link_target(ws, rel)
             elif stat.S_ISREG(x.st_mode):
                 files[rel] = [x.st_size, x.st_mtime_ns]
-    if links:
-        raise Unsent(f"{ws} holds symlinks ({', '.join(sorted(links)[:3])}): links in workspaces come in a later version; copy the file in")
     return files
 
 
@@ -123,9 +178,10 @@ def write(p, data):
     os.replace(t, p)
 
 
-def write_sent(ws, step, to, files):
-    """Record what the copy of step `step` was sent to executor `to` with: files [[rel, size, mtime ns]] (rel to ws)."""
-    write(os.path.join(ws, P.WS_SENT), json.dumps(dict(step=step, to=to, files=sorted(files))))
+def write_sent(ws, step, to, files, links=()):
+    """Record what the copy of step `step` was sent to executor `to` with: files [[rel, size, mtime ns]] (rel to ws), links [[rel,
+    target relative to the data dir over there]] (never brought back)."""
+    write(os.path.join(ws, P.WS_SENT), json.dumps(dict(step=step, to=to, files=sorted(files), links=sorted(links))))
 
 
 def link(target, p):

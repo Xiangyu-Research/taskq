@@ -151,6 +151,7 @@ RECIPE_KEYS = ("params",)
 WS_FIELDS = {
     "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
     "step": ("steps", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
+    "after": ("strs", [], "workspace dirs (relative to this one, or absolute) that must have every step done before any step of this one is sent"),
 }
 WS_STEP_FIELDS = {
     "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),

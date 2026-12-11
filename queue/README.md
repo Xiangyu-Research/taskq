@@ -589,7 +589,7 @@ it to an executor already holding the task). A nice set by hand differs from the
 
 A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
 step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), `env`, and
-optionally `device`, `res`, `place`, `out_gb` and `name` (WS_FIELDS and WS_STEP_FIELDS). `taskq submit <dir> [--nice N] [-n]` reads it on
+optionally `device`, `res`, `place`, `out_gb` and `name` (WS_FIELDS and WS_STEP_FIELDS), and an optional top-level `after` (below). `taskq submit <dir> [--nice N] [-n]` reads it on
 the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
 leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
 workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
@@ -601,20 +601,37 @@ in the hub queue and whose copy is on no executor any more (no relay record), at
 so later steps can be changed while earlier ones run. A pipeline file that no longer reads is a `ws:pipeline` problem and nothing is
 queued; `taskq plan` lists what it would queue.
 
-What a workspace may hold: no links (copy the file into the workspace instead), only readable regular files and dirs, and no whitespace,
-control characters, `*`, `?` or `[` in its names; its own path has none of these or braces, and it is not the store's data dir or a dir
-directly in it. `taskq show <key>` prints a step's commands; `taskq status` shows "<label>, step i/n" next to it. Its Progress counts
+What a workspace may hold: readable regular files, dirs and links, and no whitespace, control characters, `*`, `?` or `[` in its
+names; its own path has none of these or braces, and it is not the store's data dir or a dir directly in it. `taskq show <key>` prints
+a step's commands; `taskq status` shows "<label>, step i/n" next to it. Its Progress counts
 workspace steps by dir, not by label: rows start one level below the common parent of all workspace dirs, and the row with most
 tasks is split into the level below while the rows stay within `SUMMARY_DIRS` (`queue/taskstate.py`). `taskq status <words>`
 matches labels as well as keys and counts the matches per dir holding their workspaces. Other steps of a single task that is done
 or not queued yet share one "other steps" row at the end; one with a task running, waiting, failed or otherwise unfinished keeps its
 own.
 
+A link must point to a readable file or dir that exists outside the workspace dir (not into it, nor to a dir holding it), and not to the
+store's data dir or a path directly in it; a hidden path (any part starting with `.`) or one holding the home dir is never sent. What it points to (its real path) goes to that path's own place on the executor,
+`R/data/<exec_rel>` (the same rule as the workspace dir), like any input: once per executor, shared by the tasks there, skipped when
+size and mtime match, and cleaned up through cold (a linked dir is a view). The copy gets a link at the same place pointing there
+(site_ops `ws_links`, after `place`: an executor whose bundle lacks it fails the stage, which is retried). Links are never brought
+back and never count as conflicts: fetch leaves the workspace's links as they are, and refuses a result that puts a file or dir where
+a link was sent or would write or delete through a link of the workspace dir. When what a link points to changed on the store while
+another unfinished task on that executor still reads the old version, the stage is held until that task is done (relay state `in_use`;
+`taskq show` says by which task).
+
+`after` lists workspace dirs (relative to this one, or absolute) that must have every step done before any step of this one is sent; a
+link into another workspace (the nearest dir above its target with a pipeline file, recorded in `.taskq/linked.json` when a step is
+queued or staged) adds that workspace the same way. The hub sends no step while one of them has steps left or its last copy is still
+on an executor; `taskq show` and `taskq plan` say "waiting for <dir> (k/n steps done)", or which of its steps failed (the waiting one
+stays held until that is fixed). `taskq submit` refuses an `after` entry that is not another workspace and a cycle through after and
+links.
+
 ### Store and site_ops
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
 for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
@@ -626,7 +643,8 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
   `place` writes the task's small text inputs and checks every file again under the executor's lock (`R/state/data.lock`); anything
   still missing fails the stage, which is retried, and the task is added to that queue only after that check. A stage interrupted
   halfway sends only what is not there yet when it runs again. A task's `views` are the input dirs it reads whole, `placed` its input
-  files outside them; the hub keeps both, and the list of input files, in its record of the task.
+  files outside them; the hub keeps both, and the list of input files, in its record of the task. What a workspace's links point to
+  is an input of its steps the same way (Workspaces).
 - **cleanup** (`gc`, `queue/relay_store.py`): dropping a task removes its outputs and cleanup paths at once (those no other task uses);
   its input paths no other task uses go cold (relay state `cold`, with the time). When a machine with a `budget` has less free space than
   the first item, each pass removes its cold paths oldest first until that much is free again; paths a staged task uses are never

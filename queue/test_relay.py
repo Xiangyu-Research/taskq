@@ -1723,6 +1723,111 @@ def test_ws():
        "logs and the dirs it leaves empty, nothing else; the second step sees the first step's results and the deleted file stays deleted")
 
 
+def test_ws_links():
+    """Workspace links end to end: what a link points to (a file in the store data dir, a dir outside it) is placed at its own path over
+    there and the copy gets links to it; an executor whose bundle lacks ws_links fails the stage before the task is added (the copy
+    placed halfway is not run) and the next stage finishes it; the sent list names the links; a changed target another unfinished task
+    there still reads holds the stage until that one is done; fetched back, the links stay as they are here."""
+    import ws as WS
+    D = os.path.join(RROOT, "data")
+    shared, outside = os.path.join(TN.ROOT, "shared", "lk"), os.path.join(T, "outside_ds")
+    TN.wb(os.path.join(shared, "f.txt"), b"F1")
+    TN.wb(os.path.join(outside, "d", "g.txt"), b"G")
+    steps = [dict(cmd=["cat in/f.txt ds/d/g.txt > out.txt"], env=["pt"], device="cpu")]
+    specs = {}
+    for w in ("wsL1", "wsL2"):
+        w = os.path.join(TN.ROOT, "proj", w)
+        TN.wb(os.path.join(w, proto.WS_FILE), b"")
+        TN.wb(os.path.join(w, "keep.txt"), b"k")
+        os.makedirs(os.path.join(w, "in"))
+        os.symlink(os.path.join(shared, "f.txt"), os.path.join(w, "in", "f.txt"))
+        os.symlink(outside, os.path.join(w, "ds"))
+        sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, TN.ROOT))
+        specs[sp["key"]] = sp
+    RT.lookup = lambda k: specs[k]
+    k1, k2 = sorted(specs)
+    sp1, ws1 = specs[k1], specs[k1]["ws"]
+    copy = os.path.join(D, sp1["out"])
+    odir = f"{proto.ABS}/{os.path.realpath(outside).lstrip('/')}"
+    relay.taskq.ST().claim_new(k1, dict(worker=NAME))
+    real_op = RM.op
+    with patched(RM, op=lambda n, what, *a, **kw: real_op(n, "ws_links_unknown" if what == "ws_links" else what, *a, **kw)):
+        try:
+            RT.stage(NAME, k1, nice=5, say=lambda m: None)
+            raise AssertionError("an executor without ws_links must fail the stage")
+        except (RuntimeError, RT.RelayError) as e:
+            assert "usage" in str(e), e
+    assert os.path.isfile(os.path.join(copy, "keep.txt")) and not os.path.lexists(os.path.join(copy, "in", "f.txt"))
+    assert k1 not in ST.keys_of(ST.load_state(), NAME) and k1 not in RM.op(NAME, "states", None) and not os.path.exists(os.path.join(ws1, proto.WS_SENT))
+    ok("workspace links: an executor whose bundle has no ws_links fails the stage loudly; the copy placed halfway has no links, no "
+       "record, no sent list and is not in that queue")
+    assert RT.stage(NAME, k1, nice=5, say=lambda m: None) == k1
+    assert os.readlink(os.path.join(copy, "in", "f.txt")) == "../../../shared/lk/f.txt" and os.path.realpath(os.path.join(copy, "ds")) == os.path.join(os.path.realpath(D), odir)
+    sent = json.load(open(os.path.join(ws1, proto.WS_SENT)))
+    assert sent["links"] == [["ds", odir], ["in/f.txt", "shared/lk/f.txt"]] and sorted(f[0] for f in sent["files"]) == ["keep.txt", proto.WS_FILE], sent
+    rec = ST.keys_of(ST.load_state(), NAME)[k1]
+    assert rec["views"] == [odir] and "shared/lk/f.txt" in rec["placed"], rec
+    ok("workspace links: the next stage places the targets at their own paths (store data dir: same path; elsewhere abs/), the copy "
+       "gets relative links to them; the sent list names the links, not the linked files; the record "
+       "holds the targets as inputs (view, placed)")
+
+    time.sleep(0.01)
+    TN.wb(os.path.join(shared, "f.txt"), b"F2-new")
+    relay.taskq.ST().claim_new(k2, dict(worker=NAME))
+    said = []
+    assert RT.stage(NAME, k2, nice=5, say=said.append) is None, said
+    h = RT.holds(ST.load_state(), NAME).get(k2) or {}
+    assert h.get("by") == [k1] and open(os.path.join(D, "shared/lk/f.txt")).read() == "F1" and k2 not in RM.op(NAME, "states", None), (h, said)
+    st = ST.load_state()
+    acts, _ = relay.plan(S0([mtask(k1), mtask(k2)]), NAME, RS(rtask(k1, "claimed", "1")), st)
+    assert ("stage", k2) not in ops(acts) and ("beat", k2) in ops(acts), acts
+    acts, _ = relay.plan(S0([mtask(k1), mtask(k2)]), NAME, RS(rtask(k1, "done")), st)
+    assert ("stage", k2) in ops(acts), acts
+    ok("workspace links: a target changed on the store while an unfinished task there reads the old one -> the stage is held (the old "
+       "file stays, nothing added), and the pass does not stage it again until that task is done")
+
+    r = subprocess.run(["bash", "-c", sp1["cmd"]], cwd=copy, capture_output=True, text=True)
+    assert r.returncode == 0 and open(os.path.join(copy, "out.txt")).read() == "F1G", r.stderr
+    TN.wb(os.path.join(D, "logs", "tasks", S.safe(k1) + "__77_part1.log"), b"log")
+    RT.fetch(NAME, k1, say=said.append)
+    assert open(os.path.join(ws1, "out.txt")).read() == "F1G" and os.readlink(os.path.join(ws1, "in", "f.txt")) == os.path.join(shared, "f.txt")
+    assert os.readlink(os.path.join(ws1, "ds")) == outside and os.path.exists(os.path.join(ws1, proto.WS_DONE, "1"))
+    assert not any(".from-" in f for f in os.listdir(ws1)) and not any("conflict" in m for m in said), said
+    ok("workspace links: the step reads through the links; fetched back, its results are merged and the links stay as they are here (not taken, no conflicts)")
+    assert RT.drop_remote(NAME, k1) is None
+    relay.taskq.ST().claim_drop(k1)
+    assert RT.stage(NAME, k2, nice=5, say=lambda m: None) == k2 and open(os.path.join(D, "shared/lk/f.txt")).read() == "F2-new"
+    assert not RT.holds(ST.load_state(), NAME)
+    assert RT.drop_remote(NAME, k2) is None
+    relay.taskq.ST().claim_drop(k2)
+    ok("workspace links: once that task is done the held stage goes through with the new file and the hold is forgotten")
+
+
+def test_ws_waits():
+    """A workspace step waiting for another workspace (pipeline after) is not assigned (the reason goes to the placement record), and one
+    already claimed but not yet over there is handed back with the reason."""
+    import ws as WS
+    a, b = os.path.join(T, "wait_ws", "a"), os.path.join(T, "wait_ws", "b")
+    TN.wb(os.path.join(b, proto.WS_FILE), b'[[step]]\ncmd = "x"\nenv = "e"\n')
+    TN.wb(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncmd = "x"\nenv = "e"\n')
+    ka = WS.key_of(os.path.realpath(a), 1)
+    why = f"waiting for {os.path.realpath(b)} (0/1 steps done; none of its steps is in the hub queue)"
+
+    def probe(what, data, **kw):
+        return {p: dict(n=1, newest=None, size=1e6) for p in data["pats"]}
+    placed = {}
+    with sites_as({}), patched(relay.RM, store_op=probe):
+        out, _ = relay.assign(S0([mtask(ka, "free", None, recipe=proto.WS_RECIPE)]), {NAME: dict(rs=RS(), st={})}, {}, placed)
+    assert out == {NAME: []} and placed["waits"] == {ka: why} and placed["keys"][ka] == why, (out, placed)
+    acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE)]), NAME, RS(), {})
+    assert [(x["op"], x["key"], x.get("why")) for x in acts] == [("release", ka, why)], acts
+    TN.wb(os.path.join(b, proto.WS_DONE, "1"), b"")
+    acts, _ = relay.plan(S0([mtask(ka, recipe=proto.WS_RECIPE)]), NAME, RS(), {})
+    assert ops(acts) == [("beat", ka), ("stage", ka)], acts
+    ok("workspace waits: a step whose workspace waits for another is not assigned (reason recorded for taskq show), a claimed one not "
+       "yet over there is handed back with it; once the other is done it is staged")
+
+
 def test_outputs_used():
     """Status out_used: only the queued tasks' out dirs (hard links once, symlinks not counted); other results in the data dir,
     missing and bad paths are ignored."""
@@ -2376,6 +2481,8 @@ if __name__ == "__main__":
     test_err_tail()
     psp = test_e2e_path(test_e2e())
     test_ws()
+    test_ws_links()
+    test_ws_waits()
     test_outputs_used()
     test_env_remote()
     test_env_problem()
