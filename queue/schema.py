@@ -161,7 +161,7 @@ WS_FIELDS = {
 }
 WS_STEP_FIELDS = {
     "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),
-    "env": ("strs", REQUIRED, "env name (one or several: the worker must have all, the first is activated)"),
+    "env": ("strs", REQUIRED, "env name (one or several: the worker must have all, the first is activated), or an env file in the workspace (.yml / .yaml, an env spec)"),
     "device": ("device", "gpu", "gpu (needs a GPU) or cpu"),
     "res": ("dict", {}, "resources, as a recipe's res"),
     "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device"),

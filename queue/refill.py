@@ -130,10 +130,13 @@ class Site:
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help);
     drained {kind: why}: kinds drained there (taskq drain on the machine, or on every worker of that kind), which take no task;
-    cap {kind: the machine's ready}."""
+    cap {kind: the machine's ready}; ws {env: dict(state, why)}: envs made from workspace env files there (envs.ws_view), which any
+    executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
-    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None, cap=None):
+    def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None, cap=None,
+                 ws=None):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
+        self.ws, self.builds = dict(ws or {}), set()
         self.root, self.keep, self.busy = root, keep, busy
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.drained, self.cap = dict(drained or {}), dict(cap or {})
@@ -147,6 +150,18 @@ class Site:
         """Tasks of kind k beyond its free slots per ready slot: lower = less loaded."""
         return -self.left(k) / max(self.cap.get(k, 1), 1)
 
+    def env_wait(self, ws):
+        """Envs made from workspace env files that are not ready here → Why: a failed build (envfail), else building or to be
+        built (envbuild, recorded in builds)."""
+        ES = proto.ENV_STATE
+        st = {e: self.ws.get(e) or {} for e in sorted(ws)}
+        bad = {e: d.get("why") or d.get("state") for e, d in st.items() if d.get("state") in (ES["failed"], ES["nospace"])}
+        if bad:
+            return Why("envfail", "; ".join(f"env {e} failed to build here: {w}" for e, w in bad.items()))
+        todo = {e for e, d in st.items() if d.get("state") != ES["building"]}
+        self.builds |= todo
+        return Why("envbuild", f"env {', '.join(st)} " + ("not built here yet, building it" if todo else "being built here") + " (taskq jobs)")
+
     def fit(self, t, sp, sizes, planned):
         """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
         GB already planned this pass}; space reserved for yielded tasks is added back."""
@@ -156,8 +171,14 @@ class Site:
         if k in self.drained:
             return Why("drained", f"{k} workers drained ({self.drained[k]})")
         envs = S.envs_of(sp)
-        if not envs or not set(envs) <= self.envs:
-            return Why("env", f"env {', '.join(sorted(set(envs) - self.envs)) or '(not set)'} not ready")
+        miss = set(envs) - self.envs
+        ws = {e for e in miss if proto.is_ws_env(e)}
+        if not envs or miss - ws:
+            return Why("env", f"env {', '.join(sorted(miss - ws)) or '(not set)'} not ready")
+        have = (M.MACHINES.get(self.name) or {}).get("envs") or {}
+        nob = sorted(e for e in ws if M.spec_base(e) and M.spec_base(e) not in have)
+        if nob:
+            return Why("env", f"env {nob[0]} builds on {M.spec_base(nob[0])}, which is not among its envs")
         swap = None
         if t["nice"] >= 0 and self.room[k] <= 0:
             swap = next((x for x in self.idle.get(k, []) if x["nice"] > t["nice"]), None)
@@ -175,6 +196,8 @@ class Site:
         why = self.block(t["key"], sp) if self.block else None
         if why:
             return Why("block", why)
+        if ws:
+            return self.env_wait(ws)
         planned[self.root[0]] = planned.get(self.root[0], 0.0) - back + out + gb
         if swap:
             self.idle[k] = []  # one swap per kind per pass
@@ -195,6 +218,7 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
     queue order. A task with nice < 0 needs no free slot but goes to an executor with one first (Site.left), else to the least
     loaded (Site.load), so a batch of them spreads over the executors instead of piling onto the first.
+    Executors that have its workspace-file envs built come first; the first other one it fits on builds them (Site.env_wait) and it waits.
     -> dict(why={key: why it was not sent this pass} (text for display),
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
     nowhere=[keys whose every candidate released it as unable to run it (skips; taskq retry clears them)],
@@ -232,18 +256,21 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
         if not live:
             why[t["key"]] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
             return
-        data = sp.get("inputs") or []
-        live.sort(key=lambda n: not all(p in sites[n].ready for p in data))  # inputs already there first; the rest by preference
+        data, wse = sp.get("inputs") or [], {e for e in S.envs_of(sp) if proto.is_ws_env(e)}
+        live.sort(key=lambda n: (not wse <= sites[n].envs, not all(p in sites[n].ready for p in data)))  # envs and inputs already there first; the rest by preference
         if t["nice"] < 0:
             k = kind_of(sp)
             live.sort(key=lambda n: (sites[n].left(k) <= 0, max(sites[n].load(k), 0.0)))
-        fails = []
+        fails, sent = [], False
         for n in live:
             r = sites[n].fit(t, sp, sizes, planned)
-            if r is None:
+            sent = r is None
+            if sent:
                 break
             fails.append((n, r))
-        else:
+            if r.kind == "envbuild":
+                break
+        if not sent:
             why[t["key"]] = "; ".join(f"{n}: {r}" for n, r in fails)
             by_site[t["key"]] = [(n, str(r)) for n, r in fails]
             if all(r.kind == "noroom" for _, r in fails):
@@ -270,13 +297,13 @@ def data_sizes(paths, probe):
 
 
 # ---------------- hub jobs ----------------
-def add(step, key, cmd, to, label):
+def add(step, key, cmd, to, label, **meta):
     """Start cmd on the hub as the job f"{step}:{key}" in cfg.state(proto.JOBS) (queue/jobs.py; at most one runs per step and
     key) → its id; its end wakes taskq hub run (a file in its wake dir). to: the machine it is for; label: what it does, in
-    words. jobs.Busy when that one runs already."""
+    words; meta: more fields for the job's record. jobs.Busy when that one runs already."""
     import jobs
     return jobs.start(cfg.state(proto.JOBS), f"{step}:{key}", cmd, cwd=cfg.REPO, step=step, key=key, to=to, label=label,
-                      wake=cfg.state(proto.WAKE))
+                      wake=cfg.state(proto.WAKE), **meta)
 
 
 # ---------------- Slurm top-up ----------------

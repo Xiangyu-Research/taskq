@@ -205,16 +205,16 @@ def cli(*argv, states=None, build=None, add=None):
 
 
 adds = []
-rc, out = cli("env", "tsite", add=lambda *a: adds.append(a) or 41)
+rc, out = cli("env", "tsite", add=lambda *a, **k: adds.append(a) or 41)
 ok("taskq site env <machine>: starts one hub job (step env_build, key the machine) that runs --wait, prints its id and how to follow it, returns",
    rc == 0 and len(adds) == 1 and adds[0][:2] == (proto.ENV_BUILD, "tsite") and adds[0][3] == "tsite"
    and adds[0][2].endswith("envs_cli.py env tsite --wait") and "job 41" in out and "taskq jobs" in out and "taskq site env tsite -n" in out, (adds, out))
 adds.clear()
-rc, out = cli("env", "tsite", "alt", "base", add=lambda *a: adds.append(a) or 42)
+rc, out = cli("env", "tsite", "alt", "base", add=lambda *a, **k: adds.append(a) or 42)
 ok("named envs go into the job's command", rc == 0 and adds[0][2].endswith("env tsite alt base --wait"), adds)
 
 
-def busy(*a):
+def busy(*a, **k):
     raise jobs.Busy("env_build:tsite is already running (job 41)")
 
 
@@ -256,9 +256,103 @@ ok("-n without an env: each env's state, nothing started", rc == 0 and "base\tok
 M.MACHINES.clear()
 M.MACHINES.update(SAVE_M)
 
+# ---------- an env named by a workspace's env file: locked once per content ----------
+SAVE_STATE = os.environ.get("TASKQ_STATE")
+os.environ["TASKQ_STATE"] = fixture.tmpdir(prefix="state.", dir=os.environ.get("TMPDIR"))
+import envlock  # noqa: E402
+import json  # noqa: E402
+import time  # noqa: E402
+locked, lock_fail = [], []
+
+
+class FakeLocker:
+    def __init__(self, log=None, **kw):
+        pass
+
+    def lock(self, env, v="default"):
+        if lock_fail:
+            raise envlock.LockError(lock_fail[0])
+        locked.append((env, v))
+        y = open(M.spec_path(env), "rb").read()
+        with open(M.lock_path(env, v), "w") as f:
+            json.dump(dict(name=env, variant=v, spec_sha256=hashlib.sha256(y).hexdigest()), f)
+
+
+SAVE_LK = envlock.Locker
+envlock.Locker = FakeLocker
+WSD = fixture.tmpdir(prefix="ws.", dir=os.environ.get("TMPDIR"))
+open(f"{WSD}/environment.yml", "w").write('python: "3.12"\npip: [six]\n')
+open(f"{WSD}/bad.yml", "w").write("pip: [six]\n")
+try:
+    e1 = E.ws_env(WSD, "environment.yml")
+    e1b = E.ws_env(WSD, "environment.yml")
+    ok("an env file: named ws- and the start of its sha256, spec kept in the hub state, locked once", proto.is_ws_env(e1)
+       and e1 == proto.WS_ENV_PREFIX + hashlib.sha256(open(f"{WSD}/environment.yml", "rb").read()).hexdigest()[:proto.WS_ENV_HASH]
+       and M.spec_path(e1).startswith(os.environ["TASKQ_STATE"]) and e1b == e1 and locked == [(e1, "default")], locked)
+    W2 = fixture.tmpdir(prefix="ws2.", dir=os.environ.get("TMPDIR"))
+    shutil.copy(f"{WSD}/environment.yml", W2)
+    ok("same content from another workspace: the same env, no new lock", E.ws_env(W2, "environment.yml") == e1
+       and len(locked) == 1)
+    open(f"{WSD}/environment.yml", "a").write("# changed\n")
+    e2 = E.ws_env(WSD, "environment.yml")
+    ok("changed content: a new env, locked", e2 != e1 and locked[-1] == (e2, "default"))
+    ok("lock=False: the name only, nothing locked", E.ws_env(WSD, "environment.yml", lock=False) == e2 and len(locked) == 2)
+    msgs = {}
+    for what, rel in (("missing", "nosuch.yml"), ("outside", "../x.yml"), ("bad spec", "bad.yml")):
+        try:
+            E.ws_env(WSD, rel)
+        except E.EnvError as e:
+            msgs[what] = str(e)
+    ok("not a file in the workspace, or a bad spec → EnvError naming the file", "no such file inside the workspace" in msgs.get("missing", "")
+       and "no such file inside the workspace" in msgs.get("outside", "") and "got none" in msgs.get("bad spec", "")
+       and msgs["bad spec"].startswith("env bad.yml: "), msgs)
+    open(f"{WSD}/environment.yml", "a").write("# again\n")
+    lock_fail.append("no such package: six==99")
+    try:
+        E.ws_env(WSD, "environment.yml")
+        msg = ""
+    except E.EnvError as e:
+        msg = str(e)
+    ok("a failed lock → EnvError with the lock's reason", "locking it (default) failed" in msg and "six==99" in msg, msg)
+    lock_fail.clear()
+    ok("a plain env name is not an env file", not E.ws_file("base") and E.ws_file("environment.yml") and E.ws_file("e.yaml")
+       and not proto.is_ws_env("base") and not proto.is_ws_env("ws-xyz"))
+    M.MACHINES["tsite"] = dict(label="test", hostname=r"tsite-host", ssh="tsite", scheduler="resident", root="/r/x1",
+                               envs={"base": ("spec", "cu128")}, workers=[dict(gpu="0")])
+    ok("a workspace env activates on any executor as a spec env", M.activate("tsite", e1).endswith(f"source /r/x1/envs/{e1}/.activate")
+       and M.activate("tsite", "nosuch") is None)
+    tq_ = [dict(state="free", spec=dict(env=[e1, "base"])), dict(state=proto.S_DONE, spec=dict(env=e2)), dict(state="free", spec=dict(env="base"))]
+    ok("ws_of: the workspace envs of tasks not done", E.ws_of(tq_) == [e1])
+    hv = M.spec_hash(e1)
+    jobs_ = [dict(id="j1", name=f"{proto.ENV_BUILD}:tsite", envs=[e1], state="running", started=time.time() + 5)]
+    row = dict(ok="", failed="", building="", active=False)
+    v = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], jobs_)
+    ok("ws_view: not built, a build job running → building", v[e1]["state"] == proto.ENV_STATE["building"], v)
+    v = E.ws_view("tsite", dict(envs_st={e1: dict(row, ok=hv, active=True)}, now=time.time()), [e1], jobs_)
+    ok("ws_view: built (.ok matches) → ok", v[e1]["state"] == proto.ENV_STATE["ok"], v)
+    save_tail = jobs.tail
+    jobs.tail = lambda d, jid, n=50: "== build\nERROR: No matching distribution found for six==99\n== exit 1\n"
+    try:
+        jf = [dict(jobs_[0], state="failed", rc=1)]
+        v = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], jf)
+        old = E.ws_view("tsite", dict(envs_st={e1: row}, now=time.time()), [e1], [dict(jf[0], started=0)])
+    finally:
+        jobs.tail = save_tail
+    ok("ws_view: the build job failed since the lock → failed, why = the end of its output and the log command",
+       v[e1]["state"] == proto.ENV_STATE["failed"] and "No matching distribution" in v[e1]["why"] and "taskq jobs log j1" in v[e1]["why"], v)
+    ok("ws_view: a failed job from before the lock does not count", old[e1]["state"] != proto.ENV_STATE["failed"], old)
+finally:
+    envlock.Locker = SAVE_LK
+    if SAVE_STATE is None:
+        os.environ.pop("TASKQ_STATE", None)
+    else:
+        os.environ["TASKQ_STATE"] = SAVE_STATE
+
+M.MACHINES.clear()
+M.MACHINES.update(SAVE_M)
+
 # ---------- lock files: offline builds ----------
 import base64  # noqa: E402
-import json  # noqa: E402
 import zipfile  # noqa: E402
 import relay_remote as RM  # noqa: E402
 

@@ -129,10 +129,11 @@ def scan(path, links=None):
     return total
 
 
-def load(path, data=None):
+def load(path, data=None, lock=True):
     """Workspace dir (real absolute path) -> dict(label, steps, bytes): the pipeline file's fields with the defaults of schema.WS_FIELDS
-    and WS_STEP_FIELDS filled (cmd, env and place as lists), bytes the size of its files. data: the store's data dir (None: read it
-    from the machine table). Anything that keeps it from being queued -> WsError."""
+    and WS_STEP_FIELDS filled (cmd, env and place as lists; an env file of the workspace as the env made from it, env_files), bytes the
+    size of its files. data: the store's data dir (None: read it from the machine table); lock=False: env files are named, not locked.
+    Anything that keeps it from being queued -> WsError."""
     import tomllib
     import check
     import schema
@@ -175,12 +176,24 @@ def load(path, data=None):
     out = []
     for st in steps:
         st = schema.defaults(schema.WS_STEP_FIELDS, st)
-        st.update(cmd=as_list(st["cmd"]), env=as_list(st["env"]), place=None if st["place"] is None else as_list(st["place"]))
+        st.update(cmd=as_list(st["cmd"]), env=env_files(path, as_list(st["env"]), lock), place=None if st["place"] is None else as_list(st["place"]))
         out.append(st)
     links = {}
     w = dict(label=doc.get("label"), steps=out, bytes=scan(path, links))
     w.update(waits_in(path, doc, links, data))
     return w
+
+
+def env_files(path, envs, lock=True):
+    """A step's envs -> the same with each env file of the workspace (envs.ws_file) replaced by the env made from it (envs.ws_env,
+    locked there unless lock=False); one that does not lock -> WsError."""
+    import cfg
+    cfg.mtab()
+    import envs as EV
+    try:
+        return [EV.ws_env(path, e, lock) if EV.ws_file(e) else e for e in envs]
+    except EV.EnvError as e:
+        raise WsError(str(e)) from None
 
 
 def link_target(path, rel):
@@ -405,7 +418,7 @@ def submit(argv):
         return rc
     try:
         data = store_data()
-        w = load(path, data)
+        w = load(path, data, lock=not a.dry_run)
         n = len(w["steps"])
         for i in range(1, n + 1):
             step_params(path, i, w, data)

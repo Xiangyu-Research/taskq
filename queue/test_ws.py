@@ -19,6 +19,7 @@ queue is a temp state dir and taskq.py add really runs.
     python3 queue/test_ws.py
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -180,6 +181,41 @@ if not os.access(os.path.join(W1, "train.py"), os.R_OK):
     why = refused(W1)
     ok(f"load refuses: an unreadable file ({why})", why is not None and "train.py" in why)
 os.chmod(os.path.join(W1, "train.py"), 0o644)
+
+
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
+import envlock  # noqa: E402
+locked = []
+
+
+class FakeLocker:
+    def __init__(self, log=None, **kw):
+        pass
+
+    def lock(self, env, v="default"):
+        locked.append((env, v))
+        if "nosuch" in open(M.spec_path(env)).read():
+            raise envlock.LockError("no such package: nosuch")
+        with open(M.lock_path(env, v), "w") as f:
+            json.dump(dict(name=env, variant=v, spec_sha256=hashlib.sha256(open(M.spec_path(env), "rb").read()).hexdigest()), f)
+
+
+SAVE_LK, envlock.Locker = envlock.Locker, FakeLocker
+try:
+    ENVP = '[[step]]\ncmd = "python a.py"\nenv = "environment.yml"\n'
+    WE = workspace("proj/wenv", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [six]\n')))
+    rc, out = submit(WE, "-n")
+    ok(f"submit -n with an env file: names the env made from it, locks nothing ({out.strip()})", rc == 0 and ", env ws-" in out and locked == [])
+    e = ws.load(WE, DATA)["steps"][0]["env"]
+    ok("load: a step's env file becomes the env made from its content, locked on the hub", len(e) == 1 and P.is_ws_env(e[0])
+       and locked == [(e[0], "default")] and os.path.isfile(M.spec_path(e[0])), (e, locked))
+    ok("load again, same content: same env, no new lock", ws.load(WE, DATA)["steps"][0]["env"] == e and len(locked) == 1)
+    why = refused(workspace("proj/wenv_missing", ENVP, files=(("a.py", ""),)))
+    ok(f"load refuses: an env file not in the workspace ({why})", why is not None and "environment.yml: no such file inside the workspace" in why)
+    why = refused(workspace("proj/wenv_lock", ENVP, files=(("a.py", ""), ("environment.yml", 'python: "3.12"\npip: [nosuch]\n'))))
+    ok(f"load refuses: an env file that does not lock, with the lock's reason ({why})", why is not None and "no such package: nosuch" in why)
+finally:
+    envlock.Locker = SAVE_LK
 
 # ---- 3. submit ----
 K1, K2, K3 = (ws.key_of(W1, i) for i in (1, 2, 3))

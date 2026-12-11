@@ -727,6 +727,10 @@ ETA_FILES = dict(raw="raw", pred="predictions.jsonl", starts="starts.json", runn
 WHEELHOUSE = "wheelhouse"      # under the state dir: each locked file wheelhouse/<first 2 of sha256>/<sha256>
 ENVLOCK_TOOLS = "envlock"      # under the state dir: the standalone Python and micromamba that taskq env lock unpacks
 LOCK_SUFFIX = ".lock.json"     # lock next to an env description <name>.<variant>.lock.json
+WS_ENVS = "ws_envs"            # under the state dir: <name>.yml and its locks of the envs workspace steps name by a file (sites/envs.py ws_env)
+WS_ENV_PREFIX = "ws-"          # such an env's name: this, then the first WS_ENV_HASH hex digits of the file's sha256
+WS_ENV_HASH = 12
+WS_ENV_SUFFIXES = (".yml", ".yaml")  # a workspace step's env ending in one of these is a file in the workspace, not an env name
 LOCK_FORMAT = 2
 LOCK_TOP = ("format", "name", "variant", "spec_sha256", "platform", "base", "python", "micromamba", "conda", "pip", "tools", "created")
 LOCK_PYTHON = ("version", "release", "url", "fn", "size", "sha256")  # a Python env's standalone Python (install_only tarball)
@@ -739,6 +743,12 @@ LOCK_UNHASHED = ("created",)   # keys removed when hashing (the description's ha
 def wheel(h):
     """sha256 -> relative path under the state dir."""
     return f"{WHEELHOUSE}/{h[:2]}/{h}"
+
+
+def is_ws_env(name):
+    """Whether an env name is one made from a workspace's env file (WS_ENV_PREFIX and WS_ENV_HASH hex digits)."""
+    n = str(name or "")
+    return n.startswith(WS_ENV_PREFIX) and len(n) == len(WS_ENV_PREFIX) + WS_ENV_HASH and all(c in "0123456789abcdef" for c in n[len(WS_ENV_PREFIX):])
 
 
 # ---------------- one task's history (taskq show --log, queue/tasklog.py) ----------------
