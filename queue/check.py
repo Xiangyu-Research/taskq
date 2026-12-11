@@ -39,6 +39,7 @@ try:  # wrong or duplicate plugin tables raise on import; report them as a plugi
 except Exception as e:  # noqa: BLE001
     PLUGIN_ERR = e
 import schema  # noqa: E402
+import switches  # noqa: E402
 
 GROUPS = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps", "inputs", "raw", "bundle")
 SLOW = ("inputs", "raw", "bundle")
@@ -110,6 +111,7 @@ TYPES = {  # type name -> (check, how to write it)
     "num?": (lambda v: v is None or _num(v), "a number or None"),
     "bool": (lambda v: isinstance(v, bool), "True / False"),
     "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
+    "window?": (switches.window_ok, '("HH:MM", "HH:MM") with two different times, or None'),
     "dict": (lambda v: isinstance(v, dict), "a dict"),
     "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
     "regex": (_regex, "a regex"),

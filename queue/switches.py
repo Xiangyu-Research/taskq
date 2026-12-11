@@ -7,7 +7,8 @@
 
 Names, targets and values: proto.SWITCHES. Every change is one transaction with its event (source "switch"); an expired switch
 stops counting at once and the next pass removes it with an event. Reading never raises: no hub database (an executor, a
-test without TASKQ_DB) means none is set. Executors get their part (drain) from relay.push_switches."""
+test without TASKQ_DB) means none is set. Executors get their part (drain) from relay.push_switches. A worker outside its window
+(WORKER_FIELDS) is drained by each pass until the window starts (window_drains)."""
 import argparse
 import getpass
 import json
@@ -200,6 +201,56 @@ def prune(now=None):
     for r in all_rows():
         if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now):
             out.append(f"switch {r['name']} {r['target']} {r['value']} ended (set until {when(r['until'])})".replace("  ", " "))
+    return out
+
+
+# ---------------- worker windows (WORKER_FIELDS window) ----------------
+def minute(s):
+    """"HH:MM" → minutes after midnight; anything else → None."""
+    h, _, m = s.partition(":") if isinstance(s, str) else ("", "", "")
+    ok = len(h) == len(m) == 2 and h.isdigit() and m.isdigit() and int(h) < 24 and int(m) < 60
+    return int(h) * 60 + int(m) if ok else None
+
+
+def window_ok(v):
+    return v is None or isinstance(v, (tuple, list)) and len(v) == 2 and None not in map(minute, v) and v[0] != v[1]
+
+
+def in_window(v, now=None):
+    """now (hub local time) is inside window v: from its start up to its end, which may cross midnight; None = always."""
+    if v is None:
+        return True
+    lt = time.localtime(time.time() if now is None else now)
+    t, s, e = lt.tm_hour * 60 + lt.tm_min, minute(v[0]), minute(v[1])
+    return s <= t < e if s < e else t >= s or t < e
+
+
+def next_at(hm, now=None):
+    """The next time of day hm ("HH:MM", hub local time) after now → epoch seconds."""
+    now = time.time() if now is None else now
+    lt, (h, m) = time.localtime(now), divmod(minute(hm), 60)
+    t = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
+    return t if t > now else time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, h, m, 0, 0, 0, -1))
+
+
+def window_drains(dry=False, now=None):
+    """Each pass, before sending: drain ("on", by proto.WINDOW_BY) every worker outside its window until the window next starts,
+    unless that worker or its machine is drained already → messages; dry: what it would do."""
+    import cfg
+    M = cfg.mtab()
+    now = time.time() if now is None else now
+    out = []
+    for name in M.executors():
+        for w in M.workers(name):
+            v, target = w.get("window"), f"{name}/{w['name']}"
+            if not window_ok(v):
+                raise ValueError(f"{target}: window must be (\"HH:MM\", \"HH:MM\") with different times, got {v!r}")
+            if in_window(v, now) or drained(name, w["name"], now):
+                continue
+            until, why_ = next_at(v[0], now), f"outside its window {v[0]}-{v[1]}"
+            if not dry:
+                put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now)
+            out.append(f"{'would drain' if dry else 'drained'} {target} ({why_}) until {when(until)}")
     return out
 
 

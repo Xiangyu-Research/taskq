@@ -860,10 +860,11 @@ def nobody(ctq):
 
 
 def run_all(s, dry=False, times=None):
-    """Called by health.py → (messages, stuck {problem id: text}). Read and prepare each executor (prepare), assign unclaimed
-    hub tasks to them in one go (assign), then act per machine (finish). times: a dict that gets each part's seconds
-    (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare; the store and other code_only machines
-    got theirs at the start of the pass (update_code). s["unread"]: the executors whose status this pass could not read."""
+    """Called by health.py → (messages, stuck {problem id: text}). Drain workers outside their window (switches.window_drains),
+    read and prepare each executor (prepare), assign unclaimed hub tasks to them in one go (assign), then act per machine (finish).
+    times: a dict that gets each part's seconds (prepare:<machine>, assign, finish:<machine>). Executors get their bundle in prepare;
+    the store and other code_only machines got theirs at the start of the pass (update_code). s["unread"]: the executors whose status
+    this pass could not read."""
     events, stuck, ctxs = [], nobody((s.get("taskq") or {}).get(M.hub())), {}
     times = {} if times is None else times
     t0 = [time.time()]
@@ -875,6 +876,10 @@ def run_all(s, dry=False, times=None):
     s["unread"] = [n for n in M.executors() if not M.paused(n)]
     if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
         return events, stuck
+    try:
+        events += switches.window_drains(dry)
+    except Exception as e:  # noqa: BLE001
+        stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
     for name in M.executors():
         if M.paused(name):
             continue

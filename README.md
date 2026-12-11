@@ -64,6 +64,8 @@ workspace dir works. The config dir can also be set with `TASKQ_CONFIG`. Each pa
 | the files `experiments` matches | experiment table `EXPERIMENTS`, `FINAL`: what each experiment trains, which steps run after it, where each step may run (`place`) and what it is called in pushes (`label`, `quiet`) |
 
 `taskq machines fields` prints every field with its type, default and meaning. After changing config run `taskq check`.
+A resident worker given `window=("23:00", "09:00")` runs tasks only in those hours (hub time): outside them each pass drains it
+until the window opens again (`taskq switches` shows it), unless it or its machine is drained already.
 
 ## Commands
 

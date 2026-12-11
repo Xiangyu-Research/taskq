@@ -65,6 +65,8 @@ pdir = fixture.project_reading("exps/*/experiments.py")
 edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
 edit("machines.py", "dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),")
+edit("machines.py", 'dict(gpu="0"),', 'dict(gpu="0", window=("9:00", "17:00")),')
+edit("machines.py", 'dict(cpus=8)', 'dict(cpus=8, window=("23:00", "09:00"))')
 edit("machines.py", 'worker_env="base", envs={"base": venv("w0"),', 'worker_env="nope", envs={"base": venv("w0"), "old": ("conda", "x"),')
 edit("machines.py", 'budget=(15, 30), worker_env="base", envs={"base": venv("pt")}', 'budget=(15, 30), worker_env="base", envs={"base": venv("pt")}, workers=[dict(gpu="0")], job_names="nosuch"')
 edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n                        env_job=')
@@ -84,6 +86,9 @@ ok("broken config: exit 1", rc == 1)
 ok("unknown field: names the machine and field, suggests taskq machines fields",
    "MACHINES['site-slurm']: unknown field partition" in err
    and "workers[0] of MACHINES['site-res']: unknown field slot" in err and "taskq machines fields" in err)
+ok("a worker's window: two HH:MM times; a bad one names the worker and the form",
+   "workers[2] of MACHINES['site-res']: window must be (\"HH:MM\", \"HH:MM\") with two different times, or None, got ('9:00', '17:00')" in err
+   and "workers[3] of MACHINES['site-res']" not in err, err)
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
    and "job_names 'nosuch'" in err)

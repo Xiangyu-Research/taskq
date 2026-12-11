@@ -7,6 +7,8 @@
      relay.push_switches writes the executor's copy once, stops running hard-drained resident workers; consumers/drain.py reads
      that copy (admit, tick, expiry);
   4. the command line: drain / pause / queue, each with --clear (no executor contacted: the next pass pushes), and switches.
+  5. worker windows: the field's form, inside / outside (across midnight, at start and end), the pass's drain until the next
+     start (dry: none), never over a drain set by hand, ending on time on the hub and on the executor.
     python3 queue/test_switches.py"""
 import io
 import json
@@ -240,5 +242,68 @@ try:
 except SystemExit as e:
     ok("queue with neither off nor --clear: refused", e.code == 2)
 ok("every change wrote one event", all(x["msg"] for x in evs()) and len([x for x in evs() if x["kind"] == "set"]) >= 10)
+
+# 5. worker windows (WORKER_FIELDS window)
+os.environ["TZ"] = "HUB-8"
+time.tzset()
+day = time.localtime(time.time() + 86400)
+
+
+def at(h, m=0, s=0, d=0):
+    return time.mktime((day.tm_year, day.tm_mon, day.tm_mday + d, h, m, s, 0, 0, -1))
+
+
+ok("window: hub local time, not UTC", time.gmtime(at(23)).tm_hour == 15)
+ok("window_ok: two HH:MM times that differ, or None", all(map(SW.window_ok, (None, ("23:00", "09:00"), ["09:00", "17:30"])))
+   and not any(map(SW.window_ok, (("23:00",), ("24:00", "09:00"), ("9:00", "17:00"), ("23:00", "23:00"), "23:00-09:00",
+                                  (2300, 900), ("23:00", "09:60"), ("23:00", "09:00", "10:00")))))
+NIGHT, DAY = ("23:00", "09:00"), ("09:00", "17:00")
+ok("in_window across midnight: from the start, up to but not at the end",
+   [SW.in_window(NIGHT, at(*x)) for x in ((22, 59, 59), (23,), (3,), (8, 59, 59), (9,), (12,))] == [False, True, True, True, False, False])
+ok("in_window within a day; None = always",
+   [SW.in_window(DAY, at(*x)) for x in ((8, 59), (9,), (16, 59, 59), (17,))] == [False, True, True, False] and SW.in_window(None, at(12)))
+ok("next_at: the next start after now, tomorrow once today's has come",
+   SW.next_at("23:00", at(9)) == at(23) and SW.next_at("23:00", at(23)) == at(23, d=1) and SW.next_at("23:00", at(23, 30)) == at(23, d=1))
+
+wl = M.MACHINES["site-res"]["workers"]
+wl[1]["window"] = NIGHT
+n0 = len(evs())
+out = SW.window_drains(dry=True, now=at(12))
+ok("window_drains dry: says what it would do, sets nothing", len(out) == 1 and out[0].startswith("would drain site-res/gpu0 (outside its window 23:00-09:00)")
+   and SW.drained("site-res", "gpu0", at(12)) is None and len(evs()) == n0, out)
+ok("window_drains inside the window: nothing", SW.window_drains(now=at(23, 30)) == [] and SW.window_drains(now=at(8, 59)) == [] and len(evs()) == n0)
+out = SW.window_drains(now=at(9))
+r = SW.drained("site-res", "gpu0", at(9))
+ok("window_drains outside: drains that worker on, by WINDOW_BY, until the window starts, with one event",
+   len(out) == 1 and r and r["target"] == "site-res/gpu0" and r["value"] == "on" and r["until"] == at(23) and r["by"] == proto.WINDOW_BY
+   and "23:00-09:00" in r["why"] and len(evs()) == n0 + 1 and evs()[-1]["kind"] == "set" and evs()[-1]["site"] == "site-res", (out, r))
+ok("window_drains: the other workers are left alone", SW.drained("site-res", "gpu1", at(9)) is None and SW.drained("site-res", "cpu", at(9)) is None)
+ok("window_drains again: its own drain stands, nothing new", SW.window_drains(now=at(12)) == [] and len(evs()) == n0 + 1
+   and SW.drained("site-res", "gpu0", at(12))["until"] == at(23))
+ok("the drain ends at the window's start on the hub", SW.drained("site-res", "gpu0", at(23)) is None
+   and SW.drained("site-res", "gpu0", at(22, 59))["value"] == "on")
+doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()}, now=at(12))
+os.environ["TASKQ_ROOT"] = root
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(doc, f)
+ok("the executor's copy carries the end time and stops counting at it", doc["drain"][g0["id"]]["until"] == at(23)
+   and DP.entry(w, at(22, 59)) and DP.entry(w, at(23)) is None and DP.entry(w, at(23, 30)) is None, doc)
+os.environ.pop("TASKQ_ROOT")
+SW.prune(at(23))
+ok("prune at the start: removed with an event", SW.get("drain", "site-res/gpu0", at(9)) is None and evs()[-1]["kind"] == "expired")
+for target, value in (("site-res/gpu0", "soft"), ("site-res", "on")):
+    SW.put("drain", target, value, why_="by hand", now=at(12))
+    n0 = len(evs())
+    ok(f"window_drains: a drain set by hand on {target} is not touched", SW.window_drains(now=at(12, 5)) == []
+       and SW.get("drain", target, at(12, 5))["why"] == "by hand" and SW.get("drain", target, at(12, 5))["until"] is None
+       and SW.get("drain", "site-res/gpu0" if target == "site-res" else "site-res", at(12, 5)) is None and len(evs()) == n0)
+    SW.drop("drain", target)
+wl[1]["window"] = ("23:00", "23:00")
+try:
+    SW.window_drains(now=at(12))
+    ok("window_drains: a bad window raises, naming the worker", False, "accepted")
+except ValueError as e:
+    ok("window_drains: a bad window raises, naming the worker", "site-res/gpu0" in str(e), str(e))
+wl[1].pop("window")
 
 fixture.finish()

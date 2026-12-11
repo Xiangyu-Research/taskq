@@ -51,6 +51,7 @@ WORKER_FIELDS = {
     "gpu": ("str?", None, "which GPU (CUDA_VISIBLE_DEVICES); None = a CPU-only worker"),
     "cpus": ("int?", None, "most cores to use; None = all"),
     "slots": ("int", 1, "how many run at once"),
+    "window": ("window?", None, '("HH:MM", "HH:MM") in hub time: takes and runs tasks only from the start to the end (an end before the start crosses midnight); outside it each pass drains it until the next start; None = always'),
 }
 
 # ---------------- the project file: .taskq.toml at the project root ----------------

@@ -1056,6 +1056,39 @@ def test_paused():
        " read (all but the paused ones when the hub queue cannot be read)")
 
 
+def test_windows():
+    """A worker outside its window: run_all drains it until the window starts, before any executor is read or sent to; dry says so
+    and sets nothing; a bad window is a problem and the pass goes on."""
+    SW, R2, seen = relay.switches, "site-res", []
+    s = {"ok": {M.hub(): True}, "taskq": {Q: {"enabled": True, "tasks": []}}}
+    ctx = dict(rs=None, st={}, acts=[], stuck={}, notes=[])
+    now = time.time()
+    hm = lambda t: time.strftime("%H:%M", time.localtime(t))  # noqa: E731
+    wl = M.MACHINES[R2]["workers"]
+    wl[1]["window"] = (hm(now + 7200), hm(now + 10800))
+    try:
+        with patched(relay, prepare=lambda s, n, dry: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
+                     assign=lambda s, ctxs, stuck, placed=None: ({}, {}), finish=lambda s, n, c, more, why, dry: ([], {})):
+            ev, stuck = relay.run_all(s, dry=True)
+            assert any(e.startswith(f"would drain {R2}/gpu0") for e in ev) and SW.drained(R2, "gpu0") is None and not stuck, (ev, stuck)
+            seen.clear()
+            ev, stuck = relay.run_all(s)
+            r = SW.drained(R2, "gpu0")
+            assert any(e.startswith(f"drained {R2}/gpu0") for e in ev) and r and r["by"] == proto.WINDOW_BY and r["value"] == "on" \
+                and r["until"] == SW.next_at(wl[1]["window"][0], now) and 0 < r["until"] - now <= 7200, (ev, r)
+            assert seen and all(d and d["by"] == proto.WINDOW_BY for _, d in seen), seen
+            SW.drop("drain", f"{R2}/gpu0")
+            wl[1]["window"] = ("25:00", "09:00")
+            seen.clear()
+            ev, stuck = relay.run_all(s, dry=True)
+            assert list(stuck) == [proto.alert_id("relay", "window")] and f"{R2}/gpu0" in str(stuck) and seen, stuck
+    finally:
+        wl[1].pop("window", None)
+        SW.drop("drain", f"{R2}/gpu0")
+    ok("a worker outside its window (WORKER_FIELDS window): run_all drains it until the window starts, before reading any executor;"
+       " dry only says so; a bad window is a problem relay:window and the pass goes on")
+
+
 def test_stranded():
     """A task claimed for an executor where no worker can run it (every worker of its kind drained with no end time, none of its
     kind, or the executor paused) for proto.STRANDED_WAIT: handed back when it waits there with no progress, else a problem
@@ -2615,6 +2648,7 @@ if __name__ == "__main__":
     test_refcount()
     test_fresh_site()
     test_paused()
+    test_windows()
     test_stranded()
     test_nobody()
     test_log_site()

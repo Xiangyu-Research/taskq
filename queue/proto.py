@@ -190,6 +190,7 @@ STRANDED_WAIT = 6 * 3600     # a task waiting on an executor where no worker can
                              # time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no
                              # progress there, else a problem naming taskq move (relay.stranded)
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
+WINDOW_BY = "window"         # the switch's by for a drain outside a worker's window (WORKER_FIELDS window)
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
                              # site:<machine>:jobs, until one of its worker jobs starts
 JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
