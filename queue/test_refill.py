@@ -208,6 +208,8 @@ got, res = pick([ctq("d/3"), ctq("d/4", device="cpu", order=2)], [site("site-res
 ok("drained kind: only that kind stops; the reason is in why", got == {"d/4": "site-res"} and "gpu workers drained (away)" in res["why"]["d/3"])
 got, res = pick([ctq("e/1", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})
+got, res = pick([ctq("e/0", env=[])], [site("site-res", dict(gpu=1), envs=())])
+ok("a task without env needs no env ready", got == {"e/0": "site-res"})
 got, _ = pick([ctq("k/g")], [site("site-res", dict(cpu=1)), site("site-slurm", dict(gpu=1))])
 ok("executor without this worker kind is not used", got == {"k/g": "site-slurm"})
 got, res = pick([ctq("b/1")], [site("site-res", dict(gpu=1), block=lambda k, sp: "bundle cannot read it"), site("site-slurm", dict(gpu=1))])

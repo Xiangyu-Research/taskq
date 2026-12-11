@@ -130,7 +130,7 @@ $R command key=toy/l 'cmd=sleep 319 & echo $! > $TASKQ_DATA/toy/l/pid; touch $TA
 lp=$(cat "$T/toy/l/pid" 2> /dev/null)
 check "the command exits leaving a background process: it is stopped, done as usual" "(( rc == 0 )) && [[ -n '$lp' ]] && gone_in 5 $lp && grep -q 'left processes in its session' $T/logs/tasks/toy__l__test-1_part1.log"
 
-# machine table task_vars: exported to tasks only on this machine (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
+# machine table task_vars: exported to tasks (not workspace steps) only on this machine (TASKQ_MACHINE, set by bundles and workers); already set (non-empty) values are kept; task_unset: removed from the task env.
 # in the test machine table site-res has task_vars (WS_TASK_VARS); the cfg_tv copy also gives it task_unset=("DEMO_UNSET",)
 mkdir -p "$T/cfg_tv"; cp -r "$TASKQ_CONFIG/." "$T/cfg_tv/"
 python3 - "$T/cfg_tv/machines.py" "$(dirname "$TASKQ_CONFIG")" << 'PY'
@@ -174,4 +174,13 @@ $R --spec "$SPW" > /dev/null; rc=$?
 W=$T/abs/nowhere/wsx
 check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; the done marker in the copy" \
   "(( rc == 0 )) && [[ \$(cat $W/where.txt) == $W && ! -e $W/gone.txt && -e $W/.taskq/done/1 && \$(cat $W/made.txt) == '{data}' ]]"
+SPW2=$(python3 -c 'import json, sys
+sys.path.insert(0, sys.argv[1])
+import spec, ws
+st = [dict(cmd=["echo \"${DEMO_FAST:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt"], env=[], device="cpu", vars={"MINE": "x y", "WHERE": "{data}/w"})]
+print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsy", 1, st, sys.argv[2]))))' "$HERE" "$T")
+mkdir -p "$T/abs/nowhere/wsy"
+env -u DEMO_FAST -u DEMO_FAST_LOADER -u DEMO_ACTIVE_VENV TASKQ_CONFIG=$T/cfg_tv TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
+check "workspace step on a machine with task_vars: none of them, its own vars ({data} expanded), no env: nothing activated" \
+  "(( rc == 0 )) && [[ \$(cat $T/abs/nowhere/wsy/seen.txt) == 'none/none/x y/$T/w' ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

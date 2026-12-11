@@ -5,7 +5,8 @@ Every scheduling script parses and judges through here and builds no paths itsel
 
 Commands:
   spec.py shell <recipe> k=v...       shell statements for run_task.sh (TASK_KEY, TASK_ENV, TASK_CMD, TASK_OUT and vars, expanded for
-                                      this machine; then drops this machine's machines.py task_unset and adds task_vars not yet set)
+                                      this machine; then drops this machine's machines.py task_unset and adds task_vars not yet set,
+                                      except for a workspace step)
   spec.py done <recipe> k=v...        exit 0 when done, 1 when not
   spec.py shell|done --spec <JSON>    same, with a spec already resolved (the hub resolves it when sending; executors do not look up recipes)
   spec.py shell|done|outputs --stdin [--sh]  same, with the arguments on stdin: one JSON list (["--spec", "<JSON>"] or
@@ -885,16 +886,16 @@ def shell_lines(s, data, repo=REPO):
     return "\n".join(lines)
 
 
-def machine_vars(m=None):
+def machine_vars(m=None, ws=False):
     """This machine's (m: the given machine table entry) machines.py task_unset and task_vars -> shell statements: first unset
     what task_unset lists (set for the whole job in the worker's env, but the task computes its own), then set task_vars entries
-    not set (non-empty) yet."""
+    not set (non-empty) yet. ws: the task is a workspace step, which gets no task_vars (they are the project's own settings)."""
     if m is None:
         import cfg
         M = cfg.mtab()
         me = M.whoami()
         m = (M.MACHINES.get(me) or {}) if me else {}
-    tv = m.get("task_vars") or {}
+    tv = {} if ws else m.get("task_vars") or {}
     return ([f"unset {k}" for k in (m.get("task_unset") or ()) if VAR_NAME.fullmatch(str(k))]
             + [f"[[ -n ${{{k}:-}} ]] || export {k}={shlex.quote(str(v))}" for k, v in tv.items() if VAR_NAME.fullmatch(str(k))])
 
@@ -969,7 +970,7 @@ def _main(cmd, args):
     elif cmd == "resolve":
         print(json.dumps(s, ensure_ascii=False, separators=(",", ":")))
     elif cmd == "shell":
-        print("\n".join([shell_lines(s, data)] + machine_vars()))
+        print("\n".join([shell_lines(s, data)] + machine_vars(ws=bool(s.get("ws")))))
     elif cmd == "done":
         return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
     return 0

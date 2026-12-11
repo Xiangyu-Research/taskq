@@ -452,6 +452,9 @@ rc, out, _ = tq3("next", "--worker", "715", "--envs", "base,stats", "--device", 
 check("next: all envs in the list are ready -> claimed", rc == 0 and out.startswith("toy/e\n"))
 rc, out, _ = tq3("status")
 check("status: an env list shows as a,b", rc == 0 and "base,stats" in out)
+rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/ne", "cmd=true", "env=[]", "out=toy/ne", 'done=["DONE"]', "device=cpu")
+rc, out, _ = tq3("next", "--worker", "716", "--envs", "", "--device", "cpu")
+check("next: a task without env is claimed by a worker with no env ready", rc == 0 and out.startswith("toy/ne\n"))
 
 # do not claim when the main data dir cannot be read
 # add without --nice: --exp uses the table's nice, anything else is an error (a separate queue, does not affect the above)

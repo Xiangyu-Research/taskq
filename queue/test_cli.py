@@ -393,12 +393,37 @@ class HubCommands(unittest.TestCase):
                 self.assertIsNotNone(m.in_hub("status", [], "read", False, repo), "a read needs no pushed commit")
                 self.assertNotIn("TASKQ_AT", " ".join(m.in_hub("add", ["x"], "change", False, repo, typed=False)),
                                  "the hub's project used for want of one here: no commit to wait for")
+                seen = {T: m.ident(T)}
+                self.assertIn(f"TASKQ_SEEN={json.dumps(seen)}", m.in_hub("submit", [T], "change", False, repo, typed=False, seen=seen),
+                              "the paths it names travel with it")
             home = os.path.join(T, "fwd-home")
             with mock.patch.dict(os.environ, HOME=home):
                 m.remember_hub(repo)
                 m.remember_hub(repo)
                 with open(os.path.join(home, ".config", "taskq", "hub-project.json")) as f:
                     self.assertEqual(json.load(f), {"repo": repo})
+
+    def test_seen(self):
+        """A dir an argument names becomes its real path (not a value of an option the command takes); the hub's container refuses
+        one that is not the same dir there (TASKQ_SEEN)."""
+        m = cli()
+        d = os.path.join(T, "seen")
+        os.makedirs(os.path.join(d, "real"))
+        os.symlink("real", os.path.join(d, "link"))
+        real = os.path.join(os.path.realpath(d), "real")
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            rest, seen = m.real_paths(m.TREE["submit"], ["link", "--env", "link", "--cmd", "real", "-n"])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual((rest, seen), ([real, "--env", "link", "--cmd", "real", "-n"], {real: m.ident(real)}))
+        self.assertIsNone(m.unseen(json.dumps(seen)))
+        self.assertIn(f"the hub does not see {real}: in its container that path is another dir", m.unseen(json.dumps({real: "0:0"})))
+        self.assertIn(f"the hub does not see {real}x: in its container that path does not exist", m.unseen(json.dumps({real + "x": "0:0"})))
+        r = taskq("submit", real, "-n", env=dict(ENV, TASKQ_SEEN=json.dumps({real: "0:0"})))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(f"taskq submit: the hub does not see {real}: in its container that path is another dir", r.stderr)
 
 
 class Project(unittest.TestCase):

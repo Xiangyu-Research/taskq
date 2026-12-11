@@ -377,7 +377,7 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
 | `TASKQ_PROGRESS` | `run_task.sh` | where the task's command may write its progress: `<out>/PROGRESS.json` |
 | `TASKQ_TASK` | `run_task.sh` | the task's key; with `TASKQ_ROOT` set, hub queue and database edits from the command are refused (see "Task queues") |
-| the spec's `vars`, the machine table's `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value) |
+| the spec's `vars`, the machine table's `task_vars` | `run_task.sh` | exported for the command (minus `task_unset`; a `task_vars` entry set already keeps its value; no `task_vars` for a workspace step) |
 
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
@@ -592,13 +592,20 @@ it to an executor already holding the task). A nice set by hand differs from the
 ### Workspaces
 
 A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
-step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), `env`, and
-optionally `device`, `res`, `place`, `out_gb`, `name`, `quiet_min`, `hours` and `resumable` (WS_FIELDS and WS_STEP_FIELDS; the last three as
-in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). `taskq submit <dir> [--nice N] [-n]` reads it on
+step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), and
+optionally `env` (none: the commands run in the worker's own shell), `vars`, `device`, `res`, `place`, `out_gb`, `name`, `quiet_min`, `hours` and `resumable` (WS_FIELDS and WS_STEP_FIELDS; `vars` and the last three as
+in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). A step never gets the machine table's `task_vars` (they are for the project's own tasks; `task_unset` still applies). `taskq submit <dir> [--nice N] [-n]` reads it on
 the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
 leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
 workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
 the workspace's size with a little headroom.
+
+`<dir>` becomes its real path (links resolved) where the command is typed, and when the command runs in the hub's container ("Commands
+on the hub"), the container refuses a dir that is not the same dir there, naming the dirs mounted into it ("the hub does not see ...").
+A dir without a pipeline file is queued in one command: `taskq submit <dir> --cmd "<command>" [--cmd ...] [--gpu] [--env <name>]
+[--hours N] [--place <machine>] [--var NAME=value]` writes a one-step `pipeline.toml` from these flags (`-n`: only shows it), then
+queues it as usual. With `--cmd` it refuses a dir that has a pipeline file and never overwrites it; without `--cmd` these flags are
+refused (the pipeline file says how the steps run). For example `taskq submit . --cmd "python train.py" --gpu --env torch`.
 
 The workspace dir is sent to the executor, the step's commands run in that copy, and the copy comes back to the workspace dir; the done
 marker is written last once it is back. Each pass, `queue/ws.py` (after advance) queues the next step of a workspace whose step is done
@@ -755,7 +762,9 @@ The commands that read or change the hub queue (`proto.HUB_COMMANDS`: `status`, 
 docker container on a machine's host (the hub's `container` in the machine table, and neither it nor this machine has `ssh`),
 `taskq` on that host runs such a command in the container instead, as typed: `docker exec -i [-t] -e TASKQ_BY=<user>@<host>
 <container> taskq --project <the hub's repo> <command> <arguments>` (`proto.HUB_EXEC`), so stdin, the output and the exit code
-are the command's own and Ctrl-C stops it. Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
+are the command's own and Ctrl-C stops it. A dir it names (`taskq submit`, `taskq patch`) goes as its real path, with that path's
+device and inode (`TASKQ_SEEN`): the container refuses a path that is not the same file or dir there (its own home, say, is
+another dir at the same path). Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
 executor's own queue), outside a project, or for `--help`, which runs here. Each time, it records the project it was typed in
 (`proto.HUB_PROJECT`), which a command typed outside any project then uses, carrying no commit. A core checkout run by its path (not the installed
 taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.

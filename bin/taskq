@@ -107,11 +107,12 @@ def bash(rel, argv, prog):
 class Cmd:
     """One subcommand. own_help: the module's own argparse handles -h (passed through); otherwise usage / doc is printed here and the module is not called.
     project: needs the project config. help_in: where to look for -h (default everything before "--"). dirs: arguments naming an
-    existing dir ("paths": file or dir) are made absolute (they stay right when the command runs in the hub's container)."""
+    existing dir ("paths": file or dir) become their real path (they stay right when the command runs in the hub's container, which
+    refuses one that is not the same there: real_paths, unseen); takes: its options whose next argument is a value, never a path."""
 
-    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None, hidden=False, dirs=False):
+    def __init__(self, summary, fn, usage="", doc="", own_help=False, project=True, help_in=None, hidden=False, dirs=False, takes=()):
         self.summary, self.fn, self.usage, self.doc = summary, fn, usage, doc
-        self.own_help, self.project, self.help_in, self.hidden, self.dirs = own_help, project, help_in, hidden, dirs
+        self.own_help, self.project, self.help_in, self.hidden, self.dirs, self.takes = own_help, project, help_in, hidden, dirs, takes
 
     def wants_help(self, argv):
         if self.own_help:
@@ -246,7 +247,8 @@ TREE = {
     # queue
     "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", py("taskq", "add"), own_help=True),
     "submit": Cmd("queue a workspace dir (pipeline.toml at its top): its first step without a done marker; each later step is queued once "
-                  "the one before is back (--nice, -n: only show)", py("ws", "submit"), own_help=True, dirs=True),
+                  "the one before is back; --cmd in a dir without pipeline.toml writes a one-step one first (--nice, -n: only show)",
+                  py("ws", "submit"), own_help=True, dirs=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var")),
     "patch": Cmd("send a workspace's files changed since its step went out (or the named ones) into that step's copy on its executor, "
                  "so they come back without side files (-n: only show)", py("ws", "patch"), own_help=True, dirs="paths"),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
@@ -422,12 +424,62 @@ def poke(cmd, argv, kind):
         say(f"taskq hub run not told about this change: {e}")
 
 
-def in_hub(cmd, argv, kind, here, root, typed=True):
+def ident(path):
+    st = os.stat(path)
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def real_paths(node, rest):
+    """rest with each argument naming an existing dir (node.dirs "paths": file or dir) as its real path, the values of node.takes
+    left as they are -> (rest, {real path: ident})."""
+    out, seen, value = [], {}, False
+    for x in rest:
+        if not value and (os.path.exists(x) if node.dirs == "paths" else os.path.isdir(x)):
+            x = os.path.realpath(x)
+            seen[x] = ident(x)
+        value = x in node.takes
+        out.append(x)
+    return out, seen
+
+
+def mounts():
+    """Dirs mounted into this machine's file tree (/proc/self/mountinfo), outside /proc, /sys and /dev and not inside another."""
+    import re
+    try:
+        with open("/proc/self/mountinfo") as f:
+            pts = {re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), ln.split()[4]) for ln in f}
+    except OSError:
+        return []
+    pts = {p for p in pts if p != "/" and p.split("/")[1] not in ("proc", "sys", "dev") and os.path.isdir(p)}
+    return sorted(p for p in pts if not any(p.startswith(q + "/") for q in pts))
+
+
+def unseen(seen):
+    """TASKQ_SEEN (proto.ENV) -> why a path it names is not the same file or dir here, or None."""
+    import json
+    try:
+        got = json.loads(seen)
+    except ValueError:
+        return None
+    for p, want in got.items() if isinstance(got, dict) else ():
+        try:
+            have = ident(p)
+        except OSError:
+            have = None
+        if have != want:
+            m = mounts()
+            return (f"the hub does not see {p}: in its container that path " + ("does not exist" if have is None else "is another dir")
+                    + (f"; it sees {', '.join(m)}" if m else ""))
+    return None
+
+
+def in_hub(cmd, argv, kind, here, root, typed=True, seen=None):
     """The command line that runs this one in the hub's container (proto.HUB_EXEC) when this machine shares the hub's host
     (both ssh None, the hub's container set), else None: with --here, in a task on its executor's queue (TASKQ_ROOT), on the
     hub, or for a command that runs where it is typed. Raises ValueError when it changes something and this checkout's commit
     is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME). typed=False:
-    root is the hub's project used for want of one where the command was typed, so no commit of it is waited for."""
+    root is the hub's project used for want of one where the command was typed, so no commit of it is waited for. seen: the paths
+    it names (real_paths), passed on as TASKQ_SEEN."""
     if kind is None or here or os.environ.get("TASKQ_ROOT") or not has_config():
         return None
     import mtab
@@ -445,6 +497,9 @@ def in_hub(cmd, argv, kind, here, root, typed=True):
     env = {"TASKQ_BY": load("switches").by()}
     if "COLUMNS" in os.environ:
         env["COLUMNS"] = os.environ["COLUMNS"]
+    if seen:
+        import json
+        env["TASKQ_SEEN"] = json.dumps(seen)
     r = git("rev-parse", "HEAD", at=root) if kind == "change" and root and typed else None
     head = r.stdout.strip() if r and r.returncode == 0 else ""
     if head:
@@ -561,8 +616,13 @@ def main(argv):
     if node.wants_help(rest):
         print(node.help(prog))
         return OK
+    seen = None
     if node.dirs:
-        rest = [os.path.abspath(x) if (os.path.exists(x) if node.dirs == "paths" else os.path.isdir(x)) else x for x in rest]
+        why = unseen(os.environ.pop("TASKQ_SEEN", "") or "null")
+        if why:
+            print(f"{prog}: {why}", file=sys.stderr)
+            return USAGE
+        rest, seen = real_paths(node, rest)
     import proto
     cmd = prog[len("taskq "):]
     kind = proto.hub_command(cmd, rest)
@@ -572,7 +632,7 @@ def main(argv):
         return node.fn(rest, prog)
     try:
         root, fell = use_project(explicit)
-        hub = in_hub(cmd, rest, kind, here, root, typed=not fell)
+        hub = in_hub(cmd, rest, kind, here, root, typed=not fell, seen=seen)
     except ValueError as e:
         print(f"taskq {cmd}: {e}", file=sys.stderr)
         return USAGE
