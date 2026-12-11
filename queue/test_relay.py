@@ -999,7 +999,7 @@ def test_fresh_site():
                 raise subprocess.TimeoutExpired("ssh", 600)
             calls.append(("deploy", n, b))
         with patched(relay.RM, current_bundle=lambda n: calls.append(("cur",)) or cur), \
-                patched(relay, remote_status=lambda n: seq.pop(0) if seq else None,
+                patched(relay, remote_status=lambda n, ws=(): seq.pop(0) if seq else None,
                      wanted_bundle=wanted, deploy=dep, write_status=lambda n, rs, st: calls.append(("status", rs.get("bundle"))),
                      plan=lambda s, n, rs, st: calls.append(("plan", rs and rs.get("bundle"))) or ([], {})), \
                 patched(ST, update_state=lambda fn: None, load_state=lambda: {}, gc=lambda *a, **kw: None):
@@ -1022,14 +1022,14 @@ def test_log_site():
         relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
-    with patched(relay, remote_status=lambda n: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
+    with patched(relay, remote_status=lambda n, ws=(): asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
         assert relay.main(["status", M.machine(NAME)["label"]]) == 1 and asked == [NAME], asked
     ok("taskq site status takes the machine's label as well as its key")
     err = io.StringIO()
 
     def no_push(*a, **k):
         raise RuntimeError("could not push bundle b2 to the machine: unreachable")
-    with patched(relay, remote_status=lambda n: None, bundle=no_push), contextlib.redirect_stderr(err):
+    with patched(relay, remote_status=lambda n, ws=(): None, bundle=no_push), contextlib.redirect_stderr(err):
         rc = relay.main(["bundle", NAME])
     assert rc == 1 and err.getvalue().count("\n") == 1 and "unreachable" in err.getvalue(), (rc, err.getvalue())
     ok("taskq site bundle: a push that fails is one line and exit 1 (taskq site setup <name> stops on it)")
@@ -2025,7 +2025,7 @@ def test_env_problem():
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "jobs": {hub: []}}
 
         def pass_(envs_st, dry=False):
-            with patched(relay, remote_status=lambda n: dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
+            with patched(relay, remote_status=lambda n, ws=(): dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                          write_status=lambda *a: None, plan=lambda *a: ([], {})), patched(ST, gc=lambda *a, **kw: None):
                 return relay.prepare(ts, NAME, dry)
         pid = proto.alert_id("site", NAME, "env")
@@ -2049,7 +2049,7 @@ def test_env_problem():
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         calls = []
         ST.update_state(lambda st: st.setdefault("cold", {}).update({NAME: {"zz/new/a": 2.0, "zz/old/b": 1.0}}))
-        with patched(relay, remote_status=lambda n: dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
+        with patched(relay, remote_status=lambda n, ws=(): dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
                      write_status=lambda *a: None, plan=lambda *a: ([], {})), \
                 patched(ST, gc=lambda *a, **kw: calls.append(a[:2] + a[3:]) or dict(freed=2e9, removed=a[1], free=2e9)):
             c = relay.prepare(ts, NAME, False)
@@ -2629,7 +2629,7 @@ def test_site_status_format():
     saved = relay.remote_status
     buf = io.StringIO()
     try:
-        relay.remote_status = lambda name: rs
+        relay.remote_status = lambda name, ws=(): rs
         with contextlib.redirect_stdout(buf):
             assert relay.main(["status", M.executors()[0]]) == 0
     finally:

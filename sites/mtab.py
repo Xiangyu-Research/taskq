@@ -241,9 +241,19 @@ def is_spec(e):
     return e == "spec" or (isinstance(e, (tuple, list)) and len(e) > 0 and e[0] == "spec")
 
 
+def spec_dir(env):
+    """Where env's spec and locks are: <config dir>/specs, or for an env made from a workspace's env file (proto.is_ws_env) the
+    hub state dir's proto.WS_ENVS."""
+    return cfg.state(proto.WS_ENVS) if proto.is_ws_env(env) else SPECS
+
+
+def spec_path(env):
+    return os.path.join(spec_dir(env), f"{env}.yml")
+
+
 def lock_path(env, variant="default"):
-    """The lock next to the spec: <config dir>/specs/<env>.<variant>.lock.json (written by sites/envlock.py)."""
-    return os.path.join(SPECS, f"{env}.{variant}{proto.LOCK_SUFFIX}")
+    """The lock next to the spec: <spec_dir>/<env>.<variant>.lock.json (written by sites/envlock.py)."""
+    return os.path.join(spec_dir(env), f"{env}.{variant}{proto.LOCK_SUFFIX}")
 
 
 def lock_bytes(path):
@@ -260,7 +270,7 @@ def lock_bytes(path):
 
 def _spec_bytes(env):
     try:
-        with open(os.path.join(SPECS, f"{env}.yml"), "rb") as f:
+        with open(spec_path(env), "rb") as f:
             return f.read()
     except OSError:
         return None
@@ -281,7 +291,7 @@ def lock_variants(env):
     """The variants of env that have a lock (sorted)."""
     import glob
     out = []
-    for p in glob.glob(os.path.join(SPECS, glob.escape(env) + ".*" + proto.LOCK_SUFFIX)):
+    for p in glob.glob(os.path.join(spec_dir(env), glob.escape(env) + ".*" + proto.LOCK_SUFFIX)):
         v = os.path.basename(p)[len(env) + 1:-len(proto.LOCK_SUFFIX)]
         if (_lock(env, v) or {}).get("name") == env:
             out.append(v)
@@ -380,7 +390,7 @@ def ready_envs(name, oks=None):
 
 def activate(name, env):
     """Shell statements that activate env on this machine (leaving any active venv first); no such env → None."""
-    e = (machine(name)["envs"] or {}).get(env)
+    e = (machine(name)["envs"] or {}).get(env) or ("spec" if proto.is_ws_env(env) else None)
     if e is None:
         return None
     lines = ['if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi']

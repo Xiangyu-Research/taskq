@@ -330,7 +330,7 @@ def test_in_bundle(T, bid, path):
        "export (reaches the plugin; what is missing is data, not modules)")
 
 
-HUB_ONLY = ("check", "db", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_remote", "relay_store", "relay_transfer",
+HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_remote", "relay_store", "relay_transfer",
             "slurm_eta", "switches", "taskstate", "web")
 
 

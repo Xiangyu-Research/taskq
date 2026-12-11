@@ -524,8 +524,7 @@ class Locker:
 
     def lock(self, env, variant="default"):
         sp = EV.load(env)
-        spec = os.path.join(M.SPECS, f"{env}.yml")
-        yml = open(spec, "rb").read()
+        yml = open(M.spec_path(env), "rb").read()
         floor = glibc_floor()
         tv = sp.get("torch") or {}
         if not sp.get("base") and variant not in (tv or {"default": 1}):
@@ -540,7 +539,7 @@ class Locker:
             if not os.path.isfile(bp):
                 raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
             bl = json.load(open(bp, encoding="utf-8"))
-            if bl.get("spec_sha256") != hashlib.sha256(open(os.path.join(M.SPECS, f"{b}.yml"), "rb").read()).hexdigest():
+            if bl.get("spec_sha256") != hashlib.sha256(open(M.spec_path(b), "rb").read()).hexdigest():
                 raise LockError(f"{os.path.basename(bp)} is from an old spec, lock {b} again first")
             out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bp))
             pye = self.base_python(b, variant)

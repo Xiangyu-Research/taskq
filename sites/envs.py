@@ -40,9 +40,9 @@ class EnvError(Exception):
 
 
 def load(env):
-    p = os.path.join(M.SPECS, f"{env}.yml")
+    p = M.spec_path(env)
     if not os.path.isfile(p):
-        raise EnvError(f"no env spec {os.path.relpath(p, REPO)}")
+        raise EnvError(f"no env spec {p if proto.is_ws_env(env) else os.path.relpath(p, REPO)}")
     try:
         import yaml  # the only package outside the standard library, needed only for env specs
     except ImportError:
@@ -70,6 +70,9 @@ def load(env):
 
 
 def check_file(env):
+    """The check run in the built env: <config dir>/specs/<env>.check.py; an env from a workspace's env file has none (None)."""
+    if proto.is_ws_env(env):
+        return None
     p = os.path.join(M.SPECS, f"{env}.check.py")
     if not os.path.isfile(p):
         raise EnvError(f"no check {os.path.relpath(p, REPO)}")
@@ -84,7 +87,7 @@ def variant_of(name, env):
     """Which variant of env this machine uses: mtab.spec_variant for a "spec" entry; default for venv entries and for
     unknown envs."""
     e = (M.machine(name).get("envs") or {}).get(env)
-    return M.spec_variant(name, env) if M.is_spec(e) else "default"
+    return M.spec_variant(name, env) if M.is_spec(e) or proto.is_ws_env(env) else "default"
 
 
 def vhash(env, v):
@@ -213,7 +216,8 @@ def build_script(name, env, v=None, store=None, drop=False):
         raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
     if store is None:
         raise EnvError(f"{env}: the package dir is needed")
-    chk = open(check_file(env), encoding="utf-8").read()
+    cf = check_file(env)
+    chk = open(cf, encoding="utf-8").read() if cf else ""
     root, sd = sh_path(M.env_root(name)), sh_path(state_dir(m))
     mb, mf = (shlex.quote(f + "\\n") for f in (proto.ENV_BUILDING_FMT, proto.ENV_FAILED_FMT))  # printf formats of .building / .failed
     rows = ([f"python {lk['python']['sha256']} {lk['python']['fn']} -"] if lk.get("python") else []) + \
@@ -452,3 +456,88 @@ def todo(name, st, envs=None):
         return [(k, v) for k, v in want.items() if st.get(k) != ES["ok"]]
     order = list(want)
     return [(k, want.get(k) or variant_of(name, k)) for k in sorted(dict.fromkeys(envs), key=lambda k: order.index(k) if k in order else len(order))]
+
+
+# ---------------- envs from a workspace's env file ----------------
+def ws_file(e):
+    """Whether a workspace step's env names a file in the workspace (ending in proto.WS_ENV_SUFFIXES) rather than an env."""
+    return isinstance(e, str) and e.endswith(proto.WS_ENV_SUFFIXES)
+
+
+def ws_variants(env):
+    """The variants to lock for env: default, and for a venv each variant its base uses on an executor (mtab.spec_variant) that
+    has a lock of that base."""
+    b, vs = M.spec_base(env), {"default"}
+    if b:
+        vs |= {M.spec_variant(n, b) for n in M.executors() if M.is_spec((M.machine(n)["envs"] or {}).get(b))}
+    return sorted((v for v in vs if v == "default" or os.path.isfile(M.lock_path(b, v))), key=lambda v: (v != "default", v))
+
+
+def ws_env(ws, rel, lock=True, say=None):
+    """A workspace step's env file (rel, relative to the workspace dir ws) → the env made from it, named by its content
+    (proto.WS_ENV_PREFIX and the start of its sha256): the spec is kept in the hub state's proto.WS_ENVS and each of its
+    ws_variants is locked there (envlock.py) unless a current lock is there already. lock=False: the name only. Not a file
+    inside the workspace, a bad spec or a failed lock → EnvError."""
+    import hashlib
+    import common as C
+    p = os.path.realpath(os.path.join(ws, rel))
+    if os.path.isabs(rel) or not p.startswith(ws.rstrip("/") + "/") or not os.path.isfile(p):
+        raise EnvError(f"env {rel}: no such file inside the workspace")
+    with open(p, "rb") as f:
+        b = f.read()
+    env = proto.WS_ENV_PREFIX + hashlib.sha256(b).hexdigest()[:proto.WS_ENV_HASH]
+    if not lock:
+        return env
+    sp = M.spec_path(env)
+    if not os.path.isfile(sp):
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        C.atomic_write(sp, b)
+    try:
+        load(env)
+    except EnvError as e:
+        raise EnvError(f"env {rel}: {e}") from None
+    import envlock
+    lk = None
+    for v in ws_variants(env):
+        if os.path.isfile(M.lock_path(env, v)) and not M.lock_stale(env, v):
+            continue
+        try:
+            lk = lk or envlock.Locker(log=say or (lambda m: None))
+            lk.lock(env, v)
+        except Exception as e:  # noqa: BLE001  any failure to lock refuses the step with its reason
+            raise EnvError(f"env {rel}: locking it ({v}) failed: {e}") from None
+    return env
+
+
+def ws_of(tasks):
+    """The envs made from workspace env files that the hub queue's tasks not done name → sorted names."""
+    import spec as S
+    return sorted({e for t in tasks or [] if t.get("state") != proto.S_DONE for e in S.envs_of(t.get("spec")) if proto.is_ws_env(e)})
+
+
+def ws_view(name, rs, envs, jobs_=()):
+    """The state on executor name of each env in envs made from a workspace env file → {env: dict(state (proto.ENV_STATE), why)}:
+    the marker files the status read (rs envs_st), except that the newest hub build job for name naming the env (jobs_: the hub's
+    jobs) counts while it runs (building) and when it failed since the env was last locked (failed, why: the end of its output)."""
+    import jobs
+    rs = rs or {}
+    want = {k: M.spec_variant(name, k) for k in envs if proto.is_ws_env(k) and M.spec_hash(k)}
+    out = {}
+    for k, s in classify(rs.get("envs_st") or {}, want, rs.get("now") or time.time()).items():
+        js = [j for j in jobs_ or () if j.get("name") == f"{proto.ENV_BUILD}:{name}" and k in (j.get("envs") or [])]
+        j, why = (js or [None])[-1], None
+        try:
+            since = os.path.getmtime(M.lock_path(k, want[k]))
+        except OSError:
+            since = 0
+        if j and s != ES["ok"] and j["state"] == "running":
+            s = ES["building"]
+        elif j and s != ES["ok"] and j["state"] in ("failed", "stopped") and j.get("started", 0) >= since:
+            s = s if s in (ES["failed"], ES["nospace"]) else ES["failed"]
+            lines = [x for x in jobs.tail(cfg.state(proto.JOBS), j["id"], 20).splitlines() if x.strip() and not x.startswith("== ")]
+            last = lines[-1].strip()[:200] if lines else f"exit {j.get('rc')}"
+            why = f"{last} (taskq jobs log {j['id']})"
+        elif s in (ES["failed"], ES["nospace"]):
+            why = s
+        out[k] = dict(state=s, why=why)
+    return out

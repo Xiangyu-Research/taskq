@@ -239,4 +239,29 @@ ok("progress: an unreadable task counts as progress; other tasks as usual", R.pr
 st = {"src": {"site-slurm": {"tasks": {}, "errors": {"k/1": "OSError: x"}}, "hub": {"tasks": {}}}}
 ok("progress: a task that failed to read (spec.collect errors) also counts as progress", R.progress(st, "k/1") and not R.progress(st, "k/2"))
 
+
+# an env made from a workspace env file: built on demand on the executor it is sent to
+WSE = R.proto.WS_ENV_PREFIX + "a" * R.proto.WS_ENV_HASH
+sr, ss = site("site-res", dict(gpu=1), ws={}), site("site-slurm", dict(gpu=1), ws={})
+got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
+ok("workspace env not built on the first that fits: not sent, a build is asked there only, the step says so",
+   got == {} and sr.builds == {WSE} and ss.builds == set() and "not built here yet, building it" in res["why"]["w/1"], (res, sr.builds, ss.builds))
+sr = site("site-res", dict(gpu=1), ws={WSE: dict(state=R.proto.ENV_STATE["building"])})
+got, res = pick([ctq("w/1", env=WSE)], [sr])
+ok("being built there: waits, no second build", got == {} and sr.builds == set() and "being built here" in res["why"]["w/1"], res)
+sr = site("site-res", dict(gpu=1), ws={WSE: dict(state=R.proto.ENV_STATE["failed"], why="No matching distribution for six==99")})
+ss = site("site-slurm", dict(gpu=1), ws={})
+got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
+ok("its build failed on one: the reason is shown and the next executor builds it", got == {} and sr.builds == set() and ss.builds == {WSE}
+   and "failed to build here: No matching distribution" in res["why"]["w/1"], res)
+sr, ss = site("site-res", dict(gpu=1), ws={}), site("site-slurm", dict(gpu=1), envs=("base", WSE), ws={})
+got, res = pick([ctq("w/1", env=WSE)], [sr, ss])
+ok("built on one already: sent there, nothing built", got == {"w/1": "site-slurm"} and sr.builds == ss.builds == set(), res)
+sr = site("site-res", dict(gpu=0), ws={})
+got, res = pick([ctq("w/1", env=WSE)], [sr])
+ok("no free slot: no build asked", got == {} and sr.builds == set() and "full" in res["why"]["w/1"], res)
+sr = site("site-res", dict(gpu=1), ws={})
+got, res = pick([ctq("p/1", env="nosuch")], [sr])
+ok("a plain env name not ready: not sent, nothing built (as before)", got == {} and sr.builds == set() and "env nosuch not ready" in res["why"]["p/1"], res)
+
 fixture.finish()

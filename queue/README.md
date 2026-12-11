@@ -601,7 +601,8 @@ in a recipe, and `taskq submit` warns at once when `hours` is above every allowe
 the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
 leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
 workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
-the workspace's size with a little headroom.
+the workspace's size with a little headroom. A step's `env` may name an env file in the workspace instead of an env (`env = "environment.yml"`, ending in
+`.yml` / `.yaml`, in the format of the env descriptions below); see Envs from a workspace's env file.
 
 `<dir>` becomes its real path (links resolved) where the command is typed, and when the command runs in the hub's container ("Commands
 on the hub"), the container refuses a dir that is not the same dir there, naming the dirs mounted into it ("the hub does not see ...").
@@ -874,6 +875,19 @@ and checked, the packages it used are removed from `pkgs/` (a failed build keeps
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.
+
+#### Envs from a workspace's env file
+
+A workspace step's `env` ending in `.yml` / `.yaml` is a file inside the workspace written like `<config>/specs/<env>.yml` (`base:` may
+name a project env). `taskq submit` (and the pass that queues a later step) copies it into the hub state dir's `ws_envs/` as
+`ws-<first 12 hex digits of its sha256>.yml` and locks it there as `taskq env lock` would (the default variant, and for a venv each
+variant its base uses on an executor); same content, same env and no new lock. A file that is missing, outside the workspace, not a valid
+description or does not lock makes submit fail with that reason. Such an env needs no machine table entry: it counts as `'spec'` on every
+executor (variant as for the project's envs). When a step's env is not built on the executor chosen for it, the pass starts
+`taskq site env <machine> <env>` there (the same hub job, one per machine at a time) and the step waits; `taskq show` says it is being
+built. A failed build makes the step wait with the end of the build log as reason (and the next executor that can take it builds it
+there), and the machine's env problem names it with the command to build it again; it is not retried by itself. Built envs stay like
+any other.
 
 ### Format cutovers
 

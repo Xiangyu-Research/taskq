@@ -637,7 +637,7 @@ def cmd_next(a):
 
     def pick(t):
         s = spec_of(t)
-        if not set(S.envs_of(s)) <= envs or (s.get("place") and me not in s["place"]) or s.get("device", "gpu") != a.device:
+        if not {e for e in S.envs_of(s) if not proto.is_ws_env(e)} <= envs or (s.get("place") and me not in s["place"]) or s.get("device", "gpu") != a.device:
             return None
         if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
             return None

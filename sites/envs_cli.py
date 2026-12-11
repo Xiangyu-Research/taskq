@@ -22,17 +22,23 @@ import machine_name  # noqa: E402
 from proto import ENV_STATE as ES  # noqa: E402
 
 
-def start(name, envs, variant, say):
-    """Start one hub job (step proto.ENV_BUILD, named after the machine) that runs this command with --wait → exit code."""
+def command(name, envs, variant=None):
+    """The command of the hub job that builds envs on that machine (this command with --wait)."""
     import cfg
+    return " ".join(["python3", shlex.quote(cfg.local("sites", "envs_cli.py")), "env", shlex.quote(name), *map(shlex.quote, envs),
+                     *(["--variant", shlex.quote(variant)] if variant else []), "--wait"])
+
+
+def start(name, envs, variant, say):
+    """Start one hub job (step proto.ENV_BUILD, named after the machine, the envs named in its envs) that runs this command
+    with --wait → exit code."""
     import jobs
     import proto
     import refill
-    cmd = " ".join(["python3", shlex.quote(cfg.local("sites", "envs_cli.py")), "env", shlex.quote(name), *map(shlex.quote, envs),
-                    *(["--variant", shlex.quote(variant)] if variant else []), "--wait"])
+    cmd = command(name, envs, variant)
     what = f"{', '.join(envs) if envs else 'the envs not ready'} on {E.M.machine(name)['label']}"
     try:
-        jid = refill.add(proto.ENV_BUILD, name, cmd, name, f"build of {what}")
+        jid = refill.add(proto.ENV_BUILD, name, cmd, name, f"build of {what}", envs=list(envs))
     except jobs.Busy as e:
         say(f"an env build for {name} is running already ({e}); see taskq jobs")
         return proto.EXIT["job_busy"]

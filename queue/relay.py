@@ -58,14 +58,15 @@ import jobs  # noqa: E402
 
 
 # ---------------- remote state ----------------
-def remote_status(name):
-    """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None."""
+def remote_status(name, ws=()):
+    """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None. ws: envs made from workspace env files
+    whose marker files are read too."""
     c = RM.conf(name)
     if RM.unreachable(name):
         return None
     try:
         rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
-                                             envs=sorted(EV.wanted(name))), timeout=proto.SITE_STATUS_TIMEOUT)
+                                             envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
     except RuntimeError:
         return None
     return parse_sched(name, rs)
@@ -490,8 +491,8 @@ def fail_group(t):
     return w[0] if w else f"exp:{t['exp']}" if t.get("exp") else t["key"]
 
 
-def site_for(name, rs, st, mtq):
-    """This machine's room this pass → refill.Site.
+def site_for(name, rs, st, mtq, ws=None):
+    """This machine's room this pass → refill.Site (ws: envs.ws_view there).
     Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count against the machine's ready per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
     staged) and add back what they have already written (out_used). A kind drained there (the machine, or every worker of that
@@ -533,9 +534,10 @@ def site_for(name, rs, st, mtq):
             return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
         return None
     drained = {k: switches.machine_drained(name, [w["name"] for w in M.workers(name, k)]) for k in kinds}
+    envs = M.ready_envs(name, rs.get("envs_ok")) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
-                       M.ready_envs(name, rs.get("envs_ok")), (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on),
-                       drained={k: switches.why(d) for k, d in drained.items() if d}, cap={k: R.ready(name) for k in kinds})
+                       envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on),
+                       drained={k: switches.why(d) for k, d in drained.items() if d}, cap={k: R.ready(name) for k in kinds}, ws=ws)
     return site
 
 
@@ -572,7 +574,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         if c.get("rs") is None:
             why[n] = "unreachable"
             continue
-        sites[n] = site_for(n, c["rs"], c["st"], mtq)
+        sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"))
     need = {p for t in tasks for p in specs[t["key"]][1].get("inputs") or [] if any(p not in x.ready for x in sites.values())}
     try:
         sizes = refill.data_sizes(need, lambda pats: RM.store_op("probe", dict(pats=pats, size=True)))
@@ -601,6 +603,8 @@ def assign(s, ctxs, stuck=None, placed=None):
             ops += [dict(op="drop", key=w["key"]),
                     dict(op="release", key=w["key"], why=f"yielded to higher-priority {t['key']} (nice {t['nice']} < {w['nice']})")]
         ops += [dict(op="take", key=t["key"], nice=t["nice"]) for t in site.take]
+        if site.builds:
+            ops.append(dict(op="envbuild", key=" ".join(sorted(site.builds)), envs=sorted(site.builds)))
         out[n] = ops
         if not out[n]:
             mine = sorted({r for pairs in res["by_site"].values() for m, r in pairs if m == n})
@@ -778,6 +782,13 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     kept.add(k)
                 else:
                     msgs.append(f"dropped the task and results for {k} on {L}")
+            elif a["op"] == "envbuild":
+                import envs_cli
+                try:
+                    jid = raw_add(proto.ENV_BUILD, name, envs_cli.command(name, a["envs"]), name, f"build of {k} on {L}", envs=a["envs"])
+                    msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
+                except jobs.Busy:
+                    msgs.append(f"an env build for {L} is running; {k} waits for it")
             elif a["op"] == "rnice":
                 r = RM.rtq(name, f"set-nice --nice {int(a['nice'])} -- {shlex.quote(k)}")
                 msgs.append(f"{k} on {L} set to nice {a['nice']}" if r and r[0] == 0 else f"could not change nice for {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
@@ -834,17 +845,20 @@ def log(lines, name):
     events.lines("relay", lines, site=name)
 
 
-def env_problem(name, rs):
-    """The spec envs name needs that are not ready (sites/envs.py not_ready on the marker files the status read) → one problem
-    site:<machine>:env naming each with its state and the command that builds them (only recorded while every one is building);
-    {} when all are ready."""
+def env_problem(name, rs, ws=None):
+    """The spec envs name needs that are not ready (sites/envs.py not_ready on the marker files the status read), and the envs
+    made from workspace env files whose build failed there (ws: envs.ws_view) → one problem site:<machine>:env naming each with
+    its state and the command that builds them (only recorded while every one is building); {} when all are ready."""
     bad = EV.not_ready(name, rs["envs_st"], rs["now"])
-    if not bad:
+    wb = {k: d for k, d in (ws or {}).items() if d["state"] in (proto.ENV_STATE["failed"], proto.ENV_STATE["nospace"])}
+    if not bad and not wb:
         return {}
-    msg = (f"envs not ready on {RM.conf(name)['label']}: {', '.join(f'{k} ({v})' for k, v in bad.items())}; tasks using them are not "
-           f"sent there. Build them: taskq site env {name}")
-    return {alert_id("site", name, "env"): alert(msg, level="info" if set(bad.values()) == {proto.ENV_STATE["building"]} else None,
-                                                  machine=name, sub="env", envs=bad)}
+    how = ([f"taskq site env {name}"] if bad else []) + ([f"taskq site env {name} {' '.join(wb)}"] if wb else [])
+    items = [f"{k} ({v})" for k, v in bad.items()] + [f"{k} ({d['why'] or d['state']})" for k, d in wb.items()]
+    msg = (f"envs not ready on {RM.conf(name)['label']}: {', '.join(items)}; tasks using them are not sent there. "
+           f"Build them: {'; '.join(how)}")
+    return {alert_id("site", name, "env"): alert(msg, level="info" if not wb and set(bad.values()) == {proto.ENV_STATE["building"]} else None,
+                                                  machine=name, sub="env", envs=dict(bad, **{k: d["state"] for k, d in wb.items()}))}
 
 
 def nobody(ctq):
@@ -936,7 +950,8 @@ def prepare(s, name, dry):
     """Read remote state (deploy first when unreadable or the bundle differs, then read again), clean up and plan this
     machine's actions → dict(rs, st, acts, stuck, notes)."""
     st, L = ST.load_state(), RM.conf(name)["label"]
-    rs = remote_status(name)
+    wse = EV.ws_of((s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks"))
+    rs = remote_status(name, wse)
     notes = []
     # status unreadable but reachable: no bundle yet (new machine) or the old remote bundle cannot run the new status script → deploy first, then read again
     cur = RM.current_bundle(name) if rs is None and not dry else None
@@ -950,7 +965,7 @@ def prepare(s, name, dry):
                 try:
                     deploy(name, bid, path, claim_times(rs))
                     notes.append(f"{L} switched to code {bid}")
-                    rs = remote_status(name)
+                    rs = remote_status(name, wse)
                 except RuntimeError as e:
                     notes.append(str(e))
                     rs = None  # still the old bundle over there, whose commands and paths may not match: treat as unreachable, only beat, push next time
@@ -966,13 +981,14 @@ def prepare(s, name, dry):
         msg, freed = cleanup(name, rs)
         notes += msg
         if freed:
-            rs = remote_status(name) or rs
+            rs = remote_status(name, wse) or rs
     st = ST.load_state()
     acts, stuck = plan(s, name, rs, st)
+    ws_ = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub())) if rs is not None else {}
     if rs is not None and "envs_st" in rs:
-        stuck.update(env_problem(name, rs))
+        stuck.update(env_problem(name, rs, ws_))
     stuck.update(RT.lock_problem(name))
-    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes)
+    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_)
 
 
 def cleanup(name, rs):
