@@ -176,6 +176,16 @@ def problem(pid, p):
                 return f"A worker on {site} failed and stopped; its GPUs will idle, check the log and restart it"
             if sub == "drained":
                 return f"{site} was drained automatically after several different tasks failed there; check it, then taskq drain {part[1]} --clear"
+            if sub == "stagelock" and "hours" in d:
+                return f"One transfer to {site} has held its staging lock for {d['hours']} h; every other transfer there waits behind it"
+            if sub == "jobs" and "why" in d:
+                return f"Worker jobs on {site} keep being cancelled before they start (the last one {d['why']})"
+            if sub == "cut" and d.get("limit"):
+                return (f"{key_name(key)} was stopped: its run on {site} cannot finish within the job time limit and has no checkpoint, so it "
+                        f"would restart from zero; make it fit, then taskq resume {key}")
+            if sub == "cut" and "n" in d:
+                return (f"{key_name(key)} was stopped after its runs on {site} were cut {d['n']} times by their worker job ending; "
+                        f"find out why, then taskq resume {key}")
             if sub == "fail" and d.get("state") == proto.S_FAILED:
                 return (f"{key_name(key)} failed on {site}" + (f" ({d['why'][:120]})" if d.get("why") else "")
                         + (f" after {d['retries']} automatic retries" if d.get("retries") else "") + "; fix the cause, then retry or move it")

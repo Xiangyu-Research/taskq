@@ -14,6 +14,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 ## Utilisation
 
 1. Which jobs run where: `ssh <ssh name> 'squeue --me -o "%.10i %.9P %.20j %.2t %.10M %.10L %R"'`, and `taskq site status <machine>` for what taskq put in each job.
+   How an earlier worker job ended (cancelled and by whom, time limit, node failure, and the tasks it held): `taskq events --site <machine> --kind job_end`.
 2. The GPU of a running job, from the login node (a light call only): `ssh <ssh name> 'srun --jobid=<id> --overlap -n1 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader'`. Use the real job id (`squeue -o %A`); `srun` does not accept array notation. Ask through the account that owns the job.
 3. When utilisation is low, check in this order:
    - Startup: the first minutes of a worker job copy data and build the env; low use then is normal. `taskq site status` and the worker log show the phase.

@@ -170,6 +170,13 @@ RETRY_CLASSES = ("killed", "oom")
 RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)  # a failure of a class in RETRY_CLASSES is run again on its executor after each wait
 WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (refill.resident_plan)
 XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
+META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus
+                             # META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of
+                             # the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress)
+META_PER_FILE = 0.05         # seconds added to META_TIMEOUT per input file
+META_MAX = 2 * 3600          # the most META_TIMEOUT grows to
+STAGE_HOLD = 3600            # a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go
+STAGE_POLL = 30              # a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
 DRAIN_FAILS = 3              # this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last
                              # changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all)
@@ -180,6 +187,14 @@ STRANDED_WAIT = 6 * 3600     # a task waiting on an executor where no worker can
                              # time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no
                              # progress there, else a problem naming taskq move (relay.stranded)
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
+JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
+                             # site:<machine>:jobs, until one of its worker jobs starts
+JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
+                             # it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit
+                             # while it has no checkpoint stops it at the first
+JOB_END_WAIT = 24 * 3600     # a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long
+JOB_CUT_WHY = "its worker jobs kept ending under it"  # the stop record JOB_CUTS writes (taskq status shows it)
+JOB_LIMIT_WHY = "its run cannot finish within the worker job's time limit and has no checkpoint"  # the same, for a time limit
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
                 ("stall", r"(?m)^" + STALL_LINE + r" "),
@@ -234,7 +249,8 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW")
-COUNTS = ("DRAIN_FAILS",)  # in TIMINGS but counts, not seconds
+TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT")
+COUNTS = ("DRAIN_FAILS", "JOB_CANCELS", "JOB_CUTS")  # in TIMINGS but counts, not seconds
 
 
 def span(sec):
@@ -772,6 +788,7 @@ EV_RETRY = "retry"  # event kind: an automatic retry (key: the task, or worker:<
 EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of that key (on that site, or all when site is empty) count from here
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
+EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: the executor; data: job, state, why, started, keys, cut)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows

@@ -2056,6 +2056,189 @@ def test_parallel_same_target(sp):
     ok("two stagings of the same inputs to one executor at once: one at a time, pushed once, the second finds them there")
 
 
+def test_stage_limits(sp):
+    """A staging's file lists and checks run out of time in minutes (growing with the file count) and are retried; only the
+    push of the data may take days. The staging lock records its holder; held past STAGE_HOLD it is a problem until let go.
+    A staging waiting for the lock gives up once the hub queue no longer wants its task."""
+    import threading
+    RT.lookup = lambda k: sp
+    real_op, calls, seen = RM.op, [], []
+
+    def op(name, what, data=None, timeout=600, **kw):
+        calls.append((what, timeout, data))
+        if what == "have":
+            seen.append(RT.lock_holder(NAME))
+        return real_op(name, what, data, timeout, **kw)
+    try:
+        with patched(RM, op=op):
+            RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
+        t = {w: (to, d) for w, to, d in calls}
+        n = len(t["have"][1]["files"])
+        assert t["export"][0] == proto.META_MAX and n > 0, calls
+        assert t["have"][0] == min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n), calls
+        assert t["place"][0] == min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * (n + len(t["place"][1]["texts"]))), calls
+        assert all(to == RT.MOVE_TIMEOUT for w, to, _ in calls if w == "push") and "push" in t, calls
+        assert seen[0]["who"] == sp["key"] and seen[0]["pid"] == os.getpid() and time.time() - seen[0]["since"] < 60, seen
+        assert RT.lock_holder(NAME) is None
+        ok("staging: export, have and place each get META_TIMEOUT plus META_PER_FILE per file (at most META_MAX); only the push "
+           "keeps MOVE_TIMEOUT; the lock holder (task, pid, since) is readable while it works, nobody once it is done")
+
+        def slow(name, what, data=None, timeout=600, **kw):
+            if what == "place":
+                raise RuntimeError(f"place failed on {name} (124): timed out")
+            return real_op(name, what, data, timeout, **kw)
+        RT.drop_remote(NAME, sp["key"], gone=True)
+        with patched(RM, op=slow):
+            try:
+                RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
+                raise AssertionError("no error")
+            except relay.RelayError as e:
+                assert "will retry" in str(e) and "place" in str(e), e
+        assert RT.lock_holder(NAME) is None and sp["key"] not in ST.keys_of(ST.load_state(), NAME)
+        ok("staging: a file check that runs out of time is a RelayError (retried), not a crash; the lock is let go, nothing recorded")
+
+        with RT.target_lock(NAME, who="exp/held"):
+            far = time.time() + proto.STAGE_HOLD + 60
+            assert RT.lock_problem(NAME) == {}
+            p = RT.lock_problem(NAME, now=far)
+            assert list(p) == [proto.alert_id("site", NAME, "stagelock")] and "exp/held" in p[list(p)[0]]["msg"], p
+            asked = []
+            with patched(proto, STAGE_POLL=0.2):
+                t0 = time.time()
+                with RT.target_lock(NAME, say=lambda m: None, who="exp/other", give_up=lambda: asked.append(1) or len(asked) >= 2) as held:
+                    assert held is False and len(asked) == 2 and time.time() - t0 >= 0.4, (held, asked)
+                said, wants = [], iter([False, False, True])
+                with patched(RT, unwanted=lambda n, k, say=print: next(wants)):
+                    calls.clear()
+                    with patched(RM, op=op):
+                        assert RT.stage(NAME, sp["key"], nice=5, add=True, say=said.append) is None
+                    assert not [c for c in calls if c[0] in ("have", "push", "place")], calls
+        assert RT.lock_problem(NAME, now=far) == {} and RT.lock_holder(NAME) is None
+        with RT.target_lock(NAME, wait=False):
+            p = RT.lock_problem(NAME, now=far)
+            assert "cleanup of unused inputs" in list(p.values())[0]["msg"], p
+        ok("staging lock: held past STAGE_HOLD → site:<machine>:stagelock naming the task (or cleanup), gone once let go; a staging "
+           "waiting for it asks every STAGE_POLL whether the hub queue still wants its task and gives up (nothing moved) when not")
+        assert threading.active_count() >= 1
+    finally:
+        RT.drop_remote(NAME, sp["key"], gone=True)
+        relay.cleanup(NAME, dict(free=0))
+
+
+def test_job_fate():
+    """Ended Slurm worker jobs: one sacct call per pass for all of them, one event each in plain words; before-start cancels in a
+    row → a problem until a job starts; a task whose runs are cut JOB_CUTS times is stopped, with a problem until resumed."""
+    import slurm as SL
+    K, OTHER = "exp/cut", "exp/fine"
+    s = S0([mtask(K), mtask(OTHER)])
+    evs, runs, stopped, cmds = [], [], {}, []
+    me = "1000"
+
+    def sacct(rows):
+        def run(c):
+            cmds.append(c)
+            return 0, f"UID|{me}\n" + "".join(f"{r}\n" for r in rows)
+        return run
+
+    def tq_run(a):
+        runs.append(a)
+        stopped[a[-1]] = "2026-12-11 10:00:00 " + a[a.index("--why") + 1]
+        return 0, f"stopped: {a[-1]}", ""
+
+    def job(i, state="RUNNING"):
+        return [str(i), SL.jobname(), state, "0:00", "long", "n1"]
+
+    def one(rs, rows=(), dry=False, now=None, name=NAME):
+        return relay.job_fate(s, name, rs, ST.load_state(), dry, now=now, run=sacct(rows))
+    view = {}
+    ST.update_state(lambda x: x.pop("jobfate", None))
+    try:
+        with patched(relay.events, add=lambda *a, **kw: evs.append((a, kw))), patched(relay.taskq, run=tq_run, stopped_info=stopped.get), \
+                patched(relay, site_view=lambda n, rs, st: view):
+            pend = [job(i, "PENDING") for i in (501, 502, 503)]
+            lines, p = one(RS(squeue=pend + [["500", "bash", "RUNNING", "1:00", "long", "n1"]]))
+            assert not cmds and not p and not lines and set(ST.load_state()["jobfate"][NAME]["known"]) == {"501", "502", "503"}
+            lines, p = one(RS(squeue=[]), [f"{i}|CANCELLED by 0|0:0|2026-12-01T10:00:00|2026-12-01T10:30:00|00:00:00|None" for i in (503, 501, 502)])
+            assert len(cmds) == 1 and "-j 501,502,503 " in cmds[0] and "sacct" in cmds[0], cmds
+            assert [kw["kind"] for _, kw in evs] == [proto.EV_JOB_END] * 3 and [kw["data"]["job"] for _, kw in evs] == ["501", "502", "503"]
+            assert "cancelled by the system (root) before it started after 30 min in the queue" in evs[0][0][1], evs
+            pid = proto.alert_id("site", NAME, "jobs")
+            assert list(p) == [pid] and p[pid]["data"]["n"] == 3, p
+            ok("job_fate: the account's worker jobs (by name) are followed; those that left squeue are read with one sacct call per pass, "
+               "one event each; 3 cancelled before start in a row → site:<machine>:jobs")
+            cmds.clear()
+            assert one(RS(squeue=[]), dry=True)[1] == p and one(None)[1] == p and not cmds
+            ok("job_fate: dry or unreachable → the problems recorded, nothing read")
+            lines, p = one(RS(squeue=[job(504, "PENDING")]))
+            assert pid in p and not cmds
+            lines, p = one(RS(squeue=[job(504)]))
+            assert not p and not cmds
+            ok("job_fate: the cancel problem stays while jobs wait, and clears when a worker job starts")
+
+            evs.clear()
+            for i in (601, 602, 603):
+                one(RS(rtask(K, "claimed", worker=str(i)), rtask(OTHER, "claimed", worker="999"), squeue=[job(i), job(504)]))
+                lines, p = one(RS(squeue=[job(504)]), [f"{i}|CANCELLED by 1234|0:15|2026-12-01T10:00:00|2026-12-01T13:00:00|02:00:00|None"])
+            assert runs == [["stop", "--why", proto.JOB_CUT_WHY, "--", K]], runs
+            cid = proto.alert_id("site", NAME, "cut", K)
+            assert list(p) == [cid] and f"taskq resume {K}" in p[cid]["msg"] and p[cid]["data"]["n"] == 3, p
+            assert "cancelled by user 1234 after running 2.0 h (it was running exp/cut)" in evs[0][0][1], evs
+            assert any(kw.get("key") == K and "stopped" in a[1] for a, kw in evs), evs
+            assert one(RS(squeue=[job(504)]))[1] == p and len(runs) == 1
+            ok("job_fate: a task whose runs were cut 3 times (cancelled by someone else) is stopped in the hub queue once, with "
+               "site:<machine>:cut:<key> saying taskq resume")
+            stopped.pop(K)
+            assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
+            ok("job_fate: taskq resume drops the count and the problem")
+
+            def ends(i, row, resumable=False):
+                view.clear()
+                view[K] = dict(resumable=resumable)
+                one(RS(rtask(K, "claimed", worker=str(i)), squeue=[job(i), job(504)]))
+                one(RS(squeue=[job(504)]), [f"{i}|{row}"])
+                return (ST.load_state()["jobfate"][NAME].get("cuts") or {}).get(K, {}).get("n", 0)
+            evs.clear()
+            tl = "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None"
+            pre = "PREEMPTED|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None"
+            assert ends(701, f"CANCELLED by {me}|0:15|2026-12-01T10:00:00|2026-12-01T12:00:00|01:00:00|None") == 0
+            assert ends(702, tl, resumable=True) == 0
+            assert ends(703, "NODE_FAIL|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None") == 0
+            assert ends(704, pre, resumable=True) == 0
+            assert ends(705, pre) == 1 and len(runs) == 1
+            w = [a[1] for a, _ in evs]
+            assert "was cancelled by you after running 1.0 h" in w[0] and "hit its time limit after 72.0 h" in w[1] and "its node failed" in w[2] \
+                and "was preempted after 2.0 h" in w[4], w
+            ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
+               "preemption without one counts towards JOB_CUTS")
+            assert ends(706, tl) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            lines, p = one(RS(squeue=[job(504)]))
+            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no checkpoint" in p[cid]["msg"] \
+                and f"taskq resume {K}" in p[cid]["msg"], p
+            assert any(kw.get("key") == K and "start from zero" in a[1] for a, kw in evs), evs
+            stopped.pop(K)
+            assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
+            ok("job_fate: a time limit on a task without a checkpoint stops it at the first cut (it would restart from zero), with the same "
+               "problem saying so and taskq resume")
+
+            cmds.clear()
+            one(RS(squeue=[job(801), job(504)]))
+            lines, p = one(RS(squeue=[job(504)]), [])
+            assert len(cmds) == 1 and "801" in ST.load_state()["jobfate"][NAME]["known"]
+            evs.clear()
+            one(RS(squeue=[job(504)]), [], now=time.time() + proto.JOB_END_WAIT + 60)
+            assert [kw["data"]["state"] for _, kw in evs] == [None] and "could not be read" in evs[0][0][1], evs
+            assert "801" not in ST.load_state()["jobfate"][NAME].get("known", {})
+            cmds.clear()
+            st0 = ST.load_state()["jobfate"]
+            one(RS(squeue=None))
+            one(RS(squeue=[]), name="site-res")
+            assert not cmds and ST.load_state()["jobfate"] == st0
+            ok("job_fate: a job sacct cannot tell about ends (state unknown) only after JOB_END_WAIT; squeue unreadable or a resident "
+               "executor → nothing read or changed")
+    finally:
+        ST.update_state(lambda x: x.pop("jobfate", None))
+
+
 # ---------------- 5. pushing bundles ----------------
 def test_deploy_cleanup():
     """Prune old bundles: keep current, the newest 3, anything touched within 4 days (a running worker touches its bundle
@@ -2201,6 +2384,8 @@ if __name__ == "__main__":
     test_list()
     test_logs_exact()
     test_parallel_same_target(psp)
+    test_stage_limits(psp)
+    test_job_fate()
     test_bundle_since()
     test_deploy_cleanup()
     test_deploy_safety()
