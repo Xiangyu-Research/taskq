@@ -184,10 +184,12 @@ DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 JOB_CANCELS = 3              # this many worker jobs of an executor in a row cancelled by someone else before they started raise
                              # site:<machine>:jobs, until one of its worker jobs starts
-JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; time limit or
-                             # preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>)
+JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
+                             # it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit
+                             # while it has no checkpoint stops it at the first
 JOB_END_WAIT = 24 * 3600     # a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long
 JOB_CUT_WHY = "its worker jobs kept ending under it"  # the stop record JOB_CUTS writes (taskq status shows it)
+JOB_LIMIT_WHY = "its run cannot finish within the worker job's time limit and has no checkpoint"  # the same, for a time limit
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
                 ("missing", r"No such file or directory|FileNotFoundError|does not exist"),

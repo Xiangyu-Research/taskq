@@ -936,7 +936,7 @@ def push_switches(name, rs, dry, now=False, run=None):
 def job_fate(s, name, rs, st, dry, now=None, run=None):
     """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
     (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
-    has no checkpoint) counts it; at proto.JOB_CUTS it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
+    has no checkpoint) counts it; at proto.JOB_CUTS, or at once for a time limit, it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
     → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
     someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
     problems recorded, nothing read or written. run: fn(command) → (exit code, output) on name, replaced in tests."""
@@ -961,23 +961,23 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
             elif e["started"]:
                 streak = {}
             for k in e["keys"] if e["cut"] else []:
-                if e["cut"] == "limit" and (view.get(k) or {}).get("resumable"):
+                if e["cut"] != "cancel" and (view.get(k) or {}).get("resumable"):
                     continue
                 c = cuts.setdefault(k, dict(n=0))
-                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now)
+                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit")
         if r["running"]:
             streak = {}
         for k, c in list(cuts.items()):
-            if k not in hub or hub[k]["state"] == "done" or c.get("stopped") and not (taskq.stopped_info(k) or "").endswith(proto.JOB_CUT_WHY):
+            if k not in hub or hub[k]["state"] == "done" or c.get("stopped") and not cut_stopped(k, c):
                 cuts.pop(k)
-            elif c["n"] >= proto.JOB_CUTS and not c.get("stopped"):
-                rc, out, err = taskq.run(["stop", "--why", proto.JOB_CUT_WHY, "--", k])
+            elif (c["n"] >= proto.JOB_CUTS or c.get("limit")) and not c.get("stopped"):
+                c["reason"] = proto.JOB_LIMIT_WHY if c.get("limit") else proto.JOB_CUT_WHY
+                rc, out, err = taskq.run(["stop", "--why", c["reason"], "--", k])
                 if rc:
-                    lines.append(f"could not stop {k} after its runs on {L} were cut {c['n']} times: {RM.err_tail(out + err, 150)}")
+                    lines.append(f"could not stop {k}: {cut_words(c, L)}: {RM.err_tail(out + err, 150)}")
                     continue
                 c["stopped"] = now
-                events.add("relay", f"stopped {k}: its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} "
-                           f"{c['why']}); taskq resume {k} lets it run again", key=k, site=name)
+                events.add("relay", f"stopped {k}: {cut_words(c, L)}; taskq resume {k} lets it run again", key=k, site=name)
         rec = {k: v for k, v in dict(known=r["known"], streak=streak, cuts=cuts).items() if v}
         if rec != old:
             ST.update_state(lambda x: x.setdefault("jobfate", {}).update({name: rec}) if rec else (x.get("jobfate") or {}).pop(name, None))
@@ -993,12 +993,25 @@ def fate_problems(name, rec):
             f"{sk['why']}). taskq events --site {name} --kind {proto.EV_JOB_END} has each job's end",
             machine=name, n=sk["n"], why=sk["why"])
     for k, c in (rec.get("cuts") or {}).items():
-        if c.get("stopped") and (taskq.stopped_info(k) or "").endswith(proto.JOB_CUT_WHY):
+        if c.get("stopped") and cut_stopped(k, c):
+            fix = ("Make it fit (a longer time limit, a shorter run, or checkpoints: the recipe's resume)" if c.get("limit")
+                   else f"Find out why (taskq events --key {k})")
             out[alert_id("site", name, "cut", k)] = alert(
-                f"{k} was stopped and is not claimed again: its runs on {L} were cut {c['n']} times by the end of their worker job (last: job "
-                f"{c['job']} {c['why']}). Find out why (taskq events --key {k}); taskq resume {k} lets it run again",
-                machine=name, key=k, n=c["n"], why=c["why"])
+                f"{k} was stopped and is not claimed again: {cut_words(c, L)}. {fix}, then taskq resume {k}",
+                machine=name, key=k, n=c["n"], why=c["why"], limit=bool(c.get("limit")))
     return out
+
+
+def cut_stopped(k, c):
+    """k is still stopped by job_fate (its stop record ends with the reason job_fate gave)."""
+    return (taskq.stopped_info(k) or "").endswith(c.get("reason") or proto.JOB_CUT_WHY)
+
+
+def cut_words(c, L):
+    if c.get("limit"):
+        return (f"its run on {L} cannot finish within the worker job's time limit and has no checkpoint, so each new run would start "
+                f"from zero (job {c['job']} {c['why']})")
+    return f"its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} {c['why']})"
 
 
 def finish(s, name, c, more, why, dry):

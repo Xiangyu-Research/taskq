@@ -162,7 +162,7 @@ def job_ends(name, rs, known, run, now):
     → dict(known, ends, running). known: what the last call returned ({} at first), {job id: dict(seen, started, keys, gone)},
     keys being the tasks it held when last seen. ends: [dict(job, state, why, started, before, keys, cut)] for each job whose
     end state sacct gave, or that left squeue more than proto.JOB_END_WAIT ago (state None); before: cancelled by someone else
-    before it started; cut: "cancel" (cancelled by someone else while running), "limit" (time limit or preemption), else None.
+    before it started; cut: "cancel" (cancelled by someone else while running), "limit" (time limit), "preempt", else None.
     running: a worker job runs now. squeue unreadable: nothing changes."""
     known = {k: dict(v) for k, v in (known or {}).items()}
     rows = (rs or {}).get("squeue")
@@ -248,7 +248,7 @@ def end_words(f, uid, j):
                    BOOT_FAIL="ended: its node failed to boot", OUT_OF_MEMORY="ran out of memory (its memory limit)",
                    DEADLINE="passed its deadline", COMPLETED="ended by itself",
                    FAILED=f"failed (exit code {f[2]})").get(st, f"ended: {st.lower() or 'unknown'}")
-    cut = "cancel" if other and started else "limit" if st in ("TIMEOUT", "PREEMPTED") else None
+    cut = "cancel" if other and started else "limit" if st == "TIMEOUT" else "preempt" if st == "PREEMPTED" else None
     return dict(state=st, why=why, started=started, before=other and not started, cut=cut)
 
 

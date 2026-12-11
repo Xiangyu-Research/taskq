@@ -2088,14 +2088,27 @@ def test_job_fate():
                 one(RS(squeue=[job(504)]), [f"{i}|{row}"])
                 return (ST.load_state()["jobfate"][NAME].get("cuts") or {}).get(K, {}).get("n", 0)
             evs.clear()
+            tl = "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None"
+            pre = "PREEMPTED|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None"
             assert ends(701, f"CANCELLED by {me}|0:15|2026-12-01T10:00:00|2026-12-01T12:00:00|01:00:00|None") == 0
-            assert ends(702, "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None", resumable=True) == 0
+            assert ends(702, tl, resumable=True) == 0
             assert ends(703, "NODE_FAIL|0:0|2026-12-01T10:00:00|2026-12-01T12:00:00|02:00:00|None") == 0
-            assert ends(704, "TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None") == 1
+            assert ends(704, pre, resumable=True) == 0
+            assert ends(705, pre) == 1 and len(runs) == 1
             w = [a[1] for a, _ in evs]
-            assert "was cancelled by you after running 1.0 h" in w[0] and "hit its time limit after 72.0 h" in w[1] and "its node failed" in w[2], w
-            ok("job_fate: your own cancels, node failures and a time limit on a task with a checkpoint are not counted; a time limit "
-               "without one is")
+            assert "was cancelled by you after running 1.0 h" in w[0] and "hit its time limit after 72.0 h" in w[1] and "its node failed" in w[2] \
+                and "was preempted after 2.0 h" in w[4], w
+            ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
+               "preemption without one counts towards JOB_CUTS")
+            assert ends(706, tl) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            lines, p = one(RS(squeue=[job(504)]))
+            assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no checkpoint" in p[cid]["msg"] \
+                and f"taskq resume {K}" in p[cid]["msg"], p
+            assert any(kw.get("key") == K and "start from zero" in a[1] for a, kw in evs), evs
+            stopped.pop(K)
+            assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
+            ok("job_fate: a time limit on a task without a checkpoint stops it at the first cut (it would restart from zero), with the same "
+               "problem saying so and taskq resume")
 
             cmds.clear()
             one(RS(squeue=[job(801), job(504)]))

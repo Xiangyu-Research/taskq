@@ -180,6 +180,9 @@ def problem(pid, p):
                 return f"One transfer to {site} has held its staging lock for {d['hours']} h; every other transfer there waits behind it"
             if sub == "jobs" and "why" in d:
                 return f"Worker jobs on {site} keep being cancelled before they start (the last one {d['why']})"
+            if sub == "cut" and d.get("limit"):
+                return (f"{key_name(key)} was stopped: its run on {site} cannot finish within the job time limit and has no checkpoint, so it "
+                        f"would restart from zero; make it fit, then taskq resume {key}")
             if sub == "cut" and "n" in d:
                 return (f"{key_name(key)} was stopped after its runs on {site} were cut {d['n']} times by their worker job ending; "
                         f"find out why, then taskq resume {key}")

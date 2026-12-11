@@ -270,7 +270,7 @@ table). This file and `../README.md` refer to them by name.
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
 | `STAGE_POLL` | 30 s | a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up) |
 | `JOB_CANCELS` | 3 | this many worker jobs of an executor in a row cancelled by someone else before they started raise site:<machine>:jobs, until one of its worker jobs starts |
-| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; time limit or preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>) |
+| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit while it has no checkpoint stops it at the first |
 | `JOB_END_WAIT` | 24 h | a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long |
 <!-- /timings -->
 
@@ -448,9 +448,11 @@ Slurm's reason) or after running how long; time limit; preemption; node failure;
 code. A job `sacct` cannot tell about (not installed, accounting off) is asked again each pass for `JOB_END_WAIT`, then recorded
 with its end unknown. When the last `JOB_CANCELS` worker jobs of an executor were all cancelled by someone else before they started,
 the problem `site:<machine>:jobs` gives the last one's reason, until one of its worker jobs starts. A task whose run is cut by its
-job's end (cancelled by someone else; a time limit or preemption while it has no checkpoint) counts it; at `JOB_CUTS` it is stopped
-in the hub queue (with the reason `proto.JOB_CUT_WHY`) and the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
-which starts the count again. Your own cancels and node failures are not counted. Relay state `jobfate` keeps, per executor, the
+job's end (cancelled by someone else; preemption while it has no checkpoint) counts it; at `JOB_CUTS` it is stopped in the hub queue
+(with the reason `proto.JOB_CUT_WHY`). A time limit while it has no checkpoint stops it at once (`proto.JOB_LIMIT_WHY`): each new
+run would start from zero and hit the same limit. Either way the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
+which starts the count again. "No checkpoint" is the task's `resumable` in the executor's status as read in that pass: none of its
+spec's `resume` globs matches a file under its output dir. Your own cancels and node failures are not counted. Relay state `jobfate` keeps, per executor, the
 jobs followed, the run of cancels and the count per task.
 
 ### Sending tasks: relay -> refill.choose
