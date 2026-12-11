@@ -18,7 +18,8 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 
 | name | what |
 |---|---|
-| `HUB_USER`, `HUB_UID`, `HUB_GID` | the account inside, the owner of the hub's files on the host (home `/home/<HUB_USER>`) |
+| `HUB_USER`, `HUB_UID`, `HUB_GID` | the account inside, the owner of the hub's files on the host |
+| `HUB_HOME` | its home inside, where the home volume (`home` here) is mounted (default `/home/<HUB_USER>`); set it to that volume's own path on the host, so the host's home dirs can be mounted too and every path names the same dir inside and out (rebuild the image after changing it) |
 | `HUB_TZ` | time zone of the clock's times |
 | `HUB_HOSTNAME` | the container's host name, which the hub's `hostname` in the machine table matches |
 | `HUB_PROJECT` | the project clone inside (`~` not expanded): the hub's `repo` in the machine table, the same path |
@@ -29,6 +30,9 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `home/.config/taskq/ntfy_topic`, an access token in `home/.config/taskq/ntfy_token` |
 | `HUB_PUSH_DETAIL` | `0`: pushes say only how many items need attention, never task names, paths or error text |
 | `HUB_HEARTBEAT` | URL `taskq hub run` fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop |
+
+More host dirs go in `docker-compose.override.yml` beside these files (compose reads it with the main one), each mounted at its own
+path (`- /work:/work`): `taskq submit` takes a workspace anywhere the container sees at the same path as the host, and refuses any other.
 
 The hub's machine table entry: `hostname` matching `HUB_HOSTNAME`, `ssh=None`, no `agent`, `roles=("hub", "store")`,
 `repo=HUB_PROJECT`, `transfer=(<public https address>, <listen address:port>)`. The container uses the host's network, so the
