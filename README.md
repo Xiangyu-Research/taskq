@@ -158,6 +158,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self migrate` | rewrite old on-disk formats and the hub database schema to current ones (run once at a cutover; lists by default, --apply changes) |
+| `taskq self repath` | after a dir tree on the hub's host moved (OLD/x is now NEW/x), `taskq self repath OLD NEW` rewrites the hub's records and workspace links naming OLD (lists by default, --apply changes; queue/README.md "Moving a dir tree") |
 
 **Low-level commands (workers, programs on executors, the scheduler itself; arguments and exit codes do not change)**
 

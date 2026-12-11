@@ -888,13 +888,13 @@ UI_FRONT = "serve.front"
 HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
-                           "events", "intents", "wait")},
+                           "events", "intents", "wait", "self repath")},
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
                              "add", "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal archive", "internal pass")},
 }
-HUB_RAISES = {"intents": ("--drop",), "problems": ("post", "clear")}  # options or subcommands that make a read command change something
+HUB_RAISES = {"intents": ("--drop",), "problems": ("post", "clear"), "self repath": ("--apply",)}  # options or subcommands that make a read command change something
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
 GIT_WAIT = 600  # seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT)
 

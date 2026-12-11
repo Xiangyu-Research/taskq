@@ -21,6 +21,7 @@ services:
       TASKQ_PUSH_URL: ${HUB_PUSH_URL:-}
       TASKQ_PUSH_DETAIL: ${HUB_PUSH_DETAIL:-}
       TASKQ_HEARTBEAT: ${HUB_HEARTBEAT:-}
+      HUB_IDLE: ${HUB_IDLE:-}
     volumes:
       - ./home:/home/${HUB_USER}
       - ${HUB_SSH_DIR:?set HUB_SSH_DIR in .env}:/home/${HUB_USER}/.ssh:ro
