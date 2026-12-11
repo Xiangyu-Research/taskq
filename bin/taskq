@@ -344,6 +344,8 @@ TREE = {
                     own_help=True, project=False),
         "migrate": Cmd("rewrite old on-disk formats and the hub database schema to the current ones (run once at cutover; lists by default, --apply writes)",
                        py("migrate", prog="taskq self migrate"), own_help=True),
+        "repath": Cmd("after a dir tree moved (OLD/x is now NEW/x): rewrite the hub's records and workspace links naming OLD (lists by default, --apply writes)",
+                      py("repath", prog="taskq self repath"), own_help=True),
     }),
     # low level (not on the front page)
     "worker": Group("used by workers (arguments and exit codes frozen)", {

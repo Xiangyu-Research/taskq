@@ -909,6 +909,24 @@ the queue lock and record each format reached), then the hub's steps, each follo
 each place at the last format it reached: run it again to continue. After a full run it does nothing. Steps up to
 `migrate.MIN_FORMAT` are deleted once every place is past them; state that old is refused (migrate it with an older taskq first).
 
+### Moving a dir tree
+
+When a dir tree on the hub's host moves (every `OLD/x` becomes `NEW/x`: a disk mounted elsewhere), the hub's records still name
+`OLD`. `taskq self repath OLD NEW` lists what it would change (per table, with a few examples); `--apply` changes it, holding the pass
+lock (a pass running: exit code `pass_busy`). It rewrites, in one transaction of the hub database, every absolute path under `OLD` and every
+workspace step key whose workspace is under `OLD` (`ws.key_of`): the hub queue's tasks (key, params, spec), the records named after
+a task (marks, lines, progress, stored), intents (key and arguments) and the relay records' task keys; then, in each workspace of the
+hub queue's tasks, `.taskq/linked.json` and every absolute symlink pointing under `OLD` (relative links stay). It leaves the event log and
+the executors' paths (`abs/...` copies on an executor stay as they are; inputs are sent again under the new path, the old copies go cold),
+and lists the lines of `pipeline.toml` files naming `OLD` for editing by hand. It refuses, changing nothing, while a task under `OLD`
+is claimed, in an executor's queue, placed on an executor (relay record) or has a hub job running: run it once they are back. Run
+again it changes nothing.
+
+Order: stop `taskq hub run` (in the hub container: start it with `HUB_IDLE=1`, deploy/hub/README.md), move the tree, update the machine
+table and the container's mounts, run `taskq self repath OLD NEW --apply`, then start the loop again and check `taskq plan`. An executor
+root under `OLD` keeps paths in its envs (activate scripts, venvs) and launchers: rebuild its envs (`taskq site env <site>`, after removing
+`envs/` and `state/envs/`) and its bundle (`taskq site bundle <site>`).
+
 ## File layout
 
 Executor and store root R (the machine table's `root`, `proto.ROOT`):

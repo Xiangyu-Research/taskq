@@ -14,6 +14,7 @@ case ${1:-run} in
             mkdir -p "$(dirname "$TASKQ_PROJECT")"
             git clone -q --recurse-submodules "$HUB_PROJECT_ORIGIN" "$TASKQ_PROJECT"
         fi
+        if [[ -n ${HUB_IDLE:-} ]]; then exec sleep infinity; fi
         exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run ;;
     check)
         exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run --check ;;

@@ -1,0 +1,257 @@
+"""taskq self repath OLD NEW [--apply]: after a dir tree on the hub's host moved from OLD to NEW (every OLD/x is now NEW/x), rewrite
+the hub's own records that name paths under OLD; lists by default, --apply changes. What it rewrites, refuses and leaves:
+queue/README.md "Moving a dir tree".
+"""
+import argparse
+import contextlib
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import proto as P  # noqa: E402
+import ws  # noqa: E402
+
+EXAMPLES = 3
+
+
+class Mover:
+    """OLD -> NEW for the forms the hub keeps: an absolute path, an executor-side path (proto.ABS/<path>) and a workspace step's key."""
+
+    def __init__(self, old, new):
+        self.old, self.new = old, new
+
+    def path(self, p):
+        if isinstance(p, str) and (p == self.old or p.startswith(self.old + "/")):
+            return self.new + p[len(self.old):]
+        return None
+
+    def key(self, k):
+        x = ws.parse_key(k) if isinstance(k, str) else None
+        p = x and self.path(x[0])
+        return ws.key_of(p, x[1]) if p else None
+
+    def name(self, n):
+        """A record name (proto.safe of a key)."""
+        o = P.safe(self.old.lstrip("/"))
+        if isinstance(n, str) and n.startswith((o + P.SAFE, o + P.WS_SEP)) and ws.parse_key(n):
+            return P.safe(self.new.lstrip("/")) + n[len(o):]
+        return None
+
+    def any(self, s):
+        if isinstance(s, str) and s.startswith(P.ABS + "/"):
+            p = self.path(s[len(P.ABS):])
+            if p:
+                return f"{P.ABS}/{p.lstrip('/')}"
+        return self.path(s) or self.key(s)
+
+
+def walk(v, fn):
+    """v with every string (dict keys too) fn maps replaced -> (new v, how many were replaced)."""
+    if isinstance(v, str):
+        w = fn(v)
+        return (v, 0) if w is None else (w, 1)
+    if isinstance(v, list):
+        out = [walk(x, fn) for x in v]
+        return [x for x, _ in out], sum(n for _, n in out)
+    if isinstance(v, dict):
+        out, n = {}, 0
+        for k, x in v.items():
+            k2, a = walk(k, fn)
+            x2, b = walk(x, fn)
+            out[k2], n = x2, n + a + b
+        return out, n
+    return v, 0
+
+
+def jload(s):
+    return json.loads(s) if s else None
+
+
+def plan(db, mv, jobs_dir):
+    """What --apply changes in the hub database -> dict(rows={table: [(old row id, new values)]}, blockers=[lines], wss=[(workspace
+    dir of a hub queue's task, its name after the change)])."""
+    rows, blockers, wss, hit = {}, [], set(), set()
+    keys = {}
+    for key, params, spec in db.execute("SELECT key, params, spec FROM task"):
+        k2 = mv.key(key)
+        p2, a = walk(jload(params), mv.any)
+        s2, b = walk(jload(spec), mv.any)
+        w = (jload(params) or {}).get("ws")
+        if isinstance(w, str):
+            wss.add((w, mv.path(w) or w))
+        if k2 or a or b:
+            hit.add(key)
+            keys[key] = k2 or key
+            rows.setdefault("task", []).append((key, dict(key=k2 or key, params=json.dumps(p2, ensure_ascii=False, sort_keys=True),
+                                                         spec=None if spec is None else json.dumps(s2, ensure_ascii=False, sort_keys=True))))
+    taken = {r[0] for r in db.execute("SELECT key FROM task")} - set(keys)
+    clash = sorted(k for k in keys.values() if k in taken)
+    if clash:
+        blockers.append(f"the hub queue has these keys already: {', '.join(clash[:EXAMPLES])}")
+    names = {P.safe(k): P.safe(v) for k, v in keys.items()}
+    for name, info in db.execute("SELECT name, info FROM claim"):
+        if name in names or mv.name(name):
+            a = (jload(info) or {}) if info else {}
+            blockers.append(f"{name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
+    for t in ("mark", "line"):
+        for rid, name in db.execute(f"SELECT rowid, name FROM {t}"):
+            n2 = names.get(name) or mv.name(name)
+            if n2:
+                rows.setdefault(t, []).append((rid, dict(name=n2)))
+    for site, key, body in db.execute("SELECT site, key, body FROM placed"):
+        if key in hit or mv.key(key) or walk(jload(body), mv.any)[1]:
+            blockers.append(f"{key}: its copy or inputs are on {site} (relay record)")
+    for site, body in db.execute("SELECT name, body FROM site"):
+        for key, t in ((jload(body) or {}).get("tasks") or {}).items():
+            if key in hit or mv.key(key):
+                blockers.append(f"{key}: in the queue of {site} ({(t or {}).get('state')})")
+    if jobs_dir and os.path.isdir(jobs_dir):
+        import jobs
+        for j in jobs.jobs(jobs_dir):
+            if j.get("state") == "running" and (j.get("key") in hit or mv.key(j.get("key"))):
+                blockers.append(f"{j['key']}: hub job {j['id']} ({j.get('name')}) is running")
+    for t in ("progress", "stored"):
+        for rid, key in db.execute(f"SELECT rowid, key FROM {t}"):
+            k2 = keys.get(key) or mv.key(key)
+            if k2:
+                rows.setdefault(t, []).append((rid, dict(key=k2)))
+    for rid, key, args in db.execute("SELECT id, key, args FROM intent"):
+        k2 = keys.get(key) or mv.key(key)
+        a2, n = walk(jload(args), mv.any)
+        if k2 or n:
+            rows.setdefault("intent", []).append((rid, dict(key=k2 or key, args=json.dumps(a2, ensure_ascii=False))))
+    for name, body in db.execute("SELECT name, body FROM relay"):
+        b2, n = walk(jload(body), mv.key)
+        if n:
+            rows.setdefault("relay", []).append((name, dict(body=json.dumps(b2, ensure_ascii=False, separators=(",", ":")))))
+    return dict(rows=rows, blockers=blockers, wss=sorted(wss))
+
+
+ID = dict(task="key", relay="name", intent="id")
+
+
+def write(db, rows):
+    for t, rs in rows.items():
+        col = ID.get(t, "rowid")
+        for rid, vals in rs:
+            db.execute(f"UPDATE {t} SET {', '.join(f'{c}=?' for c in vals)} WHERE {col}=?", (*vals.values(), rid))
+
+
+def links(top, mv, apply):
+    """Absolute symlinks under the dir top pointing under OLD -> [(link, new target)], re-pointed when apply; relative ones untouched."""
+    out = []
+
+    def go(d):
+        try:
+            it = os.scandir(d)
+        except OSError:
+            return
+        with it:
+            for e in it:
+                if e.is_symlink():
+                    t = os.readlink(e.path)
+                    t2 = mv.path(t) if t.startswith("/") else None
+                    if t2:
+                        out.append((e.path, t2))
+                        if apply:
+                            import ws_merge as W
+                            tmp = W.tmp_of(e.path)
+                            os.symlink(t2, tmp)
+                            os.replace(tmp, e.path)
+                elif e.is_dir(follow_symlinks=False):
+                    go(e.path)
+    go(top)
+    return out
+
+
+def files(wss, mv, apply):
+    """The workspaces' own records and links -> dict(linked=[files], links=[(link, target)], named=[(pipeline file, line)], missing)."""
+    import ws_merge as W
+    res = dict(linked=[], links=[], named=[], missing=[])
+    seen = set()
+    for o, d in wss:
+        d = d if os.path.isdir(d) else o
+        if not os.path.isdir(d):
+            res["missing"].append(d)
+            continue
+        f = os.path.join(d, P.WS_LINKED)
+        try:
+            got = json.load(open(f))
+        except (OSError, ValueError):
+            got = None
+        if isinstance(got, list):
+            new, n = walk(got, mv.path)
+            if n:
+                res["linked"].append(f)
+                if apply:
+                    W.write(f, json.dumps(sorted(new)))
+        try:
+            text = open(os.path.join(d, P.WS_FILE), encoding="utf-8").read().splitlines()
+        except OSError:
+            text = []
+        res["named"] += [(os.path.join(d, P.WS_FILE), i) for i, ln in enumerate(text, 1) if mv.old + "/" in ln or ln.rstrip().endswith(mv.old)]
+        res["links"] += [x for x in links(d, mv, apply) if x[0] not in seen]
+        seen.update(x[0] for x in res["links"])
+    return res
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="taskq self repath", description=__doc__.split("\n")[0])
+    ap.add_argument("old", help="the dir the tree was at (absolute)")
+    ap.add_argument("new", help="the dir it is at now (absolute)")
+    ap.add_argument("--apply", action="store_true", help="change them (default: only list what would change)")
+    a = ap.parse_args(argv)
+    old, new = (os.path.normpath(x) for x in (a.old, a.new))
+    if not (os.path.isabs(old) and os.path.isabs(new)) or "/" in (old, new) or old == new or new.startswith(old + "/"):
+        ap.error("OLD and NEW: two different absolute dirs, not /, NEW not inside OLD")
+    if a.apply and not os.path.isdir(new):
+        ap.error(f"{new} is not a dir: move the tree first")
+    import cfg
+    import common as C
+    import db as D
+    cfg.use_config()
+    mv = Mover(old, new)
+    lock = None
+    if a.apply:
+        lock = C.flock(C.pass_lock_path(), wait=False)
+        if lock is None:
+            print("taskq self repath: a scheduling pass is running (stop taskq hub run, or wait for it to end); nothing changed",
+                  file=sys.stderr)
+            return P.EXIT["pass_busy"]
+    db = D.connect(ro=not a.apply)
+    if db is None:
+        print(f"taskq self repath: no hub database at {D.path()} (run it on the hub)", file=sys.stderr)
+        return P.EXIT["no_queue"]
+    try:
+        with D.tx(db) if a.apply else contextlib.nullcontext():
+            p = plan(db, mv, cfg.state(P.JOBS))
+            if p["blockers"]:
+                print(f"taskq self repath: refused, nothing changed: tasks under {old} are on an executor or being transferred; run it "
+                      "once they are back (taskq status):\n  " + "\n  ".join(p["blockers"]), file=sys.stderr)
+                return P.EXIT["refused"]
+            if a.apply:
+                write(db, p["rows"])
+    finally:
+        db.close()
+    f = files(p["wss"], mv, a.apply)
+    say = print
+    say(f"taskq self repath {old} {new}: " + ("changed" if a.apply else "would change (nothing changed; add --apply)"))
+    for t, rs in sorted(p["rows"].items()):
+        say(f"  hub database {t}: {len(rs)} rows" + "".join(f"\n    {rid} -> {next(iter(v.values()))[:160]}" for rid, v in rs[:EXAMPLES]))
+    say(f"  workspace link records ({P.WS_LINKED}): {len(f['linked'])}" + "".join(f"\n    {x}" for x in f["linked"][:EXAMPLES]))
+    say(f"  links in workspaces re-pointed: {len(f['links'])}" + "".join(f"\n    {x} -> {t}" for x, t in f["links"][:EXAMPLES]))
+    if not p["rows"] and not f["linked"] and not f["links"]:
+        say("  nothing to change")
+    if f["missing"]:
+        say(f"  workspaces of the hub queue's tasks not found (not moved yet, or deleted): {len(f['missing'])}"
+            + "".join(f"\n    {x}" for x in f["missing"][:EXAMPLES]))
+    if f["named"]:
+        say(f"  left as they are (edit them by hand): {len(f['named'])} lines of pipeline files name {old}"
+            + "".join(f"\n    {x}:{i}" for x, i in f["named"][:EXAMPLES * 3]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

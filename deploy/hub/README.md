@@ -52,6 +52,9 @@ wheelhouse.
 - stop: `docker compose stop taskq-hub` ends the hub's running jobs and stops the file server; after the next start the passes run
   the lost jobs again
 - image: rebuild (`docker compose up -d --build`) only when this directory's files change
+- maintenance (moving a dir tree, queue/README.md "Moving a dir tree"): `HUB_IDLE=1 docker compose up -d` starts the container
+  without `taskq hub run` (no passes, jobs, clock or file server; the health check fails), so commands run in it by hand;
+  `docker compose up -d` starts the loop again
 
 ssh multiplexing masters kept by the host are not visible inside when their `ControlPath` contains `%C` or `%l` (both include the
 local host name), and none can be opened there (`~/.ssh` is read-only): machines with `ssh_master` are then not started again

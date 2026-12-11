@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Tests for repath.py (taskq self repath OLD NEW): a workspace under OLD with a done step 1 and a queued step 2, an absolute link to
+a file under OLD, a relative one, a link record, progress, stored, a mark, an intent and an event of its step 1.
+  1. a dry run lists the changes and changes nothing; arguments that are not two different absolute dirs, and --apply before NEW
+     exists, are refused;
+  2. after the tree moved, --apply while a pass holds the pass lock, while step 2 is claimed or placed on an executor: refused, nothing changed;
+  3. --apply rewrites the keys (task, mark, progress, stored, intent), params and the link record, re-points
+     the absolute link and leaves the relative one and the event log; the moved step 1 reads as done and taskq show finds it,
+     advance queues nothing twice; run again it changes nothing.
+    python3 queue/test_repath.py
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "testdata"))
+import fixture  # noqa: E402
+fixture.use()
+os.environ["HOME"] = fixture.tmpdir()
+DATA = os.path.realpath(fixture.tmpdir())
+os.environ["TASKQ_DATA"] = DATA
+os.environ["TASKQ_MACHINE"] = "hub"
+sys.path.insert(0, HERE)
+import cfg  # noqa: E402
+import db as D  # noqa: E402
+import events  # noqa: E402
+import migrate as MG  # noqa: E402
+import proto as P  # noqa: E402
+import taskq  # noqa: E402
+import ws  # noqa: E402
+
+M = cfg.mtab()
+HUB = M.hub()
+M.MACHINES[HUB]["data"] = DATA
+ok = fixture.ok
+TQ = os.path.join(os.path.dirname(HERE), "bin", "taskq")
+CLI = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+TOP = os.path.realpath(fixture.tmpdir())
+OLD, NEW = os.path.join(TOP, "old"), os.path.join(TOP, "new")
+W = os.path.join(OLD, "proj", "w1")
+os.makedirs(os.path.join(OLD, "inputs"))
+open(os.path.join(OLD, "inputs", "in.txt"), "w").write("x")
+os.makedirs(os.path.join(W, "sub"))
+open(os.path.join(W, P.WS_FILE), "w").write('label = "demo"\n[[step]]\ncmd = "a"\nenv = "e1"\ndevice = "cpu"\n'
+                                           '[[step]]\ncmd = "b"\nenv = "e1"\ndevice = "cpu"\n')
+os.symlink(os.path.join(OLD, "inputs", "in.txt"), os.path.join(W, "sub", "abs.txt"))
+os.symlink("../../../inputs/in.txt", os.path.join(W, "sub", "rel.txt"))
+
+
+def run(*argv):
+    r = subprocess.run([TQ, "self", "repath", *argv], capture_output=True, text=True, env=CLI)
+    return r.returncode, r.stdout + r.stderr
+
+
+def queue():
+    return {t["key"]: t for t in taskq.local_status(()).get("tasks") or []}
+
+
+def snap():
+    return {"taskq": {HUB: dict(tasks=list(queue().values()))}}
+
+
+def db():
+    return D.connect()
+
+
+def keys(table, col="key"):
+    return sorted(r[0] for r in db().execute(f"SELECT {col} FROM {table}"))
+
+
+K1, K2 = ws.key_of(W, 1), ws.key_of(W, 2)
+r = subprocess.run([TQ, "submit", W], capture_output=True, text=True, env=CLI)
+os.makedirs(os.path.join(W, os.path.dirname(ws.done_rel(1))), exist_ok=True)
+open(os.path.join(W, ws.done_rel(1)), "w").close()
+ws.advance(snap(), relay=set())
+ws.put_linked(W, [os.path.join(OLD, "proj", "w0")])
+d = db()
+with D.tx(d):
+    d.execute("INSERT INTO progress(t, key, state) VALUES(?, ?, 'done')", (time.time(), K1))
+    d.execute("INSERT INTO stored(key, t) VALUES(?, ?)", (K1, time.time()))
+    d.execute("INSERT INTO mark(kind, name, body, t) VALUES('released', ?, 'x', ?)", (P.safe(K1), time.time()))
+    d.execute("INSERT INTO intent(kind, key, args, state, t) VALUES('move', ?, ?, 'active', ?)",
+              (K1, json.dumps({"from": os.path.join(W, "sub")}), time.time()))
+events.add("test", "step 1 ran", key=K1)
+q = queue()
+ok(f"setup: step 1 done and step 2 queued ({r.returncode} {r.stdout + r.stderr} {sorted((k, t['state']) for k, t in q.items())})",
+   r.returncode == 0 and q.get(K1, {}).get("state") == "done" and K2 in q)
+
+# ---- 1. dry run ----
+before = (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt")))
+rc, out = run(OLD, NEW)
+ok(f"dry run: lists each table, the link record and the link, changes nothing ({rc} {out})",
+   rc == 0 and "would change" in out and "hub database task: 2 rows" in out and "progress: 1 rows" in out
+   and "intent: 1 rows" in out and "mark: 1 rows" in out and f"link records ({P.WS_LINKED}): 1" in out
+   and "links in workspaces re-pointed: 1" in out
+   and before == (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt"))))
+for args in ((OLD, OLD), ("rel", NEW), (OLD, os.path.join(OLD, "x")), ("/", NEW)):
+    rc, out = run(*args)
+    ok(f"refused: {args} ({rc})", rc == 2 and "absolute" in out)
+
+rc, out = run(OLD, NEW, "--apply")
+ok(f"--apply before the tree moved: refused ({rc} {out.strip()})", rc == 2 and "move the tree first" in out and keys("task") == before[0])
+
+# ---- 2. refused while busy ----
+os.rename(OLD, NEW)
+W2 = os.path.join(NEW, "proj", "w1")
+lock = MG.pass_lock()
+rc, out = run(OLD, NEW, "--apply")
+ok(f"--apply while a pass runs: refused ({rc} {out.strip()})", rc == P.EXIT["pass_busy"] and keys("task") == before[0])
+lock.close()
+for table, row in (("claim", "INSERT INTO claim(name, info, t) VALUES(?, '{\"assigned\": \"s1\"}', 0)"),
+                   ("placed", "INSERT INTO placed(site, key, body) VALUES('s1', ?, '{}')")):
+    d = db()
+    with D.tx(d):
+        d.execute(row, (P.safe(K2) if table == "claim" else K2,))
+    rc, out = run(OLD, NEW, "--apply")
+    ok(f"--apply while step 2 has a {table} row: refused, naming it, nothing changed ({rc} {out.strip()})",
+       rc == P.EXIT["refused"] and K2 in out and keys("task") == before[0]
+       and before[1] == os.readlink(os.path.join(W2, "sub", "abs.txt")))
+    with D.tx(d):
+        d.execute(f"DELETE FROM {table}")
+
+# ---- 3. apply after the move ----
+N1, N2 = ws.key_of(W2, 1), ws.key_of(W2, 2)
+rc, out = run(OLD, NEW, "--apply")
+q = queue()
+ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
+   rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == f"{P.ABS}/{W2.lstrip('/')}")
+ok("--apply: progress, stored, mark and intent follow the key; the intent's path too",
+   keys("progress") == [N1] and keys("stored") == [N1] and keys("mark", "name") == [P.safe(N1)]
+   and [tuple(x) for x in db().execute("SELECT key, args FROM intent")] == [(N1, json.dumps({"from": os.path.join(W2, "sub")}))])
+ok("--apply: the event log keeps the old key", [e.get("key") for e in events.query(db()) if e.get("source") == "test"] == [K1])
+ok("--apply: the absolute link points under NEW, the relative one is untouched",
+   os.readlink(os.path.join(W2, "sub", "abs.txt")) == os.path.join(NEW, "inputs", "in.txt")
+   and os.readlink(os.path.join(W2, "sub", "rel.txt")) == "../../../inputs/in.txt"
+   and open(os.path.join(W2, "sub", "abs.txt")).read() == "x")
+ok("--apply: the link record names NEW", json.load(open(os.path.join(W2, P.WS_LINKED))) == [os.path.join(NEW, "proj", "w0")])
+ok("moved: step 1 reads as done, advance queues nothing again",
+   q[N1]["state"] == "done" and ws.advance(snap(), relay=set()) == ([], {}) and sorted(queue()) == [N1, N2])
+r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)
+ok(f"taskq show: the moved step ({(r.stdout + r.stderr).strip()[-300:]})", r.returncode == 0 and f"workspace {W2}" in r.stdout)
+rc, out = run(OLD, NEW, "--apply")
+ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to change" in out)
+
+fixture.finish()
