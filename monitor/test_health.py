@@ -409,7 +409,7 @@ ok("an event (happened once) that comes back within PROBLEM_KEEP after going awa
    len(run(EV, d4 + timedelta(hours=2))) == 1 and run({}, d4 + timedelta(hours=2, minutes=30)) == []
    and run({}, d4 + timedelta(hours=2, minutes=35)) == [] and run(EV, d4 + timedelta(hours=3)) == [] and f"boot:{PH}:2026-10-19 13:00:00" in PR.problems(_wdb)[0])
 SF = {f"site:{PH}:fail:a@1": dict(msg="a@1 failed", level="normal", kind="state", after=0, data=dict(key="a@1")),
-      f"relayfetch:b": dict(msg="fetch b failed", level="normal", kind="state", after=0, data=dict(machine=PH)),
+      "relayfetch:b": dict(msg="fetch b failed", level="normal", kind="state", after=0, data=dict(machine=PH)),
       f"disk:{PH}": dict(A[f"disk:{PH}"]), f"site:{PH}:down": dict(msg="cannot read", level="normal", kind="state", after=0)}
 dU = d4 + timedelta(hours=4)
 _o = run(SF, dU)
