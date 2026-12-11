@@ -534,7 +534,8 @@ place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued 
 stay: a task whose log and output dir did not change for its step's `quiet_min` (else the worker's 30 minutes) stalls: it is stopped,
 released and not claimed again by that job; stalling again within `STALL_WINDOW` records a failure whose reason says so
 (`proto.STALL_WHY`, e.g. "stalled: no output for 95 min (limit 30 min)"; class `stall`, also shown in alerts instead of the last
-log line). A
+log line). A stall released to run again is one hub event (`proto.EV_STALL`, `taskq events --kind stall`): the executor's status
+gives each task's last such stall (field `stall`) and the relay logs it once (relay state `stalls`). A
 Slurm job whose tasks fail shortly after start (two failing within 10 minutes of starting, inside an hour) stops claiming and ends,
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
 started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure

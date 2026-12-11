@@ -18,6 +18,8 @@ EOT
 check "resident worker: stalled t/a is stopped and released" 'grep -q "t/a: stalled: no output for 0 min (limit 0 min) (log and output dir unchanged); treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
 check "resident worker: trains t/b after the stall" 'grep -q "end .* t/b" $T/train.log'
 check "first stall: release only, no failure" '[[ ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "^STALLED" $TASKQ_DATA/logs/tasks/t__a__*_part1.log'
+stall_of() { python3 "$HERE/taskq.py" status --json | python3 -c 'import json, sys; s = {t["key"]: t for t in json.loads(sys.stdin.read().split(" ", 1)[1])["tasks"]}[sys.argv[1]]["stall"]; print(s and s["why"])' "$1"; }
+check "first stall: status --json gives it as the task's stall, with the reason" '[[ $(stall_of t/a) == "stalled: no output for 0 min (limit 0 min)" ]]'
 
 # unstoppable (run_task.sh exited, training still running): free the slot for other tasks, keep heartbeating, release only once it really stops; do not exit while it runs
 reset
@@ -47,6 +49,7 @@ t/z base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 FAKE_HANG=t/z timeout 40 bash "$HERE/worker_start.sh") > "$T/wz2.out" 2>&1
 check "second stall: record one failure" 'grep -q "stalled again within 7 d (2 times); recording a failure" $T/wz2.out && grep -q "stalled: no output for [0-9]* min (limit 0 min); stalled 2 times within 7 d" $TASKQ_DIR/failtail/t__z'
+check "second stall: a failure, no stall in status --json" '[[ $(stall_of t/z) == None ]]'
 
 # a task's own quiet_min (1 min) replaces the worker's limit (2 s)
 reset

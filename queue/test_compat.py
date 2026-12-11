@@ -46,7 +46,7 @@ VERSION = 1
 MARK = "@@JSON "
 STATUS_TOP = ("version", "enabled", "tasks", "recent_failures", "paused", "recent_skips")
 STATUS_TASK = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added", "state", "note", "worker", "host", "since",
-               "assigned", "input_since", "beat", "log_age", "task_log_age", "out_age", "failures", "skipped_by", "progress")
+               "assigned", "input_since", "beat", "log_age", "task_log_age", "out_age", "failures", "skipped_by", "progress", "stall")
 COLLECT_IN = ("key", "out", "done", "log", "progress", "info", "metrics", "resume")  # spec fields the hub sends to collect
 COLLECT_TOP = ("version", "tasks", "seglogs")  # always there; "stuck" and "errors" only when there are some
 COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")

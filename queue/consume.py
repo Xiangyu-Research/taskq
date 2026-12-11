@@ -202,7 +202,7 @@ class Worker:
         self.EARLY_FAIL = num("TASKQ_EARLY_FAIL", 600)
         self.FAIL_WINDOW = num("TASKQ_FAIL_WINDOW", 3600)
         self.STALL_MAX = num("TASKQ_STALL_MAX", 1800)
-        self.STALL_FAILS = 2
+        self.STALL_FAILS = proto.STALL_FAILS
         self.GIVEUP = num("TASKQ_GIVEUP", 180)
         self.BEAT = num("TASKQ_BEAT", proto.BEAT)
         self.STOP_POLL = num("TASKQ_STOP_POLL", proto.STOP_POLL)

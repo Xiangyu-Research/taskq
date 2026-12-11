@@ -7,6 +7,7 @@ Each task is a recipe plus params; the spec decides env, command, outputs and do
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -463,6 +464,57 @@ def recent_failures(window=proto.DRAIN_WINDOW):
         except (ValueError, KeyError, TypeError):
             pass
     return n
+
+
+def recent_stalls(keys):
+    """{key: dict(t, why)} for the keys a worker here stopped as stalled and released to run again (consume.py release_stalled):
+    the last release is an ordinary one within proto.STALL_WINDOW and the part logs changed within it hold a stall line
+    (proto.STALL_LINE), fewer than proto.STALL_FAILS. t: the time the newest such line gives; why: its proto.STALL_WHY text, else
+    the rest of the line. Only those keys' logs are read, each only its last proto.FAIL_TAIL_READ bytes: the worker writes the
+    line just before it stops the run, and a job does not run that task again."""
+    cut = time.time() - proto.STALL_WINDOW
+    want = {}
+    for k in keys:
+        r = released_info(k)
+        if r and r[2] == proto.RELEASE_WHY["back"] and r[0] > cut:
+            want[k] = safe(k) + proto.SAFE
+    try:
+        data = cfg.data_dir() if want else ""
+    except Exception:  # noqa: BLE001
+        data = ""
+    if not data:
+        return {}
+    try:
+        with os.scandir(os.path.join(data, proto.TASK_LOGS)) as it:
+            logs = [e for e in it if e.name.startswith(tuple(want.values()))]
+    except OSError:
+        return {}
+    line = re.compile(proto.LOG_STALLED)
+    why = re.compile(re.escape(proto.STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+"))
+    out = {}
+    for k, pre in want.items():
+        n, last = 0, None
+        for e in logs:
+            try:
+                if not e.name.startswith(pre) or e.stat().st_mtime <= cut:
+                    continue
+                with open(e.path, "rb") as f:
+                    f.seek(max(0, e.stat().st_size - proto.FAIL_TAIL_READ))
+                    hits = [ln for ln in f.read().decode("utf-8", "replace").split("\n") if ln.startswith(proto.STALL_LINE)]
+            except OSError:
+                continue
+            n += len(hits)
+            for m in filter(None, map(line.match, hits)):
+                try:
+                    t = int(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")))
+                except ValueError:
+                    continue
+                if last is None or t >= last["t"]:
+                    w = why.search(m.group(2))
+                    last = dict(t=t, why=w.group(0) if w else m.group(2).strip())
+        if last and n < proto.STALL_FAILS:
+            out[k] = last
+    return out
 
 
 def state(t, f):
@@ -1179,6 +1231,7 @@ def local_status(full=None):
     F = facts(tasks, full)
     out = []
     tails = ST().names("failtail")
+    stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])
         st, note = state(t, f) if f else ("bad", t.get("bad", ""))
@@ -1195,7 +1248,7 @@ def local_status(full=None):
                         task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker"))) if f and ci else None),
                         out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                         skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
-                        fail_tail=ft, retry_at=retry_at(t["key"], ft)))
+                        fail_tail=ft, retry_at=retry_at(t["key"], ft), stall=stalls.get(t["key"])))
     day = [w for ts, w, _ in skips() if ts >= time.time() - 86400]
     return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),
                 recent_skips={w: day.count(w) for w in set(day)})

@@ -2453,6 +2453,49 @@ def test_job_fate():
         ST.update_state(lambda x: x.pop("jobfate", None))
 
 
+def test_stall_events():
+    """A stall an executor's worker released to run again (its status's stall field): one event per stall, not repeated in
+    later passes; none from an older bundle without the field, none on a dry pass; keys that left that queue are forgotten."""
+    K, K2 = "exp/st", "exp/st2"
+    evs = []
+    why = proto.STALL_WHY.format(quiet=95, limit=30)
+
+    def task(k, t=None):
+        return dict(rtask(k, "free"), stall=None if t is None else dict(t=t, why=why))
+
+    def one(*ts, dry=False, name=NAME):
+        relay.stall_events(name, RS(*ts), ST.load_state(), dry)
+
+    def mem():
+        return (ST.load_state().get("stalls") or {}).get(NAME)
+    ST.update_state(lambda x: x.pop("stalls", None))
+    try:
+        with patched(relay.events, add=lambda *a, **kw: evs.append((a, kw))):
+            one(task(K, 1000), task(K2), dry=True)
+            one(rtask(K, "free"), rtask(K2, "claimed", "9"))
+            assert not evs and mem() is None, evs
+            ok("stall events: none on a dry pass, none from an executor whose status has no stall field (an older bundle)")
+            one(task(K, 1000), task(K2))
+            L = RM.conf(NAME)["label"]
+            assert [(a[1], kw["kind"], kw["key"], kw["site"], kw["data"]) for a, kw in evs] == [
+                (f"{K} stalled on {L}: {why}; released to run again (a second stall within 7 d fails it)", proto.EV_STALL, K, NAME,
+                 dict(t=1000, why=why))], evs
+            one(task(K, 1000), task(K2))
+            one(task(K, 1000), task(K2, 1500))
+            assert [kw["key"] for _, kw in evs] == [K, K2] and mem() == {K: 1000, K2: 1500}, (evs, mem())
+            ok("stall events: one event per stall (kind stall, the task and executor, its time and reason), not repeated in the next pass")
+            one(task(K2, 1500))
+            assert mem() == {K2: 1500} and len(evs) == 2
+            one(task(K, 1000), task(K2, 1500))
+            one(task(K2, 2000))
+            assert [kw["key"] for _, kw in evs] == [K, K2, K, K2] and mem() == {K2: 2000}, (evs, mem())
+            one()
+            assert mem() is None
+            ok("stall events: a key no longer in that queue is forgotten (back later, its stall is logged again); a newer stall is logged")
+    finally:
+        ST.update_state(lambda x: x.pop("stalls", None))
+
+
 # ---------------- 5. pushing bundles ----------------
 def test_deploy_cleanup():
     """Prune old bundles: keep current, the newest 3, anything touched within 4 days (a running worker touches its bundle
@@ -2603,6 +2646,7 @@ if __name__ == "__main__":
     test_parallel_same_target(psp)
     test_stage_limits(psp)
     test_job_fate()
+    test_stall_events()
     test_bundle_since()
     test_deploy_cleanup()
     test_deploy_safety()

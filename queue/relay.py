@@ -1085,6 +1085,27 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
     return lines, fate_problems(name, rec)
 
 
+def stall_events(name, rs, st, dry):
+    """Tasks a worker of name stopped as stalled and released to run again (the stall field of its status, taskq.recent_stalls;
+    absent from an older bundle): one event each (proto.EV_STALL). The stall times logged are kept in relay's bookkeeping
+    (stalls) while the task is in that queue. dry: nothing logged or written."""
+    tasks = ((rs or {}).get("taskq") or {}).get("tasks")
+    if dry or tasks is None:
+        return
+    L = RM.conf(name)["label"]
+    old = (st.get("stalls") or {}).get(name) or {}
+    rec = {t["key"]: old[t["key"]] for t in tasks if t["key"] in old}
+    for t in tasks:
+        k, sl = t["key"], t.get("stall")
+        if not isinstance(sl, dict) or not isinstance(sl.get("t"), (int, float)) or sl["t"] <= rec.get(k, 0):
+            continue
+        events.add("relay", f"{k} stalled on {L}: {sl.get('why')}; released to run again (a second stall within "
+                   f"{proto.span(proto.STALL_WINDOW)} fails it)", kind=proto.EV_STALL, key=k, site=name, data=sl)
+        rec[k] = sl["t"]
+    if rec != old:
+        ST.update_state(lambda x: x.setdefault("stalls", {}).update({name: rec}) if rec else (x.get("stalls") or {}).pop(name, None))
+
+
 def declared_resumable(key):
     """Whether the task's spec says it continues from its own checkpoint (resumable), so a time limit cut counts towards JOB_CUTS
     instead of stopping it at once."""
@@ -1131,6 +1152,7 @@ def finish(s, name, c, more, why, dry):
     stuck.update(sst)
     jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry)
     stuck.update(jst)
+    stall_events(name, rs, c.get("st") or {}, dry)
     notes = notes + sw + jl
     subs, swhy, failed = (topup(name, rs) if rs is not None else ([], "unreachable", {}))
     stuck.update(failed)

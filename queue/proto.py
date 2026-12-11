@@ -159,6 +159,7 @@ BEAT = 5 * 60          # worker heartbeat interval
 STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
 STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
 STALL_WINDOW = 7 * 86400  # a task that stalls again within this long of an earlier stall (its part logs) records a failure
+STALL_FAILS = 2  # that many stall lines in a task's part logs changed within STALL_WINDOW (this one included) record a failure; fewer: released to run again
 UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
@@ -376,7 +377,8 @@ REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, the
 STATUS_FIELDS = ("spec", "state", "note", "worker", "host", "since", "assigned", "input_since", "beat", "log_age",
                  "task_log_age", "out_age", "failures", "skipped_by", "progress",  # progress: half-done on this machine (taskq.has_progress)
                  "fail_tail",  # fail_tail: the last failure's log tail (FAIL_TAIL_FIELDS) or None
-                 "retry_at")  # retry_at: {executor: when the hub runs it again there after its failure}
+                 "retry_at",  # retry_at: {executor: when the hub runs it again there after its failure}
+                 "stall")  # stall: the last stall released to run again (taskq.recent_stalls) or None
 STATUS_TOP = ("enabled", "tasks", "recent_failures", "paused", "recent_skips")
 TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added")  # a line of tasks.jsonl; added: when it entered this queue
 # third item of released/<key>: why it was released (taskq.py records it from release's arguments; worker calls do not change)
@@ -404,7 +406,9 @@ STATUS_DOC = (
         task_log_age="seconds since the claiming job's own log changed", out_age="seconds since its output dir changed (claimed tasks)",
         failures="1 while its failure record is there (failed, or on the hub: failed on its executor), else 0", skipped_by="executors that released it as unable to run it (taskq retry clears it)",
         progress="half-done somewhere (has epochs or a checkpoint)", fail_tail="the last failure's log tail, or null",
-        retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)")),
+        retry_at="{executor: when (seconds) the hub runs it again there after its failure}; empty: not retried automatically, it needs you (taskq retry)",
+        stall=f"{{t, why}}: the last stall a worker here released it after to run again (t: when, seconds; why: the reason its stall line gives), "
+              f"while its last release is an ordinary one within {span(STALL_WINDOW)}; else null")),
     ("taskq status --all --json: every task with its copies (overview.py)", dict(
         version="format version", now="when it was built", hub="hub machine", data="data dir", queue="hub queue switch and readability",
         sources="where state was read and when", machines="each machine: reachable, GPUs, jobs", tasks="one entry per task, fields below",
@@ -793,6 +797,7 @@ EV_RETRY_CLEAR = "retry_clear"  # event kind: taskq retry; automatic retries of 
 EV_INTENT = "intent"  # event kind: an operation that takes more than one pass (queue/intents.py) was made or changed state
 EV_PUSH = "push"  # event kind (source notify): a push to the phone by the hub (msg: the problem names and the text's first line; data: problems, title, priority)
 EV_JOB_END = "job_end"  # event kind: a worker job of an executor ended (site: the executor; data: job, state, why, started, keys, cut)
+EV_STALL = "stall"  # event kind: a worker of an executor stopped a task as stalled and released it to run again (site: the executor; data: t, why)
 
 # ---------------- intents (queue/intents.py; table intent in the hub database) ----------------
 INTENT_FIELDS = ("id", "kind", "key", "args", "state", "t", "deadline", "note", "by")  # taskq intents --json rows

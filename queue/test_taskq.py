@@ -1366,6 +1366,48 @@ check("write_fail_tail (the hub's copy) records the machine; show prints it", wr
 rc, _ = tqx("remove", "x/t1", "x/t2")
 check("remove deletes failtail too", rc == 0 and not os.path.exists(xp("failtail", "x/t1")) and not os.path.exists(xp("failtail", "x/t2")))
 
+# a stall the worker released to run again (consume.py release_stalled): status --json gives it as the task's stall
+SK = ["x/s1", "x/s2", "x/s3", "x/s4", "x/s5", "x/s6"]
+tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec(k) for k in SK]))
+held = {}
+for _ in SK:
+    rc, out = tqx("next", "--worker", "w8", "--envs", "stats", "--log-tag", "w8-1", "--exclude", *held)
+    held[out.splitlines()[0]] = out.splitlines()[-1]
+t_st = time.time() - 3600
+
+
+def stall_log(k, tag, *lines, age=0):
+    p = os.path.join(DATA, proto.TASK_LOGS, f"{taskq.safe(k)}{proto.SAFE}{tag}_{proto.LOG_PART}1.log")
+    with open(p, "w") as f:
+        f.write(f"job {tag} @ n1, task={k}, part 1, env stats, code c1, 2026-01-01 00:00:00\nstep 1\n" + "".join(ln + "\n" for ln in lines))
+    if age:
+        os.utime(p, (time.time() - age, time.time() - age))
+
+
+def stalled_at(t, rest):
+    return f"{proto.STALL_LINE} {time.strftime('%F %T', time.localtime(t))}: {rest}"
+
+
+why1 = proto.STALL_WHY.format(quiet=95, limit=30)
+for k in ("x/s1", "x/s3", "x/s4", "x/s5"):
+    stall_log(k, "w8-1", stalled_at(t_st, f"{why1}, job w8-1 stopped it"), time.strftime("%F %T") + " " + proto.LOG_ENDED_FMT % (-15, "after 2 h"))
+stall_log("x/s2", "w8-1", "step 2")
+stall_log("x/s5", "w8-0", stalled_at(t_st - 86400, f"{why1}, job w8-0 stopped it"))
+stall_log("x/s6", "w8-1", stalled_at(t_st, "no output for a long time"))
+stall_log("x/s6", "w8-0", stalled_at(t_st - 86400 * 8, f"{why1}, job w8-0 stopped it"), age=proto.STALL_WINDOW + 3600)
+for k in SK:
+    tqx("release", "--worker", "w8", "--token", held[k], *(["--failed", why1] if k == "x/s3" else []), k)
+with open(xp("released", "x/s4"), "w") as f:
+    f.write(f"{time.time() - proto.STALL_WINDOW - 60} w8 {proto.RELEASE_WHY['back']}\n")
+st = sx()
+check("status --json stall: a task released after one stall gives its time and reason; one released after a run with no stall, "
+      "after a failure, or longer ago than STALL_WINDOW gives null, and so does one with a second stall (it would have failed)",
+      st["x/s1"]["stall"] == dict(t=int(t_st), why=why1) and all("stall" in st[k] and st[k]["stall"] is None for k in ("x/s2", "x/s3", "x/s4", "x/s5"))
+      and st["x/a"]["stall"] is None)
+check("status --json stall: a line without the stall reason gives the rest of the line; a part log older than STALL_WINDOW is not read",
+      st["x/s6"]["stall"] == dict(t=int(t_st), why="no output for a long time"))
+tqx("remove", *SK)
+
 # hub queue edits inside a task's command (TASKQ_TASK) on an executor (TASKQ_ROOT): refused instead of going to the executor's own queue
 XR = os.path.join(T, "xroot")
 os.makedirs(os.path.join(XR, proto.ROOT["queue"]))
