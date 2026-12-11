@@ -199,7 +199,7 @@ JOB_CUT_WHY = "its worker jobs kept ending under it"  # the stop record JOB_CUTS
 JOB_LIMIT_WHY = "its run cannot finish within the worker job's time limit and has no checkpoint"  # the same, for a time limit
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
-                ("stall", r"(?m)^" + STALL_LINE + r" "),
+                ("stall", r"(?m)^(?:" + STALL_LINE + r" |" + STALL_WHY.split("{")[0] + ")"),
                 ("missing", r"No such file or directory|FileNotFoundError|does not exist"),
                 ("killed", r"\bKilled\b|SIGKILL|SIGTERM|signal 9|DUE TO TIME LIMIT|CANCELLED"))
 
