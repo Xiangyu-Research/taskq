@@ -15,6 +15,10 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
                                how many (relay.topup); the alerts are for earlier workers that failed
   describe(sub)                -> one sub in words (taskq plan)
   start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit)
+  job_ends(name, rs, known, run, now)
+                               -> dict(known, ends, running): the worker jobs that ended since the last pass, how, and which
+                               tasks they held (known: what the last call returned, kept by the hub; relay.job_fate); a type
+                               that has nothing to tell gives no ends
   env_launch(name, m, minutes) -> command prefix that runs an env build on a CPU there, or None for the local form (nice, no
                                GPUs, minutes limit); a bad entry raises ValueError (envs.runner)
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)

@@ -4,6 +4,7 @@ store or the executor (relay_remote.op / store_op, queue/site_ops.py), and data 
 hub's disk. Inputs are plain files at the store data dir's relative paths under R/data, shared by path between the tasks
 on one executor; a file counts as there when it has the store's size and mtime."""
 import contextlib
+import fcntl
 import json
 import os
 import shlex
@@ -19,13 +20,15 @@ import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import common as C  # noqa: E402
 import events  # noqa: E402
+import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
+from proto import alert, alert_id  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 
-MOVE_TIMEOUT = 3 * 86400  # max run time for one stage, fetch or archive (the tunnel stops after STALL seconds without progress)
+MOVE_TIMEOUT = 3 * 86400  # max run time for one data push, fetch or archive (the tunnel stops after STALL seconds without progress)
 
 
 class Gone(RelayError):
@@ -52,13 +55,14 @@ def stage(name, key, nice=None, add=True, say=print):
     """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue → key.
     Its input paths leave cold first (cleanup no longer removes them); under target_lock the files not there yet (have) are
     pushed by the store, the texts written and every file checked (place): anything still missing → RelayError (the stage is
-    retried). A task the hub queue no longer wants there (unwanted) is not sent: asked before the transfer and again once the
-    data is over there, before anything is placed or added (→ None: the next pass decides what happens to it). Leaving
+    retried; the file lists and checks are bounded by meta_op). A task the hub queue no longer wants there (unwanted) is not sent:
+    asked before the transfer, while waiting for the lock, and again once the data is over there, before anything is placed or
+    added (→ None: the next pass decides what happens to it). Leaving
     without a record puts its input paths no task uses back into cold, files pushed this time included."""
     if add and unwanted(name, key, say):
         return None
     real = lookup(key)
-    ex = RM.store_op("export", dict(spec=real), timeout=MOVE_TIMEOUT)
+    ex = meta_op(None, "export", dict(spec=real), 0)
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
     ST.update_state(lambda st: ST.warm(st, name, views + placed))
@@ -67,8 +71,10 @@ def stage(name, key, nice=None, add=True, say=print):
         check_overlap(name, key, views + placed)
         want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
         src = {rel: p for rel, _, _, p in ex["files"]}
-        with target_lock(name, say):
-            miss = RM.op(name, "have", dict(files=want), timeout=MOVE_TIMEOUT)
+        with target_lock(name, say, who=key, give_up=(lambda: unwanted(name, key, say)) if add else None) as held:
+            if not held:
+                return None
+            miss = meta_op(name, "have", dict(files=want), len(want))
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
             if miss:
                 bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data", copy=bool(real.get("ws"))),
@@ -77,7 +83,7 @@ def stage(name, key, nice=None, add=True, say=print):
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
                 return None
-            left = RM.op(name, "place", dict(texts=ex["texts"], files=want), timeout=MOVE_TIMEOUT)["missing"]
+            left = meta_op(name, "place", dict(texts=ex["texts"], files=want), len(want) + len(ex["texts"]))["missing"]
             if left:
                 raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
             say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
@@ -111,18 +117,83 @@ def stage(name, key, nice=None, add=True, say=print):
     return key
 
 
+def meta_op(name, what, data, n):
+    """A staging's file lists, checks and small writes (export on the store when name is None; have, place over there), each
+    bounded by proto.META_TIMEOUT and n files → its result; running out of time or failing → RelayError (the staging is retried)."""
+    t = min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n) if n else proto.META_MAX
+    try:
+        return RM.store_op(what, data, timeout=t) if name is None else RM.op(name, what, data, timeout=t)
+    except RM.OldBundle:
+        raise
+    except RuntimeError as e:
+        raise RelayError(f"{what} did not finish within {proto.span(t)} or failed (will retry): {e}") from None
+
+
+def lock_path(name):
+    return os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name)))
+
+
 @contextlib.contextmanager
-def target_lock(name, say=print, wait=True):
+def target_lock(name, say=print, wait=True, who=None, give_up=None):
     """Input work for one executor (have → push → place → record, and cleanup's gc) runs one at a time across hub processes:
     cleanup never removes a file a staging has just found there. Yields True once held; wait=False yields False at once when
-    another holds it."""
-    f = C.flock(os.path.join(ST.DIR, proto.STAGE_LOCK.format(proto.safe(name))), wait,
-                lambda: say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it"))
+    another holds it. While waiting, give_up() is asked every proto.STAGE_POLL: true → yields False. The holder writes
+    who (its task key; None: cleanup), its pid and since into the lock file (lock_holder)."""
+    p = lock_path(name)
+    f = C.flock(p, False)
+    if f is None and wait:
+        say(f"another transfer to {RM.conf(name)['label']} is running, waiting for it")
+        asked = time.time()
+        while f is None:
+            time.sleep(proto.LOCK_WAIT)
+            f = C.flock(p, False)
+            if f is None and give_up and time.time() - asked >= proto.STAGE_POLL:
+                if give_up():
+                    break
+                asked = time.time()
     if f is None:
         yield False
         return
     with f:
-        yield True
+        f.seek(0)
+        f.truncate()
+        f.write(json.dumps(dict(who=who, pid=os.getpid(), since=time.time())))
+        f.flush()
+        try:
+            yield True
+        finally:
+            f.truncate(0)
+
+
+def lock_holder(name):
+    """Who holds name's staging lock → dict(who, pid, since) as target_lock wrote it ({} before it has), or None when nobody does."""
+    try:
+        f = open(lock_path(name))
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                return json.loads(f.read() or "{}")
+            except ValueError:
+                return {}
+        return None
+
+
+def lock_problem(name, now=None):
+    """The staging lock of name held longer than proto.STAGE_HOLD → {site:<machine>:stagelock: alert}, else {}."""
+    h = lock_holder(name) or {}
+    held = (now or time.time()) - h["since"] if isinstance(h.get("since"), (int, float)) else 0
+    if held < proto.STAGE_HOLD:
+        return {}
+    L, who = RM.conf(name)["label"], h.get("who")
+    what = f"the staging of {who}" if who else "the cleanup of unused inputs"
+    return {alert_id("site", name, "stagelock"): alert(
+        f"{what} has held {L}'s staging lock for {held / 3600:.1f} h (pid {h.get('pid')} on {M.hub()}); every other staging to {L} waits"
+        f" behind it. A big data push can take this long: taskq jobs shows the job, taskq jobs log <id> its progress",
+        machine=name, key=who, pid=h.get("pid"), hours=round(held / 3600, 1))}
 
 
 def refused(st, name):

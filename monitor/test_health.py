@@ -549,6 +549,9 @@ _rl = {f"site:{PH}:fail:{MEN0}": dict(msg="...failed (oom) after 3 automatic ret
        f"site:{PH}:drained": dict(msg="...drained automatically...", data=dict(why="3 different tasks failed here within 1 h: a, b, c")),
        f"site:{PH}:orphan:zz": dict(msg="...unrecognized...", data=dict(unknown=True)),
        f"site:{PH}:orphan:{MEN0}": dict(msg="...not claimed there...", data=dict(unknown=False)),
+       f"site:{PH}:stagelock": dict(msg="...staging lock...", data=dict(machine=PH, key=MEN0, pid=7, hours=2.5)),
+       f"site:{PH}:jobs": dict(msg="...cancelled before start...", data=dict(machine=PH, n=3, why="was cancelled by user 1234 before it started")),
+       f"site:{PH}:cut:{MEN0}": dict(msg="...stopped...", data=dict(machine=PH, key=MEN0, n=3, why="hit its time limit after 72.0 h")),
        f"tqblocked:{_ki}": dict(msg="...all skipped...", data=dict(key=_ki))}  # reported by relay
 P.update({k: H.from_step(v) for k, v in _rl.items()})
 _f, _l1 = PL.key_name(MEN0), H.M.machine(PH)["label"]
@@ -560,6 +563,9 @@ want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is p
         f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
         f"site:{PH}:fail:{_ki}": f"No training started for {PL.key_name(_ki)} on {_l1}",
         f"site:{PH}:orphan:zz": f"There is an unrecognized task in the {_l1} queue",
+        f"site:{PH}:stagelock": f"One transfer to {_l1} has held its staging lock for 2.5 h; every other transfer there waits behind it",
+        f"site:{PH}:jobs": f"Worker jobs on {_l1} keep being cancelled before they start (the last one was cancelled by user 1234 before it started)",
+        f"site:{PH}:cut:{MEN0}": f"{_f} was stopped after its runs on {_l1} were cut 3 times by their worker job ending; find out why, then taskq resume {MEN0}",
         f"site:{PH}:orphan:{MEN0}": f"{_l1} is running {_f}, but the hub queue has not assigned it there; it may be training twice"}
 got_ = {k: PL.problem(k, P[k]) for k in want if k in P}
 ok("plain: each problem kind is worded from data", got_ == want and all("data" in P[k] for k in want))

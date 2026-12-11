@@ -8,6 +8,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "queue"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +47,12 @@ STYLES = {
 def jobname(style=None):
     """A random job name, by style (a STYLES key; none → pair)."""
     return STYLES[style or "pair"]()
+
+
+def worker_job(jobname):
+    """Whether a job name is one jobname makes (any style): only those jobs of the account are followed (job_ends)."""
+    a, _, b = jobname.partition("-")
+    return a in _W1 and b in _W2 or jobname[:-2] in _STARS and jobname[-2:].isdigit()
 
 
 def qos_of(name):
@@ -144,6 +151,105 @@ def plan(name, rs, run):
     if st is None:
         return [], "cannot read job counts", {}
     return refill.slurm_plan(rs["taskq"], st, conf_) + ({},)
+
+
+END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"
+OPEN = ("PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "COMPLETING", "CONFIGURING", "STAGE_OUT", "SIGNALING")
+
+
+def job_ends(name, rs, known, run, now):
+    """Follow the worker jobs in squeue from pass to pass; read how those that left it ended (one sacct call for all of them)
+    → dict(known, ends, running). known: what the last call returned ({} at first), {job id: dict(seen, started, keys, gone)},
+    keys being the tasks it held when last seen. ends: [dict(job, state, why, started, before, keys, cut)] for each job whose
+    end state sacct gave, or that left squeue more than proto.JOB_END_WAIT ago (state None); before: cancelled by someone else
+    before it started; cut: "cancel" (cancelled by someone else while running), "limit" (time limit or preemption), else None.
+    running: a worker job runs now. squeue unreadable: nothing changes."""
+    known = {k: dict(v) for k, v in (known or {}).items()}
+    rows = (rs or {}).get("squeue")
+    if rows is None:
+        return dict(known=known, ends=[], running=False)
+    held = {}
+    for t in (rs.get("taskq") or {}).get("tasks") or []:
+        if t.get("worker") and t.get("state") not in (proto.S_DONE, proto.S_FAILED):
+            held.setdefault(str(t["worker"]), []).append(t["key"])
+    here = set()
+    for r in rows:
+        if len(r) < 3 or not worker_job(r[1]):
+            continue
+        j = known.setdefault(r[0], dict(seen=now, started=False, keys=[]))
+        here.add(r[0])
+        j.pop("gone", None)
+        if r[2] == "RUNNING":
+            j.update(started=True, keys=sorted(held.get(r[0]) or []))
+    for jid, j in known.items():
+        if jid not in here:
+            j.setdefault("gone", now)
+    gone = sorted((k for k, j in known.items() if "gone" in j), key=lambda k: (len(k), k))
+    got, uid = {}, None
+    if gone:
+        ids = ",".join(gone)
+        _, out = run(f'echo "UID|$(id -u)"; sacct -X -n -P -j {ids} -o {END_FIELDS} 2>/dev/null'
+                     f' || sacct -X -n -P -j {ids} -o {END_FIELDS.rsplit(",", 1)[0]}')
+        for ln in out.splitlines():
+            f = ln.strip().split("|")
+            if f[0] == "UID" and len(f) == 2:
+                uid = f[1]
+            elif len(f) >= 6 and f[0] in known:
+                got[f[0]] = f
+    ends = []
+    for jid in gone:
+        j, f = known[jid], got.get(jid)
+        st = f[1].split()[0].rstrip("+") if f else None
+        if st in OPEN or st is None and now - j["gone"] < proto.JOB_END_WAIT:
+            continue
+        known.pop(jid)
+        ends.append(dict(job=jid, keys=j.get("keys") or [], **end_words(f, uid, j)))
+    return dict(known=known, ends=ends, running=any(r[2] == "RUNNING" for r in rows if len(r) > 2 and worker_job(r[1])))
+
+
+def _secs(x):
+    """sacct's [D-][HH:]MM:SS → seconds, or 0."""
+    try:
+        d, _, hms = x.rpartition("-")
+        p = [int(v) for v in hms.split(":")]
+        return (int(d) if d else 0) * 86400 + sum(v * 60 ** i for i, v in enumerate(reversed(p)))
+    except ValueError:
+        return 0
+
+
+def _when(x):
+    try:
+        return time.mktime(time.strptime(x, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def end_words(f, uid, j):
+    """One sacct row (END_FIELDS split; None: not read) → dict(state, why, started, before, cut): how the job ended in plain words."""
+    if f is None:
+        return dict(state=None, why="left the queue; how it ended could not be read (sacct)", started=bool(j.get("started")),
+                    before=False, cut=None)
+    st, _, by = f[1].rstrip("+").partition(" by ")
+    st = st.strip()
+    ran = _secs(f[5])
+    started = bool(j.get("started")) or ran > 0
+    took = f"{ran / 3600:.1f} h" if ran >= 3600 else f"{ran // 60} min"
+    reason = f[6].strip() if len(f) > 6 and f[6].strip() not in ("", "None") else ""
+    who = "you" if by and by == uid else "the system (root)" if by == "0" else f"user {by}" if by else "someone"
+    other = st == "CANCELLED" and not (by and by == uid)
+    if st == "CANCELLED" and not started:
+        sub, end = _when(f[3]), _when(f[4])
+        waited = f" after {round((end - sub) / 60)} min in the queue" if sub and end and end >= sub else ""
+        why = f"was cancelled by {who} before it started{waited}" + (f" ({reason})" if reason else "")
+    elif st == "CANCELLED":
+        why = f"was cancelled by {who} after running {took}"
+    else:
+        why = dict(TIMEOUT=f"hit its time limit after {took}", PREEMPTED=f"was preempted after {took}", NODE_FAIL="ended: its node failed",
+                   BOOT_FAIL="ended: its node failed to boot", OUT_OF_MEMORY="ran out of memory (its memory limit)",
+                   DEADLINE="passed its deadline", COMPLETED="ended by itself",
+                   FAILED=f"failed (exit code {f[2]})").get(st, f"ended: {st.lower() or 'unknown'}")
+    cut = "cancel" if other and started else "limit" if st in ("TIMEOUT", "PREEMPTED") else None
+    return dict(state=st, why=why, started=started, before=other and not started, cut=cut)
 
 
 def describe(sub):

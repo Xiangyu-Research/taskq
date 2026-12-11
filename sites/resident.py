@@ -62,6 +62,10 @@ def describe(w):
     return f"start {w['id']}"
 
 
+def job_ends(name, rs, known, run, now):
+    return dict(known={}, ends=[], running=False)
+
+
 def env_launch(name, m, minutes):
     return None
 

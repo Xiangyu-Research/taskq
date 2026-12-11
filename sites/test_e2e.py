@@ -772,7 +772,7 @@ def main_together():
 
 
 # ======================================================================================================
-# slurm: a Slurm executor; sbatch/squeue/sacctmgr/scancel are fakes driven by the test
+# slurm: a Slurm executor; sbatch/squeue/sacctmgr/scancel/sacct are fakes driven by the test
 # ======================================================================================================
 SLDIR = os.path.join(T, "slurm")
 SL_JOBS = os.path.join(SLDIR, "jobs")
@@ -990,7 +990,7 @@ def cmd_sbatch(argv):
              chdir=o["chdir"], output=o["output"], export=o["export"], partition=o["partition"], gres=o["gres"],
              cpus=int(o["cpus"]) if o["cpus"] else 0, mem=o["mem"], mem_mb=mb(o["mem"]), nodes=o["nodes"],
              script=copy, args=pos[1:], wrap=o["wrap"], argv=list(argv), cwd=os.getcwd(),
-             env=dict(os.environ), user=user, state="PENDING", start=None, end=None, pid=None, pgid=None)
+             env=dict(os.environ), user=user, state="PENDING", start=None, end=None, pid=None, pgid=None, submit=time.time())
     save(j)
     print(jid)
     return 0
@@ -1065,7 +1065,24 @@ def cmd_scancel(argv):
             if j["state"] == "PENDING":
                 remove(part)
             elif j["state"] == "RUNNING":
-                stop(j, "CANCELLED")
+                stop(j, f"CANCELLED by {os.getuid()}")
+    return 0
+
+
+def cmd_sacct(argv):
+    """One line per known job of -j: JobID|State|ExitCode|Submit|End|Elapsed|Reason (the -o fields relay asks for)."""
+    def t(x):
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(x)) if x else "Unknown"
+    out = []
+    for i in (argv[argv.index("-j") + 1].split(",") if "-j" in argv else []):
+        try:
+            j = load(i)
+        except (OSError, ValueError):
+            continue
+        ran = int(j["end"] - j["start"]) if j.get("start") and j.get("end") else 0
+        out.append("|".join([str(j["id"]), j["state"], "0:0", t(j.get("submit")), t(j.get("end")),
+                             f"{ran // 3600:02d}:{ran % 3600 // 60:02d}:{ran % 60:02d}", "None"]))
+    print("\n".join(out))
     return 0
 
 
@@ -1091,7 +1108,7 @@ def cmd_srun(argv):
 
 def main(cmd, argv):
     return {"sbatch": cmd_sbatch, "squeue": cmd_squeue, "sacctmgr": cmd_sacctmgr,
-            "scancel": cmd_scancel, "srun": cmd_srun}[cmd](argv)
+            "scancel": cmd_scancel, "srun": cmd_srun, "sacct": cmd_sacct}[cmd](argv)
 '''
 
 
@@ -1099,7 +1116,7 @@ def setup_slurm_fake():
     os.makedirs(SL_JOBS, exist_ok=True)
     wb(os.path.join(SLDIR, "limits.json"), json.dumps({"gpu": SL_LIMIT}))
     wb(os.path.join(SLDIR, "slurm_fake.py"), SL_FAKE)
-    for n in ("sbatch", "squeue", "sacctmgr", "scancel", "srun"):
+    for n in ("sbatch", "squeue", "sacctmgr", "scancel", "srun", "sacct"):
         p = os.path.join(BIN, n)
         wb(p, f'#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, {SLDIR!r})\nimport slurm_fake\n'
               f'sys.exit(slurm_fake.main({n!r}, sys.argv[1:]))\n')
@@ -1191,7 +1208,7 @@ def slurm_cancel(jid):
     if j["state"] == "PENDING":
         SF.remove(jid)
     else:
-        SF.stop(j, "CANCELLED")
+        SF.stop(j, f"CANCELLED by {os.getuid()}")
         slurm_wait(jid)
 
 
@@ -1435,6 +1452,7 @@ def step_slurm_scancel():
     j = [x for x in sjobs() if x["state"] == "PENDING"][0]
     slurm_start(j["id"])
     wait(lambda: os.path.exists(os.path.join(SR, "data/guest/e2e/r/sl7/ckpt_02.json")), 120, "training finishes round 2", every=0.2)
+    check()  # the hub sees the job running K
     slurm_cancel(j["id"])
     age_logs(K)
     rq = remote_tasks().get(K) or {}
@@ -1442,6 +1460,16 @@ def step_slurm_scancel():
          not rq.get("worker") and rq.get("state") == proto.S_FREE
          and os.path.exists(os.path.join(SR, "data/guest/e2e/r/sl7/ckpt_02.json"))
          and not os.path.exists(os.path.join(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(K))), rq)
+    check()
+    import db as HDB
+    import events as EV
+    db = HDB.connect()
+    try:
+        ends = {json.loads(r["data"])["job"]: r["msg"] for r in EV.query(db, kind=proto.EV_JOB_END)}
+    finally:
+        db.close()
+    step("the hub reads how the cancelled job ended (sacct) and records it once, in words", str(j["id"]) in ends
+         and "was cancelled by you after running" in ends[str(j["id"])] and K in ends[str(j["id"])], ends)
 
 
 def main_slurm():

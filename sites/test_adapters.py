@@ -350,6 +350,62 @@ def resident():
     ok("resident.worker_cmd: a root with spaces and a quote, or with a leading ~/ (expanded over there), still starts the worker with that root")
 
 
+def slurm_job_ends():
+    pair, star = SL.jobname(), SL.jobname("star")
+    assert SL.worker_job(pair) and SL.worker_job(star) and not any(SL.worker_job(x) for x in ("bash", "a-b", "interactive", pair + "-x"))
+    ok("slurm.worker_job: the names jobname makes (any style) and no others")
+
+    def rs(rows, tasks=()):
+        return dict(squeue=rows, taskq=dict(tasks=list(tasks)))
+    t0 = 1e9
+    k = SL.job_ends("site-slurm2", rs([["11", pair, "PENDING"], ["12", star, "RUNNING"], ["13", "bash", "RUNNING"]],
+                                      [dict(key="e/a", worker="12", state="claimed"), dict(key="e/b", worker="12", state=proto.S_DONE)]),
+                    {}, Fake([]), t0)
+    assert k["ends"] == [] and k["running"] and k["known"] == {"11": dict(seen=t0, started=False, keys=[]),
+                                                               "12": dict(seen=t0, started=True, keys=["e/a"])}, k
+    out = ("UID|1000\n"
+           "11|CANCELLED by 0|0:0|2026-12-01T10:00:00|2026-12-01T10:45:00|00:00:00|Priority\n"
+           "12|TIMEOUT|0:0|2026-12-01T10:00:00|2026-12-04T10:00:00|3-00:00:00|None\n"
+           "9|COMPLETED|0:0|x|x|00:01:00|None\n")
+    fake = Fake([("sacct", (0, out))])
+    r = SL.job_ends("site-slurm2", rs([]), k["known"], fake, t0 + 60)
+    assert len(fake.calls) == 1 and "-j 11,12 " in fake.calls[0] and "id -u" in fake.calls[0] and "|| sacct" in fake.calls[0], fake.calls
+    assert r["known"] == {} and not r["running"] and [e["job"] for e in r["ends"]] == ["11", "12"], r
+    a, b = r["ends"]
+    assert a == dict(job="11", keys=[], state="CANCELLED", why="was cancelled by the system (root) before it started after 45 min in the queue (Priority)",
+                     started=False, before=True, cut=None), a
+    assert b == dict(job="12", keys=["e/a"], state="TIMEOUT", why="hit its time limit after 72.0 h", started=True, before=False, cut="limit"), b
+    ok("slurm.job_ends: worker jobs followed from squeue (keys: the tasks held while running); those gone are read with one sacct call "
+       "(own uid first, Reason when this sacct has it) and told in plain words")
+
+    k = SL.job_ends("site-slurm2", rs([["21", pair, "RUNNING"]]), {}, Fake([]), t0)["known"]
+    for rows in ("21|COMPLETING|0:0|x|x|01:00:00|None\n", ""):
+        r = SL.job_ends("site-slurm2", rs([]), k, Fake([("sacct", (0, "UID|1000\n" + rows))]), t0 + 60)
+        assert r["ends"] == [] and "gone" in r["known"]["21"], r
+    r = SL.job_ends("site-slurm2", rs([]), r["known"], Fake([("sacct", (1, "UID|1000\n"))]), t0 + proto.JOB_END_WAIT + 60)
+    assert [(e["state"], e["started"]) for e in r["ends"]] == [(None, True)] and "could not be read" in r["ends"][0]["why"], r
+    assert SL.job_ends("site-slurm2", dict(squeue=None), k, Fake([]), t0)["known"] == k
+    ok("slurm.job_ends: still ending (COMPLETING) or not in sacct yet → asked again next pass; sacct silent for JOB_END_WAIT → ended, "
+       "state unknown; squeue unreadable → nothing changes")
+
+    def words(row, uid="1000", started=False):
+        return SL.end_words(row.split("|"), uid, dict(started=started))
+    for row, why, before, cut in (
+            ("1|CANCELLED by 1000|0:0|x|x|00:00:00|None", "was cancelled by you before it started", False, None),
+            ("1|CANCELLED by 1234|0:15|x|x|00:30:00|None", "was cancelled by user 1234 after running 30 min", False, "cancel"),
+            ("1|CANCELLED+|0:15|x|x|00:00:00", "was cancelled by someone before it started", True, None),
+            ("1|PREEMPTED|0:0|x|x|1-02:00:00|None", "was preempted after 26.0 h", False, "limit"),
+            ("1|NODE_FAIL|0:0|x|x|01:00:00|None", "ended: its node failed", False, None),
+            ("1|OUT_OF_MEMORY|0:125|x|x|01:00:00|None", "ran out of memory (its memory limit)", False, None),
+            ("1|FAILED|2:0|x|x|00:00:05|None", "failed (exit code 2:0)", False, None),
+            ("1|COMPLETED|0:0|x|x|10:00|None", "ended by itself", False, None)):
+        w = words(row)
+        assert (w["why"], w["before"], w["cut"]) == (why, before, cut), (row, w)
+    assert words("1|CANCELLED by 1234|0:15|x|x|00:00:00|None", started=True)["cut"] == "cancel"
+    ok("slurm.end_words: each end state in plain words; cancelled by someone else before start → before; after start → cut "
+       "(cancel); time limit or preemption → cut (limit); your own cancels, node failures and the rest cut nothing")
+
+
 def main():
     ws = {w["name"]: w for w in M.workers("site-res")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
@@ -478,6 +534,7 @@ def main():
         assert not any(hasattr(SL, f) for f in ("ensure_workers", "jobs", "sbatch_cmd"))
         assert "refill.slurm_plan(" in inspect.getsource(SL.plan) and "refill.resident_plan(" in inspect.getsource(RS.plan)
         ok("how many to start is computed only in refill (resident_plan, slurm_plan); the types' plan reads state and calls it")
+        slurm_job_ends()
     finally:
         M.MACHINES["site-slurm2"]["jobs"] = old
 

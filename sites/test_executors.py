@@ -27,7 +27,7 @@ def registry():
     assert EX.TYPES == {"resident": RS, "slurm": SL}
     assert EX.get("resident") is RS and EX.get("slurm") is SL and EX.get(None) is None and EX.get("nope") is None
     assert EX.of("site-res") is RS and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
-    names = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start", "env_launch", "worker_cmd")
+    names = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start", "job_ends", "env_launch", "worker_cmd")
     assert [k for k in names for m in (RS, SL) if not hasattr(m, k)] == [] and EX.resident() == ["resident"]
     assert hasattr(RS, "stop_worker") and not hasattr(SL, "stop_worker")
     old = M.MACHINES["site-res"]["scheduler"]

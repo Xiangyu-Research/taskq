@@ -265,6 +265,13 @@ table). This file and `../README.md` refer to them by name.
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
 | `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone) |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
+| `META_TIMEOUT` | 10 min | a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress) |
+| `META_MAX` | 2 h | the most META_TIMEOUT grows to |
+| `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
+| `STAGE_POLL` | 30 s | a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up) |
+| `JOB_CANCELS` | 3 | this many worker jobs of an executor in a row cancelled by someone else before they started raise site:<machine>:jobs, until one of its worker jobs starts |
+| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; time limit or preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>) |
+| `JOB_END_WAIT` | 24 h | a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long |
 <!-- /timings -->
 
 ### Task queues
@@ -433,6 +440,19 @@ means inputs are read in place), only this account's other job dirs on the node 
 the input's path relative to `R/data` and is used only while it is a regular file of this account, closed to others, with the original's
 size and mtime; a fresh copy is checked by MD5 before it is renamed into place.
 
+How worker jobs end (`relay.job_fate`, the executor type's `job_ends`): each pass follows the account's worker jobs in `squeue` (the
+names `slurm.jobname` makes) and the tasks each held while running. For those gone from it since the last pass, one `sacct` call per
+executor reads the end state, and each job is one event (`proto.EV_JOB_END`, `taskq events --site <machine> --kind job_end`) in
+plain words: cancelled by you, by the system (root) or by another user, before it started (after how long in the queue, with
+Slurm's reason) or after running how long; time limit; preemption; node failure; out of memory; ended by itself; failed with its exit
+code. A job `sacct` cannot tell about (not installed, accounting off) is asked again each pass for `JOB_END_WAIT`, then recorded
+with its end unknown. When the last `JOB_CANCELS` worker jobs of an executor were all cancelled by someone else before they started,
+the problem `site:<machine>:jobs` gives the last one's reason, until one of its worker jobs starts. A task whose run is cut by its
+job's end (cancelled by someone else; a time limit or preemption while it has no checkpoint) counts it; at `JOB_CUTS` it is stopped
+in the hub queue (with the reason `proto.JOB_CUT_WHY`) and the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
+which starts the count again. Your own cancels and node failures are not counted. Relay state `jobfate` keeps, per executor, the
+jobs followed, the run of cancels and the count per task.
+
 ### Sending tasks: relay -> refill.choose
 
 There is one entry point for sending tasks: each pass calls `run_all` in `queue/relay.py`. Each pass:
@@ -454,8 +474,9 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      follow `taskq stop`, `rm`, `move`, `resume` and `nice`, which change only the hub queue; `rnice` sets only the stored nice of a
      task queued or running there (a running task keeps running); `taskq nice` changes only the hub queue, so a value set while a
      pass runs reaches that queue at the next pass;
-   - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer
-     and again before placing and adding), and the claim is released only once its staging has ended;
+   - stopped in the hub queue before it reached that queue: the staging does not send it (it asks the hub queue before the transfer,
+     every `STAGE_POLL` while it waits for the executor's staging lock, and again before placing and adding), and the claim is
+     released only once its staging has ended;
    - its spec refused by that queue at staging (`add` exits `EXIT["spec_refused"]`: its bundle cannot read it) -> the staged inputs are
      dropped and the claim is released without counting a failure; that executor does not take it again until it switches bundles
      (relay state `refused`, also listed as `held` per machine in `taskq status`); bad there (its bundle cannot read the queued spec)
@@ -466,7 +487,11 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      after each wait in `XFER_WAITS` (from the failed run's end), and reported once those are used up, counting failures
      within one claim since the bundle last changed (a new bundle gets fresh tries); stopped by hand is not retried; an old failed one queued again later is not reported by a pass. Input work
      for one executor (`have` -> `push` -> `place`, and cleanup's `gc`) runs one at a time (a lock per executor on the hub), so
-     stagings sharing files do not send the same file twice and cleanup never removes a file a staging has just found there.
+     stagings sharing files do not send the same file twice and cleanup never removes a file a staging has just found there. A
+     staging's file lists and checks (`export`, `have`, `place`) each get `META_TIMEOUT` plus `META_PER_FILE` per file, at most
+     `META_MAX`; running out fails the stage, which is retried as above. Only the push of the data may take days (its tunnel stops
+     after an hour without progress). The holder of that lock writes its task, pid and start into the lock file; held longer than
+     `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
 3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
    first -> arrival order. Each task's possible executors = its step's `place` (read from the experiment table; training: any) intersected
    with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop

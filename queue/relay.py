@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -343,7 +344,7 @@ def plan(s, name, rs, st, now=None):
                 if a and a["state"] != "stopped":
                     acts.append(dict(op="rstop", key=key))
                 elif running(sg):
-                    pass  # its staging has not ended: keep the claim, so a task it still adds over there is stopped from here next pass
+                    pass  # its staging has not ended (one waiting for the staging lock gives up within STAGE_POLL): keep the claim, so a task it still adds over there is stopped from here next pass
                 elif not (a and a.get("worker")):  # no longer claimed over there (or not staged yet)
                     acts[-1] = dict(op="release", key=key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))
                 continue
@@ -864,6 +865,7 @@ def prepare(s, name, dry):
     acts, stuck = plan(s, name, rs, st)
     if rs is not None and "envs_st" in rs:
         stuck.update(env_problem(name, rs))
+    stuck.update(RT.lock_problem(name))
     return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes)
 
 
@@ -931,12 +933,82 @@ def push_switches(name, rs, dry, now=False, run=None):
     return msgs, stuck
 
 
+def job_fate(s, name, rs, st, dry, now=None, run=None):
+    """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
+    (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
+    has no checkpoint) counts it; at proto.JOB_CUTS it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
+    → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
+    someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
+    problems recorded, nothing read or written. run: fn(command) → (exit code, output) on name, replaced in tests."""
+    now, L, lines = now or time.time(), RM.conf(name)["label"], []
+    old = (st.get("jobfate") or {}).get(name) or {}
+    rec = json.loads(json.dumps(old))
+    if not dry and rs is not None:
+        hub = {t["key"]: t for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks", [])}
+        def rsh(c):
+            r = RM.rsh(name, c, timeout=120)
+            return r[0], r[1] + r[2]
+        try:
+            r = EX.of(name).job_ends(name, rs, rec.get("known") or {}, run or rsh, now)
+        except Exception as e:  # noqa: BLE001
+            return [f"{L}: reading how its worker jobs ended failed: {type(e).__name__}: {e}"[:300]], fate_problems(name, rec)
+        streak, cuts, view = rec.get("streak") or {}, rec.get("cuts") or {}, site_view(name, rs, st)
+        for e in r["ends"]:
+            events.add("relay", f"{L} worker job {e['job']} {e['why']}" + (f" (it was running {', '.join(e['keys'])})" if e["keys"] else ""),
+                       kind=proto.EV_JOB_END, site=name, data=e)
+            if e["before"]:
+                streak = dict(n=streak.get("n", 0) + 1, why=e["why"], job=e["job"])
+            elif e["started"]:
+                streak = {}
+            for k in e["keys"] if e["cut"] else []:
+                if e["cut"] == "limit" and (view.get(k) or {}).get("resumable"):
+                    continue
+                c = cuts.setdefault(k, dict(n=0))
+                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now)
+        if r["running"]:
+            streak = {}
+        for k, c in list(cuts.items()):
+            if k not in hub or hub[k]["state"] == "done" or c.get("stopped") and not (taskq.stopped_info(k) or "").endswith(proto.JOB_CUT_WHY):
+                cuts.pop(k)
+            elif c["n"] >= proto.JOB_CUTS and not c.get("stopped"):
+                rc, out, err = taskq.run(["stop", "--why", proto.JOB_CUT_WHY, "--", k])
+                if rc:
+                    lines.append(f"could not stop {k} after its runs on {L} were cut {c['n']} times: {RM.err_tail(out + err, 150)}")
+                    continue
+                c["stopped"] = now
+                events.add("relay", f"stopped {k}: its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} "
+                           f"{c['why']}); taskq resume {k} lets it run again", key=k, site=name)
+        rec = {k: v for k, v in dict(known=r["known"], streak=streak, cuts=cuts).items() if v}
+        if rec != old:
+            ST.update_state(lambda x: x.setdefault("jobfate", {}).update({name: rec}) if rec else (x.get("jobfate") or {}).pop(name, None))
+    return lines, fate_problems(name, rec)
+
+
+def fate_problems(name, rec):
+    """job_fate's problems from its record of name."""
+    L, out, sk = RM.conf(name)["label"], {}, rec.get("streak") or {}
+    if sk.get("n", 0) >= proto.JOB_CANCELS:
+        out[alert_id("site", name, "jobs")] = alert(
+            f"worker jobs cancelled before start on {L}: the last {sk['n']} were all cancelled before they started (last: job {sk['job']} "
+            f"{sk['why']}). taskq events --site {name} --kind {proto.EV_JOB_END} has each job's end",
+            machine=name, n=sk["n"], why=sk["why"])
+    for k, c in (rec.get("cuts") or {}).items():
+        if c.get("stopped") and (taskq.stopped_info(k) or "").endswith(proto.JOB_CUT_WHY):
+            out[alert_id("site", name, "cut", k)] = alert(
+                f"{k} was stopped and is not claimed again: its runs on {L} were cut {c['n']} times by the end of their worker job (last: job "
+                f"{c['job']} {c['why']}). Find out why (taskq events --key {k}); taskq resume {k} lets it run again",
+                machine=name, key=k, n=c["n"], why=c["why"])
+    return out
+
+
 def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
     L, rs, acts, stuck, notes = RM.conf(name)["label"], c["rs"], c["acts"], c["stuck"], c["notes"]
     sw, sst = push_switches(name, rs, dry) if rs is not None else ([], {})
     stuck.update(sst)
-    notes = notes + sw
+    jl, jst = job_fate(s, name, rs, c.get("st") or {}, dry)
+    stuck.update(jst)
+    notes = notes + sw + jl
     subs, swhy, failed = (topup(name, rs) if rs is not None else ([], "unreachable", {}))
     stuck.update(failed)
     todo = [a for a in acts if a["op"] != "beat"]
@@ -998,6 +1070,8 @@ def main(argv):
     if a.cmd in ("stage", "fetch"):
         if a.cmd == "stage" and a.nice is None and not a.no_add:
             ap.error("--nice is required (or use --no-add)")
+        if a.cmd == "stage":
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
         try:
             if a.cmd == "fetch":
                 RT.fetch(a.name, a.key)
