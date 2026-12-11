@@ -239,7 +239,7 @@ table). This file and `../README.md` refer to them by name.
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
 | `XFER_WAITS` | 0 s, 0 s | a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again) |
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
-| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
+| `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
 | `BEAT` | 5 min | worker heartbeat interval |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
@@ -488,11 +488,12 @@ pattern its log lines or reason match; none: `error`):
 | class | what the hub does |
 | --- | --- |
 | `killed`, `oom` (`proto.RETRY_CLASSES`) | keeps the claim and, after each wait in `RETRY_WAITS` (measured from the failure or the last retry), runs `taskq.py forget` there (clears the failure record, so a worker there claims it again and resumes from its progress); once they are used up, a problem that needs you |
-| `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`) |
+| `stall`, `missing`, `error` | keeps the claim and pushes a problem at once (`taskq show`, then `taskq retry` or `taskq move <key> --to <executor>`); `stall`: the part log has the worker's `proto.STALL_LINE` (it stalled again within `STALL_WINDOW`) |
 
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
-since its drain last changed), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
+since its drain last changed; classes in `proto.DRAIN_SKIP`, `stall` and `oom`, lie in the task and do not count, and the tasks of
+one workspace dir or of one experiment count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
 `taskq drain <machine> --clear`. Inside one job, the worker's own guards

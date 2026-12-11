@@ -172,11 +172,14 @@ WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started
 XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
 DRAIN_FAILS = 3              # this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last
-                             # changed) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
+                             # changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all)
+                             # drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear
 DRAIN_WINDOW = 3600          # the window of DRAIN_FAILS
+DRAIN_SKIP = ("stall", "oom")  # failure classes that lie in the task rather than the machine: not counted towards DRAIN_FAILS
 DRAIN_BY = "relay"           # the switch's by for an automatic drain
 # failure classes from the failure record: the end of the part log and the reason (first match wins; none: "error")
 FAIL_CLASSES = (("oom", r"out of memory|OutOfMemoryError|CUDA error: out of memory|MemoryError|oom-kill|Cannot allocate memory"),
+                ("stall", r"(?m)^" + STALL_LINE + r" "),
                 ("missing", r"No such file or directory|FileNotFoundError|does not exist"),
                 ("killed", r"\bKilled\b|SIGKILL|SIGTERM|signal 9|DUE TO TIME LIMIT|CANCELLED"))
 

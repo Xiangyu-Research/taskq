@@ -50,6 +50,7 @@ import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
+import ws  # noqa: E402
 import envs as EV  # noqa: E402
 import jobs  # noqa: E402
 
@@ -305,7 +306,7 @@ def plan(s, name, rs, st, now=None):
                 at = taskq.fail_time(a.get("fail_tail")) if a["state"] == proto.S_FAILED else None
                 asked = at is not None and events.retried(key, name, at)
                 if newer_tail(a.get("fail_tail"), t.get("fail_tail")) and not asked:
-                    acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name)))
+                    acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
             if t["state"] == "done":
                 ft = io_job(s, "relay_fetch", key, t.get("since") or 0)
                 at = io_job(s, "relay_archive", key, t.get("since") or 0)
@@ -438,7 +439,7 @@ def plan(s, name, rs, st, now=None):
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real not in mk and real not in rt and k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
-    bad = auto_drain(name, now, {x["key"] for x in acts if x["op"] == "failtail"})
+    bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group")) for x in acts if x["op"] == "failtail"})
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
@@ -450,13 +451,23 @@ def plan(s, name, rs, st, now=None):
     return acts, stuck
 
 
-def auto_drain(name, now, new=()):
-    """Different tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this pass)
-    -> sorted keys once they reach proto.DRAIN_FAILS and name is not drained already, else []."""
+def auto_drain(name, now, new=None):
+    """Tasks that failed on name within proto.DRAIN_WINDOW since its drain last changed, with new (failing this pass: {key: dict(cls,
+    group)}), leaving out classes in proto.DRAIN_SKIP, one per group -> sorted keys once they reach proto.DRAIN_FAILS and name is not
+    drained already, else []."""
     if switches.get("drain", name, now):
         return []
-    keys = set(new) | events.failed_keys(name, now - proto.DRAIN_WINDOW)
-    return sorted(keys) if len(keys) >= proto.DRAIN_FAILS else []
+    groups = {}
+    for k, d in sorted({**events.failures(name, now - proto.DRAIN_WINDOW), **(new or {})}.items()):
+        if d.get("cls") not in proto.DRAIN_SKIP:
+            groups.setdefault(d.get("group") or k, k)
+    return sorted(groups.values()) if len(groups) >= proto.DRAIN_FAILS else []
+
+
+def fail_group(t):
+    """A hub queue task -> what its failures count as for auto_drain: its workspace dir, else its experiment, else its key."""
+    w = ws.parse_key(t["key"])
+    return w[0] if w else f"exp:{t['exp']}" if t.get("exp") else t["key"]
 
 
 def site_for(name, rs, st, mtq):
@@ -639,7 +650,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     continue
                 why, cls = taskq.tail_reason(a["tail"]), proto.fail_class(a["tail"])
                 events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
-                           data=dict(why=why or None, cls=cls))
+                           data=dict(why=why or None, cls=cls, group=a.get("group")))
             elif a["op"] == "drain":
                 try:
                     switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)

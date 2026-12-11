@@ -48,7 +48,8 @@ ok("a run records the job's OOM kill count when it starts", r.ooms == 4)
 ok("no OOM kill since the run started: no note", w.oom_note(r) == "")
 stall = {"lines": ["Epoch 849", f"{proto.STALL_LINE} 2026-12-01 01:11:50: log and output dir unchanged for 30 minutes, job 7 stopped it",
                    "Terminated"], "why": "stalled (2 times within 7 d)"}
-ok("a stall without OOM evidence is an error (needs you)", proto.fail_class(stall) == "error")
+ok("a stall without OOM evidence is classed stall (needs you, not counted towards an automatic drain)",
+   proto.fail_class(stall) == "stall" and "stall" not in proto.RETRY_CLASSES and "stall" in proto.DRAIN_SKIP)
 count[0] = 6
 note = w.oom_note(r)
 ok("two OOM kills since the run started: the note says so", "2 processes" in note and "OOM killer" in note, note)
