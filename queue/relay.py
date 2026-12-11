@@ -389,7 +389,7 @@ def plan(s, name, rs, st, now=None):
                 elif due is None:
                     stuck[alert_id("site", name, "fail", key)] = alert(
                         f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
-                        + (f" Last log line: {why}." if why else "")
+                        + (f" {'Reason' if why == taskq.tail_reason(dict(why=ft.get('why'))) else 'Last log line'}: {why}." if why else "")
                         + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to run it elsewhere: taskq move {key} --to <executor>",
                         state="failed", progress=bool(refill.site_progress(view.get(key))), failures=a.get("failures"), why=why or None, cls=cls,
                         retries=len(done))

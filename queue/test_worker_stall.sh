@@ -15,7 +15,7 @@ t/a base
 t/b base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 FAKE_HANG=t/a timeout 40 bash "$HERE/worker_start.sh") > "$T/w.out" 2>&1
-check "resident worker: stalled t/a is stopped and released" 'grep -q "t/a: log and output dir unchanged for .*treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
+check "resident worker: stalled t/a is stopped and released" 'grep -q "t/a: stalled: no output for 0 min (limit 0 min) (log and output dir unchanged); treating it as stalled" $T/w.out && grep -q "^term t/a" $T/train.log'
 check "resident worker: trains t/b after the stall" 'grep -q "end .* t/b" $T/train.log'
 check "first stall: release only, no failure" '[[ ! -e $TASKQ_DIR/failtail/t__a ]] && grep -q "^STALLED" $TASKQ_DATA/logs/tasks/t__a__*_part1.log'
 
@@ -46,7 +46,20 @@ table << EOT
 t/z base
 EOT
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 FAKE_HANG=t/z timeout 40 bash "$HERE/worker_start.sh") > "$T/wz2.out" 2>&1
-check "second stall: record one failure" 'grep -q "stalled again within 7 d (2 times); recording a failure" $T/wz2.out && grep -q "stalled (2 times within 7 d)" $TASKQ_DIR/failtail/t__z'
+check "second stall: record one failure" 'grep -q "stalled again within 7 d (2 times); recording a failure" $T/wz2.out && grep -q "stalled: no output for [0-9]* min (limit 0 min); stalled 2 times within 7 d" $TASKQ_DIR/failtail/t__z'
+
+# a task's own quiet_min (1 min) replaces the worker's limit (2 s)
+reset
+table << EOT
+t/q base
+EOT
+python3 -c 'import json, sys; p = sys.argv[1]; ts = [json.loads(ln) for ln in open(p)]; [t["params"].update(quiet_min=1) for t in ts]; open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))' "$TASKQ_DIR/tasks.jsonl"
+(TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_STALL_MAX=2 FAKE_HANG=t/q exec bash "$HERE/worker_start.sh") > "$T/wq.out" 2>&1 &
+wpid=$!
+waitfor 30 'grep -q "^start .* t/q" $T/train.log'
+sleep 6
+check "a task's quiet_min replaces the worker's stall limit: still running after twice the worker's own" '! grep -q "treating it as stalled" $T/wq.out && kill -0 $wpid'
+kill -TERM "$wpid"; wait "$wpid"
 
 # heartbeat finds the claim is no longer ours: stop the training, no release, no failure
 reset

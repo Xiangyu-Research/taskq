@@ -70,6 +70,7 @@ def params_for(path, step, steps, data, label=None):
     for k in ("res", "place", "out_gb"):
         if s.get(k):
             p[k] = s[k]
+    p.update({k: s[k] for k in ("quiet_min", "hours", "resumable") if s.get(k) is not None and s.get(k) is not False})
     if label:
         p["label"] = label
     if s.get("name"):
@@ -217,7 +218,22 @@ def describe(nice, p):
     if p.get("res"):
         bits.append("res " + ",".join(f"{k}={v}" for k, v in p["res"].items()))
     bits.append(f"out_gb {p['out_gb']}")
+    bits += [f"{k} {p[k]}" for k in ("quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
+
+
+def too_long(path, w, data):
+    """Steps of the loaded workspace w that no executor they may go to runs in one job (refill.too_long) -> lines for people."""
+    import refill
+    import spec as S
+    out = []
+    for i, st in enumerate(w["steps"], 1):
+        sp = S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, step_params(path, i, w, data))[1:]))
+        opts = refill.places(sp)
+        lims = refill.too_long(sp, opts)
+        if opts and set(opts) <= set(lims):
+            out.append(f"step {i}" + (f" ({st['name']})" if st.get("name") else "") + f" {refill.long_why(sp, lims)}")
+    return out
 
 
 def add(nice, p):
@@ -266,6 +282,8 @@ def submit(argv):
     p = step_params(path, i, w, data)
     if p["key"] in mine:
         return refuse(f"{p['key']} is in the hub queue as done though {done_rel(i)} is missing: taskq rm {p['key']} first", P.EXIT["refused"])
+    for ln in too_long(path, w, data):
+        print(f"taskq submit: warning: {ln}", file=sys.stderr)
     if a.dry_run:
         print(f"would add {describe(a.nice, p)}")
         return 0

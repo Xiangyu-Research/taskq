@@ -109,6 +109,9 @@ STEP_FIELDS = {
     "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device (read again every pass)"),
     "label": ("str?", None, "plain name in pushes and progress reports; None = the step name"),
     "quiet": ("bool", False, "left out of progress reports"),
+    "quiet_min": ("int?", None, "minutes with no change in its log or output dir after which the worker stops it as stalled; None = the worker's limit, 30 min"),
+    "hours": ("num?", None, "roughly how many hours one run takes; an executor whose job time limit is shorter does not get it unless resumable"),
+    "resumable": ("bool", False, "a run stopped part way continues from its own checkpoint, so a job time limit shorter than hours is fine"),
 }
 
 
@@ -144,6 +147,9 @@ RECIPE_FIELDS = {
     "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): its place is the step's, read from the experiment table"),
     "out_gb": ("num?", None, "roughly how many GB of output (leaves room when choosing a machine); None = proto.OUT_GB"),
     "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and the whole copy comes back to the workspace dir"),
+    "quiet_min": ("int?", None, "minutes with no change in its log or output dir after which the worker stops it as stalled; None = the worker's limit, 30 min"),
+    "hours": ("num?", None, "roughly how many hours one run takes; an executor whose job time limit is shorter does not get it unless resumable"),
+    "resumable": ("bool", False, "a run stopped part way continues from its own checkpoint, so a job time limit shorter than hours is fine (resume set counts too)"),
 }
 RECIPE_KEYS = ("params",)
 
@@ -160,6 +166,9 @@ WS_STEP_FIELDS = {
     "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device"),
     "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),
     "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
+    "quiet_min": ("int?", None, "minutes with no change in its log or output dir after which the worker stops it as stalled; None = the worker's limit, 30 min"),
+    "hours": ("num?", None, "roughly how many hours one run takes; an executor whose job time limit is shorter does not get it unless resumable"),
+    "resumable": ("bool", False, "a run stopped part way continues from its own checkpoint, so a job time limit shorter than hours is fine"),
 }
 
 

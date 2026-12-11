@@ -113,6 +113,19 @@ ok("out outside the data dir -> error (absolute, ..); done markers and fetch pat
 ok("out_gb must be a number of GB (a string of digits from k=v params is fine)",
    raises(lambda: S.resolve("command", dict(G, out_gb="big"))) and raises(lambda: S.resolve("command", dict(G, out_gb=-1)))
    and S.resolve("command", dict(G, out_gb="5"))["out_gb"] == "5")
+_q = S.resolve("command", dict(G, quiet_min="120", hours="80.5", resumable="true"))
+ok("quiet_min, hours and resumable: strings from k=v params become numbers and true / false; unset: none, none, false",
+   (_q["quiet_min"], _q["hours"], _q["resumable"]) == (120, 80.5, True)
+   and S.resolve("command", dict(G, resumable=False))["resumable"] is False
+   and [S.resolve("command", G)[k] for k in ("quiet_min", "hours", "resumable")] == [None, None, False])
+ok("quiet_min must be whole minutes above 0, hours above 0, resumable true or false",
+   all(raises(lambda v=v: S.resolve("command", dict(G, quiet_min=v))) for v in ("0", -5, "1.5", 2.5, "x", True))
+   and all(raises(lambda v=v: S.resolve("command", dict(G, hours=v))) for v in ("0", -1, "long"))
+   and raises(lambda: S.resolve("command", dict(G, resumable="maybe"))))
+ok("shell: TASK_QUIET is the spec's quiet_min (empty when unset), also from a spec sent to an executor",
+   "TASK_QUIET=120" in S.shell_lines(S.from_sent(S.sendable(_q)), "/d").splitlines()
+   and "TASK_QUIET=''" in S.shell_lines(S.resolve("command", G), "/d").splitlines()
+   and "TASK_QUIET=''" in S.shell_lines({k: v for k, v in S.sendable(g).items() if k != "quiet_min"}, "/d").splitlines())
 ok("a spec too long for one command-line argument (proto.SPEC_MAX) -> error at add and when an executor receives it",
    raises(lambda: S.resolve("command", dict(G, inputs=[f"guest/in/{i:06d}.dat" for i in range(8000)])))
    and raises(lambda: S.from_sent(dict(S.sendable(g), inputs=[f"guest/in/{i:06d}.dat" for i in range(8000)]))))
@@ -475,6 +488,8 @@ ok("field check: misspelled field in an experiment -> error naming file, experim
 _m = _field_err(_Mod([dict(_e, after=[dict(R.INFER, out_bg=75)])]))
 ok("field check: misspelled out_bg in a step -> error naming step, allowed (out_gb)",
    bool(_m) and "out_bg" in _m and "infer" in _m and "out_gb" in _m)
+ok("field check: a step with quiet_min, hours and resumable is fine",
+   _field_err(_Mod([dict(_e, after=[dict(R.INFER, quiet_min=90, hours=80, resumable=True)])])) is None)
 _m = _field_err(_Mod([dict(_e, group_after=[[R.OOF, R.PAIRED]])]))
 ok("field check: a list of lists in group_after -> error (order follows inputs)", bool(_m) and "group_after" in _m)
 _m = _field_err(_Mod([dict(_e, group_after=[dict(R.OOF, only=dict(frag=["0"]))])]))

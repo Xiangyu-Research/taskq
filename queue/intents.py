@@ -122,6 +122,9 @@ def _target(t, to, restart, verb):
         return f"{t['key']}: {e}"
     if to not in opts:
         return f"{t['key']} cannot go to {to} (its place and {refill.kind_of(sp)} workers allow: {', '.join(opts) or 'none'})"
+    long_ = refill.too_long(sp, [to])
+    if long_:
+        return f"{t['key']} cannot go to {to}: it {refill.long_why(sp, long_)}"
     held = [n for n in _holders(t["key"]) if n != to]
     if held and not restart:
         return (f"{t['key']} is half-done on {', '.join(held)}; {verb} would start it over on {to} "

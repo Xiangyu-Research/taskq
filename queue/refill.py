@@ -56,6 +56,32 @@ def places(sp):
     return [n for n in out if lim is None or n in lim]
 
 
+def job_hours(name):
+    """Hours one worker job of executor name may run at most (its executor type's job_hours); None = no limit known."""
+    import executors as X
+    try:
+        f = getattr(X.of(name), "job_hours", None)
+    except (KeyError, LookupError):
+        return None
+    return f(name) if f else None
+
+
+def too_long(sp, names):
+    """Executors among names where one job may run for less than the spec's hours -> {name: that limit in hours}; empty when the
+    spec has no hours or is resumable (resumable, or resume set)."""
+    h = sp.get("hours")
+    if not h or sp.get("resumable") or sp.get("resume"):
+        return {}
+    lims = {n: job_hours(n) for n in names}
+    return {n: lim for n, lim in lims.items() if lim is not None and float(h) > lim}
+
+
+def long_why(sp, lims):
+    """too_long's result -> why the task does not go there, for people."""
+    return (f"needs about {float(sp['hours']):g} h, longer than one job may run on " + ", ".join(f"{n} ({lim:g} h)" for n, lim in lims.items())
+            + "; set resumable = true if it continues from its own checkpoint")
+
+
 def progress(s, key):
     """Whether the collected state on the store shows progress for this task (done, some epochs, or a checkpoint: the
     spec's resume) on any machine collected. A task whose files could not be read (recorded in stuck while collecting, the
@@ -183,6 +209,11 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
         if not opts:
             why[t["key"]] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
+        long_ = too_long(sp, opts)
+        if long_ and set(opts) <= set(long_):
+            why[t["key"]] = long_why(sp, long_)
+            return
+        opts = [n for n in opts if n not in long_]
         o = only.get(t["key"])
         if o:
             if o["to"] not in opts:

@@ -266,8 +266,30 @@ def _check(s, progress=True):
     if (res.get("gpus") or 0) > 1:
         raise SpecError(f"res.gpus is at most 1 (a worker gives each task one GPU): {res['gpus']!r}")
     s["res"] = res
+    _check_run(s)
     if progress and s.get("progress") not in PROGRESS:
         raise SpecError(f"unknown progress reader {s.get('progress')} (have: {', '.join(k for k in PROGRESS if k)})")
+
+
+def _check_run(s):
+    """quiet_min (whole minutes), hours (a number) and resumable, as written or as strings from k=v params: normalised in place."""
+    for k, cast, what in (("quiet_min", int, "a whole number of minutes"), ("hours", float, "a number of hours")):
+        v = s.get(k)
+        if v is None:
+            continue
+        try:
+            n = None if isinstance(v, bool) else cast(v)
+        except (TypeError, ValueError):
+            n = None
+        if n is None or n <= 0 or (cast is int and isinstance(v, float) and v != n):
+            raise SpecError(f"{k} must be {what} above 0: {v!r}")
+        s[k] = n
+    v = s.get("resumable")
+    if v is not None:
+        b = {"true": True, "false": False, "1": True, "0": False}.get(str(v).lower()) if not isinstance(v, bool) else v
+        if b is None:
+            raise SpecError(f"resumable must be true or false: {v!r}")
+        s["resumable"] = b
 
 
 def envs_of(s):
@@ -852,7 +874,8 @@ def shell_lines(s, data, repo=REPO):
     lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
-             f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}"]
+             f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}",
+             f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]
     lines += [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items()]
     return "\n".join(lines)
 

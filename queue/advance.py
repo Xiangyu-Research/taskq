@@ -63,6 +63,7 @@ def queue_params(i):
         p["inputs_cmd"] = st["inputs_cmd"]
     if st.get("verify"):
         p["verify"] = st["verify"]
+    p.update({k: st[k] for k in ("quiet_min", "hours", "resumable") if st.get(k) is not None and st.get(k) is not False})
     return p
 
 

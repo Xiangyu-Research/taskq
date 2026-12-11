@@ -96,6 +96,12 @@ tq("release", "--worker", "site-res", K[2])
 k = K[2]
 tq("take", "--worker", "site-res", k)
 ok("move to a machine that is not an executor: refused", cli("move", k, "--to", "hub") == taskq.REFUSED and not I.rows(key=k))
+import spec as S  # noqa: E402
+_long = S.sendable(S.resolve("command", dict(key="l/1", cmd="true", env="base", out="l/1", done="DONE", hours=80)))
+ok("move of a task whose hours exceed the target's job time limit: refused with the reason, fine where it fits or when resumable",
+   "needs about 80 h, longer than one job may run on site-slurm (72 h)" in (I._target(dict(key="l/1", spec=_long), "site-slurm", False, "move") or "")
+   and I._target(dict(key="l/1", spec=_long), "site-res", False, "move") is None
+   and I._target(dict(key="l/1", spec=dict(_long, resumable=True)), "site-slurm", False, "move") is None)
 b = io.StringIO()
 with contextlib.redirect_stdout(b):
     rc = cli("move", k, "--to", "site-slurm")
