@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import proto as P  # noqa: E402
 
 ACTIVE = ("running", "overdue")  # TASK_WORDS keys of a task that is running
-WAITS = ("waiting", "sending")  # on an executor, not started yet
+LEFT = ("sending", "ready", "pending")  # TASK_WORDS keys of a task not started yet
 
 
 def when(ts, now):
@@ -78,9 +78,10 @@ def machine_head(doc, m):
         bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
     if m["jobs"] is not None:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
-    wait = sum(c(w, 0) for w in WAITS)
-    if wait:
-        bits.append(f"waiting {wait}" + (f" ({c('sending')} being sent)" if c("sending") else ""))
+    if c("ready"):
+        bits.append(f"ready {c('ready')}")
+    if c("sending"):
+        bits.append(f"being sent {c('sending')}")
     if c("back"):
         bits.append(f"coming back {c('back')}")
     if m["paused"]:
@@ -106,9 +107,30 @@ def summary(doc):
         out += [f"  {when(t['eta'], now):<12} {label(doc, t['where']):<7} {t['key']}" for t in doc["soon"]]
     out += ["", "Progress (done / all)"]
     out += progress(doc, lone_steps([(s["step"], s["count"], s["total"]) for s in doc["steps"]]))
-    out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed"]
+    out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed", finish_line(doc)]
     out.append("More: taskq status --all | taskq status <parts of a key or label> | taskq site status <machine>")
     return "\n".join(out)
+
+
+def days(sec):
+    return f"{sec / 86400:.0f} days" if sec >= 2 * 86400 else f"{sec / 3600:.0f} hours"
+
+
+def finish_line(doc):
+    """API_SUMMARY's finish -> one line: when every task left is expected done, and what that leaves out."""
+    f, now = doc["finish"], doc["now"]
+    out = []
+    if f["unknown"]:
+        out.append(f"{f['unknown']} whose step has no finished run yet")
+    if f["stuck"]:
+        out.append(f"{f['stuck']} failed, stopped or missing inputs")
+    but = f" (not counting {' and '.join(out)})" if out else ""
+    if not f["tasks"]:
+        return f"Finish: nothing left to run{but}"
+    if f["eta"] is None:
+        return f"Finish: {f['tasks']} tasks left, but nothing ran in the last {days(f['over'])}, so no estimate{but}"
+    return (f"Finish: {f['tasks']} tasks left, all done in about {days(f['eta'] - now)} (around {when(f['eta'], now)}) at the last "
+            f"{days(f['over'])}' pace of {f['pace'] / 3600:.0f} running task-hours a day{but}")
 
 
 def lone_steps(rows):
@@ -129,19 +151,16 @@ def progress(doc, rows):
     out = []
     for name, count, total in rows:
         c = count.get
-        extra = [f"{c(x)} {word(doc, x)}" for x in (*ACTIVE, "failed", "missing") if c(x)]
-        left = sum(c(x, 0) for x in (*WAITS, "not_sent"))
-        extra += [f"{left} waiting"] if left else []
-        extra += [f"{c('not_queued')} not queued yet"] if c("not_queued") else []
+        extra = [f"{c(x)} {word(doc, x)}" for x in (*ACTIVE, "failed", "missing", *LEFT, "not_queued") if c(x)]
         out.append((f"  {name:<{w}} {c('done', 0):>4} / {total:<5}" + ("  " + ", ".join(extra) if extra else "")).rstrip())
     return out
 
 
 def totals(doc, tasks):
-    """API_TASKs -> one line: how many, done, running, waiting, failed, then any other word with tasks."""
+    """API_TASKs -> one line: how many, done, running, failed, then any other word with tasks."""
     c = Counter(t["word"] for t in tasks)
-    bits = [f"{c['done']} done", f"{sum(c[x] for x in ACTIVE)} running", f"{sum(c[x] for x in (*WAITS, 'not_sent'))} waiting",
-            f"{c['failed']} failed"]
+    bits = [f"{c['done']} done", f"{sum(c[x] for x in ACTIVE)} running", f"{c['failed']} failed"]
+    bits += [f"{c[x]} {word(doc, x)}" for x in LEFT if c[x]]
     bits += [f"{c[x]} {word(doc, x)}" for x in ("back", "missing", "stopped", "bad", "not_queued") if c[x]]
     return f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}: " + ", ".join(bits)
 

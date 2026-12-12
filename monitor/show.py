@@ -103,7 +103,7 @@ def suggest(o):
         return f"its inputs are not there yet (taskq show {k} --spec lists them); it starts once they appear"
     if w in ("running", "overdue"):
         return f"taskq show {k} --log"
-    if w == "not_sent":
+    if w == "pending":
         places, skipped = o.get("places") or [], set(o.get("skipped_by") or [])
         if places and set(places) <= skipped:
             return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
@@ -148,9 +148,9 @@ def show(o):
         for n, t in sorted((o.get("retry_at") or {}).items()):
             lines.append(f"  runs again on {n} from {t} (automatic retry; taskq retry {o['key']} for now)")
         p = o.get("placement")
-        if not p and o["word"] == "not_sent":
+        if not p and o["word"] == "pending":
             lines.append("  last assignment: not recorded yet (each pass records it)")
-        if p and o["word"] == "not_sent":
+        if p and o["word"] == "pending":
             lines.append(f"  last assignment ({p['time']}): " + (p["why"] or "nothing held it back (being sent now, or added since)"))
             lines += [f"    {n}: {r}" for n, r in p.get("by_site") or []]
             lines += [f"    {n} got nothing that pass: {r}" for n, r in sorted((p.get("sites") or {}).items())

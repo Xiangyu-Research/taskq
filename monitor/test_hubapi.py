@@ -98,7 +98,7 @@ ok("attention: a problem with since in seconds and the ids sharing its cause, an
 M = {m["name"]: m for m in s["machines"]}
 pu, sl = M["site-res"], M["site-slurm"]
 ok("machines: every executor with the fields of API_MACHINE", all(tuple(m) == P.API_MACHINE for m in s["machines"]) and "site-slurm2" in M)
-ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, waiting=1) and sl["count"] == dict(overdue=1, sending=1), (pu, sl))
+ok("a machine's counts are by word name and leave out zeros", pu["count"] == dict(running=1, ready=1) and sl["count"] == dict(overdue=1, sending=1), (pu, sl))
 ok("resident workers: slots; a scheduler: jobs running and queued, no slots; when relay last read it",
    pu["slots"] == 3 and pu["jobs"] is None and sl["slots"] is None
    and sl["jobs"] == dict(running=1, queued=1) and pu["read"] == int(NOW.timestamp()) - 600 and pu["stale"] is False, (pu, sl))
@@ -128,7 +128,7 @@ ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment tab
    tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
 ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE, keys[20], keys[21])]
-   == ["running", "overdue", "waiting", "sending", "failed", "not_sent", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])
+   == ["running", "overdue", "ready", "sending", "failed", "pending", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])
 ok("rank counts the unfinished tasks of the hub queue in its order; a task not in the queue has no nice, rank or note",
    [T[k]["rank"] for k in (DONE, RUN, LATE, FREE)] == [None, 1, 2, 6] and T[FREE]["nice"] == 9 and T[FREE]["note"] is None
    and (T[keys[21]]["nice"], T[keys[21]]["rank"], T[keys[21]]["note"]) == (None, None, None), [T[k]["rank"] for k in keys[:7]])
@@ -140,14 +140,14 @@ K = [x["key"] for x in taskq.read_tasks()]
 rc, out, err = hub("tasks")
 o = json.loads(out)
 ok("taskq hub get tasks: exit 0 and one line of JSON", rc == 0 and out.count("\n") == 1 and tuple(o) == P.API_TASKS, (rc, err))
-ok("the added tasks are not sent yet, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("not_sent", 50))
+ok("the added tasks are pending, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("pending", 50))
 rc, out, err = hub("summary")
 ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
 rc, out, err = hub("task", f"key={K[0]}")
 o = json.loads(out)
 g = W.gather(K[0])
 ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and the page taskq show prints",
-   rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "not_sent" and o["why"] == json.loads(json.dumps(g))
+   rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "pending" and o["why"] == json.loads(json.dumps(g))
    and o["page"] == W.show(g), (rc, err))
 reads, real_ls = [], taskq.local_status
 taskq.local_status = lambda full=None: (reads.append(full), real_ls(full))[1]

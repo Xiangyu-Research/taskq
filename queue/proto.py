@@ -252,7 +252,7 @@ TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
-           "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW")
+           "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
 TIMINGS += ("META_TIMEOUT", "META_MAX", "STAGE_HOLD", "STAGE_POLL", "JOB_CANCELS", "JOB_CUTS", "JOB_END_WAIT")
 COUNTS = ("DRAIN_FAILS", "JOB_CANCELS", "JOB_CUTS")  # in TIMINGS but counts, not seconds
 
@@ -474,12 +474,14 @@ OVERVIEW_PROBLEM = ("id", "msg", "level", "kind", "first", "active", "notified",
                     "cause", "push", "members")  # cause: alert_cause (pushed as one line); push: this problem is pushed at all; members: problems with the same cause
 SUMMARY_WINDOW = 24 * 3600  # taskq status (monitor/summary.py): "due in the next" / "last" window
 SUMMARY_OVERDUE = 3600  # a running task this far past its estimated finish is listed under "Needs you"
+SUMMARY_RUNS = 30 * 24 * 3600  # finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this
+SUMMARY_PACE = 7 * 24 * 3600  # finish estimate: the pace is the running task-hours per day within this
 SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (queue/taskstate.py dir_rows: the biggest is split first)
 # where a task is, in plain words (queue/taskstate.py, the one rule; taskq status, taskq status --all --json word, the progress
 # snapshot); in this order on the screen
-TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", waiting="waiting there",
+TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
                   back="done, coming back", failed="failed", missing="missing inputs", stopped="stopped", bad="spec unreadable",
-                  not_sent="not sent yet", not_queued="not queued yet", done="done")
+                  pending="pending", not_queued="not queued yet", done="done")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------
@@ -825,7 +827,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 5               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 6               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
@@ -858,9 +860,16 @@ API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
 # now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
-# soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it
+# soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
+# finish: API_FINISH
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
-               "window", "done", "failed")
+               "window", "done", "failed", "finish")
+# when every task left is expected done (monitor/summary.py finish). tasks: those counted (running, being sent, ready, pending,
+# not queued yet); work: seconds of running they need (a running one until its estimated finish, any other its step's typical
+# run time, SUMMARY_RUNS); pace: running seconds per day within SUMMARY_PACE; eta: now + work / pace (null: nothing counted,
+# or no pace); unknown: tasks left out, their step has no run that ended done; stuck: tasks left out, failed, missing inputs,
+# stopped or spec unreadable
+API_FINISH = ("eta", "work", "pace", "over", "tasks", "unknown", "stuck")  # over: SUMMARY_PACE
 # what needs someone: a problem (id as in taskq problems; more: ids of further problems with the same cause), an overdue task
 # (overdue:<key>) or an executor without news (stale:<machine>)
 API_ATTENTION = ("id", "text", "since", "more")

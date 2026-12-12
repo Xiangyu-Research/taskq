@@ -11,6 +11,7 @@ pass (shown at the top). This file reads and builds; the hub API's summary and t
 builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
 """
 import os
+import statistics
 import sys
 from datetime import datetime
 
@@ -33,8 +34,8 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 # ---------------- reading ----------------
 def read_local(now, full=()):
-    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored);
-    queue: taskq.local_status(full), every field only for the keys in full."""
+    """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored, runs);
+    queue: taskq.local_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
     import taskq
     try:
         queue = taskq.local_status(full)
@@ -47,7 +48,7 @@ def read_local(now, full=()):
     since = now.timestamp() - P.SUMMARY_WINDOW
     return dict(queue=queue, relay=relay, problems=PR.problem_rows(probs), checked=checked,
                 changes=events.transitions(db, since, (P.S_DONE,)) if db else [], failed=events.failed_since(db, since) if db else [],
-                stored=events.stored(db) if db else set())
+                stored=events.stored(db) if db else set(), runs=events.runs(db, now.timestamp() - P.SUMMARY_RUNS) if db else [])
 
 
 # ---------------- building ----------------
@@ -57,8 +58,46 @@ def held_why(h, now):
     return f"its bundle {h.get('bundle')} cannot read the spec ({h.get('err')}); waits for its next bundle{since}"
 
 
+def finish(tasks, runs, now):
+    """When every task left is expected done (proto.API_FINISH; eta a datetime). A step's typical run time is the median of its
+    runs (events.runs) that ended done, not cut; the pace counts the running seconds within SUMMARY_PACE, a run with no end
+    only while its task is still running."""
+    t0 = now.timestamp()
+    by = {}
+    for r in runs:
+        t = tasks.get(r["key"])
+        if t and r["done"] and not r["cut"]:
+            by.setdefault(t["step"], []).append(r["end"] - r["start"])
+    typical = {s: statistics.median(v) for s, v in by.items()}
+    busy = 0.0
+    for r in runs:
+        end = r["end"] if r["end"] is not None else t0 if (tasks.get(r["key"]) or {}).get("word") in (RUNNING, OVERDUE) else None
+        if end is not None:
+            busy += max(0.0, min(end, t0) - max(r["start"], t0 - P.SUMMARY_PACE))
+    pace = busy / (P.SUMMARY_PACE / 86400)
+    work, n, unknown, stuck = 0.0, 0, 0, 0
+    for t in tasks.values():
+        w = t["word"]
+        if w in (TS.DONE, TS.BACK):
+            continue
+        if w in (TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD):
+            stuck += 1
+            continue
+        live = w in (RUNNING, OVERDUE)
+        if live and t["eta"] and t["eta"].timestamp() > t0:
+            work += t["eta"].timestamp() - t0
+        elif t["step"] in typical:
+            work += typical[t["step"]] * (1 - ((t["frac"] or 0) if live else 0))
+        else:
+            unknown += 1
+            continue
+        n += 1
+    eta = datetime.fromtimestamp(t0 + work / pace * 86400) if n and pace else None
+    return dict(eta=eta, work=round(work), pace=round(pace), over=P.SUMMARY_PACE, tasks=n, unknown=unknown, stuck=stuck)
+
+
 def build(d, now):
-    """read_local() -> dict(now, checked, queue_ok, attention, machines, tasks, steps, soon, done, failed). attention:
+    """read_local() -> dict(now, checked, queue_ok, attention, machines, tasks, steps, soon, done, failed, finish). attention:
     [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
@@ -110,7 +149,8 @@ def build(d, now):
     ch = d["changes"]
     failed = {c["key"] for c in d.get("failed") or []}
     return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, machines=machines,
-                tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed))
+                tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed),
+                finish=finish(tasks, d.get("runs") or [], now))
 
 
 def main(argv):

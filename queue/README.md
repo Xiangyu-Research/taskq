@@ -275,6 +275,8 @@ table). This file and `../README.md` refer to them by name.
 | `EVENTS_BACK` | 24 h | taskq events without --since, -n or --key reaches back this far |
 | `INTENT_KEEP` | 24 h | rm and move give up after this long (a stop they made is undone) |
 | `SUMMARY_WINDOW` | 24 h | taskq status (monitor/summary.py): "due in the next" / "last" window |
+| `SUMMARY_RUNS` | 30 d | finish estimate (taskq status, the overview): a step's typical run time is the median of its runs that ended done within this |
+| `SUMMARY_PACE` | 7 d | finish estimate: the pace is the running task-hours per day within this |
 | `META_TIMEOUT` | 10 min | a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress) |
 | `META_MAX` | 2 h | the most META_TIMEOUT grows to |
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
@@ -795,8 +797,8 @@ its own:
   prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`) or 4 (`not_found`).
-- **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v5/` (`proto.API_PATH`) says the API version and who is
-  signed in; `GET /ui/api/v5/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
+- **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v6/` (`proto.API_PATH`) says the API version and who is
+  signed in; `GET /ui/api/v6/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
   hub's live project (`~/.config/taskq/live.json`, so it follows `taskq self update` without a restart), kept `API_CACHE` for
   later requests, at most 4 made at once, each within `API_TIMEOUT`. When a new one does not come within `API_WAIT` (a cold or
   busy disk), the request gets the document kept from before instead, when it is at most `API_STALE` old, while the new one is
@@ -804,10 +806,15 @@ its own:
   answer began to be made. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers
   503, never 502 or 504, for which Cloudflare puts its own page in place of the hub's. Any other method than GET and HEAD is
   refused with 405 and `Allow`.
-- **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, tasks by state, each machine with what runs there and
-  when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of every task to filter and sort, and one
-  page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
+- **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, when every task left should be done, tasks by state, each
+  machine with what runs there and when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of
+  every task, by nice, to filter and sort, and one page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
+- **Finish estimate** (`monitor/summary.py`, in the summary document, the overview and `taskq status`): the running time every task
+  left still needs, over the pace. A running task needs the time to its estimated finish; one not started yet (being sent, ready,
+  pending or not queued yet) needs its step's typical run time, the median of that step's runs that went on to done within
+  `SUMMARY_RUNS` (from the progress rows each pass records); the pace is the running task-hours per day within `SUMMARY_PACE`.
+  Tasks whose step has no such run, and failed, stopped or missing-input tasks, are left out and counted.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
   from the documents alone, so the console and the commands show the same.
 

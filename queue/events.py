@@ -346,6 +346,26 @@ def transitions(db, since, states):
     return [dict(t=t, key=k, state=st) for t, k, st in db.execute(sql, [first, since, *states, first, *states])]
 
 
+def runs(db, since):
+    """Stretches each task spent running or overdue (the progress rows' words, taskstate.py) from since on -> [dict(key, start,
+    end, done, cut)] oldest first. end: the next row with another word (None: none yet); done: that word is done or coming back;
+    cut: the task's first row from since on already said running, so the stretch began earlier."""
+    if db is None:
+        return []
+    W = proto.TASK_WORDS
+    on, fin = (W["running"], W["overdue"]), (W["done"], W["back"])
+    out, cur, seen = [], {}, set()
+    for t, k, w in db.execute("SELECT t, key, json_extract(data, '$.word') FROM progress WHERE t>=? ORDER BY key, t", (since,)):
+        r = cur.get(k)
+        if w in on and r is None:
+            cur[k] = dict(key=k, start=t, end=None, done=False, cut=k not in seen)
+        elif w not in on and r is not None:
+            r.update(end=t, done=w in fin)
+            out.append(cur.pop(k))
+        seen.add(k)
+    return sorted(out + list(cur.values()), key=lambda r: r["start"])
+
+
 def failed_since(db, since):
     """Failures since then -> [dict(t, key, site)] oldest first: a hub queue task that became failed, or a task that failed on an
     executor (proto.EV_FAILED; the hub keeps its claim, so the hub state never says failed)."""

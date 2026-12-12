@@ -7,7 +7,7 @@ snapshot each pass use.
 queue: hub queue tasks (taskq.local_status()["tasks"]); sites: what relay last read on each executor (hubstate.sites); stored:
 keys whose results are on the store (events.stored). A task claimed for an executor gets its word from what that executor
 reported: not there yet -> being sent, claimed there -> running (overdue when past its
-estimated finish by proto.SUMMARY_OVERDUE), done there -> coming back, otherwise waiting there. Any other task's word follows its
+estimated finish by proto.SUMMARY_OVERDUE), done there -> coming back, otherwise ready. Any other task's word follows its
 hub queue state; not in the queue -> done when its results are on the store, otherwise not queued yet. Progress (frac, eta,
 last, epochs, total) is spec.progress_of on the executor's record. A workspace step's title is "<label>, step i/n" (ws.title), its
 step a row of dirs holding workspaces and its group the dir holding its workspace (dir_rows); other tasks have no title or group.
@@ -24,13 +24,13 @@ import spec as S  # noqa: E402
 import ws as WS  # noqa: E402
 
 W = P.TASK_WORDS
-OVERDUE, RUNNING, SENDING, WAITING, BACK = W["overdue"], W["running"], W["sending"], W["waiting"], W["back"]
-FAILED, MISSING, STOPPED, BAD, NOT_SENT, NOT_QUEUED, DONE = (W["failed"], W["missing"], W["stopped"], W["bad"], W["not_sent"],
-                                                             W["not_queued"], W["done"])
+OVERDUE, RUNNING, SENDING, READY, BACK = W["overdue"], W["running"], W["sending"], W["ready"], W["back"]
+FAILED, MISSING, STOPPED, BAD, PENDING, NOT_QUEUED, DONE = (W["failed"], W["missing"], W["stopped"], W["bad"], W["pending"],
+                                                            W["not_queued"], W["done"])
 ORDER = tuple(W.values())
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
-             P.S_FREE: NOT_SENT, P.S_STALE: NOT_SENT, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING}
+             P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING}
 
 
 def dir_rows(dirs):
@@ -101,5 +101,5 @@ def compute(queue, sites, stored, now):
             if t["eta"] and t["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:
                 t["word"] = OVERDUE
         else:
-            t["word"] = WAITING
+            t["word"] = READY
     return tasks
