@@ -64,9 +64,9 @@ d = dict(queue=queue, relay=relay, problems=probs, checked="2026-10-16 11:35",
 o = SU.build(d, NOW)
 T = o["tasks"]
 AT = [a["text"] for a in o["attention"]]
-ok("words: running / being sent / waiting there / done, coming back / failed / not sent yet / done",
+ok("words: running / being sent / ready / done, coming back / failed / pending / done",
    [T[k]["word"] for k in (RUN, SEND, WAIT, BACK, FAIL, FREE, DONE)]
-   == [TS.RUNNING, TS.SENDING, TS.WAITING, TS.BACK, TS.FAILED, TS.NOT_SENT, TS.DONE])
+   == [TS.RUNNING, TS.SENDING, TS.READY, TS.BACK, TS.FAILED, TS.PENDING, TS.DONE])
 ok("a task in the experiment table but not in the hub queue: not queued yet; done when its results are on the store",
    T[keys[20]]["word"] == TS.NOT_QUEUED and T[keys[21]]["word"] == TS.DONE)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])
@@ -132,6 +132,48 @@ ok("listing: grouped by state in screen order, overdue first, with each task's m
 ok("listing of nothing says so", V.listing(TD, [], "x").endswith("no such task"))
 o2 = dict(d, problems=[], relay={n: dict(r, time=NOW.timestamp()) for n, r in relay.items()},
           queue=dict(queue, tasks=[t for t in queue["tasks"] if t["key"] != LATE]))
+H = 3600
+DAY = 86400
+t0 = NOW.timestamp()
+
+
+def task(step, word, eta=None, frac=None):
+    return dict(step=step, word=word, eta=eta, frac=frac)
+
+
+def run(key, start, end, done=True, cut=False):
+    return dict(key=key, start=t0 + start, end=None if end is None else t0 + end, done=done and end is not None, cut=cut)
+
+
+_tk = dict(a1=task("a", TS.DONE), a2=task("a", TS.DONE), a3=task("a", TS.DONE), b1=task("b", TS.DONE),
+           r=task("a", TS.RUNNING, eta=NOW + timedelta(hours=5), frac=0.5), o=task("a", TS.OVERDUE, frac=0.75),
+           p=task("a", TS.PENDING), s=task("b", TS.SENDING), y=task("a", TS.READY), q=task("a", TS.NOT_QUEUED),
+           n=task("c", TS.PENDING), f=task("a", TS.FAILED), m=task("b", TS.MISSING), x=task("a", TS.STOPPED), k=task("b", TS.BACK))
+_rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 20 * H), run("a3", -3 * DAY, -3 * DAY + 12 * H),
+       run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
+       run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
+F = SU.finish(_tk, _rn, NOW)
+_work = 5 * H + 12 * H * 0.25 + 12 * H * 3 + 4 * H
+_busy = 12 * H + 4 * H + 48 * H + 6 * DAY + 6 * H + 7 * DAY
+ok("finish: a step's typical run is the median of its runs that ended done and were not cut; a running task needs the time to "
+   "its estimate, one past it or not started its step's typical time (less what it has done); the pace counts running time within "
+   "SUMMARY_PACE, a run with no end only while its task still runs; failed, missing and stopped are left out, as is a step with no run",
+   F == dict(eta=datetime.fromtimestamp(t0 + _work / (_busy / 7) * DAY), work=round(_work), pace=round(_busy / 7), over=7 * DAY, tasks=6,
+             unknown=1, stuck=3), (F, _work, _busy))
+ok("finish: nothing ran within SUMMARY_PACE -> no estimate; nothing left -> none counted",
+   SU.finish(_tk, [r for r in _rn if r["end"] is not None and r["end"] < t0 - 8 * DAY], NOW)["eta"] is None
+   and SU.finish(dict(a1=_tk["a1"], f=_tk["f"]), _rn, NOW) == dict(eta=None, work=0, pace=round((64 * H + 6 * DAY) / 7), over=7 * DAY,
+                                                                     tasks=0, unknown=0, stuck=1))
+_S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
+ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",
+   tuple(_S["finish"]) == TS.P.API_FINISH and isinstance(_S["finish"]["eta"], int)
+   and "Finish: " in V.summary(_S) and "Finish: nothing left to run" in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0))), _S["finish"])
+_f = dict(eta=int(t0 + 13 * DAY), work=0, pace=160 * H, over=7 * DAY, tasks=117, unknown=2, stuck=3)
+ok("finish line: how many are left, in about how many days, around when, at what pace, and what it leaves out",
+   V.finish_line(dict(now=t0, finish=_f)) == f"Finish: 117 tasks left, all done in about 13 days (around {V.when(t0 + 13 * DAY, t0)}) at the "
+   "last 7 days' pace of 160 running task-hours a day (not counting 2 whose step has no finished run yet and 3 failed, stopped or missing inputs)"
+   and V.finish_line(dict(now=t0, finish=dict(_f, eta=None, unknown=0, stuck=0)))
+   == "Finish: 117 tasks left, but nothing ran in the last 7 days, so no estimate", V.finish_line(dict(now=t0, finish=_f)))
 ok("nothing wrong -> running normally", V.summary(HA.summary(NOW, o2)).splitlines()[0].endswith("running normally"))
 ok("unreadable hub queue is said at the top", V.summary(HA.summary(NOW, dict(d, queue=None))).splitlines()[0].endswith("hub queue unreadable"))
 
@@ -184,10 +226,10 @@ ok("API task: group of a workspace step, null for other tasks",
    _tw[_W[0]["key"]]["group"] == "b1/m1/" and _tw[_W[3]["key"]]["group"] == "b2/" and _tw[RUN]["group"] is None)
 _st = status(_dw, words=("b1",))[0].splitlines()
 ok("status <words>: a total line, then a row per group, then the tasks by state",
-   _st[2] == "3 tasks: 1 done, 0 running, 1 waiting, 1 failed" and _st[3].startswith("  b1/m1/ ") and " 1 / 2 " in _st[3]
-   and "1 failed" in _st[3] and _st[4].startswith("  b1/m2/ ") and "1 waiting" in _st[4] and "failed (1)" in _st, _st)
+   _st[2] == "3 tasks: 1 done, 0 running, 1 failed, 1 pending" and _st[3].startswith("  b1/m1/ ") and " 1 / 2 " in _st[3]
+   and "1 failed" in _st[3] and _st[4].startswith("  b1/m2/ ") and "1 pending" in _st[4] and "failed (1)" in _st, _st)
 _st = status(_dw, words=("L-gamma",))[0]
-ok("status <words>: matched against the label too; one group: no group rows", "1 task: 0 done, 0 running, 1 waiting, 0 failed\n\n" in _st
+ok("status <words>: matched against the label too; one group: no group rows", "1 task: 0 done, 0 running, 0 failed, 1 pending\n\n" in _st
    and _W[2]["key"] in _st and _W[0]["key"] not in _st, _st)
 TS.P.SUMMARY_DIRS = _lim
 _pr = V.problems(S)

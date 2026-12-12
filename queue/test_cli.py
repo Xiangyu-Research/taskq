@@ -159,7 +159,7 @@ class Routing(unittest.TestCase):
         before = tree(TQ)
         r = taskq("wait", "D1/V/0", "--until", "done", "--timeout", "1", "--every", "0.2")
         self.assertEqual(r.returncode, W["timeout"], r.stderr)
-        self.assertIn("D1/V/0: not sent yet", r.stdout)
+        self.assertIn("D1/V/0: pending", r.stdout)
         self.assertEqual(taskq("wait", "NOPE/X/0").returncode, W["gone"])
         self.assertEqual(taskq("wait", "D1/V/0", "--until", "nope").returncode, W["usage"])
         self.assertEqual(tree(TQ), before)

@@ -50,8 +50,8 @@ k0, k1, k2 = K[0], K[1], K[2]
 rc, out = why("nope/x/0")
 ok("unknown key: exit 4", rc == taskq.GONE and "neither in the hub queue" in out, out)
 rc, out = why(k0)
-ok("in the queue, no pass recorded yet: not sent, where it can go, says nothing is recorded",
-   rc == 0 and "not sent yet" in out and "can go to: " in out and "not recorded yet" in out, out)
+ok("in the queue, no pass recorded yet: pending, where it can go, says nothing is recorded",
+   rc == 0 and "pending" in out and "can go to: " in out and "not recorded yet" in out, out)
 
 # ---- 2 ----
 HS.put_placement(dict(t=1.8e9, keys={k0: "site-res: full; site-slurm: full"}, by_site={k0: [["site-res", "full"], ["site-slurm", "full"]]},
@@ -62,7 +62,7 @@ ok("the last pass's reasons, one line per executor, and executors that got nothi
 ok("every executor full: suggests a lower nice", f"next: taskq nice --nice <N> {k0}" in out, out)
 rc, out = why(k0, "--json")
 d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
-ok("--json: word, placement and next", d["word"] == "not_sent" and d["placement"]["by_site"][0] == ["site-res", "full"]
+ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
    and d["next"].startswith("taskq nice"), d)
 
 # ---- 3 ----

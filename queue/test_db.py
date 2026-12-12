@@ -127,6 +127,24 @@ EV.snapshot(db, [dict(key="b", state="failed")], t=t1 + 2)
 EV.add("relay", "x failed on site-a", kind=proto.EV_FAILED, key="x", site="site-a", db=db, t=t1 + 3)
 ok("failed_since: hub queue failures and failures released by an executor, oldest first",
    [(r["key"], r["site"]) for r in EV.failed_since(db, t1)] == [("b", None), ("x", "site-a")])
+W = proto.TASK_WORDS
+t2 = t1 + 1000
+
+
+def snap(t, **words):
+    EV.snapshot(db, [dict(key=k, state="claimed", site="s", data=dict(word=W[w])) for k, w in words.items()], t=t2 + t)
+
+
+snap(0, r1="running", r2="running", r3="ready")
+snap(10, r1="done", r2="overdue", r3="running")
+snap(20, r2="back", r3="failed")
+snap(30, r3="running")
+R = [(r["key"], r["start"] - t2, None if r["end"] is None else r["end"] - t2, r["done"], r["cut"]) for r in EV.runs(db, t2)]
+ok("runs: each stretch running or overdue, oldest first; done when it went on to done or coming back, not when it failed; one "
+   "still running has no end; cut when its first row already said running",
+   R == [("r1", 0, 10, True, True), ("r2", 0, 20, True, True), ("r3", 10, 20, False, False), ("r3", 30, None, False, False)], R)
+ok("runs: rows before since are left out, and none for no database", [r["key"] for r in EV.runs(db, t2 + 25)] == ["r3"]
+   and EV.runs(None, 0) == [])
 ok("stored is empty before the first pass, then holds exactly the last set", EV.stored(db) == set()
    and (EV.set_stored(db, {"a", "b"}), EV.set_stored(db, {"b", "c"}), EV.stored(db))[-1] == {"b", "c"})
 

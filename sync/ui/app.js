@@ -1,10 +1,10 @@
 "use strict";
 (() => {
-  const API = "api/v5/", SPEAKS = 5, EVERY = 60000, PAGE = 200;
-  const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", waiting: "idle", not_sent: "idle",
+  const API = "api/v6/", SPEAKS = 6, EVERY = 60000, PAGE = 200;
+  const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", ready: "idle", pending: "idle",
     not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
   const $ = id => document.getElementById(id);
-  const legend = {words: {}, order: [], labels: {}, hub: null};
+  const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, missed: false, scroll: {}};
 
   function h(tag, props, ...kids) {
@@ -97,8 +97,6 @@
       legend.order = d.words.map(w => w[0]);
     }
     if (d.labels) legend.labels = d.labels;
-    if (d.hub) legend.hub = d.hub;
-    $("hub").textContent = legend.hub ? "hub " + label(legend.hub) : "";
   }
 
   // ---------------- overview (summary) ----------------
@@ -120,7 +118,19 @@
         h("p", {class: "headline state " + shape}, text),
         h("p", {class: "muted"}, d.checked == null ? "No pass has run yet."
           : ["As of the pass at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago). `,
-            `Last ${hours} hours: ${d.done} done, ${d.failed} failed.`]));
+            `Last ${hours} hours: ${d.done} done, ${d.failed} failed.`]),
+        finish(d));
+    }
+
+    function finish(d) {
+      const f = d.finish, out = [];
+      if (f.unknown) out.push(`${f.unknown} whose step has no finished run yet`);
+      if (f.stuck) out.push(`${f.stuck} failed, stopped or missing inputs`);
+      const but = out.length ? h("span", {class: "muted"}, ` Not counting ${out.join(" and ")}.`) : null;
+      if (!f.tasks) return h("p", {class: "finish"}, "Nothing left to run.", but);
+      if (f.eta == null) return h("p", {class: "finish"}, `${plural(f.tasks, "task")} left, but nothing ran in the last ${span(f.over)}, so no estimate.`, but);
+      return h("p", {class: "finish"}, h("b", null, `About ${span(f.eta - d.now)} to finish the ${plural(f.tasks, "task")} left`),
+        ` (around ${full(f.eta).slice(5, 10)}), at the last ${span(f.over)}' pace.`, but);
     }
 
     function tiles(d) {
@@ -129,7 +139,7 @@
       return h("nav", {class: "tiles", "aria-label": "Tasks by state"},
         legend.order.filter(w => total[w]).map(w => h("a", {class: "tile", href: link("tasks", {word: w})},
           h("span", {class: "value"}, total[w]), state(w))),
-        h("a", {class: "tile", href: "#tasks"}, h("span", {class: "value"}, all), h("span", {class: "state none"}, "tasks in all")));
+        h("a", {class: "tile", href: "#tasks"}, h("span", {class: "value"}, all), h("span", {class: "state none"}, "in total")));
     }
 
     function attention(d) {
@@ -145,11 +155,12 @@
     }
 
     function card(m, now) {
-      const n = w => m.count[w] || 0, run = n("running") + n("overdue"), wait = n("waiting") + n("sending");
+      const n = w => m.count[w] || 0, run = n("running") + n("overdue");
       const facts = [["Running", run]];
       if (m.slots != null) facts.push(["Free", `${Math.max(0, m.slots - run)} of ${m.slots}`]);
       if (m.jobs) facts.push(["Jobs", `${m.jobs.running} running, ${m.jobs.queued} queued`]);
-      if (wait) facts.push(["Waiting", [wait, n("sending") ? `, ${n("sending")} being sent` : ""].join("")]);
+      if (n("ready")) facts.push(["Ready", n("ready")]);
+      if (n("sending")) facts.push(["Being sent", n("sending")]);
       if (n("back")) facts.push(["Coming back", n("back")]);
       const flags = [];
       if (m.paused) flags.push(h("span", {class: "state off"}, "paused: " + m.paused));
@@ -204,6 +215,7 @@
 
   // ---------------- every task (tasks) ----------------
   const COLS = [
+    {id: "nice", name: "Nice", get: t => t.nice, num: true},
     {id: "exp", name: "Experiment", get: t => t.exp},
     {id: "key", name: "Task", get: t => t.key},
     {id: "step", name: "Step", get: t => t.step},
@@ -229,11 +241,10 @@
       autocomplete: "off", spellcheck: "false", value: f.q});
     const chips = h("div", {class: "chips", role: "group", "aria-label": "Show tasks that are"});
     const count = h("span", {class: "muted count", "aria-live": "polite"});
-    const asof = h("p", {class: "muted asof"});
     const head = h("tr");
     const body = h("tbody");
     const more = h("button", {type: "button", class: "more", hidden: true});
-    const root = h("div", {class: "tasks"}, asof, h("div", {class: "controls"}, search, chips, count),
+    const root = h("div", {class: "tasks"}, h("div", {class: "controls"}, search, chips, count),
       h("div", {class: "scroll"}, h("table", {class: "all"}, h("thead", null, head), body)), more);
 
     function keep() {
@@ -286,8 +297,9 @@
       const col = COLS.find(c => c.id === f.sort);
       const byState = (a, b) => compare(legend.order.indexOf(a.word), legend.order.indexOf(b.word)) || compare(label(a.where), label(b.where))
         || compare(a.key, b.key);
+      const byNice = (a, b) => compare(a.nice, b.nice) || compare(a.rank, b.rank) || byState(a, b);
       return rows.map((t, i) => [t, i]).sort(([a, i], [b, j]) => {
-        if (!col) return byState(a, b) || i - j;
+        if (!col) return byNice(a, b) || i - j;
         const x = col.get(a), y = col.get(b);
         if (x == null || x === "" || y == null || y === "") return compare(x, y) || byState(a, b);
         return f.dir * compare(x, y) || byState(a, b) || i - j;
@@ -320,8 +332,9 @@
         draw();
       }, "step") : "");
       const rows = order(doc.tasks.filter(matches)), now = doc.now;
-      count.textContent = rows.length === doc.tasks.length ? `${plural(rows.length, "task")}` : `${rows.length} of ${doc.tasks.length} tasks`;
+      count.textContent = rows.length === doc.tasks.length ? "" : `${rows.length} of ${doc.tasks.length} tasks`;
       body.replaceChildren(...rows.slice(0, limit).map(t => h("tr", null,
+        h("td", {class: "num"}, t.nice != null ? t.nice : ""),
         h("td", {class: "exp"}, t.exp || ""),
         h("td", {class: "key"}, h("a", {href: taskLink(t.key)}, keyText(t.key))),
         h("td", null, t.step),
@@ -346,8 +359,6 @@
       paint(d) {
         doc = d;
         document.title = "taskq · tasks";
-        asof.replaceChildren(...(d.checked == null ? ["No pass has run yet."]
-          : ["As of the pass at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago).`]));
         draw();
       },
       start: draw,
@@ -452,7 +463,6 @@
       learn(d);
       view.root.querySelector(":scope > .loading")?.remove();
       view.paint(d);
-      fresh(d);
     } catch (e) {
       if (seq !== S.seq) return;
       view.root.querySelector(":scope > .loading")?.remove();
@@ -476,10 +486,6 @@
       refresh();
     }
   });
-
-  function fresh(d) {
-    $("fresh").replaceChildren("read ", time(d.now, d.now));
-  }
 
   function banner() {
     const e = S.error, b = $("banner"), act = $("banner-act");
@@ -514,15 +520,6 @@
   window.addEventListener("hashchange", e => {
     S.scroll[new URL(e.oldURL).hash] = window.scrollY;
     go();
-  });
-  get("").then(o => {
-    $("who").textContent = o.user;
-    $("who").title = "signed in";
-  }, e => {
-    if (e.kind === "signed_out" || e.kind === "version") {
-      S.error = e;
-      banner();
-    }
   });
   go();
 })();
