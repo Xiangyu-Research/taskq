@@ -39,7 +39,7 @@ MACHINES = {
                        disk=("/mnt/disk1", 40, 15), gpu_log=True, budget=(100, 50), ready=2),
     "site-slurm": dict(label="Slurm", hostname=r"(login|gpu|cpu)\d+", ssh="fake-slurm-login", scheduler="slurm", root="~/q",
                        budget=(15, 30), worker_env="base", envs=SLURM_ENVS,
-                       roles=("backup",), backup="~/st/DEMO_DATA",
+                       roles=("backup",), backup="~/st",
                        jobs=dict(gpu=dict(partition="gpu-a", gres="gpu:a:1", qos={"long": ("3-00:00:00", 4)})),
                        ssh_master=True, ready=2,
                        env_job="-p cpu-part --qos=normal -c 8 --mem=16G -t 120"),

@@ -701,6 +701,14 @@ def one_pass(a):
         stuck[alert_id("relay", "error")] = f"queue/relay.py failed: {type(e).__name__}: {e}"[:300]
     lap("feed")
     try:
+        import backup  # queue/backup.py: copy backup_paths to the backup machines when due
+        ev, st = backup.run_due(s, dry=a.dry_run)
+        events.extend(ev)
+        stuck.update(st)
+    except Exception as e:  # noqa: BLE001
+        stuck[alert_id("backup", "error")] = f"queue/backup.py failed: {type(e).__name__}: {e}"[:300]
+    lap("backup")
+    try:
         stuck2.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
     except Exception as e:  # noqa: BLE001
         stuck2[alert_id("intent", "error")] = f"queue/intents.py failed: {type(e).__name__}: {e}"[:300]
@@ -738,7 +746,7 @@ def one_pass(a):
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
         parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance, workspaces)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
-                 ("send tasks, top up workers (relay)", events or ["nothing"])]
+                 ("send tasks, top up workers (relay), backups", events or ["nothing"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))
     return 0
 

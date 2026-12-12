@@ -6,7 +6,7 @@ only what they need, and progress goes to stderr.
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
                                 list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, ws_patch, collect, facts, archive,
-                                push
+                                backup, push
 """
 import base64
 import fnmatch
@@ -757,6 +757,34 @@ def op_archive(A):
     if p.returncode:
         raise Bad(f"archive failed (archive_task.sh exit code {p.returncode})")
     return True
+
+
+def op_backup(A):
+    """to: the backup machine; into: its backup dir; paths: dirs here → each copied to <into>/<its name> there (tunnel.mirror:
+    files and symlinks new or changed since, nothing deleted there) → [dict(path, files, bytes, links, same)]. A dir missing
+    here, an unreachable machine or files not copied → Bad, after every dir was tried."""
+    T = mods()[3]
+    moved = {os.path.normpath(p): os.path.join(A["into"], os.path.basename(os.path.normpath(p))) for p in A["paths"]}
+    out, errs = [], []
+    for here, there in moved.items():
+        if not os.path.isdir(here):
+            errs.append(f"{here} is not a dir here")
+            continue
+        print(f"backup of {here} to {A['to']}:{there}", file=sys.stderr, flush=True)
+        try:
+            r = T.mirror(A["to"], here, there, moved)
+        except RuntimeError as e:
+            errs.append(f"{here}: {e}")
+            continue
+        bad = r.pop("bad")
+        out.append(dict(r, path=here))
+        print(f"{here}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there"
+              + (f", {len(bad)} not copied" if bad else ""), file=sys.stderr, flush=True)
+        if bad:
+            errs.append(f"{here}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
+    if errs:
+        raise Bad("; ".join(errs))
+    return out
 
 
 OPS = {k[3:]: v for k, v in globals().items() if k.startswith("op_")}

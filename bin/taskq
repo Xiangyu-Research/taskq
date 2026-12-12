@@ -369,6 +369,8 @@ TREE = {
         "stage": Cmd("transfer data, add to the executor queue", py("relay", "stage", prog="taskq internal"), own_help=True),
         "fetch": Cmd("fetch finished tasks (into the store)", py("relay", "fetch", prog="taskq internal"), own_help=True),
         "archive": Cmd("back up finished results from the store to the backup machine", py("relay", "archive", prog="taskq internal"), own_help=True),
+        "backup": Cmd("copy a backup machine's backup_paths from the store there now (<machine>; passes do it every BACKUP_EVERY)",
+                      py("backup", "run", prog="taskq internal backup"), own_help=True),
         "pass": Cmd("one scheduling pass (taskq hub run starts these; --progress, --housekeep)",
                     lambda argv, prog: script(os.path.join("monitor", "health.py"), argv, prog), own_help=True),
     }, hidden=True),

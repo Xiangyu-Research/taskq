@@ -2,7 +2,7 @@
 
 A general task scheduler: a hub queue on one machine (the hub), executors (workstations with resident workers, Slurm clusters)
 joined through a machine table that claim tasks from the queue, train, and release them. Data has one home (the store): inputs are
-sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed, and executor
+sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed (as are chosen dirs of the store, regularly), and executor
 disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
 
 On the hub, `taskq hub run` runs a scheduling pass every `PASS_EVERY` and whenever a command that changes the queue or a hub job
@@ -69,7 +69,7 @@ state files taskq writes there; executor bundles carry its `*.py` and `specs/`. 
 | file | what it holds |
 |---|---|
 | `.taskq.toml` | settings: where config, plugins and experiment tables are, what bundles carry, cron entries, state dir, automatic parts |
-| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup), executor roots and scheduling (resident workers, Slurm jobs with their QOS, how many tasks to keep ready) |
+| `<config>/machines.py` | machine table `MACHINES`: one entry per physical machine, roles (hub, store, backup, with the dirs copied to a backup machine), executor roots and scheduling (resident workers, Slurm jobs with their QOS, how many tasks to keep ready) |
 | `<config>/specs/<env>.yml` | envs built on executors from a description (`sites/envs.py`) |
 | `<plugins>/recipes.py` | recipes: how a kind of task runs, which env and data it needs, and how it counts as done |
 | the files `experiments` matches | experiment table `EXPERIMENTS`, `FINAL`: what each experiment trains, which steps run after it, where each step may run (`place`) and what it is called in pushes (`label`, `quiet`) |
@@ -115,7 +115,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
-| `taskq jobs` | the hub's jobs (transfers, fetches, archives, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output |
+| `taskq jobs` | the hub's jobs (transfers, fetches, archives, backups, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output |
 | `taskq problems` | what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); `post <name> [--push] [--at T] [text...]`: post one by hand (reads stdin without text), listed until `clear <name>...` |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |
@@ -190,6 +190,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq internal stage` | transfer data and add to the executor queue |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
+| `taskq internal backup` | copy a backup machine's `backup_paths` from the store there now (passes do it every `BACKUP_EVERY`) |
 | `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--progress`: observe only, `--housekeep`: daily upkeep) |
 
 <!-- /commands -->

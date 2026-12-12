@@ -369,6 +369,91 @@ ok("copy to a name that is neither a machine nor an ssh name: exit 2, says so", 
 r = cp(f"{HOST}:st/none", os.path.join(T, "x"))
 ok("copy from a path that does not exist: exit 1, says so", r.returncode == 1 and "no such file or directory" in r.stderr)
 
+# mirror (the store operation backup): a tree and its symlinks to another machine, nothing deleted there
+bsrc, bws = os.path.join(T, "msrc", "BT"), os.path.join(T, "msrc", "WS")
+make(bsrc, {"a/x.bin": 300_000, "b/y.txt": 10, "top.json": 5, "z.bin": 0})
+make(bws, {"w.txt": 7})
+outside = os.path.join(T, "outside.txt")
+open(outside, "w").write("o")
+for rel, target in {"l_in": os.path.join(bsrc, "a/x.bin"), "c/l_ws": os.path.join(bws, "w.txt"), "l_out": outside, "l_rel": "a/x.bin",
+                    "l_dangling": os.path.join(bsrc, "nosuch"), "ldir": os.path.join(bsrc, "a")}.items():
+    os.makedirs(os.path.dirname(os.path.join(bsrc, rel)), exist_ok=True)
+    os.symlink(target, os.path.join(bsrc, rel))
+bk = os.path.join(HOME, "st", "bk")
+bdst = os.path.join(bk, "BT")
+moved = {bsrc: bdst, bws: os.path.join(bk, "WS")}
+MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import proto, tunnel; "
+          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@' + json.dumps(tunnel.mirror(*sys.argv[4:7], json.loads(sys.argv[7]))))")
+
+
+def mirror(src=bsrc, dst=bdst, n=1000, env=ENV):
+    r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), str(n), HOST, src, dst,
+                        json.dumps(moved)], capture_output=True, text=True, env=env)
+    return r, (json.loads(r.stdout.rsplit("@@", 1)[1]) if "@@" in r.stdout else None)
+
+
+def links(root):
+    return {os.path.relpath(os.path.join(d, n), root): os.readlink(os.path.join(d, n))
+            for d, ds, fs in os.walk(root) for n in ds + fs if os.path.islink(os.path.join(d, n))}
+
+
+BFILES = ["a/x.bin", "b/y.txt", "top.json", "z.bin"]
+r, res = mirror(n=2)
+ok("mirror: every file copied with its mtime, in several listings and pushes (BACKUP_LIST 2)", res is not None and same(bsrc, bdst, BFILES)
+   and dict(res, bad=None) == dict(files=4, bytes=300_015, links=6, same=0, bad=None) and res["bad"] == []
+   and r.stdout.count("tunnel transfer of") == 2, r.stdout + r.stderr)
+ok("mirror: symlinks stay symlinks; an absolute one into a copied dir points into its copy, relative to the link; any other stays as it is",
+   links(bdst) == {"l_in": "a/x.bin", "c/l_ws": "../../WS/w.txt", "l_out": outside, "l_rel": "a/x.bin", "l_dangling": "nosuch", "ldir": "a"},
+   links(bdst))
+ok("mirror: a symlinked dir is not entered", not os.path.isdir(os.path.join(bdst, "ldir")) or os.path.islink(os.path.join(bdst, "ldir")))
+r, res = mirror()
+ok("mirror again: nothing sent, every file already there", res is not None and (res["files"], res["links"], res["same"]) == (0, 0, 4)
+   and "tunnel transfer" not in r.stdout, r.stdout + r.stderr)
+
+os.unlink(os.path.join(bsrc, "b/y.txt"))
+open(os.path.join(bdst, "only_there.txt"), "w").write("keep")
+with open(os.path.join(bsrc, "top.json"), "w") as f:
+    f.write("changed")
+os.unlink(os.path.join(bsrc, "l_out"))
+os.symlink(os.path.join(bws, "w.txt"), os.path.join(bsrc, "l_out"))
+os.symlink("a", os.path.join(bsrc, "l_new"))
+os.makedirs(os.path.join(bdst, "l_new"))
+r, res = mirror()
+ok("mirror after changes here: the changed file and symlink go over; a file deleted here and one only there both stay there",
+   res is not None and same(bsrc, bdst, ["top.json"]) and os.path.isfile(os.path.join(bdst, "b/y.txt"))
+   and open(os.path.join(bdst, "only_there.txt")).read() == "keep" and os.readlink(os.path.join(bdst, "l_out")) == "../WS/w.txt"
+   and (res["files"], res["links"]) == (1, 2), (r.stdout + r.stderr, res))
+ok("mirror: a dir there where a symlink is here stays, and is reported", res is not None and res["bad"] == ["l_new"]
+   and os.path.isdir(os.path.join(bdst, "l_new")) and not os.path.islink(os.path.join(bdst, "l_new")), res)
+shutil.rmtree(os.path.join(bdst, "l_new"))
+
+old = open(os.path.join(bdst, "a/x.bin"), "rb").read()
+make(bsrc, {"a/x.bin": 1000})
+os.utime(os.path.join(bsrc, "a/x.bin"), ns=(MT + 5 * 10 ** 9, MT + 5 * 10 ** 9))
+r, res = mirror(env=dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
+ok("mirror: a file whose new version does not arrive keeps the old one there (nothing deleted), no .tunnelpart left, reported",
+   res is not None and res["bad"] == ["a/x.bin"] and open(os.path.join(bdst, "a/x.bin"), "rb").read() == old
+   and not os.path.exists(os.path.join(bdst, "a/x.bin.tunnelpart")), (r.stdout + r.stderr, res))
+r, res = mirror()
+ok("mirror run again: that file goes over now", res is not None and res["bad"] == [] and same(bsrc, bdst, ["a/x.bin"]), res)
+
+r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import tunnel; "
+                    "print(tunnel.push(sys.argv[2], sys.argv[3], sys.argv[4], ['gone.bin', 'top.json'], backup=True))",
+                    HERE, HOST, bsrc, os.path.join(T, "pushgone")], capture_output=True, text=True, env=ENV)
+ok("push backup=True: a source file gone meanwhile is left out, the rest go over", r.returncode == 0 and r.stdout.strip().endswith("[]")
+   and same(bsrc, os.path.join(T, "pushgone"), ["top.json"]), r.stdout + r.stderr)
+
+SITE_OPS = os.path.join(os.path.dirname(HERE), "queue", "site_ops.py")
+r = subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(dict(to=HOST, into=bk, paths=[bsrc + "/", bws], data=T)),
+                   capture_output=True, text=True, env=ENV)
+got = json.loads(r.stdout.split("@@JSON ", 1)[1]) if "@@JSON " in r.stdout else None
+ok("site_ops.py backup: each dir to <into>/<its name> there, one @@JSON line with what each copy did", r.returncode == 0 and got is not None
+   and [(g["path"], g["same"], g["files"]) for g in got] == [(bsrc, 3, 0), (bws, 0, 1)] and same(bws, os.path.join(bk, "WS"), ["w.txt"]), r.stdout + r.stderr)
+r = subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(dict(to=HOST, into=bk, paths=[os.path.join(T, "nosuch"), bws], data=T)),
+                   capture_output=True, text=True, env=ENV)
+ok("site_ops.py backup: a dir missing here fails the operation after the others were copied, saying which",
+   r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
+
 
 wd, fbin = os.path.join(T, "wd"), os.path.join(T, "fbin")
 os.makedirs(wd)

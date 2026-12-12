@@ -74,7 +74,10 @@ edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n  
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 4)})),', 'qos={"long": ("3-00:00:00", 4)}), cpu=dict(partition="cpu-b")),')
 edit("machines.py", 'disk=("/data/others/DEMO_DATA", 100, None),', 'disk=("/data/others/DEMO_DATA", 100, None), ready=1,')
-edit("machines.py", 'roles=("backup",), backup="~/st/DEMO_DATA",', 'roles=("backup",), backup="~/st/DEMO_DATA", partition="gpu",')
+edit("machines.py", 'roles=("backup",), backup="~/st",', 'roles=("backup",), backup="~/st", partition="gpu",')
+edit("machines.py", 'backup="~/st", partition="gpu",', 'backup="~/st", partition="gpu", backup_paths=("rel/x", "/data/others/DEMO_DATA", '
+     '"/nosuch/DEMO_DATA", "/nosuch/a", "/nosuch/b/a/", "/nosuch/a/y"),')
+edit("machines.py", 'envs={"base": venv("pt")}, workers=', 'envs={"base": venv("pt")}, backup_paths=("/nosuch/z",), workers=')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
      '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="resident", workers=[dict(gpu="0")]),\n'
@@ -90,6 +93,15 @@ ok("unknown field: names the machine and field, suggests taskq machines fields",
 ok("a worker's window: two HH:MM times; a bad one names the worker and the form",
    "workers[2] of MACHINES['site-res']: window must be (\"HH:MM\", \"HH:MM\") with two different times, or None, got ('9:00', '17:00')" in err
    and "workers[3] of MACHINES['site-res']" not in err, err)
+B_ = "MACHINES['site-slurm'] backup_paths: "
+ok("backup_paths: only on a backup machine; absolute; not named like the store data dir unless it is it; names once; none inside another; dirs on the store",
+   "MACHINES['site-slurm2'] backup_paths: only a backup machine (role backup) takes backup_paths" in err
+   and B_ + "'rel/x' must be an absolute path" in err
+   and B_ + "/nosuch/DEMO_DATA has the name of the store data dir /data/others/DEMO_DATA" in err
+   and "/data/others/DEMO_DATA has the name" not in err
+   and B_ + "more than one path named a" in err
+   and B_ + "/nosuch/a/y is inside /nosuch/a" in err
+   and B_ + "/nosuch/a is not a dir here on the store" in err, err)
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
    and "job_names 'nosuch'" in err)

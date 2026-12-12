@@ -1,6 +1,6 @@
 #!/bin/bash
-# Back up a task fetched to the store onto the backup machine (role backup; its backup dir when set, else its data dir) and verify
-# it. Runs on the store (site_ops.py archive); the data dir is TASKQ_DATA.
+# Back up a task fetched to the store onto the backup machine (role backup), into <its backup dir>/<the store data dir's name>,
+# and verify it. Runs on the store (site_ops.py archive); the data dir is TASKQ_DATA.
 #   archive_task.sh --spec <resolved spec JSON>|- [--dry-run]     - : the spec on stdin (a spec never goes on a command line)
 # Files: the task's outputs (spec.py outputs): every file under outs, extra files next to out, part logs. They go through
 # tunnel.py push (skipped when the backup has the same size and mtime), markers (the manifest, done markers) last, then one listing
@@ -17,7 +17,7 @@ HOST=$($M names store | head -1)
 LD=${TASKQ_DATA:?run on the store: TASKQ_DATA is the data dir of the store}
 BK=$($M backups | grep -vx "$HOST" | head -1)
 [[ -n $BK ]] || { echo "the machine table (machines.py) has no backup machine (role backup) other than $HOST" >&2; exit 2; }
-BKD=$($M get "$BK" backup 2> /dev/null || $M get "$BK" data)
+BKD=$($M get "$BK" backup)/$(basename "$($M get "$HOST" data)")
 SH=$(python3 "$CORE/queue/spec.py" outputs --stdin --sh <<< "$SPEC") || { echo "bad spec (spec.py outputs failed, above)" >&2; exit 2; }
 eval "$SH"
 (( ARCHIVE )) || { echo "the recipe for $KEY does not archive (no archive in the spec)" >&2; exit 2; }

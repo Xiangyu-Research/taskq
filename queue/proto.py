@@ -241,6 +241,7 @@ PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation onl
 GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origin for new commits this often
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
+BACKUP_EVERY = 24 * 3600     # a backup machine's backup_paths are copied there again this long after the last copy started
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
                              # again (unless it got worse); back later it is a new problem (pushed again)
@@ -249,7 +250,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
@@ -502,6 +503,7 @@ ALERTS = dict(
     # service the agents call is not answering (sync/agent_box.py)
     web=("machine",),  # the hub's ui_proxy could not be handed to the file service (sync/web.py record)
     intent=("id",),  # taskq rm / move failed or gave up this pass, or its step raised (queue/intents.py)
+    backup=("sub", "machine"),  # copying backup_paths to a backup machine failed (failed), could not be started (start), or its step raised (error)
     ws=("sub", "key"),  # a workspace's next step was not queued (pipeline: its pipeline file or dir is not right now; add: adding failed; error: the step raised)
 )
 # types found by reading one machine (its probe or its status; the machine: the id's machine part, else the data's): while a pass cannot
@@ -696,6 +698,9 @@ SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq 
 SWITCH_TOP = ("version", "switches")
 
 ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
+BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
+BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
+BACKUP_BATCH = 20 * 10 ** 9  # bytes per push during a backup: transfers to that machine queued meanwhile go between two pushes
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
 ENV_STATE = dict(
@@ -905,7 +910,7 @@ HUB_COMMANDS = {
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
                              "add", "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
-                             "internal stage", "internal fetch", "internal archive", "internal pass")},
+                             "internal stage", "internal fetch", "internal archive", "internal backup", "internal pass")},
 }
 HUB_RAISES = {"intents": ("--drop",), "problems": ("post", "clear"), "self repath": ("--apply",)}  # options or subcommands that make a read command change something
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments

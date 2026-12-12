@@ -154,6 +154,38 @@ def fields(r, g, where, d, table):
 
 
 # ---------------- machine table ----------------
+def check_backup_paths(r, M, g):
+    """backup_paths: only on a backup machine; absolute; each name (last part) once and not the store data dir's name unless it is
+    that dir; none inside another; dirs, when checked on the store."""
+    try:
+        st = M.store()
+        data = os.path.normpath(os.path.expanduser(M.MACHINES[st].get("data") or "")) if M.MACHINES[st].get("data") else None
+    except LookupError:
+        st = data = None
+    for n, m in M.MACHINES.items():
+        paths = m.get("backup_paths") or ()
+        if not paths or not isinstance(paths, (list, tuple)):
+            continue
+        where = f"MACHINES[{n!r}] backup_paths"
+        if "backup" not in (m.get("roles") or ()):
+            r.bad(g, f"{where}: only a backup machine (role backup) takes backup_paths")
+        norm = [os.path.normpath(p) for p in paths]
+        for p, q in zip(paths, norm):
+            if not os.path.isabs(p) or q == "/":
+                r.bad(g, f"{where}: {p!r} must be an absolute path of a dir on the store")
+            elif data and os.path.basename(q) == os.path.basename(data) and q != data:
+                r.bad(g, f"{where}: {p} has the name of the store data dir {data}, whose archives go to <backup>/{os.path.basename(data)} there")
+            elif st and M.whoami() == st and not os.path.isdir(q):
+                r.bad(g, f"{where}: {p} is not a dir here on the store")
+        names = [os.path.basename(q) for q in norm]
+        for x in sorted({x for x in names if names.count(x) > 1}):
+            r.bad(g, f"{where}: more than one path named {x}: each goes to <backup>/<its name> there")
+        for p in norm:
+            for q in norm:
+                if p != q and q.startswith(p.rstrip("/") + "/"):
+                    r.bad(g, f"{where}: {q} is inside {p}, which is copied whole already")
+
+
 def check_machines(r):
     M = cfg.mtab()
     import tunnel as TU
@@ -171,6 +203,7 @@ def check_machines(r):
     for n in M.names("backup"):
         if not M.MACHINES[n].get("backup"):
             r.bad(g, f"MACHINES[{n!r}] is backup but has no backup set (where backups go)")
+    check_backup_paths(r, M, g)
     try:
         st, hub = M.store(), M.hub()
     except LookupError:

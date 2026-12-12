@@ -11,6 +11,7 @@ machine run one at a time; different machines share one file server process.
   tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
   tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
   tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
+mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
 import fnmatch
 import hashlib
@@ -771,14 +772,22 @@ def rounds(name, mode, serve, files, plan, got, still):
     return bad
 
 
-def push(name, src, dst, rels, link=True):
+def push(name, src, dst, rels, link=True, backup=False):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
-    match a few times (ROUNDS); return the ones still bad (deleted there). link: on the same machine, hard links where possible."""
+    match a few times (ROUNDS); return the ones still bad (deleted there). link: on the same machine, hard links where possible.
+    backup: a source file gone meanwhile is left out, and a bad file keeps what was there before (nothing is deleted there)."""
     files = {}
     for r in rels:
-        st = os.stat(os.path.join(src, r))
+        try:
+            st = os.stat(os.path.join(src, r))
+        except FileNotFoundError:
+            if backup:
+                continue
+            raise
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
+    if not files:
+        return []
     total = sum(v[0] for v in files.values())
     if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
@@ -793,7 +802,7 @@ def push(name, src, dst, rels, link=True):
         def still(bad, res):
             bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
             if bad:
-                gone = [g for r in bad for g in (r, r + ".tunnelpart")]
+                gone = [g for r in bad for g in ((r + ".tunnelpart",) if backup else (r, r + ".tunnelpart"))]
                 ssh(name, "cd " + core().q(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
             return bad
         bad = rounds(name, "_fetch", serve, files, dict(base=url, token=serve.token, root=dst, npar=NPAR), serve.sent, still)
@@ -867,15 +876,19 @@ def scan(top, rels=None):
     return ("file", {"": v}) if v else ("none", {})
 
 
+def remote(name, fn, top, arg, timeout=300):
+    """fn(top, arg) on machine name (top relative to its home, or absolute; fn's source goes with one ssh command, arg as JSON
+    on its stdin) → its result as JSON gives it back."""
+    if local(name):
+        return json.loads(json.dumps(fn(home_path(top), arg)))
+    code = inspect.getsource(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], json.load(sys.stdin))))\n"
+    return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(arg), timeout=timeout))
+
+
 def listing(name, path, rels=None):
     """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
     mtime_ns)})."""
-    path = path or "."
-    if local(name):
-        kind, got = scan(home_path(path), rels)
-    else:
-        code = inspect.getsource(scan) + "import json, sys\nprint(json.dumps(scan(sys.argv[1], json.load(sys.stdin))))\n"
-        kind, got = json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(path)}", input=json.dumps(rels)))
+    kind, got = remote(name, scan, path or ".", rels)
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
@@ -888,6 +901,129 @@ def check(name, here_dir, there, rels):
     def key(v):
         return v and (v[0], v[1] // MTIME_RES)
     return [r for r in rels if r not in mine or key(theirs.get(r)) != key(mine[r])]
+
+
+# ---------------- mirror: a tree copied to another machine, nothing deleted there ----------------
+def tree(top, errors):
+    """Regular files and symlinks under top, by path relative to it (symlinked dirs not entered, .tunnelpart files left out) →
+    yields (rel, [size, mtime_ns]) or (rel, link target). A dir that cannot be read goes to errors."""
+    stack = [""]
+    while stack:
+        d = stack.pop()
+        try:
+            got = sorted(os.scandir(os.path.join(top, d)), key=lambda e: e.name)
+        except OSError as e:
+            errors.append(f"{os.path.join(top, d)}: {e.strerror}")
+            continue
+        for e in reversed(got):
+            r = os.path.join(d, e.name)
+            try:
+                if e.is_symlink():
+                    yield r, os.readlink(e.path)
+                elif e.is_dir(follow_symlinks=False):
+                    stack.append(r)
+                elif e.is_file(follow_symlinks=False) and not e.name.endswith(".tunnelpart"):
+                    st = e.stat(follow_symlinks=False)
+                    yield r, [st.st_size, st.st_mtime_ns]
+            except FileNotFoundError:
+                continue
+
+
+def entries(top, rels):
+    """Each of rels under top, not following symlinks → {rel: [size, mtime_ns]} for a regular file, {rel: target} for a
+    symlink; anything else or missing is left out. Also runs on the other side (mirror)."""
+    import os
+    import stat
+    out = {}
+    for r in rels:
+        p = os.path.join(top, r)
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode):
+                out[r] = [st.st_size, st.st_mtime_ns]
+            elif stat.S_ISLNK(st.st_mode):
+                out[r] = os.readlink(p)
+        except OSError:
+            pass
+    return out
+
+
+def put_links(top, links):
+    """links {rel: target}: make each top/rel a symlink to target (parent dirs made), replacing a file or symlink there; a dir
+    there stays → the rels not made. Also runs on the other side (mirror)."""
+    import os
+    bad = []
+    for r, t in links.items():
+        p = os.path.join(top, r)
+        part = p + ".tunnelpart"
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                bad.append(r)
+                continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            if os.path.lexists(part):
+                os.unlink(part)
+            os.symlink(t, part)
+            os.replace(part, p)
+        except OSError:
+            bad.append(r)
+    return bad
+
+
+def relink(target, rel, dst, moved):
+    """The target a symlink at dst/<rel> gets in a copy: an absolute target inside one of moved's dirs ({dir here: its copy
+    there}) points to the same file in that copy, relative to the link; any other target stays as it is."""
+    if not os.path.isabs(target):
+        return target
+    t = os.path.normpath(target)
+    for here, there in moved.items():
+        if t == here or t.startswith(here.rstrip("/") + "/"):
+            return os.path.relpath(os.path.join(there, os.path.relpath(t, here)), os.path.dirname(os.path.join(dst, rel)))
+    return target
+
+
+def mirror(name, src, dst, moved=None):
+    """The tree src here → dst on machine name: files missing there or different (size, mtime to the second) go through push
+    in batches of at most BACKUP_BATCH bytes or BACKUP_LIST files, symlinks are made there as symlinks (relink, with moved); nothing there is deleted, and
+    a file whose new version does not arrive keeps the old one. → dict(files, bytes, links, same, bad=[what was not copied])."""
+    sys.path.insert(0, os.path.join(CORE, "queue"))
+    import itertools
+    import proto
+    out = dict(files=0, bytes=0, links=0, same=0, bad=[])
+    batch, size = [], [0]
+
+    def send():
+        if batch:
+            out["bad"] += push(name, src, dst, batch, link=False, backup=True)
+            out["files"] += len(batch)
+            out["bytes"] += size[0]
+            batch.clear()
+            size[0] = 0
+    walk = tree(src, out["bad"])
+    while True:
+        part = list(itertools.islice(walk, proto.BACKUP_LIST))
+        if not part:
+            break
+        there = remote(name, entries, dst, [r for r, _ in part], timeout=1800)
+        links = {}
+        for r, v in part:
+            had = there.get(r)
+            if isinstance(v, str):
+                t = relink(v, r, dst, moved or {})
+                if had != t:
+                    links[r] = t
+            elif isinstance(had, list) and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES:
+                out["same"] += 1
+            else:
+                batch.append(r)
+                size[0] += v[0]
+                if size[0] >= proto.BACKUP_BATCH or len(batch) >= proto.BACKUP_LIST:
+                    send()
+        if links:
+            out["bad"] += remote(name, put_links, dst, links, timeout=1800)
+            out["links"] += len(links)
+    send()
+    return out
 
 
 # ---------------- remote side ----------------

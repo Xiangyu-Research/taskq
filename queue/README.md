@@ -23,7 +23,7 @@ each part runs, where files live, and how to add things.
    pull, collect, archive      worker (consume.py)       a worker (consume.py) runs in the job
         │                      resident, run as a job          │
         └── data moves directly between the store and executors (sync/tunnel.py, or a local copy on the same machine), never through the hub's disk ──┘
-   backup machine (role backup): results to archive are backed up from the store (queue/archive_task.sh)
+   backup machine (role backup): results to archive and its backup_paths are copied there from the store (queue/archive_task.sh, queue/backup.py)
 ```
 
 - The hub claims tasks from the hub queue on behalf of each executor (the queue records which executor got it), sends the inputs there
@@ -57,7 +57,7 @@ RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file)
 ### Machine table
 
 `MACHINES = {name: dict(...)}`, one entry per physical machine. Roles `roles`: `hub` (hub queue, scheduling), `store` (home of
-results), `backup` (archive). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
+results), `backup` (archives and backups, under its `backup` dir). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
 resident, slurm; see "Executor types"):
 
 - `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The resident type names workers
@@ -110,7 +110,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly |
+| `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly, and its backups wait |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -253,6 +253,7 @@ table). This file and `../README.md` refer to them by name.
 | `GIT_EVERY` | 5 min | hub run checks the core's and the project's origin for new commits this often |
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
+| `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
@@ -349,7 +350,7 @@ the pin to its target is lifted, and the task goes wherever it can like any othe
 ### Jobs
 
 A job is a command a machine runs detached, with its own record in a jobs dir (`queue/jobs.py`): the hub runs its transfers,
-fetches, archives and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
+fetches, archives, backups and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
 worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
 work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
@@ -667,7 +668,7 @@ bundle has no `ws_patch` yet refuses, and the command says to try again once it 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
 operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`, `ws_patch`;
-for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`; and `push` for sending files.
+for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`, `backup`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
 
@@ -689,8 +690,16 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
   the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
 - **archive**: tasks with `archive=True` are backed up from the store to the backup machine by `queue/archive_task.sh` after the fetch:
-  the outputs go through the same transfer as inputs (marker files last), then one listing of the backup checks the size and mtime of
-  every file.
+  the outputs go through the same transfer as inputs (marker files last) to `<backup>/<the store data dir's name>` there, then one
+  listing of the backup checks the size and mtime of every file.
+- **backups** (`queue/backup.py`): each dir in a backup machine's `backup_paths` (absolute paths on the store) is copied to
+  `<backup>/<its name>` there. A pass starts the copy as the hub job `backup:<machine>` when none has started in the last
+  `BACKUP_EVERY` (not while the machine is paused or unreachable); `taskq internal backup <machine>` runs one now. The store's `backup`
+  operation (`tunnel.mirror`) lists the target `BACKUP_LIST` entries at a time and sends files that are missing there or differ in size or
+  mtime, in pushes of about `BACKUP_BATCH` bytes under the machine's transfer lock, so stagings to that machine go between two
+  pushes. Symlinks are made as symlinks: one pointing into a copied dir points to the copy (relative), others keep their target. Nothing
+  there is deleted: a file deleted on the store stays in the backup, a file that fails its check keeps its old version, and a real dir
+  where a link should be is reported. A copy that fails is a problem (`backup:failed:<machine>`) until a later one succeeds.
 
 #### Transfer
 
