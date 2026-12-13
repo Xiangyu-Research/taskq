@@ -896,7 +896,7 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
-# unfinished) and note are the hub queue's, null for a task not in it
+# unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
             "title", "group")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null

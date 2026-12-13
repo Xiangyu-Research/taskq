@@ -72,7 +72,7 @@ def q(key, state, assigned=None, nice=0, note=""):
 
 
 queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res", 5, "assigned to site-res"), q(LATE, "claimed", "site-slurm"),
-                                  q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed"), q(FREE, "free", nice=9)])
+                                  q(WAIT, "claimed", "site-res"), q(HELD, "claimed", "site-slurm"), q(FAIL, "failed", note="failed 10-16 11:00 on site-res"), q(FREE, "free", nice=9)])
 since = (NOW - timedelta(hours=3)).timestamp()
 relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm", tasks={LATE: train(500, last=NOW - timedelta(hours=10))},
@@ -109,10 +109,10 @@ ok("a machine not read for long is stale; one never read has no read time and is
 ok("held (tasks its queue refused): the task, why in words and since", [tuple(h) for h in sl["held"]] == [P.API_HELD]
    and sl["held"][0]["key"] == HELD and "bundle b2 cannot read the spec" in sl["held"][0]["why"] and sl["held"][0]["since"] == int(since), sl["held"])
 r = pu["running"][0]
-ok("a running task: the fields of API_TASK, word by name, progress, times in seconds, its nice, rank and note from the hub queue",
+ok("a running task: the fields of API_TASK, word by name, progress, times in seconds, its nice and rank from the hub queue, no note (it would say where)",
    tuple(r) == P.API_TASK and r["key"] == RUN and r["word"] == "running" and r["where"] == "site-res" and r["frac"] == 0.5
    and r["eta"] > s["now"] and r["since"] == int(since) and r["last"] == s["now"] and (r["epochs"], r["total"]) == (500, 1000)
-   and (r["nice"], r["rank"], r["note"]) == (5, 1, "assigned to site-res"), r)
+   and (r["nice"], r["rank"], r["note"]) == (5, 1, None), r)
 ok("overdue tasks are listed with the running ones of their machine", [t["word"] for t in sl["running"]] == ["overdue"])
 ok("soon: running tasks expected within the window", [t["key"] for t in s["soon"]] == [RUN] and tuple(s["soon"][0]) == P.API_TASK)
 st = s["steps"]
@@ -133,6 +133,7 @@ ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, 
 ok("rank counts the unfinished tasks of the hub queue in its order; a task not in the queue has no nice, rank or note",
    [T[k]["rank"] for k in (DONE, RUN, LATE, FREE)] == [None, 1, 2, 6] and T[FREE]["nice"] == 9 and T[FREE]["note"] is None
    and (T[keys[21]]["nice"], T[keys[21]]["rank"], T[keys[21]]["note"]) == (None, None, None), [T[k]["rank"] for k in keys[:7]])
+ok("a failed task keeps the hub queue's note", T[FAIL]["note"] == "failed 10-16 11:00 on site-res", T[FAIL])
 ok("tasks: the experiment each task belongs to", all(x["exp"] for x in t["tasks"]), t["tasks"][0])
 
 # ---- 3 ----

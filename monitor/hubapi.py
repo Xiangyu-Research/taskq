@@ -72,7 +72,7 @@ def rower(d):
                                     word=NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
-                                    rank=rank.get(t["key"]), note=x.get("note") or None))
+                                    rank=rank.get(t["key"]), note=None if x.get("state") == P.S_CLAIMED else x.get("note") or None))
     return row
 
 
