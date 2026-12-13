@@ -139,7 +139,7 @@
       return h("nav", {class: "tiles", "aria-label": "Tasks by state"},
         legend.order.filter(w => total[w]).map(w => h("a", {class: "tile", href: link("tasks", {word: w})},
           h("span", {class: "value"}, total[w]), state(w))),
-        h("a", {class: "tile", href: "#tasks"}, h("span", {class: "value"}, all), h("span", {class: "state none"}, "in total")));
+        h("a", {class: "tile", href: link("tasks", {word: "all"})}, h("span", {class: "value"}, all), h("span", {class: "state none"}, "in total")));
     }
 
     function attention(d) {
@@ -233,8 +233,11 @@
     return typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b), undefined, {numeric: true});
   }
 
+  const SHOWN = ["running", "ready", "pending"];
+
   function Tasks(params) {
-    const f = {q: params.get("q") || "", words: new Set((params.get("word") || "").split(",").filter(Boolean)), step: params.get("step") || "",
+    const w = params.get("word");
+    const f = {q: params.get("q") || "", words: new Set(w == null ? SHOWN : w === "all" ? [] : w.split(",").filter(Boolean)), step: params.get("step") || "",
       sort: COLS.some(c => c.id === params.get("sort")) ? params.get("sort") : "", dir: params.get("dir") === "desc" ? -1 : 1};
     let doc = null, limit = PAGE, typing = null;
     const search = h("input", {type: "search", id: "search", placeholder: "Filter by task, experiment, step, machine or note", "aria-label": "Filter tasks",
@@ -248,7 +251,8 @@
       h("div", {class: "scroll"}, h("table", {class: "all"}, h("thead", null, head), body)), more);
 
     function keep() {
-      history.replaceState(null, "", link("tasks", {q: f.q, word: [...f.words].join(","), step: f.step, sort: f.sort, dir: f.sort && f.dir < 0 ? "desc" : ""}));
+      const word = f.words.size === SHOWN.length && SHOWN.every(x => f.words.has(x)) ? "" : f.words.size ? [...f.words].join(",") : "all";
+      history.replaceState(null, "", link("tasks", {q: f.q, word, step: f.step, sort: f.sort, dir: f.sort && f.dir < 0 ? "desc" : ""}));
     }
     function reset() {
       f.q = "";
@@ -378,7 +382,7 @@
       setTimeout(() => { copy.textContent = "Copy key"; }, 1500);
     }}, "Copy key");
     const body = h("div", {class: "task-body"}, h("p", {class: "muted"}, "Reading…"));
-    const root = h("div", {class: "task"}, h("p", {class: "crumbs"}, h("a", {href: "#tasks"}, "← All tasks")),
+    const root = h("div", {class: "task"}, h("p", {class: "crumbs"}, h("a", {href: "#tasks"}, "← Tasks")),
       h("div", {class: "task-head"}, h("h1", {class: "key"}, keyText(key)), copy), body);
 
     function facts(t, now) {
@@ -410,7 +414,7 @@
         if (e.kind !== "not_found") return false;
         document.title = "taskq · no such task";
         copy.hidden = true;
-        body.replaceChildren(h("p", null, e.message + "."), h("p", null, h("a", {href: "#tasks"}, "See every task")));
+        body.replaceChildren(h("p", null, e.message + "."), h("p", null, h("a", {href: link("tasks", {word: "all"})}, "See every task")));
         return true;
       },
     };
