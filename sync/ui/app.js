@@ -416,13 +416,50 @@
     };
   }
 
+  // ---------------- data transfers (transfers) ----------------
+  function size(b) {
+    return b >= 1e12 ? (b / 1e12).toFixed(2) + " TB" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB";
+  }
+  const rate = r => (r / 1e6).toFixed(1) + " MB/s";
+
+  function Transfers() {
+    const root = h("div", {class: "transfers"});
+
+    function card(x, now) {
+      const facts = [["Speed now", x.speed != null ? rate(x.speed) : "not measured yet"]];
+      if (x.average != null) facts.push(["Batch average", rate(x.average)]);
+      facts.push(["Sent so far", `${size(x.sent)}${x.batches ? `, ${plural(x.batches, "batch", "batches")} done` : ""}`]);
+      if (x.started != null) facts.push(["Running since", [time(x.started, now), ` (${span(now - x.started)})`]]);
+      if (x.last != null) facts.push(["Latest reading", [time(x.last, now), ` (${span(now - x.last)} ago)`]]);
+      return h("article", {class: "card"},
+        h("h3", null, state("sending", x.label || x.name), x.to ? h("span", {class: "muted"}, label(x.to)) : null),
+        x.total ? h("div", {class: "line"}, meter(x.moved / x.total), h("span", {class: "figure"}, `${size(x.moved)} of ${size(x.total)} in this batch`))
+          : h("p", {class: "muted empty"}, "Getting ready to send"),
+        h("dl", {class: "facts"}, facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
+        h("p", {class: "muted small"}, h("code", null, `taskq jobs log ${x.id}`), " shows its log"));
+    }
+
+    return {
+      root, need: () => ["transfers"],
+      paint(d) {
+        const n = d.transfers.length;
+        document.title = "taskq · " + (n ? plural(n, "transfer") + " running" : "no transfers");
+        root.replaceChildren(h("section", {class: "hero"},
+          h("p", {class: "headline state " + (n ? "run" : "idle")}, n ? plural(n, "transfer") + " running" : "No transfers running"),
+          h("p", {class: "muted"}, "Read at ", time(d.now, d.now), ". Speed now is over the last minute or so.")),
+          n ? h("section", null, h("div", {class: "cards"}, d.transfers.map(x => card(x, d.now)))) : "");
+      },
+    };
+  }
+
   // ---------------- views, refreshing, errors ----------------
-  const VIEWS = {overview: Overview, tasks: Tasks, task: Task};
+  const VIEWS = {overview: Overview, tasks: Tasks, task: Task, transfers: Transfers};
 
   function where() {
     const raw = location.hash.replace(/^#\/?/, ""), i = raw.indexOf("?");
     const path = i < 0 ? raw : raw.slice(0, i), params = new URLSearchParams(i < 0 ? "" : raw.slice(i + 1));
     if (path === "tasks") return ["tasks", params];
+    if (path === "transfers") return ["transfers", params];
     if (path === "task" && params.get("key")) return ["task", params];
     return ["overview", params];
   }

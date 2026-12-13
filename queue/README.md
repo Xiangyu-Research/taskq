@@ -813,7 +813,8 @@ its own:
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
   as a line of JSON, on the hub, from what the last pass left on disk (it connects to no machine). `index` lists the
   documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
-  prints, each as data. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
+  prints, each as data; `transfers` lists the data transfers the hub runs now (its jobs other than env builds), with how far and
+  how fast each is, read from the progress lines the transfer writes to its job's log. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`) or 4 (`not_found`).
 - **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v6/` (`proto.API_PATH`) says the API version and who is
@@ -827,7 +828,7 @@ its own:
   refused with 405 and `Allow`.
 - **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, when every task left should be done, tasks by state, each
   machine with what runs there and when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of
-  every task, by nice, to filter and sort, and one page per task. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
+  every task, by nice, to filter and sort, one page per task, and the data transfers running now with their speed. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
   with a banner when a refresh fails.
 - **Finish estimate** (`monitor/summary.py`, in the summary document, the overview and `taskq status`): the running time every task
   left still needs, over the pace. A running task needs the time to its estimated finish; one not started yet (being sent, ready,

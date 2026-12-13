@@ -424,6 +424,8 @@ ok("tasks", s == 200 and tuple(o) == P.API_TASKS and len(o["tasks"]) > 0 and all
 key = o["tasks"][0]["key"] if s == 200 else "none"
 s, o = doc("task?" + urllib.parse.urlencode(dict(key=key)))
 ok("task: one task by its key", s == 200 and tuple(o) == P.API_TASK_PAGE and o["key"] == key and o["task"]["key"] == key and key in o["page"], (s, o))
+s, o = doc("transfers")
+ok("transfers", s == 200 and tuple(o) == P.API_TRANSFERS and isinstance(o["transfers"], list), (s, o))
 ok("refusals from the command: a task that is not there, a missing parameter, one it does not take, a document that is not one",
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])

@@ -703,6 +703,12 @@ ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named en
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
 BACKUP_BATCH = 20 * 10 ** 9  # bytes per push during a backup: transfers to that machine queued meanwhile go between two pushes
+# lines a tunnel transfer writes to its hub job's log (sync/tunnel.py), after the time ("%Y-%m-%d %H:%M:%S "); the transfers
+# document reads them back (monitor/hubapi.py): a batch starts, how far it is (every TUNNEL_POLL seconds), it ends
+XFER_START = "tunnel transfer of {files} files, {gb:.2f} GB {where}"  # where: "to <machine>:<dir>" or "from <machine>:<dir>"
+XFER_MOVED = "transferred {moved:.2f} / {total:.2f} GB, average {rate:.1f} MB/s"
+XFER_DONE = "done: "  # the start of a batch's last line
+XFER_READ = (r"tunnel transfer of \d+ files, (?P<gb>[\d.]+) GB ", r"transferred (?P<moved>[\d.]+) / (?P<total>[\d.]+) GB, ")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
 ENV_STATE = dict(
@@ -861,6 +867,7 @@ API_DOCS = dict(
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
+    transfers=((), (), "the data transfers the hub runs now: what, to where, how far, how fast (what taskq jobs and their logs say; API_TRANSFERS)"),
 )
 API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
@@ -898,6 +905,13 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
 # --json (its own times are text); page: the text taskq show prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
+# hub, labels: as in API_SUMMARY; transfers: [API_TRANSFER] the hub jobs running that move data (all but env builds), oldest first
+API_TRANSFERS = ("version", "now", "hub", "labels", "transfers")
+# id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
+# moved / total: bytes of the batch under way (null: none, or no progress line yet); speed: bytes per second between its last
+# two progress lines (null: fewer than two); average: bytes per second over the batch so far; last: its latest progress line;
+# sent: bytes of the batches this job finished, plus moved; batches: how many it finished
+API_TRANSFER = ("id", "name", "step", "to", "label", "started", "moved", "total", "speed", "average", "last", "sent", "batches")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass

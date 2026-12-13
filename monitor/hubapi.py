@@ -127,7 +127,59 @@ def task(now, key, d=None):
     return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task)
+XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
+
+
+def moving(text):
+    """A transfer job's log (proto.XFER_* lines after the time) -> the API_TRANSFER fields read from it."""
+    start, moved = (re.compile(r) for r in P.XFER_READ)
+    out = dict(moved=None, total=None, speed=None, average=None, last=None, sent=0, batches=0)
+    batch, seen = None, []
+    for ln in text.splitlines():
+        t, body = epoch(ln[:19]), ln[20:]
+        if t is None:
+            continue
+        if m := start.match(body):
+            batch, seen = (t, int(float(m["gb"]) * 1e9)), []
+        elif m := moved.match(body):
+            seen.append((t, int(float(m["moved"]) * 1e9), int(float(m["total"]) * 1e9)))
+        elif body.startswith(P.XFER_DONE):
+            out["sent"] += batch[1] if batch else seen[-1][2] if seen else 0
+            out["batches"] += 1
+            batch, seen = None, []
+    if seen:
+        t, b, total = seen[-1]
+        began = batch[0] if batch else None
+        out.update(moved=b, total=total, last=t, average=int(b / (t - began)) if began is not None and t > began else None,
+                   speed=int((b - seen[-2][1]) / (t - seen[-2][0])) if len(seen) > 1 and t > seen[-2][0] and b >= seen[-2][1] else None)
+        out["sent"] += b
+    elif batch:
+        out.update(moved=0, total=batch[1])
+    return out
+
+
+def transfers(now, d=None):
+    """d: the hub's jobs dir (tests pass their own)."""
+    import cfg
+    import jobs
+    d = d or cfg.state(P.JOBS)
+    rows = []
+    for j in jobs.jobs(d):
+        if j["state"] != "running" or j.get("step") == P.ENV_BUILD:
+            continue
+        try:
+            with open(jobs.path(d, j["id"], "log"), "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - XFER_LOG))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        rows.append(cut(P.API_TRANSFER, dict(moving(text), id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"),
+                                             label=j.get("label"), started=epoch(j.get("started")))))
+    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows))
+
+
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers)
 
 
 def get(name, params=None, now=None):

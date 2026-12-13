@@ -74,6 +74,13 @@ def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
 
 
+def protocol():
+    """queue/proto.py, imported on first use: the other side runs this file alone."""
+    sys.path.insert(0, os.path.join(CORE, "queue"))
+    import proto
+    return proto
+
+
 def core():
     """queue/common.py, imported on first use: the other side runs this file alone."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
@@ -684,7 +691,7 @@ def run_remote(name, mode, plan, serve, total):
             dt = time.time() - t0
             if wait < POLL:
                 continue
-            log(f"transferred {serve.moved / 1e9:.1f} / {total / 1e9:.1f} GB, average {serve.moved / 1e6 / dt:.1f} MB/s")
+            log(proto.XFER_MOVED.format(moved=serve.moved / 1e9, total=total / 1e9, rate=serve.moved / 1e6 / dt))
         out = ssh(name, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
         res, fails = out.split("===\n", 1)
         for ln in fails.splitlines():
@@ -796,7 +803,7 @@ def push(name, src, dst, rels, link=True, backup=False):
     serve = Session(files, src=src)
     try:
         url = serve.open()
-        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB to {name}:{dst}")
+        log(protocol().XFER_START.format(files=len(files), gb=total / 1e9, where=f"to {name}:{dst}"))
         t0 = time.time()
 
         def still(bad, res):
@@ -810,7 +817,7 @@ def push(name, src, dst, rels, link=True, backup=False):
         serve.close()
         lk.close()
     dt = time.time() - t0
-    log(f"done: {len(files) - len(bad)} files match, {len(bad)} missing or mismatched (deleted); {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
+    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched (deleted); {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
     return bad
 
 
@@ -831,7 +838,7 @@ def pull(name, src, dst, items):
     serve = Session(files, dst=dst)
     try:
         url = serve.open()
-        log(f"tunnel transfer of {len(files)} files, {total / 1e9:.2f} GB from {name}:{src}")
+        log(protocol().XFER_START.format(files=len(files), gb=total / 1e9, where=f"from {name}:{src}"))
         t0 = time.time()
         bad = rounds(name, "_send", serve, files, dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR), serve.done,
                      lambda bad, res: [r for r in bad if not serve.done.get(r)])
@@ -843,7 +850,7 @@ def pull(name, src, dst, items):
             if os.path.exists(p):
                 os.unlink(p)
     dt = time.time() - t0
-    log(f"done: {len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
+    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
     return bad
 
 

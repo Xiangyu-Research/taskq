@@ -3,7 +3,8 @@
   1. the document table: every document has a maker, index lists them;
   2. summary and tasks from a fake hub queue, relay record and problems: the fields of proto's tables, times in seconds, words by name;
   3. the command on a temp hub database: one line of JSON, task = taskq show; refusals print an error
-     object and exit 2 / 4.
+     object and exit 2 / 4;
+  4. transfers from a jobs dir: running transfer jobs only, how far and how fast from their logs.
     python3 monitor/test_hubapi.py
 """
 import json
@@ -198,5 +199,57 @@ finally:
     taskq.here = _here
 ok("not on the hub: nothing on stdout, says where it runs and that its host's taskq runs it in the hub's container, exit 2",
    rc == 2 and not out and "runs on the hub (" in err and "hub's container" in err, err)
+
+# ---- 4 ----
+import jobs as J  # noqa: E402
+
+JD = fixture.tmpdir(prefix="tqjobs")
+me = [os.getpid(), J.ticks(os.getpid())]
+
+
+def fake_job(jid, step, key, log=None, pid=me, rc=None):
+    J.write_json(J.path(JD, jid, "meta"), dict(id=jid, name=f"{step}:{key}", step=step, key=key, to=key, label=f"{step} of {key}",
+                                               cmd="true", cwd="/", started=1_800_000_000.0))
+    J.write_json(J.path(JD, jid, "pid"), dict(main=pid, wrapper=pid))
+    if rc is not None:
+        J.write_json(J.path(JD, jid, "rc"), dict(rc=rc, ended=1_800_000_100.0))
+    if log is not None:
+        with open(J.path(JD, jid, "log"), "w") as f:
+            f.write(log)
+
+
+def at(sec, body):
+    return datetime.fromtimestamp(1_800_000_000 + sec).strftime("%Y-%m-%d %H:%M:%S ") + body
+
+
+LOG = "\n".join([
+    "backup of /srv/a to site-slurm:/st/a",
+    at(10, P.XFER_START.format(files=100, gb=20.0, where="to site-slurm:/st/a")), at(15, "remote at login01: download"),
+    at(70, P.XFER_MOVED.format(moved=6.0, total=20.0, rate=100.0)), at(500, P.XFER_DONE + "100 files match, 0 missing or mismatched"),
+    at(510, P.XFER_START.format(files=5, gb=12.5, where="to site-slurm:/st/a")),
+    at(570, "transferred 1.2 / 12.5 GB, average 20.0 MB/s"), at(630, P.XFER_MOVED.format(moved=4.2, total=12.5, rate=35.0)), ""])
+fake_job(1, P.BACKUP, "site-slurm", LOG)
+fake_job(2, P.ENV_BUILD, "site-res", "building\n")
+fake_job(3, "relay_fetch", "e1/train/0", at(5, P.XFER_START.format(files=3, gb=1.5, where="from site-res:/q/e1")) + "\n")
+fake_job(4, "relay_fetch", "e1/train/1", "", rc=0)
+fake_job(5, "relay_stage", "e1/train/2", None)
+x = HA.transfers(NOW, JD)
+X = {r["id"]: r for r in x["transfers"]}
+ok("transfers: the fields of API_TRANSFERS and API_TRANSFER, plain JSON", tuple(x) == P.API_TRANSFERS
+   and all(tuple(r) == P.API_TRANSFER for r in x["transfers"]) and json.loads(json.dumps(x)) == x, x)
+ok("transfers: the running hub jobs that move data, oldest first; env builds and ended jobs left out", list(X) == [1, 3, 5], list(X))
+b = X[1]
+ok("a transfer: its job's id, name, step, machine, label and start", (b["name"], b["step"], b["to"], b["label"], b["started"])
+   == (f"{P.BACKUP}:site-slurm", P.BACKUP, "site-slurm", f"{P.BACKUP} of site-slurm", 1_800_000_000), b)
+ok("the batch under way: bytes moved and in all from its last progress line (an older line with one decimal read too)",
+   (b["moved"], b["total"], b["last"]) == (4_200_000_000, 12_500_000_000, 1_800_000_630), b)
+ok("speed: between the last two progress lines; average: since the batch started", (b["speed"], b["average"])
+   == (50_000_000, 35_000_000), b)
+ok("sent: the batches finished plus what the one under way moved; batches: how many finished", (b["sent"], b["batches"])
+   == (24_200_000_000, 1), b)
+ok("a batch with no progress line yet: nothing moved, its size, no speed",
+   (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
+ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] == 0, X[5])
+ok("no jobs dir: no transfers", HA.transfers(NOW, os.path.join(JD, "nope"))["transfers"] == [])
 
 fixture.finish()
