@@ -10,7 +10,6 @@ The copy itself (tunnel.mirror, site_ops.py backup) is tested in sync/test_tunne
 import io
 import os
 import sys
-import time
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,7 +30,7 @@ ok = fixture.ok
 NOW = 1_000_000_000.0
 DAY = P.BACKUP_EVERY
 BK = "site-slurm"
-M.MACHINES[BK]["backup_paths"] = ("/data/others/DEMO_DATA", "/data/others/extra")
+M.MACHINES[BK]["backup_paths"] = ("/srv/demo/data", "/srv/demo/extra")
 
 
 def job(state, started, rc=None, jid="7", name=f"{P.BACKUP}:{BK}"):
@@ -60,7 +59,7 @@ aid = P.alert_id("backup", "failed", BK)
 ok("failed recently → not due, one problem", due == [] and list(stuck) == [aid], (due, stuck))
 txt = str(stuck.get(aid))
 ok("the problem names paths, target, job and its log", all(w in txt for w in
-   ("/data/others/extra", "Slurm:~/st", "hub job 7", "exit 1", "taskq jobs log 7")), txt)
+   ("/srv/demo/extra", "Slurm:~/st", "hub job 7", "exit 1", "taskq jobs log 7")), txt)
 due, stuck = plan([job("stopped", NOW - DAY - 1)])
 ok("stopped a day ago → due again, still a problem", due == [BK] and "stopped by hand" in str(stuck.get(aid)), (due, stuck))
 ok("a later success clears the problem", plan([job("failed", NOW - 2 * DAY, rc=1), job("done", NOW - 60, rc=0, jid="8")]) == ([], {}))

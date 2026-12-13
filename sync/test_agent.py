@@ -310,6 +310,8 @@ def main():
     def as_agent(pid, h):
         return signed("POST", "/alive", b"[]", headers={"X-Agent-Info": json.dumps(dict(pid=pid, host=h))})[0]
 
+    os.kill(pid0, signal.SIGSTOP)
+    time.sleep(0.5)
     st = as_agent(1, "other")
     i = wait_info(lambda i: i["pairs"][-1][:2] == [1, "other"], 3) or wait_info(bool, 1)
     ok("another process calls: kept after the first; a new process is no turns yet", st == 200 and [p[0] for p in i["pairs"]][:2] == [pid0, 1]
@@ -319,6 +321,7 @@ def main():
     ok("the first one calls again: the two take turns, named for the pass", isinstance(tn, dict) and list(tn) == ["site-res"]
        and set(tn["site-res"].split(", ")) == {f"{host} pid {pid0}", "other pid 1"},
        (bx("B.turns()"), wait_info(bool, 1)))
+    os.kill(pid0, signal.SIGCONT)
 
     # self-update: the hub's agent.py changes -> the agent fetches, checks and restarts on it
     open(CODE, "ab").write(b"\n# test_agent update marker\n")

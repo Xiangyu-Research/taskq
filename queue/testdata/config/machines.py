@@ -16,6 +16,7 @@ import socket
 FAKE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) if "__file__" in globals() else "/nonexistent"
 LOCAL = re.escape(socket.gethostname().split(".")[0])
 WS1_ROOT = "/mnt/disk1/datasets/ee09fdd2"
+DATA = os.environ.get("DEMO_DATA_DIR", "/nonexistent/DEMO_DATA")
 
 
 def venv(name):
@@ -26,10 +27,10 @@ SLURM_ENVS = {"base": venv("base0"), "alt": venv("alt"), "alt2": venv("alt2"), "
 
 MACHINES = {
     "hub": dict(label="hub", hostname=r"hub-host|" + LOCAL, ssh=None, roles=("hub", "store"), repo="~/auto/demo",
-                root="~/demo_root", data="/data/others/DEMO_DATA", worker_env="base",
+                root="~/demo_root", data=DATA, worker_env="base",
                 envs={"base": venv("base0"), "alt": venv("alt"), "alt2": venv("alt2"), "stats": venv("stats0"), "x1": venv("x1"),
                       "x2": venv("x2")},
-                disk=("/data/others/DEMO_DATA", 100, None),
+                disk=(DATA, 100, None),
                 transfer=("https://transfer.example.org", "172.18.0.1:18090")),
     "site-res": dict(label="res", hostname=r"gpu-host", ssh="fake-res-host", scheduler="resident", root=WS1_ROOT,
                        worker_env="base", envs={"base": venv("w0"), "alt": venv("alt"), "alt2": venv("alt2"), "stats": venv("stats0")},

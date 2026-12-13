@@ -54,6 +54,9 @@ def use():
     os.environ["TASKQ_CONFIG"] = CONFIG
     os.environ["TASKQ_PLUGINS"] = PLUGINS
     os.environ["PATH"] = guard_path(os.environ.get("PATH", ""))
+    if not os.environ.get("DEMO_DATA_DIR"):  # the store's data dir in the test machine table
+        os.environ["DEMO_DATA_DIR"] = os.path.join(tmpdir(prefix="taskq-data-"), "DEMO_DATA")
+        os.makedirs(os.environ["DEMO_DATA_DIR"])
     os.environ.setdefault("TASKQ_FORMAT_ANY", "1")  # state built by hand has no format stamp (a test that checks the stamp sets 0)
     if not os.environ.get("TASKQ_DB"):  # tests never use the real hub database
         os.environ["TASKQ_DB"] = os.path.join(tmpdir(prefix="taskq-db-"), "taskq.db")

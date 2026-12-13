@@ -75,7 +75,7 @@ ok("queue fields = proto.OVERVIEW_TASK_QUEUE", tuple(T[A]["queue"]) == proto.OVE
 ok("part logs: the same part counted once, with commit and machine", [(p["job"], p["part"], p["commit"]) for p in T[A]["parts"]] == [("77", 1, "abc1234"), ("78", 2, None)]
    and all(tuple(p) == proto.OVERVIEW_PART for p in T[A]["parts"]))
 ok("commits only from parts that trained", T[A]["commits"] == ["abc1234"])
-ok("data: the store and its data dir", o["data"] == dict(machine="hub", path="/data/others/DEMO_DATA"))
+ok("data: the store and its data dir", o["data"] == dict(machine="hub", path=os.environ["DEMO_DATA_DIR"]))
 _J = {j["id"]: j for j in o["machines"][0]["jobs"]}
 ok("machines: unreachable ones carry why and no jobs; hub is not an executor and scheduler is null",
    [(m["name"], m["scheduler"]) for m in o["machines"]] == [("hub", None), ("site-res", "resident")]

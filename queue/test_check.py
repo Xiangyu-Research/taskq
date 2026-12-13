@@ -51,6 +51,7 @@ ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith(
 # broken config copies
 bad = fixture.tmpdir()
 cfgdir = os.path.join(bad, "config")
+DATA = os.environ["DEMO_DATA_DIR"]
 shutil.copytree(os.environ["TASKQ_CONFIG"], cfgdir, ignore=shutil.ignore_patterns("__pycache__"))
 
 
@@ -73,12 +74,12 @@ edit("machines.py", 'budget=(15, 30), worker_env="base", envs={"base": venv("pt"
 edit("machines.py", 'ready=2,\n                        env_job=', 'ready=-1,\n                        env_job=')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 4)})),', 'qos={"long": ("3-00:00:00", 4)}), cpu=dict(partition="cpu-b")),')
-edit("machines.py", 'disk=("/data/others/DEMO_DATA", 100, None),', 'disk=("/data/others/DEMO_DATA", 100, None), ready=1,')
+edit("machines.py", 'disk=(DATA, 100, None),', 'disk=(DATA, 100, None), ready=1,')
 edit("machines.py", 'roles=("backup",), backup="~/st",', 'roles=("backup",), backup="~/st", partition="gpu",')
-edit("machines.py", 'backup="~/st", partition="gpu",', 'backup="~/st", partition="gpu", backup_paths=("rel/x", "/data/others/DEMO_DATA", '
+edit("machines.py", 'backup="~/st", partition="gpu",', 'backup="~/st", partition="gpu", backup_paths=("rel/x", "' + DATA + '", '
      '"/nosuch/DEMO_DATA", "/nosuch/a", "/nosuch/b/a/", "/nosuch/a/y"),')
 edit("machines.py", 'envs={"base": venv("pt")}, workers=', 'envs={"base": venv("pt")}, backup_paths=("/nosuch/z",), workers=')
-edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="/data/others/DEMO_DATA/q", workers=[dict(gpu="0")]),\n'
+edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="' + DATA + '/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
      '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="resident", workers=[dict(gpu="0")]),\n'
      '    "loc4": dict(label="L4", hostname=r"x4", scheduler="resident", root="/tmp/loc4", workers=[dict(gpu="0")]),\n'
@@ -97,8 +98,8 @@ B_ = "MACHINES['site-slurm'] backup_paths: "
 ok("backup_paths: only on a backup machine; absolute; not named like the store data dir unless it is it; names once; none inside another; dirs on the store",
    "MACHINES['site-slurm2'] backup_paths: only a backup machine (role backup) takes backup_paths" in err
    and B_ + "'rel/x' must be an absolute path" in err
-   and B_ + "/nosuch/DEMO_DATA has the name of the store data dir /data/others/DEMO_DATA" in err
-   and "/data/others/DEMO_DATA has the name" not in err
+   and B_ + "/nosuch/DEMO_DATA has the name of the store data dir " + DATA in err
+   and DATA + " has the name" not in err
    and B_ + "more than one path named a" in err
    and B_ + "/nosuch/a/y is inside /nosuch/a" in err
    and B_ + "/nosuch/a is not a dir here on the store" in err, err)
@@ -143,7 +144,7 @@ rc, out, err = run("--only", "machines", env={"TASKQ_CONFIG": one})
 ok("no store: reported, the check itself does not fail", rc == 1 and "exactly one machine must have role store, now none" in err and "the check of this group failed" not in err)
 
 # hub and store rules: one config copy per case, only machines
-HUB = 'roles=("hub", "store"), repo="~/auto/demo",\n                root="~/demo_root", data="/data/others/DEMO_DATA",'
+HUB = 'roles=("hub", "store"), repo="~/auto/demo",\n                root="~/demo_root", data=DATA,'
 TRANSFER = 'transfer=("https://transfer.example.org", "172.18.0.1:18090")'
 
 
@@ -219,21 +220,21 @@ def ok_err(what, cond, err):
         print(err)
 
 
-rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/st"'), ('root="~/demo_root"', f'root="{dd}/root"'))
+rc, err = machines_err(EXEC, ('data=DATA', f'data="{dd}/st"'), ('root="~/demo_root"', f'root="{dd}/root"'))
 ok_err("the store is also an executor with a data dir of its own: nothing reported", "overlap" not in err and "inside the store's data dir" not in err, err)
-rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/root/data"'), ('root="~/demo_root"', f'root="{dd}/root"'))
+rc, err = machines_err(EXEC, ('data=DATA', f'data="{dd}/root/data"'), ('root="~/demo_root"', f'root="{dd}/root"'))
 ok_err("the store is also an executor and its data dir is the store's data dir: reported", rc == 1 and "MACHINES['hub']: its " + OVER.format(f"{dd}/root/data", f"{dd}/root/data") in err, err)
-rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/root/data/results"'), ('root="~/demo_root"', f'root="{dd}/root"'))
+rc, err = machines_err(EXEC, ('data=DATA', f'data="{dd}/root/data/results"'), ('root="~/demo_root"', f'root="{dd}/root"'))
 ok_err("the store's data dir inside the executor's data dir: reported", rc == 1 and OVER.format(f"{dd}/root/data", f"{dd}/root/data/results") in err, err)
-rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/root"'), ('root="~/demo_root"', f'root="{dd}/root"'))
+rc, err = machines_err(EXEC, ('data=DATA', f'data="{dd}/root"'), ('root="~/demo_root"', f'root="{dd}/root"'))
 ok_err("the executor's root (so its data dir) inside the store's data dir: reported", rc == 1 and "root of MACHINES['hub'] is inside the store's data dir" in err, err)
 os.makedirs(f"{dd}/root2")
 os.makedirs(f"{dd}/st2")
 os.symlink(f"{dd}/st2", f"{dd}/root2/data")
-rc, err = machines_err(EXEC, ('data="/data/others/DEMO_DATA"', f'data="{dd}/st2"'), ('root="~/demo_root"', f'root="{dd}/root2"'))
+rc, err = machines_err(EXEC, ('data=DATA', f'data="{dd}/st2"'), ('root="~/demo_root"', f'root="{dd}/root2"'))
 ok_err("the executor's data dir is a link to the store's data dir: found after resolving links, reported",
        rc == 1 and OVER.format(f"{dd}/st2", f"{dd}/st2") in err, err)
-rc, err = machines_err(('data="/data/others/DEMO_DATA"', f'data="{dd}/loc/data"'),
+rc, err = machines_err(('data=DATA', f'data="{dd}/loc/data"'),
                        ('\n}\n', f'\n    "loc": dict(label="L", hostname=r"xl", agent=True, scheduler="resident", root="{dd}/loc", workers=[dict(gpu="0")]),\n}}\n'))
 ok_err("another executor on the store's machine (both ssh=None) whose data dir is the store's: reported",
        rc == 1 and "MACHINES['loc']: its " + OVER.format(f"{dd}/loc/data", f"{dd}/loc/data") in err, err)
@@ -273,7 +274,7 @@ fixture.store_bundle(STORE_ROOT)
 data = fixture.tmpdir()
 rawc = os.path.join(fixture.tmpdir(), "config")
 shutil.copytree(os.environ["TASKQ_CONFIG"], rawc, ignore=shutil.ignore_patterns("__pycache__"))
-edit("machines.py", 'data="/data/others/DEMO_DATA",', f'data={data!r},', d=rawc)
+edit("machines.py", 'data=DATA,', f'data={data!r},', d=rawc)
 for p in ("raw/holdout/A/inputs/a.in", "raw/labels/x/1-lab.dat", "raw/ext/E/labels/1.dat", "demo/probe/p1/inputs/a",
           "demo/probe/p1/targets.csv", "demo/probe/p2/inputs/a", "demo/probe/p2/items/a"):
     os.makedirs(os.path.dirname(os.path.join(data, p)), exist_ok=True)
