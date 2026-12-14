@@ -195,7 +195,9 @@ JOB_CANCELS = 3              # this many worker jobs of an executor in a row can
                              # site:<machine>:jobs, until one of its worker jobs starts
 JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
                              # it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit
-                             # while it has no checkpoint stops it at the first
+                             # while it has no checkpoint stops it at the first, when its run had the job (JOB_LIMIT_FULL), else counts
+JOB_LIMIT_FULL = 0.9         # a run cut by its job's time limit had the job when it held it for at least this share of the job's run
+                             # time; one taken later in the job says nothing about fitting into a whole job
 JOB_END_WAIT = 24 * 3600     # a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long
 JOB_CUT_WHY = "its worker jobs kept ending under it"  # the stop record JOB_CUTS writes (taskq status shows it)
 JOB_LIMIT_WHY = "its run cannot finish within the worker job's time limit and has no checkpoint"  # the same, for a time limit

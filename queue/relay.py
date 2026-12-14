@@ -1058,7 +1058,8 @@ def push_switches(name, rs, dry, now=False, run=None):
 def job_fate(s, name, rs, st, dry, now=None, run=None):
     """Worker jobs of name that ended since the last pass (its executor type's job_ends; Slurm reads sacct): one event each
     (proto.EV_JOB_END). A task whose run was cut by its job's end (cancelled by someone else; time limit or preemption while it
-    has no checkpoint) counts it; at proto.JOB_CUTS, or at once for a time limit, it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
+    has no checkpoint) counts it; at proto.JOB_CUTS, or at once for a time limit on a run that had the job (not late, proto.JOB_LIMIT_FULL),
+    it is stopped in the hub queue. Kept in relay's bookkeeping (jobfate)
     → (lines, {problem id: alert}): site:<machine>:jobs while the last proto.JOB_CANCELS worker jobs there were all cancelled by
     someone else before they started, site:<machine>:cut:<key> while a task stopped that way stays stopped. dry: only the
     problems recorded, nothing read or written. run: fn(command) → (exit code, output) on name, replaced in tests."""
@@ -1086,7 +1087,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
                 if e["cut"] != "cancel" and (view.get(k) or {}).get("resumable"):
                     continue
                 c = cuts.setdefault(k, dict(n=0))
-                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and not declared_resumable(k))
+                c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and k not in e.get("late", ()) and not declared_resumable(k))
         if r["running"]:
             streak = {}
         for k, c in list(cuts.items()):

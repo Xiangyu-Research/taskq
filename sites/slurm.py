@@ -172,10 +172,12 @@ OPEN = ("PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "COMPLETING",
 
 def job_ends(name, rs, known, run, now):
     """Follow the worker jobs in squeue from pass to pass; read how those that left it ended (one sacct call for all of them)
-    → dict(known, ends, running). known: what the last call returned ({} at first), {job id: dict(seen, started, keys, gone)},
-    keys being the tasks it held when last seen. ends: [dict(job, state, why, started, before, keys, cut)] for each job whose
-    end state sacct gave, or that left squeue more than proto.JOB_END_WAIT ago (state None); before: cancelled by someone else
-    before it started; cut: "cancel" (cancelled by someone else while running), "limit" (time limit), "preempt", else None.
+    → dict(known, ends, running). known: what the last call returned ({} at first), {job id: dict(seen, started, keys, since,
+    gone)}, keys being the tasks it held when last seen, since when the worker took each (from the executor's status; left out
+    when unknown). ends: [dict(job, state, why, started, before, keys, cut, late)] for each job whose end state sacct gave, or
+    that left squeue more than proto.JOB_END_WAIT ago (state None); before: cancelled by someone else before it started; cut:
+    "cancel" (cancelled by someone else while running), "limit" (time limit), "preempt", else None; late: the keys whose run
+    held the job for less than proto.JOB_LIMIT_FULL of its run time (taken to seen gone).
     running: a worker job runs now. squeue unreadable: nothing changes."""
     known = {k: dict(v) for k, v in (known or {}).items()}
     rows = (rs or {}).get("squeue")
@@ -184,7 +186,7 @@ def job_ends(name, rs, known, run, now):
     held = {}
     for t in (rs.get("taskq") or {}).get("tasks") or []:
         if t.get("worker") and t.get("state") not in (proto.S_DONE, proto.S_FAILED):
-            held.setdefault(str(t["worker"]), []).append(t["key"])
+            held.setdefault(str(t["worker"]), []).append(t)
     here = set()
     for r in rows:
         if len(r) < 3 or not worker_job(r[1]):
@@ -193,7 +195,10 @@ def job_ends(name, rs, known, run, now):
         here.add(r[0])
         j.pop("gone", None)
         if r[2] == "RUNNING":
-            j.update(started=True, keys=sorted(held.get(r[0]) or []))
+            ts = held.get(r[0]) or []
+            j.update(started=True, keys=sorted(t["key"] for t in ts))
+            since = {t["key"]: t["since"] for t in ts if isinstance(t.get("since"), (int, float))}
+            j.update(since=since) if since else j.pop("since", None)
     for jid, j in known.items():
         if jid not in here:
             j.setdefault("gone", now)
@@ -216,8 +221,15 @@ def job_ends(name, rs, known, run, now):
         if st in OPEN or st is None and now - j["gone"] < proto.JOB_END_WAIT:
             continue
         known.pop(jid)
-        ends.append(dict(job=jid, keys=j.get("keys") or [], **end_words(f, uid, j)))
+        ends.append(dict(job=jid, keys=j.get("keys") or [], **end_words(f, uid, j), late=late_keys(f, j)))
     return dict(known=known, ends=ends, running=any(r[2] == "RUNNING" for r in rows if len(r) > 2 and worker_job(r[1])))
+
+
+def late_keys(f, j):
+    """Keys of the ended job j (sacct row f) whose run held it for less than proto.JOB_LIMIT_FULL of its run time."""
+    ran = _secs(f[5]) if f else 0
+    return sorted(k for k, s in (j.get("since") or {}).items()
+                  if ran and k in (j.get("keys") or []) and j["gone"] - s < proto.JOB_LIMIT_FULL * ran)
 
 
 def _secs(x):

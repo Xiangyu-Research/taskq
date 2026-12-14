@@ -2435,10 +2435,11 @@ def test_job_fate():
             assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
             ok("job_fate: taskq resume drops the count and the problem")
 
-            def ends(i, row, resumable=False):
+            def ends(i, row, resumable=False, since=None):
                 view.clear()
                 view[K] = dict(resumable=resumable)
-                one(RS(rtask(K, "claimed", worker=str(i)), squeue=[job(i), job(504)]))
+                t = dict(rtask(K, "claimed", worker=str(i)), **({} if since is None else dict(since=since)))
+                one(RS(t, squeue=[job(i), job(504)]))
                 one(RS(squeue=[job(504)]), [f"{i}|{row}"])
                 return (ST.load_state()["jobfate"][NAME].get("cuts") or {}).get(K, {}).get("n", 0)
             evs.clear()
@@ -2466,6 +2467,13 @@ def test_job_fate():
             assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
             ok("job_fate: a time limit on a task without a checkpoint stops it at the first cut (it would restart from zero), with the same "
                "problem saying so and taskq resume")
+            n = len(runs)
+            assert ends(708, tl, since=time.time() - 7200) == 1 and len(runs) == n and one(RS(squeue=[job(504)]))[1] == {}
+            assert ends(709, tl, since=time.time() - 3 * 86400 + 600) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            stopped.pop(K)
+            one(RS(squeue=[job(504)]))
+            ok("job_fate: a time limit on a run the worker took late in the job (under JOB_LIMIT_FULL of its run time) only counts "
+               "towards JOB_CUTS; one that had the job stops it at once")
 
             cmds.clear()
             one(RS(squeue=[job(801), job(504)]))

@@ -373,10 +373,20 @@ def slurm_job_ends():
     assert r["known"] == {} and not r["running"] and [e["job"] for e in r["ends"]] == ["11", "12"], r
     a, b = r["ends"]
     assert a == dict(job="11", keys=[], state="CANCELLED", why="was cancelled by the system (root) before it started after 45 min in the queue (Priority)",
-                     started=False, before=True, cut=None), a
-    assert b == dict(job="12", keys=["e/a"], state="TIMEOUT", why="hit its time limit after 72.0 h", started=True, before=False, cut="limit"), b
+                     started=False, before=True, cut=None, late=[]), a
+    assert b == dict(job="12", keys=["e/a"], state="TIMEOUT", why="hit its time limit after 72.0 h", started=True, before=False, cut="limit", late=[]), b
     ok("slurm.job_ends: worker jobs followed from squeue (keys: the tasks held while running); those gone are read with one sacct call "
        "(own uid first, Reason when this sacct has it) and told in plain words")
+
+    day = 86400
+    k = SL.job_ends("site-slurm2", rs([["31", pair, "RUNNING"]], [dict(key="e/early", worker="31", state="claimed", since=t0 - 3 * day + 600),
+                                                                 dict(key="e/late", worker="31", state="claimed", since=t0 - 7200)]),
+                    {}, Fake([]), t0)["known"]
+    assert k["31"]["since"] == {"e/early": t0 - 3 * day + 600, "e/late": t0 - 7200}, k
+    r = SL.job_ends("site-slurm2", rs([]), k, Fake([("sacct", (0, "UID|1000\n31|TIMEOUT|0:0|x|x|3-00:00:00|None\n"))]), t0 + 60)
+    assert [(e["cut"], e["keys"], e["late"]) for e in r["ends"]] == [("limit", ["e/early", "e/late"], ["e/late"])], r
+    ok("slurm.job_ends: since (when the worker took each task) is kept; at the end, late names the tasks that held the job for under "
+       "JOB_LIMIT_FULL of its run time")
 
     k = SL.job_ends("site-slurm2", rs([["21", pair, "RUNNING"]]), {}, Fake([]), t0)["known"]
     for rows in ("21|COMPLETING|0:0|x|x|01:00:00|None\n", ""):
