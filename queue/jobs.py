@@ -13,7 +13,8 @@ a pass.
 
 At most one job of a name is running: start refuses another (Busy), so a worker is never started twice. The wrapper
 (jobs.py _run) runs the command with bash in a session of its own, waits for it and writes N.rc; stop signals the command's main
-process only (a worker stops its own trainings). Ended jobs older than proto.JOB_KEEP are pruned at each start, except the newest of
+process only (a worker stops its own trainings), stop_all (taskq jobs stop, for the hub's jobs) every process left in that session's
+process group, also after the main process ended. Ended jobs older than proto.JOB_KEEP are pruned at each start, except the newest of
 a name when it failed: it stays until that name runs again or it is removed.
 
     jobs.py start <dir> --name <name> [--set k=v ...] [--cwd <dir>] -- <command>   start; prints the id
@@ -38,6 +39,7 @@ import proto as P  # noqa: E402
 F = P.JOB_FILES
 STARTING = 30
 START_WAIT = 10
+STOP_WAIT = 10
 SIGS = dict(TERM=signal.SIGTERM, INT=signal.SIGINT, KILL=signal.SIGKILL)
 
 
@@ -211,6 +213,60 @@ def stop(d, which, sig="TERM"):
         except ProcessLookupError:
             pass
     return j
+
+
+def group(pgid):
+    """The live (not zombie) processes of process group pgid, from /proc → [pid]."""
+    out = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            with open(f"/proc/{n}/stat") as f:
+                rest = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if rest[0] != "Z" and int(rest[2]) == pgid:
+            out.append(int(n))
+    return sorted(out)
+
+
+def stop_all(d, which):
+    """Stop job which (id or name) and every process its command started: TERM to its process group (the session the command
+    leads; what starts a session of its own, as the file service does, is not in it), KILL to what is left after STOP_WAIT
+    seconds. A job that ended with processes of its group still there has those stopped (its state stays). → (the job, the pids
+    signalled, the pids killed), or None when nothing of it runs (or its pid is another process's now)."""
+    j = find(d, which)
+    if not j:
+        return None
+    main = (read_json(path(d, j["id"], "pid")) or {}).get("main")
+    if not main or not isinstance(main[0], int) or main[0] <= 1:
+        return None
+    if ticks(main[0]) is not None and not alive(main):
+        return None
+    pids = group(main[0])
+    if not pids:
+        return None
+    if j["state"] == "running":
+        write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal="TERM"))
+    try:
+        os.killpg(main[0], signal.SIGTERM)
+    except ProcessLookupError:
+        return j, pids, []
+    t0 = time.time()
+    while group(main[0]) and time.time() - t0 < STOP_WAIT:
+        time.sleep(0.1)
+    left = group(main[0])
+    if left:
+        try:
+            os.killpg(main[0], signal.SIGKILL)
+        except ProcessLookupError:
+            left = []
+    return j, pids, left
 
 
 def remove(d, jid):

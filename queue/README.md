@@ -356,7 +356,10 @@ fetches, archives, backups and env builds as jobs in `<state>/jobs`, named `<ste
 worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
 work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
-stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>] [--all]` lists them, `taskq jobs log <id> [<machine>]` prints one's output.
+stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>] [--all]` lists them, `taskq jobs log <id> [<machine>]` prints one's output. `taskq jobs stop <id>`
+stops one of the hub's jobs with every process it started: TERM to the process group its command leads, KILL to what is left
+after `jobs.STOP_WAIT` seconds (a job that ended leaving processes behind has those stopped); an executor's workers stop with
+`taskq drain`, which lets each worker stop its own trainings.
 
 ### Workers (consume.py) and consumers
 

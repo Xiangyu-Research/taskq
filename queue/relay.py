@@ -12,6 +12,7 @@ the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup 
     taskq site status <name>                       remote queue (taskq.queue_text), disk, code and jobs
     taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, archive, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
+    taskq jobs stop <id>                           stop one of the hub's jobs and every process it started
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
 """
 import argparse
@@ -1301,17 +1302,30 @@ def job_lines(js, now):
 def jobs_main(prog, argv):
     """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, archive, env build) or a resident executor's worker
     jobs, oldest first: running, failed and lost ones and those ended in the last hour (--all: every job kept).
-    taskq jobs log <id> [<machine>] [-n N]: the end of that job's output."""
+    taskq jobs log <id> [<machine>] [-n N]: the end of that job's output.
+    taskq jobs stop <id>: stop one of the hub's jobs and every process it started (TERM, then KILL to what is left after
+    jobs.STOP_WAIT seconds); an executor's workers stop with taskq drain."""
     ap = argparse.ArgumentParser(prog=prog, description=jobs_main.__doc__)
-    log_ = argv[:1] == ["log"]
-    if log_:
-        ap.add_argument("log")
+    log_, stop_ = argv[:1] == ["log"], argv[:1] == ["stop"]
+    if log_ or stop_:
+        ap.add_argument(argv[0])
         ap.add_argument("id", type=int)
+    if log_:
         ap.add_argument("-n", type=int, default=50, help="lines (default 50)")
-    else:
+    elif not stop_:
         ap.add_argument("--all", action="store_true", help="every job kept, not only recent and unfinished ones")
-    ap.add_argument("machine", nargs="?", help="the hub (default) or an executor with resident workers")
+    if not stop_:
+        ap.add_argument("machine", nargs="?", help="the hub (default) or an executor with resident workers")
     a = ap.parse_args(argv)
+    if stop_:
+        got = jobs.stop_all(cfg.state(proto.JOBS), a.id)
+        if got is None:
+            print(f"{prog}: nothing of job {a.id} runs on {M.hub()}", file=sys.stderr)
+            return proto.EXIT["job_none"]
+        j, pids, left = got
+        print(f"stopped job {j['id']} ({j['name']}): {len(pids)} processes"
+              + (f", {len(left)} of them killed after {jobs.STOP_WAIT} s" if left else ""))
+        return 0
     name = machine_name.key(a.machine) if a.machine else M.hub()
     if name != M.hub() and not (name in M.MACHINES and M.resident(name)):
         print(f"{prog}: {name} has no jobs (the hub and executors with resident workers do: "

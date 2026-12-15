@@ -287,7 +287,8 @@ class Errors(unittest.TestCase):
         self.check(("internal", "fetch", "site-res", "no/such/key"), GONE, "no/such/key", env=env)
 
     def test_jobs(self):
-        """taskq jobs / taskq jobs log on the hub read its jobs dir; a machine without jobs, a missing id and bad usage are refused."""
+        """taskq jobs / taskq jobs log on the hub read its jobs dir; taskq jobs stop stops a running one with what it started; a
+        machine without jobs, a missing id, nothing left to stop and bad usage are refused."""
         import time
         import jobs
         from proto import JOBS
@@ -306,6 +307,18 @@ class Errors(unittest.TestCase):
         self.check(("jobs", "log", "999"), EXIT["job_none"], "no job 999", env=env)
         self.check(("jobs", "site-slurm"), GONE, "site-slurm has no jobs", env=env)
         self.check(("jobs", "log"), 2, "taskq jobs", env=env)
+        run = jobs.start(d, "backup:site-res", "sleep 30 & sleep 30 & wait", step="backup", key="site-res")
+        time.sleep(0.3)
+        main = jobs.read_json(jobs.path(d, run, "pid"))["main"][0]
+        r = taskq("jobs", "stop", str(run), env=env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"stopped job {run} (backup:site-res): 3 processes"), r.stderr[-300:])
+        t0 = time.time()
+        while (jobs.group(main) or jobs.get(d, run)["state"] == "running") and time.time() - t0 < 10:
+            time.sleep(0.05)
+        self.assertEqual((jobs.group(main), jobs.get(d, run)["state"]), ([], "stopped"))
+        self.check(("jobs", "stop", str(run)), EXIT["job_none"], f"nothing of job {run} runs", env=env)
+        self.check(("jobs", "stop", str(jid)), EXIT["job_none"], f"nothing of job {jid} runs", env=env)
+        self.check(("jobs", "stop"), 2, "taskq jobs", env=env)
 
     def test_tunnel(self):
         self.check(("copy",), 2, "usage: taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST")

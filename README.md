@@ -115,7 +115,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq plan` | dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send (changes nothing) |
-| `taskq jobs` | the hub's jobs (transfers, fetches, archives, backups, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output |
+| `taskq jobs` | the hub's jobs (transfers, fetches, archives, backups, env builds) or, given a machine, a resident executor's workers: running, failed and lost ones and those ended in the last hour (`--all`: every job kept); `log <id> [<machine>]`: one job's output; `stop <id>`: stop one of the hub's jobs and every process it started |
 | `taskq problems` | what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); `post <name> [--push] [--at T] [text...]`: post one by hand (reads stdin without text), listed until `clear <name>...` |
 | `taskq events` | event log: what happened (--since --key --site --source --kind --grep, -f, --json; --site takes a machine name or label) |
 | `taskq note` | record a line in the event log (what happened, what was done) |

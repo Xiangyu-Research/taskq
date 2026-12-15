@@ -287,7 +287,7 @@ TREE = {
                 lambda argv, prog: script(os.path.join("monitor", "health.py"), ["-n", *[x for x in argv if x not in ("-n", "--dry-run")]], prog),
                 own_help=True),
     "jobs": Cmd("the hub's jobs (stage, fetch, archive, env build) or an executor's worker jobs ([<machine>] [--all]; "
-                "log <id> [<machine>]: one job's output)", py("relay", "jobs", prog="taskq"), own_help=True),
+                "log <id> [<machine>]: one job's output; stop <id>: stop one of the hub's jobs and every process it started)", py("relay", "jobs", prog="taskq"), own_help=True),
     # executor
     "site": Group("executors", {
         "status": Cmd("that executor's queue, disk, code and jobs",

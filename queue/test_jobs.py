@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for queue/jobs.py: start, states (running, done, failed, stopped, lost), one running job per name, stop reaching only the
-command's main process, a job outliving its caller, pruning, the wake file a job leaves when it ends, the command line. Everything runs in a temporary dir."""
+command's main process, stop_all reaching every process the command started (also after it ended) and nothing once its pid is
+another process's, a job outliving its caller, pruning, the wake file a job leaves when it ends, the command line. Everything runs in a temporary dir."""
 import json
 import os
 import shutil
@@ -81,6 +82,49 @@ class Jobs(unittest.TestCase):
         while not os.path.exists(flag) and time.time() - t0 < 6:
             time.sleep(0.1)
         self.assertTrue(os.path.exists(flag))
+
+    def test_stop_all_reaches_the_whole_group(self):
+        a = J.start(self.d, "t", "(trap '' TERM; sleep 30) & sleep 30 & wait")
+        time.sleep(0.3)
+        main = J.read_json(J.path(self.d, a, "pid"))["main"][0]
+        self.assertEqual(len(J.group(main)), 3)
+        old, J.STOP_WAIT = J.STOP_WAIT, 1
+        try:
+            j, pids, left = J.stop_all(self.d, str(a))
+        finally:
+            J.STOP_WAIT = old
+        self.assertEqual((j["id"], len(pids), len(left)), (a, 3, 1))
+        self.assertEqual(wait_state(self.d, a, "stopped")["rc"], 128 + signal.SIGTERM)
+        t0 = time.time()
+        while J.group(main) and time.time() - t0 < 5:
+            time.sleep(0.05)
+        self.assertEqual(J.group(main), [])
+        self.assertIsNone(J.stop_all(self.d, str(a)))
+
+    def test_stop_all_after_the_main_process_ended(self):
+        a = J.start(self.d, "t", "sleep 30 & exit 0")
+        self.assertEqual(wait_state(self.d, a, "done")["rc"], 0)
+        main = J.read_json(J.path(self.d, a, "pid"))["main"][0]
+        self.assertEqual(len(J.group(main)), 1)
+        j, pids, left = J.stop_all(self.d, str(a))
+        self.assertEqual((len(pids), left), (1, []))
+        t0 = time.time()
+        while J.group(main) and time.time() - t0 < 5:
+            time.sleep(0.05)
+        self.assertEqual((J.group(main), J.get(self.d, a)["state"]), ([], "done"))
+
+    def test_stop_all_leaves_a_reused_pid_alone(self):
+        p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            os.makedirs(self.d, exist_ok=True)
+            J.write_json(J.path(self.d, 7, "meta"), dict(id=7, name="old", cmd="true", cwd=self.d, started=time.time() - 3600))
+            J.write_json(J.path(self.d, 7, "pid"), dict(wrapper=[p.pid, 1], main=[p.pid, 1]))
+            J.write_json(J.path(self.d, 7, "rc"), dict(rc=0, ended=time.time() - 3500))
+            self.assertIsNone(J.stop_all(self.d, "7"))
+            self.assertIsNone(p.poll())
+        finally:
+            p.kill()
+            p.wait()
 
     def test_outlives_its_caller(self):
         out = subprocess.run(CLI + ["start", self.d, "--name", "bg", "--set", "to=box", "--", "sleep 1; echo late"],
