@@ -726,6 +726,8 @@ def one_pass(a):
         P[alert_id("health", "slow")] = problem(f"the last pass took {took / 60:.0f} min; events waited behind it"
                                                 + slowest(PR.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
     if not a.dry_run and not can_write:
+        can_write = db is not None and PR.D.writable(db)
+    if not a.dry_run and not can_write:
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every pass will push these problems again", level="urgent")
     update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write)
