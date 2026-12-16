@@ -235,7 +235,7 @@ finally:
 K1, K2, K3 = (ws.key_of(W1, i) for i in (1, 2, 3))
 rc, out = submit(W1, "--nice", 5, "-n")
 ok(f"submit -n: says what it would add, adds nothing ({rc} {out.strip()})",
-   rc == 0 and out.startswith(f"would add {K1} (nice 5): step 1/3, gpu, env e1, res gpus=1, out_gb 1; python train.py {{x}} && rm -f ckpt")
+   rc == 0 and out.startswith(f"would add {K1} (nice 5): step 1/3, gpu, env e1, out_gb 1; python train.py {{x}} && rm -f ckpt")
    and not queue())
 rc, out = submit(W1, "--nice", 5)
 q = queue()
@@ -244,6 +244,9 @@ ok(f"submit: step 1 queued with its nice, params and out_gb from the size ({rc} 
    rc == 0 and list(q) == [K1] and t.get("nice") == 5 and t.get("recipe") == P.WS_RECIPE
    and t["params"].get("ws") == W1 and str(t["params"].get("out_gb")) == "1" and t["params"].get("out") == "proj/w1"
    and t["params"].get("device") == "gpu" and t["params"].get("label") == "demo")
+ok("workspace preserves legacy GPU hints only in submitted params", t["params"]["res"] == {"gpus": 1} and t["spec"]["res"] == {})
+ok("workspace preserves an explicit empty machine list",
+   ws.params_for(W1, 1, [dict(s1, place=[])], DATA)["place"] == [])
 rc, out = submit(W1)
 ok(f"submit refuses while a step is in the queue and not done ({rc} {out.strip()})", rc == P.EXIT["refused"] and K1 in out)
 why = submit(workspace("proj/bad_submit", BAD[0][1]))

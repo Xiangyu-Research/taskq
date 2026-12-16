@@ -81,7 +81,37 @@ def db_10(db, say, dry):
     db.execute("DROP TABLE notice")
 
 
-DB_STEPS = {10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10)}
+def db_11(db, say, dry):
+    """Keep the existing assignments, their task definitions and deferred records untouched."""
+    import db as D
+    import frozen
+    busy = {name for name, in db.execute("SELECT name FROM claim")}
+    plans = [k for k, in db.execute("SELECT k FROM meta") if frozen.is_plan(k)]
+    lines = db.execute("SELECT kind,name,body FROM line ORDER BY id").fetchall()
+    say(f"compact unclaimed definitions and {len(plans)} plans, keep {len(busy)} claims, merge {len(lines)} lines into marks")
+    if dry:
+        return
+
+    # Each file-backed skip record is one text file per task. Use the same representation on the hub.
+    db.execute("ALTER TABLE stored DROP COLUMN t")
+    db.execute("ALTER TABLE mark DROP COLUMN t")
+    db.executemany("INSERT INTO mark(kind,name,body) VALUES(?,?,?) ON CONFLICT(kind,name) DO UPDATE SET body=body || excluded.body",
+                   [(kind, name, body + "\n") for kind, name, body in lines])
+    db.execute("DROP TABLE line")
+
+    rows = db.execute("SELECT key,exp,recipe,params,spec FROM task WHERE spec IS NOT NULL").fetchall()
+    for key, exp, recipe, params, spec in rows:
+        if safe(key) not in busy:
+            task = dict(key=key, exp=exp, recipe=recipe, params=json.loads(params), spec=json.loads(spec))
+            db.execute("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(task), key))
+    for k in plans:
+        D.set_meta(db, k, D.get_meta(db, k))
+
+
+DB_STEPS = {
+    10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10),
+    11: ("compact frozen definitions and plans, merge skip records and remove unused timestamps", db_11),
+}
 MIN_SCHEMA = 9  # oldest hub database schema upgraded
 
 
@@ -261,6 +291,7 @@ def freeze_tasks(apply):
     import cfg
     import db as D
     import experiments as E
+    import frozen
     import taskq
     import ws
     store = taskq.ST()
@@ -280,7 +311,7 @@ def freeze_tasks(apply):
                 sp = taskq.spec_of(t)
                 if not sp:
                     raise Stop(f"{t['key']}: {t.get('bad', 'cannot resolve task')}")
-                pending[t["key"]] = json.dumps(sp, ensure_ascii=False, sort_keys=True)
+                pending[t["key"]] = dict(t, spec=sp)
         paths, errors = ws.freeze_existing(tasks, db, dry=True)
         if errors:
             raise Stop(f"{len(errors)} workspace plans unavailable: " + "; ".join(f"{p}: {v}" for p, v in list(errors.items())[:5]))
@@ -299,11 +330,11 @@ def freeze_tasks(apply):
             _, errors = ws.freeze_existing(tasks, db)
             if errors:
                 raise Stop(f"workspace changed during the audit: {next(iter(errors.values()))}")
-            for key, body in pending.items():
+            for key, task in pending.items():
                 if safe(key) in claimed:
-                    store.put("deferred_spec", key, body)
+                    store.put("deferred_spec", key, json.dumps(task["spec"], ensure_ascii=False, sort_keys=True))
                 else:
-                    db.execute("UPDATE task SET spec=? WHERE key=?", (body, key))
+                    db.execute("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(task), key))
         print("saved task definitions, active claims untouched")
 
 

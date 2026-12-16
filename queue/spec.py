@@ -24,6 +24,7 @@ import fnmatch
 import glob
 import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,7 @@ sys.path.insert(0, os.path.join(CORE, "queue"))
 import cfg as _cfg  # noqa: E402
 import common as _C  # noqa: E402
 import proto as P  # noqa: E402
+import schema  # noqa: E402
 REPO = _cfg.REPO  # the user's repo root (cfg.py)
 BUILTIN = ("data", "repo")  # names expanded for this machine at run time
 FRESH_LOG = P.FRESH_LOG
@@ -103,7 +105,6 @@ def resolve(recipe, params, exp=None):
     """recipe + params -> spec (dict). exp: the experiment id from the experiment table (recorded only)."""
     import copy
     import recipes as R  # only used here (collect() runs on other machines where this file is absent)
-    import schema
     if recipe not in R.RECIPES:
         raise SpecError(f"unknown recipe {recipe} (have: {', '.join(R.RECIPES)})")
     r = R.RECIPES[recipe]
@@ -185,7 +186,6 @@ def _size_ok(sent):
                         "by hand): put long lists in a file")
 
 
-RES = ("gpus", "cpus", "mem", "gpu_mem", "wait_gpu", "local_inputs")  # wait_gpu: accepted and ignored; it goes at the workspace cutover
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -255,9 +255,19 @@ def _check(s, progress=True):
         if k == "inputs" and any(".." in x.split("/") for x in v or []):
             raise SpecError(f"inputs must not contain ..: {v!r}")
         s[k] = v if k == "resume" else (v or [])
-    res = dict(s.get("res") or {})
-    if set(res) - set(RES):
-        raise SpecError(f"res may only hold {', '.join(RES)}: {res!r}")
+    if "device" in s and not schema.TYPES["device"][0](s["device"]):
+        raise SpecError(f"device must be gpu or cpu: {s['device']!r}")
+    s["res"] = _resources(s.get("res") or {})
+    _check_run(s)
+    if progress and s.get("progress") not in PROGRESS:
+        raise SpecError(f"unknown progress reader {s.get('progress')} (have: {', '.join(k for k in PROGRESS if k)})")
+
+
+def _resources(raw):
+    """Validate old GPU hints on input. Only actual requirements enter the execution spec."""
+    res = dict(raw)
+    if set(res).difference(schema.RESOURCE_KEYS, ("gpus", "wait_gpu")):
+        raise SpecError(f"res may only hold {', '.join(schema.RESOURCE_KEYS)}: {res!r}")
     for k, v in res.items():
         if v is None:
             continue
@@ -268,36 +278,33 @@ def _check(s, progress=True):
             continue
         try:
             res[k] = float(v) if k == "gpu_mem" else int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise SpecError(f"res.{k} must be a number: {v!r}") from None
-        if res[k] < 0:
-            raise SpecError(f"res.{k} must not be negative: {v!r}")
-    if s.get("out_gb") is not None:
-        try:
-            good = not isinstance(s["out_gb"], bool) and float(s["out_gb"]) >= 0
-        except (TypeError, ValueError):
-            good = False
-        if not good:
-            raise SpecError(f"out_gb must be a number of GB: {s['out_gb']!r}")
+        if not 0 <= res[k] < math.inf or (isinstance(v, float) and res[k] != v):
+            raise SpecError(f"invalid res.{k}: {v!r}")
     if (res.get("gpus") or 0) > 1:
         raise SpecError(f"res.gpus is at most 1 (a worker gives each task one GPU): {res['gpus']!r}")
-    s["res"] = res
-    _check_run(s)
-    if progress and s.get("progress") not in PROGRESS:
-        raise SpecError(f"unknown progress reader {s.get('progress')} (have: {', '.join(k for k in PROGRESS if k)})")
+    return schema.resources(res)
 
 
 def _check_run(s):
-    """quiet_min (whole minutes), hours (a number) and resumable, as written or as strings from k=v params: normalised in place."""
+    """Output space, stall and job limits, and self-managed checkpoints."""
+    if s.get("out_gb") is not None:
+        try:
+            good = not isinstance(s["out_gb"], bool) and 0 <= float(s["out_gb"]) < math.inf
+        except (TypeError, ValueError, OverflowError):
+            good = False
+        if not good:
+            raise SpecError(f"out_gb must be a number of GB: {s['out_gb']!r}")
     for k, cast, what in (("quiet_min", int, "a whole number of minutes"), ("hours", float, "a number of hours")):
         v = s.get(k)
         if v is None:
             continue
         try:
             n = None if isinstance(v, bool) else cast(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             n = None
-        if n is None or n <= 0 or (cast is int and isinstance(v, float) and v != n):
+        if n is None or not 0 < n < math.inf or (cast is int and isinstance(v, float) and v != n):
             raise SpecError(f"{k} must be {what} above 0: {v!r}")
         s[k] = n
     v = s.get("resumable")
@@ -306,6 +313,17 @@ def _check_run(s):
         if b is None:
             raise SpecError(f"resumable must be true or false: {v!r}")
         s["resumable"] = b
+
+
+def kind_of(s):
+    return s.get("device") or schema.RECIPE_FIELDS["device"][1]
+
+
+def places(s, available):
+    """Order available machines by the submitted step. An explicit empty list permits no machine."""
+    order, allowed = s.get("step_place"), s.get("place")
+    names = available if order is None else [n for n in order if n in available]
+    return [n for n in names if allowed is None or n in allowed]
 
 
 def envs_of(s):
@@ -395,7 +413,7 @@ def outputs(s):
       workspace  present for workspace steps: list every file so only real deletions propagate
       logs     part log filename prefix (relative to the data dir)"""
     f = s.get("fetch") or {}
-    out = dict(outs=[os.path.normpath(o.strip("/")) for o in [s["out"]] + list(f.get("also") or [])],
+    out = dict(outs=schema.output_dirs(s),
                done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
                archive=bool(s.get("archive")), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
     if s.get("ws"):

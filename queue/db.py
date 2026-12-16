@@ -14,6 +14,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import frozen  # noqa: E402
 import proto  # noqa: E402
 
 NETFS = ("nfs", "nfs4", "lustre", "beegfs", "cifs", "smb3", "smbfs", "gpfs", "fuse.sshfs", "9p", "ceph", "glusterfs")
@@ -27,7 +28,7 @@ CREATE TABLE problem(id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE progress(t REAL NOT NULL, key TEXT NOT NULL, state TEXT, progress REAL, site TEXT, data TEXT, PRIMARY KEY(key, t));
 CREATE INDEX progress_t ON progress(t);
-CREATE TABLE stored(key TEXT PRIMARY KEY, t REAL NOT NULL);
+CREATE TABLE stored(key TEXT PRIMARY KEY);
 CREATE TABLE site(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE placed(site TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(site, key));
 CREATE TABLE linkset(id TEXT PRIMARY KEY, links TEXT NOT NULL);
@@ -35,16 +36,14 @@ CREATE TABLE relay(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE task(key TEXT PRIMARY KEY, ord INTEGER NOT NULL, nice INTEGER NOT NULL, exp TEXT, recipe TEXT, params TEXT NOT NULL,
                   spec TEXT, added REAL);
 CREATE TABLE claim(name TEXT PRIMARY KEY, info TEXT, t REAL NOT NULL);
-CREATE TABLE mark(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL, PRIMARY KEY(kind, name));
-CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
-CREATE INDEX line_name ON line(kind, name);
+CREATE TABLE mark(kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, name));
 CREATE TABLE switch(name TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, t REAL NOT NULL, until REAL, why TEXT, by TEXT,
                     PRIMARY KEY(name, target));
 CREATE TABLE intent(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT, args TEXT NOT NULL, state TEXT NOT NULL, t REAL NOT NULL,
                     deadline REAL, note TEXT, by TEXT);
 CREATE INDEX intent_state ON intent(state);
 """
-VERSION = 10
+VERSION = 11
 
 
 def path():
@@ -231,7 +230,10 @@ def get_meta(db, k, default=None):
     if db is None:
         return default
     r = db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
-    return json.loads(r[0]) if r else default
+    if not r:
+        return default
+    value = json.loads(r[0])
+    return frozen.unpack_plan(value) if frozen.is_plan(k) and value is not None else value
 
 
 def compact(db):
@@ -247,5 +249,7 @@ def compact(db):
 
 
 def set_meta(db, k, v):
-    db.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v, ensure_ascii=False)))
+    if frozen.is_plan(k) and v is not None:
+        v = frozen.pack_plan(v)
+    db.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v, ensure_ascii=False, separators=(",", ":"))))
 

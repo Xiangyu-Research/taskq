@@ -320,9 +320,18 @@ table). This file and `../README.md` refer to them by name.
 The hub queue and each executor queue are the same kind of queue (`queue/taskq.py`): `tasks.jsonl` has one task per line (nice `nice`,
 arrival `order`, key, recipe, params), `claims/<key>/` is a claim (heartbeat every `BEAT`, stale after `STALE_BEAT` without one), and
 there are records for failures, skips, missing inputs, releases and stops. Task states are in `proto.STATES`. The hub keeps the same
-records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `line`, `switch`, `intent`), each
+records in its database `taskq.db` instead of files (`queue/qstore.py`, tables `task`, `claim`, `mark`, `switch`, `intent`), each
 edit one transaction; executor queues stay files. Only the hub queue has a master switch (the `queue` row of `switch`); an executor's
 queue is always on (to stop a machine, `taskq drain`).
+
+The task row holds the submitted parameters and identity. The hub stores only the differences and explicit references
+to identical fields in the resolved definition. Reading a task restores the full definition without running the current
+plugins. Plans keep their own definitions even after a task leaves the queue. Skip records are lines in one mark per
+task in their original order. Database migration leaves active claims and their task rows untouched.
+
+The hub stores an assignment's executor once in `assigned`. Queue readers also expose it as `worker` and `host`.
+On an executor the job and host keep their distinct names. `taskq status --all --json` uses overview version 2
+(`proto.OVERVIEW_VERSION`). The worker commands `status --json` and `collect --json` use `proto.VERSION`.
 
 A failure has one record: `release --failed` writes `failtail/<key>` (`proto.FAIL_TAIL_FIELDS`) with the reason given and the last 50
 lines of the run's part log (each cut to 300 characters, about 8 KB at most; for progress bars only the text after the last carriage
@@ -420,8 +429,9 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
-`run_task.sh` runs the command once: the worker checks the GPU before claiming and handles a failure. A task's `res.wait_gpu` is
-accepted and ignored; it goes at the workspace cutover.
+`run_task.sh` runs the command once: the worker checks the GPU before claiming and handles a failure. Use `device` to choose a CPU or GPU worker.
+Older inputs with `res.wait_gpu` or a single GPU count still load. These hints are omitted from the execution requirements.
+Each GPU worker provides one GPU per task.
 
 #### Consumers
 

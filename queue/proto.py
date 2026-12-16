@@ -489,8 +489,8 @@ STATUS_DOC = (
         sources="where state was read and when", machines="each machine: reachable, GPUs, jobs", tasks="one entry per task, fields below",
         health="the last pass's problems (taskq problems --json fields)", code="code version")),
     ("each task (--all)", dict(
-        key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in", owner="always null",
-        out="output dir", checkpoint="always null (recipes do not name a checkpoint file)", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
+        key="task id", exp="experiment", recipe="recipe", params="parameters", names="experiment names filled in",
+        out="output dir", queue="its hub queue entry: rank, state, nice, assigned, note, worker, host (null: not queued)",
         copy="the best copy of its results: where, epochs, last, metrics", total="rounds in all", progress="fraction done (0-1)",
         eta="expected finish (seconds)", parts="training parts (part logs)", commits="code commits it ran with",
         word="where it is in plain words, as taskq status shows it", where="machine it runs on or waits at", since="started there (seconds; null unless running)")),
@@ -528,9 +528,10 @@ RELAY_EXPORT_TOP = ("version", "params", "files", "texts", "views", "outs", "cle
 RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
+OVERVIEW_VERSION = 2  # status --all --json is independent of the worker's frozen status --json protocol
 OVERVIEW_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "health", "code")
 OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers), null when the machine was not read
-OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "owner", "out", "checkpoint", "queue", "copy", "total", "progress",
+OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "out", "queue", "copy", "total", "progress",
                  "eta", "parts", "commits", "word", "where", "since")  # word, where, since (start on the executor, seconds; null unless running): taskstate.py (as taskq status shows it)
 OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "host")  # rank: position among unfinished tasks in the hub queue (1-based)
 # taskq wait (monitor/wait.py): --until name -> the task words (TASK_WORDS keys) that count as reached; a task in another settled word

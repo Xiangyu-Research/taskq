@@ -60,7 +60,8 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
 relay = {"relay-site-res": dict(name="site-res", time=NOW.timestamp(), tasks={A: dict(prog(epochs=300), metrics={})}, seglogs=[])}
 o = O.build(s, relay=relay)
 line = json.dumps(o, ensure_ascii=False, default=str)
-ok("top-level fields = proto.OVERVIEW_TOP, version matches", tuple(o) == proto.OVERVIEW_TOP and o["version"] == proto.VERSION)
+ok("overview v2 has no placeholder owner or checkpoint fields", tuple(o) == proto.OVERVIEW_TOP
+   and o["version"] == proto.OVERVIEW_VERSION == 2 and not {"owner", "checkpoint"}.intersection(proto.OVERVIEW_TASK))
 T = {t["key"]: t for t in o["tasks"]}
 ok("each task has the fields in proto.OVERVIEW_TASK", all(tuple(t) == proto.OVERVIEW_TASK for t in o["tasks"]))
 ok("each task has a word from taskstate (as taskq status shows it)", all(t["word"] in proto.TASK_WORDS.values() for t in o["tasks"]))
@@ -87,7 +88,7 @@ ok("jobs keep their fields (times in seconds) and carry about: plain.label of th
    and _J[2]["about"] == ["Other", "hub-cpu", None])
 ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in o["sources"]][-1] == ("relay-site-res", "relay"))
 ok("problems are empty when there is no health record", o["health"] == dict(checked=None, problems=[]))
-ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.VERSION)
+ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.OVERVIEW_VERSION)
 ok("the text table has every task", all(k in O.text(o) for k in keys))
 relay["relay-site-res"]["tasks"][A].update(state="claimed", since=123.0)
 T = {t["key"]: t for t in O.build(s, relay=relay)["tasks"]}

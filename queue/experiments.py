@@ -25,6 +25,7 @@ import cfg  # noqa: E402
 REPO = cfg.REPO  # the user's repo root
 import spec  # noqa: E402
 import schema  # noqa: E402
+from frozen import PLAN  # noqa: E402
 import recipes as R  # noqa: E402  the core recipes table; load it before an experiment table adds plugin dirs to sys.path, so a same-named plugin cannot replace it
 
 _cache = {}
@@ -272,9 +273,6 @@ def resolve_task(recipe, params, exp=None):
     return s
 
 
-PLAN = "experiment_plan"
-
-
 def queue_params(i):
     """Step instance -> parameters for the queue (recipe command). cmd and inputs_cmd were filled by flow/compile.py; {data} is
     left for the executor to expand."""
@@ -290,7 +288,7 @@ def queue_params(i):
         p["inputs_cmd"] = st["inputs_cmd"]
     if st.get("verify"):
         p["verify"] = st["verify"]
-    p.update({k: st[k] for k in schema.TIME_KEYS if st.get(k) is not None and st.get(k) is not False})
+    p.update(schema.time_params(st))
     return p
 
 

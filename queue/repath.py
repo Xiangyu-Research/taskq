@@ -86,7 +86,7 @@ def plan(db, mv, jobs_dir):
             hit.add(key)
             keys[key] = k2 or key
             rows.setdefault("task", []).append((key, dict(key=k2 or key, params=json.dumps(p2, ensure_ascii=False, sort_keys=True),
-                                                         spec=None if spec is None else json.dumps(s2, ensure_ascii=False, sort_keys=True))))
+                                                         spec=None if spec is None else json.dumps(s2, ensure_ascii=False, sort_keys=True, separators=(",", ":")))))
     taken = {r[0] for r in db.execute("SELECT key FROM task")} - set(keys)
     clash = sorted(k for k in keys.values() if k in taken)
     if clash:
@@ -97,11 +97,10 @@ def plan(db, mv, jobs_dir):
         if name in names or mv.name(name):
             a = (jload(info) or {}) if info else {}
             blockers.append(f"{orig.get(name) or name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
-    for t in ("mark", "line"):
-        for rid, name in db.execute(f"SELECT rowid, name FROM {t}"):
-            n2 = names.get(name) or mv.name(name)
-            if n2:
-                rows.setdefault(t, []).append((rid, dict(name=n2)))
+    for rid, name in db.execute("SELECT rowid, name FROM mark"):
+        n2 = names.get(name) or mv.name(name)
+        if n2:
+            rows.setdefault("mark", []).append((rid, dict(name=n2)))
     for site, key, body in db.execute("SELECT site, key, body FROM placed"):
         if key in hit or mv.key(key) or walk(jload(body), mv.any)[1]:
             blockers.append(f"{key}: its copy or inputs are on {site} (relay record)")

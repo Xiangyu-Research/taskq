@@ -691,7 +691,8 @@ def stranded(s, ctxs, now=None):
                 back.setdefault(n, []).extend([dict(op="drop", key=key), dict(op="release", key=key, why=f"{why}; handed back to the hub queue")])
                 continue
             try:
-                to = [x for x in refill.places(t["spec"]) if x != n and refill.eligible(x, t["spec"])[0]]
+                opts, _ = refill.destinations(t["spec"])
+                to = [x for x in opts if x != n and refill.eligible(x, t["spec"])[0]]
             except Exception:  # noqa: BLE001
                 to = []
             stuck[alert_id("site", n, "stranded", key)] = alert(

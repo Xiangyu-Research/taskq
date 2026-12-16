@@ -1,7 +1,7 @@
 """Where one task queue keeps its records (taskq.py reads and judges them the same way in both):
 
   FileStore: a queue dir (proto.QUEUE): every executor and a queue named by TASKQ_DIR.
-  DbStore:   the hub database's queue tables (db.py schema 5): the hub queue.
+  DbStore:   the hub database's queue tables (db.py): the hub queue.
 
 Both keep the same records under the same names (proto.safe(key)): a record file there is a row here, its text the row's
 body, so a record reads the same whichever store holds it. Only the hub queue has a master switch: the "queue" row in the switch
@@ -16,12 +16,12 @@ import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import frozen
 import proto
 from common import atomic_write, write_json
 
 Q = proto.QUEUE
 safe = proto.safe
-MANY = ("skips",)  # lines added per task (line rows); every other record kind is one per task (mark rows)
 COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
 
 
@@ -181,6 +181,13 @@ class FileStore:
         return True
 
 
+def claim_json(info):
+    """On the hub a take names the same executor three times. Keep distinct job and host names intact."""
+    if info.get("assigned") and info["assigned"] == info.get("worker") == info.get("host"):
+        info = {k: v for k, v in info.items() if k not in ("worker", "host")}
+    return json.dumps(info, ensure_ascii=False)
+
+
 class DbStore:
     db = True
 
@@ -221,7 +228,7 @@ class DbStore:
         for key, o, n, exp, recipe, params, spec, added in rows:
             t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
             if spec is not None:
-                t["spec"] = json.loads(spec)
+                t["spec"] = frozen.unpack_task(t, json.loads(spec))
             out.append(t)
         if any("spec" not in t for t in out):
             deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec'"))
@@ -234,7 +241,7 @@ class DbStore:
     def task_row(r):
         return (r["key"], int(r["order"]), int(r["nice"]), r.get("exp"), r.get("recipe"),
                 json.dumps(r.get("params"), ensure_ascii=False, sort_keys=True),
-                json.dumps(r["spec"], ensure_ascii=False, sort_keys=True) if r.get("spec") else None, r.get("added"))
+                frozen.task_json(r) if r.get("spec") else None, r.get("added"))
 
     def write_tasks(self, recs, path=None):
         """Replace the queue with recs: rows that changed are written, rows not in recs deleted."""
@@ -258,14 +265,11 @@ class DbStore:
             marks = {}
             for kind, name, body in self.q("SELECT kind, name, body FROM mark"):
                 marks.setdefault(kind, {})[name] = body
-            lines = {}
-            for kind, name, body in self.q("SELECT kind, name, body FROM line ORDER BY name, id"):
-                lines.setdefault(kind, {}).setdefault(name, []).extend(body.splitlines())
         finally:
             if outer:
                 c.rollback()
         old = getattr(self._local, "status", None)
-        self._local.status = SimpleNamespace(claims=claims, marks=marks, lines=lines)
+        self._local.status = SimpleNamespace(claims=claims, marks=marks)
         try:
             yield sorted(tasks, key=lambda t: (t["nice"], t["order"]))
         finally:
@@ -276,9 +280,14 @@ class DbStore:
         view = getattr(self._local, "status", None)
         r = view.claims.get(safe(key)) if view else self.q("SELECT info FROM claim WHERE name=?", (safe(key),)).fetchone()
         try:
-            return json.loads(r[0]) if r and r[0] is not None else None
+            info = json.loads(r[0]) if r and r[0] is not None else None
         except ValueError:
             return None
+        if not isinstance(info, dict):
+            return None
+        if info.get("assigned") and "worker" not in info and "host" not in info:
+            info["worker"] = info["host"] = info["assigned"]
+        return info
 
     def claim_made(self, key):
         view = getattr(self._local, "status", None)
@@ -295,7 +304,7 @@ class DbStore:
 
     def claim_new(self, key, info):
         return self.q("INSERT OR IGNORE INTO claim(name, info, t) VALUES(?,?,?)",
-                      (safe(key), json.dumps(info, ensure_ascii=False), time.time())).rowcount == 1
+                      (safe(key), claim_json(info), time.time())).rowcount == 1
 
     def claim_clear(self, key):
         with self.tx():
@@ -303,13 +312,16 @@ class DbStore:
                 return False
             body = self.get("deferred_spec", key)
             if body:
-                self.q("UPDATE task SET spec=? WHERE key=? AND spec IS NULL", (body, key))
+                row = self.q("SELECT exp, recipe, params FROM task WHERE key=? AND spec IS NULL", (key,)).fetchone()
+                if row:
+                    t = dict(key=key, exp=row[0], recipe=row[1], params=json.loads(row[2]), spec=json.loads(body))
+                    self.q("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(t), key))
                 self.drop("deferred_spec", key)
             return True
 
     def claim_put(self, key, info):
         self.q("INSERT INTO claim(name, info, t) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
-               (safe(key), json.dumps(info, ensure_ascii=False), time.time()))
+               (safe(key), claim_json(info), time.time()))
 
     def claim_drop(self, key):
         self.claim_clear(key)
@@ -323,7 +335,7 @@ class DbStore:
         return r[0] if r else None
 
     def put(self, kind, key, text):
-        self.q("INSERT OR REPLACE INTO mark(kind, name, body, t) VALUES(?,?,?,?)", (kind, safe(key), text, time.time()))
+        self.q("INSERT OR REPLACE INTO mark(kind, name, body) VALUES(?,?,?)", (kind, safe(key), text))
 
     def drop(self, kind, key):
         return self.q("DELETE FROM mark WHERE kind=? AND name=?", (kind, safe(key))).rowcount > 0
@@ -335,32 +347,33 @@ class DbStore:
         return {r[0] for r in self.q("SELECT name FROM mark WHERE kind=?", (kind,))}
 
     def add_line(self, kind, key, line):
-        self.q("INSERT INTO line(kind, name, body, t) VALUES(?,?,?,?)", (kind, safe(key), line, time.time()))
+        self.q("INSERT INTO mark(kind, name, body) VALUES(?,?,?) ON CONFLICT(kind, name) DO UPDATE SET body=body || excluded.body",
+               (kind, safe(key), line + "\n"))
 
     def lines(self, kind, key=None):
-        view = getattr(self._local, "status", None)
-        if view:
-            rows = view.lines.get(kind, {})
-            return rows.get(safe(key), []) if key else [ln for group in rows.values() for ln in group]
         if key:
-            rows = self.q("SELECT body FROM line WHERE kind=? AND name=? ORDER BY id", (kind, safe(key)))
-        else:
-            rows = self.q("SELECT body FROM line WHERE kind=? ORDER BY name, id", (kind,))
-        return [ln for r in rows for ln in r[0].splitlines()]
+            return (self.get(kind, key) or "").splitlines()
+        view = getattr(self._local, "status", None)
+        bodies = view.marks.get(kind, {}).values() if view else (
+            body for body, in self.q("SELECT body FROM mark WHERE kind=? ORDER BY name", (kind,)))
+        return [line for body in bodies for line in body.splitlines()]
 
     def keep_lines(self, kind, key, keep):
-        with self.tx() as c:
-            rows = c.execute("SELECT id, body FROM line WHERE kind=? AND name=? ORDER BY id", (kind, safe(key))).fetchall()
-            if not rows:
+        with self.tx():
+            lines = self.lines(kind, key)
+            if not lines:
                 return None
-            gone = [(i,) for i, body in rows if not keep(body)]
-            c.executemany("DELETE FROM line WHERE id=?", gone)
-        return len(rows), len(rows) - len(gone)
+            kept = [ln for ln in lines if keep(ln)]
+            if kept:
+                self.put(kind, key, "".join(ln + "\n" for ln in kept))
+            else:
+                self.drop(kind, key)
+            return len(lines), len(kept)
 
     def forget(self, key, kinds):
         with self.tx() as c:
             for kind in (*kinds, "deferred_spec"):
-                c.execute(f"DELETE FROM {'line' if kind in MANY else 'mark'} WHERE kind=? AND name=?", (kind, safe(key)))
+                self.drop(kind, key)
             c.execute("DELETE FROM claim WHERE name=?", (safe(key),))
 
     def enabled(self):

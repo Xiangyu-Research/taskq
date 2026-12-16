@@ -53,6 +53,11 @@ ok("places: the step's place in the experiment table is followed (infer: slurm f
 ok("places: then intersected with the spec's place", R.places(dict(step="infer", step_place=E.place_of("infer"), place=["site-res"])) == ["site-res"])
 ok("places: a submitted preference takes precedence over any later table edit",
    R.places(dict(step="infer", step_place=["site-slurm2"])) == ["site-slurm2"])
+ok("place filters available machines in their order, step_place sets preference, empty intersections never fall back",
+   R.places(dict(place=["site-slurm", "site-res"])) == ["site-res", "site-slurm"]
+   and R.places(dict(place=["site-res", "site-slurm"], step_place=["site-slurm", "site-res"])) == ["site-slurm", "site-res"]
+   and not R.places(dict(place=["site-res"], step_place=["site-slurm"]))
+   and not R.places(dict(place=[])) and not R.places(dict(step_place=[])))
 cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
 for place in ("site-slurm2", ["site-slurm2"]):
     sp = R.S.resolve("command", dict(cmd, place=place))
@@ -95,6 +100,10 @@ def three():
 
 got, res = pick([ctq("l/1", hours=80, place=["site-slurm", "site-res"])], three())
 ok("hours above an executor's job time limit: sent where it fits (resident) instead", got == {"l/1": "site-res"})
+ok("placement, move and stranded task hints use the same time limits and continuation rule",
+   R.destinations(dict(hours=80, place=["site-res", "site-slurm"])) == (["site-res"], {"site-slurm": 72})
+   and R.destinations(dict(hours=72, place=["site-slurm"])) == (["site-slurm"], {})
+   and R.destinations(dict(hours=80, resume=["ckpt"], place=["site-slurm"])) == (["site-slurm"], {}))
 got, res = pick([ctq("l/2", hours="80", place=["site-slurm", "site-slurm2"])], three())
 ok("hours above every allowed executor's job time limit: not sent, why names the limits and resumable",
    got == {} and "needs about 80 h" in res["why"]["l/2"] and "site-slurm (72 h)" in res["why"]["l/2"]

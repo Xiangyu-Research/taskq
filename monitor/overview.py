@@ -3,7 +3,7 @@
 
     python3 monitor/overview.py [--json] [--no-remote]     --no-remote: only this machine
 
---json prints one line of JSON with fields per proto.OVERVIEW_* (add-only). Each task: queue, copy, total, progress, eta, parts.
+--json prints one line of JSON with fields per proto.OVERVIEW_*. Each task: queue, copy, total, progress, eta, parts.
 """
 import argparse
 import json
@@ -143,8 +143,7 @@ def build(s, relay=None):
         parts = parts_of(seglogs, key, sp)
         tasks.append(dict(
             key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
-            names=E.jsonable(fields.get("names") or {}), owner=None, out=out,
-            checkpoint=None,
+            names=E.jsonable(fields.get("names") or {}), out=out,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),
                       epochs=epochs,
@@ -154,7 +153,7 @@ def build(s, relay=None):
             total=total, progress=pg["frac"], eta=eta.strftime("%Y-%m-%d %H:%M") if eta else None,
             parts=parts, commits=list(dict.fromkeys(p["commit"] for p in parts if p["commit"] and p["trained"])),
             word=words[key]["word"], where=words[key]["where"], since=words[key]["since"]))
-    return dict(version=proto.VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
+    return dict(version=proto.OVERVIEW_VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
                 data=dict(machine=M.store(), path=M.data()),
                 queue=dict(enabled=bool(q and q.get("enabled")), readable=q is not None), sources=src_info, machines=machines,
                 tasks=tasks, health=health_view(), code=s.get("code") or {})

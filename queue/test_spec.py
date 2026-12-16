@@ -82,13 +82,16 @@ ok("command: missing cmd is an error", raises(lambda: S.resolve("command", {"key
 # ---------------- common spec fields ----------------
 G = dict(key="guest/x", cmd="python3 t.py", env="base", out="guest/x", done="DONE")
 g = S.resolve("command", dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
-ok("spec: inputs (string becomes a list), res converted to numbers, resume becomes a list", g["inputs"] == ["guest/in"]
-   and g["res"] == {"gpus": 1, "mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
+ok("spec: inputs and resume become lists, device alone selects GPU", g["inputs"] == ["guest/in"]
+   and g["device"] == "gpu" and g["res"] == {"mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
 g0 = S.resolve("command", G)
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
    and g0["place"] is None and g0["inputs"] == [])
-ok("res.gpus > 1 -> error (a worker gives one GPU)", raises(lambda: S.resolve("command", dict(G, res={"gpus": 2}))))
+ok("invalid GPU counts rejected in new and received specs",
+   all(raises(lambda: S.resolve("command", dict(G, res={"gpus": v}))) for v in (2, "2", -1, 1.5))
+   and raises(lambda: S.from_sent(dict(S.sendable(g), res={"gpus": 2}))))
+ok("unknown devices fail at submission", raises(lambda: S.resolve("command", dict(G, device="gup"))))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
    and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]
    and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"cpus": 8, "mem": "32G", "gpu_mem": 20}, 16, 64 * 1024, 80)[0]
@@ -96,9 +99,14 @@ ok("fits: unstated items are not checked; CPU, memory or GPU memory over the lim
 ok("spec: bad res field, not a number, bad mem format -> error", raises(lambda: S.resolve("command", dict(G, res={"gpu": 1})))
    and raises(lambda: S.resolve("command", dict(G, res={"cpus": "many"})))
    and raises(lambda: S.resolve("command", dict(G, res={"mem": "lots"}))))
-w = S.resolve("command", dict(G, res={"wait_gpu": "120"}))
-ok("spec: res.wait_gpu is accepted and ignored (no shell line for it)",
-   w["res"] == {"wait_gpu": 120} and "WAIT_GPU" not in S.shell_lines(w, "/d"))
+legacy = {"wait_gpu": "120", "gpus": 1, "cpus": "2"}
+w = S.resolve("command", dict(G, device="cpu", res=legacy))
+ok("legacy GPU hints are kept in submitted params only, preserving device and other requirements",
+   w["res"] == {"cpus": 2} and w["device"] == "cpu" and w["params"]["res"] == legacy
+   and "WAIT_GPU" not in S.shell_lines(w, "/d") and S.from_sent(dict(S.sendable(w), res=legacy)) == S.sendable(w))
+ok("non-finite capacity and duration values fail at submission",
+   all(raises(lambda: S.resolve("command", dict(G, **v))) for v in
+       (dict(hours="nan"), dict(hours="inf"), dict(out_gb="inf"), dict(res={"gpu_mem": "nan"}), dict(res={"cpus": 2.5}))))
 ok("spec: .. in inputs -> error", raises(lambda: S.resolve("command", dict(G, inputs=["../etc"]))))
 ok("bad task names -> error (.., --help, newline, space, empty part); ordinary names pass",
    all(raises(lambda k=k: S.resolve("command", dict(G, key=k))) for k in ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"))
@@ -136,7 +144,7 @@ ok("params named data or repo (expanded at run time) -> error", raises(lambda: S
    and raises(lambda: S.resolve("command", dict(G, repo="r"))))
 ok("spec: unknown progress -> error", raises(lambda: S.resolve("command", dict(G, progress="tqdm"))))
 ok("toy: also resume, one GPU, inputs copied locally, progress read by the plugin's reader", s["resume"]
-   and s["res"] == {"gpus": 1, "local_inputs": 1} and s["progress"] == "toy_log"
+   and s["res"] == {"local_inputs": 1} and s["device"] == "gpu" and s["progress"] == "toy_log"
    and s["pick"] == s["verify"] == "toy" and s["trained"] == [": Epoch time:"])
 sl = S.shell_lines(s, "/d").splitlines()
 ok("shell: TASK_INPUTS holds absolute input paths (array), TASK_LOCAL follows res.local_inputs", f"TASK_INPUTS=(/d/prepared/{s['params']['ds'] if 'params' in s else s['inputs'][0].split('/')[-1]})" in sl

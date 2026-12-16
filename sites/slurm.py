@@ -170,7 +170,8 @@ def distribute(qos, counts, room, kind):
 
 def training(tq):
     """Number of claimed (running) tasks in the queue that need a GPU."""
-    return sum(1 for t in tq["tasks"] if t["state"] == proto.S_CLAIMED and (t.get("spec") or {}).get("device", "gpu") == "gpu")
+    from spec import kind_of
+    return sum(1 for t in tq["tasks"] if t["state"] == proto.S_CLAIMED and kind_of(t.get("spec") or {}) == "gpu")
 
 
 def topup_plan(tq, counts, qos, worker=None):

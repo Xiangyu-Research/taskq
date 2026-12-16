@@ -124,17 +124,16 @@ def _target(t, to, restart, verb):
     if sp is None:
         return f"{t['key']}: its spec cannot be read ({t.get('bad')})"
     try:
-        opts = refill.places(sp)
+        opts, limits = refill.destinations(sp)
     except Exception as e:  # noqa: BLE001
         return f"{t['key']}: {e}"
+    if to in limits:
+        return f"{t['key']} cannot go to {to}: it {refill.long_why(sp, {to: limits[to]})}"
     if to not in opts:
         return f"{t['key']} cannot go to {to} (its place and {refill.kind_of(sp)} workers allow: {', '.join(opts) or 'none'})"
     _, why = refill.eligible(to, sp)
     if why:
         return f"{t['key']} cannot go to {to}: {why}"
-    long_ = refill.too_long(sp, [to])
-    if long_:
-        return f"{t['key']} cannot go to {to}: it {refill.long_why(sp, long_)}"
     held = [n for n in _holders(t["key"]) if n != to]
     if held and not restart:
         return (f"{t['key']} is half-done on {', '.join(held)}; {verb} would start it over on {to} "

@@ -112,7 +112,7 @@ ok("... which really holds each kind of record (stopped, failure with its tail t
    and sf["tasks"][kf[1]]["fail_tail"] and not sf["tasks"][kf[1]]["worker"] and sf["tasks"][kf[2]]["worker"] == "siteC",
    json.dumps(sf, default=str)[:800])
 c = sqlite3.connect(DB[1])
-kinds = {k for (k,) in c.execute("SELECT DISTINCT kind FROM mark")} | {k for (k,) in c.execute("SELECT DISTINCT kind FROM line")}
+kinds = {k for (k,) in c.execute("SELECT DISTINCT kind FROM mark")}
 c.close()
 ok("the database keeps them as rows of the queue tables", {"stopped", "released", "failtail"} <= kinds and "failures" not in kinds, kinds)
 
@@ -133,6 +133,36 @@ a, b = norm(status(H)), norm(status(HD))
 ok("a claim made but never written, an hour old: the same state in both", a == b and a["tasks"][key]["state"] == b["tasks"][key]["state"], (a, b))
 ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", key)[0] == 0
    and status(HD)["tasks"][0]["worker"] == "siteZ")
+
+import qstore  # noqa: E402
+
+claims = qstore.DbStore(HD[1])
+
+
+def saved_claim():
+    data, made = claims.q("SELECT info, t FROM claim WHERE name=?", (proto.safe(key),)).fetchone()
+    return json.loads(data), made
+
+
+raw, made = saved_claim()
+ok("a hub assignment stores the executor once and keeps its token", raw["assigned"] == "siteZ" and raw["token"]
+   and "worker" not in raw and "host" not in raw)
+original = dict(raw, worker="siteZ", host="siteZ")
+row = status(HD)["tasks"][0]
+ok("the claimant sees the same fields via single and batch reads", claims.claim(key) == original and
+   all(row[field] == "siteZ" for field in ("worker", "host", "assigned")) and "claim_token" not in row)
+claims.q("UPDATE claim SET info='[]'")
+ok("invalid claim data does not lose the creation time", claims.claim(key) is None and claims.claim_made(key) == made)
+claims.q("UPDATE claim SET info=?", (json.dumps(original),))
+ok("an existing assignment is read untouched", claims.claim(key) == original and saved_claim() == (original, made))
+assert not tq(HD, "beat", "--worker", "siteZ", key)[0]
+renewed, t = saved_claim()
+ok("a heartbeat removes only the two duplicate names and updates beat", t == made and renewed == dict(raw, beat=renewed["beat"])
+   and renewed["beat"] > raw["beat"])
+job = dict(original, worker="job1", host="node")
+claims.claim_put(key, job)
+ok("distinct worker and host are preserved", saved_claim() == (job, made) and claims.claim(key) == job)
+claims.conn().close()
 
 # ---- 3. hub_db() ----
 probe = "import qstore; print(type(qstore.hub_db()).__name__)"

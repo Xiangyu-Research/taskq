@@ -12,6 +12,5 @@ RECIPES = {
         done=["DONE"],
         progress="progress_json",
         resume=["ckpt.json"],
-        res=dict(gpus=1),
     ),
 }

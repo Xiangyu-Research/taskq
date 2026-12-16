@@ -463,7 +463,11 @@ dbv(0)
 rc, out, err = run("--apply", real=True)
 ok("an unversioned database with tables is refused", rc == 1 and "tables with no schema version" in out + err and dbv() == 0)
 c9 = sqlite3.connect(DBP, isolation_level=None)
-c9.executescript("""CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
+c9.executescript("""
+ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
+ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
+CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
+CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
 INSERT INTO notice VALUES('board', 'the board is stale', '2026-11-20 10:00:05', NULL, 1);
 INSERT INTO notice VALUES('later', 'look at run 2', '2026-11-20 10:00:00', '2026-11-20 12:00:00', 0);
 INSERT INTO problem VALUES('notice:board', '{"msg": "the board is stale", "level": "normal", "first": "2026-11-20 10:00", "notified": true}');
@@ -475,7 +479,7 @@ c9.close()
 t9 = tree()
 rc, out, err = run(real=True)
 ok(f"a schema 9 hub database: listed with what --apply would change, nothing changed ({out.strip()[-500:]} {diff(t9, tree())})",
-   rc == 0 and "schema 9, --apply brings it to schema 10" in out and "2 notices become posted problems (board, later)" in out
+   rc == 0 and f"schema 9, --apply brings it to schema {D.VERSION}" in out and "2 notices become posted problems (board, later)" in out
    and "2 hold / GPU pad off switches removed" in out and diff(t9, tree()) == [] and dbv() == 9)
 os.environ["TASKQ_DRY"] = "1"
 cd = D.connect(create=True)
@@ -487,7 +491,7 @@ os.environ["TASKQ_DB"] = DBP
 c9 = sqlite3.connect(DBP)
 real_tabs = {r[0] for r in c9.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 c9.close()
-ok(f"... a read-only command (TASKQ_DRY) reads it through a private copy upgraded to schema 10, the database itself untouched ({dry} {dry_p})",
+ok(f"... a read-only command (TASKQ_DRY) reads it through a private copy upgraded to schema {D.VERSION}, the database itself untouched ({dry} {dry_p})",
    dry == (D.VERSION, ["posted:board", "posted:later"]) and dry_p != DBP and dbv() == 9 and "notice" in real_tabs)
 n = set(os.listdir(SNAPS))
 rc, out, err = run("--apply", real=True)
@@ -497,9 +501,9 @@ sw = sorted(r[0] for r in c9.execute("SELECT name FROM switch"))
 tabs = {r[0] for r in c9.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 c9.close()
 bd, lt = pr.get("posted:board", {}), pr.get("posted:later", {})
-ok(f"... --apply: a snapshot, schema 10, notices are posted problems (text, first, notified, push, --at as its after kept), "
+ok(f"... --apply: a snapshot, schema {D.VERSION}, notices are posted problems (text, first, notified, push, --at as its after kept), "
    f"hold and GPU pad switches gone, the notice table dropped ({out.strip()[-300:]} {err.strip()[-300:]} {pr} {sw})",
-   rc == 0 and set(os.listdir(SNAPS)) - n and dbv() == 10 and set(pr) == {"posted:board", "posted:later"}
+   rc == 0 and set(os.listdir(SNAPS)) - n and dbv() == D.VERSION and set(pr) == {"posted:board", "posted:later"}
    and bd.get("msg") == "the board is stale" and bd.get("first") == "2026-11-20 10:00" and bd.get("notified") is True
    and bd.get("push") is True and bd.get("posted") == "2026-11-20 10:00:05" and bd.get("after") == 0
    and lt.get("push") is False and lt.get("after") == 120 and lt.get("notified") is False

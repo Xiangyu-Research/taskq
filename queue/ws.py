@@ -15,6 +15,7 @@ import re
 import shlex
 
 import common as C
+import frozen
 import proto as P
 import schema
 
@@ -89,11 +90,13 @@ def params_for(path, step, steps, data, label=None):
     s = steps[step - 1]
     root, token = directory(path), step_id(path, step)
     p = dict(key=key_of(path, step), ws=root, step=token, n=len(steps), cmd=step_cmd(schema.strings(s["cmd"]), token),
-             env=schema.strings(s["env"]), out=exec_rel(root, data), done=[done_rel(token)], device=s.get("device") or "gpu")
-    for k in ("res", "place", "out_gb", "vars", "progress"):
+             env=schema.strings(s["env"]), out=exec_rel(root, data), done=[done_rel(token)], device=s["device"])
+    if s.get("place") is not None:
+        p["place"] = s["place"]
+    for k in ("res", "out_gb", "vars", "progress"):
         if s.get(k):
             p[k] = s[k]
-    p.update({k: s[k] for k in schema.TIME_KEYS if s.get(k) is not None and s.get(k) is not False})
+    p.update(schema.time_params(s))
     if label:
         p["label"] = label
     if s.get("name"):
@@ -277,7 +280,7 @@ def put_linked(path, dirs):
 
 
 def plan_key(path):
-    return P.WS_RECIPE + ":" + path
+    return frozen.WS_PREFIX + path
 
 
 def saved(path, db=None):
@@ -407,9 +410,8 @@ def freeze(path, w, data, warnings=None, db=None):
         steps.append(sp)
         if warnings is not None and sp.get("hours"):
             import refill
-            opts = refill.places(sp)
-            limits = refill.too_long(sp, opts)
-            if opts and set(opts) <= set(limits):
+            opts, limits = refill.destinations(sp)
+            if not opts and limits:
                 name = f" ({p['name']})" if p.get("name") else ""
                 warnings.append(f"step {i}{name} {refill.long_why(sp, limits)}")
     plan = dict(steps=steps, needs=needs)
@@ -472,11 +474,11 @@ def describe(nice, p):
     _, i = step_source(p["ws"], p["step"])
     bits = [f"step {i}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
             f"env {','.join(p['env'])}" if p["env"] else "no env"]
-    if p.get("place"):
-        bits.append(f"place {','.join(p['place'])}")
-    for k in ("res", "vars"):
-        if p.get(k):
-            bits.append(f"{k} " + ",".join(f"{n}={v}" for n, v in p[k].items()))
+    if p.get("place") is not None:
+        bits.append(f"place {','.join(p['place']) or 'none'}")
+    for k, values in (("res", schema.resources(p.get("res") or {})), ("vars", p.get("vars"))):
+        if values:
+            bits.append(f"{k} " + ",".join(f"{n}={v}" for n, v in values.items()))
     bits.append(f"out_gb {p['out_gb']}")
     bits += [f"{k} {p[k]}" for k in ("progress", "quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))

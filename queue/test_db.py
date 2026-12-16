@@ -267,4 +267,66 @@ os.environ.pop("TASKQ_DRY")
 D._DRY.clear()
 os.environ["TASKQ_DB"] = live_db
 
+# Schema 10 had timestamps on every mark and stored key, plus a separate table of skip lines.
+import frozen  # noqa: E402
+import migrate  # noqa: E402
+import qstore  # noqa: E402
+
+path = os.path.join(T, "queue-v10.db")
+old = D.connect(create=True, p=path)
+old.executescript("""
+ALTER TABLE stored ADD COLUMN t REAL NOT NULL;
+ALTER TABLE mark ADD COLUMN t REAL NOT NULL;
+CREATE TABLE line(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, t REAL NOT NULL);
+CREATE INDEX line_name ON line(kind, name);
+INSERT INTO stored VALUES('a', 1);
+INSERT INTO mark VALUES('released', 'a', 'released before upgrade', 2);
+INSERT INTO line VALUES(3,'skips','a','second',4), (1,'skips','a','first',3), (2,'skips','b','other',3);
+INSERT INTO claim VALUES('run__1','{"assigned":"s","token":"original"}',123);
+PRAGMA user_version=10;
+""")
+params = dict(cmd="echo hello", res=dict(gpus=1, wait_gpu=1))
+for i, key in enumerate(("queued", "run/1")):
+    sp = dict(key=key, exp=None, recipe="command", params=params, **params)
+    old.execute("INSERT INTO task VALUES(?,?,0,NULL,'command',?,?,1)", (key, i, json.dumps(params), json.dumps(sp)))
+old.execute("INSERT INTO meta VALUES(?,?)", (frozen.PLAN, "broken"))
+
+
+def busy():
+    return (old.execute("SELECT * FROM task WHERE key='run/1'").fetchone(), old.execute("SELECT * FROM claim").fetchone())
+
+
+before = busy()
+try:
+    migrate.upgrade_db(old, print)
+except ValueError:
+    pass
+ok("a malformed plan rolls back the entire schema change, including skip lines",
+   D.user_version(old) == 10 and len(list(old.execute("SELECT * FROM line"))) == 3 and busy() == before)
+node = dict(id="run/1", scope="source", rule="command", inputs=[], outputs=["out"], spec=dict(sp, out="out", step=None, inputs=[]))
+plan = dict(nodes={"run/1": node}, external=[])
+old.execute("UPDATE meta SET v=? WHERE k=?", (json.dumps(plan), frozen.PLAN))
+migrate.upgrade_db(old, print)
+n = old.total_changes
+migrate.upgrade_db(old, print)
+ok("upgrade is idempotent and leaves the active task and claim byte-identical", busy() == before and old.total_changes == n)
+ok("result keys and marks survive without their write times or a second table",
+   EV.stored(old) == {"a"} and old.execute("SELECT * FROM mark WHERE kind='released'").fetchone() == ("released", "a", "released before upgrade")
+   and not list(old.execute("SELECT name FROM sqlite_master WHERE name IN ('line','line_name')"))
+   and list(old.execute("SELECT * FROM stored")) == [("a",)] and old.execute("PRAGMA integrity_check").fetchone() == ("ok",))
+store = qstore.DbStore(path)
+row = store.read_tasks(key="queued")[0][0]
+node["spec"]["res"] = {}
+ok("unclaimed task and independent plan restore all but obsolete execution hints",
+   row["params"] == params and row["spec"] == dict(sp, key="queued", res={}) and D.get_meta(old, frozen.PLAN) == plan)
+store.add_line("skips", "a", "third")
+with store.status_reads():
+    ok("an old skip list stays ordered across new appends and batched reads", store.lines("skips", "a") == ["first", "second", "third"])
+ok("clear skips selectively without losing another task or another mark",
+   store.keep_lines("skips", "a", lambda line: line == "second") == (3, 1) and store.lines("skips", "a") == ["second"]
+   and store.keep_lines("skips", "a", lambda _: False) == (1, 0) and store.lines("skips") == ["other"]
+   and store.get("released", "a") == "released before upgrade")
+store.conn().close()
+old.close()
+
 fixture.finish()

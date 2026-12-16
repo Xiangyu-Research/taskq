@@ -24,7 +24,7 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
 A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches), and
 jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
-A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.too_long: a task with hours
+A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.destinations: a task with hours
 above it goes elsewhere unless resumable), and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
 came from one of machine name's workers (mtab.machine_of_jobtag, for display).
 """

@@ -84,8 +84,8 @@ ws.put_linked(W, [os.path.join(OLD, "proj", "w0")])
 d = db()
 with D.tx(d):
     d.execute("INSERT INTO progress(t, key, state) VALUES(?, ?, 'done')", (time.time(), K1))
-    d.execute("INSERT INTO stored(key, t) VALUES(?, ?)", (K1, time.time()))
-    d.execute("INSERT INTO mark(kind, name, body, t) VALUES('released', ?, 'x', ?)", (P.safe(K1), time.time()))
+    d.execute("INSERT INTO stored(key) VALUES(?)", (K1,))
+    d.execute("INSERT INTO mark(kind, name, body) VALUES('released', ?, 'x')", (P.safe(K1),))
     d.execute("INSERT INTO intent(kind, key, args, state, t) VALUES('move', ?, ?, 'active', ?)",
               (K1, json.dumps({"from": os.path.join(W, "sub")}), time.time()))
 events.add("test", "step 1 ran", key=K1)

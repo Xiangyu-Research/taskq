@@ -79,12 +79,35 @@ PROJECT_PATHS = ("config", "plugins", "experiments", "bundle")  # relative to th
 _INPUTS_CMD = ("str?", None, "command that prints inputs too (one path per line relative to the data dir), run on the store to list what to send")
 _VERIFY = ("str?", None, "recipes.py VERIFY function that checks fetched results on the store (None = the done markers only)")
 _DEVICE = ("device", "gpu", "gpu (needs a GPU) or cpu (CPU only)")
-_PLACE = ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device")
+_PLACE = ("strs?", None, "allowed executors, None allows any executor with a worker of its device")
+RESOURCE_KEYS = ("cpus", "mem", "gpu_mem", "local_inputs")
+_RES = ("dict", {}, f"resources: {', '.join(RESOURCE_KEYS)} (local_inputs=1 copies inputs to node-local disk after start)")
 _OUT_GB = ("num?", None, "roughly how many GB of output (leaves room when choosing a machine; None = proto.OUT_GB)")
-_QUIET_MIN = ("int?", None, "minutes with no change in its log or output dir after which the worker stops it as stalled; None = the worker's limit, 30 min")
-_HOURS = ("num?", None, "roughly how many hours one run takes; an executor whose job time limit is shorter does not get it unless resumable")
-_RESUMABLE = ("bool", False, "a run stopped part way continues from its own checkpoint, so a job time limit shorter than hours is fine")
-TIME_KEYS = ("quiet_min", "hours", "resumable")  # step fields a task spec takes as written when set (advance.py, ws.py)
+_TIME = {
+    "quiet_min": ("int?", None, "minutes without log or output updates before stopping a stalled task, None uses the worker's limit"),
+    "hours": ("num?", None, "estimated hours per run, checked against job limits unless the task can resume"),
+    "resumable": ("bool", False, "continues from its own checkpoint, so a shorter job limit is fine (resume patterns count too)"),
+}
+
+
+def time_params(step):
+    """Step limits carried into both workspace and experiment submissions."""
+    return {k: step[k] for k in _TIME if step.get(k) is not None and step.get(k) is not False}
+
+
+def output_dirs(sp):
+    """The main output followed by the extra directories returned with it."""
+    also = (sp.get("fetch") or {}).get("also") or []
+    return [os.path.normpath(o.strip("/")) for o in [sp["out"], *also]]
+
+
+def resources(res):
+    """Execution requirements of a validated spec. Device selects the worker. Old GPU hints survive only in the original params."""
+    out = dict(res)
+    out.pop("wait_gpu", None)
+    if out.get("gpus") in (None, 0, 1, "0", "1"):
+        out.pop("gpus", None)
+    return out
 
 
 # ---------------- experiment table (each module in .taskq.toml's experiments: EXPERIMENTS, FINAL) ----------------
@@ -113,19 +136,17 @@ STEP_FIELDS = {
     "verify": _VERIFY,
     "env": ("strs", REQUIRED, "env name (one or several; may use {param} like cmd)"),
     "device": _DEVICE,
-    "res": ("dict", {}, "resources (recipes.py res)"),
+    "res": _RES,
     "out_gb": _OUT_GB,
     "temp": ("strs", (), "temp files under the first output (wildcards; dir/** for everything under a dir; never a done marker): after "
                          "every step using them is done and they are fetched, the store deletes them and records it in the event log"),
     "rerun": ("bool", False, "redo when an input is newer than the output"),
     "nice": ("int", 0, "nice in the hub queue"),
     "only": ("dict?", None, "per-task steps: only for tasks where each takes these values ({param: [values...]})"),
-    "place": ("strs?", None, "executors it may run on, in preference order; None = any executor with a worker of its device (read again every pass)"),
+    "place": ("strs?", None, "allowed executors in preference order, frozen at submission"),
     "label": ("str?", None, "plain name in pushes and progress reports; None = the step name"),
     "quiet": ("bool", False, "left out of progress reports"),
-    "quiet_min": _QUIET_MIN,
-    "hours": _HOURS,
-    "resumable": _RESUMABLE,
+    **_TIME,
 }
 
 
@@ -143,7 +164,7 @@ RECIPE_FIELDS = {
     "log": ("str?", "*.log", "logs under out (glob): how long since the last update judges whether someone is working"),
     "progress": ("str?", None, "progress reader (spec.py PROGRESS, readers/ plugins); `None` or `progress_json`: out/PROGRESS.json if the command writes it"),
     "resume": ("strs?", None, "checkpoints under out (glob): any one means progress, kept there on release for the same machine to continue; None = none"),
-    "res": ("dict", {}, "resources: gpus, cpus, mem, gpu_mem, local_inputs (1 = copy to node-local disk after start)"),
+    "res": _RES,
     "info": ("str?", None, "training settings reader (ledger params column)"),
     "metrics": ("dict", {}, "ledger validation metrics: {column: (JSON file under out, key path)}"),
     "inputs": ("strs", [], "inputs that must exist on the executor (relative to the data dir, wildcards allowed): transferred before sending, checked again before start; an experiment step's inputs are these"),
@@ -158,12 +179,10 @@ RECIPE_FIELDS = {
                             "DONE_LINE count too)"),
     "place": _PLACE,
     "device": _DEVICE,
-    "step": ("str?", None, "experiment step name (steps added by advance have it; training is None): its place is the step's, read from the experiment table"),
+    "step": ("str?", None, "experiment step name, None for training"),
     "out_gb": _OUT_GB,
     "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and the whole copy comes back to the workspace dir"),
-    "quiet_min": _QUIET_MIN,
-    "hours": _HOURS,
-    "resumable": ("bool", False, "a run stopped part way continues from its own checkpoint, so a job time limit shorter than hours is fine (resume set counts too)"),
+    **_TIME,
 }
 RECIPE_KEYS = ("params",)
 
@@ -179,16 +198,14 @@ WS_STEP_FIELDS = {
     "env": ("strs", [], "env name (one or several: the worker must have all, the first is activated), or an env file in the workspace (.yml / .yaml, an env spec); none = the worker's own shell"),
     "device": _DEVICE,
     "vars": ("strmap", {}, "env vars for its commands; values may use {data} (the executor's data dir), as a recipe's vars"),
-    "res": ("dict", {}, "resources, as a recipe's res"),
+    "res": _RES,
     "place": _PLACE,
     "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),
     "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
     "after": ("strs", [], "prerequisites by name; each must be an earlier step in this pipeline"),
     "gather": ("bool", False, "run once after all parameter combinations; gather steps must come last"),
     "progress": RECIPE_FIELDS["progress"],
-    "quiet_min": _QUIET_MIN,
-    "hours": _HOURS,
-    "resumable": _RESUMABLE,
+    **_TIME,
 }
 
 

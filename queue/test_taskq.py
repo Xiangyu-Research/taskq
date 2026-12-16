@@ -672,7 +672,7 @@ check("add --recipe command: a command task with its params", rc == 0 and len(tf
       and tf[0]["recipe"] == "command" and tf[0]["nice"] == 40)
 sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
 check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
-      and sf["res"] == dict(gpus=1, cpus=8, mem="32G") and sf["resume"] == ["ckpt_*.pt"])
+      and sf["res"] == dict(cpus=8, mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"] and sf["resume"] == ["ckpt_*.pt"])
 check("add --recipe command: without verify or pick given, inputs go whole and only done markers are checked (not added to params)",
       sf["verify"] is None and sf["pick"] is None and "verify" not in tf[0]["params"])
 for k in ("b", "c"):

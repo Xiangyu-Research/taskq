@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How tasks are sent to executors (choose, Site); queue/relay.py calls this each pass. How many workers to start is each executor
-type's plan (sites/executors.py), which may use the type-neutral counts here (unclaimed). The rules are described in queue/README.md;
-places come from the experiment table's step place (read again every pass).
+type's plan (sites/executors.py), which may use the type-neutral counts here (unclaimed). The rules are described in queue/README.md.
+Step preferences are frozen at submission. Available workers and job limits come from the current machine table.
 """
 import os
 import sys
@@ -18,6 +18,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
+from spec import kind_of  # noqa: E402
+
 
 class Why:
     """Why an executor did not take a task: kind for decisions, text for display (as it reads in messages)."""
@@ -30,11 +32,6 @@ class Why:
         return self.text
 
 
-
-def kind_of(sp):
-    return sp.get("device") or "gpu"
-
-
 def out_gb(sp):
     """GB to reserve for one task's output: the spec's out_gb, else proto.OUT_GB."""
     v = sp.get("out_gb")
@@ -43,11 +40,8 @@ def out_gb(sp):
 
 def places(sp):
     """Submitted step preference, restricted to allowed executors still offering this kind of worker."""
-    have = [n for n in M.executors() if kind_of(sp) in M.kinds(n)]
-    p = sp.get("step_place")
-    out = have if p is None else [n for n in p if n in have]
-    lim = sp.get("place")
-    return [n for n in out if lim is None or n in lim]
+    kind = kind_of(sp)
+    return S.places(sp, [n for n in M.executors() if kind in M.kinds(n)])
 
 
 def worker_fit(w, sp):
@@ -79,18 +73,19 @@ def job_hours(name):
     return f(name) if f else None
 
 
-def too_long(sp, names):
-    """Executors among names where one job may run for less than the spec's hours -> {name: that limit in hours}; empty when the
-    spec has no hours or is resumable (resumable, or resume set)."""
+def destinations(sp):
+    """Return the candidates in preference order and the job limits that disqualified other machines.
+    A checkpoint pattern allows scheduling across jobs. Actual progress still needs a checkpoint on disk."""
+    names = places(sp)
     h = sp.get("hours")
     if not h or sp.get("resumable") or sp.get("resume"):
-        return {}
-    lims = {n: job_hours(n) for n in names}
-    return {n: lim for n, lim in lims.items() if lim is not None and float(h) > lim}
+        return names, {}
+    limits = {n: limit for n in names if (limit := job_hours(n)) is not None and float(h) > limit}
+    return [n for n in names if n not in limits], limits
 
 
 def long_why(sp, lims):
-    """too_long's result -> why the task does not go there, for people."""
+    """Explain a job limit rejection."""
     return (f"needs about {float(sp['hours']):g} h, longer than one job may run on " + ", ".join(f"{n} ({lim:g} h)" for n, lim in lims.items())
             + "; set resumable = true if it continues from its own checkpoint")
 
@@ -258,15 +253,10 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
 
     def one(t):
         key, sp = t["key"], t["spec"]
-        opts = places(sp)
+        opts, limits = destinations(sp)
         if not opts:
-            why[key] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
+            why[key] = long_why(sp, limits) if limits else f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
-        long_ = too_long(sp, opts)
-        if long_ and set(opts) <= set(long_):
-            why[key] = long_why(sp, long_)
-            return
-        opts = [n for n in opts if n not in long_]
         o = only.get(key)
         if o:
             if o["to"] not in opts:

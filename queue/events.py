@@ -375,12 +375,11 @@ def failed_since(db, since):
 
 
 # ---------------- results on the store (advance checks every step's done files each pass) ----------------
-def set_stored(db, keys, t=None):
+def set_stored(db, keys):
     """Replace the set of task / step keys whose done files are on the store (not being fetched)."""
-    t = time.time() if t is None else t
     with D.tx(db):
         db.execute("DELETE FROM stored")
-        db.executemany("INSERT INTO stored(key, t) VALUES(?, ?)", [(k, t) for k in sorted(keys)])
+        db.executemany("INSERT INTO stored(key) VALUES(?)", [(k,) for k in sorted(keys)])
 
 
 def stored(db):
