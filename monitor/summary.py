@@ -13,6 +13,7 @@ builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/
 import os
 import statistics
 import sys
+from collections import defaultdict
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -101,9 +102,12 @@ def build(d, now):
     [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
-    qt = {t["key"]: t for t in (q or {}).get("tasks") or []}
     relay = d["relay"]
-    tasks = TS.compute(list(qt.values()), relay, d.get("stored", ()), now)
+    tasks = TS.compute((q or {}).get("tasks") or [], relay, d.get("stored", ()), now)
+    by_machine = defaultdict(list)
+    for t in tasks.values():
+        if t["where"]:
+            by_machine[t["where"]].append(t)
     machines = []
     attention, by_cause = [], {}
     if q and "store_at" in q:
@@ -125,14 +129,14 @@ def build(d, now):
         r = relay.get(n) if isinstance(relay.get(n), dict) else {}
         age = now.timestamp() - (r.get("time") or 0)
         held = r.get("held") or {}
-        for k in qt:
-            t = tasks.get(k)
-            if t and t["where"] == n and t["word"] == OVERDUE:
+        mine, count = by_machine[n], dict.fromkeys(ORDER, 0)
+        for t in mine:
+            count[t["word"]] += 1
+            if t["word"] == OVERDUE:
+                k = t["key"]
                 last = f", last progress {t['last']:%m-%d %H:%M}" if t["last"] else ""
                 attention.append(dict(id=f"overdue:{k}", since=None,
                                       text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
-        mine = [t for t in tasks.values() if t["where"] == n]
-        count = {w: sum(t["word"] == w for t in mine) for w in ORDER}
         slots = sum(w.get("slots") or 1 for w in M.workers(n)) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else None
         jobs = [j[2] for j in r.get("squeue") or []]
         machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,

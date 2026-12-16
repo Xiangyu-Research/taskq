@@ -535,6 +535,16 @@ t2 = L.targets()
 os.remove(M.lock_path("layer", "cu128"))
 ok("--all: a variant that already has a lock is locked again (a venv follows its base's variant wherever that lock exists)",
    ("layer", "cu128") in t2 and set(t2) - set(t) == {("layer", "cu128")}, t2)
+spec("cycle1", "base: cycle2\n")
+spec("cycle2", "base: cycle1\n")
+M.MACHINES["tl"]["envs"].update(cycle1="spec", cycle2="spec")
+ok("a circular base without pip placeholders is reported by --all, and does not break variant lookup",
+   "loops back" in (raises(L.targets) or "") and M.spec_variant("tl", "cycle1") == "default")
+unspec("cycle1")
+unspec("cycle2")
+spec("orphan", "base: absent\n")
+ok("--all reports a missing base even without pip placeholders", "absent is missing" in (raises(L.targets) or ""))
+unspec("orphan")
 ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
    L.next_step([("base", "cu128"), ("layer", "default")]) == "next: build it where it is used: taskq site env tl base layer"
    and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "default")]))

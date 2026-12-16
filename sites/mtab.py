@@ -22,6 +22,8 @@ Commands:
   mtab.py fields [table...]      the config field tables (schema.TABLES names, default all)
   (taskq machines show [name...]: values computed from the table by the core, one JSON line, in queue/cli_json.py)
 """
+import hashlib
+import json
 import os
 import re
 import socket
@@ -33,10 +35,12 @@ cfg.use_config()
 import machines as _data  # noqa: E402
 import proto  # noqa: E402
 import schema  # noqa: E402
+from common import q  # noqa: E402
 
 MACHINES = _data.MACHINES
 KINDS = ("gpu", "cpu")
 SPECS = cfg.specs_dir()
+DEACT = 'if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi'
 
 
 class FieldError(KeyError):
@@ -260,15 +264,21 @@ def lock_path(env, variant="default"):
     return os.path.join(spec_dir(env), f"{env}.{variant}{proto.LOCK_SUFFIX}")
 
 
-def lock_bytes(path):
-    """Canonical bytes of the lock without the LOCK_UNHASHED keys (keys sorted, compact); no such file, or not a JSON object → None."""
-    import json
+def read_lock(path):
+    """One lock snapshot. Absent or malformed locks cannot establish readiness."""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
     except (OSError, ValueError):
         return None
-    if not isinstance(d, dict):
+    if isinstance(d, dict) and (d.get("base") is None or isinstance(d["base"], dict) and d["base"].get("name")):
+        return d
+
+
+def lock_bytes(path):
+    """Canonical bytes of a path or already parsed lock, excluding LOCK_UNHASHED keys."""
+    d = path if isinstance(path, dict) else read_lock(path)
+    if d is None:
         return None
     d = {k: v for k, v in d.items() if k not in proto.LOCK_UNHASHED}
     return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -282,53 +292,43 @@ def _spec_bytes(env):
         return None
 
 
-def _lock(env, variant):
-    """This variant's lock as a dict; none or unreadable → None."""
-    import json
-    try:
-        with open(lock_path(env, variant), encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return d if isinstance(d, dict) else None
-
-
 def lock_variants(env):
     """The variants of env that have a lock (sorted)."""
     import glob
     out = []
     for p in glob.glob(os.path.join(spec_dir(env), glob.escape(env) + ".*" + proto.LOCK_SUFFIX)):
         v = os.path.basename(p)[len(env) + 1:-len(proto.LOCK_SUFFIX)]
-        if (_lock(env, v) or {}).get("name") == env:
+        if (read_lock(p) or {}).get("name") == env:
             out.append(v)
     return sorted(out)
 
 
-def lock_stale(env, variant="default", _depth=0):
+def lock_stale(env, variant="default", _depth=0, *, lock=None, yml=None):
     """Why this variant's lock no longer describes what it was made from → str; None when it does (or there is no lock): the
     spec changed after locking (spec_sha256), or for a venv the base's lock is not the one it was locked on (its base entry's
     lock_sha256) or is itself stale. Building from a stale lock would build the old env under the new hash."""
-    import hashlib
-    d = _lock(env, variant)
+    d = lock if lock is not None else read_lock(lock_path(env, variant))
     if d is None:
         return None
     fn, again = os.path.basename(lock_path(env, variant)), f"lock it again: taskq env lock {env} --variant {variant}"
-    yml = _spec_bytes(env)
+    yml = _spec_bytes(env) if yml is None else yml
     if yml is None or d.get("spec_sha256") != hashlib.sha256(yml).hexdigest():
         return f"{fn} is from an older {env}.yml ({env}.yml changed after locking); {again}"
     b = d.get("base")
     if isinstance(b, dict) and b.get("name") and _depth < 5:
         bv = b.get("variant") or variant
-        try:
-            bl = lock_bytes(lock_path(b["name"], bv))
-        except ValueError:
-            bl = None
-        if bl is None or hashlib.sha256(bl).hexdigest() != b.get("lock_sha256"):
+        bl = read_lock(lock_path(b["name"], bv))
+        if bl is None or hashlib.sha256(lock_bytes(bl)).hexdigest() != b.get("lock_sha256"):
             return f"{fn} was locked on another lock of its base {b['name']} ({b['name']} was locked again since); {again}"
-        why = lock_stale(b["name"], bv, _depth + 1)
+        why = lock_stale(b["name"], bv, _depth + 1, lock=bl)
         if why:
             return f"{fn}: its base's lock is stale ({why})"
     return None
+
+
+def locked_hash(yml, lock):
+    """A validated lock pins the spec and all its bases."""
+    return hashlib.sha256(yml + lock_bytes(lock)).hexdigest()
 
 
 def spec_hash(env, variant="default", _depth=0):
@@ -337,24 +337,23 @@ def spec_hash(env, variant="default", _depth=0):
     venv (base in the spec), the hashes of its base (default and every locked variant). A venv with a stale lock (lock_stale)
     takes its base's current hash too: built on an older base it is not ok, and building it says to lock it again. With
     a current lock nothing more is added (the lock pins its base's lock, which pins the base's spec). No such spec → None."""
-    import hashlib
     yml = _spec_bytes(env)
     if yml is None:
         return None
-    h = hashlib.sha256(yml)
-    lk = lock_bytes(lock_path(env, variant))
-    if lk is not None:
-        h.update(lk)
-    elif variant != "default":
-        h.update(f"\0variant {variant}".encode())
+    lk = read_lock(lock_path(env, variant))
     b = _base_in(yml.decode("utf-8", "replace"))
-    if b and _depth < 5:
-        if lk is None:
-            for bv in ["default"] + [x for x in lock_variants(b) if x != "default"]:
-                h.update(f"\0base {b} {bv} {spec_hash(b, bv, _depth + 1)}".encode())
-        elif lock_stale(env, variant):
-            bv = ((_lock(env, variant) or {}).get("base") or {}).get("variant") or variant
-            h.update(f"\0base {b} {bv} {spec_hash(b, bv, _depth + 1)}".encode())
+    if lk is not None:
+        if not b or _depth >= 5 or not lock_stale(env, variant, lock=lk, yml=yml):
+            return locked_hash(yml, lk)
+        h = hashlib.sha256(yml + lock_bytes(lk))
+        variants = [(lk.get("base") or {}).get("variant") or variant]
+    else:
+        h = hashlib.sha256(yml)
+        if variant != "default":
+            h.update(f"\0variant {variant}".encode())
+        variants = ["default"] + [x for x in lock_variants(b) if x != "default"] if b and _depth < 5 else []
+    for bv in variants:
+        h.update(f"\0base {b} {bv} {spec_hash(b, bv, _depth + 1)}".encode())
     return h.hexdigest()
 
 
@@ -369,16 +368,18 @@ def spec_base(env):
     return _base_in(yml.decode("utf-8", "replace")) if yml is not None else None
 
 
-def spec_variant(name, env):
+def spec_variant(name, env, _seen=()):
     """Which variant of env this machine uses: ("spec", variant) in the entry is it; a venv (has base) follows the
     base env's variant here when a lock for that variant exists; otherwise default."""
     envs = machine(name)["envs"] or {}
     e = envs.get(env)
-    if is_spec(e) and isinstance(e, (tuple, list)) and len(e) > 1:
+    if env in _seen or not (is_spec(e) or proto.is_ws_env(env)):
+        return "default"
+    if isinstance(e, (tuple, list)) and len(e) > 1:
         return e[1]
     b = spec_base(env)
     if b and is_spec(envs.get(b)):
-        v = spec_variant(name, b)
+        v = spec_variant(name, b, (*_seen, env))
         if v != "default" and os.path.isfile(lock_path(env, v)):
             return v
     return "default"
@@ -390,15 +391,16 @@ def ready_envs(name, states=None):
             if not is_spec(e) or (states or {}).get(env) == proto.ENV_STATE["ok"]}
 
 
+def spec_activation(name, env):
+    return f"{DEACT}\nsource {q(env_root(name))}/{q(env)}/{proto.ENV_ACTIVATE}"
+
+
 def activate(name, env):
     """Shell statements that activate env on this machine (leaving any active venv first); no such env → None."""
     e = (machine(name)["envs"] or {}).get(env) or ("spec" if proto.is_ws_env(env) else None)
     if e is None:
         return None
-    lines = ['if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi']
-    if is_spec(e):  # activation written when the env was built (sites/envs.py)
-        return "\n".join(lines + [f'source {env_root(name)}/{env}/{proto.ENV_ACTIVATE}'])
-    return "\n".join(lines + [f'source {e[1]}/bin/activate'])
+    return spec_activation(name, env) if is_spec(e) else f"{DEACT}\nsource {q(e[1])}/bin/activate"
 
 
 def worker_activate(name):

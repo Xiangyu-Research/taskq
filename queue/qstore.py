@@ -214,13 +214,20 @@ class DbStore:
         return os.path.exists(self.p)
 
     # ---- tasks ----
-    def read_tasks(self, path=None):
+    def read_tasks(self, path=None, *, key=None):
         out = []
-        for key, o, n, exp, recipe, params, spec, added in self.q(f"SELECT {','.join(COLS)} FROM task"):
+        sql = f"SELECT {','.join(COLS)} FROM task"
+        rows = self.q(sql) if key is None else self.q(sql + " WHERE key=?", (key,))
+        for key, o, n, exp, recipe, params, spec, added in rows:
             t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
             if spec is not None:
                 t["spec"] = json.loads(spec)
             out.append(t)
+        if any("spec" not in t for t in out):
+            deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec'"))
+            for t in out:
+                if "spec" not in t and safe(t["key"]) in deferred:
+                    t["resolved"] = json.loads(deferred[safe(t["key"])])
         return out, []
 
     @staticmethod
@@ -291,7 +298,14 @@ class DbStore:
                       (safe(key), json.dumps(info, ensure_ascii=False), time.time())).rowcount == 1
 
     def claim_clear(self, key):
-        return self.q("DELETE FROM claim WHERE name=?", (safe(key),)).rowcount > 0
+        with self.tx():
+            if not self.q("DELETE FROM claim WHERE name=?", (safe(key),)).rowcount:
+                return False
+            body = self.get("deferred_spec", key)
+            if body:
+                self.q("UPDATE task SET spec=? WHERE key=? AND spec IS NULL", (body, key))
+                self.drop("deferred_spec", key)
+            return True
 
     def claim_put(self, key, info):
         self.q("INSERT INTO claim(name, info, t) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
@@ -345,7 +359,7 @@ class DbStore:
 
     def forget(self, key, kinds):
         with self.tx() as c:
-            for kind in kinds:
+            for kind in (*kinds, "deferred_spec"):
                 c.execute(f"DELETE FROM {'line' if kind in MANY else 'mark'} WHERE kind=? AND name=?", (kind, safe(key)))
             c.execute("DELETE FROM claim WHERE name=?", (safe(key),))
 

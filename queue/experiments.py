@@ -6,7 +6,7 @@ Fields are in queue/schema.py: EXP_FIELDS for experiments and STEP_FIELDS for st
 load, unknown fields and missing required ones are errors. Each table loads on its own: an entry with an error is left out and
 listed in errors(), the rest load (flow/compile.py, advance and check report them). On load an entry's meta entries become
 top-level keys, and its params split into recipe params (queued with each task) and fields: params named after a recipe field
-(other than key), read from the current table whenever a task resolves. Names usable in a step template: a per-task step gets the
+(other than key), resolved at submission. Names usable in a step template: a per-task step gets the
 task's params + exp, id (task_names); an experiment-wide step gets the params all tasks share + exp, id + each param <param>_list
 (values space-separated) + the experiment's names (group_names); FINAL gets data only. {data} is left for the executor to expand
 to its data dir. A table module may also hold FINAL (steps belonging to no experiment)."""
@@ -197,6 +197,7 @@ def load():
     errs += [f"duplicate task name in the experiment tables: {k} ({' and '.join(v)}; these experiments are left out)" for k, v in clash.items()]
     gone = {i for v in clash.values() for i in v}
     exps = [e for e in exps if e["id"] in by_exp and e["id"] not in gone]
+    _cache["by_exp"] = by_exp
     _cache["tasks"] = {t["key"]: t for e in exps for t in by_exp[e["id"]]}
     _cache["errors"] = errs
     _cache["rejected"] = rejected
@@ -265,7 +266,107 @@ def resolve_task(recipe, params, exp=None):
     e = experiment(exp) if exp else None
     if exp and e is None and errors():
         raise _missing(f"experiment {exp} of this task is not in the experiment tables")
-    return spec.resolve(recipe, {**((e or {}).get("fields") or {}), **params}, exp=exp)
+    s = spec.resolve(recipe, {**((e or {}).get("fields") or {}), **params}, exp=exp)
+    if s.get("step") and not s.get("ws") and "pending" not in _cache:
+        s["step_place"] = place_of(s["step"])
+    return s
+
+
+PLAN = "experiment_plan"
+
+
+def queue_params(i):
+    """Step instance -> parameters for the queue (recipe command). cmd and inputs_cmd were filled by flow/compile.py; {data} is
+    left for the executor to expand."""
+    st = i.step
+    p = dict(key=i.id, step=st["name"], cmd=st["cmd"], env=st["env"] if len(st["env"]) > 1 else st["env"][0],
+             out=i.outputs[0], done=list(st["done"]), inputs=list(i.inputs), device=st["device"],
+             fetch=dict(exclude=[], extra=[], also=i.outputs[1:]))
+    if st.get("res"):
+        p["res"] = dict(st["res"])
+    if st.get("out_gb") is not None:
+        p["out_gb"] = st["out_gb"]
+    if st.get("inputs_cmd"):
+        p["inputs_cmd"] = st["inputs_cmd"]
+    if st.get("verify"):
+        p["verify"] = st["verify"]
+    p.update({k: st[k] for k in schema.TIME_KEYS if st.get(k) is not None and st.get(k) is not False})
+    return p
+
+
+def compile_plan(selected=None, queue_tasks=()):
+    """Resolve only selected work and its consumers. Other inputs are observations, never implicit submissions.
+    With selected=None import all previously scheduled table steps, including cross-experiment summaries.
+    """
+    from flow import compile as FC
+    from flow.graph import Graph
+    flow = FC.build(queue_tasks=queue_tasks)
+    graph = Graph(flow)
+    if selected is None:
+        active = set(flow.instances)
+    else:
+        active = set(selected)
+        for k in selected:
+            active.update(graph.descendants(k))
+    needed = active.copy()
+    if selected is not None:
+        for k in active:
+            needed.update(graph.ancestors(k))
+    if flow.partial or (selected is None and flow.errors) or needed.intersection(flow.blocked):
+        raise spec.SpecError("cannot freeze invalid dependencies: " + next(
+            (v for k, v in flow.blocked.items() if k in needed), next(iter(flow.errors), "incomplete table")))
+    nodes = {}
+    for k, i in flow.instances.items():
+        if k not in needed:
+            continue
+        if i.step:
+            i.spec = resolve_task("command", queue_params(i))
+            i.step = {name: i.step.get(name) for name in ("nice", "rerun", "temp")}
+        nodes[k] = {name: getattr(i, name) for name in
+                    ("id", "rule", "scope", "exp", "task", "deps", "inputs", "outputs", "spec", "step")}
+    return dict(nodes=jsonable(nodes), external=sorted(needed - active))
+
+
+def register_plan(db, plan, dry=False):
+    """Merge under the queue transaction. A repeated submission cannot change an existing step."""
+    import db as D
+    old = D.get_meta(db, PLAN)
+    if old is not None:
+        active = (old["nodes"].keys() - set(old["external"])) | (plan["nodes"].keys() - set(plan["external"]))
+        n = len(old["nodes"])
+        for k, node in plan["nodes"].items():
+            if old["nodes"].setdefault(k, node) != node:
+                raise spec.SpecError(f"{k}: already registered with another definition, use a new task name")
+        external = sorted(old["nodes"].keys() - active)
+        if n == len(old["nodes"]) and old["external"] == external:
+            return
+        old["external"] = external
+        plan = old
+    if not dry:
+        D.set_meta(db, PLAN, plan)
+
+
+def saved_plan():
+    import db as D
+    import taskq
+    store = taskq.ST()
+    return D.get_meta(store.conn(), PLAN) if store.db and store.exists() else None
+
+
+def registered_flow(queue_tasks):
+    """Read submitted definitions without importing or re-expanding a table."""
+    import taskq
+    from flow import compile as FC
+    from flow.model import Flow, Instance
+    plan = saved_plan() or dict(nodes={}, external=[])
+    nodes = {k: Instance(**v) for k, v in plan["nodes"].items()}
+    for t in queue_tasks:
+        k = t["key"]
+        if k not in nodes and t.get("recipe"):
+            sp = t.get("spec") or taskq.spec_of(t)
+            if sp and not sp.get("step") and not sp.get("ws"):
+                nodes[k] = FC.source(k, None, t["recipe"], sp, k)
+    return Flow(nodes, external=set(plan["external"]))
 
 
 def matches(params, only):
@@ -274,16 +375,17 @@ def matches(params, only):
 
 
 def expand(e, only=None):
-    """One experiment -> [dict(key, exp, recipe, params, spec, each)] (one per combination of each; only={param: [values]} expands
-    just those values)."""
-    filters = {k: set(map(str, vs)) for k, vs in (only or {}).items()}
-    each = {k: [v for v in vs if k not in filters or str(v) in filters[k]] for k, vs in (e.get("each") or {}).items()}
+    """Expand once. Both --only and group templates reuse the checked table entries."""
+    each = e.get("each") or {}
     bad = sorted(set(only or {}) - set(each))
     if bad:
         raise spec.SpecError(f"{e['id']} does not expand over {', '.join(bad)} (each has: {', '.join(each) or 'none'})")
+    if _cache.get("by_id", {}).get(e["id"]) is e:
+        return [t for t in _cache["by_exp"][e["id"]] if matches(t["each"], only)]
     out = []
-    for vals in itertools.product(*each.values()):
-        pick = dict(zip(each, vals))
+    for pick in spec.combinations(each):
+        if not matches(pick, only):
+            continue
         params = dict(e["params"], **pick)
         s = resolve_task(e["recipe"], params, e["id"])
         out.append(dict(key=s["key"], exp=e["id"], recipe=e["recipe"], params=params, spec=s, each=pick))
@@ -333,7 +435,7 @@ def group_names(e):
     (values space-separated; {<param>_list:q} quotes them) + the experiment's names."""
     ts = expand(e)
     common = {k: v for k, v in ts[0]["spec"]["names"].items() if all(t["spec"]["names"].get(k) == v for t in ts)}
-    lists = {f"{k}_list": " ".join(map(str, vs)) for k, vs in (e.get("each") or {}).items()}
+    lists = spec.list_names(e.get("each") or {})
     return dict(common, exp=e.get("exp", ""), id=e["id"], **lists, **(e.get("names") or {}))
 
 

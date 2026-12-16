@@ -2,12 +2,12 @@
 Each step is one task in the hub queue (recipe proto.WS_RECIPE, key <pipeline identity without the leading />@<step>):
 the workspace dir is sent to the chosen executor (under its data dir at exec_rel), the step's commands run there one after another in that
 copy, and the whole copy comes back to the workspace dir, merged against what was sent (proto.WS_SENT); a done marker under proto.WS_DONE
-is written last. The next step is queued once the step before is back. Internal links stay inside the copy. An external link's
+is written last. The hub saves one resolved plan per pipeline at submit. advance.py queues a step once the previous copy is back. Internal links stay inside the copy. An external link's
 target goes to its own place over there (exec_rel) and never comes back. Steps wait (are not sent) while a
 workspace in the pipeline's after, or one its links point into (proto.WS_LINKED), has steps left.
 """
 import base64
-import itertools
+import hashlib
 import json
 import math
 import os
@@ -152,6 +152,8 @@ def expand(doc, filename):
             if prev not in names:
                 raise WsError(f"{where}: after {prev!r} must name an earlier step")
         if st["name"]:
+            if st["name"] in names:
+                raise WsError(f"{where}: duplicate step name {st['name']!r}")
             names.add(st["name"])
         if st["gather"]:
             gather.append(st)
@@ -161,14 +163,14 @@ def expand(doc, filename):
             regular.append(st)
     if not (shared or each):
         return regular + gather  # ordinary bash braces are literal for pipelines without parameters
-    lists = {k + "_list": " ".join(vs) for k, vs in each.items()}
+    lists = S.list_names(each)
     if lists.keys() & (shared.keys() | each.keys()):
         raise WsError(f"{filename}: a parameter conflicts with a generated _list name")
     out = []
     try:
         if regular:
-            for combo in itertools.product(*each.values()):
-                out.extend(S.fill(regular, shared | dict(zip(each, combo))))
+            for combo in S.combinations(each):
+                out.extend(S.fill(regular, shared | combo))
         out.extend(S.fill(gather, {**shared, **lists}))
     except S.SpecError as e:
         raise WsError(f"{filename}: {e}") from None
@@ -179,7 +181,6 @@ def expand(doc, filename):
 
 def load(path, data=None, doc=None, lock=True):
     """Pipeline identity -> label, expanded steps, size and dependencies. lock=False leaves env files unlocked."""
-    import tomllib
     import spec as S
     path = source(path)
     root, f = directory(path), pipeline(path)
@@ -196,14 +197,8 @@ def load(path, data=None, doc=None, lock=True):
         raise WsError(f"{root} is the store's data dir or directly in it: put the workspace at least one dir further down")
     if doc is None and not os.path.isfile(f):
         raise WsError(f"no {os.path.basename(f)} in {root} (taskq submit {root} --cmd <command> writes {P.WS_FILE})")
-    try:
-        if doc is None:
-            with open(f, "rb") as fh:
-                doc = tomllib.load(fh)
-    except OSError as e:
-        raise WsError(f"cannot read {f}: {e.strerror}") from None
-    except tomllib.TOMLDecodeError as e:
-        raise WsError(f"{f}: {e}") from None
+    if doc is None:
+        doc = definition(path)
     out = expand(doc, os.path.basename(f))
     envs = {}
     for st in out:
@@ -212,14 +207,17 @@ def load(path, data=None, doc=None, lock=True):
             envs[k] = env_files(root, st["env"], lock)
         st["env"] = envs[k]
     links = {}
-    import ws_merge as W
-    try:
-        size = sum(n for n, _ in W.scan(root, links).values())
-    except (W.Unsent, OSError) as e:
-        raise WsError(str(e)) from None
-    w = dict(label=doc.get("label") or (os.path.basename(path) if path != root else None), steps=out, bytes=size)
+    w = dict(label=doc.get("label") or (os.path.basename(path) if path != root else None), steps=out, bytes=size_of(root, links))
     w.update(waits_in(path, doc, links, data))
     return w
+
+
+def size_of(root, links=None):
+    import ws_merge as W
+    try:
+        return sum(n for n, _ in W.scan(root, links).values())
+    except (W.Unsent, OSError) as e:
+        raise WsError(str(e)) from None
 
 
 def env_files(path, envs, lock=True):
@@ -278,28 +276,59 @@ def put_linked(path, dirs):
         C.atomic_write(f, json.dumps(sorted(dirs)))
 
 
-def waits_of(path):
-    """What the steps of the workspace dir path wait for, read now: its pipeline file's after and the workspaces its links point into
-    (proto.WS_LINKED) -> sorted real paths; a pipeline file or record that does not read -> WsError."""
+def plan_key(path):
+    return P.WS_RECIPE + ":" + path
+
+
+def saved(path, db=None):
+    """One plan per absolute pipeline identity. No plan yet for a dependency that has never been submitted."""
+    import db as D
+    if db is None:
+        import taskq
+        store = taskq.ST()
+        db = store.conn() if store.db and store.exists() else D.connect(ro=True)
+    return D.get_meta(db, plan_key(path))
+
+
+def definition(path):
+    """A pipeline file at submission time, including a prerequisite that has not been submitted yet."""
     import tomllib
+    f = pipeline(path)
     try:
-        with open(pipeline(path), "rb") as fh:
+        with open(f, "rb") as fh:
             doc = tomllib.load(fh)
+        if not schema.is_strs(doc.get("after", [])):
+            raise WsError("after must name pipeline files or directories")
+        return doc
+    except (OSError, ValueError) as e:
+        raise WsError(f"cannot read {f}: {e}") from None
+
+
+def count(path, db=None):
+    plan = saved(path, db)
+    return len(plan["steps"]) if plan else len(expand(definition(path), os.path.basename(pipeline(path))))
+
+
+def waits_of(path, db=None):
+    """Frozen dependencies plus any new external link targets seen while staging the workspace."""
+    plan = saved(path, db)
+    needs = dict(plan["needs"]) if plan else dict.fromkeys(after_of(path, definition(path)))
+    try:
         with open(os.path.join(directory(path), P.WS_LINKED)) as fh:
             got = json.load(fh)
-    except FileNotFoundError as e:
-        if e.filename == pipeline(path):
-            raise WsError(f"no {os.path.basename(e.filename)} in {directory(path)}") from None
-        got = []
+        if not isinstance(got, list) or not all(isinstance(d, str) for d in got):
+            raise WsError("invalid linked workspaces")
+        for d in got:
+            needs.setdefault(d, None)
+    except FileNotFoundError:
+        pass
     except (OSError, ValueError) as e:
-        raise WsError(f"cannot read {getattr(e, 'filename', None) or os.path.basename(pipeline(path))} in {directory(path)}: {e}") from None
-    a = doc.get("after", [])
-    if not (isinstance(a, str) or isinstance(a, list) and all(isinstance(x, str) for x in a)) or not isinstance(got, list):
-        raise WsError(f"{pipeline(path)}: after is not a list of dirs or pipeline files")
-    return sorted((set(after_of(path, doc)) | set(got)) - {path})
+        raise WsError(f"cannot read linked workspaces in {directory(path)}: {e}") from None
+    needs.pop(path, None)
+    return needs
 
 
-def cycle(path, w):
+def cycle(path, w, db=None):
     """WsError when following what workspaces wait for (the loaded w's after and linked, then each one's waits_of) leads back to path."""
     todo, seen = [(d, [path, d]) for d in sorted(set(w["after"]) | set(w["linked"]))], set()
     while todo:
@@ -309,22 +338,14 @@ def cycle(path, w):
         if d not in seen:
             seen.add(d)
             try:
-                todo += [(e, trail + [e]) for e in waits_of(d)]
+                todo += [(e, trail + [e]) for e in waits_of(d, db)]
             except WsError:
                 pass
 
 
-def left(d, tasks, relay, failed):
-    """Why the workspace d holds back the ones waiting for it, or None once every step is done and no copy of it is left on an executor.
-    tasks: its steps' tasks in the hub queue; relay: keys with a relay record; failed: keys failed over there."""
-    import tomllib
-    try:
-        with open(pipeline(d), "rb") as fh:
-            n = len(expand(tomllib.load(fh), os.path.basename(pipeline(d))))
-    except FileNotFoundError:
-        return f"waiting for {d}, which is not a workspace (no {os.path.basename(pipeline(d))})"
-    except (OSError, ValueError) as e:
-        return f"waiting for {d}, whose {os.path.basename(pipeline(d))} does not read ({e})"
+def left(d, n, tasks, relay, failed):
+    """Done markers and removal of the final copy determine whether a prerequisite is satisfied."""
+    n = n or count(d)
     k = len(done_steps(d, n))
     bad = sorted(t["key"] for t in tasks if t["key"] in failed or t.get("state") in (P.S_FAILED, P.S_BAD) or t.get("bad"))
     if bad and k < n:
@@ -355,12 +376,15 @@ def wait_reasons(keys, tasks, relay, failed=()):
             out[key] = f"waiting for {active[root]} to release the workspace {root}"
             continue
         try:
-            dirs = waits_of(path)
+            why = []
+            for d, n in sorted(waits_of(path).items()):
+                if (d, n) not in memo:
+                    memo[d, n] = left(d, n, by.get(d, []), relay, failed)
+                if memo[d, n]:
+                    why.append(memo[d, n])
         except WsError as e:
             out[key] = f"held: {e}"
             continue
-        why = [memo[d] if d in memo else memo.setdefault(d, left(d, by.get(d, []), relay, failed)) for d in dirs]
-        why = [w for w in why if w]
         if why:
             out[key] = "; ".join(why)
         else:
@@ -368,24 +392,37 @@ def wait_reasons(keys, tasks, relay, failed=()):
     return out
 
 
-def step_params(path, step, w, data, warnings=None):
-    """Hub queue params of step `step` of the loaded workspace w (load): params_for, with out_gb the room the step needs over there
-    (the workspace's size with HEADROOM plus what the step says it adds); checked by resolving the spec -> params, or WsError."""
+def freeze(path, w, data, warnings=None, db=None):
+    """Resolve once, including the number of steps required from each external pipeline."""
     import spec as S
-    p = params_for(path, step, w["steps"], data, w["label"])
-    p["out_gb"] = max(1, math.ceil(w["bytes"] * HEADROOM / 1e9 + float(p.get("out_gb") or 0)))
-    try:
-        sp = S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, p)[1:]))
-    except S.SpecError as e:
-        raise WsError(f"step {step}: {e}") from None
-    if warnings is not None and sp.get("hours"):
-        import refill
-        opts = refill.places(sp)
-        limits = refill.too_long(sp, opts)
-        if opts and set(opts) <= set(limits):
-            name = f" ({p['name']})" if p.get("name") else ""
-            warnings.append(f"step {step}{name} {refill.long_why(sp, limits)}")
-    return p
+    cycle(path, w, db)
+    needs = {d: count(d, db) for d in sorted(set(w["after"]) | set(w["linked"]))}
+    steps = []
+    for i in range(1, len(w["steps"]) + 1):
+        p = params_for(path, i, w["steps"], data, w["label"])
+        try:
+            sp = S.resolve(P.WS_RECIPE, p)
+        except S.SpecError as e:
+            raise WsError(f"step {i}: {e}") from None
+        steps.append(sp)
+        if warnings is not None and sp.get("hours"):
+            import refill
+            opts = refill.places(sp)
+            limits = refill.too_long(sp, opts)
+            if opts and set(opts) <= set(limits):
+                name = f" ({p['name']})" if p.get("name") else ""
+                warnings.append(f"step {i}{name} {refill.long_why(sp, limits)}")
+    plan = dict(steps=steps, needs=needs)
+    version = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:24]
+    for sp in steps:
+        sp["plan_id"] = version
+    return plan
+
+
+def with_size(sp, size):
+    """The output allowance is fixed. The size of the copy can change after every step."""
+    reserve = max(1, math.ceil(size * HEADROOM / 1e9 + float(sp.get("out_gb") or 0)))
+    return dict(sp, out_gb=reserve, params=dict(sp["params"], out_gb=reserve))
 
 
 def done_steps(path, n):
@@ -445,12 +482,19 @@ def describe(nice, p):
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
 
 
-def add(nice, p):
-    """Add to the hub queue (taskq.py add, in this process) -> (exit code, output)."""
-    import spec as S
+def queue_first(path, plan, sp, nice):
+    """The initial task and plan commit together. A competing submission must never replace the winner's plan."""
+    import db as D
     import taskq
-    rc, out, err = taskq.run(["add", "--nice", str(nice), "--recipe", *S.kv_args(P.WS_RECIPE, p)])
-    return rc, (out + err).strip()
+    store = taskq.ST()
+    with D.tx(store.conn() if store.db else D.connect(create=True)) as db:
+        if store.db and db.execute("SELECT 1 FROM task WHERE key=?", (sp["key"],)).fetchone():
+            return P.EXIT["refused"], f"{sp['key']} is already queued"
+        task = dict(nice=nice, recipe=P.WS_RECIPE, params=sp["params"], exp=None, resolved=sp)
+        rc, msgs, errors = taskq.add_tasks([task])
+        if not rc:
+            D.set_meta(db, plan_key(path), plan)
+    return rc, "\n".join([*msgs, *errors.values()])
 
 
 def one_step(a):
@@ -526,9 +570,8 @@ def submit(argv):
         if a.cmd:
             new = one_step(a)
         w = load(path, data, new and new[0], lock=not a.dry_run)
-        n = len(w["steps"])
-        params = [step_params(path, i, w, data, warnings) for i in range(1, n + 1)]
-        cycle(path, w)
+        plan = freeze(path, w, data, warnings)
+        n = len(plan["steps"])
     except WsError as e:
         return refuse(e, P.EXIT["spec_refused"])
     done = set(done_steps(path, n))
@@ -536,7 +579,8 @@ def submit(argv):
     if i is None:
         return refuse(f"every step of {path} is done ({done_rel(step_id(path, 1))} to {n}); delete a done marker to run that step again",
                       P.EXIT["ws_done"])
-    p = params[i - 1]
+    sp = with_size(plan["steps"][i - 1], w["bytes"])
+    p = sp["params"]
     root = p["ws"]
     mine = {t["key"]: t for t in taskq.local_status(()).get("tasks") or [] if (t.get("params") or {}).get("ws") == root}
     pending = sorted(k for k, t in mine.items() if t.get("state") != P.S_DONE)
@@ -553,8 +597,8 @@ def submit(argv):
         if new:
             print(f"would write {f}:\n" + "".join(f"  {ln}\n" for ln in new[1].splitlines()), end="")
         print(f"would add {describe(a.nice, p)}")
-        for later in params[i:]:
-            print(f"then {describe(a.nice, later)}")
+        for later in plan["steps"][i:]:
+            print(f"then {describe(a.nice, with_size(later, w['bytes'])['params'])}")
         return 0
     if new:
         try:
@@ -563,8 +607,9 @@ def submit(argv):
         except OSError as e:
             return refuse(f"cannot write {f}: {e.strerror}", P.EXIT["spec_refused"])
         print(f"wrote {f}")
-    put_linked(path, w["linked"])
-    rc, out = add(a.nice, p)
+    rc, out = queue_first(path, plan, sp, a.nice)
+    if not rc:
+        put_linked(path, w["linked"])
     print(out, file=sys.stdout if rc == 0 else sys.stderr)
     return rc
 
@@ -578,71 +623,56 @@ def staged_dirs(keys):
     return {directory(x[0]): key for key in keys if (x := parse_key(key))}
 
 
-def due(s, relay=None):
-    """Completed tasks that may advance once their executor copy is removed and the directory is free."""
+def freeze_existing(tasks, db, dry=False):
+    """One-time migration. Never change queued commands or create environment locks during an audit."""
     import cfg
-    tasks = ((s.get("taskq") or {}).get(cfg.mtab().hub()) or {}).get("tasks") or []
-    active = set(staged_dirs(relay_keys() if relay is None else relay))
-    active.update(w["ws"] for t in tasks if t.get("state") != P.S_DONE and (w := of_task(t)))
-    have = {t["key"] for t in tasks}
-    out = []
+    import db as D
+    M = cfg.mtab()
+    import envs
+    errors, heads, paths = {}, {}, []
     for t in tasks:
         x = of_task(t)
-        if x is None or t.get("state") != P.S_DONE or x["step"] >= x["n"] or x["ws"] in active:
+        if not x:
             continue
-        nk = key_of(parse_key(t["key"])[0], x["step"] + 1)
-        if nk not in have:
-            out.append((t, nk))
-            active.add(x["ws"])
-    return out
-
-
-def advance(s, dry=False, say=None, tq=None, relay=None):
-    """Called by health.py each pass: queue the next step of each workspace whose step is back (due), re-reading its pipeline file
-    then, at the same nice. dry: only report. -> (keys queued ("would queue <key>" when dry),
-    stuck {problem id: explanation}); say: a list that receives the lines for people (taskq plan prints them)."""
-    tq = tq or add
-    did, stuck, lines = [], {}, []
-    todo = due(s, relay)
-    if not todo:
-        return did, stuck
-    data = store_data()
-    for t, nk in todo:
-        x = of_task(t)
+        path, i = step_source(x["ws"], t["params"]["step"])
+        heads[path] = max((i, x["n"]), heads.get(path, (0, 0)))
+    for path, (i, n) in heads.items():
+        if i >= n and (not os.path.isfile(pipeline(path)) or os.path.isfile(os.path.join(directory(path), done_rel(step_id(path, i))))):
+            continue
+        if saved(path, db):
+            continue
+        paths.append(path)
         try:
-            path = parse_key(t["key"])[0]
-            marker = done_rel(t["params"]["step"])
-            if not os.path.isfile(os.path.join(x["ws"], marker)):
-                raise WsError(f"{marker} is not in the workspace")
-            w = load(path, data, lock=not dry)
-            if len(w["steps"]) <= x["step"]:
-                raise WsError(f"{os.path.basename(pipeline(path))} has {len(w['steps'])} steps now")
-            p = step_params(path, x["step"] + 1, w, data)
-            cycle(path, w)
-        except WsError as e:
-            stuck[P.alert_id("ws", "pipeline", t["key"])] = f"{x['ws']}: step {x['step'] + 1} not queued: {e}"
-            continue
-        what = describe(t["nice"], p)
-        if dry:
-            did.append(f"would queue {nk}")
-            lines.append(f"would queue {what}")
-            continue
-        put_linked(x["ws"], w["linked"])
-        rc, out = tq(t["nice"], p)
-        if rc == 0:
-            did.append(nk)
-            lines.append(f"queued {what}")
-        else:
-            lines.append(f"error {nk}: {out[-200:]}")
-            stuck[P.alert_id("ws", "add", nk)] = f"{nk}: adding to the queue failed ({out[-200:]})"
-    if say is not None:
-        say += lines
-    if not dry:
-        acted = [ln for ln in lines if ln.startswith("queued ")]
-        if acted:
-            import events
-            events.lines("ws", acted)
-    return did, stuck
+            w = load(path, lock=False)
+            if len(w["steps"]) != n:
+                raise WsError(f"expected {n} steps, found {len(w['steps'])}")
+            for e in {env for st in w["steps"] for env in st["env"] if P.is_ws_env(env)}:
+                if not os.path.isfile(M.spec_path(e)) or any(not os.path.isfile(M.lock_path(e, v)) or M.lock_stale(e, v)
+                                                            for v in envs.ws_variants(e)):
+                    raise WsError(f"missing or stale environment lock for {e}")
+            plan = freeze(path, w, store_data(), db=db)
+            if not dry:
+                D.set_meta(db, plan_key(path), plan)
+        except (ValueError, OSError, envs.EnvError) as e:
+            errors[path] = str(e)
+    return paths, errors
+
+
+def next_spec(t):
+    """Get the successor of a completed workspace task without consulting the submitted files."""
+    path, i = parse_key(t["key"])
+    root = t["params"]["ws"]
+    marker = done_rel(t["params"]["step"])
+    if not os.path.isfile(os.path.join(root, marker)):
+        raise WsError(f"{marker} is not in the workspace")
+    plan = saved(path)
+    if not plan or i >= len(plan["steps"]):
+        raise WsError(f"missing submitted plan for {path} step {i + 1}: run taskq self migrate --tasks")
+    sp = plan["steps"][i]
+    version = (t.get("spec") or {}).get("plan_id")
+    if sp["key"] != key_of(path, i + 1) or version and version != sp["plan_id"]:
+        raise WsError(f"submitted plan changed for {path}, refusing to mix versions")
+    return with_size(sp, size_of(root))
 
 
 def to_patch(path, sent, names=()):

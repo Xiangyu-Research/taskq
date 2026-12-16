@@ -299,6 +299,10 @@ def test_path():
     assert f"--ref {{data}}/{a_ext} " in pa["cmd"] and f"--ref2 {os.path.join(TMP, 'boxonly', 'ref.json')}x" in pa["cmd"], pa["cmd"]
     assert f"--in2 {ROOT}/proj/inputs/cohortA" in pa["cmd"], "paths inside the data dir but not inputs are left alone"
     assert pa["vars"] == dict(REF="{data}/" + a_ext), pa["vars"]
+    remote = ex["spec"]
+    assert remote["key"] == sp["key"] and remote["inputs"] == pa["inputs"] and remote["vars"] == pa["vars"], remote
+    assert "place" not in remote and f"--ref {{data}}/{a_ext} " in str(remote["cmd"]), remote
+    assert sp["inputs"][-1].startswith("/") and sp["vars"] != remote["vars"], sp
     assert ex["views"] == ["proj/inputs/cohortA"], ex["views"]
     fm = dict(ex["files"])
     assert fm["proj/inputs/cohortA/y_0000.dat"] == os.path.join(ROOT, "elsewhere", "y.dat")

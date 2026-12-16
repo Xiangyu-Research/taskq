@@ -506,25 +506,23 @@ class Locker:
             shutil.rmtree(tmp, ignore_errors=True)
 
     # ---------- one lock ----------
-    def base_python(self, b, variant):
+    def base_python(self, b, variant, bl):
         """The python entry at the root of b's base chain (a venv runs on its base's Python)."""
         seen = []
         while b not in seen:
             seen.append(b)
-            try:
-                bl = json.load(open(M.lock_path(b, variant), encoding="utf-8"))
-            except (OSError, ValueError) as e:
-                raise LockError(f"cannot read the lock of {b} ({variant}): {e}") from None
+            if not bl:
+                raise LockError(f"cannot read the lock of {b} ({variant})")
             if bl.get("python"):
                 return dict(bl["python"])
             b = (bl.get("base") or {}).get("name")
             if not b:
                 break
+            bl = M.read_lock(M.lock_path(b, variant))
         raise LockError(f"the base chain {' → '.join(seen)} ends in no Python env")
 
     def lock(self, env, variant="default"):
-        sp = EV.load(env)
-        yml = open(M.spec_path(env), "rb").read()
+        sp, yml = EV.read_spec(env)
         floor = glibc_floor()
         tv = sp.get("torch") or {}
         if not sp.get("base") and variant not in (tv or {"default": 1}):
@@ -538,11 +536,11 @@ class Locker:
             bp = M.lock_path(b, variant)
             if not os.path.isfile(bp):
                 raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
-            bl = json.load(open(bp, encoding="utf-8"))
-            if bl.get("spec_sha256") != hashlib.sha256(open(M.spec_path(b), "rb").read()).hexdigest():
+            bl = M.read_lock(bp)
+            if not bl or M.lock_stale(b, variant, lock=bl):
                 raise LockError(f"{os.path.basename(bp)} is from an old spec, lock {b} again first")
-            out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bp))
-            pye = self.base_python(b, variant)
+            out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bl))
+            pye = self.base_python(b, variant, bl)
             have = list(bl.get("pip") or [])
         elif sp.get("python"):
             pye = out["python"] = self.find_python(sp["python"])
@@ -604,9 +602,9 @@ def targets():
     for n in M.MACHINES:
         for env, e in (M.machine(n)["envs"] or {}).items():
             if M.is_spec(e):
-                used.setdefault(env, set()).add(EV.variant(e))
+                used.setdefault(env, set()).add(M.spec_variant(n, env))
     names = spec_names()
-    vs = {}
+    vs, depth = {}, {}
 
     def of(n, seen=()):
         if n in vs:
@@ -616,23 +614,19 @@ def targets():
         sp = EV.load(n)
         pre, post = M.lock_path(n, "\0").split("\0")
         v = {"default"} | used.get(n, set()) | {f[len(pre):-len(post)] for f in glob.glob(glob.escape(pre) + "*" + glob.escape(post))}
-        if sp.get("base"):
+        if b := sp.get("base"):
+            variants = of(b, seen + (n,))
+            depth[n] = depth[b] + 1
             if placeholders((sp.get("pip") or []) + (sp.get("pip_no_deps") or [])) & {"torch_mm", "abi"}:
-                v |= of(sp["base"], seen + (n,))
+                v |= variants
         else:
+            depth[n] = 0
             v &= set(sp.get("torch") or {"default": 1})
         vs[n] = v
         return v
     for n in names:
         of(n)
-    depth = {}
-
-    def d(n):
-        if n not in depth:
-            b = M.spec_base(n)
-            depth[n] = 0 if not b else d(b) + 1
-        return depth[n]
-    return [(n, v) for n in sorted(names, key=lambda x: (d(x), x)) for v in sorted(vs[n], key=lambda x: (x != "default", x))]
+    return [(n, v) for n in sorted(names, key=lambda x: (depth[x], x)) for v in sorted(vs[n], key=lambda x: (x != "default", x))]
 
 
 def next_step(done):

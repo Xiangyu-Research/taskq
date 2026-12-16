@@ -1,6 +1,6 @@
 """taskq self migrate: bring on-disk state to the format this code reads and writes (proto.FORMAT), once per cutover.
 
-    taskq self migrate [--list | --apply]
+    taskq self migrate [--tasks] [--list | --apply]
 
 What it lists and changes: queue/README.md "Format cutovers".
 
@@ -256,10 +256,62 @@ def snapshot(home, v, say):
     return to
 
 
+def freeze_tasks(apply):
+    """One transaction, with no worker commands. Preserve live rows byte for byte through release."""
+    import cfg
+    import db as D
+    import experiments as E
+    import taskq
+    import ws
+    store = taskq.ST()
+    if not store.db or not store.exists() or taskq.here() != taskq.queue_host():
+        raise Stop("run --tasks on the hub with its existing database")
+    with contextlib.ExitStack() as stack:
+        if apply:
+            stack.callback(pass_lock().close)
+        db = store.conn() if apply else stack.enter_context(contextlib.closing(D.connect(ro=True)))
+        if db is None:
+            raise Stop("cannot open the hub queue")
+        tasks = taskq.read_tasks()
+        plan = None if D.get_meta(db, E.PLAN) is not None else E.compile_plan(queue_tasks=tasks)
+        pending = {}
+        for t in tasks:
+            if not t.get("spec") and not t.get("resolved"):
+                sp = taskq.spec_of(t)
+                if not sp:
+                    raise Stop(f"{t['key']}: {t.get('bad', 'cannot resolve task')}")
+                pending[t["key"]] = json.dumps(sp, ensure_ascii=False, sort_keys=True)
+        paths, errors = ws.freeze_existing(tasks, db, dry=True)
+        if errors:
+            raise Stop(f"{len(errors)} workspace plans unavailable: " + "; ".join(f"{p}: {v}" for p, v in list(errors.items())[:5]))
+        claimed = store.claim_names()
+        print(f"{len(pending)} tasks ({sum(safe(k) in claimed for k in pending)} held until release), "
+              f"{len(paths)} workspaces, {len(plan['nodes']) if plan else 0} experiment nodes")
+        if not apply or not (pending or paths or plan):
+            return
+        snapshot(cfg.state(), proto.FORMAT, print)
+        with store.tx():
+            if tasks != taskq.read_tasks() or claimed != store.claim_names():
+                raise Stop("queue changed during the audit, retry --tasks")
+            if plan:
+                E.register_plan(db, plan)
+                db.execute("DELETE FROM meta WHERE k='exp_nice'")
+            _, errors = ws.freeze_existing(tasks, db)
+            if errors:
+                raise Stop(f"workspace changed during the audit: {next(iter(errors.values()))}")
+            for key, body in pending.items():
+                if safe(key) in claimed:
+                    store.put("deferred_spec", key, body)
+                else:
+                    db.execute("UPDATE task SET spec=? WHERE key=?", (body, key))
+        print("saved task definitions, active claims untouched")
+
+
 def main(argv):
     if argv[:1] == ["root"]:
         return root_main(argv)
     ap = argparse.ArgumentParser(prog="taskq self migrate", description=__doc__.split("\n")[0])
+    ap.add_argument("--tasks", action="store_true", help="freeze the existing hub queue and its dependencies without stopping workers")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="only list what is pending and what it would change (the default)")
     g.add_argument("--apply", action="store_true", help="run the pending steps (snapshot of the hub state first)")
@@ -267,6 +319,13 @@ def main(argv):
     import cfg
     cfg.use_config()
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
+    if a.tasks:
+        try:
+            freeze_tasks(a.apply)
+        except (Stop, ValueError, OSError, sqlite3.Error) as e:
+            print(f"taskq self migrate --tasks: {e}", file=sys.stderr)
+            return 1
+        return 0
     import mtab as M
     import relay_remote as RM
     say = print

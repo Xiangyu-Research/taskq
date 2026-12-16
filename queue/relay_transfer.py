@@ -30,15 +30,30 @@ import relay_store as ST  # noqa: E402
 
 
 class Gone(RelayError):
-    """Neither the experiment table nor the hub queue has this key."""
+    """The hub queue no longer has this key."""
 
 
 # ---------------- staging (runs in the hub's wait group) ----------------
 def lookup(key):
-    s = S.lookup(key)
+    s = S.lookup(key, catalog=False)
     if s is None:
-        raise Gone(f"no {key} in the hub queue or the experiment table")
-    return s if s.get("exp") else S.resolve(s["recipe"], s["params"])
+        raise Gone(f"no {key} in the hub queue")
+    return s
+
+
+def remote_spec(real, ex):
+    """Keep the submitted command. Older stores only returned rewritten params for absolute inputs."""
+    if ex.get("spec"):
+        return ex["spec"]
+    return S.sendable(real if real["params"] == ex["params"] else S.resolve(real["recipe"], ex["params"]))
+
+
+def check_claim(name, key, token):
+    """A queued transfer belongs to one hub assignment, even when its successor uses the same machine."""
+    if token:
+        ci = taskq.claim_info(key) or {}
+        if ci.get("token") != token or name and ci.get("worker") != name:
+            raise RelayError(f"{key}: {name} no longer holds this claim")
 
 
 def unwanted(name, key, say=print):
@@ -49,7 +64,7 @@ def unwanted(name, key, say=print):
     return bool(why)
 
 
-def stage(name, key, nice=None, add=True, say=print):
+def stage(name, key, nice=None, add=True, say=print, token=None):
     """Store data → remote (same relative paths as the store data dir); when add, also add it to the remote queue → key.
     Its input paths leave cold first (cleanup no longer removes them); under target_lock the files not there yet (have) are
     pushed by the store, the texts written and every file checked (place): anything still missing → RelayError (the stage is
@@ -59,7 +74,11 @@ def stage(name, key, nice=None, add=True, say=print):
     without a record puts its input paths no task uses back into cold, files pushed this time included. A workspace step that waits
     for another workspace (waiting), or whose files would replace ones another unfinished task there reads (in_use, holds), is not
     sent (→ None). A workspace copy's links are made (site_ops ws_links) once their targets are placed."""
-    if add and unwanted(name, key, say):
+    def cancelled():
+        check_claim(name, key, token)
+        return add and unwanted(name, key, say)
+
+    if cancelled():
         return None
     real = lookup(key)
     ex = meta_op(None, "export", dict(spec=real), 0)
@@ -73,7 +92,7 @@ def stage(name, key, nice=None, add=True, say=print):
         check_overlap(name, key, views + placed)
         want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
         src = {rel: p for rel, _, _, p in ex["files"]}
-        with target_lock(name, say, who=key, give_up=(lambda: unwanted(name, key, say)) if add else None) as held:
+        with target_lock(name, say, who=key, give_up=cancelled) as held:
             if not held:
                 return None
             miss = meta_op(name, "have", dict(files=want), len(want))
@@ -87,7 +106,7 @@ def stage(name, key, nice=None, add=True, say=print):
                                   timeout=proto.MOVE_TIMEOUT, say=say)
                 if bad:
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
-            if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
+            if cancelled():  # stopped or released while its data was moving (which can take hours)
                 return None
             left = meta_op(name, "place", dict(texts=ex["texts"], files=want), len(want) + len(ex["texts"]))["missing"]
             if left:
@@ -98,12 +117,14 @@ def stage(name, key, nice=None, add=True, say=print):
                     raise RelayError(f"{len(left)} link targets of {key} are not over there (will retry): {left[:3]}")
             say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
 
+            check_claim(name, key, token)
+
             def rec(st):
                 unhold(st, name, key)
                 ST.warm(st, name, views + placed)
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
                     recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
-                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src))
+                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token)
             ST.update_state(rec)
             kept = True
     finally:
@@ -113,8 +134,10 @@ def stage(name, key, nice=None, add=True, say=print):
         RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
                                  files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
                                  links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
+    if cancelled():
+        return None
     if add:
-        r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([S.sendable(S.resolve(real["recipe"], ex["params"]))]))
+        r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([remote_spec(real, ex)]))
         if r is not None and r[0] == proto.EXIT["spec_refused"]:
             refuse(name, key, RM.err_tail(r[1]), say)
             return None
@@ -234,13 +257,7 @@ def waiting(key, path, ex, say=print):
     import ws as WS
     external = (t for _, _, t in ex.get("links") or [] if not C.under(t, path))
     WS.put_linked(path, sorted({o for o in map(WS.owner, external) if o and o != path}))
-    try:
-        if not WS.waits_of(WS.parse_key(key)[0]):
-            return False
-    except WS.WsError:
-        pass
-    relay = {k for recs in (ST.load_state().get("keys") or {}).values() for k in recs}
-    why = WS.wait_reasons([key], taskq.local_status(()).get("tasks") or [], relay).get(key)
+    why = WS.wait_reasons([key], taskq.read_tasks(), WS.relay_keys()).get(key)
     if why:
         say(f"{key}: {why}; not sending it")
     return bool(why)
@@ -327,6 +344,7 @@ def resend(name, say=print):
             ex = RM.store_op("export", dict(spec=real))
         except Gone:
             rec, params = k["recipe"], k["params"]
+            spec = S.sendable(S.resolve(rec, params))
         except (RelayError, RuntimeError, S.SpecError) as e:
             say(f"{key} not updated: {e}")
             continue
@@ -337,7 +355,8 @@ def resend(name, say=print):
                 say(f"{key} not updated: its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
                 continue
             rec, params = real["recipe"], ex["params"]
-        specs.append(S.sendable(S.resolve(rec, params)))
+            spec = remote_spec(real, ex)
+        specs.append(spec)
         sent[key] = dict(recipe=rec, params=params)
     if not specs:
         say("no staged tasks to update")
@@ -359,11 +378,14 @@ def resend(name, say=print):
 
 
 # ---------------- fetch and archive (queued in the hub's IO group; data moves between the store and the executor) ----------------
-def fetch(name, key, say=print):
+def fetch(name, key, say=print, token=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
     is fetched by the recipe and params it was sent with: finished results are brought back before they are dropped over there."""
     k = ST.keys_of(ST.load_state(), name).get(key)
+    check_claim(name, key, token)
+    if token and k and k.get("claim_token") not in (None, token):
+        raise RelayError(f"{key}: the staging record belongs to a different claim")
     try:
         real = lookup(key)
     except Gone:
@@ -383,6 +405,12 @@ def fetch(name, key, say=print):
         raise RelayError(f"{key}: incomplete workspace listing, wait for {name} to switch to the current bundle")
     if res["bad"]:
         raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
+    # cmd_release checks for a running fetch under the same lock. Once accepted here,
+    # the assignment cannot change while the store verifies and commits the results.
+    with taskq.Lock():
+        check_claim(name, key, token)
+        if not token and (taskq.claim_info(key) or {}).get("token"):
+            raise RelayError(f"{key}: results belong to a previous claim")
     try:
         r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=proto.MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
@@ -415,7 +443,7 @@ def drop_remote(name, key, gone=False):
         r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
         if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
             return f"task not removed, paths left: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}"
-        ST.update_state(lambda st: ((st.get("keys") or {}).get(name, {}).get(key) or {}).update(dropped=time.time()))
+    ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()))
     keys = ST.keys_of(ST.load_state(), name)
     k = keys.get(key) or {}
     ins = ST.inputs_of(k)
@@ -423,9 +451,7 @@ def drop_remote(name, key, gone=False):
     try:
         RM.op(name, "drop", dict(paths=paths, logs=proto.safe(key)))
     except (RuntimeError, OSError) as e:
-        if not gone:
-            raise PathsLeft(str(e)[-150:]) from e
-        raise
+        raise PathsLeft(str(e)[-150:]) from e
 
     def fin(st):
         ST.keys_of(st, name).pop(key, None)

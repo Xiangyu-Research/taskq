@@ -32,6 +32,7 @@ WORD_NAME = {text: name for name, text in W.items()}
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
              P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING}
+SITE_WORDS = {**HUB_WORDS, P.S_FREE: READY, P.S_STALE: READY, P.S_DONE: BACK}
 
 
 def dir_rows(dirs):
@@ -66,47 +67,40 @@ def ranks(queue):
     return {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
 
 
-def compute(queue, sites, stored, now):
+def compute(queue, sites, stored, now, definitions=None):
     M = cfg.mtab()
     qt = {t["key"]: t for t in queue or []}
     tasks, dirs = {}, {}
-    for t in S.all_tasks(list(qt.values())):
+    if definitions is None:
+        definitions = S.all_tasks(list(qt.values()))
+    for t in definitions:
         k = t["key"]
-        x = qt.get(k)
-        sp = t["spec"] or x or {}
+        x = qt.get(k) or {}
+        sp = x.get("spec") or t["spec"] or x
         word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
         w = WS.of_task(sp)
         if w:
             dirs[k] = os.path.normpath("/" + str(w["ws"]).lstrip("/"))
-        tasks[k] = dict(key=k, exp=(t["e"] or {}).get("id") or (x or {}).get("exp"),
+        tasks[k] = dict(key=k, exp=x.get("exp") or t.get("exp"),
                         step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                         where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
                         last=None, epochs=None, total=None)
+        n = x.get("assigned")
+        if x.get("state") != P.S_CLAIMED or not M.is_exec(n):
+            continue
+        r = sites.get(n) if isinstance(sites.get(n), dict) else {}
+        f = (r.get("tasks") or {}).get(k)
+        if f and f.get("claim_token") and x.get("claim_token") and f["claim_token"] != x["claim_token"]:
+            f = None
+        row = tasks[k]
+        row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
+        if row["word"] == RUNNING:
+            pg = S.progress_of(f)
+            row.update(since=f.get("since"), frac=pg["frac"], eta=pg["eta"], last=pg["last"] if not f.get("final") else None,
+                       epochs=pg["epochs"], total=pg["total"])
+            if row["eta"] and row["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:
+                row["word"] = OVERDUE
     rows = dir_rows(list(dirs.values()))
     for k, d in dirs.items():
         tasks[k]["step"], tasks[k]["group"] = rows[d]
-    for k, x in qt.items():
-        n = x.get("assigned")
-        if x.get("state") != P.S_CLAIMED or k not in tasks or not M.is_exec(n):
-            continue
-        r = sites.get(n) if isinstance(sites.get(n), dict) else {}
-        t = tasks[k]
-        t["where"] = n
-        f = (r.get("tasks") or {}).get(k)
-        if f is None:
-            t["word"] = SENDING
-            continue
-        st = f.get("state")
-        if st == P.S_DONE:
-            t["word"] = BACK
-        elif st == P.S_FAILED:
-            t["word"] = FAILED
-        elif st == P.S_CLAIMED:
-            t["word"], t["since"] = RUNNING, f.get("since")
-            pg = S.progress_of(f)
-            t.update(frac=pg["frac"], eta=pg["eta"], last=pg["last"] if not f.get("final") else None, epochs=pg["epochs"], total=pg["total"])
-            if t["eta"] and t["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:
-                t["word"] = OVERDUE
-        else:
-            t["word"] = READY
     return tasks

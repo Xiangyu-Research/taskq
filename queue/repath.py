@@ -124,6 +124,14 @@ def plan(db, mv, jobs_dir):
         a2, n = walk(jload(args), mv.any)
         if k2 or n:
             rows.setdefault("intent", []).append((rid, dict(key=k2 or key, args=json.dumps(a2, ensure_ascii=False))))
+    prefix = ws.plan_key("")
+    for rid, k, v in db.execute("SELECT rowid, k, v FROM meta WHERE k GLOB ?", (prefix + "/*",)):
+        path = mv.path(k[len(prefix):])
+        plan, n = walk(jload(v), mv.any)
+        if path and db.execute("SELECT 1 FROM meta WHERE k=?", (ws.plan_key(path),)).fetchone():
+            blockers.append(f"a submitted plan for {path} already exists")
+        if path or n:
+            rows.setdefault("meta", []).append((rid, dict(k=ws.plan_key(path) if path else k, v=json.dumps(plan, ensure_ascii=False))))
     for name, body in db.execute("SELECT name, body FROM relay"):
         b2, n = walk(jload(body), mv.key)
         if n:

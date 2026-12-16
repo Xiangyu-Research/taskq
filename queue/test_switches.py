@@ -263,11 +263,14 @@ ok("next_at: the next start after now, tomorrow once today's has come",
 wl = M.MACHINES["site-res"]["workers"]
 wl[1]["window"] = NIGHT
 n0 = len(evs())
-out = SW.window_drains(dry=True, now=at(12))
+preview = {}
+out = SW.window_drains(dry=True, now=at(12), planned=preview)
 ok("window_drains dry: says what it would do, sets nothing", len(out) == 1 and out[0].startswith("would drain site-res/gpu0 (outside its window 23:00-09:00)")
    and SW.drained("site-res", "gpu0", at(12)) is None and len(evs()) == n0, out)
 ok("window_drains inside the window: nothing", SW.window_drains(now=at(23, 30)) == [] and SW.window_drains(now=at(8, 59)) == [] and len(evs()) == n0)
-out = SW.window_drains(now=at(9))
+actual = {}
+out = SW.window_drains(now=at(9), planned=actual)
+ok("window_drains plans the same worker exclusion for real and dry runs", actual == preview and "site-res/gpu0" in actual)
 r = SW.drained("site-res", "gpu0", at(9))
 ok("window_drains outside: drains that worker on, by WINDOW_BY, until the window starts, with one event",
    len(out) == 1 and r and r["target"] == "site-res/gpu0" and r["value"] == "on" and r["until"] == at(23) and r["by"] == proto.WINDOW_BY

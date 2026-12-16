@@ -174,8 +174,12 @@ def load(root):
         return loads(f.read().decode("utf-8"))
 
 
-def _plugins(v):
-    return [v] if isinstance(v, str) else list(v or [])
+def resolve(root, path):
+    return os.path.normpath(os.path.join(root, os.path.expanduser(path)))
+
+
+def plugin_paths(root, paths):
+    return [resolve(root, p) for p in ([paths] if isinstance(paths, str) else paths or [])]
 
 
 def env_of(root):
@@ -184,9 +188,9 @@ def env_of(root):
     conf = load(root)
     out = {"TASKQ_REPO": root, "TASKQ_PROJECT": root}
     if conf.get("config"):
-        out["TASKQ_CONFIG"] = os.path.join(root, os.path.expanduser(conf["config"]))
+        out["TASKQ_CONFIG"] = resolve(root, conf["config"])
     if "plugins" in conf:
-        out["TASKQ_PLUGINS"] = os.pathsep.join(os.path.join(root, p) for p in _plugins(conf["plugins"]))
+        out["TASKQ_PLUGINS"] = os.pathsep.join(plugin_paths(root, conf["plugins"]))
     return out
 
 
@@ -227,12 +231,11 @@ def main(argv):
     if not os.path.isfile(os.path.join(root, NAME)):
         print(f"project.py: {root} has no {NAME}", file=sys.stderr)
         return 1
-    env = env_of(root)
+    env = export(root, force=force)
     for k in sorted(set(ENV_VARS) - set(env)) if force else ():
         print(f"unset {k}")
     for k, v in env.items():
-        if force or k not in os.environ:
-            print(f"export {k}={shlex.quote(v)}")
+        print(f"export {k}={shlex.quote(v)}")
     return 0
 
 

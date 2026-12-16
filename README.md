@@ -85,7 +85,14 @@ See [hub deployment](deploy/hub/README.md) for the container switch.
 
 Use `taskq submit --exp NAME -n` to preview a saved experiment. The explicit form
 `taskq submit ~/.taskq/workflows/workflow.json --exp NAME --only seed=1` selects the same installed file.
-Keep the file available for queued tasks and later steps. New independent jobs can use any workspace TOML file.
+The hub saves the expanded steps, dependencies, placement preferences and completion rules on submission.
+Keep the file for future submissions and runtime files in the bundle. A changed definition needs a new task name.
+To adjust an existing job, use `taskq nice`, `taskq move` or `taskq stop`. New independent jobs can use any workspace TOML file.
+
+For an existing hub, run `taskq self migrate --tasks` to preview the import of the previous table and queue.
+Run `taskq self migrate --tasks --apply` between scheduling passes. It takes a snapshot, retains assignments and
+freezes the definitions in a single database transaction. It never restarts workers. Repeating the command is safe.
+The separate format migration below is only needed for a format or schema change.
 
 ## Optional legacy project (`.taskq.toml`)
 
@@ -141,7 +148,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
 | `taskq submit` | queue a saved experiment (`--exp NAME`), a pipeline TOML file or a workspace dir (`pipeline.toml` at its top): its first step without a done marker; each later step is queued once the one before is back; no step is sent while a workspace in its `after` or one its links point into has steps left; in a dir without `pipeline.toml`, `--cmd` writes a one-step one from the flags first (`taskq submit . --cmd "python train.py" --gpu --env torch`; `--hours`, `--place`, `--var NAME=value`), and never overwrites one; a step's env may be an env file in the workspace (`env = "environment.yml"`), locked at submit and built where the step goes when it is not built there yet (`--nice`, `-n`: only show; queue/README.md "Workspaces") |
 | `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
-| `taskq set` | change a task's params |
+| `taskq set` | explicitly update an unassigned task’s parameters |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
 | `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: the tasks whose key or label holds every word, their counts first) |
@@ -185,7 +192,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 |---|---|
 | `taskq site status` | that machine's queue, disk, code and jobs |
 | `taskq site bundle` | build, push and switch current |
-| `taskq site resend` | replace the specs of sent tasks there with the hub's current recipe and params |
+| `taskq site resend` | resend the stored task definitions to an executor |
 | `taskq site env` | build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state) |
 | `taskq site agent` | resident agent on that machine: install, start, status (the hub reaches machines with `agent=True` through it instead of ssh) |
 | `taskq site eta` | Slurm executors: when each gets its next GPU, simulated from one snapshot of the whole partition; keeps snapshots and predictions in the state dir and compares them with the actual starts (`--backtest`, `--replay`) |

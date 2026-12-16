@@ -17,7 +17,6 @@ cfg.use_config()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import experiments as E  # noqa: E402
 import spec as S  # noqa: E402
 
 class Why:
@@ -43,11 +42,9 @@ def out_gb(sp):
 
 
 def places(sp):
-    """Executors this task may go to, in preference order: its step's place in the experiment table, read now (None = executors
-    with this worker kind, in machine-table order), intersected with the spec's place (None = no limit). A step missing from
-    tables with errors -> SpecError."""
+    """Submitted step preference, restricted to allowed executors still offering this kind of worker."""
     have = [n for n in M.executors() if kind_of(sp) in M.kinds(n)]
-    p = E.place_of(sp["step"]) if sp.get("step") else None
+    p = sp.get("step_place")
     out = have if p is None else [n for n in p if n in have]
     lim = sp.get("place")
     return [n for n in out if lim is None or n in lim]
@@ -105,8 +102,7 @@ def progress(s, key):
     for d in (s.get("src") or {}).values():
         if key in (d.get("stuck") or []) or key in (d.get("errors") or {}):
             return True
-        f = (d.get("tasks") or {}).get(key)
-        if f and (f.get("final") or f.get("resumable") or any((r.get("epochs_done") or 0) > 0 for r in f.get("runs") or [])):
+        if site_progress((d.get("tasks") or {}).get(key)):
             return True
     return False
 
@@ -230,9 +226,13 @@ class Site:
         return None
 
 
-def choose(tasks, sites, specs, held=None, sizes=None, only=None):
+def priority(t, held):
+    return t["nice"], t["key"] not in held, t["order"]
+
+
+def choose(tasks, sites, held=None, sizes=None, only=None):
     """Tasks in the queue that can be sent (unclaimed, parseable, accepted by the plugin) -> pick an executor for each
-    and record it in sites[name].take / swaps. specs {key: (recipe, spec)}; held: holders() result; sizes: {input: GB
+    and record it in sites[name].take / swaps. held: holders() result; sizes: {input: GB
     or None} (measured on the store, data_sizes); only: {key: dict(to=executor, restart=bool)} from taskq move (intents.only):
     that key goes only there (restart: progress elsewhere does not tie it). Order: nice, then half-done within the same nice, then
     queue order. A task with nice < 0 needs no free slot but goes to an executor with one first (Site.left), else to the least
@@ -240,11 +240,10 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     Executors that have its workspace-file envs built come first; the first other one it fits on builds them (Site.env_wait) and it waits.
     -> dict(why={key: why it was not sent this pass} (text for display),
     by_site={key: [(executor, that executor's reason)]} (the same reasons as data),
-    nowhere=[keys whose every candidate released it as unable to run it (skips; taskq retry clears them)],
-    noroom=[keys that fit on none of this pass's available executors] (not full: waiting will not help, free space or
-    lower out_gb),
+    blocked={key: common reason code when all options failed for the same reason},
     errors={key: error} (its spec or a plugin raised: that task is not sent, the others go on))."""
-    held, sizes, only, planned, why, by_site, nowhere, noroom, errors = held or {}, sizes or {}, only or {}, {}, {}, {}, [], [], {}
+    held, sizes, only = held or {}, sizes or {}, only or {}
+    planned, why, by_site, blocked, errors = {}, {}, {}, {}, {}
 
     # Use one free-space reading (the lower one if they differ) and the stricter reserve for a shared disk.
     disks = {}
@@ -258,61 +257,61 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
             site.root, site.keep = (disk, free), keep
 
     def one(t):
-        rec, sp = specs[t["key"]]
+        key, sp = t["key"], t["spec"]
         opts = places(sp)
         if not opts:
-            why[t["key"]] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
+            why[key] = f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
         long_ = too_long(sp, opts)
         if long_ and set(opts) <= set(long_):
-            why[t["key"]] = long_why(sp, long_)
+            why[key] = long_why(sp, long_)
             return
         opts = [n for n in opts if n not in long_]
-        o = only.get(t["key"])
+        o = only.get(key)
         if o:
             if o["to"] not in opts:
-                why[t["key"]] = f"moved to {o['to']}, which cannot take it (its place and {kind_of(sp)} workers allow {', '.join(opts)})"
+                why[key] = f"moved to {o['to']}, which cannot take it (its place and {kind_of(sp)} workers allow {', '.join(opts)})"
                 return
             opts = [o["to"]]
         skipped = set(t.get("skipped_by") or [])
         if set(opts) <= skipped:
-            nowhere.append(t["key"])
+            blocked[key] = "skipped"
+            by_site[key] = [(n, "skipped") for n in opts]
+            why[key] = f"every executor it can go to ({', '.join(opts)}) released and skipped it"
             return
         opts = [n for n in opts if n not in skipped]
-        hs = None if o and o.get("restart") else held.get(t["key"])
+        hs = None if o and o.get("restart") else held.get(key)
         if hs:  # half-done goes only to the executor with progress (when it is paused and no longer an executor, holders drops it and it may start over elsewhere)
             opts = [n for n in opts if n in hs]
         live = [n for n in opts if n in sites]
         if not live:
-            why[t["key"]] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
+            why[key] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
             return
         data, wse = sp.get("inputs") or [], {e for e in S.envs_of(sp) if proto.is_ws_env(e)}
         live.sort(key=lambda n: (not wse <= sites[n].envs, not all(p in sites[n].ready for p in data)))  # envs and inputs already there first; the rest by preference
         if t["nice"] < 0:
             k = kind_of(sp)
             live.sort(key=lambda n: (sites[n].left(k) <= 0, max(sites[n].load(k), 0.0)))
-        fails, sent = [], False
+        fails = []
         for n in live:
             r = sites[n].fit(t, sp, sizes, planned)
-            sent = r is None
-            if sent:
-                break
+            if r is None:
+                return
             fails.append((n, r))
             if r.kind == "envbuild":
                 break
-        if not sent:
-            why[t["key"]] = "; ".join(f"{n}: {r}" for n, r in fails)
-            by_site[t["key"]] = [(n, str(r)) for n, r in fails]
-            if all(r.kind == "noroom" for _, r in fails):
-                noroom.append(t["key"])
+        why[key] = "; ".join(f"{n}: {r}" for n, r in fails)
+        by_site[key] = [(n, str(r)) for n, r in fails]
+        if len({r.kind for _, r in fails}) == 1:
+            blocked[key] = fails[0][1].kind
 
-    for t in sorted(tasks, key=lambda t: (t["nice"], t["key"] not in held, t["order"])):
+    for t in sorted(tasks, key=lambda t: priority(t, held)):
         try:
             one(t)
         except Exception as e:  # noqa: BLE001  e.g. out_gb="big", a plugin raising: only this task is not sent
             errors[t["key"]] = f"{type(e).__name__}: {e}"[:300]
             why[t["key"]] = f"error: {errors[t['key']]}"
-    return dict(why=why, by_site=by_site, nowhere=nowhere, noroom=noroom, errors=errors)
+    return dict(why=why, by_site=by_site, blocked=blocked, errors=errors)
 
 
 def data_sizes(paths, probe):

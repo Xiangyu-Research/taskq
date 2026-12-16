@@ -27,10 +27,9 @@ import spec as S  # noqa: E402
 M = H.M
 
 
-def relay_sources(now_ts):
+def relay_sources(now_ts, st):
     """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {label: dict(name, time, tasks, seglogs)}
     (within proto.SITE_FRESH)."""
-    st = HS.sites()
     out = {}
     for name, r in st.items():
         if not isinstance(r, dict) or now_ts - (r.get("time") or 0) >= proto.SITE_FRESH:
@@ -119,17 +118,20 @@ def build(s, relay=None):
         if n in (s.get("src") or {}):
             sources[("machine", n)] = dict(s["src"][n], name=n, label=M.label(n))
             src_info.append(dict(name=n, label=M.label(n), kind="machine", time=None))
-    for lab, r in (relay if relay is not None else relay_sources(now.timestamp())).items():
+    sites = HS.sites() if relay is None else {r.get("name") or lab: r for lab, r in relay.items()}
+    for lab, r in (relay if relay is not None else relay_sources(now.timestamp(), sites)).items():
         sources[("relay", r.get("name") or lab)] = dict(r, label=lab)
         src_info.append(dict(name=r.get("name"), label=lab, kind="relay", time=r.get("time")))
     seglogs = list({x["name"]: x for src in sources.values() for x in src.get("seglogs") or []}.values())
     machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
                      gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
-    words = TS.compute(queue, HS.sites(), stored(), now)
+    definitions = S.all_tasks(queue)
+    words = TS.compute(queue, sites, stored(), now, definitions)
     tasks = []
-    for t in S.all_tasks(queue):
-        key, sp, e = t["key"], t["spec"], t["e"]
+    for t in definitions:
+        key = t["key"]
         x = qt.get(key)
+        sp = (x or {}).get("spec") or t["spec"]
         fields = sp or x or {}
         where, best = best_copy(sources, key)
         f = best[1] if best else None
@@ -140,7 +142,7 @@ def build(s, relay=None):
         out = S.outputs(sp)["outs"][0] if sp else None
         parts = parts_of(seglogs, key, sp)
         tasks.append(dict(
-            key=key, exp=e["id"] if e else None, recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
+            key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
             names=E.jsonable(fields.get("names") or {}), owner=None, out=out,
             checkpoint=None,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
@@ -151,8 +153,7 @@ def build(s, relay=None):
                       resumable=f.get("resumable")) if f else None,
             total=total, progress=pg["frac"], eta=eta.strftime("%Y-%m-%d %H:%M") if eta else None,
             parts=parts, commits=list(dict.fromkeys(p["commit"] for p in parts if p["commit"] and p["trained"])),
-            word=(words.get(key) or {}).get("word"), where=(words.get(key) or {}).get("where"),
-            since=(words.get(key) or {}).get("since")))
+            word=words[key]["word"], where=words[key]["where"], since=words[key]["since"]))
     return dict(version=proto.VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
                 data=dict(machine=M.store(), path=M.data()),
                 queue=dict(enabled=bool(q and q.get("enabled")), readable=q is not None), sources=src_info, machines=machines,
@@ -167,9 +168,9 @@ def text(o):
         lines.append(f"  {m['label']:<10} {'reachable' if m['ok'] else 'unreachable ' + (m['why'] or '')}  {g}")
     lines.append(f"{'key':<44} {'state':<8} {'progress':>8}  {'where':<10} eta")
     for t in o["tasks"]:
-        st = (t["queue"] or {}).get("state") or "-"
+        st = t["word"]
         p = f"{100 * t['progress']:.0f}%" if t["progress"] is not None else "-"
-        lines.append(f"{t['key']:<44} {st:<8} {p:>8}  {(t['copy'] or {}).get('where') or '-':<10} {t['eta'] or ''}")
+        lines.append(f"{t['key']:<44} {st:<8} {p:>8}  {t['where'] or (t['copy'] or {}).get('where') or '-':<10} {t['eta'] or ''}")
     ps = [p for p in o["health"]["problems"] if p.get("active")]
     if ps:
         lines.append(f"Problems ({len(ps)}):")

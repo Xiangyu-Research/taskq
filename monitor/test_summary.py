@@ -67,6 +67,9 @@ AT = [a["text"] for a in o["attention"]]
 ok("words: running / being sent / ready / done, coming back / failed / pending / done",
    [T[k]["word"] for k in (RUN, SEND, WAIT, BACK, FAIL, FREE, DONE)]
    == [TS.RUNNING, TS.SENDING, TS.READY, TS.BACK, TS.FAILED, TS.PENDING, TS.DONE])
+for raw, expected in [("busy", TS.RUNNING), ("input", TS.MISSING), ("bad", TS.BAD), ("stopped", TS.STOPPED)]:
+    rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"tasks": {WAIT: dict(state=raw)}}}, set(), NOW)
+    ok(f"an executor reporting {raw} is not shown as ready", rows[WAIT]["word"] == expected)
 ok("a task in the experiment table but not in the hub queue: not queued yet; done when its results are on the store",
    T[keys[20]]["word"] == TS.NOT_QUEUED and T[keys[21]]["word"] == TS.DONE)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])

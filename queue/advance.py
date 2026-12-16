@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Downstream steps (a step's after, group_after, FINAL) on the hub: each pass calls run.
-
-The order comes from flow/compile.py. Each pass: queue instances whose dependencies are done; rerun a step when an input
-is newer than its done file; delete temp files once every user is done and fetched.
-With advance off in .taskq.toml's [auto] only what would be queued is written. An error in the experiment table holds back only the instances it
-concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this pass would do (health.py -n).
+"""One advancement pass for registered workflows and workspaces.
+Queue steps whose prerequisites are complete. Explicit reruns invalidate an older done file.
+Delete temporary files only once every known user has finished and been fetched.
 """
 import glob
 import os
@@ -15,7 +12,6 @@ CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
-import schema  # noqa: E402
 from proto import alert_id  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "monitor"))
@@ -24,9 +20,10 @@ import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import relay_remote as RM  # noqa: E402
-from flow import compile as FC  # noqa: E402
+import experiments as E  # noqa: E402
+import ws  # noqa: E402
 from flow.graph import Graph  # noqa: E402
-from flow.model import SOURCE  # noqa: E402
+from flow.model import SOURCE, WORKSPACE, Instance  # noqa: E402
 
 NOTES = []  # why nothing was queued this pass (written to the event log, not reported as a problem)
 STORED = None  # keys whose results are on the store, from the last plan() that could read the store (run() saves it in taskq.db)
@@ -34,10 +31,8 @@ STORED = None  # keys whose results are on the store, from the last plan() that 
 
 def done_items(inst):
     """Instance -> one store done item: dict(out=main dir, done=[[alternative, ...], ...])."""
-    if inst.scope == SOURCE:
-        o = S.outputs(inst.spec)
-        return dict(out=o["outs"][0], done=o["done"])
-    return dict(out=inst.outputs[0], done=proto.done_items(inst.step["done"]))
+    o = S.outputs(inst.spec)
+    return dict(out=o["outs"][0], done=o["done"])
 
 
 def fetching(s):
@@ -47,41 +42,12 @@ def fetching(s):
 
 def done_files(i):
     """Every literal done alternative, escaped for the store's probe and rm glob interface."""
-    return [glob.escape(f"{i.outputs[0]}/{a}") for d in proto.done_items(i.step["done"]) for a in d]
-
-
-def queue_params(i):
-    """Step instance -> parameters for the queue (recipe command). cmd and inputs_cmd were filled by flow/compile.py; {data} is
-    left for the executor to expand."""
-    st = i.step
-    p = dict(key=i.id, step=st["name"], cmd=st["cmd"], env=st["env"] if len(st["env"]) > 1 else st["env"][0],
-             out=i.outputs[0], done=list(st["done"]), inputs=list(i.inputs), device=st["device"],
-             fetch=dict(exclude=[], extra=[], also=i.outputs[1:]))
-    if st.get("res"):
-        p["res"] = dict(st["res"])
-    if st.get("out_gb") is not None:
-        p["out_gb"] = st["out_gb"]
-    if st.get("inputs_cmd"):
-        p["inputs_cmd"] = st["inputs_cmd"]
-    if st.get("verify"):
-        p["verify"] = st["verify"]
-    p.update({k: st[k] for k in schema.TIME_KEYS if st.get(k) is not None and st.get(k) is not False})
-    return p
-
-
-def flow_alert(flow):
-    """The experiment table's errors (flow.errors) -> the advance:flow report: what is wrong and which steps wait for it."""
-    errs, steps = flow.errors, [k for k in flow.blocked if k not in flow.instances or flow.instances[k].scope != SOURCE]
-    more = f" (and {len(errs) - 5} more)" if len(errs) > 5 else ""
-    who = (f"; {len(steps)} steps with an error or after one are not queued ({', '.join(steps[:5])}{' ...' if len(steps) > 5 else ''})"
-           if steps else "")
-    return (f"The experiment table has errors: {'; '.join(errs[:5])}{more}. Entries with errors are left out{who}; "
-            "the other steps are queued as usual")
+    items = done_items(i)
+    return [glob.escape(f"{items['out']}/{a}") for d in items["done"] for a in d]
 
 
 def plan(s):
-    """-> (todo [dict(op=add|rerun|temp, id, ...)], stuck {problem id: explanation}). Steps an experiment table error blocks
-    (flow.blocked) are not queued, rerun or cleaned up; the rest are, and the errors are reported (advance:flow)."""
+    """Which registered steps can be added, recomputed or cleaned up, and which checks failed."""
     global STORED
     NOTES.clear()
     STORED = None
@@ -89,19 +55,19 @@ def plan(s):
     mq = (s.get("taskq") or {}).get(hub)
     if not mq:
         return [], {}
-    flow = FC.build(queue_tasks=mq["tasks"])
-    stuck = {alert_id("advance", "flow"): flow_alert(flow)} if flow.errors else {}
+    flow = E.registered_flow(mq["tasks"])
+    stuck = {}
     g = Graph(flow)
     inst = flow.instances
     queued = {t["key"]: t for t in mq["tasks"]}
     moving = fetching(s)
     try:
-        miss = RM.store_op("done", dict(items={k: done_items(i) for k, i in inst.items()}))
+        miss = RM.store_op("done", dict(items={k: done_items(i) for k, i in inst.items()})) if inst else {}
     except RuntimeError as e:
-        return [], dict(stuck, **{alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this pass"})
+        return [], {alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this pass"}
     done = {k for k, m in miss.items() if not m and k not in moving}
     reruns = {}  # instance id -> done files to delete
-    cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.blocked
+    cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.external
             and (queued.get(i.id) or {}).get("state") in (None, proto.S_DONE)]
     if cand:
         files = {i.id: done_files(i) for i in cand}
@@ -115,31 +81,51 @@ def plan(s):
             if pr and newest(i.inputs) > newest(files[i.id]) and g.ancestors(i.id) <= done:
                 done.discard(i.id)
                 reruns[i.id] = files[i.id]
-    STORED = set(done)
-    todo, held = [], []
-    for k in g.order():
-        i = inst[k]
-        if i.scope == SOURCE or k in done:
+    if inst:
+        STORED = set(done)
+
+    # A workspace owns its directory until its last copy has been removed. Keep that lock
+    # separate from the normal prerequisite check so two plans cannot share a writable copy.
+    order = [inst[k] for k in g.order() if inst[k].scope != SOURCE and k not in flow.external]
+    busy, staged = set(), None
+    for t in queued.values():
+        w = ws.of_task(t)
+        if not w:
             continue
-        wait = [d for d in i.deps if d not in done]
-        if wait or k in moving:  # results still being fetched: not done, do not queue again
-            continue
-        if k in queued and k not in reruns:
-            continue
-        if k in flow.blocked:
-            held.append(k)
+        if t["state"] == proto.S_DONE and t["key"] not in moving:
+            done.add(t["key"])
+        else:
+            busy.add(w["ws"])
+        if w["step"] < w["n"]:
+            path, step = ws.parse_key(t["key"])
+            order.append(Instance(ws.key_of(path, step + 1), WORKSPACE, proto.WS_RECIPE, deps=[t["key"]]))
+
+    todo = []
+    for i in order:
+        k = i.id
+        if k in done or k in moving or (k in queued and k not in reruns) or not done.issuperset(i.deps):
             continue
         if k in reruns:
             todo.append(dict(op="rerun", id=k, files=reruns[k]))
-        todo.append(dict(op="add", id=k, nice=i.step["nice"], params=queue_params(i), queued=k in queued))
-    if held:
-        NOTES.append(f"{len(held)} steps are due but blocked by an error in the experiment table: "
-                     + "; ".join(f"{k} ({flow.blocked[k]})" for k in held[:5]) + (" ..." if len(held) > 5 else ""))
-    if flow.partial:
-        NOTES.append("entries are left out of the experiment table or have inputs that cannot be filled: no temp files are deleted "
-                     "until that is fixed (a step reading them may be among those entries)")
+        if i.scope == WORKSPACE:
+            prev = queued[i.deps[0]]
+            root = prev["params"]["ws"]
+            if staged is None:
+                staged = ws.staged_dirs(ws.relay_keys())
+            if root in busy or root in staged:
+                continue
+            try:
+                i.spec = ws.next_spec(prev)
+            except ws.WsError as e:
+                stuck[alert_id("ws", "pipeline", prev["key"])] = f"{root}: {k} not queued: {e}"
+                continue
+            busy.add(root)
+            nice = prev["nice"]
+        else:
+            nice = i.step["nice"]
+        todo.append(dict(op="add", id=k, nice=nice, params=i.spec["params"], resolved=i.spec, queued=k in queued))
     for i in inst.values():
-        if flow.partial or not (i.step and i.step.get("temp")) or i.id not in done or i.id in flow.blocked:
+        if i.id in flow.external or not (i.step and i.step.get("temp")) or i.id not in done:
             continue
         users = g.users.get(i.id, [])
         if users and all(u in done for u in users) and not g.descendants(i.id) & set(reruns):
@@ -158,49 +144,9 @@ def plan(s):
 def add_steps(steps):
     """Preflight all due steps and insert the valid ones in a single queue edit -> errors by key."""
     import taskq
-    tasks = [dict(nice=t["nice"], recipe="command", params=t["params"], exp=None) for t in steps]
+    tasks = [dict(nice=t["nice"], recipe=(t.get("resolved") or {}).get("recipe", "command"),
+                  params=t["params"], resolved=t.get("resolved"), exp=None) for t in steps]
     return taskq.add_tasks(tasks, preflight=True, partial=True)[2]
-
-
-def sync(dry=False, say=None, now=None):
-    """Follow nice changes in the experiment table: when an experiment's nice differs from the one seen at the last pass, its tasks in
-    the hub queue still at the old nice get the new one (a nice changed by hand differs and is left alone; an assigned task follows on
-    its executor through relay's rnice). The first pass only records the table's values (meta exp_nice). -> keys changed (or that
-    would change, dry)."""
-    import db as D
-    import events
-    import experiments as E
-    import taskq
-    db = D.connect(ro=dry, create=not dry)
-    if db is None:
-        return []
-    try:
-        table = {e["id"]: e["nice"] for e in E.load()[0]}
-    except Exception:  # noqa: BLE001  an unreadable table is reported by plan
-        return []
-    seen = D.get_meta(db, "exp_nice")
-    moves = {i: (seen[i], n) for i, n in table.items() if isinstance(seen, dict) and i in seen and seen[i] != n}
-    out = []
-    if moves:
-        with taskq.Lock():
-            tasks = taskq.read_tasks()
-            for t in tasks:
-                m = moves.get(t.get("exp"))
-                if m and t["nice"] == m[0]:
-                    t["nice"] = m[1]
-                    out.append((t["key"], t["exp"], m))
-            if out and not dry:
-                taskq.write_tasks(tasks)
-    for k, i, (old, new) in out:
-        msg = f"{k}: nice {old} -> {new} (experiment {i} in the table)"
-        if say is not None:
-            say.append(("would set " if dry else "set ") + msg)
-        if not dry:
-            events.add("advance", msg, kind="nice", key=k, data=dict(exp=i, old=old, new=new))
-    if not dry and seen != table:
-        with D.tx(db):
-            D.set_meta(db, "exp_nice", table)
-    return [k for k, _, _ in out]
 
 
 def run(s, dry=False, tq=None, store=None, say=None):
@@ -248,7 +194,8 @@ def run(s, dry=False, tq=None, store=None, say=None):
     errors = (tq or add_steps)(pending) if live and pending else {}
     for t in pending:
         k = t["id"]
-        what = f"{k} (nice {t['nice']}): {t['params']['cmd']}"
+        what = (ws.describe(t["nice"], t["params"]) if t["params"].get("ws")
+                else f"{k} (nice {t['nice']}): {t['params']['cmd']}")
         if k in errors:
             out = errors[k][-200:]
             lines.append(f"error {k}: {out}")

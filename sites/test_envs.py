@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of this scheduler code
@@ -124,13 +125,13 @@ ok("all envs of the existing machine entries (venvs) are ready",
    all(M.ready_envs(n) == set(M.machine(n).get("envs") or {}) for n in SAVE_M))
 
 # ---------- sending gate (refill.choose: this machine's Site.envs = ready envs) ----------
-TASKS = [dict(key=k, nice=0, order=i) for i, k in enumerate("abc")]
-SPECS = {k: (None, dict(env=e, device="gpu")) for k, e in zip("abc", ("base", "old", "alt"))}
+TASKS = [dict(key=k, nice=0, order=i, spec=dict(env=e, device="gpu"))
+         for i, (k, e) in enumerate(zip("abc", ("base", "old", "alt")))]
 
 
 def got(oks):
     site = refill.Site("tsite", {"gpu": 9}, envs=ready(oks), root=(1, 1000.0))
-    refill.choose(TASKS, {"tsite": site}, SPECS)
+    refill.choose(TASKS, {"tsite": site})
     return sorted(t["key"] for t in site.take)
 
 
@@ -516,6 +517,9 @@ ok("lock: conda packages only with micromamba, pip packages only without it", "e
 ok("lock: micromamba must be a .tar.bz2 package; conda packages need an md5", ".tar.bz2" in lock_err(micromamba=dict(mme, fn="micromamba.conda"))
    and "bad md5" in lock_err(micromamba=mme, conda=[dict(cpk, md5=None)]))
 ok("lock: the lock's own python and micromamba also need sha256 / fn / size", "bad sha256" in lock_err(python=dict(pye, size=None)))
+ok("lock: a malformed base is rejected before resolving its variant", "cannot read" in lock_err(base="plain"))
+ok("lock: malformed package rows are rejected before building",
+   all("bad sha256" in lock_err(python=pye, pip=[item]) for item in [None, dict(bpk, size=-1), dict(bpk, fn=2), dict(bpk, fn="..")]))
 ok("no lock for that variant → None", E.load_lock("tiny", "nolock") is None)
 
 M.MACHINES["lsite"]["envs"] = {"cbase": "spec", "tiny": "spec", "pbase": "spec"}
@@ -563,7 +567,10 @@ SAVE_UR = RM.unreachable
 RM.unreachable = lambda name: None
 rel = f"{wpk['sha256'][:2]}/{wpk['sha256']}"
 PK = f"/r/l/{proto.ROOT['pkgs']}"
-rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+with patch.object(M, "read_lock", wraps=M.read_lock) as reads:
+    rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+    ok("a build reads each lock once for the reservation, packages and generated script",
+       [call.args[0] for call in reads.call_args_list] == [M.lock_path("tiny"), M.lock_path("pbase")], reads.call_args_list)
 ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "push", "run"]
    and calls[0][3] == "env_mark", calls)
 ok("executor: the hub pushes each package from its wheelhouse into the executor's pkgs as <first two>/<sha256>",

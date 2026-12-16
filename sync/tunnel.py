@@ -37,6 +37,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
+# Import scheduler modules only on demand: _fetch and _send run with just this file.
+sys.path.insert(0, os.path.join(CORE, "queue"))
 CHUNK = int(os.environ.get("TUNNEL_CHUNK", 90 * 2 ** 20))
 NPAR = int(os.environ.get("TUNNEL_NPAR", 8))
 STALL = int(os.environ.get("TUNNEL_STALL", 3600))
@@ -74,24 +76,14 @@ def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
 
 
-def protocol():
-    """queue/proto.py, imported on first use: the other side runs this file alone."""
-    sys.path.insert(0, os.path.join(CORE, "queue"))
-    import proto
-    return proto
-
-
 def core():
     """queue/common.py, imported on first use: the other side runs this file alone."""
-    sys.path.insert(0, os.path.join(CORE, "queue"))
     import common
     return common
 
 
 def machines():
-    sys.path.insert(0, os.path.join(CORE, "queue"))
     import cfg
-    cfg.use_config()
     return cfg.mtab()
 
 
@@ -99,7 +91,6 @@ def account_state(*parts):
     """A path in this account's own state dir, the same whether or not this process runs inside an executor root
     (TASKQ_ROOT): the file server, its keys, agent mailboxes and transfer locks are one per account, shared by the hub's
     commands and store operations running from the hub machine's bundle."""
-    machines()
     import cfg
     return cfg.local_state(*parts)
 
@@ -461,7 +452,7 @@ def serve_main(bind, d):
         if n is None:
             break
         box.prune()
-        if n or (gate and gate.wanted()) or agent_box.resident(d) or hub_up():  # the web side, like an agent, may be called at any time
+        if n or (gate and gate.wanted()) or agent_box.resident(d) or hub_run():  # the web side, like an agent, may be called at any time
             last = time.time()
         elif time.time() - last >= IDLE:
             break
@@ -485,15 +476,8 @@ def srv_dir():
 
 def hub_run():
     """The pid of the hub run up on this machine (taskq hub run, which owns the hub's services), or None."""
-    q = os.path.join(CORE, "queue")
-    if q not in sys.path:
-        sys.path.insert(0, q)
     import cfg
     return cfg.hub_run()
-
-
-def hub_up():
-    return hub_run() is not None
 
 
 def may_start():
@@ -605,15 +589,10 @@ class Session:
                 pass
 
 
-def entry(name):
-    """Machine entry for the other side; not in the machine table → {}."""
-    M = machines()
-    return M.machine(name) if name in M.MACHINES else {}
-
-
 def local(name):
     """Whether machine name shares this machine's files (itself, or one without ssh, which lives beside the hub): copy directly."""
-    return name == machines().whoami() or not entry(name).get("ssh")
+    M = machines()
+    return name == M.whoami() or M.local(name)
 
 
 def here():
@@ -654,9 +633,8 @@ def status_cmd(wd):
 def run_remote(name, mode, plan, serve, total):
     """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
     results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else under that account's tmp dir."""
-    sys.path.insert(0, os.path.join(CORE, "queue"))
     import proto
-    m = entry(name)
+    m = machines().machine(name)
     with open(__file__) as f:
         src = f.read()
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
@@ -755,10 +733,44 @@ def hard_link(a, b):
         return False
 
 
-def rounds(name, mode, serve, files, plan, got, still):
-    """Run mode on the other side for every file, then again for those still(bad, results) leaves, up to ROUNDS more times (a retry
-    that cannot run ends them; the first round raises) → the files still bad. got: the session's record of each file, cleared
-    for the files a round sends again."""
+def transfer(name, src, dst, files, *, sending, resolution, link=False):
+    """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
+    import proto
+    if not files:
+        return []
+    direction, root = ("to", dst) if sending else ("from", src)
+    if local(name):
+        log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
+        return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
+    with take_lock(name):
+        if not sending:
+            files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
+            if not files:
+                return []
+        total = sum(v[0] for v in files.values())
+        serve = Session(files, src=src) if sending else Session(files, dst=dst)
+        try:
+            plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK)
+            log(proto.XFER_START.format(files=len(files), gb=total / 1e9, where=f"{direction} {name}:{root}"))
+            t0 = time.monotonic()
+            bad = rounds(name, serve, plan)
+        finally:
+            serve.close()
+            if not sending:
+                for r in files:
+                    try:
+                        os.unlink(os.path.join(dst, r) + ".tunnelpart")
+                    except FileNotFoundError:
+                        pass
+    dt = max(time.monotonic() - t0, 1e-6)
+    log(proto.XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
+    return bad
+
+
+def rounds(name, serve, plan):
+    """Retry only incomplete files. A pull uses local receipts, a push checks the remote MD5 or skip acknowledgement."""
+    files = serve.files
+    mode, got = ("_fetch", serve.sent) if serve.src is not None else ("_send", serve.done)
     bad = list(files)
     for k in range(ROUNDS + 1):
         if k:
@@ -775,7 +787,10 @@ def rounds(name, mode, serve, files, plan, got, still):
             log(f"retry failed ({e}), not retrying again")
             res, stop = {}, True
         serve.poll()
-        bad = still(bad, res)
+        if serve.src is None:
+            bad = [r for r in bad if not got.get(r)]
+        else:
+            bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (got.get(r) or md5_of(os.path.join(serve.src, r))))]
         if not bad or stop:
             break
     return bad
@@ -795,29 +810,7 @@ def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES):
                 continue
             raise
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
-    if not files:
-        return []
-    total = sum(v[0] for v in files.values())
-    if local(name):
-        log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
-        return local_copy(src, home_path(dst), files, link=link, resolution=resolution)
-    lk = take_lock(name)
-    serve = Session(files, src=src)
-    try:
-        url = serve.open()
-        log(protocol().XFER_START.format(files=len(files), gb=total / 1e9, where=f"to {name}:{dst}"))
-        t0 = time.time()
-
-        def still(bad, res):
-            return [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
-        plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, resolution=resolution)
-        bad = rounds(name, "_fetch", serve, files, plan, serve.sent, still)
-    finally:
-        serve.close()
-        lk.close()
-    dt = time.time() - t0
-    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
-    return bad
+    return transfer(name, src, dst, files, sending=True, resolution=resolution, link=link)
 
 
 def pull(name, src, dst, items, resolution=MTIME_RES):
@@ -826,31 +819,7 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
     arrive a few times (ROUNDS); return the ones still missing."""
     files = {r: (int(n), int(m)) for r, n, m in items}
     os.makedirs(dst, exist_ok=True)
-    if local(name):
-        log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB from {src}")
-        return local_copy(home_path(src), dst, files, resolution=resolution)
-    files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
-    if not files:
-        return []
-    total = sum(v[0] for v in files.values())
-    lk = take_lock(name)
-    serve = Session(files, dst=dst)
-    try:
-        url = serve.open()
-        log(protocol().XFER_START.format(files=len(files), gb=total / 1e9, where=f"from {name}:{src}"))
-        t0 = time.time()
-        bad = rounds(name, "_send", serve, files, dict(base=url, token=serve.token, root=src, chunk=CHUNK, npar=NPAR), serve.done,
-                     lambda bad, res: [r for r in bad if not serve.done.get(r)])
-    finally:
-        serve.close()
-        lk.close()
-        for r in files:
-            p = os.path.join(dst, r) + ".tunnelpart"
-            if os.path.exists(p):
-                os.unlink(p)
-    dt = time.time() - t0
-    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
-    return bad
+    return transfer(name, src, dst, files, sending=False, resolution=resolution)
 
 
 def scan(top, rels=None):
@@ -992,7 +961,6 @@ def mirror(name, src, dst, moved=None):
     """The tree src here → dst on machine name: files missing there or different (size, mtime to the second) go through push
     in batches of at most BACKUP_BATCH bytes or BACKUP_LIST files, symlinks are made there as symlinks (relink, with moved); nothing there is deleted, and
     a file whose new version does not arrive keeps the old one. → dict(files, bytes, links, same, bad=[what was not copied])."""
-    sys.path.insert(0, os.path.join(CORE, "queue"))
     import itertools
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, bad=[])

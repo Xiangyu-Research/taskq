@@ -495,14 +495,13 @@ ok("the store's bundle is updated first (relay.update_code, before gather), its 
 relay_calls.clear()
 H.main(["-n"])
 ok("a dry run (taskq plan) pushes no bundle", "code" not in relay_calls and "gather" in relay_calls)
-with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run", return_value=([], {})) as advance, \
-        patch.object(adv, "sync", create=True, return_value=[]) as sync:
+with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run", return_value=([], {})) as advance:
     with patch.object(cfg, "workflow_file", return_value=None):
         H.main(["-n"])
-        ok("a workspace-only pass leaves previous experiment priorities alone", not advance.called and not sync.called)
+        ok("a workspace-only pass uses the same advancement entry point once", advance.call_count == 1)
     with patch.object(cfg, "workflow_file", return_value="workflow.json"):
         H.main(["-n"])
-        ok("a standalone workflow still advances steps and follows experiment priorities", advance.call_count == sync.call_count == 1)
+        ok("a standalone workflow advances through the same entry point once", advance.call_count == 2)
 sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()

@@ -89,13 +89,10 @@ ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in
 ok("problems are empty when there is no health record", o["health"] == dict(checked=None, problems=[]))
 ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.VERSION)
 ok("the text table has every task", all(k in O.text(o) for k in keys))
-_tc = O.TS.compute
-O.TS.compute = lambda *a: dict(_tc(*a), **{A: dict(_tc(*a).get(A) or {}, word=proto.TASK_WORDS["running"], where="site-res", since=123.0)})
-try:
-    T = {t["key"]: t for t in O.build(s, relay=relay)["tasks"]}
-finally:
-    O.TS.compute = _tc
-ok("since: a running task carries its start on the executor from taskstate, others null", T[A]["since"] == 123.0 and T[B]["since"] is None)
+relay["relay-site-res"]["tasks"][A].update(state="claimed", since=123.0)
+T = {t["key"]: t for t in O.build(s, relay=relay)["tasks"]}
+ok("the same executor snapshot supplies status and progress even if the database is older",
+   T[A]["word"] == O.TS.RUNNING and T[A]["since"] == 123.0 and T[B]["since"] is None)
 
 _off = O.build(dict(s, taskq={"hub": dict(s["taskq"]["hub"], enabled=False)}), relay=relay)
 T = {t["key"]: t for t in _off["tasks"]}

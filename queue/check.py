@@ -507,7 +507,6 @@ def check_tasks(r):
         r.checked(g)
         sp = t["spec"]
         for name, fn in (("spec", lambda: sp),
-                         ("the executor's k=v params", lambda: S.resolve(sp["recipe"], S.parse_kv(S.kv_args(sp["recipe"], sp["params"])[1:]))),
                          ("the spec sent to an executor (--spec)", lambda: S.from_sent(json.dumps(S.sendable(sp))))):
             try:
                 S.shell_lines(fn(), "/d")
@@ -532,15 +531,15 @@ def one_per_step():
 def check_steps(r):
     """Every step instance turns into a hub queue task (recipe command params -> spec -> shell variables) and its env exists on an
     executor with such a worker."""
-    import advance as A
+    import experiments as E
     import spec as S
     M = cfg.mtab()
     g = "steps"
     for i in one_per_step():
         r.checked(g)
         try:
-            p = A.queue_params(i)
-            s = S.resolve("command", S.parse_kv(S.kv_args("command", p)[1:]))
+            p = E.queue_params(i)
+            s = S.resolve("command", p)
             S.shell_lines(s, "/d")
         except Exception as e:  # noqa: BLE001
             r.bad(g, f"{i.id} cannot become a hub queue task: {type(e).__name__}: {e}")

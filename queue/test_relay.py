@@ -346,31 +346,31 @@ def test_plan():
     ok("hub queue says done (the store has it) → release and drop the remote task and results; fetch/archive still running → wait; failure → alert without dropping")
 
     import common as C
-    old_lookup, old_down = RT.lookup, C.backup_down
-    RT.lookup = lambda k: dict(archive=True)
+    old_down = C.backup_down
+    done = mtask(K, "done", spec=dict(archive=True))
     aj = lambda state: hjob("relay_archive", K, state, id=9)  # noqa: E731
     try:
         C.backup_down = lambda ok=None: "site-slurm checks paused (down)"
-        acts, stuck = relay.plan(S0([mtask(K, "done")], [fj("failed")]), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], [fj("failed")]), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("beat", K)] and f"relayfetch:{K}" in stuck, (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K, "done")], fdone), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], fdone), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("drop", K), ("release", K)] and not stuck, (acts, stuck)
         assert "not archived" in [a for a in acts if a["op"] == "release"][0]["why"], acts
         C.backup_down = lambda ok=None: "site-slurm unreachable this time" if ok is not None else None
-        acts, stuck = relay.plan(S0([mtask(K, "done")], fdone), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], fdone), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("beat", K), ("drop", K)] and not stuck, (acts, stuck)
         C.backup_down = lambda ok=None: None
-        acts, stuck = relay.plan(S0([mtask(K, "done")], fdone), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], fdone), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("archive", K), ("beat", K), ("drop", K)] and not stuck, (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K, "done")], fdone + [aj("running")]), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], fdone + [aj("running")]), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("beat", K)] and not stuck, (acts, stuck)
-        acts, _ = relay.plan(S0([mtask(K, "done")], fdone + [aj("done")]), NAME, RS(rtask(A, "done")), st)
+        acts, _ = relay.plan(S0([done], fdone + [aj("done")]), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("drop", K), ("release", K)], acts
         assert ", archived" in [a for a in acts if a["op"] == "release"][0]["why"], acts
-        acts, stuck = relay.plan(S0([mtask(K, "done")], fdone + [aj("failed")]), NAME, RS(rtask(A, "done")), st)
+        acts, stuck = relay.plan(S0([done], fdone + [aj("failed")]), NAME, RS(rtask(A, "done")), st)
         assert ops(acts) == [("beat", K), ("drop", K)] and f"relayfetch:{K}" in stuck, (acts, stuck)
     finally:
-        RT.lookup, C.backup_down = old_lookup, old_down
+        C.backup_down = old_down
     ok("tasks to archive: once the store has them, drop the remote ones; when the backup machine is usable, queue archive separately (relay_archive) and release only after it succeeds; archive failure → alert and keep the claim; "
        "backup machine paused → release without archive; only unreachable this time → wait; a separate fetch failure → alert")
 
@@ -667,6 +667,24 @@ def test_assign():
         out, why, _ = run([mtask(K)] + cands, {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K2), ("take", K3)]}, (out, why)
         assert probed[-1] == ["prepared/D2_y", "prepared/D3_z"], probed  # do not measure what is already over there (D1_x)
+        ctx = dict(rs=RS(), st={}, drains={NAME: dict(why="outside its window", until=None)})
+        stopped, shown = {}, {}
+        out, why = relay.assign(S0(cands), {NAME: ctx}, placed=shown)
+        assert not out[NAME] and "outside its window" in why[NAME] and shown["blocked"][K2] == "drained", (out, why, shown)
+        ctx.update(drains={}, acts=[dict(op="drop", key=K2, gone=True)])
+        out, _ = relay.assign(S0(cands), {NAME: ctx}, placed=stopped)
+        assert ops(out[NAME]) == [("take", K3)] and K2 in stopped["waits"], (out, stopped)
+        ok("a window drain rules out a site even before it is persisted; pending cleanup holds that key back")
+        for state in ("claimed", "busy", "done"):
+            old_remote = dict(rtask(K2, state, "worker"), beat=time.time())
+            out, _, _ = run(cands, {NAME: (RS(old_remote), keymap(K2)), "site-slurm": (RS(), {})})
+            assert [op for acts in out.values() for op in acts] == [("take", K3)], (state, out)
+        other = {"site-slurm": dict(rs=RS(), st={}), NAME: dict(rs=RS(rtask(K2, "done")), st={})}
+        out, _ = relay.assign(S0(cands[:1], [hjob("relay_fetch", K2, "running")]), other)
+        assert not any(out.values()), out
+        out, _ = relay.assign(S0(cands[:1]), other)
+        assert ops(out["site-slurm"]) == [("take", K2)], out
+        ok("a running executor or active fetch prevents redispatch after release; an old unclaimed done marker alone does not")
         bad = dict(cands[0], spec=dict(cands[0]["spec"], out_gb="big"))
         out, why, stuck = run([mtask(K), bad, cands[1]], {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: [("take", K3)]} and "ValueError" in stuck.get(proto.alert_id("relaytask", K2), {}).get("msg", ""), (out, stuck)
@@ -738,7 +756,7 @@ def test_assign():
            "never go to one that skipped it (skipped_by); if all possible ones skipped it → alert tqblocked and assign nothing")
 
         def drains(*targets):
-            return patched(relay.switches, get=lambda name, target="", now=None: dict(why="away", until=None) if name == "drain" and target in targets else None)
+            return patched(relay.switches, rows=lambda now=None: [dict(name="drain", target=t, why="away", until=None, t=0) for t in targets])
         urgent = mtask(K0, "free", None, nice=-100, order=5)
         for t in ("site-slurm", "site-slurm/gpu"):
             with drains(t):
@@ -861,6 +879,11 @@ def test_drop_refused():
             assert set(ST.cold_of(ST.load_state(), NAME)) == set(record(K)["views"]), ST.load_state().get("cold")
         finally:
             ST.update_state(lambda st: (st.get("keys", {}).get(NAME, {}).pop(K, None), (st.get("cold") or {}).pop(NAME, None)))
+    with patched(RT, drop_remote=lambda *a, **kw: "still running"), patched(relay.taskq, run=lambda args: central.append(args)):
+        central.clear()
+        relay.execute(NAME, acts + [dict(op="take", key="replacement", nice=1, after_drop=K)], S0([]))
+        assert not central, central
+    ok("a refused drop prevents the matching replacement from being assigned")
     ok("remote refuses to drop (exit 3), or another failure/unreachable → remove no results and do not release; task already dropped (exit 4) → clean results as usual; "
        "task dropped but paths left → release as usual, record dropped, remove paths next pass")
 
@@ -963,6 +986,47 @@ def test_refused():
     RT.keep_refused({}, NAME, "b2")
     assert st2["refused"] == {NAME: {K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}}, st2
     ok("a bundle switch forgets that executor's refusals made with other bundles")
+
+
+def test_claim_round():
+    key = "test/claim"
+    rs = RS(rtask(key, "done"))
+    st = keymap(key)
+    row = mtask(key, claim_token="new")
+    st["keys"][NAME][key]["claim_token"] = "new"
+    for to, token in [(NAME, "old"), ("other", "new"), (NAME, None)]:
+        old = dict(hjob("relay_fetch", key, "done"), to=to, claim_token=token)
+        acts, stuck = relay.plan(S0([row], [old]), NAME, rs, st)
+        assert ops(acts) == [("beat", key), ("fetch", key)] and not stuck, (acts, stuck)
+    rs["taskq"]["tasks"][0].update(worker="worker", beat=time.time())
+    assert relay.site_view(NAME, rs, st)[key]["state"] == "claimed"
+    assert ops(relay.plan(S0([row]), NAME, rs, st)[0]) == [("beat", key)]
+    st["keys"][NAME][key]["claim_token"] = "old"
+    acts, stuck = relay.plan(S0([row]), NAME, rs, st)
+    assert ops(acts) == [("beat", key)] and proto.alert_id("site", NAME, "orphan", key) in stuck
+    sent, ci = [], dict(worker=NAME, token="old")
+    with patched(relay.taskq, claim_info=lambda k: ci), patched(RT, drop_remote=lambda *a, **kw: sent.append("drop")):
+        acts = [dict(op="drop", key=key), dict(op="release", key=key, why="done")]
+        msgs = relay.execute(NAME, acts, S0([row]))
+        assert not sent and all("no longer holds" in m for m in msgs), msgs
+        ci["token"] = "new"
+        relay.execute(NAME, [dict(op="fetch", key=key)], S0([row]), run_add=lambda *a, **kw: sent.append((a[2], kw)))
+        assert "--token new" in sent[0][0] and sent[0][1] == dict(claim_token="new"), sent
+        sent.clear()
+        st["keys"][NAME][key]["claim_token"] = "new"
+
+        def listing(*a):
+            ci["token"] = "later"
+            return dict(done=True, bad=[], items=[], links=[])
+
+        with patched(ST, load_state=lambda: st), patched(RM, op=listing, store_op=lambda *a, **kw: sent.append("pull")), \
+                patched(RT, lookup=lambda k: dict(key=k, out="out")), patched(RT.S, outputs=lambda sp: dict(outs=["out"])):
+            try:
+                RT.fetch(NAME, key, token="new")
+                assert False
+            except RT.RelayError as e:
+                assert "no longer holds" in str(e) and not sent, (e, sent)
+    ok("claim tokens fence transfer history, execution, and a fetch whose claim changed during listing")
 
 
 def test_beat_lost():
@@ -2522,8 +2586,9 @@ def test_job_fate():
                 and "was preempted after 2.0 h" in w[4], w
             ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
                "preemption without one counts towards JOB_CUTS")
-            with patched(RT, lookup=lambda k: dict(resumable=True)):
-                assert ends(707, tl) == 2 and len(runs) == 1
+            s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = True
+            assert ends(707, tl) == 2 and len(runs) == 1
+            s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = False
             ok("job_fate: a time limit on a step that declares resumable (no checkpoint seen) counts towards JOB_CUTS instead of stopping it")
             assert ends(706, tl) == 3 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             lines, p = one(RS(squeue=[job(504)]))
@@ -2720,6 +2785,7 @@ def test_site_status_format():
 if __name__ == "__main__":
     test_drop_refused()
     test_beat_lost()
+    test_claim_round()
     test_refcount()
     test_fresh_site()
     test_paused()

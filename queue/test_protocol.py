@@ -138,7 +138,6 @@ class ProtoAlone(unittest.TestCase):
             for name in ("machines.py", "live.json", "ntfy_topic", "ntfy_token"):
                 open(os.path.join(old, name), "w").close()
             self.assertEqual(proto.path("config"), old)
-            self.assertEqual(proto.site_file(proto.HUB_PROJECT), os.path.join(old, "hub-project.json"))
             os.makedirs(new)
             self.assertEqual(proto.path("config"), old)
             for name in ("machines.py", "live.json"):

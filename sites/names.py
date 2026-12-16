@@ -95,10 +95,12 @@ def _inputs(spec, root):
     if left:
         raise RelayError(f"{spec['key']}: pick {spec['pick']} listed {left[0]}, which is under no input dir")
     table.sort(key=lambda x: -len(x[0]))
-    params = {k: _sub(v, table) for k, v in spec["params"].items()}
-    if isinstance(params.get("inputs"), list):
-        params["inputs"] = [rels.get(x, x) for x in spec["params"]["inputs"]]
-    return params, files, views
+    remote = _sub(S.sendable(spec), table) if table else spec
+    if table:
+        for src, dst in ((spec, remote), (spec["params"], remote["params"])):
+            if isinstance(src.get("inputs"), list):
+                dst["inputs"] = [rels.get(x, x) for x in src["inputs"]]
+    return remote, files, views
 
 
 def _put(dst, written, rel, srcp):
@@ -153,7 +155,7 @@ def export_ws(spec, root):
 def export(spec, root):
     if spec.get("ws"):
         return export_ws(spec, root)
-    params, got, vs = _inputs(spec, root)
+    remote, got, vs = _inputs(spec, root)
     files, seen = [], {}
     for a, p in got:
         a = _rel(spec, "file", a)
@@ -166,7 +168,8 @@ def export(spec, root):
     bad = [(v, o) for v in views for o in os_ if C.under(v, o) or C.under(o, v)]
     if bad:
         raise RelayError(f"{spec['key']}: view {bad[0][0]} overlaps output {bad[0][1]} (syncing the view would delete results)")
-    return dict(params=params, files=files, texts={}, views=views, outs=os_, cleanup=os_)
+    return dict(params=remote["params"], files=files, texts={}, views=views, outs=os_, cleanup=os_,
+                **({"spec": remote} if remote is not spec else {}))
 
 
 def import_(spec, src, dst, root, links=()):

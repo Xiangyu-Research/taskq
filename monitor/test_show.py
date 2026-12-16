@@ -54,7 +54,7 @@ ok("in the queue, no pass recorded yet: pending, where it can go, says nothing i
    rc == 0 and "pending" in out and "can go to: " in out and "not recorded yet" in out, out)
 
 # ---- 2 ----
-HS.put_placement(dict(t=1.8e9, keys={k0: "site-res: full; site-slurm: full"}, by_site={k0: [["site-res", "full"], ["site-slurm", "full"]]},
+HS.put_placement(dict(t=1.8e9, blocked={k0: "full"}, keys={k0: "site-res: full; site-slurm: full"}, by_site={k0: [["site-res", "full"], ["site-slurm", "full"]]},
                       sites={"site-res": "full", "site-slurm": "full", "site-slurm2": "unreachable"}))
 rc, out = why(k0)
 ok("the last pass's reasons, one line per executor, and executors that got nothing that pass",

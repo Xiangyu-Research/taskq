@@ -489,12 +489,11 @@ def unseen(seen):
     return None
 
 
-def in_hub(cmd, argv, kind, here, root, typed=True, seen=None):
+def in_hub(cmd, argv, kind, here, root, seen=None):
     """The command line that runs this one in the hub's container (proto.HUB_EXEC) when this machine shares the hub's host
     (both ssh None, the hub's container set), else None: with --here, in a task on its executor's queue (TASKQ_ROOT), on the
     hub, or for a command that runs where it is typed. Raises ValueError when it changes something and this checkout's commit
-    is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME). typed=False:
-    root is the hub's project used for want of one where the command was typed, so no commit of it is waited for. seen: the paths
+    is not on its origin/main, or when this core is a checkout run by its path, not the installed one (TASKQ_HOME). seen: the paths
     it names (real_paths), passed on as TASKQ_SEEN."""
     if kind is None or here or os.environ.get("TASKQ_ROOT") or not has_config():
         return None
@@ -516,7 +515,7 @@ def in_hub(cmd, argv, kind, here, root, typed=True, seen=None):
     if seen:
         import json
         env["TASKQ_SEEN"] = json.dumps(seen)
-    r = git("rev-parse", "HEAD", at=root) if kind == "change" and root and typed else None
+    r = git("rev-parse", "HEAD", at=root) if kind == "change" and root else None
     head = r.stdout.strip() if r and r.returncode == 0 else ""
     if head:
         if git("merge-base", "--is-ancestor", "HEAD", "origin/main", at=root).returncode:
@@ -531,8 +530,7 @@ def in_hub(cmd, argv, kind, here, root, typed=True, seen=None):
 
 
 def use_project(explicit):
-    """When a project is found, export TASKQ_REPO / TASKQ_CONFIG / TASKQ_PLUGINS; when not found, export nothing (in a bundle the core is at <bundle>/scripts/taskq and cfg.py recognizes the repo from that layout).
-    -> (root, whether it is the hub's project for want of one here: hub_project)."""
+    """Export an explicit or discovered project. Otherwise use the account configuration."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import project
     import proto
@@ -547,58 +545,20 @@ def use_project(explicit):
                 os.environ.pop(key, None)
         for key in ("TASKQ_REPO", "TASKQ_PROJECT"):
             os.environ.pop(key, None)
-        return None, False
+        return None
     root = project.find(explicit)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     if given and not os.path.isfile(os.path.join(root, project.NAME)):
         raise ValueError(f"{root} has no {project.NAME}")
-    # Only older installations with no account configuration need a recorded project.
-    hub = None if root or os.path.isfile(proto.path("config", "machines.py")) or os.environ.get("TASKQ_CONFIG") else hub_project()
-    if root or hub:
-        project.export(root or hub, force=bool(explicit))
-    return root or hub, bool(hub)
+    if root:
+        project.export(root, force=bool(explicit))
+    return root
 
 
 def installed():
     """This core is the installed one (TASKQ_HOME, else proto.HOME_DIR), not a checkout or a bundle."""
     import proto
     return os.path.realpath(CORE) == os.path.realpath(proto.path("core"))
-
-
-def hub_project():
-    """The hub's project as this machine knows it (proto.LIVE on the hub, else proto.HUB_PROJECT) when this core is the installed
-    one and that dir still holds .taskq.toml, else None."""
-    import json
-    import project
-    import proto
-    if not installed():
-        return None
-    for p in (proto.LIVE, proto.HUB_PROJECT):
-        try:
-            with open(proto.site_file(p)) as f:
-                repo = json.load(f).get("repo")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if isinstance(repo, str) and os.path.isfile(os.path.join(repo, project.NAME)):
-            return repo
-    return None
-
-
-def remember_hub(root):
-    """Record root as the project whose commands this machine runs in the hub's container (proto.HUB_PROJECT), when it changed."""
-    import json
-    import proto
-    p = proto.site_file(proto.HUB_PROJECT)
-    try:
-        with open(p) as f:
-            if json.load(f).get("repo") == root:
-                return
-    except (OSError, ValueError, AttributeError):
-        pass
-    try:
-        load("common").write_json(p, {"repo": root})
-    except OSError:
-        pass
 
 
 def has_config():
@@ -672,7 +632,7 @@ def main(argv):
             if cmd in ("path", "self layout") and rest not in (["api"], ["core"], ["site"]):
                 use_project(explicit)
             return node.fn(rest, prog)
-        root, fell = use_project(explicit)
+        root = use_project(explicit)
         if at and root and kind == "change":
             try:
                 load("hubloop").reach(at, root)
@@ -682,13 +642,11 @@ def main(argv):
             # The checkout may now have different paths, plugins and state. Re-read all
             # of them, including the imported modules, without repeating the wait.
             os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *original], initial_env)
-        hub = in_hub(cmd, rest, kind, here, root, typed=not fell, seen=seen)
+        hub = in_hub(cmd, rest, kind, here, root, seen=seen)
     except ValueError as e:
         print(f"taskq {cmd}: {e}", file=sys.stderr)
         return USAGE
     if hub:
-        if root:
-            remember_hub(root)
         os.execvp(hub[0], hub)
     if not has_config():
         say(f"no project found or configured machines.py missing. Set up {proto.path('config', 'machines.py')} "

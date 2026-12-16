@@ -29,7 +29,6 @@ HUB_VIEW = HUB_DIR + "/runtime"  # optional alias on the host for displaying the
 LEGACY_DIRS = {"config": "~/.config/taskq", "core": "~/.local/share/taskq", "state": "~/.local/state/taskq",
                "agent": "~/.local/share/taskq-agent"}
 LIVE = CONFIG_DIR + "/live.json"  # hub's live project {repo, origin, t}, shared with the host and file service
-HUB_PROJECT = CONFIG_DIR + "/hub-project.json"  # {repo} last used by the host to run commands in the hub container
 
 
 def _existing(current, old, marker=None):

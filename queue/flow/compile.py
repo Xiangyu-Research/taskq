@@ -107,6 +107,13 @@ class _Wild(dict):
         return "**"
 
 
+def source(key, exp, recipe, sp, lab):
+    o = S.outputs(sp)
+    shared = [norm(os.path.join(os.path.dirname(o["outs"][0]), x)) for x in o["extra"]]
+    return Instance(id=key, scope=SOURCE, rule=recipe, exp=exp or "", names=dict(sp.get("names") or {}),
+                    outputs=[norm(x) for x in o["outs"]], shared=shared, spec=sp, lab=lab)
+
+
 def build(exps=None, final=None, queue_tasks=()):
     """-> Flow. queue_tasks: tasks in the hub queue (taskq status --json tasks); those with a recipe and not in the experiment table are sources too."""
     if exps is None:
@@ -126,12 +133,6 @@ def build(exps=None, final=None, queue_tasks=()):
             return None
         inst[i.id] = i
         return i
-
-    def source(key, exp, recipe, sp, lab):
-        o = S.outputs(sp)
-        shared = [norm(os.path.join(os.path.dirname(o["outs"][0]), x)) for x in o["extra"]]
-        return add(Instance(id=key, scope=SOURCE, rule=recipe, exp=exp or "", names=dict(sp.get("names") or {}),
-                            outputs=[norm(x) for x in o["outs"]], shared=shared, spec=sp, lab=lab))
 
     def step(scope, st, iid, exp, names, deps=(), each=(), **kw):
         """-> the instance; None when it has no place (out cannot be filled, or a duplicate id): then it is blocked by id."""
@@ -167,7 +168,7 @@ def build(exps=None, final=None, queue_tasks=()):
     ids = {e["id"] for e in exps}
     table = {k: t for k, t in E.tasks().items() if t["exp"] in ids}
     for key, t in table.items():
-        source(key, t["exp"], t["recipe"], t["spec"], E.label(E.experiment(t["exp"]), t))
+        add(source(key, t["exp"], t["recipe"], t["spec"], E.label(E.experiment(t["exp"]), t)))
     for q in queue_tasks:
         if q["key"] in table or q["key"] in inst or not q.get("recipe"):
             continue
@@ -175,8 +176,8 @@ def build(exps=None, final=None, queue_tasks=()):
             sp = q.get("spec") or E.resolve_task(q["recipe"], q.get("params") or {}, q.get("exp"))
         except S.SpecError:
             continue
-        if not sp.get("step"):  # step instances are derived from the experiment table below
-            source(q["key"], None, q["recipe"], sp, q["key"])
+        if not sp.get("step") and not sp.get("ws"):  # step instances are derived from the experiment table below
+            add(source(q["key"], None, q["recipe"], sp, q["key"]))
             adhoc.add(q["key"])
 
     for e in exps:

@@ -168,4 +168,73 @@ for full in (None, ()):
 store.put("stopped", "cmd/1", "stop")
 ok("the next call sees fresh rows", taskq.local_status(())["tasks"][1]["state"] == "stopped")
 
+# A live queue upgrades in place. No claim data or in-flight row may change, even on the second run.
+from unittest.mock import patch  # noqa: E402
+
+import db as D  # noqa: E402
+import experiments as E  # noqa: E402
+import jobs  # noqa: E402
+import migrate  # noqa: E402
+
+db = store.conn()
+assert taskq.run(["take", "--worker", "siteA", "--token", "original", "cmd/0"])[0] == 0
+held = list(db.execute("SELECT * FROM claim"))
+original = db.execute("SELECT * FROM task WHERE key='cmd/0'").fetchone()
+with patch.object(migrate, "snapshot") as backup:
+    migrate.freeze_tasks(False)
+    ok("audit writes nothing", not backup.called and not D.get_meta(db, E.PLAN) and not store.names("deferred_spec"))
+    with patch.object(store, "put", side_effect=sqlite3.OperationalError("disk full")):
+        try:
+            migrate.freeze_tasks(True)
+        except sqlite3.OperationalError:
+            pass
+    ok("a failed migration rolls back the plan and every row", not D.get_meta(db, E.PLAN) and
+       db.execute("SELECT count(spec) FROM task").fetchone()[0] == 0 and list(db.execute("SELECT * FROM claim")) == held)
+    backup.reset_mock()
+    migrate.freeze_tasks(True)
+    migrate.freeze_tasks(True)
+    ok("one migration, one snapshot, active task and claim retained", backup.call_count == 1 and
+       db.execute("SELECT count(spec) FROM task").fetchone()[0] == 99 and list(db.execute("SELECT * FROM claim")) == held and
+       db.execute("SELECT * FROM task WHERE key='cmd/0'").fetchone() == original)
+with patch.object(E, "resolve_task", side_effect=AssertionError("read the recipe again")):
+    taskq._specs.clear()
+    ok("both held and waiting tasks read the submitted command", all(taskq.spec_of(t)["cmd"] == "true" for t in taskq.read_tasks()))
+ok("cannot change a held definition", taskq.run(["set", "cmd/0", "cmd=false"])[0] == taskq.REFUSED)
+take = ["take", "--worker", "siteA", "--token"]
+release = ["release", "--worker", "siteA", "--token"]
+ok("a competing assignment cannot renew a different round", taskq.run(take + ["other", "cmd/0"])[0] == taskq.NOTHING)
+assert taskq.run(take + ["original", "cmd/0"])[0] == 0
+assert taskq.run(release + ["other", "cmd/0"])[0] == 0
+ok("renew preserves the token and stale release is harmless", taskq.claim_info("cmd/0")["token"] == "original")
+with patch.object(jobs, "jobs", return_value=[dict(step="relay_fetch", key="cmd/0", state="running")]):
+    ok("a fetch that is committing the result holds its claim", taskq.run(release + ["original", "cmd/0"])[0] == taskq.REFUSED)
+assert taskq.run(release + ["original", "cmd/0"])[0] == 0
+ok("the original release promotes only its own frozen definition", not taskq.claim_info("cmd/0")
+   and db.execute("SELECT count(spec) FROM task").fetchone()[0] == 100 and not store.names("deferred_spec"))
+
+ok("explicit edit refreshes the frozen task after release", not taskq.run(["set", "cmd/0", "cmd=false"])[0]
+   and taskq.find_task("cmd/0")["spec"]["cmd"] == "false")
+
+# Exercise the public experiment submission path with a fresh hub and one selected source.
+new = taskq.qstore.DbStore(os.path.join(T, "submitted.db"))
+with patch.object(taskq, "_DB", new):
+    submit = ["submit", "--exp", "t0", "--only", "frag=0", "--nice", "17"]
+    rc, out, err = taskq.run(submit + ["-n"])
+    ok("preview leaves no queue or plan", not rc and "would add" in out and not new.exists(), err)
+    rc, out, err = taskq.run(submit)
+    assert not rc, (rc, out, err)
+    frozen = taskq.read_tasks()
+    graph = E.registered_flow(frozen)
+    ok("only the selected source enters the queue, other branches are observations", len(frozen) == 1 and
+       frozen[0]["nice"] == 17 and "infer/t0_f0" not in graph.external and "infer/t0_f1" in graph.external)
+    with patch.object(E, "load", side_effect=AssertionError("read the table again")):
+        taskq._specs.clear()
+        ok("restarting without a table preserves the step placement and command", taskq.spec_of(frozen[0]) and
+           E.registered_flow(frozen).instances["infer/t0_f0"].spec["step_place"] == ["site-slurm", "site-res"])
+    rc, out, err = taskq.run(submit)
+    ok("same plan submitted twice leaves the original order, nice and timestamp", not rc and taskq.read_tasks() == frozen, err)
+    rc, out, err = taskq.run(["submit", "--exp", "t0", "--only", "frag=1", "--nice", "3"])
+    ok("explicit submission activates only its own branch", not rc and len(taskq.read_tasks()) == 2 and
+       "infer/t0_f1" not in E.registered_flow(taskq.read_tasks()).external, err)
+
 fixture.finish()

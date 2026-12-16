@@ -4,7 +4,7 @@ instance id is also its hub queue key: per-task steps are <step>/<experiment id>
 <step>/<experiment id>, FINAL ones <step>."""
 from dataclasses import dataclass, field
 
-SOURCE, EACH, GATHER, GLOBAL = "source", "each", "gather", "global"
+SOURCE, EACH, GATHER, GLOBAL, WORKSPACE = "source", "each", "gather", "global", "workspace"
 
 
 @dataclass
@@ -36,4 +36,5 @@ class Flow:
     instances: dict             # id -> Instance (in experiment table order)
     errors: list = field(default_factory=list)   # every problem, entries left out of the experiment tables included
     blocked: dict = field(default_factory=dict)  # id -> why it is not queued: its own problem, an upstream one's, or an input that may be the output of an entry left out
+    external: set = field(default_factory=set)   # observe only, never queue, rerun or clean these dependencies
     partial: bool = False       # entries are left out or have inputs that cannot be filled: an instance may have users not in the graph

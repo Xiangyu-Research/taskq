@@ -285,26 +285,19 @@ def tunnel():
     return T
 
 
-def common():
-    import common as C
-    return C
-
-
-def server(start=True):
-    """→ (server dir, ensured): make sure the file server runs (it serves the mailbox) when start."""
+def server():
+    """Return the mailbox directory after asking the local file server to start if allowed."""
+    import contextlib
     T = tunnel()
     d = T.srv_dir()
-    if not start:
-        return d, True
-    import contextlib
     with contextlib.redirect_stdout(sys.stderr):  # xssh's stdout is the command's output
-        return d, T.ensure_server(T.bind(), d, T.server_key(d))
+        T.ensure_server(T.bind(), d, T.server_key(d))
+    return d
 
 
 def agent_machines():
-    T = tunnel()
-    M = T.machines()
-    return M, {n: M.machine(n) for n in M.MACHINES if M.machine(n).get("agent")}
+    M = tunnel().machines()
+    return M, [n for n, entry in M.MACHINES.items() if entry.get("agent")]
 
 
 def parse_ssh(argv):
@@ -340,7 +333,8 @@ def parse_ssh(argv):
 
 
 def real_ssh(argv):
-    p = common().real_ssh_argv()[0]
+    import common as C
+    p = C.real_ssh_argv()[0]
     os.execvp(p, [p, *argv])
 
 
@@ -371,7 +365,7 @@ def xssh_main(argv):
             pre = argv[:len(argv) - len(words) - (host is not None)]
             k = pre.index("--machine") if "--machine" in pre else len(pre)
             real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
-        d, _ = server()
+        d = server()
     except Exception as e:  # noqa: BLE001  no config, not the hub: ssh as before
         if host is None:
             sys.stderr.write(f"xssh: {e}\n")
@@ -548,7 +542,8 @@ def no_bootstrap(name):
     if not ent.get("ssh"):
         return (f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started from here; "
                 f"on {name} its crontab line starts it every minute (agent.py ensure {name})")
-    if ent.get("ssh_master") and not common().master_up(ent["ssh"]):
+    import common as C
+    if ent.get("ssh_master") and not C.master_up(ent["ssh"]):
         return (f"its persistent ssh connection ({ent['ssh']}) is down, and opening another would sign in again (repeated sign-ins "
                 f"can lock the account): open it on this machine first, then try again")
     return None
@@ -560,7 +555,8 @@ def on(name, script, inp, timeout=120):
     why = no_bootstrap(name)
     if why:
         raise NoBootstrap(why)
-    cmd = [*common().real_ssh_argv(), tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
+    import common as C
+    cmd = [*C.real_ssh_argv(), tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
@@ -572,22 +568,22 @@ def bootstrap(name, **kwargs):
 
 
 def install(name, cron=True):
-    T = tunnel()
-    M = T.machines()
+    M = tunnel().machines()
     if name not in M.MACHINES:
         print(f"{name}: not in the machine table", file=sys.stderr)
         return 2
-    me = M.machine(M.whoami() or "")
-    if not me.get("transfer"):
+    me = M.whoami()
+    transfer = me and M.machine(me).get("transfer")
+    if not transfer:
         print("run on the hub (the machine with the file server, transfer in the machine table)", file=sys.stderr)
         return 2
     why = no_bootstrap(name)
     if why:
         print(f"{name}: {why}", file=sys.stderr)
         return 2
-    d, _ = server()
+    d = server()
     key = make_key(d, name)
-    url = os.environ.get("TASKQ_AGENT_URL", me["transfer"][0])
+    url = os.environ.get("TASKQ_AGENT_URL", transfer[0])
     t0 = time.time()
     try:
         r = bootstrap(name, code=code_bytes().decode(), cron=cron, conf=dict(machine=name, url=url, key=key))
@@ -647,7 +643,7 @@ def turns(now=None):
 
 def status(names, as_json=False):
     M, ag = agent_machines()
-    d, _ = server(start=False)
+    d = tunnel().srv_dir()
     try:
         boxed = set(os.listdir(mailbox(d)))
     except OSError:

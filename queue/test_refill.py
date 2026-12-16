@@ -15,6 +15,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 import refill as R  # noqa: E402
+import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
 
 D = fixture.tmpdir()
@@ -35,20 +36,23 @@ def site(name, room, **kw):
 
 
 def ctq(key, nice=50, order=1, **sp):
+    if sp.get("step"):
+        sp["step_place"] = E.place_of(sp["step"])
     return dict(tq(key, nice, order, skipped_by=sp.pop("skipped_by", ())), spec=dict(dict(key=key, env="base"), **sp))
 
 
 def pick(tasks, sites, **kw):
-    specs = {t["key"]: ("demo", t["spec"]) for t in tasks}
-    res = R.choose(tasks, {s_.name: s_ for s_ in sites}, specs, **kw)
+    res = R.choose(tasks, {s_.name: s_ for s_ in sites}, **kw)
     got = {t["key"]: s_.name for s_ in sites for t in s_.take}
     return got, res
 
 
 ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places({}) == ["site-res", "site-slurm", "site-slurm2"])
 ok("places: CPU-only goes only to executors with CPU workers", R.places(dict(device="cpu")) == ["site-res"])
-ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places(dict(step="infer")) == ["site-slurm", "site-res"])
-ok("places: then intersected with the spec's place", R.places(dict(step="infer", place=["site-res"])) == ["site-res"])
+ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places(dict(step="infer", step_place=E.place_of("infer"))) == ["site-slurm", "site-res"])
+ok("places: then intersected with the spec's place", R.places(dict(step="infer", step_place=E.place_of("infer"), place=["site-res"])) == ["site-res"])
+ok("places: a submitted preference takes precedence over any later table edit",
+   R.places(dict(step="infer", step_place=["site-slurm2"])) == ["site-slurm2"])
 cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
 for place in ("site-slurm2", ["site-slurm2"]):
     sp = R.S.resolve("command", dict(cmd, place=place))
@@ -58,20 +62,20 @@ ok("places: a table step without place, or a step not in the tables = any execut
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
 got, res = pick(four, [site("site-res", dict(gpu=2)), site("site-slurm", dict(gpu=1)), site("site-slurm2", dict(gpu=1))])
 ok("two or three can take it: split by free slots (fill the preferred one first, then the next)",
-   got == {"c/0": "site-res", "c/1": "site-res", "c/2": "site-slurm", "c/3": "site-slurm2"} and res == dict(why={}, by_site={}, nowhere=[], noroom=[], errors={}))
+   got == {"c/0": "site-res", "c/1": "site-res", "c/2": "site-slurm", "c/3": "site-slurm2"} and res == dict(why={}, by_site={}, blocked={}, errors={}))
 got, res = pick([ctq("c/0", order=0), ctq("c/1", order=1, out_gb="big"), ctq("c/2", order=2)], [site("site-res", dict(gpu=3))])
 ok("one task's bad spec (out_gb='big') or a raising plugin: only that task is not sent (errors), the others are",
    got == {"c/0": "site-res", "c/2": "site-res"} and list(res["errors"]) == ["c/1"] and "ValueError" in res["errors"]["c/1"])
 got, res = pick(four, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("not enough slots: the rest are not sent this pass, say why for each", len(got) == 2 and set(res["why"]) == {"c/2", "c/3"}
-   and "site-res: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and res["noroom"] == []
-   and res["by_site"]["c/2"] == [("site-res", "full"), ("site-slurm", "full")])
+   and "site-res: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and "noroom" not in res["blocked"].values()
+   and res["blocked"]["c/2"] == "full" and res["by_site"]["c/2"] == [("site-res", "full"), ("site-slurm", "full")])
 got, res = pick([ctq("s/1", skipped_by=["site-res"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
 got, res = pick([ctq("s/2", skipped_by=["site-res", "site-slurm", "site-slurm2"])], [site("site-res", dict(gpu=1))])
-ok("every candidate skipped it: not sent, recorded in nowhere (relay alerts)", got == {} and res["nowhere"] == ["s/2"])
+ok("every candidate skipped it: not sent, recorded as skipped (relay alerts)", got == {} and res["blocked"] == {"s/2": "skipped"})
 got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
-ok("its step's place allows one only and it skipped: also nowhere, do not go elsewhere", got == {} and res["nowhere"] == ["s/3"])
+ok("its step's place allows one only and it skipped: also skipped, do not go elsewhere", got == {} and res["blocked"] == {"s/3": "skipped"})
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]
 got, res = pick(ts, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
 ok("half-done: only to the executor with progress, first within its nice", got == {"h/1": "site-slurm", "h/2": "site-res"})
@@ -94,7 +98,7 @@ ok("hours above an executor's job time limit: sent where it fits (resident) inst
 got, res = pick([ctq("l/2", hours="80", place=["site-slurm", "site-slurm2"])], three())
 ok("hours above every allowed executor's job time limit: not sent, why names the limits and resumable",
    got == {} and "needs about 80 h" in res["why"]["l/2"] and "site-slurm (72 h)" in res["why"]["l/2"]
-   and "resumable" in res["why"]["l/2"] and res["noroom"] == [])
+   and "resumable" in res["why"]["l/2"] and "noroom" not in res["blocked"].values())
 got, _ = pick([ctq("l/3", hours=80, resumable=True, place=["site-slurm"]), ctq("l/4", hours=80, resume=["ckpt*"], place=["site-slurm2"]),
                ctq("l/5", hours=70, place=["site-slurm"])], three())
 ok("resumable (or resume set), or hours within the limit: sent as usual", got == {"l/3": "site-slurm", "l/4": "site-slurm2", "l/5": "site-slurm"})
@@ -133,7 +137,7 @@ got, res = pick([ctq("g/1", inputs=["in/c"]), ctq("g/2", order=2, inputs=["in/d"
                 sizes={"in/c": 20.0, "in/d": 20.0})
 ok("space: the first fits (50-20-10>=15), the second on the same disk fits nowhere (recorded in noroom: relay reports tqroom; merely full is not recorded)",
    got == {"g/1": "site-res"} and "no room" in res["why"]["g/2"]
-   and "site-slurm: no room" in res["why"]["g/2"] and res["noroom"] == ["g/2"])
+   and "site-slurm: no room" in res["why"]["g/2"] and res["blocked"] == {"g/2": "noroom"})
 got, _ = pick([ctq("g/3", inputs=["in/c"], out_gb=1)], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=5)],
               sizes={"in/c": 20.0})
 ok("space: the spec's out_gb is used when set", got == {"g/3": "site-res"})
@@ -143,7 +147,7 @@ ok("space: inputs and outputs are both charged to the root (25-20-1 < 5)", got =
 got, res = pick([ctq("g/5", inputs=["in/c"])], [site("site-res", dict(gpu=1), root=(("a", 1), 30.0), keep=15, busy=True)],
                 sizes={"in/c": 20.0})
 ok("space: an executor holding tasks of its own gets the space back when they finish, so too little space is a wait, not noroom",
-   got == {} and "no room" in res["why"]["g/5"] and res["noroom"] == [])
+   got == {} and "no room" in res["why"]["g/5"] and "noroom" not in res["blocked"].values())
 w = site("site-res", dict(gpu=1), root=(("a", 1), 20.0), keep=15).fit(ctq("z/1"), dict(device="gpu", env="base"), {}, {})
 ok("space: fit returns a structured reason (kind noroom, the text unchanged for display)", w is not None and w.kind == "noroom"
    and str(w).startswith("no room (after "))

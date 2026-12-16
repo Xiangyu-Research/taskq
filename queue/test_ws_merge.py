@@ -344,6 +344,37 @@ def test_changed_instance(tmp):
             result = SO.op_ws_patch(dict(apply=True, added=1, key=key, out=g.out, files=[[r, n, mt, old]]))
         assert result["refused"] and open(os.path.join(g.copy, r)).read() == "new result", result
     ok("pull checks the sent record again; patch refuses a step removed or queued again with the same key")
+    with patch.object(SO, "root", return_value=os.path.dirname(g.X)), patch.object(SO, "local_status", return_value=dict(tasks=tasks)):
+        args = dict(apply=True, added=2, key=key, out=g.out, files=[[r, n, mt, old]])
+        first = SO.op_ws_patch(args)
+        assert first["moved"] == [r] and not os.path.exists(os.path.join(g.copy, P.WS_IN))
+        assert SO.op_ws_patch(args) == first
+        assert open(os.path.join(g.copy, r)).read() == "patch"
+    ok("patch acknowledges a repeated apply after a lost receipt and preserves a new instance's inbox")
+
+
+def test_fetch(tmp):
+    from unittest.mock import Mock
+    g = Rig(tmp, "retry", True)
+    inbox = os.path.join(g.ws, P.WS_IN)
+    _, n, mt = g.put(inbox, "ok", "cached", 1000)
+    g.put(inbox, "gone", "invalid")
+    g.put(g.X, "outside", "untouched")
+    os.symlink(g.X, os.path.join(inbox, "sub"))
+    remote = Mock()
+    remote.pull.return_value = []
+    SO.fetch(remote, "site", "data", inbox, {"ok": [n, mt + 1], "sub/file": F})
+    remote.pull.assert_called_once_with("site", "data", inbox, [("sub/file", *F)])
+    assert os.listdir(inbox) == ["ok"]
+    shutil.rmtree(inbox)
+    os.symlink(g.X, inbox)
+    try:
+        SO.fetch(remote, "site", "data", inbox, {})
+        raise AssertionError("symlinked inbox accepted")
+    except SO.Bad as e:
+        assert "inbox" in str(e)
+    assert os.listdir(g.X) == ["outside"]
+    ok("partial fetch reuses only matching files and never follows a stale inbox link")
 
 
 HOOK = '''import os, sys
@@ -405,6 +436,7 @@ def main():
         test_workspace_files(tmp)
         test_fetch_edits(tmp)
         test_changed_instance(tmp)
+        test_fetch(tmp)
         test_halfway(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

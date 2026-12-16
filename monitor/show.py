@@ -75,7 +75,7 @@ def gather(key, q=None, rows=None):
                    fail_tail=x.get("fail_tail"), places=places)
         pl = HS.placement()
         if pl:
-            out["placement"] = dict(time=hm(pl.get("t")), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
+            out["placement"] = dict(time=hm(pl.get("t")), kind=(pl.get("blocked") or {}).get(key), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
                                     by_site=(pl.get("by_site") or {}).get(key) or [],
                                     sites={n: r for n, r in (pl.get("sites") or {}).items() if n in places and r})
         out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay().get("in_use") or {}).items() if key in r}
@@ -105,16 +105,14 @@ def suggest(o):
     if w in ("running", "overdue"):
         return f"taskq show {k} --log"
     if w == "pending":
-        places, skipped = o.get("places") or [], set(o.get("skipped_by") or [])
-        if places and set(places) <= skipped:
-            return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
         p = o.get("placement") or {}
+        if p.get("kind") == "skipped":
+            return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
         if p.get("wait"):
-            return ("a workspace it waits for has a failed step: fix that one (its taskq show is named above); this one is sent once it has finished"
-                    if " failed (" in p["wait"] else "nothing: it is sent by itself once the workspaces it waits for have finished")
-        if p.get("by_site") and all(r == "full" for _, r in p["by_site"]):
+            return "check the wait above; it is sent automatically once that clears"
+        if p.get("kind") == "full":
             return f"taskq nice --nice <N> {k} with N below the tasks ahead sends it first once an executor has room"
-        return "it is sent at the next pass once an executor it can go to has room" if p.get("why") else None
+        return "free space or lower this step's out_gb" if p.get("kind") == "noroom" else None
     return None
 
 

@@ -7,10 +7,11 @@ dir; store operations (done, probe, rm) really run site_ops.py.
   3. rerun: an input newer than the done file -> delete the done file (on the store) and redo; upstream not done -> no redo;
   4. temp: every user finished -> delete temp files on the store, leave the rest; a downstream rerun -> do not delete; the store
      deletes files only (never a directory that still holds something, nothing reached through ..);
-  5. advance off in [auto] (only write what would be done), unreachable store: reported right; errors in the experiment
-     tables (fixture.BAD_TABLES) hold back only the steps they concern and those after them, the rest are queued, no temp files
-     are deleted while entries are left out;
-  6. adding to the queue really runs taskq.py add (temp state dir); queued tasks carry step, key is the instance id.
+  5. advance off in [auto], an unreachable store, and a changed or broken table after submission;
+  6. adding real steps and preserving run settings;
+  7. invalid submissions and safe rerun of literal file names;
+  8. one transaction for many independent steps;
+  9. one transaction for both workspaces and experiments.
     python3 queue/test_advance.py
 """
 import os
@@ -25,6 +26,8 @@ fixture.use()
 os.environ["HOME"] = fixture.tmpdir()
 sys.path.insert(0, HERE)
 import advance as A  # noqa: E402
+import experiments as E  # noqa: E402
+import taskq as TQ  # noqa: E402
 import mtab as M  # noqa: E402
 import cfg  # noqa: E402
 import spec as S  # noqa: E402
@@ -39,7 +42,9 @@ DATA = fixture.tmpdir()
 M.MACHINES[M.hub()]["data"] = DATA
 HUB = M.hub()
 fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
-INST = FC.build().instances
+db = TQ.ST().conn()
+E.register_plan(db, E.compile_plan())
+INST = E.registered_flow([]).instances
 
 
 def touch(rel, text="", age=0):
@@ -194,6 +199,7 @@ did, stuck = A.run(snap(), tq=lambda steps: {t["id"]: "lock timeout" for t in st
 ok("adding to the queue fails: reported", any("eval/t0_f1" in v and "lock timeout" in v for v in stuck.values()))
 import db as D  # noqa: E402
 import events as EV  # noqa: E402
+saved_db = os.environ["TASKQ_DB"]
 os.environ["TASKQ_DB"] = os.path.join(fixture.tmpdir(), "taskq.db")
 D.connect(create=True).close()
 A.run(snap(), dry=True, tq=lambda steps: {})
@@ -203,27 +209,20 @@ A.run(snap(), tq=lambda steps: {})
 ok("run: saves the keys whose done files are on the store (taskq status shows unqueued ones as done), not the missing one",
    EV.stored(_db) == A.STORED and "eval/t0_f1" not in A.STORED and len(A.STORED) > 0)
 _db.close()
-del os.environ["TASKQ_DB"]
-# errors in the experiment tables (fixture.BAD_TABLES next to the test table): only what they concern waits
+os.environ["TASKQ_DB"] = saved_db
+# A bad edit after submission cannot add work, change old steps or alter their cleanup rules.
 fixture.read_tables(fixture.exp_tables(fixture.BAD_TABLES))
-FX = FC.build().instances
-for k in ("X1/V_save/0", "X2/V_save/0", "X4/V_save/0"):
-    finish(k, inst=FX)
-touch(inf.outputs[0] + "/G-A/c.prob")  # every user of infer/t0_f0 is done: with whole tables its temp files would go
+try:
+    E.compile_plan()
+    rejected = False
+except S.SpecError as e:
+    rejected = "invalid dependencies" in str(e)
+touch(inf.outputs[0] + "/G-A/c.prob")
 todo, stuck = A.plan(snap())
-got = adds(todo)
-ok("table errors: the fine step of the same table (xb1) and the test table's due step (eval/t0_f1) are queued; xa1 (bad name in "
-   "cmd), xa2 after it, xc1 (out cannot be filled) and xd1 (reads xc1's output) are not",
-   "xb1/xb_f0" in got and "eval/t0_f1" in got and not {"xa1/xa_f0", "xa2/xa_f0", "xc1/xc_f0", "xd1/xd_f0"} & set(got))
-msg = stuck.get(proto.alert_id("advance", "flow"), "")
-ok(f"table errors: reported as advance:flow with the errors and the steps they block ({msg[:300]})",
-   list(stuck) == [proto.alert_id("advance", "flow")] and "SyntaxError" in msg and "nicee" in msg and "xa1/xa_f0" in msg
-   and "xd1/xd_f0" in msg and "and 2 more" in msg)
-ok("table errors: a step due but blocked is in the notes with why", any("xa1/xa_f0" in n and "{frg}" in n for n in A.NOTES))
-ok("table errors: entries are left out, so no temp files are deleted (a left-out step may read them)",
-   not [t for t in todo if t["op"] == "temp"] and any("no temp files are deleted" in n for n in A.NOTES))
+ok("invalid table cannot register; the old graph and cleanup rules stay in use",
+   rejected and not stuck and "eval/t0_f1" in adds(todo) and not set(adds(todo)).difference(INST)
+   and any(t["op"] == "temp" and t["id"] == "infer/t0_f0" for t in todo))
 fixture.read_tables(None)
-ok("tables whole again: those temp files are deleted as usual", [t for t in A.plan(snap())[0] if t["op"] == "temp" and t["id"] == "infer/t0_f0"])
 os.remove(os.path.join(DATA, inf.outputs[0], "G-A", "c.prob"))
 M.MACHINES[HUB]["data"] = os.path.join(DATA, "nosuch")
 todo, stuck = A.plan(snap())
@@ -236,58 +235,42 @@ M.MACHINES[HUB].update(ssh=None, root=hub_root)
 ok("store unreachable: queue nothing, report advance:store", not todo and list(stuck) == [proto.alert_id("advance", "store")])
 
 # ---- 6. add real steps ----
-errors = A.add_steps([dict(nice=-100, params=A.queue_params(INST["eval/t0_f1"]))])
+step = INST["eval/t0_f1"].spec
+errors = A.add_steps([dict(nice=-100, params=step["params"], resolved=step)])
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], capture_output=True, text=True, env=dict(os.environ, TASKQ_DATA=DATA))
 rows = (S.json_in(r.stdout) or {}).get("tasks") or []
 row = next((t for t in rows if t["key"] == "eval/t0_f1"), None)
 ok(f"taskq.add_tasks: eval/t0_f1 is in the queue, recipe command, with step ({errors})",
    not errors and row is not None and row["recipe"] == "command" and (row.get("spec") or {}).get("step") == "eval"
    and row.get("nice") == -100)
-errors = A.add_steps([dict(nice=-100, params=A.queue_params(INST["eval/t0_f1"]))])
+errors = A.add_steps([dict(nice=-100, params=step["params"], resolved=step)])
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], capture_output=True, text=True, env=dict(os.environ, TASKQ_DATA=DATA))
 ok("same key added again: not duplicated", [t["key"] for t in S.json_in(r.stdout)["tasks"]].count("eval/t0_f1") == 1)
-sp = S.resolve("command", S.parse_kv(S.kv_args("command", A.queue_params(INST["infer/t0_f0"]))[1:]))
-ok("the step's spec becomes shell variables", bool(S.shell_lines(sp, "/d")))
-_inf = INST["infer/t0_f0"]
-_saved = _inf.step
-_inf.step = dict(_saved, quiet_min=90, hours=80, resumable=True)
-sp = S.resolve("command", S.parse_kv(S.kv_args("command", A.queue_params(_inf))[1:]))
-_inf.step = _saved
+ok("the step's spec becomes shell variables", bool(S.shell_lines(INST["infer/t0_f0"].spec, "/d")))
+_inf = FC.build().instances["infer/t0_f0"]
+_inf.step.update(quiet_min=90, hours=80, resumable=True)
+sp = S.resolve("command", E.queue_params(_inf))
 ok("a step's quiet_min, hours and resumable reach its spec", (sp["quiet_min"], sp["hours"], sp["resumable"]) == (90, 80.0, True)
    and "TASK_QUIET=90" in S.shell_lines(sp, "/d").splitlines())
 
-# ---- 7. sync: nice changes in the experiment table follow into the hub queue ----
-import experiments as E  # noqa: E402
-import taskq as TQ  # noqa: E402
-TABLE = {"ex1": 50, "ex2": 50}
-HUBQ = [dict(key="a/1", exp="ex1", nice=50), dict(key="a/2", exp="ex1", nice=7), dict(key="b/1", exp="ex2", nice=50)]
-saved = (E.load, TQ.read_tasks, TQ.write_tasks)
-E.load = lambda *a, **k: ([dict(id=i, nice=n) for i, n in TABLE.items()], [])
-TQ.read_tasks = lambda *a, **k: [dict(t) for t in HUBQ]
-TQ.write_tasks = lambda ts, *a, **k: HUBQ.__setitem__(slice(None), [dict(t) for t in ts])
-ok("sync, first pass: only records the table", A.sync() == [] and [t["nice"] for t in HUBQ] == [50, 7, 50])
-TABLE["ex1"] = 20
-say = []
-ok("sync -n: says what it would set, changes nothing", A.sync(dry=True, say=say) == ["a/1"] and say[0].startswith("would set a/1: nice 50 -> 20")
-   and [t["nice"] for t in HUBQ] == [50, 7, 50])
-ok("sync: tasks still at the old nice follow; one set by hand and other experiments are left alone",
-   A.sync() == ["a/1"] and [t["nice"] for t in HUBQ] == [20, 7, 50])
-ok("sync, next pass: nothing more", A.sync() == [])
-E.load, TQ.read_tasks, TQ.write_tasks = saved
-
-# ---- 8. Invalid steps neither count as stored nor unblock other steps. ----
+# ---- 7. Invalid steps never register, even through indirect readers. ----
 fixture.read_tables(fixture.exp_tables(dict(extra="""
 EXPERIMENTS = []
 def st(name, out, done="OK", **kw):
     return dict(name=name, out=out, env="base", cmd="true", done=done, **kw)
 FINAL = [st("noout", []), st("nodone", "missing", []), st("wrong", "wrong", nice="bad"),
          st("reads_missing", "reads", inputs="missing/data"), st("later", "later", inputs="reads/report"),
-         st("fine", "unrelated"), st("literal", "literal", "sub[1]/r[1].txt|other?", rerun=True, inputs="new.dat")]
+         st("fine", "unrelated")]
 """)))
-todo, stuck = A.plan(snap())
-ok("bad fields block only the invalid branch, including indirect readers",
-   "fine" in adds(todo) and not {"noout", "nodone", "wrong", "reads_missing", "later"} & (set(adds(todo)) | A.STORED)
-   and all(x in str(stuck) for x in ("noout", "nodone", "wrong")))
+invalid = FC.build()
+ok("bad fields block the invalid branch, including indirect readers",
+   "fine" not in invalid.blocked and {"reads_missing", "later"} <= invalid.blocked.keys()
+   and all(x in str(invalid.errors) for x in ("noout", "nodone", "wrong")))
+fixture.read_tables(fixture.exp_tables(dict(extra="""
+EXPERIMENTS = []
+FINAL = [dict(name="literal", out="literal", env="base", cmd="true", done="sub[1]/r[1].txt|other?", rerun=True, inputs="new.dat")]
+""")))
+E.register_plan(db, E.compile_plan(["literal"]))
 marker = touch("literal/sub[1]/r[1].txt", age=7200)
 other = touch("literal/other?", age=7200)
 keep = [touch("literal/sub1/r1.txt"), touch("literal/other1")]
@@ -306,7 +289,7 @@ ok("rerun probes and removes only literal paths, including alternatives", "liter
    and not os.path.exists(marker) and not os.path.exists(other) and all(map(os.path.exists, keep)))
 fixture.read_tables(None)
 
-# ---- 9. One queue transaction for independent steps, even with a bad neighbor. ----
+# ---- 8. One queue transaction for independent steps, even with a bad neighbor. ----
 batch = [dict(nice=n, params=dict(key=f"batch/{n}", cmd="true", out=f"batch/{n}", env="base", done=["DONE"])) for n in range(20)]
 batch.append(dict(nice=0, params=dict(batch[0]["params"], key="bad/name", out="../bad")))
 queries = []
@@ -319,4 +302,41 @@ ok("20 adds share one transaction, retain nice, and one bad task does not block 
    set(errors) == {"bad/name"} and queries.count("BEGIN IMMEDIATE") == 1 and sum(" FROM task" in q for q in queries) <= 2
    and [t["nice"] for t in TQ.read_tasks() if t["key"].startswith("batch/")] == list(range(20)), errors)
 
+# A registered experiment and a workspace advance through the same queue edit after a restart.
+import ws  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+db.execute("DELETE FROM meta WHERE k=?", (E.PLAN,))
+table = touch("definitions/experiments.py", """
+def entry(name):
+    return dict(id=name, recipe="toy", params=dict(ds=name, frag="0"),
+                after=[dict(name="report", cmd="emit", env="base", out="reports/{ds}", done="ok")])
+EXPERIMENTS = [entry("one"), entry("other")]
+FINAL = [dict(name="combine", cmd="combine", env="base", out="combined", done="ok",
+              inputs=["reports/one/ok", "reports/other/ok"])]
+""")
+fixture.read_tables(table)
+compiled = FC.build()
+selected = next(i.id for i in compiled.instances.values() if i.exp == "one" and i.scope == SOURCE)
+finish(selected, inst=compiled.instances)
+plan = E.compile_plan([selected])
+E.register_plan(db, plan)
+fixture.read_tables("")
+root = os.path.join(DATA, "work", "chain")
+touch("work/chain/" + proto.WS_FILE, '[[step]]\ncmd = "a"\n[[step]]\ncmd = "b"\n')
+chain = ws.freeze(root, ws.load(root, DATA), DATA)
+assert ws.queue_first(root, chain, chain["steps"][0], 42)[0] == 0
+touch("work/chain/" + ws.done_rel(1))
+task = next(t for t in TQ.read_tasks() if t["key"] == ws.key_of(root, 1))
+s = snap([dict(task, state=proto.S_DONE)])
+want = ["report/one", ws.key_of(root, 2)]
+with patch.object(S, "resolve", side_effect=AssertionError("re-resolved a frozen task")), patch.object(TQ, "add_tasks", wraps=TQ.add_tasks) as batch:
+    preview, _ = A.run(s, dry=True)
+    did, stuck = A.run(s)
+    ok("dry and live agree; frozen workspace and experiment steps enter in one edit",
+       preview == ["would queue " + k for k in want] and did == want and not stuck and batch.call_count == 1, (preview, did, stuck))
+ok("a cross-experiment summary observes the unselected dependency without queueing it",
+   "report/other" in plan["external"] and "combine" not in adds(A.plan(s)[0]))
+touch("reports/one/ok")
+touch("reports/other/ok")
+ok("a registered summary can consume external results", "combine" in adds(A.plan(s)[0]))
 fixture.finish()

@@ -233,23 +233,26 @@ def next_at(hm, now=None):
     return t if t > now else time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, h, m, 0, 0, 0, -1))
 
 
-def window_drains(dry=False, now=None):
+def window_drains(dry=False, now=None, planned=None):
     """Each pass, before sending: drain ("on", by proto.WINDOW_BY) every worker outside its window until the window next starts,
-    unless that worker or its machine is drained already → messages; dry: what it would do."""
+    unless that worker or its machine is drained already → messages. planned receives the same drains even on a dry run."""
     import cfg
     M = cfg.mtab()
     now = time.time() if now is None else now
     out = []
+    drains = planned if planned is not None else {}
+    drains.update({r["target"]: r for r in rows(now) if r["name"] == "drain"})
     for name in M.executors():
         for w in M.workers(name):
             v, target = w.get("window"), f"{name}/{w['name']}"
             if not window_ok(v):
                 raise ValueError(f"{target}: window must be (\"HH:MM\", \"HH:MM\") with different times, got {v!r}")
-            if in_window(v, now) or drained(name, w["name"], now):
+            if in_window(v, now) or target in drains or name in drains:
                 continue
             until, why_ = next_at(v[0], now), f"outside its window {v[0]}-{v[1]}"
             if not dry:
                 put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now)
+            drains[target] = dict(why=why_, until=until)
             out.append(f"{'would drain' if dry else 'drained'} {target} ({why_}) until {when(until)}")
     return out
 

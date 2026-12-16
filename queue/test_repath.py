@@ -33,6 +33,7 @@ import migrate as MG  # noqa: E402
 import proto as P  # noqa: E402
 import taskq  # noqa: E402
 import ws  # noqa: E402
+import advance  # noqa: E402
 
 M = cfg.mtab()
 HUB = M.hub()
@@ -78,7 +79,7 @@ K1, K2 = ws.key_of(W, 1), ws.key_of(W, 2)
 r = subprocess.run([TQ, "submit", W], capture_output=True, text=True, env=CLI)
 os.makedirs(os.path.join(W, os.path.dirname(ws.done_rel(1))), exist_ok=True)
 open(os.path.join(W, ws.done_rel(1)), "w").close()
-ws.advance(snap(), relay=set())
+advance.run(snap())
 ws.put_linked(W, [os.path.join(OLD, "proj", "w0")])
 d = db()
 with D.tx(d):
@@ -132,6 +133,8 @@ rc, out = run(OLD, NEW, "--apply")
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
    rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == f"{P.ABS}/{W2.lstrip('/')}")
+ok("the frozen plan follows the workspace", ws.saved(W) is None and ws.saved(W2)["steps"][1]["key"] == N2
+   and ws.saved(W2)["steps"][1]["params"]["ws"] == W2)
 ok("--apply: progress, stored, mark and intent follow the key; the intent's path too",
    keys("progress") == [N1] and keys("stored") == [N1] and keys("mark", "name") == [P.safe(N1)]
    and [tuple(x) for x in db().execute("SELECT key, args FROM intent")] == [(N1, json.dumps({"from": os.path.join(W2, "sub")}))])
@@ -142,7 +145,7 @@ ok("--apply: the absolute link points under NEW, the relative one is untouched",
    and open(os.path.join(W2, "sub", "abs.txt")).read() == "x")
 ok("--apply: the link record names NEW", json.load(open(os.path.join(W2, P.WS_LINKED))) == [os.path.join(NEW, "proj", "w0")])
 ok("moved: step 1 reads as done, advance queues nothing again",
-   q[N1]["state"] == "done" and ws.advance(snap(), relay=set()) == ([], {}) and sorted(queue()) == [N1, N2])
+   q[N1]["state"] == "done" and advance.run(snap()) == ([], {}) and sorted(queue()) == [N1, N2])
 r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the moved step ({(r.stdout + r.stderr).strip()[-300:]})", r.returncode == 0 and f"workspace {W2}" in r.stdout)
 rc, out = run(OLD, NEW, "--apply")
@@ -152,7 +155,7 @@ ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to
 import re  # noqa: E402
 import sqlite3  # noqa: E402
 import repath  # noqa: E402
-LEFT = dict(log="the event log keeps old keys", problem="rebuilt by each pass", meta="hub bookkeeping, no task keys or paths",
+LEFT = dict(log="the event log keeps old keys", problem="rebuilt by each pass",
             linkset="relative paths only", switch="machine names only")
 mem = sqlite3.connect(":memory:", isolation_level=None)
 mem.executescript(D.SCHEMA)

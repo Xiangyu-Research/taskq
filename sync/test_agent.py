@@ -437,6 +437,10 @@ def main():
     ok("reinstall keeps each existing file in place", r.returncode == 0 and old_log in r.stdout and not any(
         os.path.exists(p) for p in (INST, LOCK, CONF, LOG)) and os.stat(old_conf).st_mode & 0o077 == 0, repr(r))
 
+    r = subprocess.run([sys.executable, os.path.join(HERE, "agent_box.py"), "install", "site-res"], capture_output=True,
+                       text=True, env=dict(ENV, TASKQ_MACHINE="not-configured"), timeout=60)
+    ok("install outside a configured machine explains where to run it", r.returncode == 2 and "run on the hub" in r.stderr, repr(r))
+
     # start and install over the real ssh for an ssh_master machine: refused while its persistent connection is down
     calls, down = os.path.join(T, "ssh_calls"), os.path.join(T, "ssh_master_down")
     with open(down, "w") as f:

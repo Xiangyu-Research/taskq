@@ -492,9 +492,14 @@ ok("status: done written just before exiting, after the done check but before th
 
 sys.path.insert(0, HERE)
 import tunnel  # noqa: E402
-ok("machines are named by machine name (not ssh name): not in the machine table → {}; local is this machine or one without ssh",
-   tunnel.entry("site-slurm2") == tunnel.machines().machine("site-slurm2") and tunnel.entry("fake-res-host") == {}
-   and tunnel.local("hub") and not tunnel.local("site-res"))
+ok("local is this machine or one without ssh", tunnel.local("hub") and not tunnel.local("site-res"))
+try:
+    tunnel.local("fake-res-host")
+except KeyError:
+    ok("an unknown machine never selects a local destination", True)
+else:
+    raise AssertionError("unknown machine accepted")
+
 
 # transfer log protocol: the remote side prints "at <host>: download|upload", "complete" and "failed <path>: ..."; the hub reads them back
 wdp = os.path.join(T, "proto_wd")

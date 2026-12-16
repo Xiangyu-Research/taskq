@@ -448,17 +448,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 with self.assertRaisesRegex(ValueError, "push it first"):
                     m.in_hub("add", ["x"], "change", False, repo)
                 self.assertIsNotNone(m.in_hub("status", [], "read", False, repo), "a read needs no pushed commit")
-                self.assertNotIn("TASKQ_AT", " ".join(m.in_hub("add", ["x"], "change", False, repo, typed=False)),
-                                 "the hub's project used for want of one here: no commit to wait for")
                 seen = {T: m.ident(T)}
-                self.assertIn(f"TASKQ_SEEN={json.dumps(seen)}", m.in_hub("submit", [T], "change", False, repo, typed=False, seen=seen),
+                self.assertIn(f"TASKQ_SEEN={json.dumps(seen)}", m.in_hub("submit", [T], "change", False, None, seen=seen),
                               "the paths it names travel with it")
-            home = os.path.join(T, "fwd-home")
-            with mock.patch.dict(os.environ, HOME=home):
-                m.remember_hub(repo)
-                m.remember_hub(repo)
-                with open(os.path.join(home, ".taskq", "config", "hub-project.json")) as f:
-                    self.assertEqual(json.load(f), {"repo": repo})
 
     def test_seen(self):
         """A dir an argument names becomes its real path (not a value of an option the command takes); the hub's container refuses
@@ -506,9 +498,8 @@ class Project(unittest.TestCase):
 
 
     @unittest.skipIf(CORE.endswith(os.path.join("scripts", "taskq")), "when embedded in a repo, the old layout can find the config")
-    def test_hub_project(self):
-        """No project found where the command is typed: the installed core uses the hub's project this machine has recorded
-        (proto.LIVE on the hub, proto.HUB_PROJECT where commands went into the hub's container), and says nothing about it."""
+    def test_stale_project_markers(self):
+        """A previous hub checkout cannot silently select the configuration of a new submission."""
         seed()
         empty, home = os.path.join(T, "ws-dir"), os.path.join(T, "hub-home")
         rec = os.path.join(home, ".config", "taskq")
@@ -520,12 +511,9 @@ class Project(unittest.TestCase):
             with open(os.path.join(rec, name), "w") as f:
                 json.dump({"repo": PROJ}, f)
             r = taskq("status", "--json", cwd=empty, env=env)
-            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""), name)
-            self.assertIn("no project found", taskq("status", cwd=empty, env=dict(env, TASKQ_HOME=T)).stderr, "a checkout's core: no fallback")
-            os.remove(os.path.join(rec, name))
-        with open(os.path.join(rec, "hub-project.json"), "w") as f:
-            json.dump({"repo": empty}, f)
-        self.assertIn("no project found", taskq("status", cwd=empty, env=env).stderr, "a recorded dir without .taskq.toml")
+            self.assertIn("no project found", r.stderr, name)
+            explicit = taskq("--project", PROJ, "status", "--json", cwd=empty, env=env)
+            self.assertEqual((explicit.returncode, explicit.stdout, explicit.stderr), (0, want, ""), name)
 
     def test_account_export(self):
         from pathlib import Path

@@ -22,6 +22,7 @@ A k=v value starting with [ or { is read as JSON (e.g. done='["a","b|c"]'); ever
 import bisect
 import fnmatch
 import glob
+import itertools
 import json
 import os
 import re
@@ -62,6 +63,16 @@ class SpecError(ValueError):
 
 _REF = re.compile(r"(?<!\$)\{(\w+)(:q)?\}")  # {name} puts the value in as is, {name:q} shell-quoted (one word)
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # an env var name in vars (it becomes a shell variable)
+
+
+def combinations(each):
+    """Yield parameter combinations in declaration order, including one empty combination for a single task."""
+    for values in itertools.product(*each.values()):
+        yield dict(zip(each, values))
+
+
+def list_names(each):
+    return {f"{k}_list": " ".join(map(str, vs)) for k, vs in each.items()}
 
 
 def fill(v, names, keep=BUILTIN):
@@ -615,11 +626,8 @@ def reader_sources():
         sys.path.append(HERE)
     import cfg
     out, where = {}, {}
-    for d in [os.path.join(x, "readers") for x in [HERE] + cfg.plugin_dirs()]:
-        for f in sorted(os.listdir(d) if os.path.isdir(d) else []):
-            if not f.endswith(".py") or f.startswith("test_"):
-                continue
-            p = os.path.join(d, f)
+    for plugin in [HERE] + cfg.plugin_dirs():
+        for f, p in cfg.readers(plugin):
             if f[:-3] in where and os.path.realpath(where[f[:-3]]) != os.path.realpath(p):
                 raise SpecError(f"{p} and {where[f[:-3]]} have the same name; the later one would replace the earlier")
             where[f[:-3]] = p
@@ -660,16 +668,14 @@ COLLECT_FIELDS = P.COLLECT_FIELDS
 
 
 def all_tasks(queue=()):
-    """Tasks to register: those in the experiment table (in table order) plus those in the task queue but not in the table.
-    -> [dict(key, spec, e)] where e is the owning experiment (None for an ad-hoc task), spec may be None for a bad queue entry."""
+    """Progress readers and status share submitted sources and any other queued tasks."""
     import experiments as E
-    out = [dict(key=k, spec=t["spec"], e=E.experiment(t["exp"])) for k, t in E.tasks().items()]
-    have = {t["key"] for t in out}
+    plan = E.saved_plan()
+    tasks = ({k: t for k, t in plan["nodes"].items() if not t["step"] and t["exp"]} if plan else dict(E.tasks()))
     for t in queue:
-        if t["key"] not in have:
-            out.append(dict(key=t["key"], spec=t.get("spec"), e=None))
-            have.add(t["key"])
-    return out
+        if t.get("spec") or t["key"] not in tasks:
+            tasks[t["key"]] = t
+    return [dict(key=k, spec=t.get("spec"), exp=t.get("exp")) for k, t in tasks.items()]
 
 
 def task_specs(queue=()):
@@ -835,7 +841,7 @@ def seg_logs(root, specs=()):
 
 
 # ---------------- looking up tasks ----------------
-SENT_DROP = ("place", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
+SENT_DROP = ("place", "step_place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
 
 
 def sendable(s):
@@ -855,20 +861,20 @@ def from_sent(text):
     if miss:
         raise SpecError(f"the spec is missing fields {', '.join(miss)}")
     _check(s, progress=False)
-    _size_ok(s)
+    _size_ok(sendable(s))
     return s
 
 
-def lookup(key):
-    """key -> spec: this machine's task queue first (taskq.py show: its recipe and params, including taskq set changes), then the
-    experiment table (a task not queued here). Not found -> None."""
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "show", "--json", key], capture_output=True, text=True)
-    s = json_in(r.stdout) if r.returncode == 0 else None
-    if s is not None:
-        return s
-    import experiments as E
-    t = E.tasks().get(key)
-    return t["spec"] if t else None
+def lookup(key, *, catalog=True):
+    """A queued definition always wins. Only an explicit CLI query may fall back to the catalog."""
+    import taskq
+    if taskq.have_queue() and (t := taskq.find_task(key)):
+        return taskq.spec_of(t)
+    if catalog:
+        import experiments as E
+        if t := E.tasks().get(key):
+            return t["spec"]
+    return None
 
 
 SHELL_FIELDS = ("key", "env", "cmd", "out", "inputs", "res", "vars")

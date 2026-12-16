@@ -224,13 +224,11 @@ def rm_exp(a):
     except taskq.S.SpecError as err:
         print(f"taskq rm: {err}", file=sys.stderr)
         return 2
-    e = E.experiment(a.exp)
-    from flow import compile as FC
-    selected = {k for k, t in E.tasks().items() if t["exp"] == a.exp and E.matches(t["each"], want)}
-    flow = FC.build()
+    hub = _hub()
+    flow = E.registered_flow(list(hub.values()))
+    selected = {k for k, i in flow.instances.items() if i.exp == a.exp and not i.step and E.matches(i.spec["params"], want)}
     derived = {i.id: i.rule for i in flow.instances.values() if i.exp == a.exp and i.step and i.id not in flow.blocked
                and (not want or i.task in selected)}
-    hub = _hub()
 
     def mine(t):
         if t.get("exp") == a.exp:
@@ -239,7 +237,7 @@ def rm_exp(a):
                 and (t.get("params") or {}).get("step") == derived[t["key"]])
     keys = [k for k, t in hub.items() if mine(t)]
     if not keys:
-        print(f"nothing of {a.exp} in the hub queue" + ("" if e else " (and no such experiment in the tables)"), file=sys.stderr)
+        print(f"nothing of {a.exp} in the hub queue", file=sys.stderr)
         return taskq.GONE
     return remove(keys, a.dry_run)
 

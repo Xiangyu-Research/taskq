@@ -142,8 +142,8 @@ machine with any drain already is left alone, so a drain set by hand is never ch
 Each file `.taskq.toml`'s `experiments` matches holds `EXPERIMENTS = [dict(...), ...]` (one per experiment, EXP_FIELDS) and may also
 define `FINAL = [steps...]` (steps after all experiments). Steps are the entries in `after`, `group_after` and `FINAL` (STEP_FIELDS).
 
-A step's `place` lists the executors it may run on, in preference order (none = any executor with a worker of its device). It is read
-from the table every pass, so a pushed change also moves instances already queued. Steps with one name share `place`, `label` (its
+A step's `place` lists the executors it may run on, in preference order (none = any executor with a worker of its device). The hub records
+this order at submission and checks worker availability each pass. Steps with one name share `place`, `label` (its
 plain name in pushes and progress reports) and `quiet` (left out of progress reports); `taskq check` reports same-named steps that
 disagree. Training tasks go to any executor with a worker of their kind, unless the recipe's `place` (or a task's) limits them.
 
@@ -543,7 +543,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      after an hour without progress). The holder of that lock writes its task, pid and start into the lock file; held longer than
      `STAGE_HOLD`, it is the problem `site:<machine>:stagelock` naming the task (or the cleanup), until it lets go.
 3. **Assign** (`assign`, `refill.choose`): unclaimed tasks in the hub queue are assigned to machines in one pass. Order: nice -> half-done
-   first -> arrival order. Each task's possible executors = its step's `place` (read from the experiment table; training: any) intersected
+   first -> arrival order. Each task's possible executors = its step's `place` (saved at submission) intersected
    with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop
    machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
    to the machine with its progress; tasks whose inputs are already there come first. For `Site.fit`, the machine needs
@@ -607,29 +607,23 @@ inputs that fall in no output are raw data. Checks: unknown names in templates (
 shows at once), wildcard outputs, overlapping outputs, an input inside its own outputs, `temp` patterns that leave the output or match a
 done marker, and cycles.
 
-Errors stay local. Each experiment table loads on its own (`experiments.py`): a table that cannot be imported, an experiment or `FINAL`
-step with bad fields, an experiment whose tasks do not resolve, a duplicate experiment id or task name leaves out just those entries, and
-the rest load; a queued task whose experiment is not found while entries are left out does not resolve (status shows it as bad). An
-error in a step blocks that instance and every instance after it (a step whose outputs cannot be filled keeps its readers waiting through
-its outputs with the unknown names as wildcards); the others go on. `taskq check` lists every error, and advance reports them each pass
-(`advance:flow`).
+At submission, `experiments.compile_plan` records the selected sources and their consumers. It includes other
+prerequisites as read-only dependencies. A summary can wait for results of another experiment without scheduling
+that experiment. Invalid dependencies block submission. Use `taskq check` to validate the full catalog. Later edits
+to the catalog do not change submitted commands, dependencies, placement or priorities. Use `taskq nice` to
+change a priority and `taskq move` to request a different eligible executor.
 
-`queue/advance.py` in each pass:
+`queue/advance.py` evaluates all submitted work in one pass.
 
-1. checks on the store whether each instance is done (all `done` files present; still being fetched does not count);
-2. adds to the hub queue any instance whose prerequisites are done, which is not done itself, not blocked by an error, and is not in the
-   queue (recipe `command`, key = instance id, `step` = step name); which machine it goes to is decided by the step's `place` when sending;
-3. steps with `rerun=True`: when an input is newer than the done file, delete the literal done filenames on the store, verify their absence, then queue it again;
-4. `temp`: after every instance using it is done and its results are on the store, delete those temp files on the store and record it in
-   events. The store deletes files and links only: a matching directory goes once it is empty (`dir/**` empties one), and one that still
-   holds files is reported. While entries are left out of the experiment tables (or a step's inputs cannot be filled) no temp files are
-   deleted: a step reading them may be among those entries.
+1. Check completion on the store. An active fetch keeps the result unavailable.
+2. Apply explicit `rerun` rules. When an input is newer, delete the literal completion files and verify their absence.
+3. Add ready steps in one queue edit. Skip queued tasks and read-only dependencies. A workspace holds its
+   directory until its last copy has been cleaned up.
+4. Delete temporary files only after every consumer has finished and its result has been fetched. A directory
+   must be empty before removal.
 
-With `AUTO["advance"]` off it only writes "what it would queue".
-
-Before that, `advance.sync` follows nice changes in the experiment table: when an experiment's `nice` differs from the value seen at the
-previous pass (meta `exp_nice`), its tasks in the hub queue still at the old nice get the new one (an event each; relay's `rnice` takes
-it to an executor already holding the task). A nice set by hand differs from the old value and is left alone.
+`taskq plan` previews the same decisions. Turning off `AUTO["advance"]` previews both workflow and workspace
+advancement without applying it. Worker capacity and available machines are evaluated at dispatch time.
 
 ### Workspaces
 
@@ -659,11 +653,11 @@ A dir without a pipeline file is queued in one command: `taskq submit <dir> --cm
 queues it as usual. With `--cmd` it refuses a dir that has a pipeline file and never overwrites it; without `--cmd` these flags are
 refused (the pipeline file says how the steps run). For example `taskq submit . --cmd "python train.py" --gpu --env torch`.
 
-The workspace dir is sent to the executor, the step's commands run in that copy, and the copy comes back to the workspace dir; the done
-marker is written last once it is back. Each pass, `queue/ws.py` (after advance) queues the next step of a workspace whose step is done
-in the hub queue and whose copy is on no executor any more (no relay record), at the same nice; it reads the pipeline file again then,
-so later steps can be changed while earlier ones run. A pipeline file that no longer reads is a `ws:pipeline` problem and nothing is
-queued; `taskq plan` lists what it would queue.
+Submission saves all steps and their dependency counts together with the first queued task. The hub sends a copy
+of the workspace to the executor and accepts its completion marker last during fetch. The next step inherits
+the previous step's priority and uses the saved command and environment. Its disk allowance accounts for the
+current size of the directory. Editing the pipeline file cannot change a submitted step. File changes can still
+be sent with `taskq patch` and retain the normal conflict checks.
 
 What a workspace may hold: readable regular files, dirs and links, and no whitespace, control characters, `*`, `?` or `[` in its
 names; its own path has none of these or braces, and it is not the store's data dir or a dir directly in it. `taskq show <key>` prints
@@ -833,8 +827,8 @@ docker container on a machine's host (the hub's `container` in the machine table
 are the command's own and Ctrl-C stops it. A dir it names (`taskq submit`, `taskq patch`) goes as its real path, with that path's
 device and inode (`TASKQ_SEEN`): the container refuses a path that is not the same file or dir there (its own home, say, is
 another dir at the same path). Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
-executor's own queue), outside a project, or for `--help`, which runs here. Each time, it records the project it was typed in
-(`proto.HUB_PROJECT`), which a command typed outside any project then uses, carrying no commit. A core checkout run by its path (not the installed
+executor's own queue), or for `--help`, which runs here. Outside a project the installed client uses
+`--no-project`. A previous project's location is never used as a default. A core checkout run by its path (not the installed
 taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.
 
 The command runs in the hub's clone of origin/main, not in the checkout it was typed in. A command that changes something (one
@@ -968,6 +962,14 @@ dir (`format`) and each executor and store root (`state/format`); no stamp is fo
 another, a scheduling pass does nothing but say (and push once) that `taskq self migrate` is needed, `taskq internal
 stage/fetch/archive` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
+
+The separate `taskq self migrate --tasks` command imports an existing hub queue without changing the format.
+It compiles the existing table with the queued sources, including ad hoc inputs to global summaries. Run the preview
+first. With `--apply` it takes the pass lock between passes, snapshots the database, checks for concurrent edits
+and records the plan and task specifications in one transaction. Running tasks keep their original rows and claims.
+Their frozen specifications are stored in `mark` until the matching release promotes them. An incomplete claim is
+also preserved. Missing definitions or stale locks for pending workspace steps prevent the import. Fix the inputs
+and repeat the same command. No executor switch, requeue or process stop is involved.
 
 `taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
 records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,

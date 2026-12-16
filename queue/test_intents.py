@@ -251,7 +251,7 @@ tq("add", "--exp", "numbers")
 derived = [i for i in FC.build().instances.values() if i.step and i.exp == "numbers"]
 ok("group_after expands numeric each; one place is one machine",
    E.place_of("part") == ["site-res"] and derived[-1].step["cmd"] == "echo 0 1" and derived[-1].inputs == ["parts/0", "parts/1"])
-ok("queue the derived steps", not advance.add_steps([dict(nice=1, params=advance.queue_params(i)) for i in derived]))
+ok("queue the derived steps", not advance.add_steps([dict(nice=1, params=E.queue_params(i)) for i in derived]))
 for k in ("adhoc/numbers", "adhoc/numbers_f0"):
     tq("add", "--nice", "0", "--recipe", "command", f"key={k}", "cmd=true", "env=base", f"out={k}", "done=OK")
 for flags, expected in [(("--only", "frag=0"), {"X77/V_save/0", "part/numbers_f0"}),

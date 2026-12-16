@@ -319,10 +319,12 @@ def hub_start(d, name, cmd, cwd=None, env=None, **meta):
     for real."""
     if os.path.realpath(d) != os.path.realpath(cfg.state(proto.JOBS)):
         return START(d, name, cmd, cwd=cwd, env=env, **meta)
+    token = meta.get("claim_token")
+    assert not token or f"--token {token}" in cmd, cmd
     if meta["step"] == "relay_stage":
-        RT.stage(meta["to"], meta["key"], nice=int(re.search(r"--nice (-?\d+)", cmd).group(1)), say=LOG.append)
+        RT.stage(meta["to"], meta["key"], nice=int(re.search(r"--nice (-?\d+)", cmd).group(1)), say=LOG.append, token=token)
     elif meta["step"] == "relay_fetch":
-        RT.fetch(meta["to"], meta["key"], say=LOG.append)
+        RT.fetch(meta["to"], meta["key"], say=LOG.append, token=token)
     else:
         raise AssertionError(f"unexpected hub job {name}")
     LOG.append(f"hub job {name}")
@@ -548,7 +550,7 @@ def step_stage():
          and sorted(t["key"] for t in rs["taskq"]["tasks"]) == KEYS, k1)
     step("no worker started over there yet (nothing was ready when this pass began)", worker_jobs(RROOT) == [], worker_jobs(RROOT))
     n1, before, npush = len(LOG), input_files(), len([o for o in ops() if o[1] == "push"])
-    RT.stage(NAME, SLOW, nice=50, add=False, say=LOG.append)
+    RT.stage(NAME, SLOW, nice=50, add=False, say=LOG.append, token=k1["claim_token"])
     step("restaging t1 sends nothing already there: no push, every input file untouched",
          stages(n1) == [(SLOW, 2, 0)] and len([o for o in ops() if o[1] == "push"]) == npush and input_files() == before,
          lambda: (stages(n1), input_files(), before))
@@ -684,7 +686,7 @@ def step_stop_in_transfer():
         return []
     RM.store_op = half
     try:
-        RT.stage(NAME, K8, nice=50, say=LOG.append)
+        RT.stage(NAME, K8, nice=50, say=LOG.append, token=taskq.claim_info(K8)["token"])
         err = None
     except RT.RelayError as e:
         err = str(e)
@@ -1589,6 +1591,11 @@ def main_store():
     step("a spec env on an executor: the hub without root or transfer cannot put its packages there, and says so",
          got == f"the hub (hub) needs root and transfer to put toy's packages on {NAME}", got)
     add_sheets(f"{T}/sheets/job.json")
+    import experiments as EX
+    import migrate
+    step("ordinary command submissions do not activate the legacy FINAL steps", EX.saved_plan() is None)
+    migrate.freeze_tasks(True)
+    step("explicit migration registers FINAL steps", {"mid", "use"} <= EX.saved_plan()["nodes"].keys())
     n0 = len(LOG)
 
     def finished():

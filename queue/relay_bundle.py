@@ -45,19 +45,20 @@ def project_ref(ref):
 def conf_rel():
     """Where the config dir sits in the bundle (relative to the bundle root): its place in the repo when it is inside it
     (included as is), otherwise config (config_files copies it in)."""
-    rel = os.path.relpath(os.path.realpath(cfg.config_dir()), os.path.realpath(REPO)) if config_in_repo() else "config"
+    rel = _repo_dir(cfg.config_dir()) or "config"
     return "" if rel == "." else rel
 
 
 def conf_path(name):
-    return f"{conf_rel()}/{name}" if conf_rel() else name
+    return os.path.join(conf_rel(), name)
 
 
 def _tops(bundle):
     """Dirs or files in the project repo that go into the bundle: the bundle setting, plus the config dir and the plugin dirs
     inside the repo when they are not already inside one of those."""
     tops = list(schema.strings(bundle))
-    for c in ([conf_rel() or "."] if config_in_repo() else []) + plugin_tops():
+    config = _repo_dir(cfg.config_dir())
+    for c in ([config] if config else []) + plugin_tops():
         if not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
             tops.append(c)
     return tuple(tops)
@@ -125,7 +126,7 @@ RUNTIME = (
 CODE = (".py", ".sh", ".R", ".sbatch")
 SMALL = (".json", ".csv", ".txt", ".yaml", ".yml")
 SMALL_MAX = 8 << 20  # tables listing the items of each data split run past 1 MB; data proper is not git-tracked
-PROJECT_FILE = ".taskq.toml"  # project description at the project repo root, included when present
+PROJECT_FILE = cfg._project().NAME  # project description at the project repo root, included when present
 VERSION = BC + "/VERSION"  # short core commit; not part of the bundle name: hub-only core changes keep the name and executors keep the bundle
 SECRETS = [  # look-alike secrets: a bundle holding one is refused (tokens with a fixed prefix; bare hex keys only next to their name)
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -367,12 +368,7 @@ def plugin_paths():
         recipe = os.path.join(d, "recipes.py")
         if os.path.isfile(recipe):
             files["recipes.py"] = recipe
-        readers = os.path.join(d, "readers")
-        if os.path.isdir(readers):
-            for name in sorted(os.listdir(readers)):
-                f = os.path.join(readers, name)
-                if name.endswith(".py") and not name.startswith((".", "test_")) and os.path.isfile(f):
-                    files["readers/" + name] = f
+        files.update(("readers/" + name, path) for name, path in cfg.readers(d))
         if files or rel is not None:
             yield rel or f"{BC}/plugins/{i}", files, rel is None
 
@@ -385,11 +381,12 @@ def config_files():
         with open(path, "rb") as f:
             out[dest] = (f.read(), False)
 
+    plugins = list(plugin_paths())
     if not git_project():
         out.update(_load([e for e in project_entries(None) if _wanted(e[0], e[3])]))
         if workflow := cfg.workflow_file():
             add(proto.WORKFLOW_FILE, workflow)
-        out[PROJECT_FILE] = (project_text(None).encode(), False)
+        out[PROJECT_FILE] = (project_text(None, plugins).encode(), False)
     if not config_in_repo():
         machines = os.path.join(cfg.config_dir(), "machines.py")
         if os.path.isfile(machines):
@@ -402,14 +399,14 @@ def config_files():
                 p = os.path.join(specs, name)
                 if os.path.isfile(p):
                     add(conf_path("specs/" + name), p)
-    for dest, files, external in plugin_paths():
+    for dest, files, external in plugins:
         if external:
             for name, path in files.items():
                 add(dest + "/" + name, path)
     return out
 
 
-def project_text(commit):
+def project_text(commit, plugins=None):
     """Pin config and plugins to the bundle, including the case where no plugins are installed."""
     toml = project_file(commit if git_project() else None) if own_project() else None
     P = cfg._project()
@@ -419,7 +416,7 @@ def project_text(commit):
     else:
         conf = P.loads(toml)
     conf["config"] = conf_rel() or "."
-    conf["plugins"] = [name for name, _, _ in plugin_paths()]
+    conf["plugins"] = [name for name, _, _ in (plugin_paths() if plugins is None else plugins)]
     return P.dump(conf)
 
 

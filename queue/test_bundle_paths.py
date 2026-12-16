@@ -141,6 +141,8 @@ def child_account():
         assert set(B.contents(None)) == B.RUNTIME_B | {B.VERSION, B.PROJECT_FILE, "config/machines.py"}
         print("PASS:without a project or workflow, just the runtime, machine table and bundle metadata")
         return
+    import spec
+    assert "account" in spec.PROGRESS
     external = B.config_files()
     bid, bundle = B.build(None, out=Path.home() / "out", config=external)
     bundle = Path(bundle)
@@ -199,6 +201,8 @@ def test_account(home):
     put(".taskq/plugins/backup.py")
     put(".taskq/plugins/p/readers/progress.py", 'PROGRESS = {"account": None}')
     put(".taskq/plugins/p/readers/test_x.py")
+    put(".taskq/plugins/p/readers/.discard.py", "not a reader")
+    put(".taskq/plugins/p/readers/subdir.py/file.py")
     put(".taskq/workflows/workflow.json", '{"version":1,"settings":{"bundle":["src"],"task_vars":{"m":{"X":"1"}}},"tables":[]}')
     src = put(".taskq/workflows/src/run.py")
     (src.parent / "link.py").symlink_to(home / ".taskq/config/local.py")
