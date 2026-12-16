@@ -15,7 +15,8 @@ Patterns: a file path or name, with * and ?, or part of a path (relay -> test_re
         passes and prints a "SKIP:" line for each part; those reasons go in its note.
   Result: one line per file (test, result, seconds, count: lines starting "PASS:" plus unittest's Ran N tests, note:
         skip reason or skipped parts, things written to HOME) on stdout and in <dir>/report.tsv; each file's output in
-        <dir>/log_<file>.txt. Default dir ~/.cache/taskq-test.
+        <dir>/log_<file>.txt; a failed or timed-out file's output also in <dir>/log_<file>.fail.txt, kept until that
+        file fails again. Default dir ~/.cache/taskq-test.
   Exit code: 0 all pass (or skip), 1 some failed, 2 usage error (no matching tests).
 """
 import argparse
@@ -113,8 +114,8 @@ def stop_group(p):
             pass
 
 
-def log_name(t):
-    return f"log_{t.replace('/', '__')}.txt"
+def log_name(t, fail=False):
+    return f"log_{t.replace('/', '__')}{'.fail' if fail else ''}.txt"
 
 
 def run_one(t, i, a, out, base, env):
@@ -146,6 +147,8 @@ def run_one(t, i, a, out, base, env):
     parts = [ln.strip()[5:].strip() for ln in text.splitlines() if ln.strip().startswith("SKIP:")]  # checks it left out (missing tool, shallow clone)
     note = "; ".join((["skipped part: " + " | ".join(dict.fromkeys(parts))] if parts else []) + (["wrote HOME: " + " ".join(wrote)] if wrote else []))
     res = PASS if rc == 0 else f"timeout ({a.timeout}s)" if rc is None else f"failed ({rc})"
+    if res != PASS:
+        shutil.copyfile(log, os.path.join(out, log_name(t, fail=True)))
     return t, res, sec, n, note
 
 
@@ -189,7 +192,7 @@ def main(argv=None):
         return 0
     out = os.path.abspath(os.path.expanduser(a.out))
     os.makedirs(out, exist_ok=True)
-    have = {log_name(t) for t in discover()}
+    have = {log_name(t, f) for t in discover() for f in (False, True)}
     for f in os.listdir(out):  # logs left by tests that no longer exist
         if f.startswith("log_") and f.endswith(".txt") and f not in have:
             os.remove(os.path.join(out, f))

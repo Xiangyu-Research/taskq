@@ -62,7 +62,7 @@ def setup():
                               timeout=SETUP_TIMEOUT).returncode
     except subprocess.TimeoutExpired:
         log(f"taskq site setup did not finish within {SETUP_TIMEOUT} s")
-        return 124
+        return P.EXIT["timeout"]
 
 
 def transfer(me):

@@ -28,8 +28,6 @@ from taskq_api import RelayError  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 
-MOVE_TIMEOUT = 3 * 86400  # max run time for one data push, fetch or archive (the tunnel stops after STALL seconds without progress)
-
 
 class Gone(RelayError):
     """Neither the experiment table nor the hub queue has this key."""
@@ -86,7 +84,7 @@ def stage(name, key, nice=None, add=True, say=print):
                 return None
             if miss:
                 bad = RM.store_op("push", dict(to=name, files=[[r, src[r]] for r in miss], into="data", copy=bool(real.get("ws"))),
-                                  timeout=MOVE_TIMEOUT, say=say)
+                                  timeout=proto.MOVE_TIMEOUT, say=say)
                 if bad:
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if add and unwanted(name, key, say):  # stopped or released while its data was moving (which can take hours)
@@ -384,7 +382,7 @@ def fetch(name, key, say=print):
     if res["bad"]:
         raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     try:
-        r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=MOVE_TIMEOUT, say=say)
+        r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=proto.MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
         raise RelayError(f"could not fetch {key} to the store: {e}") from None
     if r.get("conflicts"):
@@ -398,7 +396,7 @@ def fetch(name, key, say=print):
 
 def archive(key, say=print):
     """Back up this task's results on the store to the backup machine and verify (site_ops archive → archive_task.sh)."""
-    RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=MOVE_TIMEOUT, say=say)
+    RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=proto.MOVE_TIMEOUT, say=say)
     say(f"{key} archived")
 
 

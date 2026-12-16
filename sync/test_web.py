@@ -283,7 +283,7 @@ ok("a record that cannot be read names nobody, and is written over", front() == 
 
 # ---------------- over HTTP ----------------
 def serve(d, gate):
-    port = fixture.free_port(26000, 32000)
+    port = fixture.free_port(29000, 32000)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), tunnel.handler(tunnel.Registry(d), tunnel.server_key(d), None, gate))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -393,7 +393,7 @@ with open(os.path.join(proj, web.project.NAME), "w") as f:
 with open(os.path.join(home, os.path.relpath(os.path.expanduser(P.LIVE), os.path.expanduser("~"))), "w") as f:
     json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
 web.record(E, ("127.0.0.1",))
-eport = fixture.free_port(26000, 32000)
+eport = fixture.free_port(29000, 32000)
 env = dict(os.environ, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", HOME=home, TASKQ_STATE=os.path.join(T, "state"), TUNNEL_IDLE="1")
 with open(os.path.join(E, "serve.log"), "w") as lf:
     real = subprocess.Popen([sys.executable, os.path.join(HERE, "tunnel.py"), "_serve", f"127.0.0.1:{eport}", E], cwd=E, env=env,
@@ -461,7 +461,7 @@ ok("level: a copy without the web files asks for one less and accepts the hub's 
 low = os.path.join(T, "low")
 os.mkdir(low, 0o700)
 web.record(low, ("127.0.0.1",))
-lport = fixture.free_port(26000, 32000)
+lport = fixture.free_port(29000, 32000)
 with open(os.path.join(low, "serve.log"), "w") as lf:
     PROCS.append(subprocess.Popen([sys.executable, os.path.join(bare, "tunnel.py"), "_serve", f"127.0.0.1:{lport}", low], cwd=low, stdin=subprocess.DEVNULL,
                                   env=dict(os.environ, TASKQ_MACHINE="hub", TUNNEL_IDLE="600"), stdout=lf, stderr=subprocess.STDOUT))

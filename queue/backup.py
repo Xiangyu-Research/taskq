@@ -93,7 +93,6 @@ def main(argv):
         return 2
     import common as C
     import relay_remote as RM
-    import relay_transfer as RT
     M = cfg.mtab()
     n = argv[1]
     if n not in targets(M):
@@ -106,7 +105,7 @@ def main(argv):
     m = M.machine(n)
     t0 = time.time()
     try:
-        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=list(m["backup_paths"])), timeout=RT.MOVE_TIMEOUT, say=print)
+        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=list(m["backup_paths"])), timeout=P.MOVE_TIMEOUT, say=print)
     except RuntimeError as e:
         print(f"taskq internal backup {n}: {e}", file=sys.stderr)
         return 1

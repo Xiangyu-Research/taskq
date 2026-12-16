@@ -57,7 +57,7 @@ with open(os.path.join(T, "sitecustomize.py"), "w") as f:
     f.write(f"import sys\nsys.path.insert(0, {fixture.CONFIG!r})\nimport machines\n"
             f"for h in ({HOST!r}, {HOST2!r}):\n"
             "    machines.MACHINES[h] = dict(label='plain', hostname=h, ssh=h)\n")
-PORT = fixture.free_port(26000, 32000)  # not from bind(0): see fixture.free_port
+PORT = fixture.free_port(26000, 29000)  # not from bind(0): see fixture.free_port
 ENV = dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}",
            TUNNEL_BIND=f"127.0.0.1:{PORT}", TUNNEL_POLL="0.1", TUNNEL_CHUNK=str(1 << 20),
            TUNNEL_LOCK=os.path.join(T, "lock"), TUNNEL_TEST_REQUIRE_UA="1", TUNNEL_IDLE="1.5", TUNNEL_RETRY="0.2", PATH=os.path.join(T, "bin") + ":" + os.environ["PATH"], PYTHONPATH=T)
@@ -767,7 +767,7 @@ try:
     ok("a hub run up in another process: this one may not start the file server", cfg.hub_run() == hub.pid and not tunnel.may_start())
     gone = os.path.join(T, "srv_gone")
     os.makedirs(gone)
-    free = fixture.free_port(26000, 32000)
+    free = fixture.free_port(26000, 29000)
     ok("a hub run up elsewhere and nothing on bind: ensure_server reports and starts nothing",
        tunnel.ensure_server(f"127.0.0.1:{free}", gone, tunnel.server_key(gone)) is False
        and not os.path.exists(os.path.join(gone, "serve.pid")))

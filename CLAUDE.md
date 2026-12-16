@@ -49,7 +49,7 @@ Each file runs at the core root with its own temp HOME and an environment holdin
 `test_real_ssh.py` sends the core's ssh commands through a real sshd instead when `TQTEST_SSH_HOST` names one that logs into this same
 machine as this user with key auth (an alias in `~/.ssh/config` works), and skips otherwise. One result line per file (result, seconds,
 count of "PASS:" lines, skip reason) is written to `~/.cache/taskq-test/report.tsv`, and each file's output to `log_<file>.txt` in the
-same dir. Tests missing numpy, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
+same dir; a file that fails also leaves a copy in `log_<file>.fail.txt`, which only its next failure replaces. Tests missing numpy, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
 line for each, and the reasons go in its note. Exit codes: 0 all pass (or skip), 1 some failed, 2 no matching tests.
 
 CI (`.github/workflows/test.yml`, job `test`) runs the lint, the whole suite and the example project check on every push to any branch

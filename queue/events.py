@@ -301,7 +301,7 @@ def cmd_note(argv):
         print(f"taskq note: {e}", file=sys.stderr)
         return 2
     if cfg.refuse_in_task("note", D.path()):
-        return 2
+        return proto.EXIT["no_queue"]
     db = D.connect()
     if db is None:
         print(f"taskq note: no database at {D.path()} (run on the hub; `taskq self migrate --apply` creates it)", file=sys.stderr)

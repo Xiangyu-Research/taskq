@@ -2328,7 +2328,7 @@ def test_stage_limits(sp):
         assert t["export"][0] == proto.META_MAX and n > 0, calls
         assert t["have"][0] == min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * n), calls
         assert t["place"][0] == min(proto.META_MAX, proto.META_TIMEOUT + proto.META_PER_FILE * (n + len(t["place"][1]["texts"]))), calls
-        assert all(to == RT.MOVE_TIMEOUT for w, to, _ in calls if w == "push") and "push" in t, calls
+        assert all(to == proto.MOVE_TIMEOUT for w, to, _ in calls if w == "push") and "push" in t, calls
         assert seen[0]["who"] == sp["key"] and seen[0]["pid"] == os.getpid() and time.time() - seen[0]["since"] < 60, seen
         assert RT.lock_holder(NAME) is None
         ok("staging: export, have and place each get META_TIMEOUT plus META_PER_FILE per file (at most META_MAX); only the push "

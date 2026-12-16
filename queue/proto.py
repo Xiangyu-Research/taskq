@@ -178,6 +178,7 @@ META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (
                              # the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress)
 META_PER_FILE = 0.05         # seconds added to META_TIMEOUT per input file
 META_MAX = 2 * 3600          # the most META_TIMEOUT grows to
+MOVE_TIMEOUT = 3 * 86400     # max run time for one data push, fetch, archive or backup (the tunnel stops after STALL seconds without progress)
 STAGE_HOLD = 3600            # a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go
 STAGE_POLL = 30              # a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
@@ -355,7 +356,7 @@ UNCLAIMED = (S_FREE, S_STALE)  # unclaimed and claimable
 EXIT = dict(
     # taskq.py
     next_ok=0, nothing=10, wait=11, paused=12, lost=13,  # next / beat --strict; 12 also: data dir unreadable, or on-disk format not this code's
-    refused=3, gone=4,                                   # remove
+    refused=3, gone=4,                                   # remove; gone also: show, set, stop, nice, add --exp, dag found no such key, experiment or instance
     no_queue=2,                                          # not on the hub and no local queue
     spec_refused=2,                                      # add: a spec it cannot read (add --update-only: lines REPLACE_REFUSED); submit: a workspace it cannot queue
     ws_done=6,                                           # submit: every step of the workspace is done (refused: one of its steps is in the hub queue)
@@ -581,7 +582,7 @@ def alert(msg, after=0, level=None, **data):
     return v if len(v) > 1 else msg
 
 
-# ---------------- env vars (TASKQ_*): who sets them, what they mean; kind = run (set in production) / test (tests only; thresholds keep their defaults in production) ----------------
+# ---------------- env vars (TASKQ_*, and a few other names below): who sets them, what they mean; kind = run (set in production) / test (tests only; thresholds keep their defaults in production) ----------------
 ENV = dict(
     TASKQ_AGENT_STALE=("test", "seconds without a call from a machine's agent before xssh treats it as unreachable (default AGENT_STALE; sync/agent_box.py)"),
     TASKQ_AGENT_GONE=("test", "seconds a caller's .alive may go stale before the agent stops its command (default 30)"),
@@ -653,6 +654,28 @@ for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB"):
     ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad threshold from the machine table's gpu_pad (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
 for _k in ("RETRY_DELAY", "MAX_FAILS", "RESET_AFTER"):
     ENV["TASKQ_GPU_PAD_" + _k] = ("test", "gpu_pad_start.sh restart setting, default in it")
+# env vars the core reads under names without TASKQ_ (test_protocol.py checks every name the core reads is in ENV, RUN_ENV or SHELL_VARS)
+ENV.update(
+    STAGE_PAR=("test", "parallel copies of inputs.py's node-local staging (default 16)"),
+    STAGE_KEEP_GB=("test", "GB inputs.py copy leaves free on the node-local disk (default 300)"),
+    GPU_LOG_DIR=("test", "dir of this machine's GPU usage records instead of GPU_LOG_SUB in its state dir (cfg.gpu_log_dir)"),
+    GPU_LOG_INTERVAL=("test", "seconds between monitor/gpu_log.sh's records (default 60)"),
+    SETUP_GPU_LOG=("run", "the machine's gpu_log, passed by queue/setup.sh when it runs itself on that machine; unset: read from the machine table there"),
+    SETUP_ORIGIN=("run", "the hub repo's git origin, passed by queue/setup.sh likewise; unset: the local repo's origin"),
+    HUB_IDLE=("run", "1 = the hub container starts without taskq hub run, for maintenance (deploy/hub/entry.sh)"),
+    TUNNEL_URL=("test", "the file server's public address instead of the store's transfer (sync/tunnel.py)"),
+    TUNNEL_BIND=("test", "the address the file server listens on instead of the store's transfer (sync/tunnel.py, agent_box.py, health.py)"),
+    TUNNEL_LOCK=("test", "lock file of tunnel pushes, whose dir also holds the file server's files (sync/tunnel.py; default in the account's state dir)"),
+    TUNNEL_IDLE=("test", "seconds the file server stays up without sessions (default 300)"),
+    TUNNEL_CHUNK=("test", "bytes per piece of a tunnel transfer (default 90 MiB)"),
+    TUNNEL_NPAR=("test", "parallel pieces of a tunnel transfer (default 8)"),
+    TUNNEL_STALL=("test", "seconds without progress before a tunnel transfer stops (default 3600)"),
+    TUNNEL_POLL=("test", "seconds between a tunnel transfer's progress lines (default 60)"),
+    TUNNEL_RETRY=("test", "seconds between a tunnel transfer's retries (default 10)"),
+    TUNNEL_TEST_BADMD5=("test", "a tunnel transfer reports this file's checksum wrong"),
+    TUNNEL_TEST_DROP=("test", "a tunnel transfer drops these files (comma separated) in its first round"),
+    TUNNEL_TEST_REQUIRE_UA=("test", "the file server refuses requests without the tunnel's User-Agent"),
+)
 
 # ---------------- env vars of workers and tasks (not TASKQ_*: a task's own command reads several of them) ----------------
 # role -> (name, kind as in ENV, who sets it and what it means). A worker inherits them from its launcher, run_task.sh from the worker,
@@ -728,6 +751,7 @@ ENV_STATE = dict(
 # env_states reads them) ----------------
 # <env><suffix> in the marker dir (an executor's ROOT["envs_ok"]): ok holds the hash built; building and failed one line in the formats below
 ENV_MARK = dict(ok=".ok", failed=".failed", building=".building", log=".log")
+ENV_ACTIVATE = ".activate"          # in a spec-built env's dir (<root>/envs/<env>/): the shell lines that activate it (sites/envs.py writes, mtab.activate sources)
 ENV_BUILDING_FMT = "%s %d"            # .building: hash, start time (epoch seconds)
 ENV_FAILED_FMT = "%s %d rc %d"        # .failed after a build failed: hash, time, exit code
 ENV_NOSPACE = "nospace"               # third word of .failed when the build was skipped for lack of space

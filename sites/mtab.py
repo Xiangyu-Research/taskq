@@ -225,7 +225,7 @@ def core(name):
 
 def env_root(name):
     """"spec" envs are built under this dir (~ not expanded): <root>/envs."""
-    return MACHINES[name]["root"].rstrip("/") + "/envs"
+    return MACHINES[name]["root"].rstrip("/") + "/" + proto.ROOT["envs"]
 
 
 def machine_of_jobtag(tag):
@@ -401,7 +401,7 @@ def activate(name, env):
         return None
     lines = ['if [[ -n ${VIRTUAL_ENV:-} ]]; then PATH=${PATH//"$VIRTUAL_ENV/bin:"/}; unset VIRTUAL_ENV; fi']
     if is_spec(e):  # activation written when the env was built (sites/envs.py)
-        return "\n".join(lines + [f'source {env_root(name)}/{env}/.activate'])
+        return "\n".join(lines + [f'source {env_root(name)}/{env}/{proto.ENV_ACTIVATE}'])
     return "\n".join(lines + [f'source {e[1]}/bin/activate'])
 
 

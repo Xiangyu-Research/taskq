@@ -7,8 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from flow.compile import build  # noqa: E402
 from flow.graph import Graph  # noqa: E402
-
-NOT_FOUND = 4
+from proto import EXIT  # noqa: E402
 
 
 def graph():
@@ -23,14 +22,14 @@ def who(a):
         root = M.data().rstrip("/")
         if not (p == root or p.startswith(root + "/")):
             print(f"taskq dag --who: {p} is not under the data dir {root} of the store ({M.store()})", file=sys.stderr)
-            return NOT_FOUND
+            return EXIT["gone"]
         p = os.path.normpath(p[len(root) + 1:] or ".")
     g = graph()
     iid, out = g.who(p)
     if iid is None:
         print(json.dumps(dict(path=p, owner=None)) if a.json else f"{p}: not a declared output of any instance (a human file, or not declared in the experiment table)",
               file=sys.stdout if a.json else sys.stderr)
-        return NOT_FOUND
+        return EXIT["gone"]
     ids = iid if isinstance(iid, list) else [iid]
     rows = [dict(id=x, rule=g.inst[x].rule, exp=g.inst[x].exp) for x in ids]
     if a.json:
@@ -72,7 +71,7 @@ def dag(argv):
     out = g.dag(a.target, dot=a.dot)
     if out is None:
         print(f"taskq dag: no {a.target} (instance id, step name or experiment id)", file=sys.stderr)
-        return NOT_FOUND
+        return EXIT["gone"]
     print(out)
     return 0
 
