@@ -31,13 +31,13 @@
   }
   function span(sec) {
     const m = Math.round(Math.max(0, sec) / 60);
-    if (m < 1) return "under a minute";
-    if (m < 90) return m + " min";
-    const hr = Math.round(m / 60);
-    return hr < 48 ? hr + " h" : Math.round(hr / 24) + " days";
+    if (m < 1) return "<1 min";
+    if (m < 60) return m + " min";
+    const hr = Math.floor(m / 60);
+    return hr < 48 ? hr + "h" + (m % 60 ? " " + m % 60 + "m" : "") : Math.round(hr / 24) + " days";
   }
   const time = (t, now) => h("time", {datetime: new Date(t * 1000).toISOString(), title: full(t)}, when(t, now));
-  const pct = f => Math.floor(f * 100) + "%";
+  const pct = f => Math.floor(f * 1000 + 1e-8) / 10 + "%";
   const label = m => m == null ? "" : legend.labels[m] || m;
   const said = w => legend.words[w] || w;
   const state = (w, text) => h("span", {class: "state " + (SHAPE[w] || "idle")}, text || said(w));
@@ -52,15 +52,6 @@
     return "#" + path + (q.toString() ? "?" + q : "");
   }
   const taskLink = key => link("task", {key});
-  function progress(t, now) {
-    const bits = [];
-    if (t.frac != null) bits.push(pct(t.frac));
-    if (t.word === "overdue") bits.push(t.eta ? "expected " + when(t.eta, now) : "overdue");
-    else if (t.eta && t.word === "running") bits.push("done ~" + when(t.eta, now));
-    else if (t.since && t.frac == null && t.word === "running") bits.push("for " + span(now - t.since));
-    return bits.join(" · ");
-  }
-
   class Refused extends Error {
     constructor(kind, text) {
       super(text);
@@ -88,6 +79,7 @@
     if (!r.ok || !o) throw new Refused("failed", `the hub answered ${r.status}${r.statusText ? " " + r.statusText : ""}`);
     const v = name ? o.version : o.api;
     if (v !== SPEAKS) throw new Refused("version", `the hub speaks API ${v} and this page API ${SPEAKS}`);
+    o.age = Number(r.headers.get("Age") || 0);
     return o;
   }
 
@@ -99,359 +91,440 @@
     if (d.labels) legend.labels = d.labels;
   }
 
-  // ---------------- overview (summary) ----------------
+  // Keep the console self-contained under the Hub's content security policy.
+  const paths = {
+    overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    tasks: "M9 6h12M9 12h12M9 18h12M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2",
+    transfers: "M3 7h17l-4-4M21 17H4l4 4",
+    search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
+    moon: "M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z",
+    sun: "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1",
+    refresh: "M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6",
+    play: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM10 8.5v7l5.5-3.5Z",
+    clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
+    calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M3 10h18m-13 5 2.5 2.5L16 13",
+    check: "M4 12l5 5L20 6",
+    arrow: "M4 12h16m-6-6 6 6-6 6",
+    right: "m9 6 6 6-6 6",
+    back: "M20 12H4m6-6-6 6 6 6",
+    server: "M3 4h18v6H3zM3 14h18v6H3zM7 7h.1M7 17h.1",
+    cluster: "M8 3h8v5H8zM2 16h7v5H2zM15 16h7v5h-7zM12 8v4m-6 4v-4h12v4",
+    alert: "M12 3 2 21h20ZM12 9v5m0 3v.2",
+    copy: "M8 8h12v13H8zM4 16V3h12",
+    sort: "M8 5v14m-4-4 4 4 4-4M16 19V5m-4 4 4-4 4 4",
+  };
+  function icon(name, size = 17) {
+    const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({viewBox:"0 0 24 24", width:size, height:size, "aria-hidden":true, class:"icon"})) svg.setAttribute(k, v);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", paths[name]);
+    svg.append(path);
+    return svg;
+  }
+
+  const btn = (cls, text, onclick) => h("button", {type:"button", class:cls, onclick}, text);
+  const fmt = n => n.toLocaleString("en-US");
+  const count = n => h("span", {class:"badge"}, fmt(n));
+  const jump = (href, text) => h("a", {class:"jump", href}, text, icon("arrow", 15));
+  const active = ["running", "overdue"], waiting = ["ready", "pending", "not_queued"];
+  const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
+  const day = t => new Date(t * 1000).toLocaleDateString("en-US", {day:"numeric", month:"short"});
+
+  function pageTitle(title, d, status) {
+    const refresh = btn("icon-btn refresh", icon("refresh"), () => reload());
+    refresh.title = "Refresh now · Automatic refresh every minute";
+    refresh.setAttribute("aria-label", "Refresh now");
+    const checked = "checked" in d ? d.checked : d.now;
+    return h("div", {class:"page-title"}, h("h1", null, title), status,
+      h("div", {class:"stamp muted"}, checked ? [d.checked ? "Last pass " : "Updated ", time(checked, d.now), d.age >= 60 ? " · Cached " + span(d.age) + " ago" : ""] : "No pass yet", refresh));
+  }
+
+  function notice(text, action) {
+    return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
+  }
+  function identity(t) {
+    const i = t.key.indexOf("/");
+    const split = i > 0 && t.key.length > 32;
+    const sub = [t.exp, split ? t.key.slice(i + 1) : t.title || t.step].filter(Boolean);
+    return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":t.key},
+      h("strong", null, split ? t.key.slice(0, i) : t.key), h("small", null, sub.join(" · ")));
+  }
+
+  function progress(t, now) {
+    if (t.word === "done") return h("span", {class:"positive"}, icon("check", 14), "100%");
+    if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? span(now - t.since) + " elapsed" : "—");
+    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total} rounds` : null}, meter(t.frac), pct(t.frac));
+  }
+  function eta(t, now) {
+    if (t.word === "overdue") return state(t.word);
+    if (!t.eta) return h("span", {class:"muted"}, "—");
+    return h("span", {class:"estimate"}, time(t.eta, now), h("small", null,
+      t.eta <= now ? "Due now" : "in " + span(t.eta - now)));
+  }
+
+  function choice(title, options, value, change) {
+    return h("select", {"aria-label":title, onchange:e => change(e.target.value)},
+      options.map(([v, text]) => h("option", {value:v, selected:v === value}, text)));
+  }
+
+  function copyButton(value, text) {
+    const copy = btn("secondary", [icon("copy", 15), text], async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        copy.textContent = "Copied";
+      } catch {
+        copy.textContent = "Copy failed";
+      }
+      setTimeout(() => copy.replaceChildren(icon("copy", 15), text), 1500);
+    });
+    return copy;
+  }
+
+  // ---------------- overview ----------------
+  function totals(d) {
+    const sums = {all:0};
+    for (const s of d.steps) {
+      sums.all += s.total;
+      for (const [w,n] of Object.entries(s.count)) sums[w] = (sums[w] || 0) + n;
+    }
+    return sums;
+  }
+
+  function metrics(d, n) {
+    const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
+    const done = n.done || 0, f = d.finish;
+    const ring = h("span", {class:"ring"}, h("b", null, n.all ? pct(done / n.all) : "—"));
+    ring.style.setProperty("--done", (done / (n.all || 1)) * 360 + "deg");
+    const metric = (name, tone, title, value, text, href) => h("a", {class:"metric " + tone, href},
+      h("span", {class:"metric-name"}, icon(name, 18), title), h("strong", null, value), h("small", null, text));
+    const estimate = !d.queue_ok ? "Unknown" : f.eta ? day(f.eta) : f.unknown || f.tasks ? "Unknown" : f.stuck ? "Blocked" : "Complete";
+    const reason = [
+      f.tasks ? `${fmt(f.tasks)} tasks based on the last ${span(f.over)}` : "",
+      f.unknown ? `${f.unknown} without a baseline` : "",
+      f.stuck ? `${f.stuck} blocked` : "",
+    ].filter(Boolean).join(" · ");
+    const hours = Math.round(d.window / 3600);
+    const outstanding = legend.order.filter(w => w !== "done" && n[w]);
+    return h("section", {class:"panel metrics", "aria-label":"Queue totals"},
+      h("a", {class:"completion", href:taskList([])}, ring,
+        h("div", null, h("span", {class:"metric-name"}, "Completed"),
+          h("strong", null, fmt(done), h("span", {class:"denom"}, " / " + fmt(n.all))),
+          h("small", null, h("b", {class:"positive"}, "+" + fmt(d.done)), " in the last " + hours + "h"))),
+      metric("play", "teal", "Running", fmt(sum(active)), `${d.soon.length} due in ${hours}h`, taskList(active)),
+      metric("clock", "gold", "Waiting", fmt(sum(waiting)), `${n.ready || 0} ready to start`, taskList(waiting)),
+      h("a", {class:"metric purple", href:taskList(outstanding), title:reason},
+        h("span", {class:"metric-name"}, icon("calendar",18), "Est. finish"),
+        h("strong", null, estimate),
+        h("small", null, !d.queue_ok ? "Queue unavailable" : f.eta ? [span(f.eta - d.now), " · ", plural(f.tasks, "task")] : f.tasks ? "No recent activity" : f.unknown ? "No history yet" : f.stuck ? "Check blocked tasks" : "Queue cleared")));
+  }
+
+  function attention(d, n) {
+    const blocked = ["failed","bad","missing","stopped"].filter(w => n[w]);
+    const machineIssues = d.machines.filter(m => m.paused || m.stale || m.held.length);
+    const issues = d.attention.map(a => {
+      const key = a.id.startsWith("overdue:") && a.id.slice(8);
+      return notice([key ? h("a", {href:taskLink(key)}, a.text) : a.text,
+        a.since ? h("span", {class:"muted"}, " · Since ", time(a.since, d.now)) : null]);
+    });
+    if (d.checked && d.now + d.age - d.checked > 900) issues.unshift(notice("Last scheduling pass was " + span(d.now + d.age - d.checked) + " ago. These readings may be out of date."));
+    if (!d.queue_ok) issues.unshift(notice("Hub queue unavailable. Task counts may be incomplete."));
+    if (blocked.length || d.failed) {
+      const facts = blocked.map(w => `${n[w]} ${said(w)}`);
+      if (d.failed) facts.push(`${d.failed} failed in the last ${d.window / 3600}h`);
+      issues.push(notice(facts.join(" · "), blocked.length && jump(taskList(blocked), "Review tasks")));
+    }
+    if (!issues.length && machineIssues.length) issues.push(notice("Check machines · " + machineIssues.map(m => m.label).join(", ")));
+    return issues;
+  }
+
+  function machines(d) {
+    return h("section", {class:"panel machines"},
+      h("div", {class:"section-title"}, h("h2", null, "Machines"), count(d.machines.length)),
+      d.machines.length ? d.machines.map(m => {
+        const run = m.running.length, warn = m.stale || m.paused;
+        const status = m.stale ? "Stale" : m.paused ? "Paused" : run ? "Running" : "Idle";
+        const detail = m.jobs ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
+          m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
+        const extras = ["ready","sending","back"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`);
+        return h("article", {class:"machine"},
+          h("a", {href:taskList([], {machine:m.name}), title:m.read ? "Last read " + full(m.read) : "No report yet"},
+            h("span", {class:"device"}, icon(m.jobs ? "cluster" : "server", 20)),
+            h("div", null, h("strong", null, m.label), h("small", null, detail)),
+            h("span", {class:"activity"}, h("span", {class:"signal " + (warn ? "warn" : run ? "on" : "")}, warn ? status : run ? run + " running" : "Idle"),
+              h("small", null, extras.join(" · "))), icon("right", 15)),
+          m.paused ? h("p", {class:"caution"}, m.paused) : null,
+          m.stale ? h("p", {class:"caution"}, m.read ? ["Last seen ", time(m.read, d.now)] : "No report yet") : null,
+          m.held.map(t => h("p", {class:"caution"}, "Held · ", h("a", {href:taskLink(t.key)}, t.key), " · ", t.why)));
+      }) : empty("No machines configured"));
+  }
+
+  function steps(d, open) {
+    const busy = d.steps.filter(s => s.count.done !== s.total), finished = d.steps.filter(s => s.count.done === s.total);
+    const row = s => h("a", {class:"step-row", href:taskList([], {step:s.step})},
+      h("strong", null, s.step), meter((s.count.done || 0) / s.total),
+      h("span", null, fmt(s.count.done || 0), " / ", fmt(s.total)),
+      h("small", null, legend.order.filter(w => w !== "done" && s.count[w]).map(w => `${s.count[w]} ${said(w)}`).join(" · ") || "Complete"));
+    return h("section", {class:"panel steps"}, h("div", {class:"section-title"}, h("h2", null, "Progress by step")),
+      busy.map(row), finished.length ? h("details", {open}, h("summary", null, plural(finished.length, "completed step")), finished.map(row)) : null);
+  }
+
+  const empty = text => h("p", {class:"empty muted"}, text);
   function Overview() {
-    const root = h("div", {class: "overview"});
-    let finished = false;
-
-    function headline(d) {
-      const n = d.attention.length;
-      if (!d.queue_ok) return ["critical", "Hub queue unreadable"];
-      return n ? ["warning", n === 1 ? "1 thing needs you" : `${n} things need you`] : ["good", "Running normally"];
+    const root = h("div", {class:"overview"});
+    const transfers = h("section", {class:"panel mini-transfers"});
+    const running = h("section", {class:"panel running"});
+    let soon = false, doc;
+    function runs() {
+      const all = doc.machines.flatMap(m => m.running).sort((a,b) => compare(a.eta,b.eta));
+      const rows = soon ? doc.soon : all;
+      const toggle = btn("chip", [icon("clock", 14), "Due in " + doc.window / 3600 + "h"], () => {
+        soon = !soon;
+        runs();
+        running.querySelector("button").focus({preventScroll:true});
+      });
+      toggle.setAttribute("aria-pressed", String(soon));
+      running.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Running tasks"), count(rows.length),
+        h("div", {class:"actions"}, toggle, jump(taskList(active), "View all"))),
+        rows.length ? h("div", {class:"run-list"},
+          h("div", {class:"run-row headings"}, h("span", null,"Task"), h("span", null,"Machine"), h("span", null,"Progress"), h("span", null,"ETA ↓")),
+          rows.slice(0, soon ? rows.length : 12).map(t => h("div", {class:"run-row"}, identity(t), h("span", {class:"where"}, label(t.where)),
+            progress(t, doc.now), eta(t, doc.now), icon("right",15))),
+          !soon && rows.length > 12 ? jump(taskList(active,{sort:"eta"}), "All running tasks") : null) :
+          empty(soon ? "No tasks due in this window" : "No tasks running"));
     }
-
-    function hero(d) {
-      const [shape, text] = headline(d);
-      document.title = "taskq · " + text.toLowerCase();
-      const hours = Math.round(d.window / 3600);
-      return h("section", {class: "hero"},
-        h("p", {class: "headline state " + shape}, text),
-        h("p", {class: "muted"}, d.checked == null ? "No pass has run yet."
-          : ["As of the pass at ", time(d.checked, d.now), ` (${span(d.now - d.checked)} ago). `,
-            `Last ${hours} hours: ${d.done} done, ${d.failed} failed.`]),
-        finish(d));
-    }
-
-    function finish(d) {
-      const f = d.finish, out = [];
-      if (f.unknown) out.push(`${f.unknown} whose step has no finished run yet`);
-      if (f.stuck) out.push(`${f.stuck} failed, stopped or missing inputs`);
-      const but = out.length ? h("span", {class: "muted"}, ` Not counting ${out.join(" and ")}.`) : null;
-      if (!f.tasks) return h("p", {class: "finish"}, "Nothing left to run.", but);
-      if (f.eta == null) return h("p", {class: "finish"}, `${plural(f.tasks, "task")} left, but nothing ran in the last ${span(f.over)}, so no estimate.`, but);
-      return h("p", {class: "finish"}, h("b", null, `About ${span(f.eta - d.now)} to finish the ${plural(f.tasks, "task")} left`),
-        ` (around ${full(f.eta).slice(5, 10)}), at the last ${span(f.over)}' pace.`, but);
-    }
-
-    function tiles(d) {
-      const total = {}, all = d.steps.reduce((n, s) => n + s.total, 0);
-      for (const s of d.steps) for (const [w, n] of Object.entries(s.count)) total[w] = (total[w] || 0) + n;
-      return h("nav", {class: "tiles", "aria-label": "Tasks by state"},
-        legend.order.filter(w => total[w]).map(w => h("a", {class: "tile", href: link("tasks", {word: w})},
-          h("span", {class: "value"}, total[w]), state(w))),
-        h("a", {class: "tile", href: link("tasks", {word: "all"})}, h("span", {class: "value"}, all), h("span", {class: "state none"}, "in total")));
-    }
-
-    function attention(d) {
-      if (!d.attention.length) return null;
-      return h("section", null, h("h2", null, "Needs you"),
-        h("ul", {class: "list attention"}, d.attention.map(a => {
-          const key = a.id.startsWith("overdue:") ? a.id.slice(8) : null;
-          return h("li", null, h("span", {class: "state warning", "aria-label": "needs you"}),
-            h("div", null, h("p", null, key ? h("a", {href: taskLink(key)}, a.text) : a.text),
-              h("p", {class: "muted small"}, a.since != null ? ["since ", time(a.since, d.now)] : null,
-                a.more.length ? `${a.since != null ? " · " : ""}and ${plural(a.more.length, "more problem")} with the same cause` : null)));
-        })));
-    }
-
-    function card(m, now) {
-      const n = w => m.count[w] || 0, run = n("running") + n("overdue");
-      const facts = [["Running", run]];
-      if (m.slots != null) facts.push(["Free", `${Math.max(0, m.slots - run)} of ${m.slots}`]);
-      if (m.jobs) facts.push(["Jobs", `${m.jobs.running} running, ${m.jobs.queued} queued`]);
-      if (n("ready")) facts.push(["Ready", n("ready")]);
-      if (n("sending")) facts.push(["Being sent", n("sending")]);
-      if (n("back")) facts.push(["Coming back", n("back")]);
-      const flags = [];
-      if (m.paused) flags.push(h("span", {class: "state off"}, "paused: " + m.paused));
-      if (m.stale) flags.push(h("span", {class: "state warning"}, m.read != null ? ["no news since ", time(m.read, now)] : "never read"));
-      return h("article", {class: "card"},
-        h("h3", null, m.label, flags),
-        h("dl", {class: "facts"}, facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
-        m.running.length ? h("ul", {class: "runs"}, m.running.map(t => h("li", null,
-          h("a", {class: "key", href: taskLink(t.key)}, keyText(t.key)), t.exp ? h("span", {class: "exp"}, t.exp) : null,
-          h("div", {class: t.frac != null ? "line" : "line plain"}, t.frac != null ? meter(t.frac) : null, h("span", {class: "figure"},
-            t.word === "overdue" ? state("overdue", progress(t, now)) : progress(t, now)))))) : h("p", {class: "muted empty"}, "Nothing running"),
-        m.held.length ? h("ul", {class: "held"}, m.held.map(x => h("li", null, state("held", "refused"), " ",
-          h("a", {class: "key", href: taskLink(x.key)}, keyText(x.key)), h("span", {class: "muted"}, ` ${x.why}`)))) : null,
-        m.read != null && !m.stale ? h("p", {class: "muted small read"}, "read ", time(m.read, now)) : null);
-    }
-
-    function soon(d) {
-      const hours = Math.round(d.window / 3600);
-      return h("section", null, h("h2", null, `Due in the next ${hours} hours`),
-        d.soon.length ? h("ol", {class: "list due"}, d.soon.map(t => h("li", null, h("span", {class: "when"}, time(t.eta, d.now)),
-          h("span", {class: "where"}, label(t.where)), h("a", {class: "key", href: taskLink(t.key)}, keyText(t.key)), t.exp ? h("span", {class: "exp"}, t.exp) : null)))
-          : h("p", {class: "muted"}, `Nothing is expected to finish in the next ${hours} hours.`));
-    }
-
-    function stepRow(s) {
-      const done = s.count.done || 0;
-      const rest = legend.order.filter(w => w !== "done" && s.count[w]).map(w => `${s.count[w]} ${said(w)}`).join(", ");
-      return h("tr", null, h("th", {scope: "row"}, h("a", {href: link("tasks", {step: s.step})}, s.step)),
-        h("td", {class: "num"}, `${done} / ${s.total}`), h("td", {class: "share"}, meter(done / s.total)), h("td", {class: "rest"}, rest));
-    }
-
-    function steps(d) {
-      const busy = d.steps.filter(s => (s.count.done || 0) < s.total), over = d.steps.filter(s => (s.count.done || 0) >= s.total);
-      const table = rows => h("table", {class: "steps"}, h("thead", null, h("tr", null, h("th", {scope: "col"}, "Step"),
-        h("th", {scope: "col", class: "num"}, "Done / all"), h("th", {scope: "col"}, h("span", {class: "sr"}, "Share done")),
-        h("th", {scope: "col"}, "The rest"))), h("tbody", null, rows.map(stepRow)));
-      const more = over.length ? h("details", {class: "finished", open: finished || !busy.length},
-        h("summary", null, `${plural(over.length, "finished step")}`), table(over)) : null;
-      if (more) more.addEventListener("toggle", () => { finished = more.open; });
-      return h("section", null, h("h2", null, "Progress by step"), busy.length ? h("div", {class: "panel"}, table(busy)) : null, more);
-    }
-
     return {
       root, need: () => ["summary"],
       paint(d) {
-        root.replaceChildren(hero(d), tiles(d), attention(d) || "",
-          h("section", null, h("h2", null, "Machines"), h("div", {class: "cards"}, d.machines.map(m => card(m, d.now)))),
-          soon(d), steps(d));
+        doc = d;
+        const n = totals(d), issues = attention(d,n);
+        const status = issues.length ? "Needs attention" : !d.checked ? "Awaiting first pass" : "All clear";
+        const open = root.querySelector(".steps details")?.open;
+        document.title = `taskq · ${issues.length ? status : (n.running || 0) + " running"}`;
+        const extras = [];
+        if (d.finish.unknown) extras.push(`${d.finish.unknown} without run history`);
+        if (d.finish.stuck) extras.push(`${d.finish.stuck} blocked`);
+        runs();
+        if (!transfers.firstChild) transfers.append(empty("Reading transfers…"));
+        root.replaceChildren(pageTitle("Queue overview", d, h("span", {class:"status " + (issues.length || !d.checked ? "warn" : "on")},
+          icon(issues.length || !d.checked ? "alert" : "check", 14), status)),
+          ...issues.slice(0, 2),
+          issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
+            h("summary",null,plural(issues.length-2,"more alert")), issues.slice(2)) : "",
+          metrics(d,n),
+          h("div", {class:"columns"}, h("div", {class:"stack"}, running, d.steps.length ? steps(d,open) : null),
+            h("aside", {class:"stack"}, machines(d), transfers,
+              d.queue_ok && (d.finish.tasks || extras.length) ? h("div", {class:"forecast"}, h("strong", null, "Finish estimate"),
+                h("p", null, d.finish.eta ? [time(d.finish.eta,d.now), " · "] : null,
+                  `${plural(d.finish.tasks,"task")} based on the last ${span(d.finish.over)}.`,
+                  extras.length ? " Excludes " + extras.join(" and ") + "." : "")) : null)));
+      },
+      async secondary(seq) {
+        let d;
+        try { d = await get("transfers"); } catch { /* The summary remains useful when transfers are unavailable. */ }
+        if (seq !== S.seq) return;
+        transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Transfers"), d ? count(d.transfers.length) : null, jump("#transfers","View all")),
+          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]));
       },
     };
   }
 
-  // ---------------- every task (tasks) ----------------
+  // ---------------- task browser ----------------
+  const collator = new Intl.Collator(undefined, {numeric:true});
   const COLS = [
-    {id: "nice", name: "Nice", get: t => t.nice, num: true},
-    {id: "exp", name: "Experiment", get: t => t.exp},
-    {id: "key", name: "Task", get: t => t.key},
-    {id: "step", name: "Step", get: t => t.step},
-    {id: "word", name: "State", get: t => legend.order.indexOf(t.word)},
-    {id: "where", name: "Where", get: t => t.where == null ? null : label(t.where)},
-    {id: "frac", name: "Progress", get: t => t.frac, num: true},
-    {id: "eta", name: "Expected done", get: t => t.eta, num: true},
-    {id: "rank", name: "Queue place", get: t => t.rank, num: true},
-    {id: "note", name: "Note", get: t => t.note},
+    ["key", "Task"], ["exp", "Experiment"], ["step", "Step"], ["word", "State"],
+    ["where", "Machine"], ["frac", "Progress"], ["eta", "ETA"], ["rank", "Queue"], ["nice", "Nice"], ["note", "Note"],
   ];
 
-  function compare(a, b) {
+  function compare(a,b) {
     if (a == null || a === "") return b == null || b === "" ? 0 : 1;
     if (b == null || b === "") return -1;
-    return typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b), undefined, {numeric: true});
+    return typeof a === "number" && typeof b === "number" ? a - b : collator.compare(a,b);
   }
 
-  const SHOWN = ["running", "ready", "pending"];
-
   function Tasks(params) {
+    const f = Object.fromEntries(["q","machine","step","sort","dir"].map(k => [k,params.get(k) || ""]));
+    if (!COLS.some(([k]) => k === f.sort)) f.sort = "";
     const w = params.get("word");
-    const f = {q: params.get("q") || "", words: new Set(w == null ? SHOWN : w === "all" ? [] : w.split(",").filter(Boolean)), step: params.get("step") || "",
-      sort: COLS.some(c => c.id === params.get("sort")) ? params.get("sort") : "", dir: params.get("dir") === "desc" ? -1 : 1};
-    let doc = null, limit = PAGE, typing = null;
-    const search = h("input", {type: "search", id: "search", placeholder: "Filter by task, experiment, step, machine or note", "aria-label": "Filter tasks",
-      autocomplete: "off", spellcheck: "false", value: f.q});
-    const chips = h("div", {class: "chips", role: "group", "aria-label": "Show tasks that are"});
-    const count = h("span", {class: "muted count", "aria-live": "polite"});
-    const head = h("tr");
-    const body = h("tbody");
-    const more = h("button", {type: "button", class: "more", hidden: true});
-    const root = h("div", {class: "tasks"}, h("div", {class: "controls"}, search, chips, count),
-      h("div", {class: "scroll"}, h("table", {class: "all"}, h("thead", null, head), body)), more);
+    const words = new Set(w && w !== "all" ? w.split(",").filter(Boolean) : []);
+    let doc, limit = history.state?.limit || PAGE;
+    const search = h("input", {type:"search", id:"search", placeholder:"Search tasks, experiments, notes…", "aria-label":"Filter tasks",
+      autocomplete:"off", spellcheck:"false", value:f.q, oninput:() => { f.q = search.value; change(); }});
+    const filters = h("div", {class:"filters"});
+    const chips = h("div", {class:"chips", role:"group", "aria-label":"Filter by state"});
+    const total = h("span", {class:"muted", "aria-live":"polite"});
+    const body = h("div", {class:"results"});
+    const more = btn("more", "", () => { limit += PAGE; history.replaceState({limit}, ""); draw(); });
+    const title = h("div"), warning = h("div");
+    const reset = btn("jump", "Clear filters", () => {
+      f.q = f.step = f.machine = search.value = "";
+      words.clear();
+      change();
+    });
+    const root = h("div", {class:"tasks"}, title, warning, h("section", {class:"panel"},
+      h("div", {class:"controls"}, h("div", {class:"toolbar"}, h("label", {class:"search"}, icon("search"), search), filters),
+        chips, h("div", {class:"matches"}, total, reset)), body, more));
 
-    function keep() {
-      const word = f.words.size === SHOWN.length && SHOWN.every(x => f.words.has(x)) ? "" : f.words.size ? [...f.words].join(",") : "all";
-      history.replaceState(null, "", link("tasks", {q: f.q, word, step: f.step, sort: f.sort, dir: f.sort && f.dir < 0 ? "desc" : ""}));
-    }
-    function reset() {
-      f.q = "";
-      search.value = "";
-      f.words.clear();
-      f.step = "";
+    function change() {
       limit = PAGE;
-      keep();
+      const hash = link("tasks", {...f, word:[...words].join(",") || "all"});
+      history.replaceState(null, "", hash);
       draw();
     }
-    search.addEventListener("input", () => {
-      clearTimeout(typing);
-      typing = setTimeout(() => {
-        f.q = search.value.trim();
-        limit = PAGE;
-        keep();
-        draw();
-      }, 120);
-    });
-    more.addEventListener("click", () => {
-      limit += PAGE;
-      draw();
-    });
 
-    function heads() {
-      head.replaceChildren(...COLS.map(c => h("th", {scope: "col", class: c.num ? "num" : null,
-        "aria-sort": f.sort === c.id ? (f.dir > 0 ? "ascending" : "descending") : null},
-        h("button", {type: "button", onclick: () => {
-          if (f.sort !== c.id) [f.sort, f.dir] = [c.id, 1];
-          else if (f.dir > 0) f.dir = -1;
-          else [f.sort, f.dir] = ["", 1];
-          keep();
-          draw();
-        }}, c.name))));
+    function sort(k) {
+      if (k === f.sort) {
+        if (f.dir === "desc") f.sort = f.dir = "";
+        else f.dir = "desc";
+      } else [f.sort,f.dir] = [k,""];
+      change();
     }
 
-    function matches(t) {
-      if (f.words.size && !f.words.has(t.word)) return false;
-      if (f.step && t.step !== f.step) return false;
-      if (!f.q) return true;
-      const hay = [t.key, t.exp, t.step, t.title, label(t.where), t.where, t.note, said(t.word)].filter(Boolean).join("\n").toLowerCase();
-      return f.q.toLowerCase().split(/\s+/).every(w => hay.includes(w));
-    }
-
-    function order(rows) {
-      const col = COLS.find(c => c.id === f.sort);
-      const byState = (a, b) => compare(legend.order.indexOf(a.word), legend.order.indexOf(b.word)) || compare(label(a.where), label(b.where))
-        || compare(a.key, b.key);
-      const byNice = (a, b) => compare(a.nice, b.nice) || compare(a.rank, b.rank) || byState(a, b);
-      return rows.map((t, i) => [t, i]).sort(([a, i], [b, j]) => {
-        if (!col) return byNice(a, b) || i - j;
-        const x = col.get(a), y = col.get(b);
-        if (x == null || x === "" || y == null || y === "") return compare(x, y) || byState(a, b);
-        return f.dir * compare(x, y) || byState(a, b) || i - j;
-      }).map(([t]) => t);
-    }
-
-    function chip(text, pressed, onclick, extra) {
-      return h("button", {type: "button", class: "chip" + (extra ? " " + extra : ""), "aria-pressed": pressed ? "true" : "false", onclick}, text);
+    function order(a,b) {
+      const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(t.where) : t[f.sort];
+      if (f.sort) {
+        const x = read(a), y = read(b);
+        const nulls = x == null || x === "" || y == null || y === "";
+        const diff = compare(x,y) * (!nulls && f.dir === "desc" ? -1 : 1);
+        if (diff) return diff;
+      }
+      return legend.order.indexOf(a.word) - legend.order.indexOf(b.word) || compare(a.nice,b.nice) || compare(a.rank,b.rank) || compare(a.key,b.key);
     }
 
     function draw() {
-      heads();
       if (!doc) return;
-      const n = {};
-      for (const t of doc.tasks) n[t.word] = (n[t.word] || 0) + 1;
-      chips.replaceChildren(chip("all", !f.words.size, () => {
-        f.words.clear();
-        limit = PAGE;
-        keep();
-        draw();
-      }), ...legend.order.filter(w => n[w] || f.words.has(w)).map(w => chip([state(w), h("span", {class: "n"}, n[w] || 0)], f.words.has(w), () => {
-        f.words.has(w) ? f.words.delete(w) : f.words.add(w);
-        limit = PAGE;
-        keep();
-        draw();
-      })), f.step ? chip(["step ", h("b", null, f.step), h("span", {"aria-hidden": "true"}, " ×")], true, () => {
-        f.step = "";
-        limit = PAGE;
-        keep();
-        draw();
-      }, "step") : "");
-      const rows = order(doc.tasks.filter(matches)), now = doc.now;
-      count.textContent = rows.length === doc.tasks.length ? "" : `${rows.length} of ${doc.tasks.length} tasks`;
-      body.replaceChildren(...rows.slice(0, limit).map(t => h("tr", null,
-        h("td", {class: "num"}, t.nice != null ? t.nice : ""),
-        h("td", {class: "exp"}, t.exp || ""),
-        h("td", {class: "key"}, h("a", {href: taskLink(t.key)}, keyText(t.key))),
-        h("td", null, t.step),
-        h("td", null, state(t.word)),
-        h("td", null, label(t.where)),
-        h("td", {class: "progress"}, t.frac != null ? h("div", {class: "line"}, meter(t.frac), h("span", {class: "figure"}, pct(t.frac))) : ""),
-        h("td", {class: "when"}, t.eta != null && (t.word === "running" || t.word === "overdue") ? time(t.eta, now) : ""),
-        h("td", {class: "num"}, t.rank != null ? h("span", {title: `nice ${t.nice}`}, "#" + t.rank) : ""),
-        h("td", {class: "note"}, t.note ? h("span", {title: t.note}, t.note) : ""))));
-      if (!rows.length) {
-        body.append(h("tr", {class: "nothing"}, h("td", {colspan: COLS.length}, "No task matches. ",
-          h("button", {type: "button", class: "linkish", onclick: reset}, "Clear the filters"))));
-      }
-      const left = rows.length - limit;
-      more.hidden = left <= 0;
-      more.textContent = left > 0 ? `Show ${Math.min(PAGE, left)} more (${left} not shown)` : "";
+      const focus = document.activeElement;
+      const refocus = root.contains(focus) && focus !== search && focus !== more ? focus.getAttribute("aria-label") : null;
+      const select = (k, title, values) => choice(title, [["",title], ...[...new Set([...values, f[k]].filter(Boolean))].sort()
+        .map(v => [v, k === "machine" ? label(v) : v])], f[k], value => { f[k] = value; change(); });
+      const sorts = COLS.map(([id,text]) => [id, text + (id === f.sort && f.dir ? " ↓" : "")]);
+      filters.replaceChildren(select("machine","All machines",doc.tasks.map(t => t.where)), select("step","All steps",doc.tasks.map(t => t.step)),
+        choice("Sort by", [["","Default order"], ...sorts], f.sort, k => { f.sort=k; f.dir=""; change(); }),
+        btn("icon-btn", icon("sort"), () => { f.sort ||= "word"; f.dir = f.dir ? "" : "desc"; change(); }));
+      filters.lastChild.setAttribute("aria-label","Reverse sort order");
+      const terms = f.q.toLowerCase().split(/\s+/).filter(Boolean);
+      const counts = {};
+      const base = doc.tasks.filter(t => {
+        if ((f.machine && t.where !== f.machine) || (f.step && t.step !== f.step)) return false;
+        if (terms.length) {
+          const hay = [t.key,t.exp,t.step,t.title,label(t.where),t.where,t.note,said(t.word)].join(" ").toLowerCase();
+          if (!terms.every(q => hay.includes(q))) return false;
+        }
+        counts[t.word] = (counts[t.word] || 0) + 1;
+        return true;
+      });
+      const chip = (w, n) => h("button", {type:"button", class:"chip", "aria-label":w ? said(w) : "All states",
+        "aria-pressed":String(w ? words.has(w) : !words.size), onclick:() => {
+          if (!w) words.clear();
+          else if (words.has(w)) words.delete(w);
+          else words.add(w);
+          change();
+        }}, w ? state(w) : "All", h("b",null,fmt(n)));
+      chips.replaceChildren(chip("",base.length), ...legend.order.filter(w => counts[w] || words.has(w)).map(w => chip(w,counts[w] || 0)));
+      const rows = base.filter(t => !words.size || words.has(t.word)).sort(order);
+      total.textContent = fmt(rows.length) + " of " + fmt(doc.tasks.length) + " tasks";
+      reset.hidden = !(words.size || f.q || f.step || f.machine);
+      const heading = (k,text) => h("button", {type:"button", "aria-label":"Sort by " + text, onclick:() => sort(k)},
+        text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
+      const headers = h("div", {class:"task-row headings"}, heading("key","Task"), heading("word","State"), heading("where","Machine"),
+        heading("frac","Progress"),heading("eta","ETA"), heading("rank","Queue"),heading("nice","Nice"));
+      body.replaceChildren(headers, ...rows.slice(0,limit).map(t => h("div", {class:"task-row"},
+        h("div", {class:"info"}, identity(t), t.note ? h("small",{class:"note",title:t.note},t.note) : null),
+        state(t.word), h("span", {class:"where"}, label(t.where) || "—"),
+        progress(t,doc.now), active.includes(t.word) ? eta(t,doc.now) : h("span",{class:"muted"},"—"),
+        h("span", {class:"rank"}, t.rank ? "#" + fmt(t.rank) : "—"), h("span", {class:"nice"}, t.nice ?? "—"), icon("right",15))));
+      if (!rows.length) body.replaceChildren(empty(doc.tasks.length ? "No matching tasks. Try clearing a filter." : "The queue is empty."));
+      more.hidden = rows.length <= limit;
+      more.textContent = "Show " + Math.min(PAGE,rows.length-limit) + " more";
+      if (refocus) Array.from(root.querySelectorAll("[aria-label]")).find(el => el.getAttribute("aria-label") === refocus)?.focus({preventScroll:true});
     }
 
     return {
-      root, need: () => ["tasks"],
-      focus: () => search.focus(),
+      root, need: () => ["tasks"], focus: () => search.focus(),
       paint(d) {
         doc = d;
-        document.title = "taskq · tasks";
+        document.title = "taskq · Tasks";
+        title.replaceChildren(pageTitle("Tasks", d));
+        warning.replaceChildren(...(d.queue_ok ? [] : [notice("Hub queue unavailable. Task counts may be incomplete.")]));
         draw();
       },
-      start: draw,
     };
   }
 
-  // ---------------- one task (task) ----------------
   function Task(params) {
     const key = params.get("key");
-    const copy = h("button", {type: "button", class: "copy", onclick: async () => {
-      try {
-        await navigator.clipboard.writeText(key);
-        copy.textContent = "Copied";
-      } catch (e) {
-        copy.textContent = "Copy failed";
-      }
-      setTimeout(() => { copy.textContent = "Copy key"; }, 1500);
-    }}, "Copy key");
-    const body = h("div", {class: "task-body"}, h("p", {class: "muted"}, "Reading…"));
-    const root = h("div", {class: "task"}, h("p", {class: "crumbs"}, h("a", {href: "#tasks"}, "← Tasks")),
-      h("div", {class: "task-head"}, h("h1", {class: "key"}, keyText(key)), copy), body);
-
-    function facts(t, now) {
-      const rows = [["State", state(t.word)]];
-      if (t.where) rows.push(["Where", label(t.where)]);
-      if (t.frac != null) rows.push(["Progress", h("span", {class: "line"}, meter(t.frac), h("span", {class: "figure"},
-        pct(t.frac) + (t.epochs != null && t.total ? ` · ${t.epochs} of ${t.total} rounds` : "")))]);
-      else if (t.epochs != null) rows.push(["Rounds", t.total ? `${t.epochs} of ${t.total}` : String(t.epochs)]);
-      if (t.eta != null && (t.word === "running" || t.word === "overdue")) rows.push(["Expected done", [time(t.eta, now), ` (${t.eta >= now ? "in " + span(t.eta - now) : span(now - t.eta) + " ago"})`]]);
-      if (t.since != null) rows.push(["Running since", [time(t.since, now), ` (${span(now - t.since)})`]]);
-      if (t.last != null) rows.push(["Latest progress", [time(t.last, now), ` (${span(now - t.last)} ago)`]]);
-      if (t.rank != null) rows.push(["Hub queue", `place ${t.rank} among unfinished tasks, nice ${t.nice}`]);
-      else if (t.nice != null) rows.push(["Hub queue", `nice ${t.nice}`]);
-      if (t.exp) rows.push(["Experiment", t.exp]);
-      rows.push(["Step", t.step]);
-      if (t.note) rows.push(["Note", t.note]);
-      return h("dl", {class: "facts wide"}, rows.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v))));
-    }
-
+    const root = h("div", {class:"task"});
+    const back = h("a", {class:"jump", href:S.previous || "#tasks", onclick:e => {
+      if (S.previous && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); history.back(); }
+    }}, icon("back",15), S.previous === "#" ? "Overview" : "Tasks");
     return {
-      root, need: () => ["task", {key}],
+      root, need:() => ["task",{key}],
       paint(d) {
-        document.title = "taskq · " + key.split("/").slice(-3).join("/");
-        body.replaceChildren(d.task ? facts(d.task, d.now) : "",
-          h("h2", null, "Why it is where it is"), h("pre", {class: "page"}, d.page),
-          h("p", {class: "muted small"}, "What ", h("code", null, "taskq show"), " prints, read at ", time(d.now, d.now), "."));
+        const t = d.task, why = d.why || {};
+        const open = root.querySelector("details")?.open;
+        document.title = "taskq · " + key;
+        const rows = [];
+        if (t) {
+          if (t.where) rows.push(["Machine", h("a", {href:taskList([],{machine:t.where})}, label(t.where))]);
+          if (t.exp) rows.push(["Experiment", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
+          rows.push(["Step", h("a", {href:taskList([],{step:t.step})},t.step)]);
+          if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
+          if (t.epochs != null) rows.push(["Rounds", t.total ? `${t.epochs} / ${t.total}` : t.epochs]);
+          if (t.eta) rows.push(["Expected finish",full(t.eta)]);
+          if (t.since) rows.push(["Running since", [time(t.since,d.now)," · " + span(d.now-t.since)]]);
+          if (t.last) rows.push(["Latest progress", [time(t.last,d.now)," · " + span(d.now-t.last) + " ago"]]);
+          if (t.rank) rows.push(["Queue position","#" + fmt(t.rank)]);
+          if (t.nice != null) rows.push(["Nice", t.nice]);
+          if (t.note) rows.push(["Note",t.note]);
+        }
+        root.replaceChildren(back, pageTitle("Task details",d,t ? state(t.word) : null),
+          h("div", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(key)),copyButton(key,"Copy key")),
+            !d.queue_ok ? notice("Hub queue unavailable. Details may be incomplete.") : null,
+            t ? h("dl", {class:"facts"}, rows.map(([k,v]) => h("div", null, h("dt",null,k), h("dd",null,v)))) : null,
+            why.placement?.why && t?.word === "pending" ? h("p",{class:"hint"},why.placement.why) : null,
+            why.next ? h("p",{class:"hint"},h("strong",null,"Next step"), " ",why.next) : null),
+          h("details",{class:"panel diagnostics",open:open ?? !t},h("summary",null,"Full scheduling details"),h("pre",null,d.page)));
       },
       refused(e) {
         if (e.kind !== "not_found") return false;
-        document.title = "taskq · no such task";
-        copy.hidden = true;
-        body.replaceChildren(h("p", null, e.message + "."), h("p", null, h("a", {href: link("tasks", {word: "all"})}, "See every task")));
+        document.title = "taskq · Task not found";
+        root.replaceChildren(back, empty(e.message));
         return true;
       },
     };
   }
 
-  // ---------------- data transfers (transfers) ----------------
   function size(b) {
-    return b >= 1e12 ? (b / 1e12).toFixed(2) + " TB" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB";
+    const k = Math.min(4, Math.floor(Math.log10(Math.max(1,b)) / 3));
+    return Number((b / 1000 ** k).toFixed(k ? 2 : 0)) + " " + ["B","KB","MB","GB","TB"][k];
   }
-  const rate = r => (r / 1e6).toFixed(1) + " MB/s";
+
+  function transfer(x, d, mini) {
+    const speed = x.speed == null ? "Measuring…" : size(x.speed) + "/s";
+    const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
+    const batch = x.total > 0 && x.moved != null;
+    const facts = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
+      ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
+      ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
+    return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null},
+      h("div", {class:"route"}, icon("transfers",18), h("strong",null,name), x.to ? [icon("arrow",14),d.labels[x.to] || x.to] : null,
+        h("small",null,mini ? speed : "Job #" + x.id)),
+      !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
+      batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
+        h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
+      mini ? h("small",null,size(x.sent) + " transferred in total") :
+        [h("dl", {class:"facts"}, facts.map(([k,v]) => h("div",null,h("dt",null,k),h("dd",null,v)))),
+          h("div",{class:"command"},h("code",null,"taskq jobs log " + x.id),copyButton("taskq jobs log " + x.id,"Copy command"))]);
+  }
 
   function Transfers() {
-    const root = h("div", {class: "transfers"});
-
-    function card(x, now) {
-      const facts = [["Speed now", x.speed != null ? rate(x.speed) : "not measured yet"]];
-      if (x.average != null) facts.push(["Batch average", rate(x.average)]);
-      facts.push(["Sent so far", `${size(x.sent)}${x.batches ? `, ${plural(x.batches, "batch", "batches")} done` : ""}`]);
-      if (x.started != null) facts.push(["Running since", [time(x.started, now), ` (${span(now - x.started)})`]]);
-      if (x.last != null) facts.push(["Latest reading", [time(x.last, now), ` (${span(now - x.last)} ago)`]]);
-      return h("article", {class: "card"},
-        h("h3", null, state("sending", x.label || x.name), x.to ? h("span", {class: "muted"}, label(x.to)) : null),
-        x.total ? h("div", {class: "line"}, meter(x.moved / x.total), h("span", {class: "figure"}, `${size(x.moved)} of ${size(x.total)} in this batch`))
-          : h("p", {class: "muted empty"}, "Getting ready to send"),
-        h("dl", {class: "facts"}, facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
-        h("p", {class: "muted small"}, h("code", null, `taskq jobs log ${x.id}`), " shows its log"));
-    }
-
+    const root = h("div", {class:"transfers"});
     return {
-      root, need: () => ["transfers"],
+      root, need:() => ["transfers"],
       paint(d) {
-        const n = d.transfers.length;
-        document.title = "taskq · " + (n ? plural(n, "transfer") + " running" : "no transfers");
-        root.replaceChildren(h("section", {class: "hero"},
-          h("p", {class: "headline state " + (n ? "run" : "idle")}, n ? plural(n, "transfer") + " running" : "No transfers running"),
-          h("p", {class: "muted"}, "Read at ", time(d.now, d.now), ". Speed now is over the last minute or so.")),
-          n ? h("section", null, h("div", {class: "cards"}, d.transfers.map(x => card(x, d.now)))) : "");
+        document.title = "taskq · Transfers";
+        root.replaceChildren(pageTitle("Transfers",d,count(d.transfers.length)),
+          d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
+            h("section", {class:"panel"}, empty("No active transfers")));
       },
     };
   }
@@ -481,24 +554,28 @@
     }
     const view = $("view");
     view.replaceChildren(S.view.root);
-    if (S.view.start) S.view.start();
+
     const had = S.docs[docId(S.view.need())];
-    if (had) S.view.paint(had);
+    if (had) { learn(had); S.view.paint(had); }
     view.setAttribute("aria-busy", had ? "false" : "true");
-    if (!had && name !== "task") S.view.root.prepend(h("p", {class: "muted loading"}, "Reading the hub…"));
+    if (!had) S.view.root.prepend(h("p", {class: "muted loading"}, "Reading the hub…"));
     window.scrollTo(0, had && S.scroll[location.hash] || 0);
     banner();
-    refresh();
+    reload();
   }
 
-  async function refresh() {
+  async function reload() {
     clearTimeout(S.timer);
     S.timer = null;
     const view = S.view, need = view.need(), id = docId(need), seq = ++S.seq;
+    $("view").setAttribute("aria-busy", "true");
+    view.secondary?.(seq);
     let again = true;
     try {
       const d = await get(...need);
       if (seq !== S.seq) return;
+      if (view.name === "task" && S.detail && S.detail !== id) delete S.docs[S.detail];
+      if (view.name === "task") S.detail = id;
       S.docs[id] = d;
       S.error = null;
       learn(d);
@@ -507,6 +584,7 @@
     } catch (e) {
       if (seq !== S.seq) return;
       view.root.querySelector(":scope > .loading")?.remove();
+      if (e.kind === "not_found") delete S.docs[id];
       S.error = view.refused && view.refused(e) ? null : e;
       again = !["signed_out", "version", "not_found"].includes(e.kind);
     }
@@ -518,13 +596,13 @@
   function tick() {
     S.timer = null;
     if (document.hidden) S.missed = true;
-    else refresh();
+    else reload();
   }
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && S.missed) {
       S.missed = false;
-      refresh();
+      reload();
     }
   });
 
@@ -546,21 +624,53 @@
     } else {
       $("banner-text").textContent = had ? `Could not refresh: ${e.message}. Showing what the hub said at ${when(had.now, had.now)}.` : `Could not read the hub: ${e.message}.`;
       act.textContent = "Try again";
-      act.onclick = refresh;
+      act.onclick = reload;
     }
     b.hidden = false;
   }
 
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  function theme(value) {
+    const night = (value || (dark.matches ? "dark" : "light")) === "dark";
+    document.documentElement.dataset.theme = night ? "dark" : "light";
+    $("theme").title = night ? "Switch to light mode" : "Switch to dark mode";
+    $("theme").setAttribute("aria-label", $("theme").title);
+    $("theme").replaceChildren(icon(night ? "sun" : "moon",19));
+  }
+  let preference;
+  try { preference = localStorage.getItem("taskq.theme"); } catch {}
+  theme(preference);
+  dark.addEventListener("change", () => { if (!preference) theme(); });
+  $("theme").onclick = () => {
+    preference = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    theme(preference);
+    try { localStorage.setItem("taskq.theme", preference); } catch {}
+  };
+  for (const a of document.querySelectorAll(".tabs a")) a.prepend(icon(a.dataset.view));
+  $("find").prepend(icon("search"));
+  $("find").onclick = () => {
+    if (S.view.focus) S.view.focus();
+    else {
+      S.find = true;
+      location.hash = "tasks";
+    }
+  };
+  document.querySelector(".skip").onclick = e => { e.preventDefault(); $("view").focus(); };
   document.addEventListener("keydown", e => {
-    if (e.key === "/" && S.view && S.view.focus && !/^(input|textarea|select)$/i.test(document.activeElement.tagName)) {
+    if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey && !/^(input|textarea|select)$/i.test(document.activeElement.tagName)) {
       e.preventDefault();
-      S.view.focus();
+      $("find").click();
     }
   });
 
+  history.scrollRestoration = "manual";
   window.addEventListener("hashchange", e => {
-    S.scroll[new URL(e.oldURL).hash] = window.scrollY;
+    const old = new URL(e.oldURL).hash;
+    S.scroll[old] = window.scrollY;
+    if (where()[0] === "task") S.previous = old.startsWith("#tasks") ? old : "#";
     go();
+    if (S.find) S.view.focus?.();
+    S.find = false;
   });
   go();
 })();

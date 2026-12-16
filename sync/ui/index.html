@@ -5,23 +5,36 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>taskq</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23634bea'/%3E%3Cpath d='M6 11L16 6L26 11L16 16ZM6 16L16 21L26 16M6 21L16 26L26 21' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script src="app.js" defer></script>
 </head>
 <body>
-<header class="bar">
-  <a class="brand" href="#">taskq</a>
-  <nav class="tabs" aria-label="Views">
-    <a href="#" data-view="overview">Overview</a>
-    <a href="#tasks" data-view="tasks">Tasks</a>
-    <a href="#transfers" data-view="transfers">Transfers</a>
-  </nav>
+<a class="skip" href="#view">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#" aria-label="taskq overview">
+      <svg viewBox="0 0 36 36" fill="currentColor" aria-hidden="true">
+        <path d="M2 24.5 18 16l16 8.5L18 33Z" opacity=".45"/>
+        <path d="M2 18 18 9.5 34 18l-16 8.5Z" opacity=".72"/>
+        <path d="M2 11.5 18 3l16 8.5L18 20Z"/>
+      </svg>taskq
+    </a>
+    <nav class="tabs" aria-label="Views">
+      <a href="#" data-view="overview">Overview</a>
+      <a href="#tasks" data-view="tasks">Tasks</a>
+      <a href="#transfers" data-view="transfers">Transfers</a>
+    </nav>
+    <button id="find" type="button" aria-label="Search all tasks" aria-keyshortcuts="/">Search tasks<kbd>/</kbd></button>
+    <button id="theme" class="icon-btn" type="button"></button>
+  </div>
 </header>
-<div id="banner" class="banner" role="alert" hidden>
-  <span id="banner-text"></span>
-  <button id="banner-act" type="button"></button>
+<div class="wrap">
+  <div id="banner" class="banner" role="alert" hidden>
+    <span id="banner-text"></span>
+    <button id="banner-act" type="button"></button>
+  </div>
+  <main id="view" tabindex="-1" aria-busy="true"><p class="muted">Reading the hub…</p></main>
 </div>
-<main id="view" aria-busy="true"><p class="muted">Reading the hub…</p></main>
 </body>
 </html>

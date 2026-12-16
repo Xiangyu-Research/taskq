@@ -891,10 +891,13 @@ its own:
   answer began to be made. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers
   503, never 502 or 504, for which Cloudflare puts its own page in place of the hub's. Any other method than GET and HEAD is
   refused with 405 and `Allow`.
-- **Page** (`sync/ui/`, served at `/ui/`): an overview (what needs someone, when every task left should be done, tasks by state, each
-  machine with what runs there and when it should finish, what is due in the next `SUMMARY_WINDOW`, progress by step), a table of
-  every task, by nice, to filter and sort, one page per task, and the data transfers running now with their speed. It reads only the documents above, refreshes every minute while it is visible, and keeps showing the last answer
-  with a banner when a refresh fails.
+- **Page** (`sync/ui/`, served at `/ui/`). The overview puts alerts first, then completion, running and waiting counts,
+  the finish estimate, running tasks in ETA order, machine status, current transfers and progress by step. The summary and
+  transfer preview load independently. Use `/` to search tasks, or select a machine, count or step to open a filtered list.
+  Search, filters and sort order are in the URL. Each task shows its state and suggested next step with the full scheduling
+  report under **Full scheduling details**. Transfers distinguish the current batch from the cumulative bytes sent.
+  The page updates every minute while visible, offers manual refresh and keeps the last reading with a warning on failure.
+  Run `node sync/test_ui.cjs` with Playwright and Chromium installed for browser tests using local fixtures only.
 - **Finish estimate** (`monitor/summary.py`, in the summary document, the overview and `taskq status`): the running time every task
   left still needs, over the pace. A running task needs the time to its estimated finish; one not started yet (being sent, ready,
   pending or not queued yet) needs its step's typical run time, the median of that step's runs that went on to done within
