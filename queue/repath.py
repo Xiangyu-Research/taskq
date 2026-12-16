@@ -167,7 +167,6 @@ def links(top, mv, apply):
 
 def files(wss, mv, apply):
     """The workspaces' own records and links -> dict(linked=[files], links=[(link, target)], named=[(pipeline file, line)], missing)."""
-    import ws_merge as W
     res = dict(linked=[], links=[], named=[], missing=[])
     seen = set()
     for o, d in wss:
