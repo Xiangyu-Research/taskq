@@ -40,6 +40,17 @@ ok("explicit null, nested bool, defaults and original GPU parameters survive ind
    and s["res"] == submitted["res"])
 store.write_tasks([got])
 ok("repeated writes are stable", db.execute("SELECT spec FROM task").fetchone()[0] == raw)
+with store.status_reads() as rows:
+    rows[0]["nice"] = 500
+with patch.object(frozen, "unpack_task", side_effect=AssertionError("unchanged row decoded twice")), store.status_reads() as rows:
+    ok("status reuses unchanged definitions with fresh task rows", rows == [want])
+db.execute("BEGIN")
+store.put_tasks([dict(task, spec=dict(s, out="new"))])
+with store.status_reads() as rows:
+    ok("a new definition is immediately visible", rows[0]["spec"]["out"] == "new")
+db.rollback()
+with store.status_reads() as rows:
+    ok("a rolled-back update never poisons the snapshot", rows == [want])
 got["spec"]["inputs"].clear()
 ok("mutable fields do not alias frozen or submitted params", got["spec"]["params"]["inputs"] == got["params"]["inputs"] == ["first", "second"])
 for unusual in ({"key": "f/a"}, dict(want["spec"], key="another"), dict(want["spec"], params={"new": 1})):

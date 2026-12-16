@@ -25,8 +25,8 @@ sys.path.insert(0, HERE)
 import experiments as E  # noqa: E402
 import spec as S  # noqa: E402
 from flow import compile as FC  # noqa: E402
-from flow.graph import Graph  # noqa: E402
-from flow.model import EACH, GATHER, GLOBAL, SOURCE, Instance  # noqa: E402
+from flow.graph import Graph, dependency_order  # noqa: E402
+from flow.model import EACH, GATHER, GLOBAL, SOURCE, Flow, Instance  # noqa: E402
 
 def ok(cond, what):
     fixture.ok(what, cond)
@@ -206,8 +206,13 @@ def loop(exps, final):
 
 
 ok(any("cycle in the order" in p for p in compiled(loop)), "a cycle")
-ok(FC.cycles({"a": Instance("a", EACH, "r", deps=["b"]), "b": Instance("b", EACH, "r", deps=["a"])}) == ["cycle in the order: a -> b -> a"],
-   "cycles: each cycle once")
+ring = {"a": Instance("a", EACH, "r", deps=["b"]), "b": Instance("b", EACH, "r", deps=["a"])}
+ok(dependency_order(ring) == (["b", "a"], [["a", "b"]]), "cycles: each cycle once in table traversal order")
+chain = {str(i): Instance(str(i), EACH, "r", deps=[str(i-1)] if i else []) for i in reversed(range(2500))}
+deep = Graph(Flow(chain))
+ok(deep.order() == list(reversed(chain)), "a deep reversed chain does not need Python recursion")
+active, needed = deep.selection(iter(["100", "200"]))
+ok(len(active) == 2400 and needed == set(chain) and "99" not in active, "shared upstream tasks are observation only")
 
 
 # ---- 5. an error holds back only the instances it concerns and those after them ----

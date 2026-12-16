@@ -29,8 +29,9 @@ MACHINE_FIELDS = {
     "repo": ("str?", None, "hub: the project clone its timed commands use"),
     "container": ("str?", None, "hub: the docker container it runs in on its host; on another machine of that host (both without ssh) taskq runs the hub's commands there (docker exec)"),
     "data": ("str?", None, "store: data dir (home of results)"),
-    "backup": ("str?", None, "backup: the dir backups go to there: archives to <backup>/<the store data dir's name>, each of backup_paths to <backup>/<its name>"),
-    "backup_paths": ("strs", (), "backup: dirs on the store (absolute paths) copied to <backup>/<their name> there every BACKUP_EVERY: files and symlinks new or changed since; nothing there is deleted"),
+    "backup": ("str?", None, "backup: destination root for archives and scheduled backups"),
+    "backup_host": ("str?", None, "store: machine owning the mounted data directory (default: the store itself)"),
+    "backup_paths": ("strs", (), "backup: machine:/absolute/path goes under <backup>/machine/absolute/path"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
     "ui_proxy": ("strs", (), "the hub's machine, when it is the store too: IP addresses of the front proxy that signs people in; only requests from them reach the hub API and web console on the file service (each pass hands them to it); empty = neither"),
     # execution
@@ -323,27 +324,49 @@ def wrong_types(d, table):
     return {k: TYPES[t][1] for k, (t, _, _) in table.items() if k in d and not TYPES[t][0](d[k])}
 
 
-def backup_errors(paths, data=None, local=False):
-    """Validate all destinations before the first transfer. Resolve links only on the store."""
+def backup_rel(name, path):
+    """One destination layout for both task archives and directory backups."""
+    if not re.fullmatch(r"[\w-][\w.-]*", name):
+        raise ValueError(f"invalid backup machine name {name!r}")
+    p = "/" + os.path.normpath(path).lstrip("/")
+    if not path.startswith("/") or p == "/" or ".." in path.split("/") or re.search(r"[\x00-\x1f\x7f]", path):
+        raise ValueError(f"{name + ':' + path!r} must be an absolute path of a dir other than /, without ..")
+    return name + p
+
+
+def backup_paths(paths, machines, target, local=None):
+    """Group machine:/path entries by source and reject the whole batch on any error."""
     if not is_strs(paths):
-        yield "expected a path or a list of paths"
-        return
-    seen, names = set(), set()
-    for path in strings(paths):
-        p = os.path.normpath(path)
-        name = os.path.basename(p)
-        if not os.path.isabs(path) or not name or (local and os.path.realpath(p) == "/"):
-            yield f"{path!r} must be an absolute path of a dir on the store other than /"
+        return {}, ["expected a path or a list of paths"]
+    groups, errors = {}, []
+    for entry in strings(paths):
+        name, sep, path = entry.partition(":")
+        if not sep or entry.startswith("/"):
+            errors.append(f"{entry!r} must use machine:/absolute/path")
             continue
-        if data and name == os.path.basename(data) and p != data:
-            yield f"{p} has the name of the store data dir {data}, whose archives go to <backup>/{name} there"
-        elif local and not os.path.isdir(p):
-            yield f"{p} is not a dir here on the store"
-        if name in names:
-            yield f"more than one path named {name}: each goes to <backup>/{name} there"
-        names.add(name)
-        for other in sorted(seen):
+        if name not in machines:
+            errors.append(f"unknown source machine {name!r}")
+            continue
+        if name == target:
+            errors.append(f"{entry}: backup source and destination must be different machines")
+            continue
+        try:
+            rel = backup_rel(name, path)
+        except ValueError as e:
+            errors.append(str(e))
+            continue
+        p = rel[len(name):]
+        if local == name:
+            if not os.path.isdir(p):
+                errors.append(f"{p} is not a dir here on {name}")
+            elif os.path.realpath(p) == "/":
+                errors.append(f"{p} resolves to the filesystem root")
+        dirs = groups.setdefault(name, {})
+        if p in dirs:
+            errors.append(f"duplicate backup source {name}:{p}")
+        for other in dirs:
             parent, child = sorted((p, other))
             if child.startswith(parent + "/"):
-                yield f"{child} is inside {parent}, which is copied whole already"
-        seen.add(p)
+                errors.append(f"{child} is inside {parent}, which is copied whole already on {name}")
+        dirs[p] = rel
+    return groups, errors

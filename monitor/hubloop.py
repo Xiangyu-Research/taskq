@@ -21,6 +21,7 @@ for _d in ("queue", "sites", "sync"):
     sys.path.insert(0, os.path.join(CORE, _d))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import project  # noqa: E402
 import proto as P  # noqa: E402
 import hubstate as HS  # noqa: E402
 import push as PU  # noqa: E402
@@ -33,7 +34,6 @@ WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
 def mark_live():
     """Publish the active mode before the file server starts and after each pass. A null repo clears an old project."""
     import common
-    import project
     root = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
     origin = project.origin(root) if root and os.path.exists(os.path.join(root, ".git")) else None
     path = P.site_file(P.LIVE)
@@ -67,52 +67,22 @@ def kill(p, grace=5):
         p.wait()
 
 
-def remote_head(d):
-    """origin's main in git checkout d -> (its commit, HEAD's commit); raises RuntimeError."""
-    r = subprocess.run(["git", "-C", d, "ls-remote", "origin", "refs/heads/main"], capture_output=True, text=True, timeout=120)
-    if r.returncode or not r.stdout.split():
-        raise RuntimeError(f"git ls-remote in {d}: {(r.stderr or r.stdout).strip()[-200:] or 'no main'}")
-    h = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
-    return r.stdout.split()[0], h.stdout.strip()
-
-
-def run_git(d, *args):
-    """git -C d <args> -> its output; raises RuntimeError."""
-    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=600)
-    if r.returncode:
-        raise RuntimeError(f"git {args[0]} in {d}: {(r.stderr or r.stdout).strip()[-200:]}")
-    return r.stdout.strip()
-
-
 def git_sync(repo=None):
-    """T:git: the core's origin moved -> taskq self update and skills/link.sh; the optional project clone, fetched, behind its
-    origin/main -> fast-forward to it -> dict(core=moved, project=moved), raises RuntimeError."""
-    out = dict(core=False, project=False)
-    far, here = remote_head(CORE)
-    if far != here:
-        r = subprocess.run([os.path.join(CORE, "bin", "taskq"), "self", "update"], capture_output=True, text=True, timeout=600, env=env())
-        if r.returncode:
-            raise RuntimeError(f"taskq self update: {(r.stderr or r.stdout).strip()[-200:]}")
+    """Update between passes. Only the optional project checkout requires an explicit restart here."""
+    before, after = project.fast_forward(CORE, tries=5)
+    if before != after:
         subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
-        out["core"] = True
-    if not repo or not os.path.exists(os.path.join(repo, ".git")):
-        return out
-    run_git(repo, "fetch", "-q", "origin")
-    if run_git(repo, "rev-parse", "origin/main") != run_git(repo, "rev-parse", "HEAD"):
-        if run_git(repo, "status", "--porcelain"):
-            raise RuntimeError(f"{repo} has local changes, refusing to update")
-        if run_git(repo, "merge-base", "HEAD", "origin/main") != run_git(repo, "rev-parse", "HEAD"):
-            raise RuntimeError(f"{repo} has local commits, refusing to update")
-        run_git(repo, "merge", "-q", "--ff-only", "origin/main")
-        out["project"] = True
-    return out
+    moved = False
+    if repo and os.path.exists(os.path.join(repo, ".git")):
+        old, new = project.fast_forward(repo)
+        moved = old != new
+    return dict(core=before != after, project=moved)
 
 
 def reach(at, root):
     """TASKQ_AT on the hub ("<origin> <commit>" of the checkout a command was typed in): return once root, the hub's clone, has
     the commit, asking the loop for its git step when it does not yet; raises RuntimeError for another project's checkout, when
     taskq hub run is not up, when the git step asked for failed or ended without the commit, or after GIT_WAIT."""
-    import project
     origin, _, commit = at.rpartition(" ")
     mine = project.origin(root)
     if origin and mine and origin != mine:
@@ -289,11 +259,17 @@ class Loop:
         self.running = running or 0
 
     def maybe_start(self, now):
-        if self.git is not None or now - self.last_end < P.PASS_GAP:
+        poke = "poke" in self.wakes.values()
+        if self.git is not None or (now < self.retry_at and not poke):
             return
-        if now < self.retry_at and "poke" not in self.wakes.values():
+        # A user change can run on the next poll, even just after a successful pass.
+        # A busy pass lock still needs the gap, including under a stream of new commands.
+        busy = (self.beat["last_pass"] or {}).get("rc") == P.EXIT["pass_busy"]
+        if (poke or "cmd" in self.wakes.values()) and not busy:
+            self.start("schedule", now)
+        elif now - self.last_end < P.PASS_GAP:
             return
-        if self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE or now - self.last_start >= P.PASS_EVERY:
+        elif self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE or now - self.last_start >= P.PASS_EVERY:
             self.start("schedule", now)
         elif self.due_timer("housekeep", P.HOUSEKEEP_EVERY, now):
             self.start("housekeep", now)
@@ -351,7 +327,7 @@ class Loop:
         self.read_wakes(now)
         if self.proc is not None:
             self.check_pass(now)
-        if self.proc is None and not self.restart:
+        elif not self.restart:  # leave the pass-completion tick to any due git update
             self.maybe_start(now)
         self.timers_due(now)
 

@@ -11,6 +11,7 @@ only what they need, and progress goes to stderr.
 import base64
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -275,21 +276,49 @@ def outputs_used(data, specs):
     return used
 
 
+def live_logs(data, tasks):
+    """Only attached jobs, addressed by their claim. No directory walk or extra round trip."""
+    import taskq
+    out, left = {}, proto.LIVE_TAIL_LIMIT
+    for t in tasks:
+        worker = t.get("worker")
+        if not worker or t["state"] != proto.S_CLAIMED:
+            continue
+        key = t["key"]
+        claim = taskq.claim_info(key) or {}
+        tag = claim.get("log") or worker
+        if claim.get("worker") != worker or "/" in tag:
+            continue
+        paths = [proto.task_log(key, tag)]
+        if worker.isdigit():
+            paths.append(f"{proto.WORKER_LOGS}/gpu_pad_{worker}.log")
+        for path in paths:
+            lines = taskq.read_tail(os.path.join(data, path), proto.LIVE_TAIL_LINES)
+            if lines:
+                left -= sum(len(line.encode()) + 1 for line in lines)
+                if left < 0:
+                    return out
+                out.setdefault(key, {})[os.path.basename(path)] = lines
+    return out
+
+
 def op_status(A):
     """A: sched (the executor type), its status_args, env_root, envs."""
     R = root()
     st = local_status()
     sp = [{k: t["spec"].get(k) for k in proto.COLLECT_FIELDS} for t in st["tasks"] if t.get("spec")]
     import spec
-    col = spec.collect(sp, sub(R, "data"))
+    data = sub(R, "data")
+    col = spec.collect(sp, data)
     try:
         raw = executor_type(A.get("sched")).read_status(A)
     except Exception:
         raw = None
     envs_st = env_states(R, A)
     free = shutil.disk_usage(R).free
-    out_used = outputs_used(sub(R, "data"), sp)
-    return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
+    out_used = outputs_used(data, sp)
+    return dict(taskq=st, tasks=col.get("tasks"), tails=live_logs(data, st["tasks"]),
+                seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
                 envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]},
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
@@ -742,31 +771,86 @@ def op_archive(A):
     return True
 
 
+def backup_sources(_, paths):
+    """Sent to the source before copying any of the batch."""
+    import os
+    for path in paths:
+        if os.path.realpath(path) == "/" or not os.path.isdir(path):
+            raise ValueError(f"{path} must be a directory other than /")
+        with os.scandir(path):
+            pass
+    return True
+
+
+def backup_destinations(top, paths):
+    """Reject unsafe parents and report trees that require a full check. Runs at destination."""
+    import os
+    if os.path.realpath(top) == "/":
+        raise ValueError("the backup directory must not be /")
+    missing = []
+    for path in paths:
+        dest = top
+        for part in path.split("/"):
+            dest = os.path.join(dest, part)
+            if os.path.islink(dest) or os.path.lexists(dest) and not os.path.isdir(dest):
+                raise ValueError(f"unsafe backup directory {dest}")
+        if not os.path.isdir(dest):
+            missing.append(path)
+    return missing
+
+
 def op_backup(A):
-    """to: the backup machine; into: its backup dir; paths: dirs here → each copied to <into>/<its name> there (tunnel.mirror:
-    files and symlinks new or changed since, nothing deleted there) → [dict(path, files, bytes, links, same)]. Validate the whole list before copying."""
+    """Copy a batch via the store. Only links within one source machine can refer to each other."""
+    import cfg
     import schema
-    data = os.path.normpath(os.path.expanduser(A["data"])) if A.get("data") else None
-    errors = list(schema.backup_errors(A["paths"], data, local=True))
+    M = cfg.mtab()
+    target, into, host = A["to"], A["into"], M.backup_host()
+    if target not in M.MACHINES or target in (M.store(), host) or not into:
+        raise Bad(f"invalid backup destination {target!r}")
+    groups, errors = schema.backup_paths(A["paths"], M.MACHINES, target, host)
     if errors:
         raise Bad("; ".join(errors))
+    cache = cfg.state("backup-index")
+    # Serialize manual and scheduled runs before either can create the machine namespace.
+    with C.flock(os.path.join(cache, hashlib.sha256(target.encode()).hexdigest() + ".lock")):
+        return copy_trees(target, into, groups, host, cache, A.get("full", False))
+
+
+def copy_trees(target, into, groups, host, cache, full):
     T = mods()[3]
-    paths = map(os.path.normpath, schema.strings(A["paths"]))
-    moved = {p: os.path.join(A["into"], os.path.basename(p)) for p in paths}
+    cacheable = not any(C.inside(cache, path) for path in groups.get(host, {}))
+    try:
+        for name, paths in groups.items():
+            if name == host:
+                backup_sources("/", paths)
+            elif T.remote(name, backup_sources, "/", list(paths), force_remote=True) is not True:
+                raise Bad(f"cannot verify source {name}")
+        missing = T.remote(target, backup_destinations, into, [p for paths in groups.values() for p in paths.values()],
+                           force_remote=bool(T.machines().machine(target)["agent"]))
+        if not isinstance(missing, list):
+            raise Bad(f"cannot verify destination {target}")
+    except (OSError, ValueError, RuntimeError) as e:
+        raise Bad(str(e)) from None
     out, errs = [], []
-    for here, there in moved.items():
-        print(f"backup of {here} to {A['to']}:{there}", file=sys.stderr, flush=True)
-        try:
-            r = T.mirror(A["to"], here, there, moved)
-        except RuntimeError as e:
-            errs.append(f"{here}: {e}")
-            continue
-        bad = r.pop("bad")
-        out.append(dict(r, path=here))
-        print(f"{here}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there"
-              + (f", {len(bad)} not copied" if bad else ""), file=sys.stderr, flush=True)
-        if bad:
-            errs.append(f"{here}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
+    for name, paths in groups.items():
+        moved = {p: os.path.join(into, rel) for p, rel in paths.items()}
+        for here, there in moved.items():
+            label = f"{name}:{here}"
+            print(f"backup of {label} to {target}:{there}", file=sys.stderr, flush=True)
+            digest = hashlib.sha256(json.dumps([name, here, target, there]).encode()).hexdigest()
+            index = os.path.join(cache, digest + ".json") if cacheable else None
+            try:
+                r = T.mirror(target, here, there, moved, source=None if name == host else name,
+                             index=index, full=full or paths[here] in missing)
+            except (OSError, ValueError, RuntimeError) as e:
+                errs.append(f"{label}: {e}")
+                continue
+            bad = r.pop("bad")
+            out.append(dict(r, path=label))
+            print(f"{label}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there"
+                  + (f", {len(bad)} not copied" if bad else ""), file=sys.stderr, flush=True)
+            if bad:
+                errs.append(f"{label}: {len(bad)} not copied ({', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''})")
     if errs:
         raise Bad("; ".join(errs))
     return out

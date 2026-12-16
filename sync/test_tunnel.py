@@ -397,12 +397,12 @@ bk = os.path.join(HOME, "st", "bk")
 bdst = os.path.join(bk, "BT")
 moved = {bsrc: bdst, bws: os.path.join(bk, "WS")}
 MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import proto, tunnel; "
-          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@' + json.dumps(tunnel.mirror(*sys.argv[4:7], json.loads(sys.argv[7]))))")
+          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
 
 
-def mirror(src=bsrc, dst=bdst, n=1000, env=ENV):
-    r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), str(n), HOST, src, dst,
-                        json.dumps(moved)], capture_output=True, text=True, env=env)
+def mirror(src=bsrc, dst=bdst, n=1000, env=ENV, host=HOST, **options):
+    r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), str(n), host, src, dst,
+                        json.dumps(dict(moved=moved, **options))], capture_output=True, text=True, env=env)
     return r, (json.loads(r.stdout.rsplit("@@", 1)[1]) if "@@" in r.stdout else None)
 
 
@@ -458,15 +458,134 @@ ok("push backup=True: a source file gone meanwhile is left out, the rest go over
    and same(bsrc, os.path.join(T, "pushgone"), ["top.json"]), r.stdout + r.stderr)
 
 SITE_OPS = os.path.join(os.path.dirname(HERE), "queue", "site_ops.py")
-r = subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(dict(to=HOST, into=bk, paths=[bsrc + "/", bws], data=T)),
-                   capture_output=True, text=True, env=ENV)
+migrated = Path(bk, "hub", bsrc.lstrip("/"))
+migrated.parent.mkdir(parents=True)
+inode = os.stat(bdst).st_ino
+os.rename(bdst, migrated)
+
+
+def site_backup(*paths):
+    req = dict(to=HOST, into=bk, paths=["hub:" + p for p in paths], data=T)
+    return subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(req), capture_output=True, text=True, env=ENV)
+
+
+r = site_backup(bsrc + "/", bws)
 got = json.loads(r.stdout.split("@@JSON ", 1)[1]) if "@@JSON " in r.stdout else None
-ok("site_ops.py backup: each dir to <into>/<its name> there, one @@JSON line with what each copy did", r.returncode == 0 and got is not None
-   and [(g["path"], g["same"], g["files"]) for g in got] == [(bsrc, 3, 0), (bws, 0, 1)] and same(bws, os.path.join(bk, "WS"), ["w.txt"]), r.stdout + r.stderr)
-r = subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(dict(to=HOST, into=bk, paths=[os.path.join(T, "nosuch"), bws], data=T)),
-                   capture_output=True, text=True, env=ENV)
+ok("site_ops.py backup: reuse the moved tree, copy the sibling and keep destination-only files",
+   r.returncode == 0 and got is not None and migrated.stat().st_ino == inode and not os.path.exists(bdst)
+   and [(g["path"], g["same"], g["files"]) for g in got] == [("hub:" + bsrc, 3, 0), ("hub:" + bws, 0, 1)]
+   and same(bws, str(migrated.parent / "WS"), ["w.txt"]) and (migrated / "b/y.txt").is_file()
+   and (migrated / "only_there.txt").read_text() == "keep" and (migrated / "c/l_ws").is_file(), r.stdout + r.stderr)
+r = site_backup(os.path.join(T, "nosuch"), bws)
 ok("site_ops.py backup: a missing directory fails the batch before copying",
    r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
+
+
+# Mirroring an unchanged tree scans the local source, not the remote namespace.
+snap = Path(T) / "inventory.json"
+source_tree, dest = Path(T) / "incremental", Path(T) / "dest"
+make(source_tree, {"a": 5, "dir/b": 7})
+(source_tree / "symlink").symlink_to(bws + "/w.txt")
+
+
+def backup(**kw):
+    return tunnel.mirror("hub", source_tree, dest, {bws: str(dest.parent / "ws")}, index=snap, **kw)
+
+
+first = backup()
+with patch.object(tunnel, "remote", side_effect=AssertionError("unchanged tree probed destination")):
+    cached = backup()
+ok("incremental scan also caches cross-tree links", first["full"] and cached["cached"] == 3 and cached["same"] == 2
+   and os.readlink(dest / "symlink") == "../ws/w.txt")
+(dest / "a").unlink()
+ok("forced audit repairs destination losses", backup(full=True)["files"] == 1 and (dest / "a").exists())
+(dest / "dir/b").unlink()
+with patch.object(proto, "BACKUP_VERIFY_EVERY", 0):
+    ok("periodic verification checks all files", backup()["files"] == 1 and (dest / "dir/b").exists())
+# Same size and mtime, even to the nanosecond. The ctime changed.
+(source_tree / "a").write_bytes(b"newer")
+os.utime(source_tree / "a", ns=(MT, MT))
+with patch.object(tunnel, "scan", wraps=tunnel.scan) as listing:
+    changed = backup()
+ok("one modified file alone is checked and replaced, even if mtime was restored",
+   [call.args[1] for call in listing.call_args_list] == [["a"]] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
+previous = snap.read_bytes()
+(source_tree / "a").write_bytes(b"again")
+with patch.object(tunnel, "transfer", return_value=["a"]):
+    ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
+ok("incomplete backup forces a fresh check", backup()["full"] and (dest / "a").read_bytes() == b"again")
+previous = snap.read_bytes()
+for target, fault in (("tree", OSError("unreadable")), ("remote", RuntimeError("unreachable")), ("remote", KeyboardInterrupt())):
+    with patch.object(tunnel, target, side_effect=fault):
+        try:
+            backup(full=True)
+            raise AssertionError("failure ignored")
+        except (RuntimeError, KeyboardInterrupt):
+            ok(f"inventory unchanged after {type(fault).__name__}", snap.read_bytes() == previous)
+snap.write_text("truncated")
+ok("corrupt index falls back to full verification", backup()["full"])
+tree_fn = tunnel.tree
+
+
+def locked(*args):
+    assert tunnel.core().flock(str(snap) + ".lock", wait=False) is None
+    return tree_fn(*args)
+
+
+with patch.object(tunnel, "tree", locked):
+    ok("incremental and forced scans hold the same inventory lock", backup()["cached"] == 3 and backup(full=True)["cached"] == 0)
+(source_tree / "dir/b").unlink()
+ok("removing source keeps old copy", not backup()["bad"] and (dest / "dir/b").exists())
+make(source_tree, {"dir/b": 7})
+ok("a reintroduced file replaces its old backup even at equal size and mtime",
+   backup()["files"] == 1 and same(source_tree, dest, ["dir/b"]))
+previous = snap.read_bytes()
+safe = (dest / "a").read_bytes()
+(source_tree / "a").write_bytes(b"start")
+transfer = tunnel.transfer
+
+
+def mutate(*args, **kwargs):
+    before = (source_tree / "a").stat()
+    (source_tree / "a").write_bytes(b"final")
+    os.utime(source_tree / "a", ns=(before.st_mtime_ns, before.st_mtime_ns))
+    return transfer(*args, **kwargs)
+
+
+with patch.object(tunnel, "transfer", mutate):
+    try:
+        backup()
+        raise AssertionError("changing source accepted")
+    except RuntimeError:
+        ok("source changed while copying: previous backup and index survive",
+           snap.read_bytes() == previous and (dest / "a").read_bytes() == safe)
+unsafe = Path(T) / "outside"
+unsafe.mkdir()
+(dest / "dir").rename(dest / "before")
+(dest / "dir").symlink_to(unsafe)
+make(source_tree, {"dir/b": 3})
+try:
+    backup()
+    raise AssertionError("backup followed destination symlink")
+except RuntimeError:
+    ok("a destination directory link cannot divert a backup", not (unsafe / "b").exists())
+
+# Simulate two remote hosts with one store. Pull then push through the real HTTP protocol.
+remote_dst = Path(T) / "remote-dst"
+relay = dict(host=HOST2, source=HOST, dst=remote_dst, n=2, index=T + "/relay.json")
+os.chmod(bsrc + "/top.json", 0o751)
+r, res = mirror(**relay)
+stage = Path(HOME) / ".taskq/tmp/backup"
+ok("remote source via store preserves file contents, mtimes, mode and symlinks, then cleans staging",
+   r.returncode == 0 and same(bsrc, remote_dst, ["top.json", "z.bin", "a/x.bin"]) and os.readlink(remote_dst / "l_rel") == "a/x.bin"
+   and (remote_dst / "top.json").stat().st_mode & 0o777 == 0o751 and not list(stage.iterdir()), r.stdout + r.stderr)
+r, res = mirror(**relay)
+ok("unchanged remote tree needs no staging or push", res and res["cached"] == 10 and "tunnel transfer" not in r.stdout, r.stdout + r.stderr)
+old = (remote_dst / "top.json").read_bytes()
+make(bsrc, {"top.json": 64})
+r, res = mirror(**relay, env=dict(ENV, TUNNEL_TEST_BADMD5="top.json"))
+ok("failed pull never reaches the next machine and leaves no staging files", r.returncode != 0
+   and (remote_dst / "top.json").read_bytes() == old and not list(stage.iterdir()), r.stdout + r.stderr)
 
 
 wd, fbin = os.path.join(T, "wd"), os.path.join(T, "fbin")

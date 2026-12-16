@@ -6,6 +6,7 @@
 import os
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
 import fixture  # noqa: E402
@@ -66,6 +67,27 @@ _t.start()
 got = C.flock(lp, waiting=lambda: said.append(1))
 ok("flock: held elsewhere -> waiting() once, then held when the other lets go", got is not None and said == [1])
 got.close()
+
+# du uses allocated blocks. Hard links are charged to the first file encountered, before descending.
+tree = Path(T) / "du"
+hidden = tree / "code" / "nested"
+outside = Path(T) / "outside"
+hidden.mkdir(parents=True)
+for p in (tree / "first", hidden / "private", outside):
+    p.write_bytes(b"x" * 4096)
+size = (tree / "first").stat().st_blocks * 512
+os.link(tree / "first", hidden / "copy")
+os.mkfifo(tree / "fifo")
+(tree / "link").symlink_to(outside)
+(tree / "broken").symlink_to(tree / "absent")
+(hidden / "cycle").symlink_to(tree)
+charged = set()
+ok("du: skip_top affects only the second sum, ignore symlinks and special files",
+   C.du([tree], skip_top={"code"}, seen=charged) == (2 * size, size) and len(charged) == 2)
+ok("du: follow links once, including a cycle; deduplicate across calls and overlapping roots",
+   C.du([tree, hidden, outside], follow=True, seen=charged) == (size, size) and len(charged) == 3)
+ok("du: a direct file link needs follow, a missing path is ignored",
+   C.du([tree / "link", tree / "absent"]) == (0, 0) and C.du([tree / "link"], follow=True) == (size, size))
 
 # backup_down: backup paused or unreachable this time -> reason (relay.py then does not queue archives)
 fixture.use()

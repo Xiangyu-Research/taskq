@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Backups: the dirs in a backup machine's backup_paths (machine table) are copied from the store to <its backup dir>/<their
-name> there, again BACKUP_EVERY after the last copy started (queue/README.md "Backups"). Each pass starts the copies that are
-due as hub jobs (backup:<machine>); a job runs the store operation backup (site_ops.py, tunnel.mirror).
-
-    taskq internal backup <machine>    copy that machine's backup_paths there now (the hub job runs backup.py run <machine>)
+"""Copy backup_paths every BACKUP_EVERY, as one hub job per destination.
+Each machine:/absolute/path goes to <backup>/machine/absolute/path.
+Use --full to recheck all destination metadata.
 """
 import os
 import shlex
@@ -15,6 +13,7 @@ sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 cfg.use_config()
 import proto as P  # noqa: E402
+import schema  # noqa: E402
 
 
 def targets(M):
@@ -50,9 +49,11 @@ def plan(s, now=None):
                 f"started. Its output: taskq jobs log {j['id']}", machine=n, job=j["id"], rc=j["rc"])
         if j and now - j["started"] < P.BACKUP_EVERY:
             continue
-        if M.paused(n) or (s.get("ok") or {}).get(n) is False:
-            continue
-        due.append(n)
+        sources, errors = schema.backup_paths(M.machine(n)["backup_paths"], M.MACHINES, n)
+        if errors:
+            stuck[P.alert_id("backup", "start", n)] = P.alert("; ".join(errors)[:300], machine=n)
+        elif not any(M.paused(k) or (s.get("ok") or {}).get(k) is False for k in [n, *sources]):
+            due.append(n)
     return due, stuck
 
 
@@ -84,10 +85,13 @@ def run_due(s, dry=False):
 
 
 def main(argv):
-    usage = f"usage: taskq internal backup <machine>\n\n{__doc__.strip()}"
+    usage = f"usage: taskq internal backup <machine> [--full]\n\n{__doc__.strip()}"
     if argv[1:2] and argv[1] in ("-h", "--help"):
         print(usage)
         return 0
+    full = argv[-1:] == ["--full"]
+    if full:
+        argv = argv[:-1]
     if len(argv) != 2 or argv[0] != "run":
         print(usage, file=sys.stderr)
         return 2
@@ -103,14 +107,19 @@ def main(argv):
         print(f"taskq internal backup: not run: {why}", file=sys.stderr)
         return 1
     m = M.machine(n)
+    _, errors = schema.backup_paths(m["backup_paths"], M.MACHINES, n)
+    if errors:
+        print("; ".join(errors), file=sys.stderr)
+        return 2
     t0 = time.time()
     try:
-        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=m["backup_paths"]), timeout=P.MOVE_TIMEOUT, say=print)
+        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=m["backup_paths"], full=full), timeout=P.MOVE_TIMEOUT, say=print)
     except RuntimeError as e:
         print(f"taskq internal backup {n}: {e}", file=sys.stderr)
         return 1
     for r in got:
-        print(f"{r['path']}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, {r['same']} files already there")
+        print(f"{r['path']}: {r['files']} files ({r['bytes'] / 1e9:.2f} GB) and {r['links']} links copied, "
+              f"{r['same']} files already there, {r.get('cached', 0)} entries skipped using the index")
     print(f"the {what(M, n)} is done ({(time.time() - t0) / 60:.0f} min)")
     return 0
 

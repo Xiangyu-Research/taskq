@@ -5,6 +5,9 @@ into the data dir (site_ops.place); an end-to-end run with a local store and a f
 testdata/ with temp roots and data dirs; bundled Python files are checked with the current Python.
 Run: python3 queue/test_relay.py"""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import TestCase
 from unittest.mock import patch
 import io
 import json
@@ -25,6 +28,7 @@ QR = _cfg.rel("queue")  # queue/ under the repo root (scripts/taskq/queue when n
 BQ = _cfg.bundle_rel("queue")  # scheduler queue/ inside a bundle (always scripts/taskq/queue)
 sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
+import proto  # noqa: E402
 
 fixture.use()
 STATE_DIR = fixture.tmpdir(prefix="test_relay_state_")
@@ -43,7 +47,20 @@ with open(os.path.join(CONF, "machines.py"), "w") as f:
             f'MACHINES["site-slurm2"].update(root={RROOT!r})\n')
 os.environ["TASKQ_CONFIG"] = CONF
 
-FAKE = os.path.join(T, "fake_ssh")
+
+def fake_ssh(name, script):
+    path = Path(T, name)
+    path.write_text("#!/bin/bash\n" + script + "\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+# Skip -o, answer -O check (down while master_down exists), run locally without hub-only vars, as after a login.
+UNSET = " ".join(f"-u {v}" for v in proto.HUB_ONLY_ENV)
+FAKE = fake_ssh("fake_ssh", f'''while [[ $1 == -o ]]; do shift 2; done
+[[ $1 == -O ]] && {{ [[ -e {T}/master_down ]] && exit 255; exit 0; }}
+shift
+cd / && exec env {UNSET} bash -c "$*"''')
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
@@ -57,7 +74,6 @@ import cfg  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import mtab as M  # noqa: E402
-import proto  # noqa: E402
 import spec as S  # noqa: E402
 import relay  # noqa: E402
 import relay_remote as RM  # noqa: E402
@@ -71,11 +87,6 @@ import db as HDB  # noqa: E402
 
 assert M.machine("hub")["root"] == HROOT and M.data() == TN.ROOT, "the copied config was not used"
 NAME = "site-slurm2"
-UNSET = " ".join(f"-u {v}" for v in proto.HUB_ONLY_ENV)
-with open(FAKE, "w") as f:  # fake ssh: skip -o, answer -O check (down while the master_down file exists), run the rest locally (hub-only vars removed, as after a login)
-    f.write(f'#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n[[ $1 == -O ]] && {{ [[ -e {T}/master_down ]] && exit 255; exit 0; }}\n'
-            f'shift\ncd / && exec env {UNSET} bash -c "$*"\n')
-os.chmod(FAKE, 0o755)
 Q = "hub"  # machine holding the hub queue (taskq.queue_host())
 assert relay.taskq.queue_host() == Q
 
@@ -99,8 +110,8 @@ def sites_as(rows):
 
 
 ok = fixture.passed
-
-
+raises = TestCase().assertRaises
+raises_regex = TestCase().assertRaisesRegex
 patched = patch.multiple
 
 
@@ -161,8 +172,8 @@ def test_resident_worker():
        " nothing to wait for); a failed one is started again after the WORKER_WAITS wait (carrying why), and once those restarts are used up it is"
        " an alert pointing at taskq jobs log and taskq retry worker")
     gpu_none = "; ".join(f"no staged unclaimed task over there for {w['id']}" for w in (g1, g0))
-    assert relay.topup("site-res", dict(jobs=[], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
-    assert relay.topup("site-res", dict(jobs=[wj(g1, "done", rc=0)], taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
+    for jobs in ([], [wj(g1, "done", rc=0)]):
+        assert relay.topup("site-res", dict(jobs=jobs, taskq=none)) == ([], f"{gpu_none}; {nocpu}", {})
     ok("resident executor: no worker is started without such a staged task (an idle exit is not a failure), and one starts when work appears")
     cpu = dict(tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu")), dict(key="a/x/1", state="claimed")])
     subs, why, _ = relay.topup("site-res", dict(jobs=[], taskq=cpu))
@@ -288,16 +299,19 @@ def test_plan():
         assert ops(acts) == [("beat", K), ("restage", K)] and not stuck, (acts, stuck)
     ok("ignore errors before the missing-input marker or the latest bundle switch")
 
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "done")), st)
-    assert ops(acts) == [("beat", K), ("fetch", K)], acts
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time() - 60)), st)
-    assert ops(acts) == [("beat", K)], acts
+    now = time.time()
+    for worker, fields, fetch in [
+        (None, {}, True),
+        ("123", dict(beat=now - 60), False),
+        ("123", dict(beat=now - 3600), True),
+        ("123", dict(beat=now - 3600, task_log_age=3600), True),
+        ("123", {}, True),
+        ("123", dict(beat=now - 3600, task_log_age=30), False),
+    ]:
+        done = dict(rtask(A, "done", worker), **fields)
+        acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(done), st)
+        assert ops(acts) == ([("beat", K), ("fetch", K)] if fetch else [("beat", K)]), (done, acts)
     ok("done marker exists and the worker still claims it (the command is still writing results) → only beat, no fetch")
-    for kw in (dict(beat=time.time() - 3600), dict(beat=time.time() - 3600, task_log_age=3600), dict()):
-        acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "done", "123"), **kw)), st)
-        assert ops(acts) == [("beat", K), ("fetch", K)], (kw, acts)
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time() - 3600, task_log_age=30)), st)
-    assert ops(acts) == [("beat", K)], acts
     ok("done marker with an expired claim (worker died without releasing) → fetch as usual; old heartbeat but the log is still being written → still claimed")
     for fetch, archive, backup, expected in [
         (None, None, None, "release"),
@@ -342,8 +356,11 @@ def test_plan():
 
     nf = lambda acts: [o for o in ops(acts) if o[0] != "failtail"]  # noqa: E731
 
-    def failed_at(ago, lines=("Traceback", "RuntimeError: CUDA out of memory")):
-        return dict(rtask(A, "failed"), fail_tail=dict(time=time.strftime("%F %T", time.localtime(time.time() - ago)), lines=list(lines)))
+    oom = ("Traceback", "RuntimeError: CUDA out of memory")
+
+    def failed_at(ago, lines=oom, key=A, **tail):
+        when = time.strftime("%F %T", time.localtime(time.time() - ago))
+        return dict(rtask(key, "failed"), fail_tail=dict(time=when, lines=list(lines), **tail))
     first = proto.RETRY_WAITS[0]
     with patched(relay.events, **quiet):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
@@ -352,7 +369,7 @@ def test_plan():
         assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60, ("Traceback", "FileNotFoundError: x"))), st)
         assert nf(acts) == [("beat", K)] and stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == "missing", (acts, stuck)
-        killed = dict(failed_at(first + 60, ()), fail_tail=dict(failed_at(first + 60)["fail_tail"], lines=[], why="killed by SIGTERM (exit code 143)"))
+        killed = failed_at(first + 60, (), why="killed by SIGTERM (exit code 143)")
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(killed), st)
         assert nf(acts) == [("beat", K), ("forget", K)] and "(killed)" in acts[-1]["why"], (acts, stuck)
     with patched(relay.events, retries=lambda k, site, now=None: [time.time() - 600], failures=lambda site, since: {}):
@@ -379,12 +396,10 @@ def test_plan():
     K9 = A9 = "D1_x/tr/9"
     st9 = keymap(K9)
 
-    def failed9(ago, lines):
-        return dict(rtask(A9, "failed"), fail_tail=dict(time=time.strftime("%F %T", time.localtime(time.time() - ago)), job="w1", lines=list(lines)))
-    oom, err = ("Traceback", "RuntimeError: CUDA out of memory"), ("Traceback", "ValueError: bad value")
+    err = ("Traceback", "ValueError: bad value")
 
     def plan9(ago, lines):
-        return relay.plan(S0([mtask(K9)]), NAME, RS(failed9(ago, lines)), st9)
+        return relay.plan(S0([mtask(K9)]), NAME, RS(failed_at(ago, lines, A9, job="w1")), st9)
 
     def clear(site, ago):
         events.add("taskq", f"taskq retry {K9}", kind=proto.EV_RETRY_CLEAR, key=K9, site=site, t=time.time() - ago)
@@ -550,14 +565,14 @@ def test_plan():
 
     sst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], staged=1500.0)}})
     for mt in ([mtask(K, "claimed", "other")], [mtask(K, "free", worker=None)], [mtask(K, "stopped", worker=None)], []):
-        acts, stuck = relay.plan(S0(mt), NAME, RS(rtask(A, "done")), sst)
-        assert ops(acts) == [("fetch", K)] and not stuck, (mt, acts, stuck)
-        acts, stuck = relay.plan(S0(mt, [fj("running", id=9)]), NAME, RS(rtask(A, "done")), sst)
-        assert ops(acts) == [] and not stuck, (mt, acts, stuck)
-        acts, stuck = relay.plan(S0(mt, [fj("done", id=9, started=10.0)]), NAME, RS(rtask(A, "done")), sst)
-        assert ops(acts) == [("fetch", K)] and not stuck, (mt, acts, stuck)  # a fetch from before this staging is not this run's
-        acts, stuck = relay.plan(S0(mt, [fj("done", id=9)]), NAME, RS(rtask(A, "done")), sst)
-        assert ops(acts) == ([] if mt else [("drop", K)]) and not stuck, (mt, acts, stuck)
+        for jobs, expected in [
+            ([], [("fetch", K)]),
+            ([fj("running", id=9)], []),
+            ([fj("done", id=9, started=10.0)], [("fetch", K)]),  # a fetch from before this staging is not this run's
+            ([fj("done", id=9)], [] if mt else [("drop", K)]),
+        ]:
+            acts, stuck = relay.plan(S0(mt, jobs), NAME, RS(rtask(A, "done")), sst)
+            assert ops(acts) == expected and not stuck, (mt, jobs, acts, stuck)
         acts, stuck = relay.plan(S0(mt, [fj("failed", id=i) for i in (7, 8, 9)]), NAME, RS(rtask(A, "done")), sst)
         assert ops(acts) == [] and list(stuck) == [f"relayfetch:{K}"] and "its results stay on" in stuck[f"relayfetch:{K}"]["msg"], (mt, acts, stuck)
         acts, stuck = relay.plan(S0(mt), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time())), sst)
@@ -646,22 +661,23 @@ def test_assign():
         out, why, _ = run([mtask(K), mtask(K5, nice=6)] + late, {NAME: (RS(rtask(K, "stopped"), rtask(K5, "free")), st2)})
         assert out == {NAME: []} and "full" in why[NAME], (out, why)
         ok("stopped over there and about to resume also counts as reserved")
+        def swap(waiting, *remote, **space):
+            occupied = [mtask(K), mtask(K5, nice=6)]
+            out, _, _ = run(occupied + waiting, {NAME: (RS(*remote, **space), st2)})
+            return out
+
         one = [mtask(K2, "free", None, nice=3)]
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("drop", K5), ("release", K5), ("take", K2)]}, out
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "claimed", "1"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("take", K2)]}, out
+        free = (rtask(K, "free"), rtask(K5, "free"))
+        swapped = {NAME: [("drop", K5), ("release", K5), ("take", K2)]}
+        assert swap(one, *free) == swapped
+        assert swap(one, rtask(K, "claimed", "1"), free[1]) == {NAME: [("take", K2)]}
         for f in (dict(runs=[dict(epochs_done=300)]), dict(resumable=True, runs=[])):  # half-done: hit the time limit and the worker released it
-            out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "free"), rtask(K5, "free"), tasks={K5: f}), st2)})
+            out = swap(one, *free, tasks={K5: f})
             assert out == {NAME: [("drop", K), ("release", K), ("take", K2)]}, (f, out)  # swap in the one without progress
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + cands, {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: [("drop", K5), ("release", K5), ("take", K2)]}, out  # only one swap per kind per pass
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + [mtask(K2, "free", None, nice=6)], {NAME: (RS(rtask(K, "free"), rtask(K5, "free")), st2)})
-        assert out == {NAME: []}, out
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (RS(rtask(K, "free", "9"), rtask(K5, "free", "9")), st2)})
-        assert out == {NAME: []}, out
-        out, _, _ = run([mtask(K), mtask(K5, nice=6)] + one, {NAME: (dict(RS(rtask(K, "free"), rtask(K5, "free")), free=45e9), st2)})
-        assert out == {NAME: []}, out
+        assert swap(cands, *free) == swapped  # only one swap per kind per pass
+        assert swap(late[:1], *free) == {NAME: []}
+        assert swap(one, rtask(K, "free", "9"), rtask(K5, "free", "9")) == {NAME: []}
+        assert swap(one, *free, free=45e9) == {NAME: []}
         ok("full and a higher-priority hub task exists: release a staged unclaimed one (drop remotely first, then release) and swap it in; never swap a running or claimed one, the same nice, or one with progress (released at the time limit); no swap without room; one per kind per pass")
 
         E1, E2 = "D7_f/ev/0", "D8_g/ev/0"
@@ -952,11 +968,9 @@ def test_claim_round():
 
         with patched(ST, load_state=lambda *fields: st), patched(RM, op=listing, store_op=lambda *a, **kw: sent.append("pull")), \
                 patched(RT, lookup=lambda k: dict(key=k, out="out")), patched(RT.S, outputs=lambda sp: dict(outs=["out"])):
-            try:
+            with raises_regex(RT.RelayError, "no longer holds"):
                 RT.fetch(NAME, key, token="new")
-                assert False
-            except RT.RelayError as e:
-                assert "no longer holds" in str(e) and not sent, (e, sent)
+            assert not sent, sent
     ok("claim tokens fence transfer history, execution, and a fetch whose claim changed during listing")
 
 
@@ -1022,6 +1036,25 @@ def test_fresh_site():
 
 def test_log_site():
     import events
+    key, other = "case/a", "case/ab"
+    data = os.path.join(T, "live")
+    TN.wb(os.path.join(data, proto.task_log(key, "123-1")), b"old\n" * 10 + b"token=private\nstep 3\n")
+    pad = os.path.join(data, proto.WORKER_LOGS, "gpu_pad_123.log")
+    TN.wb(pad, b"heartbeat\n")
+    t = rtask(key, "claimed", "123")
+    with patch.object(relay.taskq, "claim_info", return_value=dict(worker="123", log="123-1")):
+        tails = SO.live_logs(data, [t])
+        assert list(tails[key].values()) == [["old"] * (proto.LIVE_TAIL_LINES - 2) + ["[redacted]", "step 3"], ["heartbeat"]]
+        assert not SO.live_logs(data, [dict(t, worker="124"), dict(t, state="pending")])
+        with patch.object(proto, "LIVE_TAIL_LIMIT", 2):
+            assert not SO.live_logs(data, [t])
+    for suffix, make in ((".link", lambda p: os.symlink(pad, p)), (".pipe", os.mkfifo)):
+        make(pad + suffix)
+        assert relay.taskq.read_tail(pad + suffix) == []
+    with patch.object(HS, "put_site") as put:
+        relay.write_status(NAME, RS(t, tails={**tails, other: {"test": ["unrelated"]}}), keymap(key))
+        assert put.call_args.args[1]["tails"] == tails
+    ok("bounded task and GPU pad log snapshots follow the active claim, ignore other keys and skip unsafe files")
     seen, asked = [], []
     with patched(events, lines=lambda src, msgs, **kw: seen.append((src, msgs, kw))), \
             patched(relay, topup=lambda n, rs: ([], "", {}), execute=lambda *a, **k: [], submit=lambda n, subs: (["submitted"], {})):
@@ -1272,11 +1305,8 @@ def spy_replace(D, fail_at=None):
             if len(seen) == fail_at:
                 raise OSError("disk full")
         real(a, b)
-    SO.os.replace = spy
-    try:
+    with patched(SO.os, replace=spy):
         yield seen
-    finally:
-        SO.os.replace = real
 
 
 def test_place():
@@ -1288,12 +1318,8 @@ def test_place():
     for w in written:
         TN.wb(os.path.join(src, w), b"new")
     TN.wb(os.path.join(D, "results/X/tr/plans.json"), b"old")
-    with spy_replace(D, fail_at=3) as seen:  # the first marker after 2 regular files
-        try:
-            SO.place(src, D, written, sp)
-            raise AssertionError("expected a failure")
-        except OSError:
-            pass
+    with spy_replace(D, fail_at=3) as seen, raises(OSError):  # the first marker after 2 regular files
+        SO.place(src, D, written, sp)
     assert not os.path.exists(os.path.join(D, sp["out"], "check/summary.json"))
     assert not os.path.exists(os.path.join(D, sp["out"], "final.ckpt"))
     SO.place(src, D, [w for w in written if os.path.exists(os.path.join(src, w))], sp)
@@ -1312,12 +1338,8 @@ def test_place():
     def spy_sync(ps):
         syncs.append((len(seen), [os.path.relpath(p, D) for p in ps]))
         real_sync(ps)
-    SO.C.fsync_paths = spy_sync
-    try:
-        with spy_replace(D) as seen:
-            SO.place(src, D, written, sp)
-    finally:
-        SO.C.fsync_paths = real_sync
+    with patched(SO.C, fsync_paths=spy_sync), spy_replace(D) as seen:
+        SO.place(src, D, written, sp)
     assert seen == ["preds/m/frag_0/c1.dat", "preds/m/note.txt", "preds/m/frag_0/MANIFEST.json", "preds/m/frag_0/DONE"], seen
     ok("fetch: MANIFEST.json moves before done markers and after regular files")
     assert [n for n, _ in syncs] == [2, 4], syncs
@@ -1378,23 +1400,15 @@ def test_e2e():
     assert relay.remote_status(NAME)["bundle"] == bid
     ok("ssh_master: a down master connection counts as unreachable without opening another; when up, read as usual")
 
-    agent_check = os.path.join(T, "fake_xssh_check")
-    with open(agent_check, "w") as f:
-        f.write(f'#!/bin/bash\necho "$*" >> {T}/xssh_checks\n[[ ! -e {T}/agent_silent ]]\n')
-    os.chmod(agent_check, 0o755)
-    xs, RM.C.XSSH = RM.C.XSSH, agent_check
-    M.MACHINES[NAME]["agent"] = True
-    try:
+    agent_check = fake_ssh("fake_xssh_check", f'echo "$*" >> {T}/xssh_checks\n[[ ! -e {T}/agent_silent ]]')
+    with patched(RM.C, XSSH=agent_check), mpatch(NAME, agent=True):
         up = RM.unreachable(NAME)
-        open(os.path.join(T, "agent_silent"), "w").close()
+        Path(T, "agent_silent").touch()
         silent = RM.unreachable(NAME)
         with paused_as(NAME):
             paused = RM.unreachable(NAME)
-    finally:
-        RM.C.XSSH = xs
-        M.MACHINES[NAME].pop("agent")
-        os.remove(os.path.join(T, "agent_silent"))
-    checks = open(os.path.join(T, "xssh_checks")).read().splitlines()
+        Path(T, "agent_silent").unlink()
+    checks = Path(T, "xssh_checks").read_text().splitlines()
     assert up is None and silent == "its agent has not called lately" and paused == "paused" \
         and checks == [f"--machine {NAME} -O check"] * 2, (up, silent, paused, checks)
     ok("unreachable: an agent machine is checked through its agent (xssh --machine -O check), not its ssh; paused: not checked at all")
@@ -1408,12 +1422,8 @@ def test_e2e():
         sent.extend(r for r, _ in half)
         real_store(what, dict(data, files=half), **kw)
         return []
-    with patched(RM, store_op=short):
-        try:
-            RT.stage(NAME, sp["key"], nice=5, say=lambda m: None)
-            raise AssertionError("staging with files missing over there should fail")
-        except RT.RelayError as e:
-            assert "not over there after the transfer" in str(e), e
+    with patched(RM, store_op=short), raises_regex(RT.RelayError, "not over there after the transfer"):
+        RT.stage(NAME, sp["key"], nice=5, say=lambda m: None)
     assert sent and relay.remote_status(NAME)["taskq"]["tasks"] == [] and sp["key"] not in ST.keys_of(ST.load_state(), NAME), sent
     lay = RT.layout(real_store("export", dict(spec=sp)))
     assert set(ST.cold_of(ST.load_state(), NAME)) == set(lay["views"] + lay["placed"]), ST.load_state().get("cold")
@@ -1446,7 +1456,12 @@ def test_e2e():
        "added to the remote queue once place found them all; key and params unchanged; the input file list is stored once, named by the record")
 
     rq = os.path.join(RROOT, "queue", "tasks.jsonl")
-    recs = [json.loads(x) for x in open(rq) if x.strip()]
+
+    def records():
+        with open(rq) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    recs = records()
     want = S.sendable(S.resolve(sp["recipe"], sp["params"]))
     assert len(recs) == 1 and recs[0]["spec"] == want and recs[0]["recipe"] == sp["recipe"] and recs[0]["params"] == sp["params"], recs
     assert not {"place", "after", "names", "exp"} & set(recs[0]["spec"]), recs[0]["spec"]
@@ -1456,7 +1471,7 @@ def test_e2e():
         f.write(json.dumps(dict(recs[0], spec=dict(recs[0]["spec"], env="old")), ensure_ascii=False) + "\n")
     os.replace(rq + ".new", rq)
     RT.resend(NAME, say=lambda m: None)
-    recs = [json.loads(x) for x in open(rq) if x.strip()]
+    recs = records()
     assert len(recs) == 1 and recs[0]["spec"] == want, recs
     ok("resend: replace remote queue specs with the current resolution, add no new tasks")
 
@@ -1464,46 +1479,37 @@ def test_e2e():
     RT.lookup = lambda k: sp2
     said = []
     RT.resend(NAME, say=said.append)
-    recs = [json.loads(x) for x in open(rq) if x.strip()]
+    recs = records()
     assert len(recs) == 1 and recs[0]["spec"] == S.sendable(S.resolve("toy", sp2["params"])) and recs[0]["spec"] != want, (recs, said)
     assert ST.keys_of(ST.load_state(), NAME)[sp["key"]]["params"] == sp2["params"]
 
     def gone(k):
         raise RT.Gone(k)
-    RT.lookup = gone
-    RT.resend(NAME, say=lambda m: None)
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"]
+    with patched(RT, lookup=gone):
+        RT.resend(NAME, say=lambda m: None)
+        assert records()[0]["spec"] == recs[0]["spec"]
     RT.lookup = lambda k: sp
     real_op = RM.store_op
-    RM.store_op = lambda what, data, **kw: dict(real_op(what, data, **kw), views=["prepared/other"])
-    said.clear()
-    try:
-        RT.resend(NAME, say=said.append)
-    finally:
-        RM.store_op = real_op
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("changed since staging (views" in m for m in said), said
-    RM.store_op = lambda what, data, **kw: (lambda r: dict(r, files=r["files"][:-1]))(real_op(what, data, **kw))
-    said.clear()
-    try:
-        RT.resend(NAME, say=said.append)
-    finally:
-        RM.store_op = real_op
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (files)" in m for m in said), said
-    RM.store_op = lambda what, data, **kw: dict(real_op(what, data, **kw), outs=["elsewhere/out"])
-    said.clear()
-    try:
-        RT.resend(NAME, say=said.append)
-    finally:
-        RM.store_op = real_op
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (outs)" in m for m in said), said
+    for field, change, warning in [
+        ("views", lambda r: ["prepared/other"], "changed since staging (views"),
+        ("files", lambda r: r["files"][:-1], "since staging (files)"),
+        ("outs", lambda r: ["elsewhere/out"], "since staging (outs)"),
+    ]:
+        def changed(*a, **kw):
+            r = real_op(*a, **kw)
+            return {**r, field: change(r)}
+        said.clear()
+        with patched(RM, store_op=changed):
+            RT.resend(NAME, say=said.append)
+        assert records()[0]["spec"] == recs[0]["spec"] and any(warning in m for m in said), said
     RT.resend(NAME, say=lambda m: None)
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == want
+    assert records()[0]["spec"] == want
     ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → the recorded params; inputs or outputs changed since staging → not replaced")
 
     said.clear()
     assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]
     assert f"{sp['key']}: {nin} input files, 0 not over there yet" in said, said
-    recs = [json.loads(x) for x in open(rq) if x.strip()]
+    recs = records()
     assert len(recs) == 1, recs
     ok("staging again: no retransfer and no duplicate add")
 
@@ -1516,7 +1522,7 @@ def test_e2e():
             assert RT.stage(NAME, sp3["key"], nice=5, say=said.append) is None
         rf = RT.refused(ST.load_state(), NAME)
         assert list(rf) == [sp3["key"]] and rf[sp3["key"]]["bundle"] == bid and "res" in rf[sp3["key"]]["err"], rf
-        assert [json.loads(x)["key"] for x in open(rq) if x.strip()] == [sp["key"]]
+        assert [r["key"] for r in records()] == [sp["key"]]
         rs = relay.remote_status(NAME)
         acts, stuck = relay.plan(S0([mtask(sp3["key"])]), NAME, rs, ST.load_state())
         assert [(a["op"], a.get("gone")) for a in acts if a["key"] == sp3["key"]] == [("drop", True), ("release", None)] and not stuck, (acts, stuck)
@@ -1529,15 +1535,12 @@ def test_e2e():
     ok("a spec the executor's queue cannot read (add exits 2): staging records the refusal with the bundle it runs and succeeds; "
        "plan hands the task back (drop what was staged, release without a failure); the machine's held list shows it")
 
-    def rnice():
-        return {r["key"]: r["nice"] for r in (json.loads(x) for x in open(rq) if x.strip())}
-    before = open(rq).read()
-    msgs = relay.execute(NAME, [dict(op="rnice", key=sp["key"], nice=-7)], {})
-    assert "set to nice -7" in msgs[0] and rnice() == {sp["key"]: -7}, msgs
-    after = [json.loads(x) for x in open(rq) if x.strip()]
-    assert [dict(r, nice=5) for r in after] == [json.loads(x) for x in before.splitlines() if x.strip()], after
-    msgs = relay.execute(NAME, [dict(op="rnice", key=sp["key"], nice=5)], {})
-    assert "set to nice 5" in msgs[0] and rnice() == {sp["key"]: 5}, msgs
+    before = records()
+    for nice in (-7, 5):
+        msgs = relay.execute(NAME, [dict(op="rnice", key=sp["key"], nice=nice)], {})
+        after = records()
+        assert f"set to nice {nice}" in msgs[0] and {r["key"]: r["nice"] for r in after} == {sp["key"]: nice}, msgs
+        assert [dict(r, nice=5) for r in after] == before, after
     ok("rnice: only that key's nice in the executor queue changes, the rest of the record as it was")
 
     D = os.path.join(RROOT, "data")
@@ -1559,14 +1562,11 @@ def test_e2e():
     TN.wb(os.path.join(D, "logs", "tasks", log), b"log")
     out = os.path.join(TN.ROOT, sp["out"])
     inbox = os.path.join(TN.ROOT, proto.RELAY_INBOX, S.safe(sp["key"]))
-    os.environ["TUNNEL_TEST_BADMD5"] = sp["out"] + "/final.ckpt"
-    try:
+    # A failed store pull is also RelayError; the site_ops line survives (tunnel progress may follow it).
+    with patch.dict(os.environ, TUNNEL_TEST_BADMD5=sp["out"] + "/final.ckpt"), raises(RT.RelayError) as err:
         RT.fetch(NAME, sp["key"], say=lambda m: None)
-        raise AssertionError("a file that was not fetched should fail")
-    except RT.RelayError as e:  # a failed store pull is also RelayError; the site_ops line survives (tunnel progress may follow it)
-        assert "pull: " in str(e) and ("not fetched" in str(e) or "do not match" in str(e)), e
-    finally:
-        del os.environ["TUNNEL_TEST_BADMD5"]
+    msg = str(err.exception)
+    assert "pull: " in msg and ("not fetched" in msg or "do not match" in msg), msg
     assert not os.path.exists(out) and os.path.isfile(os.path.join(inbox, sp["out"], "check", "summary.json"))
     sj = os.path.join(inbox, sp["out"], "check", "summary.json")
     TN.wb(sj, b"x" * os.path.getsize(sj))  # same size, another second
@@ -1594,18 +1594,12 @@ def test_e2e():
     assert os.readlink(os.path.join(out, "refs", "best.ckpt")) == "../final.ckpt"
     ok("fetch with symlinks: links to inputs (absolute, relative, or into a node-local copy of this task's inputs) become relative links to that input on the store; output links stay as is")
 
-    RT.lookup = gone
-    try:
+    with patched(RT, lookup=gone):
         shutil.rmtree(out)
         RT.fetch(NAME, sp["key"], say=lambda m: None)
         assert open(os.path.join(out, "final.ckpt"), "rb").read() == b"ck" and not os.listdir(os.path.join(TN.ROOT, proto.RELAY_INBOX))
-        try:
+        with raises(RT.Gone):
             RT.fetch(NAME, "D999_zz/tr/0", say=lambda m: None)
-            raise AssertionError("a key with no record should not be fetched")
-        except RT.Gone:
-            pass
-    finally:
-        RT.lookup = lambda k: sp
     ok("fetch of a key gone from the hub queue and the experiment table: fetched by the recipe and params it was sent with; no staging record either → Gone")
 
     relay.write_status(NAME, relay.remote_status(NAME), ST.load_state())
@@ -1648,19 +1642,14 @@ def test_e2e_path(pre):
     TN.wb(os.path.join(D, os.path.dirname(sp["out"]), "plans.json"), b"{}")
     log = S.safe(sp["key"]) + "__9_part1.log"
     TN.wb(os.path.join(D, "logs", "tasks", log), b"log")
-    try:
+    with raises_regex(relay.RelayError, "not done"):
         RT.fetch(NAME, sp["key"], say=lambda m: None)
-        raise AssertionError("missing .done should report not done")
-    except relay.RelayError as e:
-        assert "not done" in str(e), e
     assert not os.path.exists(os.path.join(TN.ROOT, sp["out"]))
     os.symlink("/etc/hostname", os.path.join(D, sp["out"], "outside"))
     TN.wb(os.path.join(D, sp["out"], ".done"), b"")
-    try:
+    with raises_regex(relay.RelayError, "pointing elsewhere") as err:
         RT.fetch(NAME, sp["key"], say=lambda m: None)
-        raise AssertionError("a link outside the data dir should fail")
-    except relay.RelayError as e:
-        assert "pointing elsewhere" in str(e) and "outside" in str(e), e
+    assert "outside" in str(err.exception), err.exception
     assert not os.path.exists(os.path.join(TN.ROOT, sp["out"]))
     os.remove(os.path.join(D, sp["out"], "outside"))
     RT.fetch(NAME, sp["key"], say=lambda m: None)
@@ -1694,11 +1683,8 @@ def test_e2e_path(pre):
        "the other task's inputs stay")
 
     for bad in ("/etc", "a/../../x", "in", "a/b/../c/d", "a/b/..", ""):
-        try:
+        with raises(relay.RelayError, msg=bad):
             ST.safe_rel(bad)
-            raise AssertionError(bad)
-        except relay.RelayError:
-            pass
     ok("paths to remove or build stay inside the data dir and are at least two levels deep")
     return sp
 
@@ -1735,12 +1721,9 @@ def test_ws():
             sp = specs[WS.key_of(os.path.realpath(ws), n)]
             key = sp["key"]
             relay.taskq.ST().claim_new(key, dict(worker=NAME))
-            pushes, real_op = [], RM.store_op
-            RM.store_op = lambda op, a, **kw: (pushes.append(a) if op == "push" else None) or real_op(op, a, **kw)
-            try:
+            with patch.object(RM, "store_op", wraps=RM.store_op) as store:
                 assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
-            finally:
-                RM.store_op = real_op
+            pushes = [args[1] for args, _ in store.call_args_list if args[0] == "push"]
             assert pushes and all(p.get("copy") for p in pushes), "a workspace copy is pushed as a copy, never hard-linked"
             sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
             copy = os.path.join(D, sp["out"])
@@ -1803,11 +1786,8 @@ def test_ws_links():
     relay.taskq.ST().claim_new(k1, dict(worker=NAME))
     real_op = RM.op
     with patched(RM, op=lambda n, what, *a, **kw: real_op(n, "ws_links_unknown" if what == "ws_links" else what, *a, **kw)):
-        try:
+        with raises_regex((RuntimeError, RT.RelayError), "usage"):
             RT.stage(NAME, k1, nice=5, say=lambda m: None)
-            raise AssertionError("an executor without ws_links must fail the stage")
-        except (RuntimeError, RT.RelayError) as e:
-            assert "usage" in str(e), e
     assert os.path.isfile(os.path.join(copy, "keep.txt")) and not os.path.lexists(os.path.join(copy, "in", "f.txt"))
     assert k1 not in ST.keys_of(ST.load_state(), NAME) and k1 not in RM.op(NAME, "states", None) and not os.path.exists(os.path.join(ws1, proto.WS_SENT))
     ok("workspace links: an executor whose bundle has no ws_links fails the stage loudly; the copy placed halfway has no links, no "
@@ -2142,20 +2122,12 @@ def test_err_tail():
     def op_fail(*a, **kw):
         raise RuntimeError("site_ops failed on that machine (1): x")
     with patched(RT, lookup=lambda k: dict(key=k, out="out/k", done=[], recipe="toy", params={})), \
-            patched(ST, keys_of=lambda st, n: {"k": dict(outs=["out/k"])}), \
-            patched(RM, op=lambda *a, **kw: dict(done=True, bad=[], items=[], links=[]), store_op=op_fail):
-        try:
+            patched(ST, keys_of=lambda st, n: {"k": dict(outs=["out/k"])}):
+        with patched(RM, op=lambda *a, **kw: dict(done=True, bad=[], items=[], links=[]), store_op=op_fail), raises(RT.RelayError) as err:
             RT.fetch(NAME, "k", say=lambda m: None)
-            raise AssertionError("a failed store pull should raise RelayError")
-        except RT.RelayError as e:
-            assert "to the store" in str(e) and "site_ops failed" in str(e), e
-    with patched(RT, lookup=lambda k: dict(key=k, out="out/k", done=[], recipe="toy", params={})), \
-            patched(ST, keys_of=lambda st, n: {"k": dict(outs=["out/k"])}), patched(RM, op=op_fail):
-        try:
+        assert "to the store" in str(err.exception) and "site_ops failed" in str(err.exception), err.exception
+        with patched(RM, op=op_fail), raises_regex(RT.RelayError, "could not list outputs of k"):
             RT.fetch(NAME, "k", say=lambda m: None)
-            raise AssertionError("failing to list remote outputs should raise RelayError")
-        except RT.RelayError as e:
-            assert "could not list outputs of k" in str(e), e
     ok("fetch: failing to list remotely or pull on the store raises RelayError (like not done or no record), so callers handle one error")
 
 
@@ -2333,7 +2305,7 @@ def test_parallel_same_target(sp):
     executor runs one at a time, so the files are pushed once and the second finds them there."""
     import threading
     RT.lookup = lambda k: sp
-    calls, real_op, real_store, errs = [], RM.op, RM.store_op, []
+    calls, real_op, real_store = [], RM.op, RM.store_op
 
     def op(name, what, *a, **kw):
         r = real_op(name, what, *a, **kw)
@@ -2350,19 +2322,11 @@ def test_parallel_same_target(sp):
         calls.append(("pushed", 0, threading.get_ident()))
         return r
 
-    def one():
-        try:
-            RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
-        except Exception as e:  # noqa: BLE001
-            errs.append(e)
-    with patched(RM, op=op, store_op=store_op):
-        ths = [threading.Thread(target=one) for _ in range(2)]
-        for t in ths:
-            t.start()
-        for t in ths:
-            t.join()
     try:
-        assert not errs, errs
+        with patched(RM, op=op, store_op=store_op), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(RT.stage, NAME, sp["key"], add=False, say=lambda m: None) for _ in range(2)]
+            for job in jobs:
+                job.result()
         assert [c[:2] for c in calls] == [("have", calls[0][1]), ("push", calls[0][1]), ("pushed", 0), ("have", 0)] and calls[0][1] > 0, calls
         assert calls[3][2] != calls[0][2], calls
     finally:
@@ -2403,12 +2367,9 @@ def test_stage_limits(sp):
                 raise RuntimeError(f"place failed on {name} (124): timed out")
             return real_op(name, what, data, timeout, **kw)
         RT.drop_remote(NAME, sp["key"], gone=True)
-        with patched(RM, op=slow):
-            try:
-                RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
-                raise AssertionError("no error")
-            except relay.RelayError as e:
-                assert "will retry" in str(e) and "place" in str(e), e
+        with patched(RM, op=slow), raises_regex(relay.RelayError, "will retry") as err:
+            RT.stage(NAME, sp["key"], add=False, say=lambda m: None)
+        assert "place" in str(err.exception), err.exception
         assert RT.lock_holder(NAME) is None and sp["key"] not in ST.keys_of(ST.load_state(), NAME)
         ok("staging: a file check that runs out of time is a RelayError (retried), not a crash; the lock is let go, nothing recorded")
 
@@ -2643,7 +2604,6 @@ def test_deploy_safety():
     """Push bundles: a partial transfer installs nothing and leaves current alone; re-pushing an existing old bundle does not
     delete it in the same run; concurrent pushes leave current pointing at a complete bundle."""
     import tarfile
-    import threading
     src = os.path.join(T, "ds_src")
     n_files = 200
     for i in range(n_files):
@@ -2651,21 +2611,12 @@ def test_deploy_safety():
     full = lambda r, b: sum(len(fs) for _, _, fs in os.walk(os.path.join(r, "code", b)))  # noqa: E731
     tb = subprocess.run(["tar", "-C", src, "-cf", "-", "."], capture_output=True, check=True).stdout
     at = tarfile.open(fileobj=io.BytesIO(tb)).getmembers()[100].offset  # break between two files: tar does not complain
-    cut = os.path.join(T, "cut_ssh")
-    with open(cut, "w") as f:
-        f.write(f"#!/bin/bash\nhead -c {at} | {FAKE} \"$@\"\n")
-    os.chmod(cut, 0o755)
+    cut = fake_ssh("cut_ssh", f'head -c {at} | {FAKE} "$@"')
     r = fixture.tmpdir(dir=T, prefix="ds_")
     with mpatch(NAME, root=r):
         relay.deploy(NAME, "good", src)
-        os.environ["TASKQ_SSH"] = cut
-        try:
+        with patch.dict(os.environ, TASKQ_SSH=cut), raises(RuntimeError):
             relay.deploy(NAME, "half", src)
-            raise AssertionError("a partial transfer should fail")
-        except RuntimeError:
-            pass
-        finally:
-            os.environ["TASKQ_SSH"] = FAKE
         assert os.readlink(os.path.join(r, "code", "current")) == "good" and not os.path.exists(os.path.join(r, "code", "half")), \
             os.listdir(os.path.join(r, "code"))
         ok("push bundle: partial transfer → fail, install nothing, leave current alone")
@@ -2681,20 +2632,13 @@ def test_deploy_safety():
         ok("re-push an old bundle already over there (rollback): switch to it and do not prune it in the same run")
 
     r = fixture.tmpdir(dir=T, prefix="ds_")
-    with mpatch(NAME, root=r):
-        errs = []
-
-        def go(b):
-            try:
-                relay.deploy(NAME, b, src)
-            except Exception as e:  # noqa: BLE001
-                errs.append(e)
+    with mpatch(NAME, root=r), ThreadPoolExecutor(4) as pool:
         for _ in range(3):
-            th = [threading.Thread(target=go, args=(b,)) for b in ("x", "x", "y", "y")]
-            [t.start() for t in th]
-            [t.join() for t in th]
+            jobs = [pool.submit(relay.deploy, NAME, b, src) for b in "xxyy"]
+            for job in jobs:
+                job.result()
             cur = os.readlink(os.path.join(r, "code", "current"))
-            assert not errs and full(r, cur) == n_files and all(full(r, b) == n_files for b in "xy"), (errs, cur, full(r, cur))
+            assert full(r, cur) == n_files and all(full(r, b) == n_files for b in "xy"), (cur, full(r, cur))
     ok("concurrent pushes (same and different bundles): all complete, current points at a complete bundle")
 
 
@@ -2706,14 +2650,9 @@ def test_site_status_format():
                                              dict(key="a/c", nice=0, state="done", note="", spec=sp)]),
               free=5e9, bundle="b1", squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"],
                                              ["3", "c", "PENDING", "0:00", "q", "(Priority)"]])
-    saved = relay.remote_status
     buf = io.StringIO()
-    try:
-        relay.remote_status = lambda name, ws=(): rs
-        with contextlib.redirect_stdout(buf):
-            assert relay.main(["status", M.executors()[0]]) == 0
-    finally:
-        relay.remote_status = saved
+    with patched(relay, remote_status=lambda name, ws=(): rs), contextlib.redirect_stdout(buf):
+        assert relay.main(["status", M.executors()[0]]) == 0
     out = buf.getvalue()
     assert out.startswith(taskq.queue_text(rs["taskq"]) + "\n"), out
     lines = taskq.queue_text(rs["taskq"]).splitlines()

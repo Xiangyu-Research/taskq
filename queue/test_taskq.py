@@ -1258,6 +1258,7 @@ with open(tlog, "w") as f:
     f.write("job w9-5_1 @ n1, task=x/t1, part 1, env stats, code c1, 2026-01-01 00:00:00\n")
     f.writelines(f"step {i}\n" for i in range(80))
     f.write("epoch 3:  10%|#  |\repoch 3:  55%|#####  |\n" + "y" * 900 + "\n")
+    f.write("API_KEY=abc123\nAuthorization: Bearer private\npassword=pass word\n")
     f.write("Traceback (most recent call last):\nRuntimeError: CUDA out of memory\n")
     f.write(time.strftime("%F %T") + " " + proto.LOG_ENDED_FMT % (1, "after 3 s") + "\n")
 rc, _ = tqx("release", "--worker", "w9", "--token", held["x/t1"], "--failed", "exit 1 after 3 s", "x/t1")
@@ -1267,6 +1268,7 @@ check("release --failed: failtail holds the end of the claim's part log (log tag
       rc == 0 and ft["log"] == os.path.basename(tlog) and ft["job"] == "w9" and len(ft["lines"]) <= proto.FAIL_TAIL_LINES
       and max(map(len, ft["lines"])) <= proto.FAIL_TAIL_WIDTH and "epoch 3:  55%|#####  |" in ft["lines"] and "step 79" in ft["lines"]
       and "step 0" not in ft["lines"] and sum(len(x) + 1 for x in ft["lines"]) <= proto.FAIL_TAIL_BYTES)
+check("redact sensitive lines before writing failure records", ft["lines"].count("[redacted]") == 3 and "abc123" not in str(ft))
 check("the reason is the last line that is not the runner's own", taskq.tail_reason(ft) == "RuntimeError: CUDA out of memory")
 _st = dict(ft, lines=["epoch 3", "the command exited but left processes in its session, stopping them"],
            why="stalled: no output for 95 min (limit 30 min); stalled 2 times within 7 d")

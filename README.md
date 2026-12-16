@@ -150,7 +150,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
 | `taskq set` | explicitly update an unassigned task’s parameters |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
-| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: each training part (part logs), event log rows about it, its hub jobs |
+| `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: training history, events and jobs. Text output on the Hub includes a recent executor log snapshot unless you specify `--data` |
 | `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: the tasks whose key or label holds every word, their counts first) |
 | `taskq stop` | stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts) |
 | `taskq resume` | undo a stop |
@@ -222,7 +222,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
 | `taskq path` | show account paths, or print one (`[NAME] [--machine MACHINE]`) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
-| `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |
+| `taskq self update` | fast-forward a clean checkout to origin/main (up to 5 fetch attempts) |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self export` | snapshot a trusted project into a new directory for review and migration |
@@ -248,7 +248,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq internal stage` | transfer data and add to the executor queue |
 | `taskq internal fetch` | fetch finished tasks (into the store) |
 | `taskq internal archive` | archive results from the store to the backup machine |
-| `taskq internal backup` | copy a backup machine's `backup_paths` from the store there now (passes do it every `BACKUP_EVERY`) |
+| `taskq internal backup` | copy `backup_paths` now (each `machine:/path` maps to `<backup>/machine/path`). Use `--full` to recheck all destination metadata |
 | `taskq internal pass` | one scheduling pass (taskq hub run starts these; `--progress`: observe only, `--housekeep`: daily upkeep) |
 
 <!-- /commands -->

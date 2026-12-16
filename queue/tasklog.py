@@ -10,8 +10,8 @@ exit code, not started, GPU never free, stopped as stalled; with none, a log upd
 otherwise it has no end record. path is the log's full path; other content in the log (the task's own output) is the user's
 to read.
 Data dir: --data, else cfg.data_dir(). On the hub, parts trained on executors appear only after the fetch (the fetch brings
-this task's part logs); for parts still on an executor see taskq status --all --json's parts, or taskq log <key> --data
-<root>/data there.
+this task's part logs). Before fetch, show --log includes the last executor snapshot in text mode.
+The fixed JSON and --data forms always describe the specified data directory.
 The event log (hub database) and the hub's jobs (stage, fetch, archive; queue/jobs.py) exist only on the hub; elsewhere they
 are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
@@ -27,6 +27,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+from common import open_log  # noqa: E402
 import proto  # noqa: E402
 
 HEAD = re.compile(proto.LOG_HEAD)
@@ -63,7 +64,11 @@ def log_files(key, data):
 def parse(path, key, now=None):
     """One part log -> [parts] (proto.TASKLOG_ATTEMPT)."""
     out, cur = [], None
-    with open(path, errors="replace") as f:
+    try:
+        log = open(path, errors="replace", opener=open_log)
+    except OSError:
+        return []
+    with log as f:
         for ln in f:
             ln = ln.rstrip("\n")
             m = HEAD.match(ln)
@@ -85,16 +90,13 @@ def parse(path, key, now=None):
             if ln.startswith(proto.DONE_LINE):
                 t = re.search(proto.LOG_TS, ln)
                 cur.update(state="done", end=t.group(1) if t else cur["last"], exit=0)
-            elif STALLED.match(ln):
-                m = STALLED.match(ln)
+            elif m := STALLED.match(ln):
                 cur.update(state="stalled", end=m.group(1), note=m.group(2))
-            elif ENDED.match(ln):
-                m = ENDED.match(ln)
+            elif m := ENDED.match(ln):
                 rc, rest = int(m.group(2)), m.group(3)
                 st = "unreadable" if rest.startswith(proto.LOG_UNREADABLE) else ("not_done" if rc == 0 else "failed")
                 cur.update(state=st, end=m.group(1), exit=rc)
-            elif NOT_STARTED.match(ln):
-                m = NOT_STARTED.match(ln)
+            elif m := NOT_STARTED.match(ln):
                 cur.update(state="not_started", end=m.group(1), note=m.group(2))
     if out and out[-1]["state"] is None:
         try:
@@ -173,6 +175,17 @@ def run(key, data=None, as_json=False, prog="taskq log"):
         print(json.dumps(r, ensure_ascii=False))
     else:
         show(r)
+        if not data:
+            try:
+                import hubstate
+            except ImportError:  # executor bundles have no hub database
+                return 0
+            for site, rec in hubstate.sites().items():
+                for name, lines in (rec.get("tails") or {}).get(key, {}).items():
+                    stamp = time.strftime("%F %T", time.localtime(rec["time"]))
+                    print(f"\n{site}  {name}  (snapshot {stamp})")
+                    for line in lines:
+                        print(f"  | {line}")
     return 0
 
 

@@ -13,12 +13,13 @@ import argparse
 import fnmatch
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -126,31 +127,6 @@ SMALL = (".json", ".csv", ".txt", ".yaml", ".yml")
 SMALL_MAX = 8 << 20  # tables listing the items of each data split run past 1 MB; data proper is not git-tracked
 PROJECT_FILE = cfg._project().NAME  # project description at the project repo root, included when present
 VERSION = BC + "/VERSION"  # short core commit; not part of the bundle name: hub-only core changes keep the name and executors keep the bundle
-SECRETS = [  # look-alike secrets: a bundle holding one is refused (tokens with a fixed prefix; bare hex keys only next to their name)
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),  # GitHub
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{60,}"),
-    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),  # GitLab
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key id, and the secret key next to its name
-    re.compile(r"(?i)\baws_secret_access_key\b[\"'\]]*\s*[:=]\s*[\"']?[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),  # Slack
-    re.compile(r"\bhooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{20,}"),
-    re.compile(r"\bdiscord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{60,}"),
-    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b"),  # Telegram bot
-    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}"),  # OpenAI, Anthropic
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),  # Google API key, OAuth client secret
-    re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{28}\b"),
-    re.compile(r"\btk_[a-z0-9]{29}\b"),  # ntfy
-    re.compile(r"\bhf_[A-Za-z0-9]{34}\b"),  # Hugging Face (user and older org tokens)
-    re.compile(r"\bapi_org_[A-Za-z0-9]{34}\b"),
-    re.compile(r"(?i)\bwandb_api_key\b[\"'\]]*\s*[:=]\s*[\"']?(?:local-)?[0-9a-f]{40}\b"),  # Weights & Biases (40 hex) by name
-    re.compile(r"(?i)\bwandb\.login\([^)]*\bkey\s*=\s*[\"'](?:local-)?[0-9a-f]{40}\b"),
-    re.compile(r"(?i)\bapi\.wandb\.ai\b.*\bpassword\s+(?:local-)?[0-9a-f]{40}\b"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),  # npm, PyPI
-    re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"),
-    re.compile(r"\b[rs]k_live_[0-9A-Za-z]{24,}\b"),  # Stripe
-    re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT
-]
 
 
 class BundleError(Exception):
@@ -424,7 +400,7 @@ def secret_hits(files):
     out = []
     for f, (text, *_) in sorted(files.items()):
         for n, ln in enumerate(text.split("\n"), 1):
-            out += [(f, n, m.group(0)[:12]) for rx in SECRETS for m in rx.finditer(ln)]
+            out += [(f, n, m.group(0)[:12]) for rx in proto.SECRETS for m in rx.finditer(ln)]
     return out
 
 
@@ -477,6 +453,25 @@ def bundle_id(files):
     return h.hexdigest()[:16]
 
 
+def pack_worker(queue):
+    """Zip the checked sources once. Old workers still probe consume.py before switching."""
+    entry = queue / "consume.py"
+    if not entry.exists() or "worker.pyz" not in entry.read_text():
+        return  # building an older core
+    plugins = queue / "consumers"
+    app = queue / "worker.pyz"
+    app.write_bytes(b"#!/usr/bin/env python3\n")
+    with zipfile.ZipFile(app, "a") as z:
+        for src in [entry, *sorted(plugins.glob("*.py"))]:
+            name = "__main__.py" if src == entry else f"consumers/{src.name}"
+            z.writestr(zipfile.ZipInfo(name), src.read_bytes(), zipfile.ZIP_DEFLATED)
+            if src != entry:
+                src.unlink()
+    plugins.rmdir()
+    app.chmod(0o755)
+    entry.write_text('import os, runpy\nrunpy.run_path(os.path.join(os.path.dirname(__file__), "worker.pyz"), run_name="__main__")\n')
+
+
 def build(commit="origin/main", out=None, core=CORE_REF, config=None):
     """Build a bundle → (bundle name, path). commit=None: read the worktree (tests only). Reuse a bundle with the same name
     (touch it; prune uses the mtime to decide age)."""
@@ -497,6 +492,7 @@ def build(commit="origin/main", out=None, core=CORE_REF, config=None):
                 f.write(text)
             os.chmod(p, 0o755 if exe else 0o644)
         check(tmp, sorted(files))
+        pack_worker(Path(tmp) / BC / "queue")
         os.chmod(tmp, 0o755)
         os.rename(tmp, path)
     except BaseException:

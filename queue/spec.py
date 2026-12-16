@@ -28,6 +28,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -446,7 +447,7 @@ def is_done(s, root):
     A missing file means not done; other read failures (disk gone) raise OSError and are not treated as not done."""
     fd = out_dir(s, root)
     os.stat(root)
-    return done_with(outputs(s), lambda a: _C.exists(os.path.join(fd, a)))
+    return not P.done_missing(P.done_items(s.get("done")), lambda a: _C.exists(os.path.join(fd, a)))
 
 
 def log_age(s, root):
@@ -797,7 +798,7 @@ def progress_cache(root, seen=None, now=None):
     return None
 
 
-SEGLOG_FLUSH = 100  # seg_logs saves its cache after this many logs read, so a scan cut short by collect's wait still makes progress
+SEGLOG_FLUSH = 100  # first checkpoint, then double the interval to bound total bytes written on a cold scan
 
 
 def part_key(name, keys):
@@ -821,6 +822,7 @@ def seg_logs(root, specs=()):
     except Exception:  # noqa: BLE001
         old = {}
     new, out, n = {}, [], 0
+    flush = SEGLOG_FLUSH
 
     def save():
         try:
@@ -828,17 +830,19 @@ def seg_logs(root, specs=()):
         except OSError:
             pass
 
-    logs = sorted(glob.glob(os.path.join(root, P.TASK_LOGS, f"*_{P.LOG_PART}*.log")))
+    logs = fnmatch.filter(part_logs(root), f"*_{P.LOG_PART}*.log")
     if not logs:
         try:
             os.remove(path)
         except OSError:
             pass
         return []
-    for p in logs:
-        name = os.path.basename(p)
+    for name in logs:
+        p = os.path.join(root, P.TASK_LOGS, name)
         try:
-            st = os.stat(p)
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                continue
         except OSError:
             continue
         sz, mt = st.st_size, st.st_mtime_ns
@@ -850,14 +854,16 @@ def seg_logs(root, specs=()):
         else:
             first, trained, marks = "", False, marks or []
             try:
-                with open(p, errors="replace") as f:
-                    first = f.readline().strip()
+                with open(p, errors="replace", opener=_C.open_log) as f:
+                    header = f.readline(2048).strip()
+                    first = P.log_line(header) if header.startswith("job ") else ""
                     trained = any(line.startswith(P.DONE_LINE) or any(x in line for x in marks) for line in f)
-            except Exception:  # noqa: BLE001
-                pass
+            except OSError:
+                continue
             n += 1
-            if n % SEGLOG_FLUSH == 0:
+            if n == flush:
                 save()
+                flush *= 2
         new[name] = [sz, mt, first, trained, marks]
         out.append(dict(name=name, first=first, trained=trained))
     if n or set(old) != set(new):

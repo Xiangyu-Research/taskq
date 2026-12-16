@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -81,7 +83,7 @@ class Help(unittest.TestCase):
                 commands.update({(name, sub): cmd for sub, cmd in node.cmds.items()})
 
         def help_text(flag):
-            if isinstance(node, m.Cmd) and node.own_help:
+            if isinstance(node, m.Cmd) and node.usage is None:
                 r = taskq(*path, flag)
                 return r.returncode, r.stdout, r.stderr
             return fixture.capture(m.main, [*path, flag])
@@ -232,15 +234,10 @@ class Routing(unittest.TestCase):
         fixture.use()
         os.environ.update(TASKQ_DIR=TQ, TASKQ_DATA=DATA)
         m = cli()
-        calls = []
-        saved = m.script
-        try:
-            m.script = lambda rel, argv, prog: calls.append((rel, argv)) or 0
-            for argv in (["plan"], ["plan", "-n"]):
-                self.assertEqual(m.main(argv), 0)
-        finally:
-            m.script = saved
-        self.assertEqual(calls, [(os.path.join("monitor", "health.py"), ["-n"])] * 2)
+        with mock.patch.object(m, "health", return_value=0) as health:
+            for args in ([], ["-n"], ["--dry-run"]):
+                self.assertEqual(m.main(["plan", *args]), 0)
+                health.assert_called_with(["-n"], "taskq plan")
 
 
 class Errors(unittest.TestCase):
@@ -408,7 +405,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(db.execute("SELECT count(*) FROM task").fetchone()[0], 1)
 
     def test_in_hub(self):
-        from unittest import mock
         origin, repo = os.path.join(T, "fwd-origin.git"), os.path.join(T, "fwd")
         g = dict(os.environ, **GIT)
         subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
@@ -518,9 +514,10 @@ class Project(unittest.TestCase):
             self.assertEqual((explicit.returncode, explicit.stdout, explicit.stderr), (0, want, ""), name)
 
     def test_account_export(self):
-        from pathlib import Path
+        import proto
         home = Path(T) / "account"
         root = home / ".taskq"
+        wake = root / "hub" / "state" / proto.WAKE
         target = root / "workflows" / "workflow.json"
         r = taskq("--project", PROJ, "self", "export", str(root))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -542,9 +539,12 @@ class Project(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("would add", r.stdout)
         self.assertFalse((home / "queue" / "tasks.jsonl").exists())
+        self.assertFalse(list(wake.glob("cmd.submit.*")))
         self.assertEqual(account("submit", "other.json", *args).returncode, 2)
+        before_wakes = set(wake.glob("cmd.submit.*"))
         r = account("submit", *args)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(set(wake.glob("cmd.submit.*")) - before_wakes), 1)
         self.assertEqual(len((home / "queue" / "tasks.jsonl").read_text().splitlines()), 1)
         self.assertEqual(account("--no-project", "status", "--json").returncode, 0)
         target.write_text(json.dumps(dict(version=1, settings={"state": "/x"}, tables=[])))
@@ -631,9 +631,16 @@ class Self(unittest.TestCase):
         g("add", "-A")
         g("commit", "-qm", "v2")
         v2 = g("rev-parse", "--short", "HEAD").stdout.strip()
+        # Another fetch may leave multiple merge candidates. Updating must neither use nor overwrite them.
+        fetched = Path(dest, ".git", "FETCH_HEAD")
+        other = g("rev-parse", "HEAD~1").stdout.strip()
+        previous = f"{other}\t\tother\n{other}\t\tsecond\n"
+        fetched.write_text(previous)
+        g("tag", "main", other)  # The release branch wins even when a same-named tag exists.
         r = taskq("self", "update", exe=link, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(v2, r.stderr)
+        self.assertEqual(fetched.read_text(), previous)
         self.assertEqual(taskq("self", "version", exe=link).stdout.strip(), v2)
         r = subprocess.run(["bash", os.path.join(CORE, "install.sh")], env=ienv, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, "installing again is fine")

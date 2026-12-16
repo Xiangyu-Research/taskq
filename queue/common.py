@@ -31,6 +31,16 @@ def walk_files(top, skip=()):
                 yield e.path, st
 
 
+def open_log(path, flags):
+    """Opener shared by log readers. Never follow a log link or block opening a pipe."""
+    import stat
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("not a regular log file")
+    return fd
+
+
 def tmp_of(path):
     """Name of a half-written path (same dir, with pid, ending in proto.TMP): rename over it when done."""
     return f"{path}.{os.getpid()}{_proto().TMP}"
@@ -292,32 +302,32 @@ def gpu_query(*q, timeout=60):
 
 
 def du(paths, skip_top=(), follow=False, seen=None):
-    """Disk used (bytes) by paths (files or dirs): hardlinks count once -> (total, the part outside skip_top).
-    skip_top: top-level names under the first path (such as the root's code) are not counted in the second number.
-    follow: symlinks count as their target's content (how much to transfer: the content is transferred); otherwise not."""
+    """Allocated bytes (total, outside skip_top subtrees). Charge each file to its first path, even across calls sharing seen."""
+    import stat
     used, rest = 0, 0
-    if seen is None:
-        seen = set()  # share across calls to count hard links only once
+    seen = set() if seen is None else seen
+    visited = set()
     for top in paths:
-        if os.path.isfile(top) and (follow or not os.path.islink(top)):
-            walk = [(os.path.dirname(top), [], [os.path.basename(top)])]
-        else:
-            walk = os.walk(top, followlinks=follow)
-        for dp, _, fns in walk:
-            first = os.path.relpath(dp, top).split(os.sep)[0]
+        walk = [(os.path.dirname(top), [], [os.path.basename(top)])] if os.path.isfile(top) else os.walk(top, followlinks=follow)
+        for dp, dirs, fns in walk:
+            if follow and dirs:  # os.walk does not guard against symlink cycles
+                target = os.path.realpath(dp)
+                if target in visited:
+                    dirs.clear()
+                    continue
+                visited.add(target)
+            skip = skip_top and os.path.relpath(dp, top).split(os.sep, 1)[0] in skip_top
+            prefix = os.path.join(dp, "")
             for f in fns:
-                p = os.path.join(dp, f)
                 try:
-                    x = os.stat(p) if follow else os.lstat(p)
+                    x = os.stat(prefix + f, follow_symlinks=follow)
                 except OSError:
                     continue
-                if not os.path.isfile(p) or os.path.islink(p) and not follow:
-                    continue
-                if (x.st_dev, x.st_ino) in seen:
+                if not stat.S_ISREG(x.st_mode) or (x.st_dev, x.st_ino) in seen:
                     continue
                 seen.add((x.st_dev, x.st_ino))
                 used += x.st_blocks * 512
-                if first not in skip_top:
+                if not skip:
                     rest += x.st_blocks * 512
     return used, rest
 

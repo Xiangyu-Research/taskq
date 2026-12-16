@@ -301,8 +301,8 @@ HUB_STEP = 60                # hub run's own step (taskq site setup when needed,
 HUB_LATE = 3 * HUB_STEP      # taskq hub run --check (the container's health check) fails when the last step is older than this
 JOB_KEEP = 24 * 3600         # an ended job is pruned this long after it ended, unless it is the newest of its name and failed
 EVENTS_BACK = 24 * 3600      # taskq events without --since, -n or --key reaches back this far
-DEBOUNCE = 3                 # hub run starts a pass this long after the first wake it has not handled (a burst of commands makes one pass)
-PASS_GAP = 20                # hub run starts a pass at least this long after the last one ended
+DEBOUNCE = 3                 # merge background wakes for this long (commands and manual pokes skip this wait)
+PASS_GAP = 20                # minimum gap after a busy lock or before a background pass
 CRASH_BACKOFF = (60, 30 * 60)  # a pass that failed is tried again after the first wait, doubled each time up to the second
 PASS_EVERY = 5 * 60          # hub run starts a pass this long after the last one started, whether or not anything woke it
 PROGRESS_EVERY = 30 * 60     # while tasks run, a progress pass (observation only) runs this often
@@ -310,6 +310,7 @@ GIT_EVERY = 5 * 60           # hub run checks the core's and the project's origi
 GIT_ALERT = 2 * 3600         # hub run reports failing origin checks once they have failed this long
 HOUSEKEEP_EVERY = 24 * 3600  # daily upkeep: drop input file lists no record names, compact the hub database, prune bundles
 BACKUP_EVERY = 24 * 3600     # a backup machine's backup_paths are copied there again this long after the last copy started
+BACKUP_VERIFY_EVERY = 7 * 86400  # recheck backup destinations even for unchanged source files
 HEARTBEAT_EVERY = 10 * 60    # TASKQ_HEARTBEAT is fetched this often while hub run is healthy
 PROBLEM_KEEP = 24 * 3600     # a problem that went away is remembered this long: back within it, it is listed again but not pushed
                              # again (unless it got worse); back later it is a new problem (pushed again)
@@ -318,7 +319,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
-           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
+           "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "BACKUP_VERIFY_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
            "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
@@ -890,10 +891,49 @@ TASKLOG_STATES = dict(
     ended="no end record (stopped, released or the job ended)",
 )
 
+SECRETS = [  # look-alike secrets: a bundle holding one is refused (tokens with a fixed prefix; bare hex keys only next to their name)
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),  # GitHub
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{60,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),  # GitLab
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key id, and the secret key next to its name
+    re.compile(r"(?i)\baws_secret_access_key\b[\"'\]]*\s*[:=]\s*[\"']?[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),  # Slack
+    re.compile(r"\bhooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{20,}"),
+    re.compile(r"\bdiscord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{60,}"),
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b"),  # Telegram bot
+    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}"),  # OpenAI, Anthropic
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),  # Google API key, OAuth client secret
+    re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{28}\b"),
+    re.compile(r"\btk_[a-z0-9]{29}\b"),  # ntfy
+    re.compile(r"\bhf_[A-Za-z0-9]{34}\b"),  # Hugging Face (user and older org tokens)
+    re.compile(r"\bapi_org_[A-Za-z0-9]{34}\b"),
+    re.compile(r"(?i)\bwandb_api_key\b[\"'\]]*\s*[:=]\s*[\"']?(?:local-)?[0-9a-f]{40}\b"),  # Weights & Biases (40 hex) by name
+    re.compile(r"(?i)\bwandb\.login\([^)]*\bkey\s*=\s*[\"'](?:local-)?[0-9a-f]{40}\b"),
+    re.compile(r"(?i)\bapi\.wandb\.ai\b.*\bpassword\s+(?:local-)?[0-9a-f]{40}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),  # npm, PyPI
+    re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"),
+    re.compile(r"\b[rs]k_live_[0-9A-Za-z]{24,}\b"),  # Stripe
+    re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT
+]
+
+
+LOG_SECRET = re.compile(r"""(?i)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential)["'\]]*\s*[:=]|\bbearer\s+|://[^/\s]+:[^/\s]+@|--(?:password|token|api-key)\s""")
+
+
+def log_line(line):
+    """Drop the whole line on a credential match. Do this before clipping any value."""
+    if LOG_SECRET.search(line) or any(rx.search(line) for rx in SECRETS):
+        return "[redacted]"
+    return "".join(c for c in line if c.isprintable() or c == "\t")
+
+
 # failtail/<key> (QUEUE["failtail"]): a task's failure record, the one sign that it failed. release --failed writes it on the executor
 # (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
 # the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
 FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why")
+LIVE_TAIL_LINES = 8      # per active task or pad, refreshed on each executor probe
+LIVE_TAIL_LIMIT = 64 * 1024  # maximum UTF-8 text bytes per executor snapshot
 FAIL_TAIL_LINES = 50     # at most this many lines
 FAIL_TAIL_WIDTH = 300    # each cut to this many characters
 FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (oldest dropped first)

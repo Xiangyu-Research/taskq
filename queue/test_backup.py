@@ -10,6 +10,7 @@ The copy itself (tunnel.mirror, site_ops.py backup) is tested in sync/test_tunne
 import io
 import os
 import sys
+from pathlib import Path
 from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir(prefix="tqbackup")
-os.environ.update(TASKQ_MACHINE="hub", TASKQ_DB=os.path.join(T, "taskq.db"), TASKQ_LAST=os.path.join(T, "last"))
+os.environ.update(HOME=T, TASKQ_MACHINE="hub", TASKQ_DB=os.path.join(T, "taskq.db"), TASKQ_LAST=os.path.join(T, "last"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 import cfg  # noqa: E402
@@ -31,7 +32,7 @@ ok = fixture.ok
 NOW = 1_000_000_000.0
 DAY = P.BACKUP_EVERY
 BK = "site-slurm"
-M.MACHINES[BK]["backup_paths"] = ("/srv/demo/data", "/srv/demo/extra")
+M.MACHINES[BK]["backup_paths"] = ("hub:/srv/demo/data", "hub:/srv/demo/extra")
 
 
 def job(state, started, rc=None, jid="7", name=f"{P.BACKUP}:{BK}"):
@@ -72,6 +73,14 @@ M.paused = real_paused
 paths = M.MACHINES[BK].pop("backup_paths")
 ok("no backup_paths → not a target", B.targets(M) == [] and plan() == ([], {}))
 M.MACHINES[BK]["backup_paths"] = paths
+with patch.dict(M.MACHINES[BK], backup_paths="site-res:/runs"):
+    with patch.object(M, "paused", lambda n: n == "site-res"):
+        ok("a paused source defers its backup", plan() == ([], {}))
+    s = snap()
+    s["ok"]["site-res"] = False
+    ok("an unreachable source defers its backup", B.plan(s) == ([], {}))
+with patch.dict(M.MACHINES[BK], backup_paths="typo:/runs"):
+    ok("an unknown backup source raises a problem", not plan()[0] and P.alert_id("backup", "start", BK) in plan()[1])
 
 real_plan, real_add = B.plan, refill.add
 B.plan = lambda s, now=None: ([BK], {})
@@ -124,21 +133,122 @@ import relay_remote as RM  # noqa: E402
 import site_ops  # noqa: E402
 import schema  # noqa: E402
 
-M.MACHINES[BK]["backup_paths"] = "/srv/demo/data"
+M.MACHINES[BK]["backup_paths"] = "hub:/srv/demo/data"
 with patch.object(RM, "store_op", return_value=[]) as call, redirect_stdout(io.StringIO()):
     rc = B.main(["run", BK])
-ok("one backup path stays one path in the store operation", rc == 0 and call.call_args.args[1]["paths"] == ["/srv/demo/data"])
-ok("a bare string is checked like its list form", list(schema.backup_errors("relative")) == list(schema.backup_errors(["relative"])) != [])
+ok("one backup path stays one path in the store operation", rc == 0 and call.call_args.args[1]["paths"] == ["hub:/srv/demo/data"])
+with patch.object(RM, "store_op", return_value=[]) as call, redirect_stdout(io.StringIO()):
+    rc = B.main(["run", BK, "--full"])
+ok("--full checks the backup target even for cached source entries", rc == 0 and call.call_args.args[1]["full"])
+
+
+def paths(items):
+    return schema.backup_paths(items, M.MACHINES, BK)
+
+
+ok("a bare string is checked like its list form", paths("relative") == paths(["relative"]) and paths("relative")[1])
 link = os.path.join(T, "root-link")
 os.symlink("/", link)
-for invalid in ("/", "//", "relative", link, "/other/" + os.path.basename(T), 42):
+for invalid in ("/", "//", "relative", "hub:" + link, "/other/" + os.path.basename(T), 42, "misspelled:/a", "site-res:/",
+                "site-res:relative", BK + ":/a", "site-res:/foo/../x", "hub:" + T):
     with patch.object(site_ops, "mods") as mods:
         try:
-            site_ops.op_backup(dict(paths=[T, invalid], to=BK, into="/archive"))
+            site_ops.op_backup(dict(paths=["hub:" + T, invalid], to=BK, into="/archive"))
         except site_ops.Bad:
             pass
         else:
             raise AssertionError(invalid)
         ok(f"invalid backup path {invalid}: refuse the whole batch before transfer", not mods.called)
+
+for items in (["site-res:/a", "site-res:/a/b"], ["hub:/x", "/srv/hub"], ["site-res:/x", "site-res:/x/"]):
+    ok(f"overlap or collision: {items}", paths(items)[1])
+
+# Simulate source and destination nodes under the fixture directory without network or a home-directory fallback.
+tunnel = site_ops.mods()[3]
+dest = Path(T, "archive")
+left, right = (Path(T, n, "runs") for n in ("a", "b"))
+for d in (left, right):
+    d.mkdir(parents=True)
+    (d / "one").write_text(d.parent.name)
+(left / "other").symlink_to(right / "one")
+account = Path(T, "account")
+items = [f"site-res:{left}", f"site-res:{right}", f"hub:{left}", f"hub:{right}"]
+
+
+def remote(name, fn, top, *args, force_remote=False, **kw):
+    if fn == site_ops.backup_destinations:
+        import hashlib
+        lock = account / "backup-index" / (hashlib.sha256(name.encode()).hexdigest() + ".lock")
+        assert site_ops.C.flock(str(lock), wait=False) is None, "destination preflight must hold the batch lock"
+    if name == "site-res":
+        assert force_remote, "non-store sources may not share the store's file system"
+    return fn(top, *args)
+
+
+def transfer(name, src, dst, files, **kw):
+    if name == "site-res":
+        assert kw["force_remote"]
+    return tunnel.local_copy(src, dst, files, resolution=kw["resolution"])
+
+
+def copy(items, full=False):
+    with patch.object(tunnel, "remote", remote), patch.object(tunnel, "transfer", transfer), \
+            patch.dict(os.environ, TASKQ_STATE=str(account)), redirect_stderr(io.StringIO()):
+        return site_ops.op_backup(dict(paths=items, to=BK, into=str(dest), full=full))
+
+
+incoming = dest / "site-res" / left.relative_to("/")
+stored = dest / "hub" / right.relative_to("/")
+previous = dest / "runs"
+previous.mkdir(parents=True)
+(previous / "history").write_text("keep")
+inode = previous.stat().st_ino
+stored.parent.mkdir(parents=True)
+previous.rename(stored)
+report = copy(items)
+ok("qualified sources map to per-machine absolute paths, even with repeated basenames",
+   [r["path"] for r in report] == items and (incoming / "one").read_text() == "a"
+   and (dest / "hub" / left.relative_to("/") / "one").read_text() == "a")
+ok("adopt the moved directory in place", stored.stat().st_ino == inode and not previous.exists() and (stored / "one").read_text() == "b")
+ok("links are rewritten among copies from the same machine only",
+   (incoming / "other").resolve() == dest / "site-res" / right.relative_to("/") / "one"
+   and os.readlink(dest / "hub" / left.relative_to("/") / "other") == os.path.relpath(stored / "one", dest / "hub" / left.relative_to("/")))
+ok("indexes are independent", len(list(account.rglob("*.json"))) == 4 and all(r["cached"] for r in copy(items)))
+(incoming / "one").unlink()
+ok("forced check repairs missing files", copy(items, full=True)[0]["files"] == 1 and (incoming / "one").read_text() == "a")
+
+incoming.rename(incoming.with_name("previous"))
+ok("a missing destination tree is rechecked even with a fresh cache", copy(items)[0]["files"] == 1)
+(right / "one").unlink()
+copy(items[3:])
+copy(items[3:], full=True)
+ok("incremental and full rechecks preserve files removed before and after migration",
+   (stored / "history").read_text() == "keep" and (stored / "one").read_text() == "b")
+with patch.dict(M.MACHINES["hub"], backup_host="site-res"), patch.dict(M.MACHINES["site-res"], ssh=None):
+    with patch.object(tunnel, "mirror", wraps=tunnel.mirror) as mirror:
+        copy([items[0]])
+        ok("a mounted store source is read locally", mirror.call_args.kwargs["source"] is None)
+with patch.dict(M.MACHINES["hub"], backup_host="site-res"):
+    try:
+        M.backup_host()
+    except ValueError:
+        ok("a remote machine cannot own the local store mount", True)
+    else:
+        raise AssertionError("remote backup_host")
+old = dest / "site-slurm2"
+old.write_text("keep")
+escape = dest / "site-res" / account.relative_to("/")
+escape.symlink_to(stored)
+for invalid in (f"site-slurm2:{left}", f"site-res:{link}", f"site-res:{T}/missing", f"site-res:{account}", str(right)):
+    with patch.object(tunnel, "mirror") as mirror:
+        try:
+            copy([items[3], invalid])
+        except site_ops.Bad:
+            pass
+        else:
+            raise AssertionError(invalid)
+        ok(f"check all source and destination roots before copying: {invalid}", not mirror.called and old.read_text() == "keep")
+with patch.object(RM, "store_op") as call, patch.dict(M.MACHINES[BK], backup_paths=str(right)), redirect_stderr(io.StringIO()):
+    ok("manual runs reject bare paths before contacting the store", B.main(["run", BK]) == 2 and not call.called)
 
 fixture.finish()

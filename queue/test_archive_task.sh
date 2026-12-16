@@ -20,7 +20,8 @@ p = f"{t}/config/machines.py"
 s = open(p).read()
 inj = f"""
 import socket
-MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), data={t + '/hub'!r})
+MACHINES["hub"].update(hostname=re.escape(socket.gethostname().split(".")[0]), backup_host="physical", data={t + '/hub'!r})
+MACHINES["physical"] = dict(hostname="physical-host", ssh=None)
 MACHINES["site-slurm"].update(ssh="t-backup", backup={t + '/bk'!r})
 """
 open(p, "w").write(s + inj)
@@ -47,6 +48,7 @@ export TASKQ_CONFIG=$T/config HOME=$T/home PATH=$T/bin:$PATH TASKQ_DATA=$T/hub T
        TUNNEL_URL=http://127.0.0.1:$PORT TUNNEL_BIND=127.0.0.1:$PORT TUNNEL_LOCK=$T/lock TUNNEL_IDLE=3 TUNNEL_POLL=0.1 \
        TASKQ_SSH=$T/bin/ssh
 
+BKD=$T/bk/physical$T/hub
 KEY=D101_alpha/V_save/0 OUT=results/D101_alpha/V_save__PlanM__full/frag_0 SAFE=D101_alpha__V_save__0
 echo "$OUT/final.ckpt" > "$T/badrel"
 GOOD=$(head -c 20000 /dev/urandom | base64)
@@ -68,10 +70,10 @@ world() {
     touch -d '2026-11-01 10:00' "$T/hub/$OUT/final.ckpt" "$T/hub/$OUT/check/val.dat"
 }
 half() {  # final.ckpt is only half there on the backup (left by an interrupted transfer), everything else is there
-    mkdir -p "$T/bk/hub/$OUT"
-    cp -a "$T/hub/$OUT/." "$T/bk/hub/$OUT/"
-    head -c 1000 "$T/hub/$OUT/final.ckpt" > "$T/bk/hub/$OUT/final.ckpt"
-    touch -d '2026-11-02 10:00' "$T/bk/hub/$OUT/final.ckpt"
+    mkdir -p "$BKD/$OUT"
+    cp -a "$T/hub/$OUT/." "$BKD/$OUT/"
+    head -c 1000 "$T/hub/$OUT/final.ckpt" > "$BKD/$OUT/final.ckpt"
+    touch -d '2026-11-02 10:00' "$BKD/$OUT/final.ckpt"
 }
 A() { bash "$HERE/archive_task.sh" --spec "$SPEC" "$@"; }
 
@@ -80,8 +82,11 @@ A --dry-run > "$T/o0" 2>&1; rc=$?
 check "dry-run: exit 0, nothing written to the backup, says what it would copy" "(( rc == 0 )) && [[ -z \$(ls -A '$T/bk') ]] && grep -q 'would copy 7 of 7 files' '$T/o0' && grep -q final.ckpt '$T/o0'"
 
 world
+mkdir -p "$BKD"
+echo keep > "$BKD/history"
 A > "$T/o1" 2>&1; rc=$?
-check "normal: exit 0, backup matches the store with the same mtimes; a longer-key task's part log is not included" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$T/bk/hub/$OUT' > /dev/null && [[ \$(stat -c %Y '$T/bk/hub/$OUT/final.ckpt') == \$(stat -c %Y '$T/hub/$OUT/final.ckpt') ]] && cmp -s '$T/hub/logs/tasks/${SAFE}__w-1_part1.log' '$T/bk/hub/logs/tasks/${SAFE}__w-1_part1.log' && [[ -f $T/bk/hub/results/D101_alpha/V_save__PlanM__full/plans.json && ! -e $T/bk/hub/logs/tasks/${SAFE}__x__w-1_part1.log ]]"
+check "archive uses the physical host and full path, preserving destination-only files" '[[ ! -e $T/bk/hub && $(cat "$BKD/history") == keep ]]'
+check "normal: exit 0, backup matches the store with the same mtimes; a longer-key task's part log is not included" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$BKD/$OUT' > /dev/null && [[ \$(stat -c %Y '$BKD/$OUT/final.ckpt') == \$(stat -c %Y '$T/hub/$OUT/final.ckpt') ]] && cmp -s '$T/hub/logs/tasks/${SAFE}__w-1_part1.log' '$BKD/logs/tasks/${SAFE}__w-1_part1.log' && [[ -f $BKD/results/D101_alpha/V_save__PlanM__full/plans.json && ! -e $BKD/logs/tasks/${SAFE}__x__w-1_part1.log ]]"
 A --dry-run > "$T/o1b" 2>&1; rc=$?
 check "dry-run after a backup: nothing to copy" "(( rc == 0 )) && grep -q 'would copy 0 of 7 files' '$T/o1b'"
 
@@ -111,11 +116,11 @@ PY
 PYTHONPATH="$T/fault" FAULT_DIR="$OUT/check" A > "$T/scan" 2>&1; rc=$?
 check "unreadable subtree: no backup or markers written" '(( rc != 0 )) && grep -q "unreadable output" "$T/scan" && [[ -z $(ls -A "$T/bk") ]]'
 A > "$T/retry" 2>&1; rc=$?
-check "retry after scan error copies the full tree" '(( rc == 0 )) && diff -r "$T/hub/$OUT" "$T/bk/hub/$OUT"'
+check "retry after scan error copies the full tree" '(( rc == 0 )) && diff -r "$T/hub/$OUT" "$BKD/$OUT"'
 
 world; half
 A > "$T/o3" 2>&1; rc=$?
-check "half a file with the same name on the backup: completed and verified, exit 0" "(( rc == 0 )) && cmp -s '$T/hub/$OUT/final.ckpt' '$T/bk/hub/$OUT/final.ckpt'"
+check "half a file with the same name on the backup: completed and verified, exit 0" "(( rc == 0 )) && cmp -s '$T/hub/$OUT/final.ckpt' '$BKD/$OUT/final.ckpt'"
 
 world; half; echo error > "$T/fail"
 A > "$T/o4" 2>&1; rc=$?
@@ -124,9 +129,9 @@ check "completing a half file fails: exit non-zero" "(( rc != 0 ))"
 world; echo "$OUT/check/val.dat" > "$T/badrel"; echo error > "$T/fail"
 A > "$T/o4b" 2>&1; rc=$?
 echo "$OUT/final.ckpt" > "$T/badrel"
-check "a data file fails: exit 1, markers (done files, manifest) not written on the backup" "(( rc == 1 )) && [[ -f $T/bk/hub/$OUT/train_log_1.txt && ! -e $T/bk/hub/$OUT/final.ckpt && ! -e $T/bk/hub/$OUT/check/summary.json && ! -e $T/bk/hub/$OUT/MANIFEST.json ]]"
+check "a data file fails: exit 1, markers (done files, manifest) not written on the backup" "(( rc == 1 )) && [[ -f $BKD/$OUT/train_log_1.txt && ! -e $BKD/$OUT/final.ckpt && ! -e $BKD/$OUT/check/summary.json && ! -e $BKD/$OUT/MANIFEST.json ]]"
 
-world; half; rm "$T/bk/hub/$OUT/check/val.dat"; echo silent > "$T/fail"
+world; half; rm "$BKD/$OUT/check/val.dat"; echo silent > "$T/fail"
 A > "$T/o5" 2>&1; rc=$?
 check "backup missing a file and holding a half file, transfer silently did nothing: verify catches it, exit 1" "(( rc == 1 )) && grep -q 'differs' '$T/o5' && grep -q 'val.dat' '$T/o5' && grep -q 'final.ckpt' '$T/o5'"
 
@@ -134,7 +139,7 @@ check "backup missing a file and holding a half file, transfer silently did noth
 world
 OPIN=$(python3 -c 'import sys, json; print(json.dumps(dict(spec=json.loads(sys.argv[1]), data=sys.argv[2])))' "$SPEC" "$T/hub")
 OPOUT=$(TASKQ_DATA=$T/nosuch python3 "$HERE/site_ops.py" archive <<< "$OPIN" 2> "$T/o6"); rc=$?
-check "site_ops.py archive: backups and verifies, one @@JSON true line" "(( rc == 0 )) && [[ \$OPOUT == '@@JSON true' ]] && diff -r '$T/hub/$OUT' '$T/bk/hub/$OUT' > /dev/null"
+check "site_ops.py archive: backups and verifies, one @@JSON true line" "(( rc == 0 )) && [[ \$OPOUT == '@@JSON true' ]] && diff -r '$T/hub/$OUT' '$BKD/$OUT' > /dev/null"
 echo error > "$T/fail"; rm -rf "$T/bk"; mkdir -p "$T/bk"
 TASKQ_DATA=$T/nosuch python3 "$HERE/site_ops.py" archive <<< "$OPIN" > "$T/o7" 2>&1; rc=$?
 check "site_ops.py archive: transfer fails -> non-zero exit, says archive failed" "(( rc != 0 )) && grep -q 'archive failed' '$T/o7'"
@@ -152,6 +157,6 @@ check "site_ops.py archive: the spec goes to archive_task.sh (--spec -) and spec
 world
 A_IN() { bash "$HERE/archive_task.sh" --spec - "$@" <<< "$SPEC"; }
 A_IN > "$T/o9" 2>&1; rc=$?
-check "archive_task.sh --spec - by hand: the spec read from stdin, backup matches the store" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$T/bk/hub/$OUT' > /dev/null"
+check "archive_task.sh --spec - by hand: the spec read from stdin, backup matches the store" "(( rc == 0 )) && diff -r '$T/hub/$OUT' '$BKD/$OUT' > /dev/null"
 
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for relay_bundle.py: taking files, secrets, bundle contents unchanged (nothing generated or rewritten), bundle name,
+"""Tests for relay_bundle.py: taking files, secrets, bundle contents and worker zipapp, bundle name,
 a full run of taskq.py and site_ops.py from the bundle, and the bundled worker running a few test_worker*.sh cases.
 Bundles are built from the worktree (commit=None) into a temp root; config is the test one (testdata/; its bundle setting is the
 dir holding the scheduler code). Commands in the bundle do not get the local TASKQ_CONFIG or TASKQ_PLUGINS: config and plugins
@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -227,15 +228,25 @@ def test_bundle(T):
         links += [os.path.join(d, x) for x in ds + fs if os.path.islink(os.path.join(d, x))]
         files |= {os.path.relpath(os.path.join(d, f), path) for f in fs}
     want = B.contents(None)
-    assert files == set(want) and not links, (sorted(set(want) ^ files)[:20], links)
+    app, entry = f"{BQ}/worker.pyz", f"{BQ}/consume.py"
     src = B.source_files(None)
+    packed = {k for k in src if k.startswith(f"{BQ}/consumers/") or k == entry}
+    assert files == set(want) - packed | {app, entry} and not links
+    with zipfile.ZipFile(os.path.join(path, app)) as z:
+        assert {n: z.read(n) for n in z.namelist()} == {
+            "__main__.py" if k == entry else k[len(BQ)+1:]: src[k][0] for k in packed}
+    for f in (app, entry):
+        got = run([*(["python3"] if f == entry else []), os.path.join(path, f), "--selftest"])
+        assert got.returncode == 0 and "selftest passed" in got.stdout, got
     for f in B.RUNTIME:
         if os.path.isfile(os.path.join(CORE, f)):
-            assert f"{B.BC}/{f}" in files, f"{f} is not in the bundle (not tracked by git?)"
+            assert f"{B.BC}/{f}" in files | packed, f"{f} is not in the bundle (not tracked by git?)"
     for f in (f"{BQ}/site_ops.py", f"{BQ}/schema.py", f"{BQ}/worker_start.sh",
               f"{BQ}/testdata/bin/toy_train.sh", STEP, f"{BQ}/testdata/exps/demo/experiments.py", B.VERSION, B.PROJECT_FILE):
         assert f in files, f
     for f, (raw, exe) in src.items():
+        if f in packed:
+            continue
         assert open(os.path.join(path, f), "rb").read() == raw, f"{f} differs from the worktree"
         assert os.access(os.path.join(path, f), os.X_OK) == (exe or f.endswith(".sh")), f
     for f in ("machines.py",):
@@ -249,7 +260,7 @@ def test_bundle(T):
         and conf["experiments"] == cfg.setting("experiments") and "state" not in conf, toml
     assert conf["task_vars"] == cfg.setting("task_vars") == {"site-res": {"DEMO_FAST": "1", "DEMO_FAST_LOADER": "1"}} \
         and conf["task_unset"] == cfg.setting("task_unset"), toml
-    ok("bundle contents: worktree code and the config dir (machines.py) as is, nothing else generated or rewritten, "
+    ok("bundle contents: worker zipapp with original sources and config, "
        "no symlinks or old entry points; all of RUNTIME is there (including site_ops.py); VERSION is the core commit; .taskq.toml records "
        "the config dir, plugin locations and the settings that are not their default (paths relative to the bundle root; task_vars and "
        "task_unset as [table.sub] tables)")
@@ -266,6 +277,7 @@ def test_in_bundle(T, bid, path):
     open(os.path.join(R, "queue", "tasks.jsonl"), "w").close()
     env = dict(TASKQ_ROOT=R, TASKQ_MACHINE=NAME)
     cli = ["python3", os.path.join(cur, cfg.bundle_rel("bin", "taskq"))]
+    assert run(cli + ["pad", "room", "--help"], env).returncode == 0
     got = run(cli + ["path", "executor"], env)
     assert got.returncode == 0 and got.stdout.strip() == R, got
     got = run(cli + ["self", "layout"], env)

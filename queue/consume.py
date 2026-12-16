@@ -18,7 +18,10 @@ import threading
 import time
 import traceback
 
+# In worker.pyz the neighbouring scripts live beside the archive.
 HERE = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(HERE) == "worker.pyz":
+    HERE = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import common as C  # noqa: E402

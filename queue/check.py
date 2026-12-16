@@ -80,13 +80,16 @@ def fields(r, g, where, d, table):
 
 # ---------------- machine table ----------------
 def check_backup_paths(r, M, g):
-    """backup_paths: only on a backup machine; absolute; each name (last part) once and not the store data dir's name unless it is
-    that dir; none inside another; dirs, when checked on the store."""
+    """Inspect local sources only. Remote directories are checked before copying."""
+    local = M.whoami()
     try:
-        st = M.store()
-        data = os.path.normpath(os.path.expanduser(M.MACHINES[st].get("data") or "")) if M.MACHINES[st].get("data") else None
+        host = M.backup_host()
+        if local == M.store():
+            local = host
     except LookupError:
-        st = data = None
+        pass  # missing or ambiguous store reported separately
+    except ValueError as e:
+        r.bad(g, str(e))
     for n, m in M.MACHINES.items():
         paths = m.get("backup_paths")
         if not paths or not TYPES["strs"][0](paths):
@@ -94,7 +97,8 @@ def check_backup_paths(r, M, g):
         where = f"MACHINES[{n!r}] backup_paths"
         if "backup" not in (m.get("roles") or ()):
             r.bad(g, f"{where}: only a backup machine (role backup) takes backup_paths")
-        for problem in schema.backup_errors(paths, data, st and M.whoami() == st):
+        _, errors = schema.backup_paths(paths, M.MACHINES, n, local)
+        for problem in errors:
             r.bad(g, f"{where}: {problem}")
 
 

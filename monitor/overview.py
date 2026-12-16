@@ -21,7 +21,6 @@ import proto  # noqa: E402
 import hubstate as HS  # noqa: E402
 import taskstate as TS  # noqa: E402
 import health as H  # noqa: E402
-import experiments as E  # noqa: E402
 import plain as PL  # noqa: E402
 import spec as S  # noqa: E402
 
@@ -120,8 +119,8 @@ def build(s, relay=None, *, progress_only=False):
         out = S.outputs(sp)["outs"][0] if sp else None
         parts = index.get(proto.safe(key), [])
         tasks.append(dict(
-            key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
-            names=E.jsonable(fields.get("names") or {}), out=out,
+            key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=fields.get("params") or {},
+            names=fields.get("names") or {}, out=out,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),
                       epochs=epochs,

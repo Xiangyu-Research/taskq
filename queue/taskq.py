@@ -28,7 +28,7 @@ cfg.use_config()
 import spec as S  # noqa: E402
 import proto  # noqa: E402
 import qstore  # noqa: E402
-from common import format_problem  # noqa: E402
+from common import format_problem, open_log  # noqa: E402
 
 TQ = os.path.expanduser(os.environ.get("TASKQ_DIR", cfg.state("taskq", expand=False)))  # TASKQ_DIR: tests and relay sites (relay.py)
 Q = proto.QUEUE  # names inside the queue dir
@@ -251,13 +251,13 @@ class DiskError(Exception):
     """The data dir cannot be read (disk not mounted, store unreachable): done and log age cannot be judged, so no claiming or assigning."""
 
 
-def facts(tasks, full=None):
+def facts(tasks, full=None, *, specs=None):
     """Results and logs in the data dir for these tasks (spec.facts) -> {task name: ...}; tasks with a bad spec are left out.
     full: the keys that get every fact, the others only what state() reads (spec.facts lean); None: every key.
     An executor queue, or the hub when it is the store, uses the local data dir (cfg.data_dir); the hub queue with the store elsewhere uses the store (site_ops facts, same function). Unreadable -> DiskError."""
     items = []
     for t in tasks:
-        s = spec_of(t)
+        s = spec_of(t) if specs is None else specs[t["key"]]
         if s is None:
             continue
         if full is None or t["key"] in full:
@@ -290,21 +290,33 @@ def failed(key):
     return ST().get("failtail", key) is not None
 
 
-def read_tail(path):
-    """The last lines of a part log for a failure record (proto.FAIL_TAIL_*): only what follows the last carriage return of each
-    line (progress bars), oldest lines dropped first; unreadable -> []."""
+def tail_lines(path):
+    """Bound all log probes, including on a growing file. Discard a truncated first line."""
     try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - proto.FAIL_TAIL_READ))
-            text = f.read().decode("utf-8", "replace")
+        with open(path, "rb", opener=open_log) as f:
+            start = max(0, f.seek(0, os.SEEK_END) - proto.FAIL_TAIL_READ)
+            f.seek(start)
+            lines = f.read(proto.FAIL_TAIL_READ).decode("utf-8", "replace").split("\n")
+            return lines[1:] if start else lines
     except OSError:
         return []
-    lines = [ln.rsplit("\r", 1)[-1].rstrip()[:proto.FAIL_TAIL_WIDTH] for ln in text.split("\n")]
-    lines = [ln for ln in lines if ln][-proto.FAIL_TAIL_LINES:]
-    while len(lines) > 1 and sum(len(ln) + 1 for ln in lines) > proto.FAIL_TAIL_BYTES:
-        lines.pop(0)
-    return lines
+
+
+def read_tail(path, limit=proto.FAIL_TAIL_LINES):
+    """Redacted lines for failure records and Hub snapshots."""
+    out, left = [], proto.FAIL_TAIL_BYTES
+    for ln in reversed(tail_lines(path)):
+        ln = ln.rstrip().rsplit("\r", 1)[-1]
+        if not ln:
+            continue
+        ln = proto.log_line(ln)[:proto.FAIL_TAIL_WIDTH]
+        left -= len(ln) + 1
+        if left < 0:
+            break
+        out.append(ln)
+        if len(out) == limit:
+            break
+    return out[::-1]
 
 
 def write_fail_tail(key, rec):
@@ -464,9 +476,7 @@ def recent_stalls(keys):
             try:
                 if e.stat().st_mtime <= cut:
                     continue
-                with open(e.path, "rb") as f:
-                    f.seek(max(0, e.stat().st_size - proto.FAIL_TAIL_READ))
-                    hits = [ln for ln in f.read().decode("utf-8", "replace").split("\n") if ln.startswith(proto.STALL_LINE)]
+                hits = [ln for ln in tail_lines(e.path) if ln.startswith(proto.STALL_LINE)]
             except OSError:
                 continue
             n += len(hits)
@@ -485,8 +495,8 @@ def recent_stalls(keys):
 
 def state(t, f):
     """-> (state, note): done / stopped (taskq.py stop) / input (missing inputs, taskq.py missing) / claimed / busy / failed / free / stale (claim expired, can be claimed again) / bad (spec cannot be resolved).
-    f: on-disk facts for this task (one item from facts())."""
-    if spec_of(t) is None:
+    f: facts for the same validated definition, or None if validation failed."""
+    if f is None:
         return "bad", t.get("bad", "")
     if f["done"]:
         return "done", ""
@@ -542,15 +552,16 @@ def _claim(a, pick):
         return PAUSED, None
     busy_ahead = 0  # ahead of us and just stopped (log updated in the last 15 minutes, unclaimed)
     try:  # outside the lock: reading every task's files takes long, and claims are checked again under the lock below
-        F = facts(read_tasks())
+        checked = {t["key"]: t for t in read_tasks()}
+        F = facts(list(checked.values()))
     except DiskError as e:  # check the disk first: an unreadable disk is the likely cause of the failure
         print(e, file=sys.stderr)
         return PAUSED, None
     with Lock():
         tasks = read_tasks()  # a task added meanwhile has no facts yet: claimed next time
         for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"])):
-            if t["key"] in a.exclude:
-                continue
+            if t["key"] in a.exclude or checked[t["key"]] != t:
+                continue  # a replacement with the same key needs its own file checks
             st, _ = state(t, F[t["key"]])
             if st == "busy" and pick(t) is not None:
                 busy_ahead += 1
@@ -724,7 +735,7 @@ def _release(a, key):
 
 def _record_tail(key, ci, a):
     """failtail/<key> for a failed run: release's reason and the end of the part log of this claim (its log tag, else the worker)."""
-    log = f"{safe(key)}{proto.SAFE}{ci.get('log') or ci['worker']}_{proto.LOG_PART}1.log"
+    log = os.path.basename(proto.task_log(key, ci.get("log") or ci["worker"]))
     try:
         data = cfg.data_dir()
     except Exception:  # noqa: BLE001  no data dir here: the failure is still recorded
@@ -850,7 +861,7 @@ def cmd_take(a):
         if ci and ci.get("assigned") and not mine:
             print(f"{a.key}: already assigned to {ci['assigned']}")
             return NOTHING
-        st, note = state(t, f) if f else ("bad", t.get("bad", ""))
+        st, note = state(t, f)
         if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
             print(f"{a.key}: {st} {note}")
             return NOTHING
@@ -1285,8 +1296,6 @@ def _saved_facts(tasks, snapshot):
     saved = snapshot.get("tasks", {})
     out = {}
     for t in tasks:
-        if spec_of(t) is None:
-            continue
         row = saved.get(t["key"], {})
         if row.get("added") != t.get("added"):
             row = {}
@@ -1307,16 +1316,19 @@ def local_status(full=None, *, snapshot=None):
 
 
 def _status(tasks, full, snapshot):
-    F = facts(tasks, full) if snapshot is None else _saved_facts(tasks, snapshot)
+    specs = {t["key"]: spec_of(t) for t in tasks}
+    if snapshot is None:
+        F = facts(tasks, full, specs=specs)
+    else:
+        F = _saved_facts((t for t in tasks if specs[t["key"]] is not None), snapshot)
     out = []
     tails = ST().names("failtail")
     stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])
-        st, note = state(t, f) if f else ("bad", t.get("bad", ""))
-        s = spec_of(t)
+        st, note = state(t, f)
         ci = claim_info(t["key"]) or {}
-        row = dict(t, spec=s, state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
+        row = dict(t, spec=specs[t["key"]], state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                    assigned=ci.get("assigned"), beat=ci.get("beat"))
         row.pop("resolved", None)
         if ci.get("assigned") and ci.get("token"):

@@ -260,6 +260,20 @@ with patch.object(taskq, "facts", edit_during_scan):
     ok("removal refuses a definition replaced during file checks", taskq.run("rm cmd/0")[0] == taskq.REFUSED
        and taskq.find_task("cmd/0")["spec"]["cmd"] == "changed")
 
+with patch.object(taskq, "spec_of", wraps=taskq.spec_of) as resolve:
+    rows = taskq.local_status(snapshot={})["tasks"]
+    ok("resolve each definition just once per status snapshot", len(rows) == resolve.call_count == 100)
+
+
+def replace_after_check(tasks):
+    key = tasks[0]["key"]
+    store.put_tasks([dict(tasks[0], spec=dict(tasks[0]["spec"], out="different"))])
+    return {key: dict(done=False, log_age=None, resumable=False, ran=False)}
+
+
+with patch.object(taskq, "facts", replace_after_check):
+    ok("a worker cannot use file checks for a same-key replacement", taskq.run("next --worker w --envs base")[0] == taskq.NOTHING)
+
 # Exercise the public experiment submission path with a fresh hub and one selected source.
 new = taskq.qstore.DbStore(os.path.join(T, "submitted.db"))
 with patch.object(taskq, "_DB", new):

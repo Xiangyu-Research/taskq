@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for hubloop.py (the hub loop inside taskq hub run) with the fixture config under a temp HOME. The pass is a stand-in
 script that records its arguments and ends as told; timings are shortened. Nothing is contacted.
-  1. the start is a pass; ten pokes within the debounce make one pass, which consumes their wake files and lists them;
-     a poke during a pass makes exactly one more after the gap; taskq hub poke writes its wake file;
+  1. the start is a pass; ten commands before the next poll make one immediate pass;
+     commands during a pass make exactly one more after it; taskq hub poke writes its wake file;
   2. nothing but a wake file or PASS_EVERY starts a pass (a hub job starting does not; its end, through its wake file, does);
      PASS_EVERY after the last pass started, a pass with no wake;
   3. a crash keeps the reasons and backs off; the lock held elsewhere is retried without backing off; a hang is killed at
@@ -100,11 +100,12 @@ ok("the start: one pass, --why says so, TASKQ_PASS set for it", len(ps) == 1 and
    and ps[0]["pass_env"] == "1" and not any(a.startswith("--full") for a in ps[0]["argv"]), ps)
 ok("hub-run.json fields: last_pass (exit 0) and loop (idle, the next periodic pass)", beat["last_pass"]["rc"] == 0
    and beat["loop"]["state"] == "idle" and beat["loop"]["next"] == int(lp.last_start + P.PASS_EVERY), beat)
-names = [HS.poke("cmd", "nice") for _ in range(10)]
-time.sleep(P.PASS_GAP)
+names = [HS.poke("cmd", "submit") for _ in range(10)]
+lp.poll(lp.last_end + 0.01)
+ok("a submission starts scheduling on the first poll even just after another pass", lp.proc is not None)
 settle(lp)
 ps = passes()
-ok("ten pokes within the debounce: one pass naming the command", len(ps) == 2 and whys()[1] == "taskq nice", whys())
+ok("ten commands in one tick: one pass naming the command", len(ps) == 2 and whys()[1] == "taskq submit", whys())
 ok("their wake files are consumed and listed in last_pass", not os.listdir(HL.cfg.state(P.WAKE)) and sorted(beat["last_pass"]["names"]) == sorted(names),
    (os.listdir(HL.cfg.state(P.WAKE)), beat["last_pass"]))
 ctl(sleep=1)
@@ -126,6 +127,38 @@ settle(lp)
 ok("the poke: a pass for taskq hub poke", whys()[-1] == "taskq hub poke", whys())
 for n in os.listdir(HL.cfg.state(P.WAKE)):
     os.unlink(os.path.join(HL.cfg.state(P.WAKE), n))
+
+# Measure the scheduling gates with a fixed clock. No subprocess or live git calls here.
+gate, state, _ = new_loop(timers=("git",))
+gate.dirty.clear()
+t = gate.last_start = gate.last_end = time.time()
+with patch.object(gate, "start") as start:
+    gate.wakes = {"job.1.n": "job"}
+    gate.dirty = {"hub job 1 ended": t}
+    gate.maybe_start(t + P.DEBOUNCE)
+    ok("a job completion still waits out the gap", not start.called)
+    gate.dirty = {"hub job 2 ended": t + P.PASS_GAP}
+    gate.maybe_start(t + P.PASS_GAP)
+    ok("a job completion still waits for debounce", not start.called)
+    gate.wakes["cmd.submit.n"] = "cmd"
+    gate.retry_at = t + 60
+    gate.maybe_start(t)
+    ok("a submission cannot bypass crash backoff", not start.called)
+    gate.retry_at = 0
+    state["last_pass"] = {"rc": P.EXIT["pass_busy"]}
+    gate.maybe_start(t)
+    ok("another submission cannot spin on a busy pass lock", not start.called)
+    state["last_pass"] = {"rc": 0}
+    gate.proc = {"start": t}
+    with patch.object(gate, "check_pass", side_effect=lambda now: setattr(gate, "proc", None)), \
+            patch.object(HL.threading.Thread, "start") as sync:
+        gate.poll(t)
+        ok("commands queued during a pass cannot starve automatic updates", sync.called and not start.called)
+    gate.maybe_start(t)
+    ok("a submission waits while git updates the checkout", not start.called)
+    gate.git = None
+    gate.maybe_start(t)
+    ok("the command and job wake together when git finishes", start.call_count == 1 and start.call_args.args == ("schedule", t))
 
 # ---- 2 ----
 n0 = len(passes())
@@ -313,16 +346,15 @@ subprocess.run(["git", "clone", "-q", ORIGIN, OTHER], check=True, capture_output
 subprocess.run(["git", "-C", OTHER, "commit", "-q", "--allow-empty", "-m", "c"], env=G, check=True)
 subprocess.run(["git", "-C", OTHER, "push", "-q", "origin", "HEAD:main"], env=G, check=True, capture_output=True)
 C = subprocess.run(["git", "-C", OTHER, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-real_rh = HL.remote_head
-with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL, "remote_head", return_value=("same", "same")) as heads, \
-        patch.object(HL, "run_git", side_effect=AssertionError("project git")):
+real_core = HL.CORE
+with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL.project, "fast_forward", return_value=(C, C)) as heads:
     solo = HL.Loop({}, lambda: None, lambda _: None, time.time())
     solo._git()
     ok("standalone hub starts passes without a project and updates only taskq",
        solo.pass_cmd[1:] == ["--no-project", "internal", "pass"] and solo.git_result == dict(core=False, project=False)
        and heads.call_count == 1 and heads.call_args.args == (HL.CORE,), (solo.pass_cmd, solo.git_result))
     ok("a project without a git checkout is left alone", HL.git_sync(HOME) == dict(core=False, project=False))
-HL.remote_head = lambda d: ("same", "same")
+HL.CORE = OTHER  # core and project both use a local origin
 moved = HL.git_sync(CLONE)
 ok("git step: the project clone fetched and fast-forwarded to its origin's main when behind, left alone when not",
    moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
@@ -346,7 +378,7 @@ with open(os.path.join(CLONE, "pending"), "w") as f:
 git("add", "pending")
 refuses_sync("local changes")
 ok("git step leaves pending edits intact", git("show", ":pending") == "unsaved")
-HL.remote_head = real_rh
+HL.CORE = real_core
 
 # ---- 6 ----
 beat3 = {}

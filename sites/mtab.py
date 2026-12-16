@@ -12,7 +12,8 @@ Commands:
                                  when it cannot, 4 when the machine is unknown
   mtab.py get <name|.> <field>   field value (defaults filled in); tuples and lists joined by spaces; on this machine
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
-                                 scheduler code's root); exit 4 when the machine is unknown, 1 when the field is unknown
+                                 scheduler code's root), archive (the store's destination on this backup machine).
+                                 Exit 4 when the machine is unknown, 1 when the field is unknown
   mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub)
   mtab.py backups                machines with the backup role, one per line
   mtab.py activate <env> [name|.] shell statements that activate the env (eval "$(...)"); exit 4 when the machine or
@@ -89,6 +90,15 @@ def hub():
 
 def store():
     return _role("store")
+
+
+def backup_host():
+    """Physical source when the store runs in a container on another machine in the table."""
+    st = store()
+    host = MACHINES[st].get("backup_host") or st
+    if host != st and (host not in MACHINES or not local(host) or not local(st)):
+        raise ValueError(f"backup_host {host!r} must share the store's filesystem")
+    return host
 
 
 def data():
@@ -416,6 +426,11 @@ EXPAND = ("repo", "root", "data", "code", "core", "backup")  # fields mtab get e
 
 
 def _value(name, field):
+    if field == "archive":
+        root = machine(name)["backup"]
+        if not root or os.path.normpath(root) == "/":
+            raise FieldError(f"{name} needs a backup directory other than /")
+        return os.path.join(root, schema.backup_rel(backup_host(), expand(data())))
     if field in ("code", "core"):  # computed: the bundle's current, this machine's scheduler code root (core())
         v = code(name) if field == "code" else core(name)
     else:
@@ -489,7 +504,7 @@ def main(argv):
             return gone(name)
         try:
             print(_value(name, args[1]))
-        except FieldError as e:
+        except (FieldError, ValueError) as e:
             return err(str(e), 1)
     elif cmd == "names":
         print("\n".join(names(args[0] if args else None)))

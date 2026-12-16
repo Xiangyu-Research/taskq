@@ -147,7 +147,7 @@ def child_account():
     bid, bundle = B.build(None, out=Path.home() / "out", config=external)
     bundle = Path(bundle)
     files = {str(f.relative_to(bundle)) for f in bundle.rglob("*") if f.is_file()}
-    assert files - B.RUNTIME_B == {B.VERSION, B.PROJECT_FILE, "config/machines.py", "workflow.json", "src/run.py",
+    assert files - B.RUNTIME_B == {f"{B.BC}/queue/worker.pyz", B.VERSION, B.PROJECT_FILE, "config/machines.py", "workflow.json", "src/run.py",
                                     "config/specs/base.yml", "config/specs/base.check.py", "config/specs/base.default.lock.json",
                                     f"{B.BC}/plugins/0/recipes.py", f"{B.BC}/plugins/1/readers/progress.py"}, files - B.RUNTIME_B
     assert (bundle / "workflow.json").read_bytes() == (root / "workflow.json").read_bytes()

@@ -299,17 +299,10 @@ def compile_plan(selected=None, queue_tasks=()):
     from flow import compile as FC
     from flow.graph import Graph
     flow = FC.build(queue_tasks=queue_tasks)
-    graph = Graph(flow)
     if selected is None:
-        active = set(flow.instances)
+        active = needed = set(flow.instances)
     else:
-        active = set(selected)
-        for k in selected:
-            active.update(graph.descendants(k))
-    needed = active.copy()
-    if selected is not None:
-        for k in active:
-            needed.update(graph.ancestors(k))
+        active, needed = Graph(flow).selection(selected)
     if flow.partial or (selected is None and flow.errors) or needed.intersection(flow.blocked):
         raise spec.SpecError("cannot freeze invalid dependencies: " + next(
             (v for k, v in flow.blocked.items() if k in needed), next(iter(flow.errors), "incomplete table")))

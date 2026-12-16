@@ -29,11 +29,13 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
@@ -114,6 +116,8 @@ def md5_of(path):
 
 def same(path, size, mtime, resolution=MTIME_RES):
     """Match a regular file by size and mtime. Use whole seconds for scratch caches, exact nanoseconds for taskq copy."""
+    if resolution is None:  # mirror already compared both sides, including the source ctime
+        return False
     try:
         st = os.lstat(path)
     except OSError:
@@ -690,7 +694,7 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
     else a copy whose MD5 is compared with the source's, given the source's mode and mtime. Written to .tunnelpart in the
     same dir, flushed, then renamed. Return the files not copied (partials removed)."""
     bad = []
-    for r, (size, mtime, *_) in files.items():
+    for r, (size, mtime, *extra) in files.items():
         a, b = os.path.join(src, r), os.path.join(dst, r)
         part = b + ".tunnelpart"
         try:
@@ -709,7 +713,8 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
                 settle(part, b)
             else:
                 shutil.copyfile(a, part)
-                if os.path.getsize(part) != size or md5_of(part) != md5_of(a):
+                expected = extra[1] if len(extra) > 1 else md5_of(a)
+                if os.path.getsize(part) != size or md5_of(part) != expected:
                     raise IOError("the copy's size or MD5 differs from the source's")
                 settle(part, b, st.st_mode, mtime)
         except OSError as e:
@@ -729,13 +734,13 @@ def hard_link(a, b):
         return False
 
 
-def transfer(name, src, dst, files, *, sending, resolution, link=False):
+def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False):
     """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
     import proto
     if not files:
         return []
     direction, root = ("to", dst) if sending else ("from", src)
-    if local(name):
+    if not force_remote and local(name):
         log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
         return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
     with take_lock(name):
@@ -831,11 +836,23 @@ def scan(top, rels=None, links=False):
                 return [st.st_size, st.st_mtime_ns]
             if links and stat.S_ISLNK(st.st_mode):
                 return os.readlink(p)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            if links:
+                raise
         return None
 
     if rels is not None:
+        if links:  # A former backup link must never redirect writes into another tree.
+            checked = set()
+            for r in rels:
+                parent = os.path.dirname(r)
+                while parent not in checked:
+                    if os.path.islink(os.path.join(top, parent) if parent else top):
+                        raise RuntimeError(f"backup parent is a symlink: {top}/{parent}")
+                    checked.add(parent)
+                    parent = os.path.dirname(parent)
         got = {r: entry(os.path.join(top, r)) for r in rels}
         return "dir", {r: v for r, v in got.items() if v is not None}
     if not os.path.isdir(top):
@@ -853,9 +870,9 @@ def scan(top, rels=None, links=False):
     return "dir", out
 
 
-def remote(name, fn, top, *args, timeout=300):
+def remote(name, fn, top, *args, timeout=300, force_remote=False):
     """Run the same operation locally, or send its source with JSON arguments over one ssh command."""
-    if local(name):
+    if not force_remote and local(name):
         return fn(home_path(top), *args)
     code = inspect.getsource(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n"
     return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
@@ -880,29 +897,34 @@ def check(name, here_dir, there, rels):
 
 
 # ---------------- mirror: a tree copied to another machine, nothing deleted there ----------------
-def tree(top, errors):
-    """Regular files and symlinks under top, by path relative to it (symlinked dirs not entered, .tunnelpart files left out) →
-    yields (rel, [size, mtime_ns]) or (rel, link target). A dir that cannot be read goes to errors."""
-    stack = [""]
-    while stack:
-        d = stack.pop()
-        try:
-            got = sorted(os.scandir(os.path.join(top, d)), key=lambda e: e.name)
-        except OSError as e:
-            errors.append(f"{os.path.join(top, d)}: {e.strerror}")
-            continue
-        for e in reversed(got):
-            r = os.path.join(d, e.name)
-            try:
-                if e.is_symlink():
-                    yield r, os.readlink(e.path)
-                elif e.is_dir(follow_symlinks=False):
-                    stack.append(r)
-                elif e.is_file(follow_symlinks=False) and not e.name.endswith(".tunnelpart"):
-                    st = e.stat(follow_symlinks=False)
-                    yield r, [st.st_size, st.st_mtime_ns]
-            except FileNotFoundError:
-                continue
+def tree(top, pending, limit, rels=None):
+    """A page of the source inventory or a post-transfer check. Sent verbatim to remote sources.
+    Do not follow symlinks or silently publish an incomplete scan after an I/O error."""
+    import os
+    import stat
+
+    entries = {}
+
+    def record(r, st):
+        if stat.S_ISREG(st.st_mode) and not r.endswith(".tunnelpart"):
+            entries[r] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode & 0o777]
+        elif stat.S_ISLNK(st.st_mode):
+            entries[r] = os.readlink(os.path.join(top, r))
+        elif stat.S_ISDIR(st.st_mode):
+            pending.append(r)
+
+    if rels is not None:
+        for r in rels:
+            record(r, os.lstat(os.path.join(top, r)))
+    else:
+        while pending and len(entries) < limit:
+            d = pending.pop()
+            if d and os.path.islink(os.path.join(top, d)):
+                raise RuntimeError(f"backup source directory changed: {d}")
+            with os.scandir(os.path.join(top, d)) as it:
+                for e in it:
+                    record(os.path.join(d, e.name), e.stat(follow_symlinks=False))
+    return pending, entries
 
 
 def put_links(top, links):
@@ -939,43 +961,149 @@ def relink(target, rel, dst, moved):
     return target
 
 
-def mirror(name, src, dst, moved=None):
-    """The tree src here → dst on machine name: files missing there or different (size, mtime to the second) go through push
-    in batches of at most BACKUP_BATCH bytes or BACKUP_LIST files, symlinks are made there as symlinks (relink, with moved); nothing there is deleted, and
-    a file whose new version does not arrive keeps the old one. → dict(files, bytes, links, same, bad=[what was not copied])."""
-    import itertools
+def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
+    """Non-deleting tree backup. The store owns the index and relays remote sources a batch at a time.
+    Lock each destination through acknowledgement. Interrupted writes force a destination check next time."""
     import proto
-    out = dict(files=0, bytes=0, links=0, same=0, bad=[])
-    batch, size = [], 0
+
+    index = os.fspath(index) if index else None
+    src, dst = os.path.normpath(src), os.path.normpath(dst)
+    if index and not source and core().inside(index, src):
+        raise RuntimeError("backup index must be outside the source tree")
+    with core().flock(index + ".lock") if index else nullcontext():
+        identity = [source, src, name, dst]
+        old, checked, now = None, None, time.time()
+        if index:
+            try:
+                with open(index) as f:
+                    record = json.load(f)
+                if isinstance(record, dict) and record.get("tree") == identity and isinstance(record.get("entries"), dict):
+                    old, checked = record["entries"], record.get("checked")
+            except (FileNotFoundError, ValueError):
+                pass
+            dirty = index + ".dirty"
+            fresh = isinstance(checked, (int, float)) and 0 <= now - checked < proto.BACKUP_VERIFY_EVERY
+            full = full or not fresh or os.path.exists(dirty)
+            core().atomic_write(dirty, "")
+        else:
+            full = True
+        current = {} if index else None
+        try:
+            out = _mirror(name, src, dst, moved or {}, source, old, current, full)
+            if not index:
+                del out["cached"]
+                return out
+            out["full"] = full
+            if not out["bad"]:
+                # Entries left in old were changed or removed since the previous scan.
+                if full or old or len(current) != out["cached"]:
+                    saved = dict(tree=identity, checked=now if full else checked, entries=current)
+                    core().atomic_write(index, json.dumps(saved, separators=(",", ":")), mode=0o600)
+                os.unlink(dirty)
+            return out
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"backup of {src}: {e}") from e
+
+
+def _mirror(name, src, dst, moved, source, old, current, full):
+    import proto
+    out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
+    # A no-ssh agent may share the host without sharing the store's container mounts.
+    agent = bool(machines().MACHINES.get(name, {}).get("agent") and name != machines().whoami())
+
+    pending = [""]
+
+    def read(rels=None):
+        # Do not send the whole outstanding directory stack back on each remote page.
+        n = proto.BACKUP_LIST
+        if not source:
+            return tree(src, pending, n, rels)[1]
+        dirs = []
+        if rels is None:
+            dirs = pending[-n:]
+            del pending[-n:]
+        rest, page = remote(source, tree, src, dirs, n, rels, timeout=1800, force_remote=True)
+        pending.extend(rest)
+        return page
+
+    batch, replacing = {}, set()
+    size, limit = 0, proto.BACKUP_BATCH
+    if source:
+        staging = proto.path("tmp", "backup")
+        os.makedirs(staging, exist_ok=True)
+        limit = min(limit, shutil.disk_usage(staging).free)
 
     def send():
         nonlocal size
-        if batch:
-            out["bad"] += push(name, src, dst, batch, link=False, backup=True)
-            out["files"] += len(batch)
-            out["bytes"] += size
-            batch.clear()
-            size = 0
-    walk = tree(src, out["bad"])
-    while part := list(itertools.islice(walk, proto.BACKUP_LIST)):
-        _, there = remote(name, scan, dst, [r for r, _ in part], True, timeout=1800)
+        if not batch:
+            return
+        with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here:
+            if source:
+                if size > shutil.disk_usage(here).free:
+                    raise RuntimeError(f"not enough free space at {staging} to relay {size} bytes")
+                files = {r: v[:2] for r, v in batch.items()}
+                failed = transfer(source, src, here, files, sending=False, resolution=1, force_remote=True)
+                if failed:
+                    raise RuntimeError(f"{source}: failed to stage {failed[0]}")
+            files = {r: (v[0], v[1], v[3]) for r, v in batch.items()}
+            # Remote sources already have a private staged snapshot. For mutable local replacements
+            # also pin the digest before transfer so a concurrent rewrite cannot displace a good backup.
+            for r in replacing:
+                files[r] += (md5_of(os.path.join(here, r)),)
+            if read(list(batch)) != batch:
+                raise RuntimeError("backup source changed during staging")
+            out["bad"] += transfer(name, here, dst, files, sending=True, resolution=None, force_remote=agent)
+            if read(list(batch)) != batch:
+                raise RuntimeError("backup source changed during transfer")
+        out["files"] += len(batch)
+        out["bytes"] += size
+        batch.clear()
+        replacing.clear()
+        size = 0
+
+    def compare(changed):
+        nonlocal size
+        _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent)
         links = {}
-        for r, v in part:
+        for r, v in changed.items():
             had = there.get(r)
             if isinstance(v, str):
-                t = relink(v, r, dst, moved or {})
-                if had != t:
-                    links[r] = t
-            elif isinstance(had, list) and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES:
+                if had != v:
+                    links[r] = v
+            elif ((old is None or old.get(r) == v) and isinstance(had, list)
+                  and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
                 out["same"] += 1
             else:
-                batch.append(r)
-                size += v[0]
-                if size >= proto.BACKUP_BATCH or len(batch) >= proto.BACKUP_LIST:
+                if size + v[0] > limit or len(batch) >= proto.BACKUP_LIST:
                     send()
+                batch[r] = v
+                if not source and had is not None:
+                    replacing.add(r)
+                size += v[0]
         if links:
-            out["bad"] += remote(name, put_links, dst, links, timeout=1800)
+            out["bad"] += remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
             out["links"] += len(links)
+
+    changed = {}
+    while pending:
+        for r, v in read().items():
+            if not r or os.path.isabs(r) or ".." in r.split("/") or any(c in r for c in "\t\r\n"):
+                raise RuntimeError(f"unsafe backup path: {r!r}")
+            if isinstance(v, str):
+                v = relink(v, r, dst, moved)
+            if not full and v == old.get(r):
+                current[r] = old.pop(r)
+                out["cached"] += 1
+                out["same"] += int(not isinstance(v, str))
+                continue
+            if current is not None:
+                current[r] = v
+            changed[r] = v
+            if len(changed) == proto.BACKUP_LIST:
+                compare(changed)
+                changed.clear()
+    if changed:
+        compare(changed)
     send()
     return out
 
@@ -1013,7 +1141,7 @@ def remote_fetch(plan):
                               input=cfg, text=True, check=True, capture_output=True).stdout  # address and token stay out of the process list
 
     def one(item):
-        rel, size, mtime, mode = item
+        rel, size, mtime, mode, *expected = item
         p = os.path.join(root, rel)
         part = p + ".tunnelpart"
         if rel in drop:
@@ -1024,6 +1152,8 @@ def remote_fetch(plan):
         else:
             def get():
                 os.makedirs(os.path.dirname(p), exist_ok=True)
+                if os.path.lexists(part):
+                    os.unlink(part)
                 curl(rel, "r=" + RUN, part)
                 n = os.path.getsize(part)
                 if n != size:
@@ -1036,6 +1166,9 @@ def remote_fetch(plan):
                 digest, sent = got
                 if rel == bad:
                     digest = "0" * 32
+                if expected and digest != expected[0]:
+                    print(f"failed {rel}: changed while copying", flush=True)
+                    return
                 if digest != sent:
                     print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
                     return

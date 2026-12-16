@@ -234,19 +234,30 @@ class DbStore(Records):
             return self.q(sql)
         return self.q(sql + " WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),))
 
-    def read_tasks(self, *, keys=None):
-        out = []
-        rows = self.select(",".join(COLS), keys)
-        for key, o, n, exp, recipe, params, spec, added in rows:
-            t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
-            if spec is not None:
-                t["spec"] = frozen.unpack_task(t, json.loads(spec))
+    def read_tasks(self, *, keys=None, snapshot=False):
+        """Only status readers share nested definitions. Reuse exactly matching SQLite rows from the last scan."""
+        previous = getattr(self._local, "definitions", {}) if snapshot else {}
+        out, missing, current = [], [], {}
+        for row in self.select(",".join(COLS), keys):
+            t = previous.get(row)
+            if t is None:
+                key, o, n, exp, recipe, params, spec, added = row
+                t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
+                if spec is not None:
+                    t["spec"] = frozen.unpack_task(t, json.loads(spec))
+                else:
+                    missing.append(t)
+            if snapshot and "spec" in t:
+                current[row] = t
+                t = t.copy()
             out.append(t)
-        if any("spec" not in t for t in out):
+        if snapshot:
+            self._local.definitions = current
+        if missing:
             deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec'"))
-            for t in out:
-                if "spec" not in t and safe(t["key"]) in deferred:
-                    t["resolved"] = json.loads(deferred[safe(t["key"])])
+            for t in missing:
+                if raw := deferred.get(safe(t["key"])):
+                    t["resolved"] = json.loads(raw)
         return out, []
 
     @staticmethod
@@ -274,7 +285,7 @@ class DbStore(Records):
         if outer:
             c.execute("BEGIN")
         try:
-            tasks, _ = self.read_tasks()
+            tasks, _ = self.read_tasks(snapshot=True)
             claims = {name: (info, t) for name, info, t in self.q("SELECT name, info, t FROM claim")}
             marks = {}
             for kind, name, body in self.q("SELECT kind, name, body FROM mark"):

@@ -881,9 +881,10 @@ def site_view(name, rs, st):
 
 def write_status(name, rs, st):
     out = site_view(name, rs, st)
-    mine = tuple(proto.safe(k) + proto.SAFE for k in out)  # part logs of the tasks recorded here (taskq log, taskq status --all --json parts)
-    segs = [x for x in rs.get("seglogs") or [] if mine and x.get("name", "").startswith(mine)]
-    HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, squeue=rs.get("squeue"),
+    mine = {proto.safe(k) for k in out}
+    segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
+    tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
+    HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails, squeue=rs.get("squeue"),
                            bundle=rs.get("bundle"), held={k: r for k, r in RT.refused(st, name).items() if r.get("bundle") == rs.get("bundle")}))
 
 

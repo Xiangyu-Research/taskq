@@ -229,8 +229,8 @@ again (`AUTO["revive"]`); silent for `AGENT_DOWN`, it is reported (`agent:<machi
 shared home on several login nodes, where the agent's lock does not hold) are seen by the file server, which keeps the last few
 processes that called in the agent's `info.json`, and reported under the same problem.
 
-Bursts and failures: wakes gather for `DEBOUNCE` after the first, and a pass starts at least `PASS_GAP` after the last one ended;
-what arrives during a pass makes the next one. A pass that finds the pass lock held elsewhere (exit `pass_busy`) is tried again after
+Commands and manual pokes start a scheduling pass at the next poll (normally within one second).
+A running pass finishes first. Background wakes gather for `DEBOUNCE` and wait at least `PASS_GAP` after the previous pass. A pass that finds the pass lock held elsewhere (exit `pass_busy`) is tried again after
 `PASS_GAP`, its wake files listed by the pass that runs, so `taskq hub poke --wait` waits through it. A pass longer than `PASS_SLOW`
 is reported (`health:slow`), and one still running after `PASS_MAX` is killed and reported. A pass that fails or is killed keeps its
 reasons and is tried again after `CRASH_BACKOFF`, doubling each time (sooner for `taskq hub poke`).
@@ -239,7 +239,7 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 
 - **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
   progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
-- **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; then
+- **git**, every `GIT_EVERY`, between passes: use the same fast-forward as `taskq self update` and run `skills/link.sh` if the core changed. Then
   fetch the hub's project clone and fast-forward a clean checkout to `origin/main`, then restart `taskq hub run` in place.
   Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
   (`health:git`).
@@ -258,8 +258,8 @@ table). This file and `../README.md` refer to them by name.
 <!-- timings -->
 | constant | value | what |
 |---|---|---|
-| `DEBOUNCE` | 3 s | hub run starts a pass this long after the first wake it has not handled (a burst of commands makes one pass) |
-| `PASS_GAP` | 20 s | hub run starts a pass at least this long after the last one ended |
+| `DEBOUNCE` | 3 s | merge background wakes for this long (commands and manual pokes skip this wait) |
+| `PASS_GAP` | 20 s | minimum gap after a busy lock or before a background pass |
 | `PASS_EVERY` | 5 min | hub run starts a pass this long after the last one started, whether or not anything woke it |
 | `PASS_SLOW` | 10 min | a pass longer than this is reported: events waited behind it |
 | `PASS_MAX` | 30 min | hub run kills a pass still running after this long |
@@ -271,6 +271,7 @@ table). This file and `../README.md` refer to them by name.
 | `GIT_ALERT` | 2 h | hub run reports failing origin checks once they have failed this long |
 | `HOUSEKEEP_EVERY` | 24 h | daily upkeep: drop input file lists no record names, compact the hub database, prune bundles |
 | `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
+| `BACKUP_VERIFY_EVERY` | 7 d | recheck backup destinations even for unchanged source files |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
 | `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.resident_plan) |
@@ -391,6 +392,18 @@ after `jobs.STOP_WAIT` seconds (a job that ended leaving processes behind has th
 `taskq drain`, which lets each worker stop its own trainings.
 
 ### Workers (consume.py) and consumers
+
+A bundle packs the worker and its consumer plugins into one executable Python zipapp, `worker.pyz`.
+It requires Python 3 and the other runtime files in the bundle. Inspect with `python3 -m zipfile -l worker.pyz`.
+The small `consume.py` launcher preserves the self-test and handoff used by installed workers.
+
+On the hub, `taskq show KEY --log` includes the most recent snapshot of an active task's output and its
+Slurm GPU pad log when present. Each executor probe returns up to `LIVE_TAIL_LINES` lines per log and
+`LIVE_TAIL_LIMIT` bytes of text per site. The next successful probe replaces the snapshot. Check the timestamp
+if the site is offline. Explicit `--data` and JSON output keep the original history format.
+TaskQ filters common token and password patterns in snapshots and new failure records. This filter can miss secrets.
+Keep secrets out of program output. Original logs remain on the executor for progress and recovery.
+Fetching results still copies full part logs to the store.
 
 A worker is `queue/consume.py` (`queue/worker_start.sh` activates the machine table's `worker_env` the same way as a task's env, and
 starts it; without one it runs on `python3` from PATH, and a GPU pad needs `worker_env`): it claims tasks from this
@@ -737,17 +750,20 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
   the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
 - **archive**: tasks with `archive=True` are backed up from the store to the backup machine by `queue/archive_task.sh` after the fetch:
-  the outputs go through the same transfer as inputs (marker files last) to `<backup>/<the store data dir's name>` there, then one
+  the outputs go through the same transfer as inputs (marker files last) to `<backup>/<machine>/<absolute data path>` there, then one
   listing of the backup checks the size and mtime of every file. An unreadable subtree stops the archive before transfer.
-- **backups** (`queue/backup.py`): each dir in a backup machine's `backup_paths` (absolute paths on the store) is copied to
-  `<backup>/<its name>` there. Before transferring any files the store checks the whole list for missing, nested or relative
-  directories, the filesystem root and duplicate destination names. A pass starts the copy as the hub job `backup:<machine>` when none has started in the last
-  `BACKUP_EVERY` (not while the machine is paused or unreachable); `taskq internal backup <machine>` runs one now. The store's `backup`
-  operation (`tunnel.mirror`) lists the target `BACKUP_LIST` entries at a time and sends files that are missing there or differ in size or
-  mtime, in pushes of about `BACKUP_BATCH` bytes under the machine's transfer lock, so stagings to that machine go between two
-  pushes. Symlinks are made as symlinks: one pointing into a copied dir points to the copy (relative), others keep their target. Nothing
-  there is deleted: a file deleted on the store stays in the backup, a file that fails its check keeps its old version, and a real dir
-  where a link should be is reported. A copy that fails is a problem (`backup:failed:<machine>`) until a later one succeeds.
+- **backups** (`queue/backup.py`). On a backup machine set `backup_paths` to a list like
+  `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.
+  Each goes under `<backup>/<machine>/<absolute path without leading slash>`. Bare paths are rejected.
+  When a container is the store, set its `backup_host` to the machine sharing that mount so archives and backups
+  use the same destination. Move an existing backup directory intact to that path before switching writers.
+  The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
+  A paused or unreachable machine delays the batch. Remote sources transfer in batches through the store.
+  The hub runs a job per target every `BACKUP_EVERY`. A source scan still runs each time. An index on the store lets
+  unchanged files skip destination checks until `BACKUP_VERIFY_EVERY`. Run `taskq internal backup <machine> --full`
+  to check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
+  The transfer uses `BACKUP_LIST` entries per check and about `BACKUP_BATCH` bytes per push. Links to copied paths
+  point to the copy. Deleting a source file leaves its backup intact.
 
 #### Transfer
 

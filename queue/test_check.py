@@ -92,8 +92,8 @@ edit("machines.py", 'qos={"long": ("3-00:00:00", 1)}', 'qos={"long": 3}')
 edit("machines.py", 'qos={"long": ("3-00:00:00", 4)})),', 'qos={"long": ("3-00:00:00", 4)}), cpu=dict(partition="cpu-b")),')
 edit("machines.py", 'disk=(DATA, 100, None),', 'disk=(DATA, 100, None), ready=1,')
 edit("machines.py", 'roles=("backup",), backup="~/st",', 'roles=("backup",), backup="~/st", partition="gpu",')
-edit("machines.py", 'backup="~/st", partition="gpu",', 'backup="~/st", partition="gpu", backup_paths=("rel/x", "' + DATA + '", '
-     '"/nosuch/DEMO_DATA", "/nosuch/a", "/nosuch/b/a/", "/nosuch/a/y"),')
+edit("machines.py", 'backup="~/st", partition="gpu",', 'backup="~/st", partition="gpu", backup_paths=("rel/x", "hub:' + DATA + '", '
+     '"/nosuch/DEMO_DATA", "hub:/nosuch/a", "hub:/nosuch/b/a/", "hub:/nosuch/a/y", "hub:/nosuch/a/", "site-res:/nosuch/a", "unknown:/x", "site-res:/fault/../a"),')
 edit("machines.py", 'envs={"base": venv("pt")}, workers=', 'envs={"base": venv("pt")}, backup_paths=("/nosuch/z",), workers=')
 edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", scheduler="resident", root="' + DATA + '/q", workers=[dict(gpu="0")]),\n'
      '    "loc2": dict(label="L2", hostname=r"x2", root="/tmp/loc2"),\n'
@@ -115,14 +115,15 @@ ok("a worker's window: two HH:MM times; a bad one names the worker and the form"
    "workers[2] of MACHINES['site-res']: window must be (\"HH:MM\", \"HH:MM\") with two different times, or None, got ('9:00', '17:00')" in err
    and "workers[3] of MACHINES['site-res']" not in err, err)
 B_ = "MACHINES['site-slurm'] backup_paths: "
-ok("backup_paths: only on a backup machine; absolute; not named like the store data dir unless it is it; names once; none inside another; dirs on the store",
+ok("backup_paths: require qualified absolute paths, unique non-overlapping roots and existing local directories",
    "MACHINES['site-slurm2'] backup_paths: only a backup machine (role backup) takes backup_paths" in err
-   and B_ + "'rel/x' must be an absolute path" in err
-   and B_ + "/nosuch/DEMO_DATA has the name of the store data dir " + DATA in err
-   and DATA + " has the name" not in err
-   and B_ + "more than one path named a" in err
+   and B_ + "'rel/x' must use machine:/absolute/path" in err
+   and B_ + "'/nosuch/DEMO_DATA' must use machine:/absolute/path" in err
+   and B_ + "duplicate backup source hub:/nosuch/a" in err
    and B_ + "/nosuch/a/y is inside /nosuch/a" in err
-   and B_ + "/nosuch/a is not a dir here on the store" in err, err)
+   and B_ + "/nosuch/a is not a dir here on hub" in err
+   and B_ + "unknown source machine 'unknown'" in err and B_ + "'site-res:/fault/../a' must be an absolute path" in err
+   and "site-res:/nosuch/a" not in err, err)
 ok("one GPU written as two workers", "duplicate worker names" in err and "gpu1" in err)
 ok("slurm executor writes no workers, job_names must be in STYLES", "MACHINES['site-slurm2']: a slurm executor does not write workers" in err
    and "job_names 'nosuch'" in err)

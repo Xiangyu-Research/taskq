@@ -7,6 +7,7 @@ instances, an input inside its own outputs, temp patterns that leave the output 
 the experiment tables (experiments.errors). An error belongs to the instances it names: they and everything after them are blocked
 (not queued), the rest are not. A step whose outputs cannot be filled stays in the order through its outputs with the unknown names as
 wildcards, so what reads them waits too."""
+from collections import deque
 import fnmatch
 import glob as G
 import itertools
@@ -16,6 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import experiments as E  # noqa: E402
 import spec as S  # noqa: E402
+from flow.graph import dependency_order, users_of  # noqa: E402
 from flow.model import EACH, GATHER, GLOBAL, SOURCE, Flow, Instance  # noqa: E402
 
 
@@ -228,8 +230,8 @@ def build(exps=None, final=None, queue_tasks=()):
                 i.deps.extend(sorted(src.difference(i.deps), key=rank.__getitem__))
             elif not invalid and not shared.match(p):
                 i.raw.append(p)
-    for msg, ids in _cycles(inst):
-        problem(msg, ids)
+    for ring in dependency_order(inst)[1]:
+        problem("cycle in the order: " + " -> ".join([*ring, ring[0]]), ring)
     for i in inst.values():
         if i.errors:
             bad.setdefault(i.id, []).extend(i.errors)
@@ -239,14 +241,13 @@ def build(exps=None, final=None, queue_tasks=()):
 def blocked(inst, bad):
     """Instances not to queue -> {id: why}: those with problems of their own (bad: {id: [problems]}, ids with no instance included)
     and every instance after one of them."""
-    users = {}
-    for i in inst.values():
-        for d in i.deps:
-            users.setdefault(d, []).append(i.id)
     out = {k: v[0] for k, v in bad.items() if v}
-    todo = [(k, k) for k in out]
+    if not out:
+        return out
+    users = users_of(inst)
+    todo = deque((k, k) for k in out)
     while todo:
-        n, root = todo.pop(0)
+        n, root = todo.popleft()
         for u in users.get(n, []):
             if u not in out:
                 out[u] = f"after {root}, which has an error"
@@ -274,29 +275,4 @@ def overlaps(inst, adhoc=()):
             up = "/".join(parts[:n])
             if up in owner and owner[up] != iid and not both_adhoc(owner[up], iid):
                 probs.append((f"output {o} of {iid} is inside output {up} of {owner[up]} (a path belongs to one step only)", (iid, owner[up])))
-    return probs
-
-
-def cycles(inst):
-    """The order has cycles -> [problems] (each cycle once)."""
-    return [msg for msg, _ in _cycles(inst)]
-
-
-def _cycles(inst):
-    """-> [(problem, [instance ids in the cycle])]."""
-    state, probs = {}, []
-
-    def visit(n, path):
-        if state.get(n) == 1:
-            ring = path[path.index(n):]
-            probs.append(("cycle in the order: " + " -> ".join(ring + [n]), ring))
-            return
-        if state.get(n) == 2 or n not in inst:
-            return
-        state[n] = 1
-        for d in inst[n].deps:
-            visit(d, path + [n])
-        state[n] = 2
-    for n in inst:
-        visit(n, [])
     return probs

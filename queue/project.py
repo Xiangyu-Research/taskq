@@ -22,6 +22,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from tomllib import loads
 
 NAME = ".taskq.toml"
@@ -102,6 +103,36 @@ def origin(root):
         return None
     m = re.fullmatch(r"(?:[a-z+]+://)?(?:[^@/]+@)?([^:/]+)[:/](.+?)(?:\.git)?/?", url)
     return f"{m.group(1)}/{m.group(2)}".lower() if m else (url.lower() or None)
+
+
+def fast_forward(root, tries=1):
+    """Fetch only main. A second fetch in this checkout must not change our merge via FETCH_HEAD."""
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"git {args[0]} in {root} timed out") from e
+        if r.returncode:
+            raise RuntimeError(f"git {args[0]} in {root}: {(r.stderr or r.stdout).strip()[-200:]}")
+        return r.stdout.strip()
+
+    remote = "refs/remotes/origin/main"
+    for attempt in range(1, tries + 1):
+        try:
+            git("fetch", "-q", "--no-write-fetch-head", "origin", f"refs/heads/main:{remote}")
+            break
+        except RuntimeError:
+            if attempt == tries:
+                raise
+            time.sleep(attempt * 5)
+    head, target = git("rev-parse", "HEAD", remote).splitlines()
+    if target != head:
+        if git("status", "--porcelain"):
+            raise RuntimeError(f"{root} has local changes, refusing to update")
+        if git("merge-base", "HEAD", target) != head:
+            raise RuntimeError(f"{root} has local commits, refusing to update")
+        git("merge", "-q", "--ff-only", target)
+    return head, target
 
 
 def export(root, force=False):

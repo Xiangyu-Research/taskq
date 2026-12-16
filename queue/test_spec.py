@@ -605,7 +605,14 @@ ok("seg_logs: broken cache -> read everything, no error", _seg()[os.path.basenam
 _mv = _lg + ".away"
 os.rename(_lg, _mv)
 ok("seg_logs: no part log left -> cache removed", S.seg_logs(rr) == [] and not os.path.exists(_cache))
-os.rename(_mv, _lg)
+os.symlink(_mv, _lg)
+os.mkfifo(_un)
+ok("seg_logs skips pipes and links", not _seg())
+os.unlink(_lg)
+os.unlink(_un)
+open(_lg, "w").write("API_KEY=private\n")
+ok("only job headers enter the status cache", _seg()[os.path.basename(_lg)] == ("", False))
+os.replace(_mv, _lg)
 open(_lg, "w").write("job 123_1\nx: Epoch time: 300 s\n")
 rc = S.collect([{k: ns.get(k) for k in S.COLLECT_FIELDS}], rr)
 
