@@ -14,6 +14,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
@@ -231,24 +233,24 @@ sv = tunnel.Session({"a/x.bin": (5,)}, dst=os.path.join(T, "srv"))
 url, tok = sv.open(), sv.token
 
 
-def code_noua(path):
+def request(method, path, data=None, token=None, ua=True):
+    h = tunnel.UA.copy() if ua else {}
+    if token:
+        h[tunnel.TOKEN_HEADER] = token
     try:
-        return urllib.request.urlopen(url + path).status
+        return urllib.request.urlopen(urllib.request.Request(url + path, data=data, method=method, headers=h))
     except urllib.error.HTTPError as e:
-        return e.code
+        return e
 
 
-def code(method, path, data=b"", token=None):
-    h = dict(tunnel.UA, **({tunnel.TOKEN_HEADER: token} if token is not None else {}))
-    try:
-        return urllib.request.urlopen(urllib.request.Request(url + path, data=data, method=method, headers=h)).status
-    except urllib.error.HTTPError as e:
-        return e.code
+def code(*args, **kwargs):
+    with request(*args, **kwargs) as reply:
+        return reply.code
 
 
 ok("path not in the list 404 (including ..)", code("PUT", "/../../etc/x?off=0", b"x", tok) == 404 and code("PUT", "/b.bin?off=0", b"x", tok) == 404
    and code("GET", "/a/x.bin", token=tok) == 404 and code("GET", "/serve.key", token=tok) == 404)
-ok("requests without User-Agent rejected (like Cloudflare)", code_noua("/") == 403)
+ok("requests without User-Agent rejected (like Cloudflare)", code("GET", "/", ua=False) == 403)
 ok("bad or missing token 404", code("PUT", "/a/x.bin?off=0", b"x", "bad") == 404 and code("GET", "/", token="A" * 32) == 404
    and code("PUT", "/a/x.bin?off=0", b"x") == 404 and code("PUT", "/a/x.bin?off=0", b"x", tok[:-1]) == 404)
 ok("the token in the URL path (the older form) is not accepted: tokens travel only in the header",
@@ -281,26 +283,16 @@ ok("_fetch: the plan's mode 0o6755 is placed as 0o755, content right (the token 
    r.returncode == 0 and same(src, mroot, ["a/x.bin"]) and os.stat(os.path.join(mroot, "a/x.bin")).st_mode & 0o7777 == 0o755)
 
 sv = tunnel.Session({"a/x.bin": (xs.st_size, xs.st_mtime_ns, 0o644)}, src=src)
-cu, ct = sv.open(), sv.token
-
-
-def sent_md5():
-    try:
-        return urllib.request.urlopen(urllib.request.Request(cu + "/a/x.bin?md5=1", headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct}))).read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code
-
-
-before = sent_md5()
-gr = urllib.request.urlopen(urllib.request.Request(cu + "/a/x.bin?r=" + tunnel.RUN, headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct})))
-gb, gcc = gr.read(), gr.headers.get("Cache-Control", "")
-ok("?md5: 404 before the file was sent in full, then the MD5 of the bytes sent",
-   before == 404 and sent_md5() == hashlib.md5(open(os.path.join(src, "a/x.bin"), "rb").read()).hexdigest())
-try:
-    urllib.request.urlopen(urllib.request.Request(cu + "/nope.png", headers=dict(tunnel.UA, **{tunnel.TOKEN_HEADER: ct})))
-    ncc = ""
-except urllib.error.HTTPError as e:
-    ncc = e.headers.get("Cache-Control", "")
+url, tok = sv.open(), sv.token
+md5_path = "/a/x.bin?md5=1"
+before = code("GET", md5_path, token=tok)
+with request("GET", "/a/x.bin?r=" + tunnel.RUN, token=tok) as gr:
+    gb, gcc = gr.read(), gr.headers["Cache-Control"]
+with request("GET", md5_path, token=tok) as sent:
+    ok("?md5: 404 before the file was sent in full, then the MD5 of the bytes sent",
+       before == 404 and sent.read().decode() == hashlib.md5(gb).hexdigest())
+with request("GET", "/nope.png", token=tok) as missing:
+    ncc = missing.headers["Cache-Control"] if missing.code == 404 else ""
 sv.close()
 ok("downloads say no-store (a CDN must not answer one transfer's file from another's cache); the per-run query is ignored by the server",
    gb == open(os.path.join(src, "a/x.bin"), "rb").read() and "no-store" in gcc and "no-store" in ncc and len(tunnel.RUN) == 16)
@@ -688,6 +680,9 @@ lsrc, ldst = os.path.join(T, "lsrc"), os.path.join(T, "lhome_dst")
 make(lsrc, FILES)
 os.chmod(os.path.join(lsrc, "a/b/y.bin"), 0o600)
 os.symlink(os.path.join(lsrc, "top.pth"), os.path.join(lsrc, "link.pth"))
+ok("local file lists follow file links, mirror reads their targets",
+   tunnel.scan(Path(lsrc))[1]["link.pth"] == [FILES["top.pth"], MT]
+   and tunnel.scan(lsrc, ["link.pth"], links=True)[1] == {"link.pth": os.path.join(lsrc, "top.pth")})
 bad = tunnel.push("hub", lsrc, ldst, [*FILES, "link.pth"])
 ok("local push: all match, hard-linked on the same disk (a source symlink followed: its target linked), no .tunnelpart", not bad
    and same(lsrc, ldst, [*FILES, "link.pth"]) and os.stat(os.path.join(ldst, "a/b/y.bin")).st_mode & 0o777 == 0o600
@@ -695,15 +690,9 @@ ok("local push: all match, hard-linked on the same disk (a source symlink follow
    and os.stat(os.path.join(ldst, "link.pth")).st_ino == os.stat(os.path.join(lsrc, "top.pth")).st_ino
    and not os.path.islink(os.path.join(ldst, "link.pth")) and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
 lcp = os.path.join(T, "lcopied")
-real_link = tunnel.os.link
-tunnel.os.link = lambda a, b: (_ for _ in ()).throw(OSError("test: another disk"))
-md5s = []
-real_md5 = tunnel.md5_of
-tunnel.md5_of = lambda p_: md5s.append(p_) or real_md5(p_)
-try:
+with patch.object(tunnel.os, "link", side_effect=OSError("test: another disk")), patch.object(tunnel, "md5_of", wraps=tunnel.md5_of) as md5:
     bad = tunnel.push("hub", lsrc, lcp, list(FILES))
-finally:
-    tunnel.os.link, tunnel.md5_of = real_link, real_md5
+md5s = [c.args[0] for c in md5.call_args_list]
 ok("local push where a hard link fails (another disk): copied, MD5 of the copy compared with the source's, mode and mtime set",
    not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
@@ -720,8 +709,6 @@ ok("local pull: all match, mtime set (copied, not hard-linked)", not bad and sam
 bad = tunnel.pull("hub", lsrc, lpull, [("top.pth", FILES["top.pth"], MT + 1)])
 ok("local pull: a source file no longer as listed (another mtime) is not copied", bad == ["top.pth"])
 
-real_copy = tunnel.shutil.copyfile
-
 
 def half_copy(a, b):  # interrupted halfway: half written, then an error
     with open(a, "rb") as f, open(b, "wb") as g:
@@ -733,9 +720,8 @@ shutil.rmtree(lpull)
 os.makedirs(os.path.join(lpull, "a"))
 open(os.path.join(lpull, "a/x.bin.tunnelpart"), "wb").write(b"old")  # partial left by a previous kill
 two = [("a/x.bin", FILES["a/x.bin"], MT), ("top.pth", FILES["top.pth"], MT)]
-tunnel.shutil.copyfile = half_copy
-bad = tunnel.pull("hub", lsrc, lpull, two)
-tunnel.shutil.copyfile = real_copy
+with patch.object(tunnel.shutil, "copyfile", half_copy):
+    bad = tunnel.pull("hub", lsrc, lpull, two)
 ok("local copy interrupted halfway: reported not copied (caller does not count it done), no partial at the target, .tunnelpart removed", sorted(bad) == ["a/x.bin", "top.pth"]
    and not os.path.exists(os.path.join(lpull, "a/x.bin")) and not os.path.exists(os.path.join(lpull, "top.pth"))
    and not any(p.endswith(".tunnelpart") for p in tree(lpull)))
@@ -756,16 +742,12 @@ ok("received files are flushed to disk before they get their final name (after a
    and all(("sync", a) in events and events.index(("sync", a)) < events.index(("move", a)) for a in moves))
 
 
-def listed(*a):
-    code = f"import json, tunnel; print(json.dumps(tunnel.listing(*{a!r})))"
-    return json.loads(subprocess.run([sys.executable, "-c", code], cwd=HERE, env=ENV, capture_output=True, text=True).stdout or "null")
-
-
-ok("listing over ssh: every regular file under the path with its size and mtime",
-   listed(HOST, "st/cp/proj") == ["dir", {r_: [n, MT] for r_, n in CP.items()}])
-ok("listing: only the rels asked for (a missing one left out); a file path; a missing path",
-   listed(HOST, "st/cp/proj", ["top.json", "nope"]) == ["dir", {"top.json": [2, MT]}]
-   and listed(HOST, "st/cp/proj/top.json") == ["file", {"": [2, MT]}] and listed(HOST, "st/none") == ["none", {}])
+with patch.dict(os.environ, HOME=HOME, TASKQ_SSH=FAKE), patch.dict(tunnel.machines().MACHINES, {HOST: dict(ssh=HOST, hostname=HOST)}):
+    ok("listing over ssh: every regular file under the path with its size and mtime",
+       tunnel.listing(HOST, "st/cp/proj") == ("dir", {r_: (n, MT) for r_, n in CP.items()}))
+    ok("listing: only the rels asked for (a missing one left out); a file path; a missing path",
+       tunnel.listing(HOST, "st/cp/proj", ["top.json", "nope"]) == ("dir", {"top.json": (2, MT)})
+       and tunnel.listing(HOST, "st/cp/proj/top.json") == ("file", {"": (2, MT)}) and tunnel.listing(HOST, "st/none") == ("none", {}))
 os.utime(os.path.join(cpdst, "top.json"), ns=(MT + 10 ** 9, MT + 10 ** 9))
 open(os.path.join(T, "clist"), "w").write("sub1/b.txt\ntop.json\nlogs/x.log\n")
 os.unlink(os.path.join(cpdst, "logs/x.log"))
@@ -778,19 +760,17 @@ import cfg  # noqa: E402
 import proto as tunnel_proto  # noqa: E402
 HS_DIR = os.path.join(T, "hubrun_state")
 os.makedirs(HS_DIR)
-old_state = os.environ.get("TASKQ_STATE")
-os.environ["TASKQ_STATE"] = HS_DIR
-HR = os.path.join(HS_DIR, tunnel_proto.HUB_RUN + ".json")
-hub = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "hub", "run"])
-other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-try:
+HR = Path(HS_DIR, tunnel_proto.HUB_RUN + ".json")
+cmd = [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()", "hub", "run"]
+with patch.dict(os.environ, TASKQ_STATE=HS_DIR), subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hub:
+    assert hub.stdout.readline() == b"ready\n"
     ok("no hub run up: this process may start the file server", tunnel.may_start())
     os.environ["TASKQ_DRY"] = "1"
     ok("a dry run (TASKQ_DRY) never starts the file server", not tunnel.may_start())
     del os.environ["TASKQ_DRY"]
-    json.dump({"pid": other.pid}, open(HR, "w"))
+    HR.write_text(json.dumps({"pid": os.getpid()}))
     ok("the hub run file names a live process that is not a hub run (left behind): no hub run up", cfg.hub_run() is None and tunnel.may_start())
-    json.dump({"pid": hub.pid}, open(HR, "w"))
+    HR.write_text(json.dumps({"pid": hub.pid}))
     ok("a hub run up in another process: this one may not start the file server", cfg.hub_run() == hub.pid and not tunnel.may_start())
     gone = os.path.join(T, "srv_gone")
     os.makedirs(gone)
@@ -798,30 +778,17 @@ try:
     ok("a hub run up elsewhere and nothing on bind: ensure_server reports and starts nothing",
        tunnel.ensure_server(f"127.0.0.1:{free}", gone, tunnel.server_key(gone)) is False
        and not os.path.exists(os.path.join(gone, "serve.pid")))
-    real_sleep, saved = time.sleep, {k: os.environ[k] for k in ("TUNNEL_BIND", "TUNNEL_URL")}
-    os.environ.update(TUNNEL_BIND=f"127.0.0.1:{free}", TUNNEL_URL=f"http://127.0.0.1:{free}")
-    time.sleep = lambda s: None
-    try:
-        tunnel.Session({"a/x.bin": (5,)}, dst=gone).open()
-        err = ""
-    except RuntimeError as e:
-        err = str(e)
-    finally:
-        time.sleep = real_sleep
-        os.environ.update(saved)
+    with patch.dict(os.environ, TUNNEL_BIND=f"127.0.0.1:{free}", TUNNEL_URL=f"http://127.0.0.1:{free}"), patch.object(time, "sleep"):
+        try:
+            tunnel.Session({"a/x.bin": (5,)}, dst=gone).open()
+            err = ""
+        except RuntimeError as e:
+            err = str(e)
     import socket  # noqa: E402
     with socket.socket() as so:
         free_still = so.connect_ex(("127.0.0.1", free)) != 0
     ok("a transfer while a hub run is up elsewhere and no server answers: refused, says only taskq hub run starts it, starts nothing",
        "only taskq hub run starts" in err and free_still)
-finally:
-    for p_ in (hub, other):
-        p_.kill()
-        p_.wait()
-    if old_state is None:
-        del os.environ["TASKQ_STATE"]
-    else:
-        os.environ["TASKQ_STATE"] = old_state
 
 # a hub API change restarts the hub's file server only through SERVER_VERSION: its latest note names the current API
 note = next(ln for ln in open(tunnel.__file__) if ln.startswith("SERVER_VERSION = "))

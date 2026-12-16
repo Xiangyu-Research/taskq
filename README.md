@@ -43,7 +43,7 @@ is general; the site's notes on its machines and operations go in `~/.taskq/conf
 `add.md`, ...), valid for every project and for workspaces with no project, and a project adds its own in `.claude/taskq/<same name>`.
 Each skill reads the site note first, then the project's, which wins on project matters.
 
-Needs: Python 3.11+ for pipeline TOML (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
+TaskQ requires Python 3.11+ on the hub and executors for TOML configuration (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
 `~/.taskq/envs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
 `taskq site setup [machine]` writes a machine's agent clock (the GPU usage log at boot and the project's timed commands). For
 another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it writes there comes

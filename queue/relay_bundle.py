@@ -120,9 +120,7 @@ RUNTIME = (
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect, archive; workspace copies and merges)
     "sites/names.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
-    "queue/archive_task.sh", "queue/ws_merge.py", "queue/ws.py",
-    # run over there by self migrate (migrate.py root, from the new bundle before it is switched)
-    "queue/migrate.py")
+    "queue/archive_task.sh", "queue/ws_merge.py", "queue/ws.py")
 CODE = (".py", ".sh", ".R", ".sbatch")
 SMALL = (".json", ".csv", ".txt", ".yaml", ".yml")
 SMALL_MAX = 8 << 20  # tables listing the items of each data split run past 1 MB; data proper is not git-tracked

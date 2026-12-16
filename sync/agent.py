@@ -86,18 +86,6 @@ def path(key, machine=None):
     return old if not os.path.exists(new) and os.path.exists(old) else new
 
 
-def code_path():
-    return path("code")
-
-
-def conf_path(m):
-    return path("config", m)
-
-
-def lock_path(m):
-    return path("lock", m)
-
-
 def lock_paths(m):
     # Old cron entries may still run the old agent. Both lock files matter, unless the directories are linked.
     new, old = (os.path.join(home(), rel) for rel in file_paths("lock", m))
@@ -106,22 +94,6 @@ def lock_paths(m):
     if not os.path.exists(new):
         return [old]
     return [new] if os.path.samefile(new, old) else [new, old]
-
-
-def log_path(m):
-    return path("log", m)
-
-
-def clock_path(m):
-    return path("clock", m)
-
-
-def clock_state_path(m):
-    return path("tick", m)
-
-
-def clock_log_path(m):
-    return path("clock_log", m)
 
 
 def code_sha():
@@ -285,7 +257,7 @@ class Command:
 
 class Agent:
     def __init__(self, m):
-        with open(conf_path(m)) as f:
+        with open(path("config", m)) as f:
             c = json.load(f)
         self.m, self.key, self.url = c["machine"], c["key"], c["url"]
         self.http = Http(self.url, self.m, self.key)
@@ -344,7 +316,7 @@ class Agent:
         if st != 200 or sha256(b) != want or not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.key, "code", self.m, want)):
             log("update to %s refused (status %s, digest or signature wrong)" % (want[:12], st))
             return False
-        me = code_path()
+        me = path("code")
         tmp = me + ".new"
         os.makedirs(os.path.dirname(me), exist_ok=True)
         with open(tmp, "wb") as f:
@@ -460,13 +432,14 @@ def set_clock(m, entries):
             raise ValueError("a clock entry is [when, command]: %r" % (e,))
         if e[0] != "@reboot":
             cron_due(e[0], time.time())
-    write_json(clock_path(m), entries)
+    write_json(path("clock", m), entries)
 
 
 def clock_start(m, when, cmd):
     """Start one clock command in its own session and leave it (setsid -f: not this process's child, nothing to reap)."""
-    os.makedirs(os.path.dirname(clock_log_path(m)), exist_ok=True)
-    with open(clock_log_path(m), "ab") as lf:
+    logfile = path("clock_log", m)
+    os.makedirs(os.path.dirname(logfile), exist_ok=True)
+    with open(logfile, "ab") as lf:
         lf.write(("%s %s: %s\n" % (time.strftime("%F %T"), when, cmd)).encode())
         lf.flush()
         try:
@@ -480,8 +453,8 @@ def clock_tick(m, now, start=clock_start, boot=None):
     """One clock step at time now: @reboot entries once per boot, crontab entries for each minute since the last step (at
     most CATCHUP back), each once. boot: what names the current boot (default the kernel's boot id; taskq hub run adds the
     start of pid 1, so a container restart counts). → the commands started, as (when, command)."""
-    st = read_json(clock_state_path(m), None)
-    entries = read_json(clock_path(m), [])
+    st = read_json(path("tick", m), None)
+    entries = read_json(path("clock", m), [])
     cur = int(now // 60)
     ran = []
     b = boot_id() if boot is None else boot
@@ -502,7 +475,7 @@ def clock_tick(m, now, start=clock_start, boot=None):
         except ValueError as e:
             log("clock: %s" % e)
     st["minute"] = max(last, cur)
-    write_json(clock_state_path(m), st)  # recorded before starting: a crash in between skips a run rather than doubling it
+    write_json(path("tick", m), st)  # recorded before starting: a crash in between skips a run rather than doubling it
     for when, cmd in todo:
         start(m, when, cmd)
         ran.append((when, cmd))
@@ -586,20 +559,21 @@ def lock_pid(path):
 def ensure(m):
     if running_pid(m):
         return 0
-    os.makedirs(os.path.dirname(log_path(m)), exist_ok=True)
-    with open(log_path(m), "ab") as lf:
+    logfile = path("log", m)
+    os.makedirs(os.path.dirname(logfile), exist_ok=True)
+    with open(logfile, "ab") as lf:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", m], cwd=home(), env=clean_env(), stdin=subprocess.DEVNULL,
                          stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(50):
         if running_pid(m):
             return 0
         time.sleep(0.1)
-    sys.stderr.write("agent %s did not start; see %s\n" % (m, log_path(m)))
+    sys.stderr.write("agent %s did not start; see %s\n" % (m, logfile))
     return 1
 
 
 def cron(m, py, me=None):
-    me = me or code_path()
+    me = me or path("code")
     tag = "%s %s" % (MARK, m)
     r = subprocess.Popen(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = r.communicate()
@@ -630,7 +604,7 @@ def main(argv):
     if argv[:1] == ["selftest"]:
         return 0
     if argv == ["path"]:
-        print(code_path())
+        print(path("code"))
         return 0
     if len(argv) >= 2 and argv[0] == "run":
         if hold_lock(argv[1]) is None:

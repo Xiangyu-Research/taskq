@@ -12,6 +12,8 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,39 +131,44 @@ def runs_here(name):
 
 
 # ---------------- collect ----------------
-def gather(remote=True, observe=False):
-    """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
-    (probe_script). s["jobs"]: the hub's jobs (read here) and each probed resident executor's worker jobs (None: unreadable)."""
-    s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
-    hosts = M.probed()
-    here = [n for n in hosts if (remote or runs_here(n)) and not M.paused(n)]
-    for n in hosts:
-        if M.paused(n):
-            s["ok"][n], s["why"][n] = False, f"paused: {M.paused(n)}"
+def refresh_queue(s, remote=True):
     hub = M.hub()
-    s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
-    # the hub queue is on the hub: collecting job status needs the queued tasks
     try:
         s["taskq"][hub] = taskq.local_status() if remote else taskq.display_status()
     except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this pass (relay still swaps the bundle)
         s["taskq"][hub], s["why"]["taskq"] = None, str(e)
+
+
+def gather(remote=True, observe=False):
+    """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
+    (probe_script). s["jobs"]: the hub's jobs (read here) and each probed resident executor's worker jobs (None: unreadable)."""
+    s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
+    probes = {}
+    for name in M.probed():
+        if reason := M.paused(name):
+            s["ok"][name], s["why"][name] = False, f"paused: {reason}"
+        elif remote or runs_here(name):
+            jobs = EX.of(name).jobs_cmd(name, "list", "--json") if M.resident(name) else None
+            probes[name] = probe_script(M.machine(name), observe, jobs)
+    hub = M.hub()
+    s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
+    # the hub queue is on the hub: collecting job status needs the queued tasks
+    refresh_queue(s, remote)
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
-    for name in here:
-        m = M.machine(name)
-        res = M.resident(name)
-        rc, out = run_on(name, probe_script(m, observe, EX.of(name).jobs_cmd(name, "list", "--json") if res else None))
-        ok = probe_ok(rc, out)
-        if res:
-            s["jobs"][name] = None
-        if ok:
-            lines = out.splitlines()
-            s["probe"][name] = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
-            if res:
-                s["jobs"][name] = jobs_of(s["probe"][name])
+    # Only run independent shell commands in parallel. Read DB and merge in machine order here.
+    with ThreadPoolExecutor() as pool:
+        results = pool.map(run_on, probes, probes.values())
+    for name, (rc, out) in zip(probes, results):
+        s["ok"][name] = probe_ok(rc, out)
+        lines = out.splitlines() if s["ok"][name] else []
+        probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
+        if M.resident(name):
+            s["jobs"][name] = jobs_of(probe)
+        if s["ok"][name]:
+            s["probe"][name] = probe
             s["gpus"][name] = gpus_of(lines)
-            if "GPULOG" in s["probe"][name]:
-                s.setdefault("gpulog", {})[name] = dict(last=s["probe"][name]["GPULOG"], at=int(s["now"].timestamp()))
-        s["ok"][name] = ok
+            if "GPULOG" in probe:
+                s.setdefault("gpulog", {})[name] = dict(last=probe["GPULOG"], at=int(s["now"].timestamp()))
     specs = spec.task_specs(queue)
     st = M.store()  # each task's job status on the store (spec.collect, runs there); executor ones are read by relay status
     s["collect"] = {}  # collection failures: {store: reason} (unreachable, bundle unusable, storage stuck; not treated as machine down)
@@ -197,12 +204,12 @@ def server_down():
 def revive_agents(s, dry=False):
     """Agents that stopped calling (revive in .taskq.toml's [auto]): start them again the way taskq site agent start does (real ssh),
     only when that ssh can be opened safely (agent_box.no_bootstrap). Agents that never called (not installed) are left alone.
-    -> (events, {machine: why it still fails})."""
+    -> ({machine: restart message}, {machine: why it still fails})."""
     if not cfg.auto("revive"):
-        return [], {}
+        return {}, {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import agent_box
-    events, still = [], {}
+    messages, still = {}, {}
     for name, a in (s.get("agents") or {}).items():
         if a is None or a <= proto.AGENT_REVIVE or M.paused(name):
             continue
@@ -211,7 +218,7 @@ def revive_agents(s, dry=False):
             still[name] = f"not started again automatically: {why}"
             continue
         if dry:
-            events.append(f"{L(name)} agent has not called for {int(a // 60)} minutes: it will be started again over ssh")
+            messages[name] = f"{L(name)} agent has not called for {int(a // 60)} minutes: it will be started again over ssh"
             continue
         t0 = time.time()
         rc = agent_box.start(name)
@@ -223,12 +230,12 @@ def revive_agents(s, dry=False):
                 break
             time.sleep(1)
         if back:
-            events.append(f"{L(name)} agent had not called for {int(a // 60)} minutes; started again automatically")
+            messages[name] = f"{L(name)} agent had not called for {int(a // 60)} minutes; started again automatically"
             import events as EV
-            EV.add("health", events[-1], kind="revive", site=name)
+            EV.add("health", messages[name], kind="revive", site=name)
         else:
             still[name] = f"starting it again over ssh failed (exit {rc})" if rc else "started again over ssh but it has not called within 60s"
-    return events, still
+    return messages, still
 
 
 def L(name):
@@ -425,9 +432,7 @@ def progress_snapshot(s, db):
     import overview
     if (s.get("taskq") or {}).get(M.hub()) is None:
         return 0
-    tasks = [dict(key=t["key"], state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
-                  data=dict(epochs=(t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for t in overview.build(s)["tasks"]]
-    return events.snapshot(db, tasks)
+    return events.snapshot(db, overview.build(s, progress_only=True))
 
 
 def unread_from(pid, p, unseen):
@@ -462,7 +467,7 @@ def slowest(steps, n=3):
 
 
 def pass_lock():
-    """Take the pass lock (common.pass_lock_path, held until this process exits; self migrate takes it too) -> the open file;
+    """Take the pass lock (common.pass_lock_path, held throughout one pass; self migrate takes it too) -> the open file;
     None when another pass holds it (say so)."""
     f = C.flock(C.pass_lock_path(), wait=False)
     if f is None:
@@ -494,7 +499,11 @@ def main(argv=None):
         load_failed(LOAD_ERROR, dry=a.dry_run)
         return 1
     try:
-        return one_pass(a)
+        lock = nullcontext() if a.dry_run else pass_lock()
+        if lock is None:
+            return proto.EXIT["pass_busy"]
+        with lock:
+            return one_pass(a)
     except Exception as e:  # noqa: BLE001  a crash must not end scheduling silently: push it (once per distinct error)
         import traceback
         traceback.print_exc()
@@ -585,17 +594,24 @@ def progress(a, db, can_write):
     return 0
 
 
+@contextmanager
+def pass_step(stuck, name, kind="error"):
+    """One failed action, including a broken import, must not prevent the other actions or alerts."""
+    try:
+        yield
+    except Exception as e:  # noqa: BLE001
+        stuck[alert_id(name, kind)] = f"{name} {kind}: {type(e).__name__}: {e}"[:300]
+
+
 def one_pass(a):
     t0 = time.time()
-    steps, lap0 = {}, [t0]
+    steps, lap0 = {}, t0
 
     def lap(name):
+        nonlocal lap0
         t = time.time()
-        steps[name] = round(t - lap0[0], 1)
-        lap0[0] = t
-    lock = None if a.dry_run else pass_lock()  # held until this returns: passes never overlap (taskq hub run, self migrate)
-    if not a.dry_run and lock is None:
-        return proto.EXIT["pass_busy"]
+        steps[name] = round(t - lap0, 1)
+        lap0 = t
     if format_refused(a.dry_run):  # before anything opens the database (a real pass's first open migrates its schema)
         return 1
     import events
@@ -617,13 +633,11 @@ def one_pass(a):
     if a.progress:
         return progress(a, db, can_write)
     lap("open")
-    code_stuck = {}
+    stuck = {}
     if not a.dry_run:  # the store's bundle before anything runs in it
-        try:
+        with pass_step(stuck, "relay", "code"):
             import relay
-            relay.update_code(code_stuck)
-        except Exception as e:  # noqa: BLE001
-            code_stuck[alert_id("relay", "code")] = f"queue/relay.py could not update the store's bundle: {type(e).__name__}: {e}"[:300]
+            relay.update_code(stuck)
     lap("code")
     s = gather()
     s["gpulog"] = PR.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
@@ -632,68 +646,50 @@ def one_pass(a):
         s["front_err"] = web_front()
     lap("gather")
     P = check(s)
-    try:
-        revived, still_a = revive_agents(s, dry=a.dry_run)
-    except Exception as e:  # noqa: BLE001
-        revived, still_a = [], {}
-        P[alert_id("revive", "error")] = problem(f"automatic agent restart failed: {type(e).__name__}: {e}"[:300])
-    for line in revived:
-        name = next((n for n in (s.get("agents") or {}) if line.startswith(L(n) + " ")), None)
-        if name and "started again automatically" in line:
-            P.pop(alert_id("agent", name), None)
-    for name, why in still_a.items():
-        pid = alert_id("agent", name)
-        if pid in P:
-            P[pid] = dict(P[pid], msg=f"{P[pid]['msg']}; {why}")
+    messages, after, intent_lines = [], [], []
+    with pass_step(stuck, "revive"):
+        revived, still = revive_agents(s, dry=a.dry_run)
+        messages.extend(revived.values())
+        if not a.dry_run:
+            for name in revived:
+                P.pop(alert_id("agent", name), None)
+        for name, why in still.items():
+            pid = alert_id("agent", name)
+            if pid in P:
+                P[pid]["msg"] += f"; {why}"
     lap("revive")
-    # An error in these steps (including an import error) must not stop the pass itself (alerts and the ledger depend on it):
-    # report it and carry on.
-    events, stuck, after = list(revived), {}, []
-    done, stuck2 = [], {}
-    try:  # queue downstream steps first, so what this pass queues is sent in it
+    with pass_step(stuck, "advance"):  # queue downstream steps first so this pass can send them
         import advance
-        done, stuck2 = advance.run(s, dry=a.dry_run, say=after)
+        done, st = advance.run(s, dry=a.dry_run, say=after)
+        stuck.update(st)
         if done and not a.dry_run:
-            try:
-                s["taskq"][M.hub()] = taskq.local_status()
-            except taskq.DiskError as e:
-                s["taskq"][M.hub()], s["why"]["taskq"] = None, str(e)
-    except Exception as e:  # noqa: BLE001
-        done, stuck2 = [], {"advance:error": f"queue/advance.py failed: {type(e).__name__}: {e}"[:300]}
+            refresh_queue(s)
     lap("advance")
-    intent_lines = []
-    try:
-        import intents  # queue/intents.py: taskq rm / move under way
+    with pass_step(stuck, "intent"):
+        import intents
         intent_lines, edited, st = intents.run(dry=a.dry_run)
-        stuck2.update(st)
+        stuck.update(st)
         if edited:
-            s["taskq"][M.hub()] = taskq.local_status()
-    except Exception as e:  # noqa: BLE001
-        stuck2[alert_id("intent", "error")] = f"queue/intents.py failed: {type(e).__name__}: {e}"[:300]
+            refresh_queue(s)
     lap("intents")
     relay_t = {}
-    try:
-        import relay  # queue/relay.py: the only way tasks are sent
+    with pass_step(stuck, "relay"):
+        import relay
         ev, st = relay.run_all(s, dry=a.dry_run, times=relay_t)
-        events.extend(ev)
+        messages.extend(ev)
         stuck.update(st)
-    except Exception as e:  # noqa: BLE001
-        stuck[alert_id("relay", "error")] = f"queue/relay.py failed: {type(e).__name__}: {e}"[:300]
     lap("feed")
-    try:
-        import backup  # queue/backup.py: copy backup_paths to the backup machines when due
+    with pass_step(stuck, "backup"):
+        import backup
         ev, st = backup.run_due(s, dry=a.dry_run)
-        events.extend(ev)
+        messages.extend(ev)
         stuck.update(st)
-    except Exception as e:  # noqa: BLE001
-        stuck[alert_id("backup", "error")] = f"queue/backup.py failed: {type(e).__name__}: {e}"[:300]
     lap("backup")
-    try:
-        stuck2.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
-    except Exception as e:  # noqa: BLE001
-        stuck2[alert_id("intent", "error")] = f"queue/intents.py failed: {type(e).__name__}: {e}"[:300]
+    with pass_step(stuck, "intent"):
+        import intents
+        stuck.update(intents.run(dry=a.dry_run, kinds=("rm",))[2])
     steps.update({f"relay {k}": v for k, v in relay_t.items()})
-    for pid, v in {**code_stuck, **stuck, **stuck2}.items():
+    for pid, v in stuck.items():
         P[pid] = from_step(v)
     took = PR.D.get_meta(db, "pass_took") if db is not None else None
     if isinstance(took, (int, float)) and took > proto.PASS_SLOW:
@@ -732,7 +728,7 @@ def one_pass(a):
             probs.append(f"[{p['level']}/{p['kind']}{wait}] {pid}\n    {p['msg']}")
         parts = [(f"problems ({len(probs)})", probs or ["none"]), ("downstream steps (advance, workspaces)", after or ["nothing to queue"]),
                  ("operations under way (taskq intents)", intent_lines or ["nothing to do"]),
-                 ("send tasks, top up workers (relay), backups", events or ["nothing"])]
+                 ("send tasks, top up workers (relay), backups", messages or ["nothing"])]
         print("\n\n".join(f"== {t}\n" + "\n".join(lines) for t, lines in parts))
     return 0
 

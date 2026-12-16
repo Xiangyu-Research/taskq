@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import events  # noqa: E402
 import proto  # noqa: E402
 import problems as PR  # noqa: E402
 import hubstate as HS  # noqa: E402
@@ -34,7 +35,7 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
 # ---------------- reading ----------------
-def read_local(now, full=()):
+def read_local(now, full=(), *, history=True):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored, runs);
     queue: taskq.display_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
     import taskq
@@ -42,14 +43,19 @@ def read_local(now, full=()):
         queue = taskq.display_status(full)
     except taskq.DiskError:
         queue = None
-    relay = HS.sites()
     db = PR.open_db(write=False)
-    probs, checked = PR.problems(db) if db else ({}, None)
-    import events
+    data = dict(queue=queue, relay=HS.sites(), stored=events.stored(db))
+    if not history:
+        return dict(data, checked=PR.D.get_meta(db, "checked"))
+    probs, checked = PR.problems(db)
     since = now.timestamp() - P.SUMMARY_WINDOW
-    return dict(queue=queue, relay=relay, problems=PR.problem_rows(probs), checked=checked,
-                changes=events.transitions(db, since, (P.S_DONE,)) if db else [], failed=events.failed_since(db, since) if db else [],
-                stored=events.stored(db) if db else set(), runs=events.runs(db, now.timestamp() - P.SUMMARY_RUNS) if db else [])
+    return dict(data, problems=PR.problem_rows(probs), checked=checked,
+                changes=events.transitions(db, since, (P.S_DONE,)), failed=events.failed_since(db, since),
+                runs=events.runs(db, now.timestamp() - P.SUMMARY_RUNS))
+
+
+def task_rows(d, now):
+    return TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now)
 
 
 # ---------------- building ----------------
@@ -103,7 +109,7 @@ def build(d, now):
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
     relay = d["relay"]
-    tasks = TS.compute((q or {}).get("tasks") or [], relay, d.get("stored", ()), now)
+    tasks = task_rows(d, now)
     by_machine = defaultdict(list)
     for t in tasks.values():
         if t["where"]:
@@ -170,9 +176,7 @@ def main(argv):
     ap.add_argument("words", nargs="*", help="the tasks whose key or label holds every word: their counts (per dir of workspaces), then the tasks")
     a = ap.parse_args(argv)
     now = datetime.now()
-    d = read_local(now)
-    docs = dict(summary=hubapi.summary, tasks=hubapi.tasks)
-    text, rc = views.status(lambda name: docs[name](now, d), a.all, a.words)
+    text, rc = views.status(lambda name: hubapi.DOCS[name](now), a.all, a.words)
     print(text)
     return rc
 

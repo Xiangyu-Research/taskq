@@ -80,8 +80,8 @@ def save(db, it, state=None, note=None, level=None):
 
 
 # ---------------- hub queue ----------------
-def _hub():
-    return {t["key"]: t for t in taskq.read_tasks()}
+def _hub(keys=None):
+    return {t["key"]: t for t in taskq.read_tasks(keys=keys)}
 
 
 def _claim(key):
@@ -109,12 +109,7 @@ def _ours(key, why):
     return bool(r) and r.endswith(why)
 
 
-def _holders(key):
-    import refill
-    return refill.holders().get(key) or []
-
-
-def _target(t, to, restart, verb):
+def _target(t, to, restart):
     """Can t be sent to executor to? -> None, or why not (printed, exit REFUSED)."""
     import refill
     M = cfg.mtab()
@@ -134,10 +129,9 @@ def _target(t, to, restart, verb):
     _, why = refill.eligible(to, sp)
     if why:
         return f"{t['key']} cannot go to {to}: {why}"
-    held = [n for n in _holders(t["key"]) if n != to]
+    held = [n for n in refill.holders().get(t["key"], ()) if n != to]
     if held and not restart:
-        return (f"{t['key']} is half-done on {', '.join(held)}; {verb} would start it over on {to} "
-                + ("(taskq move --restart does that)" if verb != "move" else "(add --restart to do that)"))
+        return f"{t['key']} is half-done on {', '.join(held)}; move would start it over on {to} (add --restart to do that)"
     return None
 
 
@@ -146,30 +140,23 @@ def _clear_skips(key, site):
         taskq.ST().keep_lines("skips", key, lambda ln: taskq.skip_record(ln)[1] != site)
 
 
-def _hub_only(cmd):
-    return taskq.off_hub(cmd)
-
-
 # ---------------- commands ----------------
 def cmd_rm(a):
     if a.exp:
         if a.keys:
-            print("taskq rm: give keys or --exp, not both", file=sys.stderr)
-            return 2
+            return taskq._err("taskq rm: give keys or --exp, not both", 2)
         return rm_exp(a)
     if a.only:
-        print("taskq rm: --only goes with --exp", file=sys.stderr)
-        return 2
+        return taskq._err("taskq rm: --only goes with --exp", 2)
     if not a.keys:
-        print("taskq rm: give keys or --exp", file=sys.stderr)
-        return 2
+        return taskq._err("taskq rm: give keys or --exp", 2)
     if taskq.here() != taskq.queue_host():
         if a.dry_run:
             for k in a.keys:
                 print(f"would remove {k} from this machine's queue (unless claimed)")
             return 0
         return taskq.main(["rm", *a.keys])
-    hub = _hub()
+    hub = _hub(a.keys)
     missing = [k for k in a.keys if k not in hub]
     for k in missing:
         print(f"not in queue: {k}", file=sys.stderr)
@@ -197,7 +184,7 @@ def remove(keys, dry):
     if used:
         db = _edit_db()
         with D.tx(db):
-            hub = _hub()
+            hub = _hub(used)
             for k in used:
                 if k not in hub:
                     continue
@@ -215,14 +202,13 @@ def remove(keys, dry):
 
 
 def rm_exp(a):
-    if _hub_only("rm --exp"):
+    if taskq.off_hub("rm --exp"):
         return proto.EXIT["no_queue"]
     import experiments as E
     try:
         want = taskq.only_of(a.only) or {}
     except taskq.S.SpecError as err:
-        print(f"taskq rm: {err}", file=sys.stderr)
-        return 2
+        return taskq._err(f"taskq rm: {err}", 2)
     hub = _hub()
     flow = E.registered_flow(list(hub.values()))
     selected = {k for k, i in flow.instances.items() if i.exp == a.exp and not i.step and E.matches(i.spec["params"], want)}
@@ -236,30 +222,26 @@ def rm_exp(a):
                 and (t.get("params") or {}).get("step") == derived[t["key"]])
     keys = [k for k, t in hub.items() if mine(t)]
     if not keys:
-        print(f"nothing of {a.exp} in the hub queue", file=sys.stderr)
-        return taskq.GONE
+        return taskq._err(f"nothing of {a.exp} in the hub queue", taskq.GONE)
     return remove(keys, a.dry_run)
 
 
 def cmd_move(a):
-    if _hub_only("move"):
+    if taskq.off_hub("move"):
         return proto.EXIT["no_queue"]
-    t = _hub().get(a.key)
+    t = taskq.find_task(a.key)
     if t is None:
-        print(f"not in queue: {a.key}", file=sys.stderr)
-        return taskq.GONE
+        return taskq._err(f"not in queue: {a.key}", taskq.GONE)
     ci = _claim(a.key)
     if ci.get("assigned") == a.to:
         print(f"{a.key}: already on {a.to}")
         return 0
-    bad = _target(t, a.to, a.restart, "move")
+    bad = _target(t, a.to, a.restart)
     if bad:
-        print(f"not moved: {bad}", file=sys.stderr)
-        return taskq.REFUSED
+        return taskq._err(f"not moved: {bad}", taskq.REFUSED)
     for it in rows(key=a.key):
         if it["kind"] in ("move", "rm"):
-            print(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", file=sys.stderr)
-            return taskq.REFUSED
+            return taskq._err(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
     _clear_skips(a.key, a.to)
     lines = _stop([a.key], f"taskq move to {a.to}") if ci else []
     note = (f"stopped on {_where(ci)}; sent only to {a.to} once released" if ci else f"sent only to {a.to}")
@@ -279,8 +261,7 @@ def cmd_list(a):
         with D.tx(db):
             it = next((r for r in rows(db) if r["id"] == a.drop), None)
             if it is None:
-                print(f"no active intent {a.drop}", file=sys.stderr)
-                return taskq.GONE
+                return taskq._err(f"no active intent {a.drop}", taskq.GONE)
             undo(it)
             save(db, it, "dropped", "dropped (taskq intents --drop)")
         print(f"dropped {it['id']}: {it['kind']} {it['key']}")
@@ -301,9 +282,9 @@ def cmd_list(a):
 
 # ---------------- each pass ----------------
 class Round:
-    def __init__(self, dry):
+    def __init__(self, dry, intents):
         self.dry, self.now, self.lines, self.edits = dry, time.time(), [], 0
-        self.hub = _hub()
+        self.hub = _hub({it["key"] for it in intents})
 
     def act(self, what, fn):
         if self.dry:
@@ -325,7 +306,7 @@ def undo(it, rd=None):
     a = it["args"]
     k = it["key"]
     if it["kind"] == "rm":
-        if not _owns_removal(it, _hub()):
+        if not _owns_removal(it, _hub([k])):
             return
     elif not a.get("stopped") or not _ours(k, f"taskq move to {a['to']}"):
         return
@@ -403,7 +384,7 @@ def run(dry=False, kinds=None):
     its = [it for it in rows(db) if not kinds or it["kind"] in kinds] if db is not None else []
     if not its:
         return [], False, {}
-    rd, stuck = Round(dry), {}
+    rd, stuck = Round(dry, its), {}
     for it in its:
         n0, quiet = len(rd.lines), False
         try:

@@ -800,13 +800,21 @@ def progress_cache(root, seen=None, now=None):
 SEGLOG_FLUSH = 100  # seg_logs saves its cache after this many logs read, so a scan cut short by collect's wait still makes progress
 
 
+def part_key(name, keys):
+    """Find the longest known safe key. Older job tags can contain the separator."""
+    key = name.rpartition(SAFE)[0]
+    while key and key not in keys:
+        key = key.rpartition(SAFE)[0]
+    return key
+
+
 def seg_logs(root, specs=()):
     """Part logs for collect: [{name, first, trained}]. trained: a line starts with run_task.sh's DONE_LINE or holds one of the
     trained marks of its task (among specs; a log of another task keeps what was read before, or counts DONE_LINE only). A log is
     read again only when it is new, shrank, changed while not yet trained, or was read with other marks (a trained log stays
     trained and its first line does not change); what was read is kept in SEGLOG_CACHE."""
     path = os.path.join(root, P.SEGLOG_CACHE)
-    own = sorted(((P.safe(s["key"]) + P.SAFE, sorted(s.get("trained") or [])) for s in specs), key=lambda x: -len(x[0]))
+    own = {P.safe(s["key"]): sorted(s.get("trained") or []) for s in specs}
     try:
         with open(path) as f:
             old = json.load(f)["logs"]
@@ -834,7 +842,7 @@ def seg_logs(root, specs=()):
         except OSError:
             continue
         sz, mt = st.st_size, st.st_mtime_ns
-        marks = next((m for pre, m in own if name.startswith(pre)), None)
+        marks = own.get(part_key(name, own))
         e = old.get(name)
         e = e if isinstance(e, list) and len(e) == 5 else None
         if e and (e[3] and sz >= e[0] or (sz, mt) == (e[0], e[1]) and marks in (None, e[4])):
@@ -859,6 +867,7 @@ def seg_logs(root, specs=()):
 
 
 # ---------------- looking up tasks ----------------
+SENT_REQUIRED = frozenset(("key", "cmd", "out", "done", "inputs", "res", "vars"))
 SENT_DROP = ("place", "step_place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
 
 
@@ -875,12 +884,17 @@ def from_sent(text):
         raise SpecError(f"the spec is not a JSON object: {e}")
     if not isinstance(s, dict):
         raise SpecError(f"the spec is not a JSON object: {s!r:.80}")
-    miss = [k for k in ("key", "cmd", "out", "done", "inputs", "res", "vars") if k not in s]
+    check_sent(s)
+    _size_ok(sendable(s))
+    return s
+
+
+def check_sent(s):
+    """Validate decoded fields. At submission and on receipt, from_sent also checks the wire size."""
+    miss = sorted(SENT_REQUIRED - s.keys())
     if miss:
         raise SpecError(f"the spec is missing fields {', '.join(miss)}")
     _check(s, progress=False)
-    _size_ok(sendable(s))
-    return s
 
 
 def lookup(key, *, catalog=True):

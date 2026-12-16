@@ -17,6 +17,7 @@ import sys
 import time
 import types
 from contextlib import redirect_stderr
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -90,11 +91,12 @@ ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kin
 import qstore  # noqa: E402
 st = qstore.DbStore()
 ok("queue: on by default", st.enabled())
-SW.put("queue", "", "off", until=time.time() + 1, why_="pausing for a move")
-ok("queue off: DbStore.enabled is False", not st.enabled() and "pausing for a move" in SW.why(SW.queue_off()))
-time.sleep(1.2)
-ok("queue off ended: on again before any prune", st.enabled() and SW.queue_off() is None)
-SW.prune()
+with patch.object(time, "time", return_value=now) as clock:
+    SW.put("queue", "", "off", until=now + 1, why_="pausing for a move")
+    ok("queue off: DbStore.enabled is False", not st.enabled() and "pausing for a move" in SW.why(SW.queue_off()))
+    clock.return_value += 1
+    ok("queue off ended: on again before any prune", st.enabled() and SW.queue_off() is None)
+    SW.prune()
 
 # 3. drain
 ws = {w["name"]: w for w in M.workers("site-res")}

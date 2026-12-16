@@ -108,12 +108,9 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 
 ## Changing formats (on-disk layout, queue, marker files, JSON fields, bundles)
 
-- When a format changes, `proto.FORMAT` goes up and, in the same commit, the rewrite of old state goes into `taskq self migrate` as
-  that version's step (how to write one: `queue/migrate.py`'s docstring); once every place is past a step, `migrate.MIN_FORMAT` moves
-  up and the step is deleted. Do it in one cutover: stop `taskq hub run`, push the code, switch every executor to the new bundle
-  (`taskq site bundle`, or let `migrate --apply` do it), run `taskq self migrate --apply`, start `taskq hub run` again. Hand back running tasks when the
-  executor format or the worker interface changes; a change to the hub's own storage keeps claims and is migrated one to one. Code keeps
-  no branch reading the old format and no old entry point "to delete after the transition".
+- When a format changes, bump `proto.FORMAT` and include the actual migration and its tests in the same commit.
+  For a cutover, stop `taskq hub run`, push the code, switch the affected bundles, run the migration and start
+  the hub again. Preserve existing claims for Hub-only schema changes. The current release only checks root formats.
 - New code writes hub state before `migrate --apply` (bundle switches, the first passes' refusals): a write never deletes rows by what
   records name; such sweeps run in the upkeep pass, which waits for the format check (a renamed field once emptied the input file lists).
 - Changes that go live without a cutover do not change:

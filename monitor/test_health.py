@@ -3,11 +3,13 @@
 
     python3 monitor/test_health.py
 """
+import io
 import json
 import os
 import time
 import sys
 from datetime import datetime, timedelta
+from threading import Barrier
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,16 +93,11 @@ ok("reading task status on the store failed (collect errors) -> reported separat
 
 
 # ---------------- hub queue to executors ----------------
-def tqrow(key, state, worker=None, since=None, log_age=None, kind="toy", task_log_age=None, out_age=None):
-    return dict(key=key, state=state, worker=worker, host=worker, since=since, beat=None, note="", log_age=log_age, failures=0,
-                kind=kind, nice=0, order=1, task_log_age=task_log_age, out_age=out_age)
-
-
 INF = "infer/D103_alpha_one/x/frag_2"
 
 ok("hub queue unreadable -> reported", "taskq:hub" in H.check(snap(taskq={"hub": None})))
 ok("hub queue off (queue switch) -> reported after 60 minutes", H.check(snap(taskq={"hub": dict(enabled=False, tasks=[])})).get("tqoff:hub", {}).get("after") == 60)
-bq = [dict(tqrow(INF, "blocked", None), note="waiting for x, failed 2 times"), dict(tqrow(MET2, "claimed", PH), assigned=PH)]
+bq = [dict(key=INF, state="blocked", note="waiting for x, failed 2 times"), dict(key=MET2, state="claimed", assigned=PH)]
 P = H.check(snap(taskq={"hub": dict(enabled=True, paused=False, tasks=bq)}))
 ok("blocked tasks in the hub queue are not reported by a pass (relay reports tqblocked when all executors skipped it)", f"tqblocked:{INF}" not in P)
 
@@ -150,7 +147,17 @@ def fake_store_op(what, data, timeout=600, say=None):
 HJ = H.cfg.state(H.proto.JOBS)
 hj = wait_end(HJ, JB.start(HJ, f"relay_fetch:{MEN0}", "true", step="relay_fetch", key=MEN0, to=PH, label="fetch"))["id"]
 H.run_on, H.RM.store_op = fake_run_on, fake_store_op
-g = H.gather()
+started = Barrier(2, timeout=5)
+
+
+def parallel_probe(name, script):
+    started.wait()
+    return fake_run_on(name, script)
+
+
+with patch.object(H, "run_on", parallel_probe):
+    g = H.gather()
+ok("gather: independent probes overlap and results keep machine order", list(g["ok"]) == H.M.probed())
 ok("gather: GPU and APP lines go to gpus, not probe; a | inside the command line is kept",
    g["probe"][PH] == {"BOOT": "2026-10-01 08:00:00", "DISK": "123"}
    and g["gpus"][PH] == [dict(gpu="0", uuid="GPU-a", util="37", mem="1200", apps=[dict(pid="42", mem="1100", args="python x|y")])])
@@ -163,25 +170,18 @@ ok("gather: s['jobs'] holds the hub's jobs read from its jobs dir and the reside
 ok("gather: only a resident executor's probe asks for its worker jobs (jobs.py list --json on its jobs dir)",
    "JOBS|" not in scripts["hub"] and H.EX.of(PH).jobs_cmd(PH, "list", "--json") in scripts[PH]
    and f"{H.M.machine(PH)['root']}/{H.proto.ROOT['jobs']}" in scripts[PH], scripts)
-RES_LINE[:] = ["JOBS|"]
-_rh, H.runs_here = H.runs_here, lambda n: False
-try:
+RES_LINE = ["JOBS|"]
+with patch.object(H, "runs_here", return_value=False):
     g = H.gather()
-finally:
-    H.runs_here = _rh
-    RES_LINE[:] = ["JOBS|" + json.dumps(RES_JOBS)]
+RES_LINE = ["JOBS|" + json.dumps(RES_JOBS)]
 ok("gather: a JOBS line that does not read -> that executor's jobs None; the hub's jobs where the hub's files are not -> None",
    g["jobs"] == {"hub": None, PH: None} and g["ok"][PH] is True, g["jobs"])
 ok("gather: job status is collected on the store (site_ops collect), filed under the store's name",
    {repr(c) for c in calls if c[0] == "store_op"} == {repr(("store_op", "collect", ["specs", "wait"]))} and g["src"] == {"hub": COLLECTED})
 
 
-def broken_store_op(what, data, timeout=600, say=None):
-    raise RuntimeError("collect on the hub failed (124): timeout")
-
-
-H.RM.store_op = broken_store_op
-g = H.gather()
+with patch.object(H.RM, "store_op", side_effect=RuntimeError("timeout")):
+    g = H.gather()
 ok("gather: collection on the store failed -> record the reason, report collect (not machine down: relay still swaps its bundle), no error",
    g["ok"]["hub"] is not False and "timeout" in g["collect"]["hub"] and g["src"] == {}
    and "collect:hub" in H.check(dict(g, now=NOW)) and "down:hub" not in H.check(dict(g, now=NOW)))
@@ -215,14 +215,8 @@ fixture.store_bundle(os.path.join(_home, "demo_root"))
 _seg = H.proto.task_log(MEN0, "77")
 os.makedirs(os.path.dirname(os.path.join(_data, _seg)))
 open(os.path.join(_data, _seg), "w").write("job h_1 @ hub, task=k, part 1, env base, code abc1234, 2026-11-01 10:00:00\n")
-_env, _mdata = os.environ["HOME"], H.M.MACHINES["hub"]["data"]
-os.environ["HOME"], H.M.MACHINES["hub"]["data"] = _home, _data
-try:
-    H.run_on = fake_run_on
+with patch.dict(os.environ, HOME=_home), patch.dict(H.M.MACHINES["hub"], data=_data), patch.object(H, "run_on", fake_run_on):
     g = H.gather()
-finally:
-    os.environ["HOME"], H.M.MACHINES["hub"]["data"] = _env, _mdata
-    H.run_on = saved[0]
 ok("gather really runs collect on the store: a task whose outputs are still on the executor has no progress, its part log on the store is seen",
    g["ok"].get("hub") is not False and MEN0 not in (g["src"].get("hub") or {}).get("tasks", {"x": 1})
    and [x["name"] for x in g["src"]["hub"]["seglogs"]] == [os.path.basename(_seg)])
@@ -232,84 +226,70 @@ H.taskq.local_status = saved[2]
 
 # ---------------- problems, and problems posted by hand: the hub database (monitor/problems.py) ----------------
 import problems as PR  # noqa: E402
-_nh = fixture.tmpdir()
-_nenv = dict(os.environ, HOME=_nh)
-TQ = os.path.join(os.path.dirname(HERE), "bin", "taskq")
-
-
-def tqp(*a, inp=None):
-    return subprocess.run([sys.executable, TQ, "problems", *a], capture_output=True, text=True, env=_nenv, input=inp, timeout=60)
-
-
-r1 = tqp("post", "board", "board has new results", "waiting for confirmation")
-r2 = tqp("post", "b-2_x", inp="from stdin\n")
-r3 = tqp("--all", "--json")
-_nl = json.loads(r3.stdout)
-_db = PR.open_db(write=False)
-_bp = PR.problems(_db)[0]
-ok("problems post: text from arguments or stdin becomes problem posted:<name>, listed at once, only listed (not pushed)",
-   r1.returncode == r2.returncode == r3.returncode == 0 and _bp["posted:board"]["msg"] == "board has new results waiting for confirmation"
-   and [x["id"] for x in _nl["problems"]] == ["posted:b-2_x", "posted:board"] and _nl["problems"][0]["msg"] == "from stdin"
-   and all(x["active"] is True and x["push"] is False and x["type"] == "posted" for x in _nl["problems"]))
-r4 = tqp("post", "a/b", "x")
-r5 = tqp("post", "x y", "x")
-r6 = tqp("post", "empty", inp="")
-ok("problems post: bad name or no text -> usage error, nothing written", r4.returncode == r5.returncode == r6.returncode == 2
-   and sorted(PR.problems(_db)[0]) == ["posted:b-2_x", "posted:board"])
-r7 = tqp("clear", "b-2_x", "nope")
-ok("problems clear: missing ones are not an error", r7.returncode == 0 and "No posted problem nope" in r7.stdout
-   and sorted(PR.problems(_db)[0]) == ["posted:board"])
-_ph = tqp("post", "--help")
-ok("problems post --help: its usage", _ph.returncode == 0 and "--at" in _ph.stdout and "--push" in _ph.stdout)
-r9 = tqp("post", "later", "--at", "3d", "--push", "do it later")
-_pa = tqp("--all")
-_pd = json.loads(tqp("--json").stdout)
-_lt = PR.problems(_db)[0]["posted:later"]
-ok("problems post --at --push: not reported before then (after), pushed once it is; problems --all lists it, problems --json only active ones",
-   r9.returncode == 0 and _lt["after"] >= 3 * 24 * 60 and _lt["active"] is False and _lt["data"] == dict(name="later", push=True)
-   and H.proto.alert_push("posted:later", _lt["data"]) and "do it later" in _pa.stdout and "posted:later" in _pa.stdout
-   and [x["id"] for x in _pd["problems"]] == ["posted:board"])
-tqp("clear", "later")
-_odb = PR.open_db()
-_ob = dict(PR.problems(_odb)[0]["posted:board"], first="2026-10-01 09:00", notified=True)
-with PR.D.tx(_odb):
-    _odb.execute("UPDATE problem SET body=? WHERE id='posted:board'", (json.dumps(_ob),))
-tqp("post", "board", "board has new results", "waiting for confirmation")
-_rb = PR.problems(_odb)[0]["posted:board"]
-ok("posted again (a script posting the same reminder each run): its first time and pushed mark kept, so it is pushed once",
-   _rb["first"] == "2026-10-01 09:00" and _rb["notified"] is True)
-
 _wdb = PR.open_db()
+
+
+def tqp(*args, inp="", expected=0):
+    with patch.object(sys, "stdin", io.StringIO(inp)):
+        rc, text, err = fixture.capture(PR.main, list(args))
+    assert rc == expected, (args, rc, err)
+    return text
+
+
+def current():
+    return PR.problems(_wdb)[0]
+
+
+board = ("post", "board", "board has new results", "waiting for confirmation")
+tqp(*board)
+tqp("post", "b-2_x", inp="from stdin\n")
+posted_rows = json.loads(tqp("--all", "--json"))["problems"]
+ok("post joins arguments or reads stdin and lists both without pushing",
+   [x["msg"] for x in posted_rows] == ["from stdin", " ".join(board[2:])]
+   and all(x["active"] and not x["push"] and x["type"] == "posted" for x in posted_rows))
+for args in (("a/b", "x"), ("x y", "x"), ("empty",)):
+    tqp("post", *args, expected=2)
+    ok(f"invalid post {args} leaves the board intact", sorted(current()) == ["posted:b-2_x", "posted:board"])
+ok("clear ignores missing names", "No posted problem nope" in tqp("clear", "b-2_x", "nope") and list(current()) == ["posted:board"])
+help_text = subprocess.check_output([os.path.join(HERE, "../bin/taskq"), "problems", "post", "--help"], text=True)
+ok("post help", "--at" in help_text and "--push" in help_text)
+tqp("post", "later", "--at", "3d", "--push", "do it later")
+later = current()["posted:later"]
+all_text = tqp("--all")
+ok("future notification is visible only under --all",
+   later["after"] >= 3 * 24 * 60 and not later["active"] and later["data"] == dict(name="later", push=True)
+   and H.proto.alert_push("posted:later", later["data"]) and "do it later" in all_text and "posted:later" in all_text
+   and [x["id"] for x in json.loads(tqp("--json"))["problems"]] == ["posted:board"])
+tqp("clear", "later")
+before = dict(current()["posted:board"], first="2026-10-01 09:00", notified=True)
+_wdb.execute("UPDATE problem SET body=? WHERE id='posted:board'", (json.dumps(before),))
+tqp(*board)
+after = current()["posted:board"]
+ok("repeated post keeps first time and notification", after["first"] == before["first"] and after["notified"])
+
 sent = []
 H.push = lambda msg, **k: sent.append((k.get("title"), msg))
 H.update({"disk:hub": H.problem("y")}, datetime.now(), _wdb)
-ok("a pass keeps a posted problem until it is cleared", sorted(PR.problems(_wdb)[0]) == ["disk:hub", "posted:board"])
-_old = PR.problems(_wdb)[0]
+ok("a pass retains posts", sorted(current()) == ["disk:hub", "posted:board"])
+_old = current()
 tqp("post", "board", "changed meanwhile")
 tqp("post", "new", "posted meanwhile")
 PR.save_problems(_wdb, _old, "x")
-ok("a pass does not write back a posted problem changed meanwhile, nor drop one posted meanwhile",
-   PR.problems(_wdb)[0]["posted:board"]["msg"] == "changed meanwhile" and "posted:new" in PR.problems(_wdb)[0])
-_old = PR.problems(_wdb)[0]
+ok("concurrent edits and new posts win", current()["posted:board"]["msg"] == "changed meanwhile" and "posted:new" in current())
+_old = current()
 tqp("clear", "new")
 PR.save_problems(_wdb, _old, "x")
-ok("nor bring back one cleared meanwhile", "posted:new" not in PR.problems(_wdb)[0])
-PR.save_problems(_wdb, {"disk:hub": H.problem("y")}, "2026-11-05 13:00")
-
-rp = tqp("--json", "--all")
-_pj = json.loads(rp.stdout)
-ok("taskq problems --json: proto.PROBLEMS_TOP, each problem proto.OVERVIEW_PROBLEM",
-   tuple(_pj) == H.proto.PROBLEMS_TOP and [p["id"] for p in _pj["problems"]] == ["disk:hub", "posted:board"]
-   and all(tuple(p) == H.proto.OVERVIEW_PROBLEM for p in _pj["problems"]))
+ok("concurrent clear wins", "posted:new" not in current())
+doc = json.loads(tqp("--json", "--all"))
+ok("problems document schema and order", tuple(doc) == H.proto.PROBLEMS_TOP
+   and [p["id"] for p in doc["problems"]] == ["disk:hub", "posted:board"] and all(tuple(p) == H.proto.OVERVIEW_PROBLEM for p in doc["problems"]))
 tqp("clear", "board")
 PR.save_problems(_wdb, {"disk:hub": dict(H.problem("y"), active=True, first="2026-11-05 13:00"), "gone:hub": H.problem("z")}, "2026-11-05 14:00")
 tqp("post", "board2", "a note for the user")
-_rt = tqp()
-_ra = tqp("--all")
-ok("taskq problems: the Needs you list of taskq status, each item with its id, posted ones among them",
-   _rt.returncode == 0 and "Needs you\n" in _rt.stdout and "  ! y\n      disk:hub (since " in _rt.stdout and "a note for the user\n      posted:board2" in _rt.stdout
-   and "Info and not reported yet" not in _rt.stdout and _ra.returncode == 0 and "Info and not reported yet (1)" in _ra.stdout
-   and "gone:hub" in _ra.stdout and "gone:hub" not in _rt.stdout)
+active, everything = tqp(), tqp("--all")
+ok("posted problems appear with IDs under Needs you and only --all lists inactive ones",
+   "Needs you\n" in active and "  ! y\n      disk:hub (since " in active and "a note for the user\n      posted:board2" in active
+   and "Info and not reported yet" not in active and "Info and not reported yet (1)" in everything and "gone:hub" in everything and "gone:hub" not in active)
 tqp("clear", "board2")
 PR.save_problems(_wdb, {}, None)
 
@@ -394,19 +374,19 @@ F = {"down:site-slurm": dict(msg="Slurm unreachable", level="normal", kind="stat
 d3 = datetime(2026, 10, 18, 12, 0)
 out = run(F, d3)
 ok("missed by one pass: still listed as it was, and back it is the same problem (not pushed again, keeps when it started)",
-   len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and PR.problems(_wdb)[0]["down:site-slurm"].get("absent") == 1
-   and run(F, d3 + timedelta(hours=1)) == [] and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 12:00"
-   and "absent" not in PR.problems(_wdb)[0]["down:site-slurm"])
+   len(out) == 1 and run({}, d3 + timedelta(minutes=30)) == [] and current()["down:site-slurm"].get("absent") == 1
+   and run(F, d3 + timedelta(hours=1)) == [] and current()["down:site-slurm"]["first"] == "2026-10-18 12:00"
+   and "absent" not in current()["down:site-slurm"])
 ok("missed by PROBLEM_GONE_PASSES passes in a row: gone", H.proto.PROBLEM_GONE_PASSES == 2 and run({}, d3 + timedelta(hours=2)) == []
-   and run({}, d3 + timedelta(hours=2, minutes=5)) == [] and "down:site-slurm" not in PR.problems(_wdb)[0])
+   and run({}, d3 + timedelta(hours=2, minutes=5)) == [] and "down:site-slurm" not in current())
 _back = run(F, d3 + timedelta(hours=3))
 ok("gone and back within PROBLEM_KEEP: listed again, not pushed again; when it started counts anew", _back == []
-   and PR.problems(_wdb)[0]["down:site-slurm"]["first"] == "2026-10-18 15:00" and PR.problems(_wdb)[0]["down:site-slurm"]["active"])
+   and current()["down:site-slurm"]["first"] == "2026-10-18 15:00" and current()["down:site-slurm"]["active"])
 D9 = {"down:site-slurm": dict(F["down:site-slurm"], after=60)}
 run({}, d3 + timedelta(hours=4)), run({}, d3 + timedelta(hours=4, minutes=5))
 run(D9, d3 + timedelta(hours=5))
 ok("a problem with a delay (after) that comes back waits that delay again before it is listed",
-   not PR.problems(_wdb)[0]["down:site-slurm"]["active"])
+   not current()["down:site-slurm"]["active"])
 run({}, d3 + timedelta(hours=6)), run({}, d3 + timedelta(hours=6, minutes=5))
 ok("back after PROBLEM_KEEP: a new problem, pushed again", H.proto.PROBLEM_KEEP >= 24 * 3600
    and len(run(F, d3 + timedelta(hours=6, seconds=H.proto.PROBLEM_KEEP + 600))) == 1)
@@ -419,7 +399,7 @@ ok("a pushed problem that gets worse (disk normal -> urgent) is pushed again, on
 EV = {f"boot:{PH}:2026-10-19 13:00:00": dict(msg="res rebooted", level="normal", kind="event", after=0)}
 ok("an event (happened once) that comes back within PROBLEM_KEEP after going away is listed but not pushed again",
    len(run(EV, d4 + timedelta(hours=2))) == 1 and run({}, d4 + timedelta(hours=2, minutes=30)) == []
-   and run({}, d4 + timedelta(hours=2, minutes=35)) == [] and run(EV, d4 + timedelta(hours=3)) == [] and f"boot:{PH}:2026-10-19 13:00:00" in PR.problems(_wdb)[0])
+   and run({}, d4 + timedelta(hours=2, minutes=35)) == [] and run(EV, d4 + timedelta(hours=3)) == [] and f"boot:{PH}:2026-10-19 13:00:00" in current())
 SF = {f"site:{PH}:fail:a@1": dict(msg="a@1 failed", level="normal", kind="state", after=0, data=dict(key="a@1")),
       "relayfetch:b": dict(msg="fetch b failed", level="normal", kind="state", after=0, data=dict(machine=PH)),
       f"disk:{PH}": dict(A[f"disk:{PH}"]), f"site:{PH}:down": dict(msg="cannot read", level="normal", kind="state", after=0)}
@@ -428,13 +408,13 @@ _o = run(SF, dU)
 sent.clear()
 for i in range(1, 4):
     H.update({}, dU + timedelta(minutes=5 * i), _wdb, unseen={PH})
-_kept = PR.problems(_wdb)[0]
+_kept = current()
 ok("while a machine cannot be read (probe or status), the problems read from it stand as they were for any number of passes,"
    " not pushed again; the one saying it cannot be read goes as usual",
    len(_o) == 1 and sent == [] and all(k in _kept and not _kept[k].get("absent") for k in SF if k != f"site:{PH}:down")
    and f"site:{PH}:down" not in _kept and _kept[f"site:{PH}:fail:a@1"]["first"] == dU.strftime("%Y-%m-%d %H:%M"))
 run({}, dU + timedelta(minutes=30)), run({}, dU + timedelta(minutes=35))
-ok("read again and not found for PROBLEM_GONE_PASSES passes: gone", not [k for k in PR.problems(_wdb)[0] if k in SF])
+ok("read again and not found for PROBLEM_GONE_PASSES passes: gone", not [k for k in current() if k in SF])
 _s = dict(ok={"hub": True, PH: False}, unread=["site-slurm"])
 ok("machines a pass could not read: its probe failed or the relay could not read its status; paused ones left out",
    H.unseen(_s) == {PH, "site-slurm"} and (pause(PH), H.unseen(_s))[1] == {"site-slurm"})
@@ -445,7 +425,7 @@ d5 = datetime(2026, 10, 21, 14, 0)
 out = run({**ROOM, **F}, d5)
 ok("192 problems with one cause: one line in one push, with how many share it", len(out) == 1 and " (2 items)" in out[0][0]
    and out[0][1].count("+191 more with the same cause") == 1 and out[0][1].count("\n- ") == 1)
-_rows = {r["id"]: r for r in PR.problem_rows(PR.problems(_wdb)[0])}
+_rows = {r["id"]: r for r in PR.problem_rows(current())}
 ok("problem rows carry cause, push and members", _rows["tqroom:k5"]["cause"] == "tqroom:a,b" and _rows["tqroom:k5"]["members"] == 192
    and _rows["tqroom:k5"]["push"] is True and _rows["down:site-slurm"]["members"] == 1)
 MORE = {f"tqroom:m{i}": dict(ROOM["tqroom:k0"], data=dict(key=f"m{i}", places=["a", "b"])) for i in range(150)}
@@ -465,7 +445,7 @@ def posted(name, text, push=False):
 
 posted("board", "board waiting for confirmation")
 ok("posted problems are not pushed, only listed under problems", run({}, datetime(2026, 10, 17, 11, 30)) == []
-   and "posted:board" in PR.problems(_wdb)[0])
+   and "posted:board" in current())
 posted("ring", "look now", push=True)
 _out = run({}, datetime(2026, 10, 17, 12, 0))
 ok("one posted with --push is pushed (its data's push overrides the rule for posted problems); the others still not",
@@ -496,12 +476,10 @@ relay_calls.clear()
 H.main(["-n"])
 ok("a dry run (taskq plan) pushes no bundle", "code" not in relay_calls and "gather" in relay_calls)
 with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run", return_value=([], {})) as advance:
-    with patch.object(cfg, "workflow_file", return_value=None):
-        H.main(["-n"])
-        ok("a workspace-only pass uses the same advancement entry point once", advance.call_count == 1)
-    with patch.object(cfg, "workflow_file", return_value="workflow.json"):
-        H.main(["-n"])
-        ok("a standalone workflow advances through the same entry point once", advance.call_count == 2)
+    for i, path in enumerate((None, "workflow.json"), 1):
+        with patch.object(cfg, "workflow_file", return_value=path):
+            H.main(["-n"])
+            ok(f"standalone workflow {path} advances once", advance.call_count == i)
 sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()
@@ -738,11 +716,8 @@ ok(f"machines.py with a syntax error: health still starts, exits non-zero and pu
 # the hub's file server: only probed (taskq hub run keeps it running), never started by the pass
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sync"))
 import tunnel as _TU  # noqa: E402
-_lock0, _bind0 = _TU.LOCK, os.environ.get("TUNNEL_BIND")
-_TU.LOCK = os.path.join(fixture.tmpdir(), "lock")
 _fport = fixture.free_port(11000, 12000)
-os.environ["TUNNEL_BIND"] = f"127.0.0.1:{_fport}"
-try:
+with patch.object(_TU, "LOCK", os.path.join(fixture.tmpdir(), "lock")), patch.dict(os.environ, TUNNEL_BIND=f"127.0.0.1:{_fport}"):
     _why = H.server_down()
     ok("file server not running: reported, nothing started", _why == f"nothing answers on 127.0.0.1:{_fport}"
        and not os.path.exists(os.path.join(_TU.srv_dir(), "serve.pid")))
@@ -752,70 +727,33 @@ try:
     _tp = H.check(snap(agent_turns={PH: "gpu1 pid 11, gpu2 pid 12"})).get(f"agent:{PH}") or {}
     ok("two agents of one machine taking turns (the file server's info.json): the agent problem names both", "Two agents" in _tp.get("msg", "")
        and "gpu1 pid 11, gpu2 pid 12" in _tp["msg"])
-finally:
-    _TU.LOCK = _lock0
-    os.environ.pop("TUNNEL_BIND") if _bind0 is None else os.environ.update(TUNNEL_BIND=_bind0)
 
 # revive_agents: an agent that stopped calling is started again over the real ssh, only when that is safe
-import types  # noqa: E402
-_fab = types.ModuleType("agent_box")
-_fab_state = dict(started=[], ages={}, rc=0, comes_back=True)
-
-
-def _fab_start(name):
-    _fab_state["started"].append(name)
-    if _fab_state["comes_back"]:
-        _fab_state["ages"][name] = 0.0
-    return _fab_state["rc"]
-
-
-_real_ab = sys.modules.get("agent_box")
-sys.path.insert(0, os.path.join(H.CORE, "sync"))
 import agent_box as _ab  # noqa: E402
-_fab.start, _fab.ages, _fab.no_bootstrap = _fab_start, lambda: dict(_fab_state["ages"]), _ab.no_bootstrap
-sys.modules["agent_box"] = _fab
 _fake_ssh = os.path.join(fixture.tmpdir(), "ssh")
-import events as _EV  # noqa: E402
-_EV_add, _ev_added = _EV.add, []
 with open(_fake_ssh, "w") as f:
     f.write('#!/bin/bash\n[[ $1 == -O && -f "$0.up" ]]\n')
 os.chmod(_fake_ssh, 0o755)
-_env_ssh = os.environ.get("TASKQ_REAL_SSH")
-os.environ["TASKQ_REAL_SSH"] = _fake_ssh
-_EV.add = lambda source, msg, db=None, **kw: _ev_added.append((source, msg, kw))
-try:
-    _sa = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
+with (patch.dict(os.environ, TASKQ_REAL_SSH=_fake_ssh), patch.object(_ab, "start", return_value=0) as start,
+      patch.object(_ab, "ages", return_value={PH: 0.0}), patch("events.add") as logged):
+    agents = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
     auto("revive", False)
-    ok("revive_agents: switch off does nothing", H.revive_agents(_sa) == ([], {}) and not _fab_state["started"])
+    ok("revive_agents: switch off does nothing", H.revive_agents(agents) == ({}, {}) and not start.called)
     auto("revive", True)
-    ev, still = H.revive_agents(_sa, dry=True)
-    ok("revive_agents: dry only says what it would do", not _fab_state["started"] and len(ev) == 1 and "will be started again" in ev[0])
-    ev, still = H.revive_agents(_sa)
-    ok("revive_agents: a silent agent is started again and logged (health/revive); a recent one and one never installed are left alone; "
-       "ssh_master with its master down is not touched and says why",
-       _fab_state["started"] == [PH] and len(ev) == 1 and "started again automatically" in ev[0]
-       and _ev_added[-1][2] == dict(kind="revive", site=PH) and "persistent ssh connection" in still.get("site-slurm", ""))
+    ev, still = H.revive_agents(agents, dry=True)
+    ok("dry only announces the restart", not start.called and list(ev) == [PH] and "will be started again" in ev[PH])
+    ev, still = H.revive_agents(agents)
+    ok("only the silent agent is restarted and logged; a down SSH master is left alone",
+       start.call_count == 1 and start.call_args.args == (PH,) and list(ev) == [PH] and "started again automatically" in ev[PH]
+       and logged.call_args.kwargs == dict(kind="revive", site=PH) and "persistent ssh connection" in still.get("site-slurm", ""))
     open(_fake_ssh + ".up", "w").close()
-    _fab_state.update(started=[], ages={}, rc=1)
+    start.return_value = 1
     ev, still = H.revive_agents(dict(agents={"site-slurm": 3600.0}))
-    ok("revive_agents: ssh_master with its master up is started; a failed start returns the reason",
-       _fab_state["started"] == ["site-slurm"] and ev == [] and "failed (exit 1)" in still.get("site-slurm", ""))
-    pause(PH)
-    _fab_state.update(started=[], rc=0)
-    H.revive_agents(dict(agents={PH: 3600.0}))
-    ok("revive_agents: paused machines are left alone", not _fab_state["started"])
-finally:
-    auto("revive", True)
-    pause(PH, False)
-    _EV.add = _EV_add
-    if _real_ab is not None:
-        sys.modules["agent_box"] = _real_ab
-    else:
-        sys.modules.pop("agent_box", None)
-    if _env_ssh is None:
-        os.environ.pop("TASKQ_REAL_SSH", None)
-    else:
-        os.environ["TASKQ_REAL_SSH"] = _env_ssh
+    ok("a failed start through an active SSH master returns the reason",
+       start.call_args.args == ("site-slurm",) and not ev and "failed (exit 1)" in still.get("site-slurm", ""))
+    with patch.object(H.M, "paused", return_value="maintenance"):
+        H.revive_agents(dict(agents={PH: 3600.0}))
+    ok("paused machines are left alone", start.call_count == 2)
 
 # ---------------- push channel: server, access token, detail ----------------
 import push as PU  # noqa: E402

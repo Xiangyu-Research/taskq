@@ -25,13 +25,9 @@ ok = fixture.ok
 
 
 def run(*args, env=None):
-    r = fixture.run(os.path.join(HERE, "inputs.py"), *args, env=dict(os.environ, **(env or {})))
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
-
-
-def inproc(f, *args):
-    rc, out, _ = fixture.capture(f, *args)
-    return rc, out.strip()
+    with patch.dict(os.environ, env or {}), patch.object(I, "KEEP_GB", float((env or {}).get("STAGE_KEEP_GB", I.KEEP_GB))):
+        rc, out, err = fixture.capture(I.main, list(args))
+    return rc, out.strip(), err.strip()
 
 
 def squeue(*ids):
@@ -68,14 +64,13 @@ def loc(root, r):
     return os.path.join(root, "data", "in", "ds1", r)
 
 
-rc, out, err = run("prepare", DATA, "k1", "", V)
-ok("input check: all present → exit 0, prints the data dir", rc == 0 and out == DATA)
-rc, out, err = run("prepare", DATA, "k1", "", V, os.path.join(DATA, "in", "nothere"))
-ok("input check: missing input → exit 4 and says what is missing", rc == 4 and "nothere" in err and "missing inputs" in err)
-rc, out, err = run("prepare", DATA, "k1", "", os.path.join(DATA, "in", "*", "sub", "c*.b2nd"))
-ok("input check: a glob matches files → exit 0", rc == 0 and out == DATA)
-rc, out, err = run("prepare", DATA, "k1", "", os.path.join(DATA, "in", "*", "nope*"))
-ok("input check: a glob matches nothing → exit 4", rc == 4 and "no matches" in err)
+for paths, code, detail in (
+        ([V], 0, DATA),
+        ([V, os.path.join(DATA, "in", "nothere")], 4, "missing inputs"),
+        ([os.path.join(DATA, "in", "*", "sub", "c*.b2nd")], 0, DATA),
+        ([os.path.join(DATA, "in", "*", "nope*")], 4, "no matches")):
+    rc, out, err = run("prepare", DATA, "k1", "", *paths)
+    ok(f"input check {paths}: {detail}", rc == code and (out == DATA if not code else detail in err and os.path.basename(paths[-1]) in err))
 if os.getuid() != 0:
     os.chmod(os.path.join(V, "sub"), 0)
     rc, out, err = run("prepare", DATA, "k1", "", os.path.join(DATA, "in"))
@@ -127,7 +122,8 @@ ok("local view: the copy list has every file with its original path, size and mt
 ok("copied halfway: a partial local copy (other size) and a stale one (other mtime) are not used by the view",
    real_of(L7, "k1", "sub/c1.b2nd") == os.path.join(V, "sub/c1.b2nd") and real_of(L7, "k1", "sub/c2.b2nd") == os.path.join(V, "sub/c2.b2nd"))
 
-rc, out, err = run("copy", L7, "k1", env=env)
+first = fixture.run(PY[1], "copy", L7, "k1", env=dict(os.environ, **env))
+rc, out = first.returncode, first.stdout
 ok("copy: removes temp files left by a stopped copy, keeps one of a copy still running", not os.path.exists(stale) and os.path.exists(running))
 os.remove(running)
 ok("copy: every file copied to <root>/data/<rel> (the partial and stale copies replaced), the summary line counts them",
@@ -194,30 +190,15 @@ def corrupt(f):
     return _md5(f)
 
 
-# This copy runs in-process, so the child processes' STAGE_KEEP_GB=0 does not apply.
-with patch.object(I, "KEEP_GB", 0), patch.object(I, "md5_of", corrupt):
-    rc, out = inproc(I.copy, L9, "k9")
+with patch.object(I, "md5_of", corrupt):
+    rc, out, err = run("copy", L9, "k9", env=env)
 ok("MD5 mismatch: the file is not used, the view still points at the original, reported, no temp file left", rc == 0
    and "6/7 files" in out and "1 were not copied" in out and "MD5" in out and real_of(L9, "k9", BAD) == os.path.join(V, BAD)
    and not os.path.exists(loc(L9, BAD)) and not any(f.endswith(".tmp") for d, _, fs in os.walk(L9) for f in fs), out)
 ok("MD5 mismatch: the other files switch to local copies", all(os.readlink(at(L9, "k9", r)) == loc(L9, r) for r in files if r != BAD))
 
-_kill = I.os.kill
-
-
-def _kill_raises(exc):
-    def k(pid, sig):
-        raise exc
-    return k
-
-
-try:
-    I.os.kill = _kill_raises(PermissionError())
-    perm = I.alive(12345)
-    I.os.kill = _kill_raises(ProcessLookupError())
-    gone = I.alive(12345)
-finally:
-    I.os.kill = _kill
+with patch.object(os, "kill", side_effect=[PermissionError, ProcessLookupError]):
+    perm, gone = I.alive(12345), I.alive(12345)
 ok("process alive: PermissionError means alive (another user's process), ProcessLookupError means gone", perm is True and gone is False
    and I.alive(os.getpid()) and not I.alive(fixture.dead_pid()))
 
@@ -226,13 +207,8 @@ ok("process alive: PermissionError means alive (another user's process), Process
 squeue(7, 8, 10, 11)
 L10 = os.path.join(TMP, "taskq_stage_10")
 run("prepare", DATA, "k10", L10, V, env=env)
-_du, _keep = I.shutil.disk_usage, I.KEEP_GB
-I.shutil.disk_usage = lambda p: shutil._ntuple_diskusage(0, 0, 1024 ** 3 + 10)
-I.KEEP_GB = 1
-try:
-    rc, out = inproc(I.copy, L10, "k10")
-finally:
-    I.shutil.disk_usage, I.KEEP_GB = _du, _keep
+with patch.object(shutil, "disk_usage", return_value=shutil._ntuple_diskusage(0, 0, 1024 ** 3 + 10)):
+    rc, out, err = run("copy", L10, "k10", env=dict(env, STAGE_KEEP_GB="1"))
 ok("free space: what other jobs on this node already have (hard links) does not count as bytes to copy", "hard-linked 7" in out and "not copying" not in out)
 L11 = os.path.join(TMP, "taskq_stage_11")
 run("prepare", DATA, "k11", L11, V, env=env)
@@ -288,12 +264,8 @@ ok("a link planted at the local root: inputs read in place (prints the data dir,
    rc == 0 and out == DATA and "not a private dir" in err and rc2 == 0 and os.listdir(ELSE) == [])
 L15 = os.path.join(TMP, "taskq_stage_15")
 os.makedirs(L15)
-_getuid = os.getuid
-os.getuid = lambda: _getuid() + 1
-try:
-    rc, out = inproc(I.prepare, DATA, "k15", L15, [V])
-finally:
-    os.getuid = _getuid
+with patch.object(os, "getuid", return_value=os.getuid() + 1):
+    rc, out, err = run("prepare", DATA, "k15", L15, V, env=env)
 ok("local root made by another account: inputs read in place, nothing written there", rc == 0 and out == DATA and os.listdir(L15) == [])
 
 # the copy lock (shared by this account's jobs on the node, in the shared temp dir) replaced by a link: no copy, nothing written there

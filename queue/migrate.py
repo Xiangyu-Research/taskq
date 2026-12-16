@@ -1,14 +1,7 @@
-"""taskq self migrate: bring on-disk state to the format this code reads and writes (proto.FORMAT), once per cutover.
+"""taskq self migrate: check every on-disk format and upgrade the hub database.
 
-    taskq self migrate [--tasks] [--list | --apply]
-
-What it lists and changes: queue/README.md "Format cutovers".
-
-A format change bumps proto.FORMAT and, in the same commit, appends Step(proto.FORMAT, what, hub=..., root=...) to STEPS with
-the functions it needs: hub(ctx, say, dry) runs on the hub (ctx: home, the state dir, which holds the hub database), root(ctx, say,
-dry) in each root (ctx: root; queue, an executor's queue dir or None; busy, the safe names of its claimed tasks; data, its data
-dir and, on the store, the store's). Each only says what it would change when dry, finds nothing to do on state already
-rewritten, and raises Stop when it cannot be done.
+Changing a root format requires an explicit migration in the release that introduces it.
+Current executors only need the format check. No queue or running worker is switched here.
 """
 import argparse
 import contextlib
@@ -16,7 +9,6 @@ import json
 import os
 import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 
@@ -26,41 +18,14 @@ import proto  # noqa: E402
 import common as C  # noqa: E402
 
 safe = proto.safe
-# Oldest format migrated from: the steps up to it are deleted (every place is past them).
-MIN_FORMAT = 7
 
 
 class Stop(Exception):
-    """A situation that cannot be handled automatically: change nothing (more), list why."""
-
-
-class Step:
-    """Step to format `to` (from to - 1): hub(ctx, say, dry) on the hub, root(ctx, say, dry) in each root; either may be None.
-    dry: say what would change and change nothing. A step that cannot be done raises Stop."""
-
-    def __init__(self, to, what, hub=None, root=None):
-        self.to, self.what, self.hub, self.root = to, what, hub, root
-
-
-def pending(v, where="the state here"):
-    """Steps a place in format v still needs, in order; v outside what this code migrates -> Stop."""
-    if v is None:
-        raise Stop(f"cannot read the format stamp of {where}")
-    if v > proto.FORMAT:
-        raise Stop(f"{where} is in format {v}, newer than this taskq (format {proto.FORMAT}): update taskq")
-    if v < MIN_FORMAT:
-        raise Stop(f"{where} is in format {v}: this taskq migrates from format {MIN_FORMAT} on (the older steps are deleted); "
-                   "run self migrate of an older taskq first (git log queue/migrate.py)")
-    return [s for s in STEPS if v < s.to]
-
-
-# ---------------- the steps (each format change adds one; MIN_FORMAT moves up once every place is past a step) ----------------
-STEPS = []
-assert [s.to for s in STEPS] == list(range(MIN_FORMAT + 1, proto.FORMAT + 1)), "one step per format from MIN_FORMAT + 1 to proto.FORMAT"
+    """Refuse an unsafe upgrade."""
 
 
 # ---------------- hub database steps: schema -> (what, fn(db, say, dry)) bringing schema - 1 to it, all in one transaction
-# with --apply (dry: say what it would change); like STEPS, deleted once every hub is past them ----------------
+# Dry runs report the first pending change without executing it.
 def db_10(db, say, dry):
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
     import problems as PR
@@ -127,107 +92,6 @@ def upgrade_db(c, say):
             c.execute(f"PRAGMA user_version={v}")
 
 
-# ---------------- in a root (inside the new bundle, run through relay_remote.op) ----------------
-def this_bundle():
-    """The bundle dir this script runs from (<root>/code/<bundle>)."""
-    core = os.path.dirname(HERE)
-    if not core.endswith("/" + proto.BUNDLE_CORE):
-        raise Stop(f"{HERE} is not inside a bundle")
-    return core[:-len(proto.BUNDLE_CORE) - 1]
-
-
-def claimed(Q):
-    """Safe names of the tasks claimed in queue dir Q."""
-    d = os.path.join(Q, proto.QUEUE["claims"])
-    return set(os.listdir(d)) if os.path.isdir(d) else set()
-
-
-def hold_and_switch(R, Q, name, say):
-    """Switch the root's bundle to this one without stopping anything: under the queue lock set the unclaimed tasks aside
-    (queue held file: nobody can claim them), record the machine name and switch code/current; then wait SWITCH_HOLD_S so a
-    worker of the old bundle that looked at the bundle just before cannot claim a task the steps rewrite (once it sees the
-    switch it hands its running tasks to the new bundle before claiming). Already switched more than SWITCH_HOLD_S ago (taskq
-    site bundle) -> nothing to do. Running tasks stay claimed and keep running. The held tasks go back in put_back."""
-    import taskq
-    b = this_bundle()
-    if os.path.realpath(os.path.dirname(b)) != os.path.realpath(os.path.join(R, proto.ROOT["code"])):
-        raise Stop(f"bundle {b} is not under {R}/{proto.ROOT['code']}")
-    tp, hp = os.path.join(Q, proto.QUEUE["tasks"]), os.path.join(Q, proto.QUEUE["held"])
-    cur = os.path.join(R, proto.ROOT["current"])
-    hold = float(os.environ.get("TASKQ_SWITCH_HOLD") or proto.SWITCH_HOLD_S)
-    with taskq.Lock():
-        if os.path.realpath(cur) == os.path.realpath(b) and not os.path.exists(hp) and time.time() - os.lstat(cur).st_mtime >= hold:
-            return
-        if not os.path.exists(hp):  # an interrupted earlier run already set them aside
-            busy = claimed(Q)
-            tasks = taskq.read_tasks(tp)
-            taskq.write_tasks([t for t in tasks if safe(t["key"]) not in busy], hp)
-            taskq.write_tasks([t for t in tasks if safe(t["key"]) in busy], tp)
-        C.atomic_write(os.path.join(R, proto.ROOT["machine"]), name + "\n")
-        C.atomic_link(os.path.basename(b), cur)
-    say(f"bundle switched to {os.path.basename(b)}; {len(taskq.read_tasks(hp))} unclaimed tasks set aside for {hold:g} s")
-    time.sleep(hold)
-
-
-def put_back(Q):
-    """Held tasks back into the queue (a task of the same name already there wins: released meanwhile). Call under the queue lock."""
-    import taskq
-    tp, hp = os.path.join(Q, proto.QUEUE["tasks"]), os.path.join(Q, proto.QUEUE["held"])
-    if not os.path.exists(hp):
-        return
-    tasks = taskq.read_tasks(tp)
-    have = {t["key"] for t in tasks}
-    taskq.write_tasks(tasks + [t for t in taskq.read_tasks(hp) if t["key"] not in have], tp)
-    os.remove(hp)
-
-
-def op_root(A):
-    """On this machine (TASKQ_ROOT is its root), from the new bundle: the root steps its stamp still needs, each followed by the
-    stamp. A = dict(data: [more data dirs whose part logs belong here: the store's]) -> dict(log, was: format before, now)."""
-    import cfg
-    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
-    import mtab as M
-    R = os.path.expanduser(os.environ["TASKQ_ROOT"]).rstrip("/")
-    p = C.format_path()
-    was = C.format_on_disk(p)
-    steps = pending(was, R)
-    log = []
-    if not steps:
-        return dict(log=[f"already in format {was}"], was=was, now=was)
-    me = M.whoami()
-    Q = cfg.state("taskq") if M.is_exec(me) else None
-    if Q:
-        import taskq
-        hold_and_switch(R, Q, me, log.append)
-    with taskq.Lock() if Q else contextlib.nullcontext():
-        if Q:
-            put_back(Q)
-        ctx = dict(root=R, queue=Q, busy=claimed(Q) if Q else set(),
-                   data=[os.path.join(R, proto.ROOT["data"])] + [os.path.expanduser(x) for x in A.get("data") or []])
-        for s in steps:
-            if s.root:
-                s.root(ctx, log.append, False)
-            C.write_format(s.to, p)
-            log.append(f"format {s.to}")
-    if ctx["busy"]:
-        log.append(f"{len(ctx['busy'])} claimed task(s) keep running under their workers: " + ", ".join(sorted(ctx["busy"])[:8]))
-    return dict(log=log, was=was, now=steps[-1].to)
-
-
-def root_main(argv):
-    if argv != ["root"]:
-        sys.exit("usage: migrate.py root (parameters are JSON on stdin)")
-    out, sys.stdout = sys.stdout, sys.stderr
-    try:
-        res = op_root(json.load(sys.stdin))
-    except Stop as e:
-        res = dict(stop=str(e))
-    finally:
-        sys.stdout = out
-    print(proto.JSON_MARK + json.dumps(res, ensure_ascii=False), flush=True)
-
-
-# ---------------- on the hub ----------------
 def read_root(name):
     """That machine's root format, read over ssh -> int (0: no stamp), None (no root there yet: relay makes it, stamped), or a
     str saying why it cannot be read."""
@@ -338,9 +202,83 @@ def freeze_tasks(apply):
         print("saved task definitions, active claims untouched")
 
 
+def check_format(label, version):
+    if isinstance(version, str):
+        return f"{label}: {version}"
+    if version is None:
+        return f"{label}: cannot read the format stamp"
+    if version > proto.FORMAT:
+        return f"{label}: format {version} is newer than this taskq, update taskq first"
+    if version < proto.FORMAT:
+        return f"{label}: format {version} needs self migrate of an older taskq first"
+    print(f"{label}: format {version}, nothing to do")
+
+
+def check_schema(path):
+    """Describe pending changes without modifying the database. Return whether an upgrade is needed."""
+    import db as D
+    if D.on_netfs(os.path.dirname(path)):
+        raise Stop(f"hub database {path}: on a network filesystem")
+    if not os.path.exists(path):
+        print(f"hub database {path}: none yet, --apply brings it to schema {D.VERSION}")
+        return True
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as c:
+        v = D.user_version(c)
+        if not v and c.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+            raise Stop(f"hub database {path}: tables with no schema version")
+        if v > D.VERSION:
+            raise Stop(f"hub database {path}: schema {v}, newer than this code's {D.VERSION} (update taskq first)")
+        if v and v < MIN_SCHEMA:
+            raise Stop(f"hub database {path}: schema {v}, run self migrate of an older taskq first")
+        print(f"hub database {path}: schema {v}" + (", nothing to do" if v == D.VERSION else f", --apply brings it to schema {D.VERSION}"))
+        if v:
+            for step in range(v + 1, D.VERSION + 1):
+                desc, fn = DB_STEPS[step]
+                print(f"  schema {step}: {desc}")
+                if step == v + 1:
+                    fn(c, print, True)
+        return v != D.VERSION
+
+
+def migrate_hub(apply):
+    import cfg
+    import db as D
+    import mtab as M
+    home, path = cfg.state().rstrip("/"), D.path()
+    print(f"this taskq: on-disk format {proto.FORMAT}")
+    problems = [check_format(f"hub {home}", C.format_on_disk())]
+    for name, machine in M.MACHINES.items():
+        if machine.get("root"):
+            v = read_root(name)
+            if v is None:
+                print(f"{M.label(name)}: no root yet")
+            else:
+                problems.append(check_format(M.label(name), v))
+    try:
+        needed = check_schema(path)
+    except Stop as e:
+        problems.append(str(e))
+    errors = "; ".join(filter(None, problems))
+    if not apply:
+        if errors:
+            print(f"cannot apply yet: {errors}")
+        print("(listed only, nothing changed)")
+        return
+    if errors:
+        raise Stop(f"{errors} - nothing changed")
+    if not needed:
+        print("nothing to do")
+        return
+    with pass_lock():
+        snapshot(home, proto.FORMAT, print)
+        if os.path.exists(path):
+            with contextlib.closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as c:
+                upgrade_db(c, print)
+        D.connect(create=True).close()
+        print(f"hub database {path}: schema {D.VERSION}")
+
+
 def main(argv):
-    if argv[:1] == ["root"]:
-        return root_main(argv)
     ap = argparse.ArgumentParser(prog="taskq self migrate", description=__doc__.split("\n")[0])
     ap.add_argument("--tasks", action="store_true", help="freeze the existing hub queue and its dependencies without stopping workers")
     g = ap.add_mutually_exclusive_group()
@@ -350,139 +288,14 @@ def main(argv):
     import cfg
     cfg.use_config()
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
-    if a.tasks:
-        try:
+    try:
+        if a.tasks:
             freeze_tasks(a.apply)
-        except (Stop, ValueError, OSError, sqlite3.Error) as e:
-            print(f"taskq self migrate --tasks: {e}", file=sys.stderr)
-            return 1
-        return 0
-    import mtab as M
-    import relay_remote as RM
-    say = print
-    home = cfg.state().rstrip("/")
-    ctx = dict(home=home)
-    roots = [n for n in M.MACHINES if M.MACHINES[n].get("root")]
-    say(f"this taskq: on-disk format {proto.FORMAT} (migrates from format {MIN_FORMAT} on)")
-    problems = []
-    hub_v = C.format_on_disk()
-    try:
-        hub_steps = pending(hub_v, f"the hub state dir {home}")
-    except Stop as e:
-        hub_steps, _ = [], problems.append(str(e))
-    say(f"hub {home}: " + (problems[-1] if hub_v is None or not hub_steps and problems else
-                           f"format {hub_v}" + (" (no stamp)" if hub_v == 0 else "") + ("" if hub_steps else ", nothing to do")))
-    for s in hub_steps:
-        say(f"  step {s.to}: {s.what}")
-        if s.hub:
-            try:
-                s.hub(ctx, lambda x: say("    " + x.replace("\n", "\n    ")), True)  # what it would change as the state is now
-            except Stop as e:
-                problems.append(f"hub step {s.to}: {e}")
-                say(f"    cannot be done: {e}")
-    import db as D
-    dbp, db_todo = D.path(), False
-    if D.on_netfs(os.path.dirname(dbp)):
-        problems.append(f"hub database {dbp}: on a network filesystem ({D.fstype(os.path.dirname(dbp))}), where it is not used")
-        say(problems[-1])
-    else:
-        db_v = D.schema_version(dbp) if os.path.exists(dbp) else None
-        unversioned = False
-        if db_v == 0:
-            with contextlib.closing(sqlite3.connect(dbp)) as c:
-                unversioned = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone())
-        if unversioned:
-            problems.append(f"hub database {dbp}: tables with no schema version; cannot migrate automatically")
-            say(problems[-1])
-        elif db_v is not None and db_v > D.VERSION:
-            problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
-            say(problems[-1])
-        elif db_v and db_v < MIN_SCHEMA:
-            problems.append(f"hub database {dbp}: schema {db_v}: this taskq upgrades schema {MIN_SCHEMA} on (run self migrate of an older taskq first)")
-            say(problems[-1])
         else:
-            db_todo = db_v is None or db_v < D.VERSION
-            say(f"hub database {dbp}: " + ("none yet" if db_v is None else f"schema {db_v}")
-                + (f", --apply brings it to schema {D.VERSION}" if db_todo else ", nothing to do"))
-            if db_v and db_v < D.VERSION:
-                c = sqlite3.connect(dbp)
-                c.execute("PRAGMA query_only=ON")
-                try:
-                    for v in range(db_v + 1, D.VERSION + 1):
-                        say(f"  schema {v}: {DB_STEPS[v][0]}")
-                        if v == db_v + 1:
-                            DB_STEPS[v][1](c, lambda x: say("    " + x), True)
-                finally:
-                    c.close()
-    todo = []
-    for n in roots:
-        v, label = read_root(n), RM.conf(n)["label"]
-        if isinstance(v, str):
-            problems.append(f"{label}: {v}")
-            say(f"{label}: {v}")
-            continue
-        if v is None:
-            say(f"{label}: no root there yet (relay makes it in format {proto.FORMAT})")
-            continue
-        try:
-            steps = pending(v, f"the root of {label}")
-        except Stop as e:
-            problems.append(str(e))
-            say(f"{label}: {e}")
-            continue
-        say(f"{label}: format {v}" + (" (no stamp)" if v == 0 else "") + ("" if steps else ", nothing to do"))
-        for s in steps:
-            say(f"  step {s.to}: " + ("its root part, after switching to the new bundle" if s.root else "the stamp only"))
-        if steps:
-            todo.append(n)
-    try:
-        if not a.apply:
-            say(("cannot apply yet: " + "; ".join(problems) + "\n" if problems else "") + "(listed only, nothing changed; add --apply when ready)")
-            return 0
-        if problems:
-            raise Stop("; ".join(problems) + " - nothing changed")
-        if not hub_steps and not todo and not db_todo:
-            say(f"everything is in format {proto.FORMAT} already; nothing to do")
-            return 0
-        lock = pass_lock()  # noqa: F841  held until this process ends
-        snapshot(home, hub_v, say)
-        if db_todo:
-            if os.path.exists(dbp):
-                c = sqlite3.connect(dbp, timeout=30, isolation_level=None)
-                try:
-                    upgrade_db(c, say)
-                finally:
-                    c.close()
-            D.connect(create=True).close()
-            say(f"hub database {dbp}: schema {D.VERSION}")
-        if todo:
-            import relay as RL
-            try:
-                bid, path = RL.wanted_bundle()
-            except Exception as e:  # noqa: BLE001  (relay_bundle.BundleError, git errors)
-                raise Stop(f"cannot build the bundle for the roots: {type(e).__name__}: {e} (no root or hub state changed)") from None
-            for n in todo:
-                done = "places before this one are migrated and stamped; fix this and run again"
-                try:
-                    RL.deploy(n, bid, path, switch=False)  # beside the one in use: workers do not see it yet
-                except (RuntimeError, OSError, subprocess.SubprocessError) as e:
-                    raise Stop(f"cannot push bundle {bid} to {n}: {e} ({done})")
-                try:
-                    res = RM.op(n, "root", dict(data=[M.data()] if n == M.store() else []), timeout=3600, script="migrate.py", bundle=bid)
-                except RuntimeError as e:
-                    raise Stop(f"{e} (check {n} is reachable; {done})")
-                if res.get("stop"):
-                    raise Stop(f"{RM.conf(n)['label']}: {res['stop']} ({done})")
-                say(f"== {RM.conf(n)['label']}: format {res['was']} -> {res['now']}" + "".join("\n  " + ln for ln in res["log"]))
-        for s in hub_steps:
-            if s.hub:
-                s.hub(ctx, say, False)
-            C.write_format(s.to)
-            say(f"hub: format {s.to}")
-    except Stop as e:
+            migrate_hub(a.apply)
+    except (Stop, ValueError, OSError, sqlite3.Error) as e:
         print(f"taskq self migrate: {e}", file=sys.stderr)
         return 1
-    say(f"migration complete, every place in format {proto.FORMAT} ({time.strftime('%F %T')}); start taskq hub run again")
     return 0
 
 

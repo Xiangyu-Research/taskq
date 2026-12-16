@@ -123,6 +123,19 @@ ok("what relay read: only entries within 2 hours count", T[C]["copy"]["where"] =
 ok("the problem appears in the text table", "p:1" in O.text(o))
 
 _src = {"old": dict(tasks={A: prog(epochs=50, end=NOW)}), "new": dict(tasks={A: prog(epochs=50, end=NOW + timedelta(hours=1))})}
-ok("best copy: the same rounds done -> the later update wins", O.best_copy(_src, A)[0] == "new")
+ok("best copy: the same rounds done -> the later update wins", O.best_copy(_src.values(), A)[0] is _src["new"])
+
+from unittest.mock import patch  # noqa: E402
+with patch.object(O, "part_index", side_effect=AssertionError("progress does not scan logs")):
+    rows = O.build(s, progress_only=True)
+ok("progress rows match the full overview", rows == [
+    dict(key=k, state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
+         data=dict(epochs=(t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for k, t in T.items()])
+logs = [dict(name=n) for n in ("t__1_part1.log", "t__v__2_part1.log", "t__old__job_part3.log", "other__2_part1.log")]
+duplicate = dict(name=logs[0]["name"], trained=False)
+parts = O.part_index([dict(seglogs=logs), dict(seglogs=[duplicate])], {"t", "t__v"})
+ok("nested tasks keep their logs and legacy jobs keep their full tag",
+   list(parts) == ["t", "t__v"] and [p["job"] for p in parts["t"]] == ["1", "old__job"] and parts["t__v"][0]["job"] == "2")
+ok("a duplicate log is counted once, using the last copy", not parts["t"][0]["trained"])
 
 fixture.finish()

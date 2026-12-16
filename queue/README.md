@@ -981,17 +981,11 @@ Their frozen specifications are stored in `mark` until the matching release prom
 also preserved. Missing definitions or stale locks for pending workspace steps prevent the import. Fix the inputs
 and repeat the same command. No executor switch, requeue or process stop is involved.
 
-`taskq self migrate` holds one numbered step per format version (`migrate.STEPS`): step N takes a place from format N-1 to N and then
-records N there, so each step runs once per place. By default (or `--list`) it only lists each place's format, the steps it needs,
-what the hub's steps would change and the hub database's schema (`db.VERSION`: none yet, current, older (`migrate.DB_STEPS` lists what upgrading it
-changes; older than `migrate.MIN_SCHEMA` stops `--apply`) or newer than this code, which stops `--apply`); it builds, pushes and writes nothing. `--apply` first reads every root and checks the hub steps (anything wrong:
-nothing changes), holds the pass lock (`proto.PASS`), copies the hub database and stamp to `<state dir>/snapshots/<time>-format<N>/`
-(the newest `proto.SNAPSHOT_KEEP` stay), creates the hub database if there is none or brings an older schema up (`DB_STEPS`, in one
-transaction; until then passes refuse and hub commands fail with "taskq self migrate lists how to upgrade it"), migrates each root that is behind from the new
-bundle (an executor switches to it with its unclaimed tasks set aside for a moment; claimed tasks keep running; its steps run under
-the queue lock and record each format reached), then the hub's steps, each followed by the hub's stamp. A run stopped partway leaves
-each place at the last format it reached: run it again to continue. After a full run it does nothing. Steps up to
-`migrate.MIN_FORMAT` are deleted once every place is past them; state that old is refused (migrate it with an older taskq first).
+`taskq self migrate` checks the Hub and all configured roots against `proto.FORMAT`. It lists pending database upgrades
+without changing the queue. If a root is unreachable or uses another format, resolve that first with a compatible release.
+With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
+runs the pending schema upgrades in one transaction. It keeps the newest `proto.SNAPSHOT_KEEP` snapshots. Repeating
+the command after a successful upgrade leaves the existing database and executor roots untouched.
 
 ### Moving a dir tree
 

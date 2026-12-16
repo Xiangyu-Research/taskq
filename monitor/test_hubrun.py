@@ -86,7 +86,7 @@ with patch.dict(os.environ, TASKQ_STANDALONE="1", SETUP_GPU_LOG="1"), patch.dict
         ok("standalone startup ignores a previous repo", HR.run() == 0)
     A.set_clock("hub", [["* * * * *", "echo previous"]])
     rc = HR.setup()
-    clock = json.load(open(A.clock_path("hub")))
+    clock = json.load(open(A.path("clock", "hub")))
     ok("standalone setup replaces old project commands with a GPU clock independent of the project",
        rc == 0 and len(clock) == 1 and clock[0][0] == "@reboot" and "TASKQ_STANDALONE=1" in clock[0][1]
        and "TASKQ_PROJECT" not in clock[0][1] and "gpu_log.sh" in clock[0][1], (rc, clock))

@@ -6,6 +6,7 @@ queue state and contacting no machine.
 """
 import os
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -75,6 +76,11 @@ got, res = pick(four, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gp
 ok("not enough slots: the rest are not sent this pass, say why for each", len(got) == 2 and set(res["why"]) == {"c/2", "c/3"}
    and "site-res: full" in res["why"]["c/2"] and "site-slurm: full" in res["why"]["c/2"] and "noroom" not in res["blocked"].values()
    and res["blocked"]["c/2"] == "full" and res["by_site"]["c/2"] == [("site-res", "full"), ("site-slurm", "full")])
+with patch.object(R, "eligible", wraps=R.eligible) as check:
+    pending = [ctq(f"x/{i}", res=dict(cpus=2), inputs=[f"x/{i}"]) for i in range(12)]
+    got, res = pick(pending + [ctq("different", res=dict(cpus=2), env="missing")], [site("site-res", dict(gpu=0))])
+    ok("same requests on a full site only check workers once per pass, different requirements still checked",
+       check.call_count == 2 and res["blocked"]["different"] == "env" and all(res["blocked"][t["key"]] == "full" for t in pending))
 got, res = pick([ctq("s/1", skipped_by=["site-res"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
 got, res = pick([ctq("s/2", skipped_by=["site-res", "site-slurm", "site-slurm2"])], [site("site-res", dict(gpu=1))])

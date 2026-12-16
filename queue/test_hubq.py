@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -27,21 +28,17 @@ os.environ.pop("TASKQ_QSTORE", None)
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import spec as S  # noqa: E402
+import taskq  # noqa: E402
 
 ok = fixture.ok
 
 
-def env_of(where):
-    """Environment of a taskq.py run on the hub queue kept in a dir (files) or a database file (db)."""
-    kind, p = where
-    if kind == "files":
-        return dict(os.environ, TASKQ_DIR=p, TASKQ_QSTORE="files")
-    return dict(os.environ, TASKQ_DIR=os.path.join(T, "unused_q"), TASKQ_QSTORE="db", TASKQ_DB=p)
-
-
 def tq(where, *a):
-    r = fixture.run(os.path.join(HERE, "taskq.py"), *a, env=env_of(where))
-    return r.returncode, r.stdout + r.stderr
+    kind, path = where
+    db = taskq.qstore.DbStore(path) if kind == "db" else None
+    with patch.object(taskq, "TQ", path), patch.object(taskq, "_DB", db):
+        rc, out, err = taskq.run(a)
+    return rc, out + err
 
 
 def status(where):
@@ -180,7 +177,7 @@ ok("hub_db(): the database on the hub (none made yet); never with TASKQ_DIR or a
    == ("DbStore", "NoneType", "NoneType", "NoneType", "DbStore") and not os.path.exists(os.path.join(T, "sel.db")))
 
 # Full and lean status must not query claims and marks per key.
-import taskq  # noqa: E402
+
 store = taskq.ST()
 tasks = [dict(key=f"cmd/{i}", order=i, nice=0, recipe="command", added=i,
               params=dict(key=f"cmd/{i}", out=f"out/{i}", done="done", cmd="true", env="base")) for i in range(100)]
@@ -199,7 +196,6 @@ store.put("stopped", "cmd/1", "stop")
 ok("the next call sees fresh rows", taskq.local_status(())["tasks"][1]["state"] == "stopped")
 
 # A live queue upgrades in place. No claim data or in-flight row may change, even on the second run.
-from unittest.mock import patch  # noqa: E402
 
 import db as D  # noqa: E402
 import experiments as E  # noqa: E402
@@ -229,6 +225,9 @@ with patch.object(migrate, "snapshot") as backup:
 with patch.object(E, "resolve_task", side_effect=AssertionError("read the recipe again")):
     taskq._specs.clear()
     ok("both held and waiting tasks read the submitted command", all(taskq.spec_of(t)["cmd"] == "true" for t in taskq.read_tasks()))
+bad = taskq.find_task("cmd/1")
+bad["spec"]["out"] = "../outside"
+ok("a damaged frozen definition cannot escape the data directory", taskq.spec_of(bad) is None and "out" in bad["bad"])
 ok("cannot change a held definition", taskq.run(["set", "cmd/0", "cmd=false"])[0] == taskq.REFUSED)
 take = ["take", "--worker", "siteA", "--token"]
 release = ["release", "--worker", "siteA", "--token"]
@@ -242,8 +241,24 @@ assert taskq.run(release + ["original", "cmd/0"])[0] == 0
 ok("the original release promotes only its own frozen definition", not taskq.claim_info("cmd/0")
    and db.execute("SELECT count(spec) FROM task").fetchone()[0] == 100 and not store.names("deferred_spec"))
 
-ok("explicit edit refreshes the frozen task after release", not taskq.run(["set", "cmd/0", "cmd=false"])[0]
-   and taskq.find_task("cmd/0")["spec"]["cmd"] == "false")
+with patch.object(qstore.frozen, "task_json", wraps=qstore.frozen.task_json) as pack:
+    ok("explicit edit refreshes only one task after release", not taskq.run(["set", "cmd/0", "cmd=false"])[0]
+       and taskq.find_task("cmd/0")["spec"]["cmd"] == "false" and pack.call_count == 1)
+with patch.object(store, "read_tasks", side_effect=AssertionError("loaded unrelated definitions")):
+    before = db.total_changes
+    assert taskq.run("nice -n --nice 5 cmd/0")[0] == 0 and db.total_changes == before
+    ok("partial and repeated nice keys update only the selected priority once",
+       taskq.run("nice --nice 4 cmd/0 cmd/0 absent")[0] == taskq.GONE and db.total_changes == before + 1)
+
+
+def edit_during_scan(tasks):
+    assert taskq.run("set cmd/0 cmd=changed")[0] == 0
+    return {}
+
+
+with patch.object(taskq, "facts", edit_during_scan):
+    ok("removal refuses a definition replaced during file checks", taskq.run("rm cmd/0")[0] == taskq.REFUSED
+       and taskq.find_task("cmd/0")["spec"]["cmd"] == "changed")
 
 # Exercise the public experiment submission path with a fresh hub and one selected source.
 new = taskq.qstore.DbStore(os.path.join(T, "submitted.db"))

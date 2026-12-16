@@ -167,7 +167,9 @@ def build(exps=None, final=None, queue_tasks=()):
 
     ids = {e["id"] for e in exps}
     table = {k: t for k, t in E.tasks().items() if t["exp"] in ids}
+    grouped = {}
     for key, t in table.items():
+        grouped.setdefault(t["exp"], []).append(t)
         add(source(key, t["exp"], t["recipe"], t["spec"], E.label(E.experiment(t["exp"]), t)))
     for q in queue_tasks:
         if q["key"] in table or q["key"] in inst or not q.get("recipe"):
@@ -181,7 +183,7 @@ def build(exps=None, final=None, queue_tasks=()):
             adhoc.add(q["key"])
 
     for e in exps:
-        for t in (t for t in table.values() if t["exp"] == e["id"]):
+        for t in grouped.get(e["id"], ()):
             names, lab, prev = E.task_names(t), E.label(e, t), [t["key"]]
             for st in E.steps_of(t, e):
                 iid = f"{st['name']}/{lab}"
@@ -212,6 +214,7 @@ def build(exps=None, final=None, queue_tasks=()):
             (inst[x].errors if x in inst else bad.setdefault(x, [])).append(msg)
     for msg, ids in overlaps(inst, adhoc):
         problem(msg, ids)
+    rank = {k: n for n, k in enumerate(dict.fromkeys([*inst, *ghosts]))}
     for i in inst.values():
         for p in i.inputs:
             src = outs.match(p)
@@ -222,7 +225,7 @@ def build(exps=None, final=None, queue_tasks=()):
             if invalid:
                 bad.setdefault(i.id, []).append(f"input {p} belongs to an invalid step: {min(invalid)}")
             if src:
-                i.deps += [d for d in list(inst) + list(ghosts) if d in src and d not in i.deps]  # in experiment table order
+                i.deps.extend(sorted(src.difference(i.deps), key=rank.__getitem__))
             elif not invalid and not shared.match(p):
                 i.raw.append(p)
     for msg, ids in _cycles(inst):

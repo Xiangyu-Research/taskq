@@ -33,7 +33,7 @@ ok("task identity and repeated command live only on the row, supplemental and ov
    not {"key", "exp", "recipe", "cmd", "inputs"} & values.keys() and "inputs" in copied and "cmd" in copied
    and values["params"] == dict(metrics=params["metrics"], device="cpu"))
 with patch.object(spec, "resolve", side_effect=AssertionError("reloaded recipe")), patch.dict(schema.RECIPE_FIELDS, {}, clear=True):
-    got = store.read_tasks(key=s["key"])[0][0]
+    got = store.read_tasks(keys=[s["key"]])[0][0]
 want = dict(task, spec=dict(s, res=dict(cpus=3)))
 ok("explicit null, nested bool, defaults and original GPU parameters survive independently of schema",
    got == want and got["spec"]["vars"]["flag"] is True and got["params"]["vars"]["flag"] == 1
@@ -53,6 +53,13 @@ node = dict(scope="each", rule="run", id="next", exp="a", inputs=step["inputs"],
 plan = dict(nodes={"f/a": source, "next": node}, external=["f/a"])
 original = json.loads(json.dumps(plan))
 E.register_plan(db, plan)
+D.get_meta(db, E.PLAN)["nodes"].clear()
+ok("a mutable reader cannot change cached definitions", D.get_meta(db, E.PLAN, readonly=True) == original)
+db.execute("BEGIN")
+D.set_meta(db, E.PLAN, dict(nodes={}, external=[]))
+assert not D.get_meta(db, E.PLAN, readonly=True)["nodes"]
+db.rollback()
+ok("a rollback invalidates a read-only plan", D.get_meta(db, E.PLAN, readonly=True) == original)
 stored = json.loads(db.execute("SELECT v FROM meta WHERE k=?", (E.PLAN,)).fetchone()[0])
 ok("derived node shares graph fields, source keeps distinct graph inputs",
    not {"id", "inputs", "outputs", "rule"} & stored["nodes"]["next"].keys() and stored["nodes"]["f/a"]["inputs"] == [])

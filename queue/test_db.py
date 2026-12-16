@@ -152,6 +152,10 @@ ok("runs: rows before since are left out, and none for no database", [r["key"] f
 ok("stored is empty before the first pass, then holds exactly the last set", EV.stored(db) == set()
    and (EV.set_stored(db, {"a", "b"}), EV.set_stored(db, {"b", "c"}), EV.stored(db))[-1] == {"b", "c"})
 
+changes = db.total_changes
+EV.set_stored(db, {"b", "c"})
+ok("unchanged store inventory writes no rows", db.total_changes == changes)
+
 # compaction: only when most of the file is free pages
 _cp = os.path.join(T, "compact.db")
 _c = D.connect(create=True, p=_cp)
@@ -315,7 +319,7 @@ ok("result keys and marks survive without their write times or a second table",
    and not list(old.execute("SELECT name FROM sqlite_master WHERE name IN ('line','line_name')"))
    and list(old.execute("SELECT * FROM stored")) == [("a",)] and old.execute("PRAGMA integrity_check").fetchone() == ("ok",))
 store = qstore.DbStore(path)
-row = store.read_tasks(key="queued")[0][0]
+row = store.read_tasks(keys=["queued"])[0][0]
 node["spec"]["res"] = {}
 ok("unclaimed task and independent plan restore all but obsolete execution hints",
    row["params"] == params and row["spec"] == dict(sp, key="queued", res={}) and D.get_meta(old, frozen.PLAN) == plan)

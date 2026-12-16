@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -198,17 +199,12 @@ ok("every refusal status is the one proto.API_ERRORS gives its kind, and none is
    all(body(web.refusal(k, "x"))["error"]["kind"] == k and web.refusal(k, "x").status == s for k, s in P.API_ERRORS.items())
    and not {502, 504} & set(P.API_ERRORS.values()))
 runs()
-got = []
-ts = [threading.Thread(target=lambda: got.append(docs.get("slow", [("t", "0.5")])[0])) for _ in range(6)]
-[x.start() for x in ts]
-[x.join() for x in ts]
-ok("requests for a document being made wait for it: made once, the same answer for all", runs() == "se" and len(got) == 6 and all(x is got[0] for x in got))
-web.P.API_BUILDS = 1
-one = web.Documents(D, CMD, live=LIVEF)
-ts = [threading.Thread(target=one.get, args=("slow", [("t", "0.2"), ("i", str(i))])) for i in range(3)]
-[x.start() for x in ts]
-[x.join() for x in ts]
-web.P.API_BUILDS = 4
+with ThreadPoolExecutor(6) as pool:
+    got = list(pool.map(lambda _: docs.get("slow", [("t", "0.5")])[0], range(6)))
+    ok("requests for a document being made wait for it: made once, the same answer for all", runs() == "se" and all(x is got[0] for x in got))
+    with patch.object(web.P, "API_BUILDS", 1):
+        one = web.Documents(D, CMD, live=LIVEF)
+        list(pool.map(lambda i: one.get("slow", [("t", "0.2"), ("i", str(i))]), range(3)))
 ok("at most API_BUILDS documents are made at once; the others wait their turn", runs() == "sesese")
 web.P.API_KEPT = 2
 few = web.Documents(D, CMD, live=LIVEF)

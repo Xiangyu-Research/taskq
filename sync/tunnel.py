@@ -121,14 +121,14 @@ def same(path, size, mtime, resolution=MTIME_RES):
     return stat.S_ISREG(st.st_mode) and st.st_size == int(size) and st.st_mtime_ns // resolution == int(mtime) // resolution
 
 
-def settle(part, path):
+def settle(part, path, mode=None, mtime=None):
     """Move a fully received file into place, flushed to disk first: after a power cut the name never points at data
     that was not written yet (results are marked done on the strength of these files)."""
-    fd = os.open(part, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if mode is not None:  # a hard link already has the right metadata, changing it would change the source
+        os.chmod(part, mode & MODE_BITS)
+        os.utime(part, ns=(mtime, mtime))
+    with open(part, "rb") as f:
+        os.fsync(f.fileno())
     os.replace(part, path)
 
 
@@ -407,10 +407,7 @@ def handler(reg, key, box=None, web=None):
             g = {k: v[0] for k, v in q.items()}
             ok = os.path.isfile(part) and os.path.getsize(part) == S.files[rel][0] and md5_of(part) == g.get("md5")
             if ok:
-                m = int(g["mtime"])
-                os.chmod(part, int(g["mode"]) & MODE_BITS)
-                os.utime(part, ns=(m, m))
-                settle(part, os.path.join(S.dst, rel))
+                settle(part, os.path.join(S.dst, rel), int(g["mode"]), int(g["mtime"]))
             elif os.path.exists(part):
                 os.unlink(part)
             S.emit("D", rel, ok)
@@ -709,13 +706,12 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
                 got = os.stat(part)
                 if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
                     raise IOError("the hard link is not the source file")
+                settle(part, b)
             else:
                 shutil.copyfile(a, part)
                 if os.path.getsize(part) != size or md5_of(part) != md5_of(a):
                     raise IOError("the copy's size or MD5 differs from the source's")
-                os.chmod(part, st.st_mode & MODE_BITS)
-                os.utime(part, ns=(mtime, mtime))
-            settle(part, b)
+                settle(part, b, st.st_mode, mtime)
         except OSError as e:
             log(f"failed {r}: {e}")
             bad.append(r)
@@ -822,42 +818,47 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
     return transfer(name, src, dst, files, sending=False, resolution=resolution)
 
 
-def scan(top, rels=None):
-    """Regular files under top (symlinks to files followed, symlinked dirs not entered, .tunnelpart files left out) →
-    (kind, {rel: [size, mtime_ns]}), kind "dir", "file" (top is a file: its entry under "") or "none". rels: only these
-    under top (any not a regular file left out). Also runs on the other side (listing)."""
+def scan(top, rels=None, links=False):
+    """List sizes and mtimes under top, or just the requested rels. Normal copies follow file links only.
+    Mirror requests link targets instead. Sent as a standalone function over SSH."""
     import os
     import stat
 
-    def st(p):
+    def entry(p):
         try:
-            s = os.stat(p)
+            st = os.stat(p, follow_symlinks=not links)
+            if stat.S_ISREG(st.st_mode):
+                return [st.st_size, st.st_mtime_ns]
+            if links and stat.S_ISLNK(st.st_mode):
+                return os.readlink(p)
         except OSError:
-            return None
-        return [s.st_size, s.st_mtime_ns] if stat.S_ISREG(s.st_mode) else None
+            pass
+        return None
+
     if rels is not None:
-        got = {r: st(os.path.join(top, r)) for r in rels}
-        return "dir", {r: v for r, v in got.items() if v}
-    if os.path.isdir(top):
-        out = {}
-        for d, _, names in os.walk(top):
-            for n in names:
-                p = os.path.join(d, n)
-                v = None if n.endswith(".tunnelpart") else st(p)
-                if v:
-                    out[os.path.relpath(p, top)] = v
-        return "dir", out
-    v = st(top)
-    return ("file", {"": v}) if v else ("none", {})
+        got = {r: entry(os.path.join(top, r)) for r in rels}
+        return "dir", {r: v for r, v in got.items() if v is not None}
+    if not os.path.isdir(top):
+        v = entry(top)
+        return ("file", {"": v}) if v else ("none", {})
+    out = {}
+    for d, _, names in os.walk(top):
+        rel = os.path.relpath(d, top)
+        prefix = "" if rel == "." else rel + os.sep
+        for name in names:
+            if not name.endswith(".tunnelpart"):
+                v = entry(os.path.join(d, name))
+                if v is not None:
+                    out[prefix + name] = v
+    return "dir", out
 
 
-def remote(name, fn, top, arg, timeout=300):
-    """fn(top, arg) on machine name (top relative to its home, or absolute; fn's source goes with one ssh command, arg as JSON
-    on its stdin) → its result as JSON gives it back."""
+def remote(name, fn, top, *args, timeout=300):
+    """Run the same operation locally, or send its source with JSON arguments over one ssh command."""
     if local(name):
-        return json.loads(json.dumps(fn(home_path(top), arg)))
-    code = inspect.getsource(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], json.load(sys.stdin))))\n"
-    return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(arg), timeout=timeout))
+        return fn(home_path(top), *args)
+    code = inspect.getsource(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n"
+    return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
 def listing(name, path, rels=None):
@@ -904,25 +905,6 @@ def tree(top, errors):
                 continue
 
 
-def entries(top, rels):
-    """Each of rels under top, not following symlinks → {rel: [size, mtime_ns]} for a regular file, {rel: target} for a
-    symlink; anything else or missing is left out. Also runs on the other side (mirror)."""
-    import os
-    import stat
-    out = {}
-    for r in rels:
-        p = os.path.join(top, r)
-        try:
-            st = os.lstat(p)
-            if stat.S_ISREG(st.st_mode):
-                out[r] = [st.st_size, st.st_mtime_ns]
-            elif stat.S_ISLNK(st.st_mode):
-                out[r] = os.readlink(p)
-        except OSError:
-            pass
-    return out
-
-
 def put_links(top, links):
     """links {rel: target}: make each top/rel a symlink to target (parent dirs made), replacing a file or symlink there; a dir
     there stays → the rels not made. Also runs on the other side (mirror)."""
@@ -964,21 +946,19 @@ def mirror(name, src, dst, moved=None):
     import itertools
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, bad=[])
-    batch, size = [], [0]
+    batch, size = [], 0
 
     def send():
+        nonlocal size
         if batch:
             out["bad"] += push(name, src, dst, batch, link=False, backup=True)
             out["files"] += len(batch)
-            out["bytes"] += size[0]
+            out["bytes"] += size
             batch.clear()
-            size[0] = 0
+            size = 0
     walk = tree(src, out["bad"])
-    while True:
-        part = list(itertools.islice(walk, proto.BACKUP_LIST))
-        if not part:
-            break
-        there = remote(name, entries, dst, [r for r, _ in part], timeout=1800)
+    while part := list(itertools.islice(walk, proto.BACKUP_LIST)):
+        _, there = remote(name, scan, dst, [r for r, _ in part], True, timeout=1800)
         links = {}
         for r, v in part:
             had = there.get(r)
@@ -990,8 +970,8 @@ def mirror(name, src, dst, moved=None):
                 out["same"] += 1
             else:
                 batch.append(r)
-                size[0] += v[0]
-                if size[0] >= proto.BACKUP_BATCH or len(batch) >= proto.BACKUP_LIST:
+                size += v[0]
+                if size >= proto.BACKUP_BATCH or len(batch) >= proto.BACKUP_LIST:
                     send()
         if links:
             out["bad"] += remote(name, put_links, dst, links, timeout=1800)
@@ -1059,9 +1039,7 @@ def remote_fetch(plan):
                 if digest != sent:
                     print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
                     return
-                os.chmod(part, mode & MODE_BITS)
-                os.utime(part, ns=(mtime, mtime))
-                settle(part, p)
+                settle(part, p, mode, mtime)
             finally:
                 if os.path.lexists(part):
                     os.unlink(part)

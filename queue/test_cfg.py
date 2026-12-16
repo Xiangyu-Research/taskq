@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for cfg.py: TASKQ_CONFIG / TASKQ_PLUGINS / TASKQ_STATE / TASKQ_ROOT unset, empty, missing, relative; state(), data_dir(),
 project settings (setting, auto), env(); cfg.py get / state / cron; plugin merging (extend) duplicates. Temp files only, no machine connection.
-    python3 queue/test_cfg.py
+    python3 queue/testcfg.py
 """
 import os
 import subprocess
@@ -10,18 +10,14 @@ import textwrap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
-import cfg as _cfg  # noqa: E402  the scheduler code root, the user's repo root
-import schema  # noqa: E402
-QR = _cfg.rel("queue")  # queue/ under the repo root (scripts/taskq/queue when embedded, queue in a standalone checkout)
-sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "testdata"))
 import fixture  # noqa: E402
-import cfg  # noqa: E402
-
+import schema  # noqa: E402
 T = fixture.tmpdir()
-HOME = os.path.expanduser("~")
-
-
+HOME = os.environ["HOME"] = os.path.join(T, "home")
+os.makedirs(HOME)
+import cfg  # noqa: E402
+QR = cfg.rel("queue")
 ok = fixture.ok
 
 
@@ -145,14 +141,18 @@ def project(name, text):
     return d
 
 
-def setting_in(proj, code, **env):
-    e = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
-    e.update({"TASKQ_REPO": fixture.REPO, "TASKQ_CONFIG": fixture.CONFIG, **env})
-    if proj:
-        e["TASKQ_PROJECT"] = proj
-    r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import cfg; print(repr({code}))"],
-                       cwd=T, env=e, capture_output=True, text=True)
+def query(cwd, directory, code, **env):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
+    script = f"import sys; sys.path.insert(0, {directory!r}); import cfg; print(repr({code}))"
+    r = subprocess.run([sys.executable, "-c", script], cwd=cwd, env={**clean, **env}, capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else "ERR " + r.stderr
+
+
+def setting_in(proj, code, **env):
+    if proj:
+        env["TASKQ_PROJECT"] = proj
+    env.setdefault("TASKQ_REPO", fixture.REPO)
+    return query(T, HERE, code, TASKQ_CONFIG=fixture.CONFIG, **env)
 
 
 ok("setting: name from the test project", setting_in(fixture.FIX, "cfg.setting('name')") == "'Demo'")
@@ -287,9 +287,9 @@ def core_fn():
 
 def merged(*dirs):
     setenv(TASKQ_PLUGINS=os.pathsep.join(dirs))
-    ns = dict(TABLE={"core": 1}, LIST=["a"], core_fn=core_fn, CONST=1)
+    ns = dict(TABLE={"core": 1}, LIST=["a"], FN=None, core_fn=core_fn, CONST=1)
     try:
-        cfg.extend(ns, NAME, ("TABLE", "LIST"))
+        cfg.extend(ns, NAME, ("TABLE", "LIST", "FN"))
         return ns
     except ValueError as e:
         return e
@@ -327,59 +327,21 @@ if isinstance(ns, dict):
        not {"helper", "other", "Thing", "_private", "json", "join"} & set(ns))
     ok("extend: existing core constants and functions are not changed by plugins", ns["CONST"] == 1 and ns["core_fn"] is core_fn)
 
-pc = plugdir("c", """
-    TABLE = {"pa": 9}
-""")
-e = merged(pa, pc)
-ok("extend: the same key in two plugins' tables -> error", isinstance(e, ValueError) and "pa" in str(e))
-pd = plugdir("d", """
-    TABLE = {"core": 9}
-""")
-e = merged(pd)
-ok("extend: the same key in a plugin and the core table -> error", isinstance(e, ValueError) and "core" in str(e))
-pe = plugdir("e", """
-    def helper():
-        return "e"
-""")
-e = merged(pe)
-ok("extend: a plugin exporting none of the agreed tables -> error (usually a wrong dir or table name)", isinstance(e, ValueError) and "exports none" in str(e))
-pf = plugdir("f", """
-    TABLE = [1]
-""")
-e = merged(pf)
-ok("extend: a table of the wrong type -> error", isinstance(e, ValueError) and "TABLE" in str(e) and "dict" in str(e))
+pg = plugdir("g", 'FN = lambda: "g"')
+ok("optional function stays None when absent", ns["FN"] is None)
+ok("plugin supplies optional function", merged(pa, pg)["FN"]() == "g")
+for name, body, prior, errors in (
+    ("duplicate", 'TABLE = {"pa": 9}', [pa], ["pa"]),
+    ("shadow", 'TABLE = {"core": 9}', [], ["core"]),
+    ("empty", "helper = 1", [], ["exports none"]),
+    ("type", "TABLE = [1]", [], ["TABLE", "dict"]),
+    ("twice", 'FN = lambda: "i"', [pg], ["FN"]),
+    ("badfn", "FN = {}", [], ["FN", "function"]),
+):
+    error = merged(*prior, plugdir(name, body))
+    ok(f"extend rejects {name}", isinstance(error, ValueError) and all(word in str(error) for word in errors), error)
 
 
-def merged_fn(*dirs):
-    setenv(TASKQ_PLUGINS=os.pathsep.join(dirs))
-    ns = dict(TABLE={}, FN=None)
-    try:
-        cfg.extend(ns, NAME, ("TABLE", "FN"))
-        return ns
-    except ValueError as e:
-        return e
-
-
-pg = plugdir("g", """
-    def FN():
-        return "g"
-""")
-ph = plugdir("h", """
-    TABLE = {"h": 1}
-""")
-ns = merged_fn(ph)
-ok("extend: a name that is None in the core (a function) with no plugin -> stays None", isinstance(ns, dict) and ns["FN"] is None and ns["TABLE"] == {"h": 1})
-ns = merged_fn(pg, ph)
-ok("extend: a name that is None in the core -> uses the plugin's function", isinstance(ns, dict) and ns["FN"]() == "g")
-e = merged_fn(pg, plugdir("i", """
-    def FN():
-        return "i"
-"""))
-ok("extend: two plugins both supply the same function -> error", isinstance(e, ValueError) and "FN" in str(e))
-e = merged_fn(plugdir("j", """
-    FN = {"x": 1}
-"""))
-ok("extend: a function given as something else -> error", isinstance(e, ValueError) and "FN" in str(e) and "function" in str(e))
 # names exported by each plugin kind: cfg.KINDS matches the core modules and test plugins
 ok("KINDS: recipes exports RECIPES, VERIFY, PICK; labels exports PLAN_TITLES",
    cfg.KINDS == {"recipes": ("RECIPES", "VERIFY", "PICK"), "labels": ("PLAN_TITLES",)})
@@ -410,24 +372,15 @@ ok("project.find: an explicit dir beats TASKQ_PROJECT", project.find(PJ) == PJ)
 setenv(TASKQ_PROJECT=None)
 ok("project.load: reads config, plugins", project.load(PJ) == {"config": "conf", "plugins": ["p1", "p/two"]})
 ok("project.load: no .taskq.toml -> {}", project.load(T) == {})
-ok("project.parse (without tomllib): strings, lists, empty lists, comments, blank lines",
-   project.parse('# c\n\nconfig = "envs"  # comment\nplugins = ["a", "b/c"]\nx = []\ny = ["#not a comment"]\n')
-   == {"config": "envs", "plugins": ["a", "b/c"], "x": [], "y": ["#not a comment"]})
-ok("project.parse: true / false, integers, nested arrays over several lines, [table] headers",
-   project.parse('a = true\nb = -3\nc = [["x", "y"],\n  ["z"]]\n[auto]\nrevive = false\n')
-   == {"a": True, "b": -3, "c": [["x", "y"], ["z"]], "auto": {"revive": False}})
-ok("project.parse: [table.sub] headers make nested tables, beside a key in the parent table",
-   project.parse('[tv.site-res]\nA = "1"\n[ tv . b ]\nB = "2"\n[tu]\nm = ["X"]\n')
-   == {"tv": {"site-res": {"A": "1"}, "b": {"B": "2"}}, "tu": {"m": ["X"]}})
-for bad in ("x = {a = 1}\n", "[auto]\n[auto]\n", "x = 1\nx = 2\n", 'x = "a" y\n', "[a.b]\n[a.b]\n", "x = 1\n[x.y]\n",
-            "[a]\nb = 1\n[a.b]\n", "[a.b]\n[a]\nb = 1\n"):
-    try:
-        project.parse(bad)
-        ok(f"project.parse: {bad!r} is an error", False)
-    except ValueError as e:
-        ok(f"project.parse: {bad!r} is an error (names the line)", "line " in str(e))
+ok("project settings use standard TOML, including nested tables and inline dictionaries",
+   project.loads('x = {a = 1} # comment\n[auto]\nadvance = false') == {"x": {"a": 1}, "auto": {"advance": False}})
+try:
+    project.loads("x = 1\nx = 2\n")
+    ok("duplicate project key", False)
+except ValueError as e:
+    ok("a duplicate project key identifies its line", "line 2" in str(e))
 _d = {"n": "a\"b", "l": [["x", "y"]], "i": 2, "auto": {"revive": False}, "tv": {"m-1": {"A": "1"}, "m2": {}}, "tu": {"m": ["X"]}}
-ok("project.dump: loads back to the same (nested tables as [a.b])", project.parse(project.dump(_d)) == _d == project.loads(project.dump(_d))
+ok("project.dump: loads back to the same (nested tables as [a.b])", project.loads(project.dump(_d)) == _d
    and "[tv.m-1]" in project.dump(_d) and "[tv]" not in project.dump(_d))
 ok("project.env_of: TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS (: separated)",
    project.env_of(PJ) == {"TASKQ_REPO": PJ, "TASKQ_PROJECT": PJ, "TASKQ_CONFIG": os.path.join(PJ, "conf"),
@@ -480,11 +433,7 @@ def cfg_in(cwd, code, layout="alone", **env):
         for n in ("cfg.py", "project.py", "proto.py"):
             with open(os.path.join(HERE, n)) as src, open(os.path.join(d, n), "w") as dst:
                 dst.write(src.read())
-    e = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
-    e.update(env)
-    r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {d!r}); import cfg; print(repr({code}))"],
-                       cwd=cwd, env=e, capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else "ERR " + r.stderr
+    return query(cwd, d, code, **env)
 
 
 ALONE = os.path.join(T, "disc_alone")

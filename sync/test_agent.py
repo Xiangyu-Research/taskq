@@ -191,15 +191,15 @@ def clock_tests():
             time.sleep(0.1)
             out = open(os.path.join(h, "clock_out")).read() if os.path.exists(os.path.join(h, "clock_out")) else ""
         ok("clock_start: runs the command in bash from HOME and logs it", out == "started-2\n" and "echo started" in
-           open(A.clock_log_path("m")).read(), out)
+           open(A.path("clock_log", "m")).read(), out)
 
         env = dict(os.environ, TASKQ_AGENT_HOME=h)
         r = subprocess.run([sys.executable, CODE, "clock", "m"], input='[["5 * * *", "x"]]', capture_output=True, text=True, env=env)
         ok("agent.py clock: a bad crontab time → exit 2 and the clock is kept", r.returncode == 2 and json.load(
-            open(A.clock_path("m")))[0] == ["@reboot", "echo boot"], r.stderr)
+            open(A.path("clock", "m")))[0] == ["@reboot", "echo boot"], r.stderr)
         r = subprocess.run([sys.executable, CODE, "clock", "m"], input='[["@reboot", "a"], ["*/5 * * * *", "b"]]', capture_output=True,
                            text=True, env=env)
-        ok("agent.py clock: stores the entries", r.returncode == 0 and json.load(open(A.clock_path("m"))) == [["@reboot", "a"], ["*/5 * * * *", "b"]],
+        ok("agent.py clock: stores the entries", r.returncode == 0 and json.load(open(A.path("clock", "m"))) == [["@reboot", "a"], ["*/5 * * * *", "b"]],
            r.stderr)
 
         fb = os.path.join(T, "clock_bin")
@@ -237,18 +237,18 @@ def clock_tests():
            p.stdout == inst + "\n" and r.returncode == 0 and open(os.path.join(h, "crontab.txt")).read().splitlines() == [
                f"* * * * * /usr/bin/python3 {inst} ensure m > /dev/null 2>&1 # taskq-agent m"], (p.stdout, r.stderr))
         # A partially upgraded machine: old files still used individually, even after other files moved.
-        for fn, old, path in [(A.clock_path, ".config/taskq", "config/agent-m.clock.json"),
-                              (A.clock_state_path, ".local/state/taskq", "state/agent-m.clock"),
-                              (A.clock_log_path, ".local/state/taskq", "logs/agent-m.clock.log")]:
+        for key, old, path in [("clock", ".config/taskq", "config/agent-m.clock.json"),
+                              ("tick", ".local/state/taskq", "state/agent-m.clock"),
+                              ("clock_log", ".local/state/taskq", "logs/agent-m.clock.log")]:
             current = os.path.join(h, ".taskq", path)
             previous = os.path.join(h, old, os.path.basename(path))
             os.makedirs(os.path.dirname(previous), exist_ok=True)
             os.replace(current, previous)
-            ok(f"clock: existing {path} kept at the old location", fn("m") == previous)
+            ok(f"clock: existing {path} kept at the old location", A.path(key, "m") == previous)
         A.set_clock("m", [["* * * * *", "echo tick"]])
         tick("2026-11-22 13:35")
         ok("clock: an old state keeps its last minute, other machines start in the new layout",
-           not got and A.clock_path("other") == os.path.join(h, ".taskq/config/agent-other.clock.json"))
+           not got and A.path("clock", "other") == os.path.join(h, ".taskq/config/agent-other.clock.json"))
         old_lock = os.path.join(h, ".local/state/taskq/agent-m.lock")
         new_lock = os.path.join(h, ".taskq/state/agent-m.lock")
         open(old_lock, "a").close()

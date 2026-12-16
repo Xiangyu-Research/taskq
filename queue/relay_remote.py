@@ -93,18 +93,14 @@ def rsh(name, cmd, input=None, timeout=300):
     return C.run_on(name, cmd, timeout, input=input)
 
 
-def prefix(name, guard=None, bundle=None):
-    """Prefix for remote commands: enter the bundle and set TASKQ_ROOT and TASKQ_MACHINE (the queue, state and data dir are
-    derived from them in cfg.py). guard: a shell test run before that (fails the command when it fails). bundle: enter
-    code/<bundle> instead of the one in use (self migrate, before switching)."""
-    return (f"cd {code_dir(name, bundle)} && " + (f"{guard} && " if guard else "")
+def prefix(name, guard=None):
+    """Enter the active bundle. An optional guard checks the requested script first."""
+    return (f"cd {code_dir(name)} && " + (f"{guard} && " if guard else "")
             + f"TASKQ_ROOT={R.q(root(name))} TASKQ_MACHINE={shlex.quote(name)}")
 
 
-def code_dir(name, bundle=None):
-    """Shell form of the bundle dir commands run in on that machine: code/current, or code/<bundle>."""
-    d = f"{proto.ROOT['code']}/{shlex.quote(bundle)}" if bundle else proto.ROOT["current"]
-    return f"{R.q(root(name))}/{d}"
+def code_dir(name):
+    return f"{R.q(root(name))}/{proto.ROOT['current']}"
 
 
 def rtq(name, args, timeout=180, input=None):
@@ -149,21 +145,19 @@ def run_lines(argv, input, timeout, say):
     return rc, "".join(out), "".join(err)
 
 
-def op(name, what, data=None, timeout=600, say=None, script="site_ops.py", bundle=None):
+def op(name, what, data=None, timeout=600, say=None):
     """Run one site_ops.py operation in the bundle in use on that machine (data as JSON on stdin) → its result.
     Failure → RuntimeError; the bundle there has no such script, or there is none → OldBundle. Local machines
     (ssh=None) run the bundle in their own root too, same as remote ones.
-    say: if given, pass remote progress (stderr) to it line by line while running.
-    script: another script under queue/ in the bundle with the same calling convention (migrate.py root).
-    bundle: run in code/<bundle> instead of the bundle in use (prefix)."""
-    sh = cfg.bundle_rel("queue", script)
-    cd = code_dir(name, bundle)
+    say: if given, pass remote progress (stderr) to it line by line while running."""
+    sh = cfg.bundle_rel("queue", "site_ops.py")
+    cd = code_dir(name)
     guard = f"[ -f {shlex.quote(sh)} ] || {{ [ -d {cd} ] && basename \"$(readlink -f {cd})\"; exit {proto.EXIT['old_bundle']}; }}"
-    cmd = f"{prefix(name, guard, bundle)} python3 {sh} {what}"
+    cmd = f"{prefix(name, guard)} python3 {sh} {what}"
     argv, inp = site_argv(name, cmd, timeout), json.dumps(data)
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:
-        raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, script, what)
+        raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     res = S.json_in(out)
     if rc or res is None:
         raise RuntimeError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}")

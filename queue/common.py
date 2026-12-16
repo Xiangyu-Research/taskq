@@ -439,10 +439,10 @@ def format_problem(path=None, fresh=False):
     if v == P.FORMAT:
         return None
     if v is None:
-        return f"cannot read the on-disk format stamp {p}; it should hold {P.FORMAT} (taskq self migrate writes it)"
+        return f"cannot read the on-disk format stamp {p}; expected {P.FORMAT} (check the mount and taskq self migrate --list)"
     if v < P.FORMAT:
         return (f"the state here is in on-disk format {v} ({p}{', no stamp' if v == 0 else ''}), this taskq needs format {P.FORMAT}: "
-                "run `taskq self migrate` on the hub (it lists the steps; --apply runs them)")
+                "run `taskq self migrate --list` on the hub to check compatibility")
     return (f"the state here is in on-disk format {v} ({p}), newer than this taskq (format {P.FORMAT}): update taskq "
             "(an older bundle or checkout cannot run on it)")
 

@@ -10,6 +10,7 @@ and poke, the hub loop's one input outside the database (a wake file for taskq h
 Only on the hub. Writers create or migrate the database (connect(create=True)) and raise when it cannot be used (network
 file system, newer schema); readers return empty values when it is absent.
 """
+from contextlib import closing, contextmanager
 import json
 import os
 import sys
@@ -42,66 +43,71 @@ def _dump(v):
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
 
 
-def _read():
-    return D.connect()
-
-
-def _write():
-    db = D.connect_write()
+@contextmanager
+def _db(write=False):
+    """One connection per operation. A callback's file lists belong to its placement transaction."""
+    db = getattr(_TX, "db", None)
+    if db is not None:
+        yield db
+        return
+    db = D.connect_write() if write else D.connect(ro=True)
     if db is None:
-        raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
-    return db
+        if write:
+            raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
+        yield None
+        return
+    with closing(db):
+        if not write:
+            db.execute("BEGIN")  # placement and relay rows must describe the same snapshot
+            yield db
+            return
+        with D.tx(db):
+            _TX.db = db
+            try:
+                yield db
+            finally:
+                _TX.db = None
 
 
 # ---------------- sites ----------------
 def sites():
     """-> {executor: what relay last read there (time, label, tasks, seglogs, squeue, bundle, held)}."""
-    db = _read()
-    if db is None:
-        return {}
-    try:
-        return {n: json.loads(b) for n, b in db.execute("SELECT name, body FROM site")}
-    finally:
-        db.close()
+    with _db() as db:
+        return {n: json.loads(b) for n, b in db.execute("SELECT name, body FROM site")} if db else {}
 
 
 def put_site(name, rec):
-    db = _write()
-    try:
-        with D.tx(db):
-            db.execute("INSERT INTO site(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (name, _dump(rec)))
-    finally:
-        db.close()
+    with _db(write=True) as db:
+        db.execute("INSERT INTO site(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (name, _dump(rec)))
 
 
 def put_placement(rec):
     """What the last pass's assignment decided (relay.run_all, not a dry run): dict(t, keys={key: why it was not sent}, by_site={key:
     [[executor, reason]]}, sites={executor: why it got nothing}); read by taskq show."""
-    db = _write()
-    try:
-        with D.tx(db):
-            D.set_meta(db, "placement", rec)
-    finally:
-        db.close()
+    with _db(write=True) as db:
+        D.set_meta(db, "placement", rec)
 
 
 def placement():
-    db = _read()
-    if db is None:
-        return {}
-    try:
-        return D.get_meta(db, "placement") or {}
-    finally:
-        db.close()
+    with _db() as db:
+        return D.get_meta(db, "placement", {}) if db else {}
 
 
 # ---------------- relay ----------------
-def _relay(db):
-    st = {n: json.loads(b) for n, b in db.execute("SELECT name, body FROM relay")}
-    keys = {}
-    for site, key, b in db.execute("SELECT site, key, body FROM placed"):
-        keys.setdefault(site, {})[key] = json.loads(b)
-    st["keys"] = keys
+def _relay(db, fields, before=None):
+    """Read just the requested records. Most scheduling operations never need the large cold input list."""
+    where = " WHERE name IN (" + ",".join("?" for _ in fields) + ")" if fields else ""
+    st = {}
+    for name, body in db.execute("SELECT name, body FROM relay" + where, fields):
+        st[name] = json.loads(body)
+        if before is not None:
+            before["relay", name, ""] = body
+    if not fields or "keys" in fields:
+        st["keys"] = {}
+        for site, key, b in db.execute("SELECT site, key, body FROM placed"):
+            st["keys"].setdefault(site, {})[key] = json.loads(b)
+            if before is not None:
+                before["placed", site, key] = b
     return st
 
 
@@ -111,87 +117,56 @@ def _rows(st):
     return rows
 
 
-def relay():
+def relay(*fields):
     """-> relay's bookkeeping as one dict: keys {executor: {task key: record}}, plus last_ok, cold, refused, bundle_since,
     bundle_for."""
-    db = _read()
-    if db is None:
-        return {}
-    try:
-        return _relay(db)
-    finally:
-        db.close()
+    with _db() as db:
+        return _relay(db, fields) if db else {}
 
 
-def update_relay(fn):
+def update_relay(fn, *fields):
     """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written -> what fn
     returned. File lists no record names stay until sweep_files (the daily upkeep pass)."""
-    db = _write()
-    try:
-        with D.tx(db):
-            st = _relay(db)
-            before = _rows(st)
-            _TX.db = db
-            try:
-                out = fn(st)
-            finally:
-                _TX.db = None
-            after = _rows(st)
-            for t, a, b in before.keys() - after.keys():
-                if t == "relay":
-                    db.execute("DELETE FROM relay WHERE name=?", (a,))
-                else:
-                    db.execute("DELETE FROM placed WHERE site=? AND key=?", (a, b))
-            for (t, a, b), v in after.items():
-                if before.get((t, a, b)) == v:
-                    continue
-                if t == "relay":
-                    db.execute("INSERT INTO relay(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (a, v))
-                else:
-                    db.execute("INSERT INTO placed(site, key, body) VALUES(?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET body=excluded.body",
-                               (a, b, v))
+    with _db(write=True) as db:
+        before = {}
+        st = _relay(db, fields, before)
+        out = fn(st)
+        if fields and st.keys() - set(fields):
+            raise ValueError("relay update changed a field it did not load")
+        after = _rows(st)
+        for t, a, b in before.keys() - after.keys():
+            if t == "relay":
+                db.execute("DELETE FROM relay WHERE name=?", (a,))
+            else:
+                db.execute("DELETE FROM placed WHERE site=? AND key=?", (a, b))
+        for (t, a, b), v in after.items():
+            if before.get((t, a, b)) == v:
+                continue
+            if t == "relay":
+                db.execute("INSERT INTO relay(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (a, v))
+            else:
+                db.execute("INSERT INTO placed(site, key, body) VALUES(?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET body=excluded.body",
+                           (a, b, v))
         return out
-    finally:
-        db.close()
 
 
 def sweep_files():
     """Remove the file lists no record names (the daily upkeep pass; it runs only once the state is in this code's format, so
     records written by older code are never read with this code's field names) -> how many were removed."""
-    db = _write()
-    try:
-        with D.tx(db):
-            st = _relay(db)
-            used = {r.get("files") for recs in (st.get("keys") or {}).values() for r in recs.values()}
-            gone = [i for (i,) in db.execute("SELECT id FROM linkset").fetchall() if i not in used]
-            db.executemany("DELETE FROM linkset WHERE id=?", [(i,) for i in gone])
-        return len(gone)
-    finally:
-        db.close()
+    with _db(write=True) as db:
+        return db.execute("""DELETE FROM linkset WHERE id NOT IN (
+            SELECT json_extract(body, '$.files') AS file_id FROM placed WHERE file_id IS NOT NULL
+        )""").rowcount
 
 
 def put_files(i, rels):
-    """Store input file list i (inside update_relay's fn, through its transaction; elsewhere in one of its own)."""
-    db = getattr(_TX, "db", None)
-    if db is not None:
+    """Store input file list i in the transaction of the record naming it."""
+    with _db(write=True) as db:
         db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(rels)))
-        return
-    db = _write()
-    try:
-        with D.tx(db):
-            db.execute("INSERT OR IGNORE INTO linkset(id, links) VALUES(?, ?)", (i, _dump(rels)))
-    finally:
-        db.close()
 
 
 def files(i):
     """Input file list i -> [relative path]; unknown -> []."""
-    db = getattr(_TX, "db", None) or _read()
-    if db is None:
-        return []
-    try:
-        r = db.execute("SELECT links FROM linkset WHERE id=?", (i,)).fetchone()
+    with _db() as db:
+        r = db.execute("SELECT links FROM linkset WHERE id=?", (i,)).fetchone() if db else None
         return json.loads(r[0]) if r else []
-    finally:
-        if db is not getattr(_TX, "db", None):
-            db.close()

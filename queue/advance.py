@@ -17,7 +17,6 @@ cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "monitor"))
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import experiments as E  # noqa: E402
@@ -31,8 +30,7 @@ STORED = None  # keys whose results are on the store, from the last plan() that 
 
 def done_items(inst):
     """Instance -> one store done item: dict(out=main dir, done=[[alternative, ...], ...])."""
-    o = S.outputs(inst.spec)
-    return dict(out=o["outs"][0], done=o["done"])
+    return dict(out=inst.outputs[0], done=proto.done_items(inst.spec["done"]))
 
 
 def fetching(s):
@@ -128,7 +126,7 @@ def plan(s):
         if i.id in flow.external or not (i.step and i.step.get("temp")) or i.id not in done:
             continue
         users = g.users.get(i.id, [])
-        if users and all(u in done for u in users) and not g.descendants(i.id) & set(reruns):
+        if users and all(u in done for u in users) and (not reruns or reruns.keys().isdisjoint(g.descendants(i.id))):
             pats = [f"{i.outputs[0]}/{t}" for t in i.step["temp"]]
             todo.append(dict(op="temp", id=i.id, pats=pats))
     temp = sorted({p for t in todo if t["op"] == "temp" for p in t["pats"]})

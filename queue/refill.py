@@ -251,9 +251,16 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
         for site in group:
             site.root, site.keep = (disk, free), keep
 
+    routes, unavailable = {}, {}
+
     def one(t):
         key, sp = t["key"], t["spec"]
-        opts, limits = destinations(sp)
+        k = kind_of(sp)
+        route = (k, *(tuple(sp[f]) if sp.get(f) is not None else None for f in ("step_place", "place")),
+                 sp.get("hours"), bool(sp.get("resume") or sp.get("resumable")))
+        if route not in routes:
+            routes[route] = destinations(sp)
+        opts, limits = routes[route]
         if not opts:
             why[key] = long_why(sp, limits) if limits else f"no executor can take it (its place and {kind_of(sp)} workers do not intersect)"
             return
@@ -263,13 +270,14 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
                 why[key] = f"moved to {o['to']}, which cannot take it (its place and {kind_of(sp)} workers allow {', '.join(opts)})"
                 return
             opts = [o["to"]]
-        skipped = set(t.get("skipped_by") or [])
-        if set(opts) <= skipped:
+        skipped = t.get("skipped_by")
+        if skipped and set(opts).issubset(skipped):
             blocked[key] = "skipped"
             by_site[key] = [(n, "skipped") for n in opts]
             why[key] = f"every executor it can go to ({', '.join(opts)}) released and skipped it"
             return
-        opts = [n for n in opts if n not in skipped]
+        if skipped:
+            opts = [n for n in opts if n not in skipped]
         hs = None if o and o.get("restart") else held.get(key)
         if hs:  # half-done goes only to the executor with progress (when it is paused and no longer an executor, holders drops it and it may start over elsewhere)
             opts = [n for n in opts if n in hs]
@@ -277,11 +285,17 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
         if not live:
             why[key] = f"candidates {', '.join(opts) or ', '.join(hs or [])} are all unavailable this pass (unreachable or off)"
             return
-        data, wse = sp.get("inputs") or [], {e for e in S.envs_of(sp) if proto.is_ws_env(e)}
-        live.sort(key=lambda n: (not wse <= sites[n].envs, not all(p in sites[n].ready for p in data)))  # envs and inputs already there first; the rest by preference
+        data, envs = sp.get("inputs") or [], tuple(S.envs_of(sp))
+        wse = {e for e in envs if proto.is_ws_env(e)}
+        live.sort(key=lambda n: (not wse <= sites[n].envs, not all(p in sites[n].ready for p in data)))
         if t["nice"] < 0:
-            k = kind_of(sp)
             live.sort(key=lambda n: (sites[n].left(k) <= 0, max(sites[n].load(k), 0.0)))
+        # A pass only consumes room and swaps. Identical requests refused before input checks stay refused.
+        request = (tuple(live), k, envs, tuple((sp.get("res") or {}).items()), t["nice"])
+        if request in unavailable:
+            why[key], reasons, blocked[key] = unavailable[request]
+            by_site[key] = reasons.copy()
+            return
         fails = []
         for n in live:
             r = sites[n].fit(t, sp, sizes, planned)
@@ -294,6 +308,8 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
         by_site[key] = [(n, str(r)) for n, r in fails]
         if len({r.kind for _, r in fails}) == 1:
             blocked[key] = fails[0][1].kind
+            if blocked[key] in ("full", "worker", "drained", "env"):
+                unavailable[request] = why[key], by_site[key], blocked[key]
 
     for t in sorted(tasks, key=lambda t: priority(t, held)):
         try:

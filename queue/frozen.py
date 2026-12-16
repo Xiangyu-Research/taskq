@@ -6,7 +6,6 @@ names keep reads independent of future recipe schemas, defaults and plugin code.
 Partial specs can always be stored as ordinary objects.
 """
 import json
-from copy import deepcopy
 
 import proto
 import schema
@@ -47,12 +46,21 @@ def _pack(s, identity, submitted):
     return [copied, values]
 
 
+def _copy(v):
+    """Copy only mutable JSON containers so a task edit cannot change submitted parameters."""
+    if isinstance(v, dict):
+        return {k: _copy(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_copy(x) for x in v]
+    return v
+
+
 def _unpack(raw, identity, submitted):
     if not isinstance(raw, list):
         return raw
     copied, values = raw
-    params = {**deepcopy(submitted), **values.get("params", {})}
-    return {**identity, **values, "params": params, **{k: deepcopy(params[k]) for k in copied}}
+    params = {**_copy(submitted), **values.get("params", {})}
+    return {**identity, **values, "params": params, **{k: _copy(params[k]) for k in copied}}
 
 
 def _identity(task):

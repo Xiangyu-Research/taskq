@@ -269,7 +269,8 @@ q["tasks"][0]["state"] = "done"
 saved = taskq.store_status(q, NOW.timestamp() - P.SITE_FRESH)
 c = D.connect(create=True)
 with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "store_op", side_effect=AssertionError("remote read")):
-    ok("split hub before first pass: queued tasks still visible", HA.tasks(NOW)["queue_ok"])
+    with patch("events.transitions", side_effect=AssertionError("unexpected history scan")):
+        ok("task list and detail avoid summary history", HA.tasks(NOW)["queue_ok"] and HA.task(NOW, K[0])["key"] == K[0])
     D.set_meta(c, "store_status", saved)
     sm = HA.summary(NOW)
     ok("split hub reports old store data", sm["queue_ok"] and any(a["id"] == "stale:store" for a in sm["attention"]))

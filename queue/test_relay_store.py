@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for inputs as plain files on an executor: site_ops have / place / gc / push run locally on a fake root (as
-relay_remote.op calls them; free space faked with the free argument), and the hub side of relay_store.py (gc, cold paths, file
+relay_remote.op calls them; free space faked with the free argument), and the hub side of relay_store.py (cold paths, file
 lists). Also the store's pull: it takes only the task's own results from the executor's listing.
     python3 queue/test_relay_store.py
 """
@@ -129,22 +129,6 @@ def gc_local(tmp):
 
 def hub_side():
     import hubstate as HS
-    calls = []
-
-    def op(name, what, data):
-        calls.append((name, what, data))
-        return dict(freed=1, removed=list(data["cold"]), free=data["free"])
-    budget, G.budget = G.budget, lambda name: None
-    try:
-        assert G.gc("site-res", ["a/b"], op, 0) is None and not calls
-    finally:
-        G.budget = budget
-    assert G.gc("site-res", [], op, 0) is None and not calls
-    assert G.gc("site-res", ["a/b"], op, 100 * GB) is None and not calls
-    r = G.gc("site-res", ["a/b", "c/d"], op, 99 * GB)
-    assert calls == [("site-res", "gc", dict(soft_gb=100, free=99 * GB, cold=["a/b", "c/d"]))] and r["removed"] == ["a/b", "c/d"], calls
-    ok("relay_store.gc: asks the machine only when it has a budget, something is cold and free space is below the soft limit")
-
     st = dict(cold={"m": {"ds/a": 1.0, "ds/b/x.bin": 2.0, "ds/c": 3.0, "other/y": 4.0}})
     hit = G.warm(st, "m", iter(["ds/a/f.bin", "ds/b", "ds/c"]))
     assert sorted(hit) == ["ds/a", "ds/b/x.bin", "ds/c"] and st["cold"] == {"m": {"other/y": 4.0}}, (hit, st)
@@ -157,8 +141,16 @@ def hub_side():
     def add(st):
         holder["id"] = G.put_files(["ds/b.bin", "ds/a.bin", "ds/a.bin"])
         st.setdefault("keys", {}).setdefault("m", {})["t/1"] = dict(files=holder["id"], views=[], placed=["ds/a.bin"])
-    G.update_state(add)
-    k = G.keys_of(G.load_state(), "m")["t/1"]
+    G.update_state(add, "keys")
+    G.update_state(lambda s: s.update(cold={"m": {"ds/z": 1}}), "cold")
+    try:
+        G.update_state(lambda s: s.update(keys={}, cold={}), "keys")
+        raise AssertionError("unexpected write outside selected fields")
+    except ValueError:
+        pass
+    assert G.load_state("cold") == {"cold": {"m": {"ds/z": 1}}}
+    ok("partial relay updates isolate fields and roll back on undeclared writes")
+    k = G.keys_of(G.load_state("keys"), "m")["t/1"]
     assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
     assert HS.files(holder["id"]) == ["ds/a.bin", "ds/b.bin"]
@@ -184,7 +176,7 @@ def strict_paths():
 
 def push_local(tmp):
     """push from a store root to the hub machine (ssh None: a local copy), into data and pkgs."""
-    import mtab as M
+    M = _cfg.mtab()
     home = os.path.join(tmp, "push_home")
     troot = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""))
     srcd = os.path.join(tmp, "push_src")
@@ -229,7 +221,7 @@ def pull_listing(tmp):
     data dir through .., absolute, another task's output, a file next to out that fetch.extra does not name) stops the fetch
     before anything is written; a clean listing is fetched and placed. The hub entry of the test machine table is local, so
     its data dir (under a temp HOME) plays the executor."""
-    import mtab as M
+    M = _cfg.mtab()
     home = os.path.join(tmp, "pull_home")
     src = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""), "data")
     D = os.path.join(tmp, "pull_store")

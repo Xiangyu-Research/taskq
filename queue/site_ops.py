@@ -218,18 +218,14 @@ def op_drop(A):
 
 
 # ---------------- status ----------------
-def versioned(args, inp=None):
-    """A versioned command in the same bundle (taskq.py status --json, spec.py collect --json) → its result without version."""
-    p = subprocess.run([sys.executable, os.path.join(HERE, args[0])] + args[1:], input=inp, capture_output=True, text=True)
-    r = C.json_in(p.stdout) if p.returncode == 0 else None
-    if not isinstance(r, dict) or not isinstance(r.get("version"), int):
-        raise Bad("%s: %s %s" % (" ".join(args), p.returncode, (p.stderr or p.stdout).strip()[-300:]))
-    r.pop("version")
-    return r
-
-
 def local_status():
-    return versioned(["taskq.py", "status", "--json"])
+    import taskq
+    try:
+        status = taskq.public_status()
+    except taskq.DiskError as e:
+        raise Bad(str(e)) from None
+    status.pop("version")
+    return status
 
 
 def op_states(A):
@@ -284,7 +280,8 @@ def op_status(A):
     R = root()
     st = local_status()
     sp = [{k: t["spec"].get(k) for k in proto.COLLECT_FIELDS} for t in st["tasks"] if t.get("spec")]
-    col = versioned(["spec.py", "collect", "--json"], json.dumps(dict(specs=sp, root=sub(R, "data"), wait=None)))
+    import spec
+    col = spec.collect(sp, sub(R, "data"))
     try:
         raw = executor_type(A.get("sched")).read_status(A)
     except Exception:
@@ -724,8 +721,7 @@ def op_collect(A):
     """specs → how these tasks look in the store data dir (spec.py collect, the same as in executor status); wait: max seconds
     to wait."""
     S = mods()[2]
-    return versioned(["spec.py", "collect", "--json"], json.dumps(dict(specs=[S.at_store(s) for s in A["specs"]], root=store_dir(A),
-                                                                       wait=A.get("wait"))))
+    return S.collect([S.at_store(s) for s in A["specs"]], store_dir(A), wait=A.get("wait"))
 
 
 def op_facts(A):
@@ -794,3 +790,5 @@ def main(argv):
 
 if __name__ == "__main__":
     main(sys.argv[1:])
+    if sys.argv[1] == "collect":
+        os._exit(0)  # do not wait for stalled storage readers after flushing the result

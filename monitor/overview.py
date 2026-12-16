@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(CORE, "queue"))
 sys.path.insert(0, HERE)
+import events  # noqa: E402
 import proto  # noqa: E402
 import hubstate as HS  # noqa: E402
 import taskstate as TS  # noqa: E402
@@ -39,41 +40,32 @@ def relay_sources(now_ts, st):
     return out
 
 
-def machine_of(job):
-    return M.machine_of_jobtag(job)
-
-
 def best_copy(sources, key):
-    """The same task in several places: the finished one, then most rounds done, then last update (first wins on a tie)
-    -> (source id, content) or (None, None)."""
-    best, where = None, None
-    for lab, data in sources.items():
-        f = (data.get("tasks") or {}).get(key)
-        if not f:
-            continue
+    """Prefer final results, then epochs, then latest finish. Ties keep the first source."""
+    def score(item):
+        f = item[1]
         runs = f.get("runs") or []
-        end = max([r.get("end") or "" for r in runs] or [""])
-        score = (bool(f.get("final")), max([r.get("epochs_done") or 0 for r in runs] or [0]), end)
-        if best is None or score > best[0]:
-            best, where = (score, f), lab
-    return (where, best) if best else (None, None)
+        return bool(f.get("final")), max((r.get("epochs_done") or 0 for r in runs), default=0), max((r.get("end") or "" for r in runs), default="")
+    copies = ((src, f) for src in sources if (f := (src.get("tasks") or {}).get(key)))
+    return max(copies, key=score, default=({}, None))
 
 
-def parts_of(seglogs, key, sp):
-    """Part logs of a task: <safe key>__<job>_part<n>.log."""
-    prefixes = [proto.safe(key) + proto.SAFE]
-    kinds = proto.LOG_PART
-    seen, out = set(), []
-    for s in seglogs:
-        n = s["name"]
-        m = next((m for m in (re.match(re.escape(p) + r"(.+)_(?:%s)(\d+)\.log$" % kinds, n) for p in prefixes) if m), None)
-        if not m or (m.group(1), m.group(2)) in seen:
+def part_index(sources, keys):
+    """Index each log once by its longest matching task key, including old job tags containing SAFE."""
+    parts, machines = {}, {}
+    logs = {s["name"]: s for src in sources for s in src.get("seglogs") or []}
+    for name, s in logs.items():
+        key = S.part_key(name, keys)
+        m = key and re.fullmatch(rf"(.+)_{proto.LOG_PART}(\d+)\.log", name[len(key) + len(proto.SAFE):])
+        if not m:
             continue
-        seen.add((m.group(1), m.group(2)))
+        job, part = m.groups()
+        if job not in machines:
+            machines[job] = M.machine_of_jobtag(job)
         c = re.search(proto.LOG_HEAD_CODE, s.get("first") or "")
-        out.append(dict(name=n, job=m.group(1), part=int(m.group(2)), machine=machine_of(m.group(1)), trained=bool(s.get("trained", True)),
-                        commit=c.group(1) if c else None))
-    return out
+        parts.setdefault(key, []).append(dict(name=name, job=job, part=int(part), machine=machines[job],
+                                              trained=bool(s.get("trained", True)), commit=c.group(1) if c else None))
+    return parts
 
 
 def jobs_view(js):
@@ -90,57 +82,43 @@ def about(label):
     return list(r) if r else None
 
 
-def health_view():
-    db = H.PR.open_db(write=False)
-    probs, checked = H.PR.problems(db) if db else ({}, None)
-    return dict(checked=checked, problems=H.PR.problem_rows(probs, everything=True))
-
-
-def stored():
-    """Keys whose results were on the store at the last advance (events.stored)."""
-    import events
-    db = H.PR.open_db(write=False)
-    return events.stored(db) if db else set()
-
-
-def build(s, relay=None):
-    """gather() result -> summary (proto.OVERVIEW_TOP). relay: executor progress (default: what relay.py last read, hubstate.sites)."""
+def build(s, relay=None, *, progress_only=False):
+    """Build overview or only the progress rows required for the pass, from the same copies and queue."""
     now = s.get("now") or datetime.now()
     hub = M.hub()
     q = (s.get("taskq") or {}).get(hub)
     queue = list((q or {}).get("tasks") or [])
-    rank = TS.ranks(queue)
     qt = {t["key"]: t for t in queue}
     seen = [n for n in M.MACHINES if n in (s.get("ok") or {})]
-    # by (kind, name), not label: the store read directly and the same machine's executor root read by relay share a label
-    sources, src_info = {}, []
-    for n in seen:
-        if n in (s.get("src") or {}):
-            sources[("machine", n)] = dict(s["src"][n], name=n, label=M.label(n))
-            src_info.append(dict(name=n, label=M.label(n), kind="machine", time=None))
     sites = HS.sites() if relay is None else {r.get("name") or lab: r for lab, r in relay.items()}
-    for lab, r in (relay if relay is not None else relay_sources(now.timestamp(), sites)).items():
-        sources[("relay", r.get("name") or lab)] = dict(r, label=lab)
-        src_info.append(dict(name=r.get("name"), label=lab, kind="relay", time=r.get("time")))
-    seglogs = list({x["name"]: x for src in sources.values() for x in src.get("seglogs") or []}.values())
-    machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
-                     gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
+    if relay is None:
+        relay = relay_sources(now.timestamp(), sites)
+    # Keep machine and relay separate even if both use the same label.
+    srcs = s.get("src") or {}
+    sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
+    sources.extend(dict(r, label=lab, kind="relay") for lab, r in relay.items())
+    db = H.PR.open_db(write=False)
     definitions = S.all_tasks(queue)
-    words = TS.compute(queue, sites, stored(), now, definitions)
+    words = TS.compute(queue, sites, events.stored(db), now, definitions)
+    if not progress_only:
+        rank = TS.ranks(queue)
+        index = part_index(sources, {proto.safe(k) for k in words})
     tasks = []
     for t in definitions:
         key = t["key"]
         x = qt.get(key)
-        sp = (x or {}).get("spec") or t["spec"]
-        fields = sp or x or {}
-        where, best = best_copy(sources, key)
-        f = best[1] if best else None
-        src = sources[where] if where else {}
+        src, f = best_copy(sources, key)
         pg = S.progress_of(f)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
+        if progress_only:
+            tasks.append(dict(key=key, state=(x or {}).get("state"), progress=pg["frac"], site=words[key]["where"] or src.get("name"),
+                              data=dict(epochs=epochs if f else None, total=total, word=words[key]["word"])))
+            continue
+        sp = (x or {}).get("spec") or t["spec"]
+        fields = sp or x or {}
         runs = (f or {}).get("runs") or []
         out = S.outputs(sp)["outs"][0] if sp else None
-        parts = parts_of(seglogs, key, sp)
+        parts = index.get(proto.safe(key), [])
         tasks.append(dict(
             key=key, exp=words[key]["exp"], recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
             names=E.jsonable(fields.get("names") or {}), out=out,
@@ -148,15 +126,22 @@ def build(s, relay=None):
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),
                       epochs=epochs,
                       start=min([r["start"] for r in runs if r.get("start")] or [None], key=lambda v: v or ""),
-                      last=best[0][2] or None, runs=runs, metrics=f.get("metrics") or {}, debug=f.get("debug") or {},
+                      last=max((r.get("end") or "" for r in runs), default="") or None, runs=runs, metrics=f.get("metrics") or {}, debug=f.get("debug") or {},
                       resumable=f.get("resumable")) if f else None,
             total=total, progress=pg["frac"], eta=eta.strftime("%Y-%m-%d %H:%M") if eta else None,
             parts=parts, commits=list(dict.fromkeys(p["commit"] for p in parts if p["commit"] and p["trained"])),
             word=words[key]["word"], where=words[key]["where"], since=words[key]["since"]))
+    if progress_only:
+        return tasks
+    machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
+                     gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
+    src_info = [dict(name=r.get("name"), label=r["label"], kind=r["kind"], time=r.get("time")) for r in sources]
+    probs, checked = H.PR.problems(db)
+    health = dict(checked=checked, problems=H.PR.problem_rows(probs, everything=True))
     return dict(version=proto.OVERVIEW_VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
                 data=dict(machine=M.store(), path=M.data()),
                 queue=dict(enabled=bool(q and q.get("enabled")), readable=q is not None), sources=src_info, machines=machines,
-                tasks=tasks, health=health_view(), code=s.get("code") or {})
+                tasks=tasks, health=health, code=s.get("code") or {})
 
 
 def text(o):

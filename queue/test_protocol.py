@@ -221,13 +221,13 @@ class NoCopies(unittest.TestCase):
         self.assertEqual(missing, {}, "env vars the core reads must be registered in proto.ENV (or RUN_ENV, SHELL_VARS)")
 
     def test_alert_types_registered(self):
-        """Every problem id written as alert_id("<type>", ...) has its type in proto.ALERTS."""
+        """Both direct alerts and failed scheduling steps must have registered alert types."""
         seen = {}
         for p in core_files():
             for i, ln in code_lines(p):
-                for k in re.findall(r"""alert_id\(\s*['"]([A-Za-z_]+)['"]""", ln):
+                for k in re.findall(r"""(?:alert_id\(|pass_step\(stuck,)\s*['"]([A-Za-z_]+)['"]""", ln):
                     seen.setdefault(k, f"{os.path.relpath(p, CORE)}:{i}")
-        self.assertIn("revive", seen)  # the scan finds them
+        self.assertLessEqual({"revive", "down"}, seen.keys())  # exercise both call forms
         self.assertEqual({k: f for k, f in seen.items() if k not in proto.ALERTS}, {}, "alert types must be in proto.ALERTS")
 
     def test_status_doc(self):

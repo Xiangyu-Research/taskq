@@ -10,13 +10,10 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 cfg.use_config()
 import common as C  # noqa: E402
-sys.path.insert(0, os.path.join(CORE, "sites"))
-import mtab as M  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
 import hubstate as HS  # noqa: E402
 
@@ -24,13 +21,8 @@ DIR = cfg.state("relay")  # on the hub: bundles and stage locks
 
 
 # ---------------- bookkeeping ----------------
-def update_state(fn):
-    """Change relay's bookkeeping in one transaction (fn edits the dict in place); file lists no key record names are removed."""
-    return HS.update_relay(fn)
-
-
-def load_state():
-    return HS.relay()
+load_state = HS.relay
+update_state = HS.update_relay
 
 
 def keys_of(st, name):
@@ -103,12 +95,12 @@ def ancestors(paths):
     return {"/".join(q.split("/")[:i]) for q in paths for i in range(1, len(q.split("/")))}
 
 
-def droppable(keys, key, paths):
+def droppable(keys, key, paths, order=None):
     """Paths in paths that can be removed when dropping key (None: no task is being dropped): keep ones still used by any
     other task in keys (same, parent or child)."""
     used = set().union(*[paths_of(k) for r, k in keys.items() if r != key])
     anc = ancestors(used)
-    return sorted(p for p in paths if not overlaps(p, used, anc))
+    return sorted((p for p in paths if not overlaps(p, used, anc)), key=order)
 
 
 def safe_rel(rel):
@@ -117,17 +109,3 @@ def safe_rel(rel):
     if r is None:
         raise RelayError(f"bad path: {rel}")
     return r
-
-
-# ---------------- cleanup ----------------
-def budget(name):
-    return M.machine(name).get("budget")
-
-
-def gc(name, cold, op, free=None):
-    """Remove name's cold input paths (oldest first) while its free space is below the first item of its budget (relay_remote.op
-    site_ops gc) → dict(freed, removed, free); no budget, nothing cold, or free (bytes, None = unknown) not below it → None."""
-    b = budget(name)
-    if not b or not cold or free is not None and free >= b[0] * 1e9:
-        return None
-    return op(name, "gc", dict(soft_gb=b[0], free=free, cold=list(cold)))

@@ -348,7 +348,7 @@ def saved_plan():
     import db as D
     import taskq
     store = taskq.ST()
-    return D.get_meta(store.conn(), PLAN) if store.db and store.exists() else None
+    return D.get_meta(store.conn(), PLAN, readonly=True) if store.db and store.exists() else None
 
 
 def registered_flow(queue_tasks):

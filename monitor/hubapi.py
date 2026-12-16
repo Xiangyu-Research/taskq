@@ -109,20 +109,18 @@ def summary(now, d=None):
 
 def tasks(now, d=None):
     import summary as SU
-    import taskstate as TS
-    d = SU.read_local(now) if d is None else d
+    d = SU.read_local(now, history=False) if d is None else d
     row = rower(d)
-    rows = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now)
+    rows = SU.task_rows(d, now)
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=d["queue"] is not None, tasks=[row(t) for t in rows.values()]))
 
 
 def task(now, key, d=None):
     import summary as SU
-    import taskstate as TS
     import show
-    d = SU.read_local(now, (key,)) if d is None else d
+    d = SU.read_local(now, (key,), history=False) if d is None else d
     q = (d["queue"] or {}).get("tasks") or []
-    rows = TS.compute(q, d["relay"], d.get("stored", ()), now)
+    rows = SU.task_rows(d, now)
     o = show.gather(key, q, rows)
     if o is None:
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")

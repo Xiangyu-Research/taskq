@@ -69,28 +69,30 @@ def cli():
     return m
 
 
-def all_commands():
-    m = cli()
-    out = [[]]
-    for name, node in m.TREE.items():
-        out.append([name])
-        if isinstance(node, m.Group):
-            out += [[name, sub] for sub in node.cmds]
-    return out
-
-
 class Help(unittest.TestCase):
     def test_every_help(self):
         seed()
         before = tree(T)
-        for path in all_commands():
-            r = taskq(*path, "--help")
-            self.assertEqual(r.returncode, 0, (path, r.stderr[-500:]))
-            self.assertTrue(r.stdout.strip(), path)
-            if path:  # the first usage line names the command as called (not the alias's real name, e.g. rm does not show remove; not the module file name)
-                self.assertIn(" ".join(["taskq", *path]), r.stdout.strip().splitlines()[0], path)
-            r2 = taskq(*path, "-h")
-            self.assertEqual((r2.returncode, r2.stdout), (0, r.stdout), path)
+        m = cli()
+        commands = {(): None}
+        for name, node in m.TREE.items():
+            commands[name,] = node
+            if isinstance(node, m.Group):
+                commands.update({(name, sub): cmd for sub, cmd in node.cmds.items()})
+
+        def help_text(flag):
+            if isinstance(node, m.Cmd) and node.own_help:
+                r = taskq(*path, flag)
+                return r.returncode, r.stdout, r.stderr
+            return fixture.capture(m.main, [*path, flag])
+
+        for path, node in commands.items():
+            rc, out, err = help_text("--help")
+            self.assertEqual(rc, 0, (path, err[-500:]))
+            self.assertTrue(out.strip(), path)
+            if path:
+                self.assertIn(" ".join(["taskq", *path]), out.splitlines()[0], path)
+            self.assertEqual(help_text("-h")[:2], (0, out), path)
         self.assertEqual(tree(T), before, "--help changes no files")
 
     def test_top_page_hides_plumbing(self):

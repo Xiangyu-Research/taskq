@@ -22,6 +22,7 @@ import re
 import shlex
 import subprocess
 import sys
+from tomllib import loads
 
 NAME = ".taskq.toml"
 
@@ -43,98 +44,6 @@ def find(explicit=None, start=None):
         d = up
 
 
-_ESC = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
-_BASIC = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
-_KEY = re.compile(r"([A-Za-z0-9_-]+)[ \t]*=[ \t]*")
-_HEAD = re.compile(r"\[[ \t]*([A-Za-z0-9_-]+(?:[ \t]*\.[ \t]*[A-Za-z0-9_-]+)*)[ \t]*\]")
-_ATOM = re.compile(r"(true|false|[+-]?\d[\d_]*)(?=[ \t\r\n,\]#]|$)")
-
-
-def _unq(s):
-    return re.sub(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)",
-                  lambda m: chr(int(m.group(1)[1:], 16)) if len(m.group(1)) > 1 else _ESC.get(m.group(1), m.group(0)), s)
-
-
-def parse(text):
-    """The part of TOML a .taskq.toml uses, for when tomllib is absent (Python < 3.11): key = value with strings ("..." or
-    '...'), true / false, integers and arrays of them (nested, over several lines), [table] and [table.sub] headers, comments.
-    Anything else is an error naming the line."""
-    out, n = {}, len(text)
-    tab, heads = out, set()
-
-    def err(p, what):
-        raise ValueError(f"{NAME} line {text.count(chr(10), 0, p) + 1}: {what}")
-
-    def skip(p, lines=True):
-        while p < n:
-            if text[p] in " \t\r" or (lines and text[p] == "\n"):
-                p += 1
-            elif text[p] == "#":
-                while p < n and text[p] != "\n":
-                    p += 1
-            else:
-                break
-        return p
-
-    def value(p):
-        c = text[p] if p < n else ""
-        if c == '"':
-            m = _BASIC.match(text, p)
-            if not m:
-                err(p, "unterminated string")
-            return _unq(m.group(1)), m.end()
-        if c == "'":
-            e = text.find("'", p + 1)
-            if e < 0 or "\n" in text[p:e]:
-                err(p, "unterminated string")
-            return text[p + 1:e], e + 1
-        if c == "[":
-            arr, p = [], skip(p + 1)
-            while p < n and text[p] != "]":
-                v, p = value(p)
-                arr.append(v)
-                p = skip(p)
-                if p < n and text[p] == ",":
-                    p = skip(p + 1)
-                elif p < n and text[p] != "]":
-                    err(p, "expected , or ] in an array")
-            if p >= n:
-                err(p, "unterminated array")
-            return arr, p + 1
-        m = _ATOM.match(text, p)
-        if not m:
-            err(p, f"cannot parse the value {text[p:text.find(chr(10), p) if chr(10) in text[p:] else n]!r}")
-        v = m.group(1)
-        return (v == "true") if v in ("true", "false") else int(v.replace("_", "")), m.end()
-
-    p = 0
-    while True:
-        p = skip(p)
-        if p >= n:
-            return out
-        m = _HEAD.match(text, p)
-        if m:
-            path = tuple(x.strip() for x in m.group(1).split("."))
-            if path in heads:
-                err(p, f"{'.'.join(path)} defined twice")
-            heads.add(path)
-            tab = out
-            for k in path:
-                tab = tab.setdefault(k, {})
-                if not isinstance(tab, dict):
-                    err(p, f"{k} is not a table")
-        else:
-            m = _KEY.match(text, p)
-            if not m:
-                err(p, f"cannot parse: {text[p:].splitlines()[0]}")
-            if m.group(1) in tab:
-                err(p, f"{m.group(1)} set twice")
-            tab[m.group(1)], end = value(m.end())
-        p = skip(m.end() if m.re is _HEAD else end, lines=False)
-        if p < n and text[p] != "\n":
-            err(p, "expected the end of the line")
-
-
 def dump(d):
     """{key: str, bool, int, list of them, or a table {key: ...} (nested ones too)} -> TOML text (tables last, [a.b] for nested)."""
     def val(v):
@@ -154,15 +63,6 @@ def dump(d):
         head = f"\n[{'.'.join(path)}]\n" if path and (plain or not sub) else ""
         return head + plain + "".join(table(v, path + (k,)) for k, v in sub)
     return table(d, ())
-
-
-def loads(text):
-    """.taskq.toml text -> dict (tomllib when present, else parse)."""
-    try:
-        import tomllib
-    except ImportError:
-        return parse(text)
-    return tomllib.loads(text)
 
 
 def load(root):

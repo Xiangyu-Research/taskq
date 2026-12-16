@@ -4,7 +4,7 @@ import sys
 import tempfile
 import contextlib
 import io
-import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -75,9 +75,13 @@ def cfg(**kw):
     return G.Config(**base)
 
 
-def pad_of(b, **kw):
+def pad_of(b=None, *, step=False, **kw):
+    b = b or FakeBackend()
     logs = []
-    return G.Pad(b, cfg(**kw), logger=logs.append), logs
+    p = G.Pad(b, cfg(**kw), logger=logs.append)
+    if step:
+        p.step()
+    return b, p, logs
 
 
 def filled(used, target=55000):
@@ -88,32 +92,22 @@ def at_floor(used, floor=42000):
     return floor <= used < floor + 1024
 
 
-b = FakeBackend()
-p, logs = pad_of(b)
-p.step()
+b, p, logs = pad_of(step=True)
 ok("pads to 55000 MiB or more in whole chunks, less than one chunk over", filled(b.used()) and b.live[0] == 45 * 1024)
 ok("log has the start and added memory", any("start:" in x for x in logs) and any("added " in x for x in logs))
 
-b = FakeBackend(training=3000)
-p, _ = pad_of(b, floor_mib=5500, target_mib=5500, high_mib=9000, chunk_mib=1024)
-p.step()
+b, p, _ = pad_of(FakeBackend(training=3000), step=True, floor_mib=5500, target_mib=5500, high_mib=9000, chunk_mib=1024)
 ok("pads whole chunks only (2500 short, adds 3 chunks)", b.live[0] == 3 * 1024)
 
-b = FakeBackend()
-p, _ = pad_of(b)
-p.step()
+b, p, _ = pad_of(step=True)
 b.training[0] = 39000
 p.step()
 ok("used > high releases down to high - hysteresis", b.used() <= 62000 - 2048 and b.live[0] > 0)
 
-b = FakeBackend(training=70000)
-p, _ = pad_of(b)
-p.step()
+b, p, _ = pad_of(FakeBackend(training=70000), step=True)
 ok("training alone above high leaves the pad untouched", b.live[0] == 0)
 
-b = FakeBackend(training=0)
-p, logs = pad_of(b)
-p.step()
+b, p, logs = pad_of(FakeBackend(training=0), step=True)
 ok("job starts, no training yet: pad to floor first", at_floor(b.used()) and any("no training" in x for x in logs))
 b.training[0] = 9000
 p.step()
@@ -122,147 +116,111 @@ b.training[0] = 500
 p.step()
 ok("training gone: do not release; memory stays at or above floor", b.live[0] == 45 * 1024 and b.used() >= 42000)
 b.training[0] = 0
-b.live[0] -= 0
 p._release(0, 0, reason="test")
 p.step()
 ok("trained before, nothing now: pad back to floor at once (not target)", at_floor(b.used()))
 
-b = FakeBackend(training=0)
-p, logs = pad_of(b, settle=100)
-t = [1000.0]
-G.time.time = lambda: t[0]
-p.changed[0] = t[0]
-b.training[0] = 5000
-p.step()
-ok("training just started: pad to floor at once, not target", at_floor(b.used()))
-lv = b.live[0]
-t[0] += 60
-b.training[0] = 20000
-p.step()
-ok("memory still growing after 60 seconds: add no more", b.live[0] == lv and any("waiting for it to settle" in x for x in [p._decide(0, b.used(), 81920, False, t[0])[0]]))
-t[0] += 60
-b.training[0] = 20500
-p.step()
-ok("another 60 seconds, change < 1GiB but only 60 seconds since the last big change: add no more", b.live[0] == lv)
-t[0] += 50
-p.step()
-ok("stable for 110 seconds: training memory is already above 55GB; add no more", b.used() >= 55000 and b.live[0] == lv)
-t[0] += 10
-b.training[0] = 22500
-p.step()
-ok("training grows another 2GB (below high): neither release nor add", b.live[0] == lv)
-t[0] += 200
-b.training[0] = 3000
-p.step()
-ok("a training ended and memory dropped: pad back to floor at once, do not wait to settle", b.used() >= 42000)
-t[0] += 10
-p.step()
-ok("after waiting to settle, not yet at 55GB", not filled(b.used()))
-t[0] += 110
-p.step()
-ok("stable for 120 seconds: pad to 55GB", filled(b.used()))
-G.time.time = time.time
+def tick(seconds, *, training=None, start=False):
+    """Advance simulated time, optionally notifying the pad that a training job is starting."""
+    global now
+    if start:
+        os.utime(base + ".start", (now + 5,) * 2)
+    now += seconds
+    if training is not None:
+        b.training[0] = training
+    p.step()
 
-with tempfile.TemporaryDirectory() as d:
-    base = os.path.join(d, "pad")
-    b = FakeBackend()
-    p, logs = pad_of(b, base=base, settle=100)
-    t = [1000.0]
-    G.time.time = lambda: t[0]
-    p.changed[0], p.train_ref[0] = 0, 9000
+
+now = 1000.0
+with patch.object(G.time, "time", lambda: now):
+    b, p, logs = pad_of(FakeBackend(training=0), settle=100)
+    p.changed[0] = now
+    b.training[0] = 5000
     p.step()
-    ok("stable training: pad to 55GB", filled(b.used()))
-    ok("<base>.mib holds the pad size", open(base + ".mib").read().strip() == str(45 * 1024))
-    ok("no new-training signal yet: no <base>.ready", not os.path.exists(base + ".ready"))
-    open(base + ".start", "w").close()
-    os.utime(base + ".start", (t[0] + 5, t[0] + 5))
-    t[0] += 10
-    p.step()
-    ok("new-training signal: drop to floor (42GB) only, not below", at_floor(b.used()) and any("new training starting" in x for x in logs))
-    ok("writes <base>.ready after making room", open(base + ".ready").read().strip() == str(t[0] - 5))
-    ok("leaves about 39GB for the new training", 81920 - b.used() >= 38000)
+    ok("training just started: pad to floor at once, not target", at_floor(b.used()))
     lv = b.live[0]
-    t[0] += 50
-    b.training[0] = 18000
-    p.step()
-    ok("new training started but not stable: add nothing", b.live[0] == lv)
-    t[0] += 110
-    p.step()
-    ok("new training stable: pad to 55GB", filled(b.used()))
-    os.utime(base + ".start", (t[0] + 5, t[0] + 5))
-    t[0] += 10
-    p.step()
-    ok("7b second signal: drop to floor", at_floor(b.used()))
-    t[0] += 300
-    p.step()
-    ok("7b training memory did not grow (new training not up): past settle, still not padded to target", at_floor(b.used()) and any("waiting for the new training" in x for x in [p._decide(0, b.used(), 81920, False, t[0])[0]]))
-    t[0] += 300
-    b.training[0] = 30000
-    p.step()
-    ok("7b new training started: wait for it to settle", not filled(b.used()) and b.used() >= 42000)
-    t[0] += 110
-    p.step()
-    ok("7b padded after it settles", filled(b.used()))
-    os.utime(base + ".start", (t[0] + 5, t[0] + 5))
-    t[0] += 10
-    p.step()
-    t[0] += 950
-    p.step()
-    ok("7b waited start_hold (900 seconds) and the new training did not start: pad as usual", filled(b.used()))
-    os.utime(base + ".start", (t[0] + 5, t[0] + 5))
-    t[0] += 10
-    p.step()
-    t[0] += 10
-    b.training[0] = 1000
-    p.step()
-    ok("7c old training ended, new one not up: memory stays at or above floor", b.used() >= 42000)
-    t[0] += 60
-    b.training[0] = 20000
-    p.step()
-    ok("7c new training grows: release what is above high or keep it, never below floor", 42000 <= b.used() <= 62000)
-    t[0] += 110
-    p.step()
-    ok("7c new training after the old one ended: after settling, above 55GB and below high", 55000 <= b.used() <= 62000)
-    b.training[0] = 50000
-    p._release(0, 0, reason="test")
-    os.remove(base + ".ready")
-    t[0] += 200
-    p.step()
-    os.utime(base + ".start", (t[0] + 5, t[0] + 5))
-    t[0] += 10
-    p.step()
-    ok("7d signal when training alone is above floor: nothing to release, still writes ready", os.path.exists(base + ".ready") and b.live[0] == 0)
-    # links planted at the handshake names are never followed: the pad's temp names, and a .start link (not a signal)
-    victim = os.path.join(d, "victim")
-    open(victim, "w").write("keep")
-    os.utime(victim, (t[0] + 100, t[0] + 100))
-    for x in (".mib", ".ready"):
-        os.symlink(victim, f"{base}{x}.{os.getpid()}.tmp")
-    os.remove(base + ".start")
-    os.symlink(victim, base + ".start")
-    lv, seen = b.live[0], p.seen_start
-    t[0] += 10
-    p.step()
-    p._write_ready()
-    ok("links planted at the pad's temp names and at .start: not followed (the file they point at unchanged, the pad's files written "
-       "afresh, a .start link is no signal)", open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv
-       and not os.path.lexists(f"{base}.mib.{os.getpid()}.tmp") and os.path.isfile(base + ".mib") and not os.path.islink(base + ".mib"))
-    G.time.time = time.time
+    tick(60, training=20000)
+    ok("memory still growing after 60 seconds: add no more", b.live[0] == lv and "waiting for it to settle" in p._decide(0, b.used(), 81920, False, now)[0])
+    tick(60, training=20500)
+    ok("another 60 seconds, change < 1GiB but only 60 seconds since the last big change: add no more", b.live[0] == lv)
+    tick(50)
+    ok("stable for 110 seconds: training memory is already above 55GB; add no more", b.used() >= 55000 and b.live[0] == lv)
+    tick(10, training=22500)
+    ok("training grows another 2GB (below high): neither release nor add", b.live[0] == lv)
+    tick(200, training=3000)
+    ok("a training ended and memory dropped: pad back to floor at once, do not wait to settle", b.used() >= 42000)
+    tick(10)
+    ok("after waiting to settle, not yet at 55GB", not filled(b.used()))
+    tick(110)
+    ok("stable for 120 seconds: pad to 55GB", filled(b.used()))
 
-b = FakeBackend(fallback=True)
-p, _ = pad_of(b)
-p.step()
+    with tempfile.TemporaryDirectory() as d:
+        base = os.path.join(d, "pad")
+        b, p, logs = pad_of(base=base, settle=100)
+        now = 1000.0
+        p.changed[0], p.train_ref[0] = 0, 9000
+        p.step()
+        ok("stable training: pad to 55GB", filled(b.used()))
+        ok("<base>.mib holds the pad size", open(base + ".mib").read().strip() == str(45 * 1024))
+        ok("no new-training signal yet: no <base>.ready", not os.path.exists(base + ".ready"))
+        open(base + ".start", "w").close()
+        tick(10, start=True)
+        ok("new-training signal: drop to floor (42GB) only, not below", at_floor(b.used()) and any("new training starting" in x for x in logs))
+        ok("writes <base>.ready after making room", open(base + ".ready").read().strip() == str(now - 5))
+        ok("leaves about 39GB for the new training", 81920 - b.used() >= 38000)
+        lv = b.live[0]
+        tick(50, training=18000)
+        ok("new training started but not stable: add nothing", b.live[0] == lv)
+        tick(110)
+        ok("new training stable: pad to 55GB", filled(b.used()))
+        tick(10, start=True)
+        ok("7b second signal: drop to floor", at_floor(b.used()))
+        tick(300)
+        ok("7b training memory did not grow (new training not up): past settle, still not padded to target", at_floor(b.used()) and "waiting for the new training" in p._decide(0, b.used(), 81920, False, now)[0])
+        tick(300, training=30000)
+        ok("7b new training started: wait for it to settle", not filled(b.used()) and b.used() >= 42000)
+        tick(110)
+        ok("7b padded after it settles", filled(b.used()))
+        tick(10, start=True)
+        tick(950)
+        ok("7b waited start_hold (900 seconds) and the new training did not start: pad as usual", filled(b.used()))
+        tick(10, start=True)
+        tick(10, training=1000)
+        ok("7c old training ended, new one not up: memory stays at or above floor", b.used() >= 42000)
+        tick(60, training=20000)
+        ok("7c new training grows: release what is above high or keep it, never below floor", 42000 <= b.used() <= 62000)
+        tick(110)
+        ok("7c new training after the old one ended: after settling, above 55GB and below high", 55000 <= b.used() <= 62000)
+        b.training[0] = 50000
+        p._release(0, 0, reason="test")
+        os.remove(base + ".ready")
+        tick(200)
+        tick(10, start=True)
+        ok("7d signal when training alone is above floor: nothing to release, still writes ready", os.path.exists(base + ".ready") and b.live[0] == 0)
+        # links planted at the handshake names are never followed: the pad's temp names, and a .start link (not a signal)
+        victim = os.path.join(d, "victim")
+        open(victim, "w").write("keep")
+        os.utime(victim, (now + 100, now + 100))
+        for x in (".mib", ".ready"):
+            os.symlink(victim, f"{base}{x}.{os.getpid()}.tmp")
+        os.remove(base + ".start")
+        os.symlink(victim, base + ".start")
+        lv, seen = b.live[0], p.seen_start
+        tick(10)
+        p._write_ready()
+        ok("links planted at the pad's temp names and at .start: not followed (the file they point at unchanged, the pad's files written "
+           "afresh, a .start link is no signal)", open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv
+           and not os.path.lexists(f"{base}.mib.{os.getpid()}.tmp") and os.path.isfile(base + ".mib") and not os.path.islink(base + ".mib"))
+
+b, p, _ = pad_of(FakeBackend(fallback=True), step=True)
 ok("mem_get_info fallback adds 1500MiB to the target", filled(b.used(), 56500))
 
-b = FakeBackend(total=32000)
-p, logs = pad_of(b)
-p.step()
+b, p, logs = pad_of(FakeBackend(total=32000), step=True)
 ok("total memory <60GB: no padding", b.live[0] == 0 and any("not padding" in x for x in logs))
 ok("the log states the measured total and the threshold, names no GPU model",
    any("total=32000MiB is below min_total=60000MiB" in x for x in logs) and not any("A100" in x or "80GB" in x for x in logs))
 
-b = FakeBackend()
-p, logs = pad_of(b)
+b, p, logs = pad_of()
 b.fail_alloc = {0}
 p.step()
 ok("allocation failure raises nothing and holds no memory", b.live[0] == 0 and any("failed to allocate" in x for x in logs))
@@ -271,42 +229,40 @@ p.next_try[0] = 0
 p.step()
 ok("pads once allocation works again", filled(b.used()))
 
-b = FakeBackend(training=70000)
-p, _ = pad_of(b, target_mib=76000, high_mib=79000, min_free_mib=8000)
-p.step()
+b, p, _ = pad_of(FakeBackend(training=70000), step=True, target_mib=76000, high_mib=79000, min_free_mib=8000)
 ok("leaves min_free for training", b.used() <= 81920 - 8000 and b.live[0] > 0)
 
-b = FakeBackend()
-p, logs = pad_of(b, dry_run=True)
-p.step()
+b, p, logs = pad_of(step=True, dry_run=True)
 ok("dry-run allocates nothing", b.live[0] == 0 and any("dry-run" in x for x in logs))
 
-b = FakeBackend()
-p, logs = pad_of(b, parent_pid=fixture.dead_pid())
+b, p, logs = pad_of(parent_pid=fixture.dead_pid())
 p.run()
 ok("parent gone: exits holding no memory", any("parent or supervisor" in x for x in logs) and b.live[0] == 0)
 
 b = FakeBackend(devices=2)
 b.training[0] = 0
-p, _ = pad_of(b)
+b, p, _ = pad_of(b)
 p.step()
 ok("handles each GPU separately", at_floor(b.used(0)) and filled(b.used(1)))
 
-b = FakeBackend()
-p, _ = pad_of(b, iterations=2)
+b, p, _ = pad_of(iterations=2)
 p.run()
 ok("iterations=2 runs two steps then releases", p._steps == 2 and b.live[0] == 0)
 
 ok("no CUDA_VISIBLE_DEVICES with several GPUs is refused", not G.visible_devices_ok(None, 2) and not G.visible_devices_ok("", 2))
 ok("CUDA_VISIBLE_DEVICES set, or one GPU, is allowed", G.visible_devices_ok("0", 2) and G.visible_devices_ok(None, 1))
 
-try:
-    with contextlib.redirect_stderr(io.StringIO()):
-        G.parse_args([])
-    no_thr = False
-except SystemExit:
-    no_thr = True
-ok("no three thresholds (machine table gpu_pad or env vars): argument error", no_thr)
+
+def rejected(**env):
+    with patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            G.parse_args([])
+        except SystemExit:
+            return True
+        return False
+
+
+ok("no three thresholds (machine table gpu_pad or env vars): argument error", rejected())
 os.environ.update(TASKQ_GPU_PAD_FLOOR_MIB="42000", TASKQ_GPU_PAD_TARGET_MIB="55000", TASKQ_GPU_PAD_HIGH_MIB="62000")
 a = G.parse_args([])
 ok("thresholds from env vars; settle 120 s, start_hold 900 s, 10 s rounds, below 2000MiB counts as no training",
@@ -336,32 +292,14 @@ f_new = G.parse_args([]).floor_mib
 os.environ["TASKQ_GPU_PAD_FLOOR_MIB"] = "42000"
 ok("TASKQ_GPU_PAD_FLOOR_MIB changes the threshold", f_new == 43000)
 
-
-def rejected(**env):
-    keep = {k: os.environ[k] for k in env}
-    os.environ.update(env)
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):
-            G.parse_args([])
-        return False
-    except SystemExit:
-        return True
-    finally:
-        os.environ.update(keep)
-
-
 ok("target > high is rejected", rejected(TASKQ_GPU_PAD_TARGET_MIB="70000", TASKQ_GPU_PAD_HIGH_MIB="60000"))
 ok("floor > target is rejected", rejected(TASKQ_GPU_PAD_FLOOR_MIB="56000"))
 ok("a threshold that is not a number is rejected", rejected(TASKQ_GPU_PAD_HIGH_MIB="x"))
 
-b = FakeBackend()
-p, _ = pad_of(b)
-p.step()
+b, p, _ = pad_of(step=True)
 p._release(0, 0, reason="test")
 ok("after releasing to 0 only training remains (cache cleared too)", b.used() == 9000 and b.cache[0] == 0 and not p.chunks[0])
-b = FakeBackend()
-p, _ = pad_of(b)
-p.step()
+b, p, _ = pad_of(step=True)
 b.training[0] = 34000
 calls, empties = b.mem_calls, b.empty_calls
 p.step()
@@ -371,7 +309,7 @@ ok("above high: one memory read and one empty_cache", calls == 1 and empties == 
 
 b = FakeBackend(devices=2)
 b.fail_alloc = {0}
-p, logs = pad_of(b)
+b, p, logs = pad_of(b)
 p.step()
 ok("allocation failure on dev 0 does not affect dev 1", b.live[0] == 0 and filled(b.used(1)))
 ok("heartbeats written for both GPUs", any("heartbeat dev 0" in x for x in logs) and any("heartbeat dev 1" in x for x in logs))

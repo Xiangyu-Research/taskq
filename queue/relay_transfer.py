@@ -86,7 +86,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
         return None
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
-    ST.update_state(lambda st: ST.warm(st, name, views + placed))
+    ST.update_state(lambda st: ST.warm(st, name, views + placed), "cold")
     kept = False
     try:
         check_overlap(name, key, views + placed)
@@ -125,11 +125,11 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
                     recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
                     placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token)
-            ST.update_state(rec)
+            ST.update_state(rec, "keys", "in_use", "cold")
             kept = True
     finally:
         if not kept:
-            ST.update_state(lambda st: ST.chill(st, name, views + placed))
+            ST.update_state(lambda st: ST.chill(st, name, views + placed), "keys", "cold")
     if real.get("ws"):
         RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
                                  files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
@@ -247,7 +247,7 @@ def refuse(name, key, err, say=print):
     hands the task back and does not send it there again until that executor switches bundles."""
     bid = RM.current_bundle(name)
     ST.update_state(lambda st: (keep_refused(st, name, bid), st.setdefault("refused", {}).setdefault(name, {}).update(
-        {key: dict(bundle=bid, err=err, since=time.time())})))
+        {key: dict(bundle=bid, err=err, since=time.time())})), "refused")
     say(f"the {RM.conf(name)['label']} queue (bundle {bid}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
@@ -267,7 +267,7 @@ def in_use(name, key, miss, ws):
     """Files about to be (re)placed for key (miss) that another unfinished task on name reads (its views and placed inputs), when a
     workspace step is on either side (a link's target changed while a task there still uses the old one) → those tasks."""
     users = []
-    for r, k in ST.keys_of(ST.load_state(), name).items():
+    for r, k in ST.keys_of(ST.load_state("keys"), name).items():
         if r == key or not (ws or k.get("recipe") == proto.WS_RECIPE):
             continue
         ins, vs, outs = set(k.get("placed") or []), k.get("views") or [], k.get("outs") or []
@@ -286,7 +286,7 @@ def holds(st, name):
 
 def hold(name, key, users, say=print):
     why = f"files it needs changed on the store while {', '.join(users[:3])} on {RM.conf(name)['label']} still reads the old ones; sent once they finish"
-    ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}))
+    ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}), "in_use")
     say(f"{key}: {why}")
 
 
@@ -304,7 +304,7 @@ def unhold(st, name, key):
 def check_overlap(name, key, paths):
     """The paths this task will place overlap (same, parent or child) with outputs of another unfinished task on the same
     machine → RelayError, do not stage."""
-    keys = ST.keys_of(ST.load_state(), name)
+    keys = ST.keys_of(ST.load_state("keys"), name)
     hit = []
     for r, k in keys.items():
         if r == key:
@@ -336,7 +336,7 @@ def resend(name, say=print):
     the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views, placed
     paths, outputs or cleanup paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
     params follow what was sent."""
-    keys = ST.keys_of(ST.load_state(), name)
+    keys = ST.keys_of(ST.load_state("keys"), name)
     specs, sent = [], {}
     for key, k in keys.items():
         try:
@@ -373,7 +373,7 @@ def resend(name, say=print):
         for key, v in sent.items():
             if key in have:
                 have[key].update(v)
-    ST.update_state(rec_sent)
+    ST.update_state(rec_sent, "keys")
     say(r[1] or "nothing to replace")
 
 
@@ -382,7 +382,7 @@ def fetch(name, key, say=print, token=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
     is fetched by the recipe and params it was sent with: finished results are brought back before they are dropped over there."""
-    k = ST.keys_of(ST.load_state(), name).get(key)
+    k = ST.keys_of(ST.load_state("keys"), name).get(key)
     check_claim(name, key, token)
     if token and k and k.get("claim_token") not in (None, token):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
@@ -443,8 +443,8 @@ def drop_remote(name, key, gone=False):
         r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
         if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
             return f"task not removed, paths left: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}"
-    ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()))
-    keys = ST.keys_of(ST.load_state(), name)
+    ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()), "keys")
+    keys = ST.keys_of(ST.load_state("keys"), name)
     k = keys.get(key) or {}
     ins = ST.inputs_of(k)
     paths = ST.droppable(keys, key, ST.paths_of(k) - ins)
@@ -456,5 +456,5 @@ def drop_remote(name, key, gone=False):
     def fin(st):
         ST.keys_of(st, name).pop(key, None)
         ST.chill(st, name, {p for p in ins if not any(C.under(p, x) for x in paths)})
-    ST.update_state(fin)
+    ST.update_state(fin, "keys", "cold")
     return None

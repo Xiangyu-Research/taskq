@@ -13,7 +13,7 @@ import os
 import shutil
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import frozen
@@ -25,8 +25,34 @@ safe = proto.safe
 COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
 
 
-class FileStore:
+class Records:
+    def keep_lines(self, kind, key, keep):
+        """Retain matching lines in one mark and report counts before and after."""
+        with self.tx():
+            body = self.get(kind, key)
+            if body is None:
+                return None
+            lines = body.splitlines()
+            kept = [ln for ln in lines if keep(ln)]
+            if kept:
+                self.put(kind, key, "".join(ln + "\n" for ln in kept))
+            else:
+                self.drop(kind, key)
+            return len(lines), len(kept)
+
+    def forget(self, key, kinds):
+        """Drop one task's records and claim together under the queue lock."""
+        with self.tx():
+            for kind in kinds:
+                self.drop(kind, key)
+            if self.db:
+                self.drop("deferred_spec", key)
+            self.claim_drop(key)
+
+
+class FileStore(Records):
     db = False
+    tx = nullcontext  # file edits already hold the directory lock
 
     def __init__(self, d):
         self.d = d
@@ -41,9 +67,9 @@ class FileStore:
         return os.path.exists(self.where())
 
     # ---- tasks ----
-    def read_tasks(self, path=None):
+    def read_tasks(self, *, keys=None):
         """-> (tasks, unreadable lines [(line number, text)])."""
-        path = path or self.where()
+        path = self.where()
         out, bad = [], []
         if os.path.exists(path):
             for n, ln in enumerate(open(path, encoding="utf-8"), 1):
@@ -54,13 +80,14 @@ class FileStore:
                     t["order"], t["nice"] = int(t["order"]), int(t["nice"])
                     t.setdefault("exp", None)
                     t.setdefault("params", {})
-                    out.append(t)
+                    if keys is None or t["key"] in keys:
+                        out.append(t)
                 except (ValueError, KeyError, TypeError):
                     bad.append((n, ln.strip()))
         return out, bad
 
-    def write_tasks(self, recs, path=None):
-        atomic_write(path or self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
+    def write_tasks(self, recs):
+        atomic_write(self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
 
     # ---- claims ----
     def _cd(self, key):
@@ -127,7 +154,7 @@ class FileStore:
 
     def put(self, kind, key, text):
         os.makedirs(self.path(Q[kind]), exist_ok=True)
-        if kind == "failtail":
+        if kind in ("failtail", "skips"):
             atomic_write(self.path(Q[kind], safe(key)), text)
             return
         with open(self.path(Q[kind], safe(key)), "w", encoding="utf-8") as f:
@@ -157,26 +184,6 @@ class FileStore:
             out += open(p, encoding="utf-8").read().splitlines()
         return out
 
-    def keep_lines(self, kind, key, keep):
-        """Keep only the lines of key's record for which keep(line) -> (lines before, after); no record -> None."""
-        p = self.path(Q[kind], safe(key))
-        try:
-            lines = open(p, encoding="utf-8").read().splitlines()
-        except OSError:
-            return None
-        kept = [ln for ln in lines if keep(ln)]
-        if kept:
-            atomic_write(p, "".join(ln + "\n" for ln in kept))
-        else:
-            os.remove(p)
-        return len(lines), len(kept)
-
-    def forget(self, key, kinds):
-        """Drop key's records of these kinds and its claim (taskq.py remove)."""
-        for kind in kinds:
-            self.drop(kind, key)
-        self.claim_drop(key)
-
     def enabled(self):
         return True
 
@@ -188,7 +195,7 @@ def claim_json(info):
     return json.dumps(info, ensure_ascii=False)
 
 
-class DbStore:
+class DbStore(Records):
     db = True
 
     def __init__(self, path=None):
@@ -221,10 +228,15 @@ class DbStore:
         return os.path.exists(self.p)
 
     # ---- tasks ----
-    def read_tasks(self, path=None, *, key=None):
+    def select(self, columns, keys=None):
+        sql = f"SELECT {columns} FROM task"
+        if keys is None:
+            return self.q(sql)
+        return self.q(sql + " WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),))
+
+    def read_tasks(self, *, keys=None):
         out = []
-        sql = f"SELECT {','.join(COLS)} FROM task"
-        rows = self.q(sql) if key is None else self.q(sql + " WHERE key=?", (key,))
+        rows = self.select(",".join(COLS), keys)
         for key, o, n, exp, recipe, params, spec, added in rows:
             t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
             if spec is not None:
@@ -243,14 +255,16 @@ class DbStore:
                 json.dumps(r.get("params"), ensure_ascii=False, sort_keys=True),
                 frozen.task_json(r) if r.get("spec") else None, r.get("added"))
 
-    def write_tasks(self, recs, path=None):
-        """Replace the queue with recs: rows that changed are written, rows not in recs deleted."""
-        rows = {r["key"]: self.task_row(r) for r in recs}
+    def put_tasks(self, recs):
+        self.conn().executemany(f"INSERT OR REPLACE INTO task({','.join(COLS)}) VALUES({','.join('?' * len(COLS))})",
+                                map(self.task_row, recs))
+
+    def write_tasks(self, recs):
+        """Replace the entire queue, reserved for imports and tests. Edits write only affected keys."""
         with self.tx() as c:
-            have = {row[0]: tuple(row) for row in c.execute(f"SELECT {','.join(COLS)} FROM task")}
-            c.executemany("DELETE FROM task WHERE key=?", [(k,) for k in set(have) - set(rows)])
-            c.executemany(f"INSERT OR REPLACE INTO task({','.join(COLS)}) VALUES({','.join('?' * len(COLS))})",
-                          [r for k, r in rows.items() if have.get(k) != r])
+            gone = {k for k, in self.select("key")} - {r["key"] for r in recs}
+            c.executemany("DELETE FROM task WHERE key=?", [(k,) for k in gone])
+            self.put_tasks(recs)
 
     @contextmanager
     def status_reads(self):
@@ -357,24 +371,6 @@ class DbStore:
         bodies = view.marks.get(kind, {}).values() if view else (
             body for body, in self.q("SELECT body FROM mark WHERE kind=? ORDER BY name", (kind,)))
         return [line for body in bodies for line in body.splitlines()]
-
-    def keep_lines(self, kind, key, keep):
-        with self.tx():
-            lines = self.lines(kind, key)
-            if not lines:
-                return None
-            kept = [ln for ln in lines if keep(ln)]
-            if kept:
-                self.put(kind, key, "".join(ln + "\n" for ln in kept))
-            else:
-                self.drop(kind, key)
-            return len(lines), len(kept)
-
-    def forget(self, key, kinds):
-        with self.tx() as c:
-            for kind in (*kinds, "deferred_spec"):
-                self.drop(kind, key)
-            c.execute("DELETE FROM claim WHERE name=?", (safe(key),))
 
     def enabled(self):
         import switches

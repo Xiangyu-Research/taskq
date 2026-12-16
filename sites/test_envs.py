@@ -49,18 +49,16 @@ for n in names:
     ok(f"{n}.yml loads and has a check", good)
     ok(f"{n}.check.py compiles", bool(compile(open(E.check_file(n), encoding="utf-8").read(), n, "exec")))
 ok("alt builds on base", E.load("alt")["base"] == "base")
-SAVE_YAML = sys.modules.get("yaml")
-sys.modules["yaml"] = None  # import yaml now raises ImportError, as without PyYAML
-try:
-    E.load("alt")
-    msg = ""
-except E.EnvError as e:
-    msg = str(e)
-finally:
-    if SAVE_YAML is None:
-        sys.modules.pop("yaml", None)
-    else:
-        sys.modules["yaml"] = SAVE_YAML
+def env_error(fn, *args, **kw):
+    try:
+        fn(*args, **kw)
+    except E.EnvError as e:
+        return str(e)
+    return ""
+
+
+with patch.dict(sys.modules, yaml=None):
+    msg = env_error(E.load, "alt")
 ok("without PyYAML: reading a spec is an EnvError saying to install PyYAML on the hub", "install PyYAML on the hub" in msg
    and "alt.yml" in msg, msg)
 ok("base has a cu128 variant", "cu128" in E.load("base")["torch"])
@@ -71,11 +69,7 @@ M.SPECS = fixture.tmpdir(prefix="specs.", dir=os.environ.get("TMPDIR"))
 
 def spec_err(text):
     open(f"{M.SPECS}/x.yml", "w").write(text)
-    try:
-        E.load("x")
-        return ""
-    except E.EnvError as e:
-        return str(e)
+    return env_error(E.load, "x")
 
 
 ok("spec: exactly one of base, python, conda", "write one of base" in spec_err('python: "3.12"\nchannels: [c]\nconda: [x]\n')
@@ -142,27 +136,15 @@ ok("alt .ok is old: not sent", got({"base": h, "alt": "x"}) == ["a", "b"])
 # ---------- without a lock nothing is built; the runner ----------
 for what, f in (("build_script", lambda: E.build_script("tsite", "alt", store="/r/x1/pkgs")),
                 ("build (dry run)", lambda: E.build("tsite", "base", dry=True, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))))):
-    try:
-        f()
-        msg = ""
-    except E.EnvError as e:
-        msg = str(e)
+    msg = env_error(f)
     ok(f"no lock: {what} refuses, naming the lock command", "has no lock" in msg and "taskq env lock" in msg, msg)
-try:
-    E.build_script("tsite", "old")
-    ok("an env not built from a spec → error", False)
-except E.EnvError:
-    ok("an env not built from a spec → error", True)
+ok("an env not built from a spec → error", env_error(E.build_script, "tsite", "old"))
 cmd, host = E.runner("tsite")
 ok("resident executor: nice, no GPUs visible, runs on that machine", host == "tsite" and "nice -n 10 env CUDA_VISIBLE_DEVICES=" in cmd and "srun" not in cmd)
 cmd, host = E.runner("tslurm")
 ok("Slurm: srun in the CPU partition, queue and wait (no -I)", cmd.count("srun -p cpu-x") == 1 and "gres" not in cmd and " -I" not in cmd)
 M.MACHINES["tslurm"]["env_job"] = "-p gpu-a --gres=gpu:1"
-try:
-    E.runner("tslurm")
-    ok("env_job asks for a GPU → error", False)
-except E.EnvError:
-    ok("env_job asks for a GPU → error", True)
+ok("env_job asks for a GPU → error", env_error(E.runner, "tslurm"))
 
 # ---------- states ----------
 def fake(rows):
@@ -304,20 +286,13 @@ try:
     ok("lock=False: the name only, nothing locked", E.ws_env(WSD, "environment.yml", lock=False) == e2 and len(locked) == 2)
     msgs = {}
     for what, rel in (("missing", "nosuch.yml"), ("outside", "../x.yml"), ("bad spec", "bad.yml")):
-        try:
-            E.ws_env(WSD, rel)
-        except E.EnvError as e:
-            msgs[what] = str(e)
+        msgs[what] = env_error(E.ws_env, WSD, rel)
     ok("not a file in the workspace, or a bad spec → EnvError naming the file", "no such file inside the workspace" in msgs.get("missing", "")
        and "no such file inside the workspace" in msgs.get("outside", "") and "got none" in msgs.get("bad spec", "")
        and msgs["bad spec"].startswith("env bad.yml: "), msgs)
     open(f"{WSD}/environment.yml", "a").write("# again\n")
     lock_fail.append("no such package: six==99")
-    try:
-        E.ws_env(WSD, "environment.yml")
-        msg = ""
-    except E.EnvError as e:
-        msg = str(e)
+    msg = env_error(E.ws_env, WSD, "environment.yml")
     ok("a failed lock → EnvError with the lock's reason", "locking it (default) failed" in msg and "six==99" in msg, msg)
     lock_fail.clear()
     ok("a plain env name is not an env file", not E.ws_file("base") and E.ws_file("environment.yml") and E.ws_file("e.yaml")
@@ -482,11 +457,7 @@ ok("conda env: each package is hard-linked from the package dir by sha256 under 
    and 'file://$T/pkgs/$fn#$md5' in s_)
 ok("every script passes bash -n", all(subprocess.run(["bash", "-n"], input=E.build_script("lsite", n, store="~/q/pkgs"), text=True).returncode == 0
                                   for n in ("pbase", "cbase", "tiny")))
-try:
-    E.build_script("lsite", "cbase")
-    ok("no package dir given → error", False)
-except E.EnvError:
-    ok("no package dir given → error", True)
+ok("no package dir given → error", env_error(E.build_script, "lsite", "cbase"))
 ok("space needed = packages x 2.5 + one temp copy", E.lock_need(E.load_lock("tiny", "default")) == int(wpk["size"] * 3.5)
    and E.lock_need(E.load_lock("cbase", "default")) == int((mme["size"] + cpk["size"]) * 3.5))
 ok("paths in the wheelhouse: a venv's lock names only its own wheels; a Python env's includes its Python",
@@ -500,10 +471,7 @@ def lock_err(**kw):
     lk.update(kw)
     json.dump(lk, open(f"{M.SPECS}/pbase.v2.lock.json", "w"))
     try:
-        E.load_lock("pbase", "v2")
-        return ""
-    except E.EnvError as e:
-        return str(e)
+        return env_error(E.load_lock, "pbase", "v2")
     finally:
         os.remove(f"{M.SPECS}/pbase.v2.lock.json")
 
@@ -651,11 +619,7 @@ ok("Python env: after activation python3 and python are the env's", r.returncode
    r.stdout + r.stderr)
 del M.MACHINES["lpk"]
 M.MACHINES["lremote"] = dict(label="remote", hostname=r"lr-host", ssh="lr", envs={"tiny": "spec"})
-try:
-    E.build("lremote", "tiny", run=run_cmd)
-    ok("a locked env is not built on a remote machine that is neither hub nor executor", False)
-except E.EnvError:
-    ok("a locked env is not built on a remote machine that is neither hub nor executor", True)
+ok("a locked env is not built on a remote machine that is neither hub nor executor", env_error(E.build, "lremote", "tiny", run=run_cmd))
 del M.MACHINES["lremote"]
 del M.MACHINES["lsite"]
 

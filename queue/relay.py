@@ -16,6 +16,7 @@ the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup 
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
 """
 import argparse
+from functools import cache
 import hashlib
 import json
 import os
@@ -91,10 +92,9 @@ def claim_times(rs):
     return None if tasks is None else [t["since"] for t in tasks if t.get("since")]
 
 
-def deploy(name, bid, path, claims=None, switch=True):
-    """Push the bundle and switch current (atomic mv -T; switch=False: only unpack it under code/, self migrate switches it);
-    the first time, create dirs and the queue and stamp the root with this code's on-disk format (proto.ROOT format: a new
-    root is in it; an existing one is stamped by taskq self migrate); record the machine name in the root (proto.ROOT machine).
+def deploy(name, bid, path, claims=None):
+    """Push the bundle and switch current (atomic mv -T).
+    On first deployment create the directories, queue and format stamp. Record the machine name in the root.
     Only unpack after receiving everything and matching sha256 (tar does not complain when ssh drops between two files); push
     one at a time per machine (flock), each with its own temp dir. Prune old bundles (claims: claim times of tasks still claimed
     over there, claim_times): keep current, the newest proto.CODE_KEEP, anything touched within CODE_KEEP_S (a running worker
@@ -117,7 +117,7 @@ def deploy(name, bid, path, claims=None, switch=True):
            f"t={b}.tmp.$$; rm -rf $t $t.tar; cat > $t.tar; "
            f"if [ \"$(sha256sum < $t.tar | cut -d' ' -f1)\" != {sha} ]; then rm -f $t.tar; echo 'bundle transfer incomplete' >&2; exit 3; fi; "
            f"if [ ! -d {b} ]; then mkdir $t; tar -xf $t.tar -C $t; mv -T $t {b}; fi; rm -f $t.tar; "
-           f"touch {b}" + (f"; ln -sfn {b} {cur}.tmp.$$; mv -T {cur}.tmp.$$ {cur}" if switch else ""))
+           f"touch {b}; ln -sfn {b} {cur}.tmp.$$; mv -T {cur}.tmp.$$ {cur}")
     if claims is not None:
         floor = int(min([time.time() - proto.CODE_KEEP_S] + [c - proto.CODE_CLAIM_SLACK for c in claims]))
         cmd += (f"; ls -1t | grep -vx {cur} | grep -v '\\.tmp' | tail -n +{proto.CODE_KEEP + 1} | "
@@ -146,19 +146,19 @@ def wanted_bundle():
     core = subprocess.run(["git", "-C", cfg.CORE, "rev-parse", RB.CORE_REF], capture_output=True, text=True).stdout.strip()
     config = RB.config_files()
     key = bundle_key(commit, core, config)
-    had = ST.load_state().get("bundle_for") or {}
+    had = ST.load_state("bundle_for").get("bundle_for") or {}
     bid = had.get(key)
     path = os.path.join(os.path.expanduser(RB.OUT), bid) if bid else None
     if not path or not os.path.isdir(path):
         bid, path = RB.build(commit, core=core or RB.CORE_REF, config=config)
         new = {} if bid in had.values() else dict(bundle_since=time.time())  # the code changed: failed transfers get fresh tries (again)
-        ST.update_state(lambda x: x.update(bundle_for={key: bid}, **new))
+        ST.update_state(lambda x: x.update(bundle_for={key: bid}, **new), "bundle_for", "bundle_since")
     return bid, path
 
 
-def bundle(name, have=None, claims=None):
+def bundle(name, have=None, claims=None, wanted=None):
     """Push the wanted bundle when it differs from remote current (claims as in deploy) → message (None when unchanged)."""
-    bid, path = wanted_bundle()
+    bid, path = (wanted or wanted_bundle)()
     if bid == have:
         return None
     deploy(name, bid, path, claims)
@@ -468,8 +468,7 @@ def ws_waits(tasks, mtq, st, failed=()):
     keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
     if not keys:
         return {}
-    import ws as WS
-    return WS.wait_reasons(keys, (mtq or {}).get("tasks") or [], {k for recs in (st.get("keys") or {}).values() for k in recs}, failed)
+    return ws.wait_reasons(keys, (mtq or {}).get("tasks") or [], {k for recs in (st.get("keys") or {}).values() for k in recs}, failed)
 
 
 def in_use_by(st, name, key, keys, rt):
@@ -578,7 +577,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         except Exception as e:  # noqa: BLE001
             bad[t["key"]] = f"{type(e).__name__}: {e}"[:300]
     held = held_all(ctxs)
-    st = ST.load_state()
+    st = ST.load_state("keys")
     waiting = {k for recs in (st.get("keys") or {}).values() for k, rec in recs.items() if rec.get("dropped")}
     remote = [a for c in ctxs.values() if c.get("rs") for a in c["rs"]["taskq"]["tasks"]]
     now = time.time()
@@ -844,7 +843,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     msgs.append(f"could not clear the failure record of {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
             elif a["op"] in ("rstop", "rresume"):
                 if token and a["op"] == "rresume":
-                    ST.update_state(lambda st: ST.keys_of(st, name)[k].update(claim_token=token))
+                    ST.update_state(lambda st: ST.keys_of(st, name)[k].update(claim_token=token), "keys")
                 r = RM.rtq(name, ("stop --why stopped-from-hub-queue -- " if a["op"] == "rstop" else "resume -- ") + shlex.quote(k))
                 what = "stopped" if a["op"] == "rstop" else "resumed"
                 msgs.append(f"{what} {k} on {L}" if r and r[0] == 0 else f"failed to set {k} {what} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
@@ -943,11 +942,10 @@ def run_all(s, dry=False, times=None):
         events += switches.window_drains(dry, planned=drains)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
-    for name in M.executors():
-        if M.paused(name):
-            continue
+    wanted = cache(wanted_bundle)  # resolve one revision per pass, only if an executor is reachable
+    for name in s["unread"]:
         try:
-            ctxs[name] = prepare(s, name, dry)
+            ctxs[name] = prepare(s, name, dry, wanted)
             ctxs[name]["drains"] = drains
         except Exception as e:  # noqa: BLE001
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
@@ -990,46 +988,37 @@ def observe(s):
         rs = remote_status(name)
         if rs is None:
             continue
-        write_status(name, rs, ST.load_state())
+        write_status(name, rs, ST.load_state("keys", "refused"))
         read.append(RM.conf(name)["label"])
     return read
 
 
-def prepare(s, name, dry):
+def prepare(s, name, dry, wanted=None):
     """Read remote state (deploy first when unreadable or the bundle differs, then read again), clean up and plan this
     machine's actions → dict(rs, st, acts, stuck, notes)."""
     L = RM.conf(name)["label"]
     wse = EV.ws_of((s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks"))
     rs = remote_status(name, wse)
     notes = []
-    # status unreadable but reachable: no bundle yet (new machine) or the old remote bundle cannot run the new status script → deploy first, then read again
-    cur = RM.current_bundle(name) if rs is None and not dry else None
-    ph = {"bundle": cur or None} if cur is not None else None
-    if ph is not None:
-        rs = ph
-    if not dry and rs is not None:
+    if not dry:
+        # A fresh root or an incompatible old bundle may be reachable even if status failed.
+        current = RM.current_bundle(name) if rs is None else rs.get("bundle")
         try:
-            bid, path = wanted_bundle()
-            if rs.get("bundle") != bid:
-                try:
-                    deploy(name, bid, path, claim_times(rs))
-                    notes.append(f"{L} switched to code {bid}")
-                    rs = remote_status(name, wse)
-                except RuntimeError as e:
-                    notes.append(str(e))
-                    rs = None  # still the old bundle over there, whose commands and paths may not match: treat as unreachable, only beat, push next time
+            switched = bundle(name, current, claim_times(rs), wanted) if rs is not None or current is not None else None
+            if switched:
+                notes.append(switched)
+                rs = remote_status(name, wse)
         except Exception as e:  # noqa: BLE001
             notes.append(f"building or pushing the bundle to {L} failed: {e}")
-            rs = None  # same: on timeout or build failure the remote side still has the old bundle
-    if ph is not None and rs is ph:  # no deploy (same bundle) or still unreadable after deploying
-        rs = None
+            rs = None  # keep the claims and try again next pass
     if rs is not None and not dry:
-        ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))))
+        ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))),
+                        "last_ok", "refused")
         msg, freed = cleanup(name, rs)
         notes += msg
         if freed:
             rs = remote_status(name, wse) or rs
-    st = ST.load_state()
+    st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
     if rs is not None and not dry:
         write_status(name, rs, st)
     acts, stuck = plan(s, name, rs, st)
@@ -1042,21 +1031,26 @@ def prepare(s, name, dry):
 
 def cleanup(name, rs):
     """When name has a budget and less free space than its soft limit: remove its cold input paths, oldest first, until the
-    soft limit is free again (relay_store.gc, under target_lock; skipped while a staging holds it). Paths a record uses never
+    soft limit is free again (under target_lock; skipped while a staging holds it). Paths a record uses never
     go. Removed paths leave cold → (notes, whether anything was removed)."""
-    L = RM.conf(name)["label"]
+    machine, free = RM.conf(name), rs.get("free")
+    budget = machine.get("budget")
+    if not budget or free is not None and free >= budget[0] * 1e9:
+        return [], False
+    L = machine["label"]
     try:
         with RT.target_lock(name, wait=False) as held:
             if not held:
                 return [], False
-            st = ST.load_state()
-            used = set().union(*[ST.paths_of(k) for k in ST.keys_of(st, name).values()])
-            anc = ST.ancestors(used)
-            cold = [p for p, _ in sorted(ST.cold_of(st, name).items(), key=lambda x: x[1]) if not ST.overlaps(p, used, anc)]
-            g = ST.gc(name, cold, RM.op, rs.get("free"))
+            st = ST.load_state("keys", "cold")
+            cold = ST.cold_of(st, name)
+            paths = ST.droppable(ST.keys_of(st, name), None, cold, order=cold.get)
+            if not paths:
+                return [], False
+            g = RM.op(name, "gc", dict(soft_gb=budget[0], free=free, cold=paths))
             if not g or not g["removed"]:
                 return [], False
-            ST.update_state(lambda x: [((x.get("cold") or {}).get(name) or {}).pop(p, None) for p in g["removed"]])
+            ST.update_state(lambda x: [((x.get("cold") or {}).get(name) or {}).pop(p, None) for p in g["removed"]], "cold")
     except Exception as e:  # noqa: BLE001
         return [f"{L} cleanup failed: {e}"], False
     return [f"{L} cleanup: removed {len(g['removed'])} unused input paths, freed {g['freed'] / 1e9:.0f} GB, {g['free'] / 1e9:.0f} GB free"], True
@@ -1152,7 +1146,7 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
                 events.add("relay", f"stopped {k}: {cut_words(c, L)}; taskq resume {k} lets it run again", key=k, site=name)
         rec = {k: v for k, v in dict(known=r["known"], streak=streak, cuts=cuts).items() if v}
         if rec != old:
-            ST.update_state(lambda x: x.setdefault("jobfate", {}).update({name: rec}) if rec else (x.get("jobfate") or {}).pop(name, None))
+            ST.update_state(lambda x: x.setdefault("jobfate", {}).update({name: rec}) if rec else (x.get("jobfate") or {}).pop(name, None), "jobfate")
     return lines, fate_problems(name, rec)
 
 
@@ -1174,7 +1168,7 @@ def stall_events(name, rs, st, dry):
                    f"{proto.span(proto.STALL_WINDOW)} fails it)", kind=proto.EV_STALL, key=k, site=name, data=sl)
         rec[k] = sl["t"]
     if rec != old:
-        ST.update_state(lambda x: x.setdefault("stalls", {}).update({name: rec}) if rec else (x.get("stalls") or {}).pop(name, None))
+        ST.update_state(lambda x: x.setdefault("stalls", {}).update({name: rec}) if rec else (x.get("stalls") or {}).pop(name, None), "stalls")
 
 
 def fate_problems(name, rec):

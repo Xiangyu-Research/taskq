@@ -88,58 +88,48 @@ g0 = S.resolve("command", G)
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
    and g0["place"] is None and g0["inputs"] == [])
-ok("invalid GPU counts rejected in new and received specs",
-   all(raises(lambda: S.resolve("command", dict(G, res={"gpus": v}))) for v in (2, "2", -1, 1.5))
-   and raises(lambda: S.from_sent(dict(S.sendable(g), res={"gpus": 2}))))
-ok("unknown devices fail at submission", raises(lambda: S.resolve("command", dict(G, device="gup"))))
+invalid = {
+    "key": ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"),
+    "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus="many"), dict(mem="lots"),
+                                                       dict(gpu_mem="nan"), dict(cpus=2.5)],
+    "device": ["gup"],
+    "inputs": [["../etc"], [f"guest/in/{i:06d}.dat" for i in range(8000)]],
+    "out": ("/abs/x", "../x", "a/../../x", "a/./b", "a\nb", "/etc"),
+    "done": (["../DONE"], ["/DONE"], ["ok|../x"]),
+    "fetch": (dict(extra=["sub/*.json"]), dict(also=["../x"]), dict(exclude="x")),
+    "out_gb": ("big", -1, "inf"),
+    "hours": ("nan", "inf", "0", -1, "long"),
+    "quiet_min": ("0", -5, "1.5", 2.5, "x", True),
+    "resumable": ["maybe"],
+}
+for field, cases in invalid.items():
+    for value in cases:
+        override = {field: value}
+        ok(f"invalid {field}={str(value)[:50]!r} is rejected both on submit and receipt",
+           raises(lambda: S.resolve("command", {**G, **override})) and raises(lambda: S.from_sent({**S.sendable(g), **override})))
 ok("fits: unstated items are not checked; CPU, memory or GPU memory over the limit -> not claimed", S.fits({"cpus": 64, "mem": "200G", "gpu_mem": 90})[0]
    and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]
    and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"cpus": 8, "mem": "32G", "gpu_mem": 20}, 16, 64 * 1024, 80)[0]
    and S.mem_mb("2T") == 2 * 1024 ** 2)
-ok("spec: bad res field, not a number, bad mem format -> error", raises(lambda: S.resolve("command", dict(G, res={"gpu": 1})))
-   and raises(lambda: S.resolve("command", dict(G, res={"cpus": "many"})))
-   and raises(lambda: S.resolve("command", dict(G, res={"mem": "lots"}))))
 legacy = {"wait_gpu": "120", "gpus": 1, "cpus": "2"}
 w = S.resolve("command", dict(G, device="cpu", res=legacy))
 ok("legacy GPU hints are kept in submitted params only, preserving device and other requirements",
    w["res"] == {"cpus": 2} and w["device"] == "cpu" and w["params"]["res"] == legacy
    and "WAIT_GPU" not in S.shell_lines(w, "/d") and S.from_sent(dict(S.sendable(w), res=legacy)) == S.sendable(w))
-ok("non-finite capacity and duration values fail at submission",
-   all(raises(lambda: S.resolve("command", dict(G, **v))) for v in
-       (dict(hours="nan"), dict(hours="inf"), dict(out_gb="inf"), dict(res={"gpu_mem": "nan"}), dict(res={"cpus": 2.5}))))
-ok("spec: .. in inputs -> error", raises(lambda: S.resolve("command", dict(G, inputs=["../etc"]))))
-ok("bad task names -> error (.., --help, newline, space, empty part); ordinary names pass",
-   all(raises(lambda k=k: S.resolve("command", dict(G, key=k))) for k in ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"))
-   and S.resolve("command", dict(G, key="D101_alpha/V-save.n4+x/0"))["key"] == "D101_alpha/V-save.n4+x/0")
-ok("out outside the data dir -> error (absolute, ..); done markers and fetch paths likewise",
-   all(raises(lambda v=v: S.resolve("command", dict(G, out=v))) for v in ("/abs/x", "../x", "a/../../x", "a/./b", "a\nb"))
-   and all(raises(lambda v=v: S.resolve("command", dict(G, done=v))) for v in (["../DONE"], ["/DONE"], ["ok|../x"]))
-   and raises(lambda: S.resolve("command", dict(G, fetch={"extra": ["sub/*.json"]})))
-   and raises(lambda: S.resolve("command", dict(G, fetch={"also": ["../x"]})))
-   and raises(lambda: S.resolve("command", dict(G, fetch={"exclude": "x"})))
-   and S.resolve("command", dict(G, out="guest/x/", done=["sub/DONE|ALT"], fetch={"extra": ["*.json"], "also": ["guest/y"]}))["out"] == "guest/x/")
-ok("out_gb must be a number of GB (a string of digits from k=v params is fine)",
-   raises(lambda: S.resolve("command", dict(G, out_gb="big"))) and raises(lambda: S.resolve("command", dict(G, out_gb=-1)))
-   and S.resolve("command", dict(G, out_gb="5"))["out_gb"] == "5")
+valid = S.resolve("command", dict(G, key="D101_alpha/V-save.n4+x/0", out="guest/x/", done=["sub/DONE|ALT"],
+                                  fetch={"extra": ["*.json"], "also": ["guest/y"]}, out_gb="5"))
+ok("valid key, relative paths and numeric text survive the round trip", S.from_sent(S.sendable(valid)) == S.sendable(valid)
+   and valid["key"] == "D101_alpha/V-save.n4+x/0" and valid["out"] == "guest/x/" and valid["out_gb"] == "5")
 _q = S.resolve("command", dict(G, quiet_min="120", hours="80.5", resumable="true"))
 ok("quiet_min, hours and resumable: strings from k=v params become numbers and true / false; unset: none, none, false",
    (_q["quiet_min"], _q["hours"], _q["resumable"]) == (120, 80.5, True)
    and S.resolve("command", dict(G, resumable=False))["resumable"] is False
    and [S.resolve("command", G)[k] for k in ("quiet_min", "hours", "resumable")] == [None, None, False])
-ok("quiet_min must be whole minutes above 0, hours above 0, resumable true or false",
-   all(raises(lambda v=v: S.resolve("command", dict(G, quiet_min=v))) for v in ("0", -5, "1.5", 2.5, "x", True))
-   and all(raises(lambda v=v: S.resolve("command", dict(G, hours=v))) for v in ("0", -1, "long"))
-   and raises(lambda: S.resolve("command", dict(G, resumable="maybe"))))
 ok("shell: TASK_QUIET is the spec's quiet_min (empty when unset), also from a spec sent to an executor",
    "TASK_QUIET=120" in S.shell_lines(S.from_sent(S.sendable(_q)), "/d").splitlines()
    and "TASK_QUIET=''" in S.shell_lines(S.resolve("command", G), "/d").splitlines()
    and "TASK_QUIET=''" in S.shell_lines({k: v for k, v in S.sendable(g).items() if k != "quiet_min"}, "/d").splitlines())
-ok("a spec too long for one command-line argument (proto.SPEC_MAX) -> error at add and when an executor receives it",
-   raises(lambda: S.resolve("command", dict(G, inputs=[f"guest/in/{i:06d}.dat" for i in range(8000)])))
-   and raises(lambda: S.from_sent(dict(S.sendable(g), inputs=[f"guest/in/{i:06d}.dat" for i in range(8000)]))))
-ok("a spec sent to an executor is checked the same way (task name, out)",
-   raises(lambda: S.from_sent(dict(S.sendable(g), key=".."))) and raises(lambda: S.from_sent(dict(S.sendable(g), out="/etc")))
-   and S.from_sent(S.sendable(g))["key"] == "guest/x")
+ok("a received spec keeps the task name", S.from_sent(S.sendable(g))["key"] == "guest/x")
 ok("params named data or repo (expanded at run time) -> error", raises(lambda: S.resolve("command", dict(G, data=["x"])))
    and raises(lambda: S.resolve("command", dict(G, repo="r"))))
 ok("spec: unknown progress -> error", raises(lambda: S.resolve("command", dict(G, progress="tqdm"))))
@@ -579,6 +569,9 @@ ok("collect: a task with its own progress reader ignores a progress file in its 
    and not os.path.exists(os.path.join(rr, proto.PROGRESS_CACHE)))
 os.remove(os.path.join(od, proto.PROGRESS_FILE))
 
+old_log = "job__run__gpu__7_part1.log"
+ok("part logs use the deepest known task even when the old worker name includes separators",
+   S.part_key(old_log, {"job", "job__run"}) == "job__run" and not S.part_key(old_log, {"other"}))
 _cache = os.path.join(rr, proto.SEGLOG_CACHE)
 _cl = json.load(open(_cache))["logs"]
 ok("seg_logs: what was read from each part log is kept in SEGLOG_CACHE", _cl.get(os.path.basename(_lg), [0] * 5)[2:4] == ["job 123_1", True])

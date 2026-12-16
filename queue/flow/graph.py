@@ -81,11 +81,13 @@ class Graph:
                 keep |= self.ancestors(h) | self.descendants(h)
         else:
             keep = set(self.inst)
-        edges = [(d, n) for n in self.order() if n in keep for d in self.direct(n) if d in keep]
+        order = [n for n in self.order() if n in keep]
+        edges = [(d, n) for n in order for d in self.direct(n) if d in keep]
         if dot:
             lines = ["digraph flow {", "  rankdir=LR;"]
-            lines += [f'  "{n}";' for n in self.order() if n in keep and not self.inst[n].deps and n not in self.users]
+            lines += [f'  "{n}";' for n in order if not self.inst[n].deps and n not in self.users]
             lines += [f'  "{a}" -> "{b}";' for a, b in edges]
             return "\n".join(lines + ["}"])
-        lone = [n for n in self.order() if n in keep and not any(n in e for e in edges)]
+        connected = {n for edge in edges for n in edge}
+        lone = [n for n in order if n not in connected]
         return "\n".join([f"{a} -> {b}" for a, b in edges] + lone)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scheduler protocol: names, directory layout, formats, constants, exit codes and fields shared across scripts and machines live only here.
-When an on-disk format changes, bump FORMAT and add the rewrite of the old format as its step in taskq self migrate (migrate.STEPS)
+When an on-disk format changes, bump FORMAT and add the rewrite of the old format in taskq self migrate
 in the same commit; it runs once in the cutover, where every executor switches bundles together.
 
 Standard library only, no imports of other scheduler files (site_ops.py on executors and bash scripts read it via proto.py sh).
@@ -110,9 +110,7 @@ MKDIRS = ("code", "queue", "tmp", "state", "data/logs/tasks", "data/logs/workers
 # ---------------- on-disk format version (taskq self migrate, queue/migrate.py) ----------------
 # The on-disk format this code reads and writes. Each place records the format its state is in, one line with the number:
 # the hub state dir (<state dir>/FORMAT_FILE) and every executor and store root (ROOT format). Hub passes and workers of
-# this code run only where the stamp says exactly FORMAT (common.format_problem); taskq self migrate runs the numbered steps
-# up to FORMAT and writes the stamps. No stamp is format 0 (state from before stamps). A format change bumps FORMAT and adds
-# its step to migrate.STEPS in the same commit; code of older bundles does not read the stamp.
+# this code run only where the stamp says exactly FORMAT (common.format_problem).
 FORMAT = 7
 FORMAT_FILE = "format"
 assert ROOT["format"] == ROOT["state"] + "/" + FORMAT_FILE
@@ -134,7 +132,6 @@ QUEUE = dict(
     failtail="failtail",      # failtail/<safe key>: the end of the part log of the last failure (JSON, FAIL_TAIL_FIELDS)
     stopped="stopped",        # stopped/<safe key>: stopped tasks; running workers check every 5 seconds
     lock="lock",
-    held="tasks.held.jsonl",  # unclaimed tasks set aside while self migrate switches the bundle (nobody can claim them meanwhile)
 )
 CLAIM_INFO = "info"
 LOCK_OWNER = "owner"      # inside the queue lock dir (QUEUE["lock"]): one line host<TAB>pid<TAB>random token (taskq.py Lock)
@@ -237,7 +234,6 @@ STALL_FAILS = 2  # that many stall lines in a task's part logs changed within ST
 UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
 CODE_KEEP = 3                # keep the most recent bundles besides the one in use
-SWITCH_HOLD_S = 90           # self migrate: after switching an executor's bundle, keep unclaimed tasks aside this long (a worker of the old bundle that checked the bundle just before can still claim once)
 CODE_KEEP_S = 4 * 86400      # bundles under the root's code/ touched within this long are kept (running workers touch theirs every loop)
 CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before the earliest claim among tasks still claimed: a task that keeps running after a switch still uses its claim's bundle
 # retries: each list holds the waits (seconds) before automatic retry 1, 2, ...; once it is used up the failure needs you.
@@ -719,7 +715,6 @@ ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by 
 HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_STANDALONE", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
-ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
 ENV["TASKQ_FORMAT_ANY"] = ("test", "1 = skip the on-disk format stamp check (tests that build state by hand; testdata/fixture.py and fixture.sh set it)")
 for _k in ("FLOOR_MIB", "TARGET_MIB", "HIGH_MIB"):
     ENV["TASKQ_GPU_PAD_" + _k] = ("run", "GPU pad threshold from the machine table's gpu_pad (gpu_pad_start.sh sets it, gpu_pad.py reads it)")
