@@ -203,6 +203,9 @@ fi
 #    killed every time instead of retrying it forever (stops the worker sends itself are not failures: cases 3, 3b, 3c, 3d and the stall tests)
 if want 7; then
 for s in TERM KILL; do
+    # A previous worker can exit during a claim. Give each signal its own queue and task logs.
+    export TASKQ_DIR="$T/queue-$s" TASKQ_DATA="$T/data-$s"
+    mkdir -p "$TASKQ_DIR" "$TASKQ_DATA"
     reset
     table << EOF
 t/k base
@@ -213,6 +216,7 @@ EOF
         kill -"$s" "$train_pid"
     else
         cat "$T/w7$s.out"
+        python3 "$HERE/taskq.py" status
         check "fake training reported its PID" false
     fi
     wait $wpid; rc=$?
