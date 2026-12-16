@@ -882,8 +882,15 @@ def shell_lines(s, data, repo=REPO):
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
              f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}",
              f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]
-    lines += [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items()]
     return "\n".join(lines)
+
+
+def env_function(s, data, repo=REPO, machine=None):
+    """For run_task.sh: the shell function task_env, which the command's own subshell calls: machine_vars, then the spec's vars
+    exported. Kept out of run_task.sh's own variables, so a vars name such as TASK_OUT, DATA or PATH changes only the command's env."""
+    e = expand({"vars": s.get("vars") or {}}, data, repo)
+    return "\n".join(["task_env() {", ":"] + machine_vars(machine, ws=bool(s.get("ws")))
+                     + [f"export {k}={shlex.quote(str(v))}" for k, v in e["vars"].items() if VAR_NAME.fullmatch(str(k))] + ["}"])
 
 
 def machine_vars(name=None, ws=False, settings=None):
@@ -970,7 +977,7 @@ def _main(cmd, args):
     elif cmd == "resolve":
         print(json.dumps(s, ensure_ascii=False, separators=(",", ":")))
     elif cmd == "shell":
-        print("\n".join([shell_lines(s, data)] + machine_vars(ws=bool(s.get("ws")))))
+        print(shell_lines(s, data) + "\n" + env_function(s, data))
     elif cmd == "done":
         return P.EXIT["done_yes"] if is_done(s, data) else P.EXIT["done_no"]
     return 0

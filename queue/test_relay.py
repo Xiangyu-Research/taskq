@@ -1470,7 +1470,7 @@ def test_e2e():
         RT.resend(NAME, say=said.append)
     finally:
         RM.store_op = real_op
-    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("inputs changed" in m for m in said), said
+    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("changed since staging (views" in m for m in said), said
     RM.store_op = lambda what, data, **kw: (lambda r: dict(r, files=r["files"][:-1]))(real_op(what, data, **kw))
     said.clear()
     try:
@@ -1478,9 +1478,16 @@ def test_e2e():
     finally:
         RM.store_op = real_op
     assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (files)" in m for m in said), said
+    RM.store_op = lambda what, data, **kw: dict(real_op(what, data, **kw), outs=["elsewhere/out"])
+    said.clear()
+    try:
+        RT.resend(NAME, say=said.append)
+    finally:
+        RM.store_op = real_op
+    assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == recs[0]["spec"] and any("since staging (outs)" in m for m in said), said
     RT.resend(NAME, say=lambda m: None)
     assert [json.loads(x) for x in open(rq) if x.strip()][0]["spec"] == want
-    ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → the recorded params; inputs changed since staging → not replaced")
+    ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → the recorded params; inputs or outputs changed since staging → not replaced")
 
     said.clear()
     assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]

@@ -245,7 +245,7 @@ def est_ends(snap, ends):
     so far; the median share of their time limit they used. Fewer than MIN_ENDS records: run to the limit."""
     by = {}
     for r in ends.values():
-        if r.get("start") and r.get("limit_end", 0) > r["start"] and r["end_before"] <= snap["now"]:
+        if r.get("start") and (r.get("limit_end") or 0) > r["start"] and r["end_before"] <= snap["now"]:
             by.setdefault(r["user"], []).append(((r["end_after"] + r["end_before"]) / 2 - r["start"], r["limit_end"] - r["start"]))
     for j in snap["jobs"]:
         recs = by.get(j["user"], [])
@@ -463,7 +463,7 @@ def report(d, part, snap, pending, timeline, sites, users, gone=None, prev=None)
         mine_p = sorted([j for j in pending if j["user"] == user], key=lambda j: j.get("sim_start") or 1e18)
         lims = [x for x in (user_limit(snap, j["qos"]) for j in mine_r + mine_p) if x is not None]
         lim = min(lims) if lims else None
-        r_txt = ", ".join(f"{j['id']} until {hm(j['end'])}" for j in mine_r) or "none"
+        r_txt = ", ".join(f"{j['id']} until {hm(j['end']) if j['end'] else 'unknown'}" for j in mine_r) or "none"
         print(f"\n{sites[site]} ({user}): {sum(j['gpu'] for j in mine_r)} GPUs running ({r_txt}), "
               f"per-user limit {lim if lim is not None else 'none'}, {len(mine_p)} queued")
         if mine_p:

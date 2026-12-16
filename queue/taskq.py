@@ -944,7 +944,7 @@ def _insert(new, nice, update_only=False):
                 if t.get("spec") and old.get("spec") != t["spec"]:
                     was = spec_of(dict(old))
                     if was and (was["out"], was["done"]) != (s["out"], s["done"]) and (claim_state(s["key"], None) or ("",))[0] == "claimed":
-                        print(f"running, out / done changed, not replaced yet (next resend): {s['key']}", file=sys.stderr)
+                        print(f"{proto.REPLACE_REFUSED}{s['key']}: running, out / done changed, not replaced yet (next resend)", file=sys.stderr)
                         continue
                     old.update(spec=t["spec"], recipe=t["recipe"], params=t["params"])
                     if was and (was["out"], was["done"]) != (s["out"], s["done"]):

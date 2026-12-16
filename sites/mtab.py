@@ -257,12 +257,14 @@ def lock_path(env, variant="default"):
 
 
 def lock_bytes(path):
-    """Canonical bytes of the lock without the LOCK_UNHASHED keys (keys sorted, compact); no such file → None."""
+    """Canonical bytes of the lock without the LOCK_UNHASHED keys (keys sorted, compact); no such file, or not a JSON object → None."""
     import json
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-    except OSError:
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
         return None
     d = {k: v for k, v in d.items() if k not in proto.LOCK_UNHASHED}
     return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

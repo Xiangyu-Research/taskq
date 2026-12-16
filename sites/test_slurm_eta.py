@@ -103,6 +103,11 @@ s3 = E.parse(RAW)
 E.est_ends(s3, ends)
 ok("running jobs end at the share of the limit the user's longer earlier jobs used",
    next(j for j in s3["jobs"] if j["id"] == "101")["est_end"] == NOW - H + 0.9 * 6 * H)
+_e2 = dict(ends, x=dict(user="bob", start=H, limit_end=None, end_after=10 * H, end_before=10 * H))
+s4 = E.parse(RAW)
+E.est_ends(s4, _e2)
+ok("an ended job recorded with no end time (EndTime=Unknown) is skipped, not a crash",
+   next(j for j in s4["jobs"] if j["id"] == "101")["est_end"] == NOW - H + 0.9 * 6 * H)
 
 # main, through a fake remote call
 shutil.rmtree(os.path.join(TMP, proto.ETA))

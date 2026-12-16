@@ -120,11 +120,11 @@ def task(now, key, d=None):
     import taskstate as TS
     import show
     d = SU.read_local(now, (key,)) if d is None else d
-    o = show.gather(key, (d["queue"] or {}).get("tasks"))
+    o = show.gather(key, (d["queue"] or {}).get("tasks") or [])
     if o is None:
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
     t = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now).get(key)
-    return cut(P.API_TASK_PAGE, dict(head(now), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
+    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=d["queue"] is not None, key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log

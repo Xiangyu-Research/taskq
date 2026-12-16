@@ -155,6 +155,10 @@ def cmd_rm(a):
         print("taskq rm: give keys or --exp", file=sys.stderr)
         return 2
     if taskq.here() != taskq.queue_host():
+        if a.dry_run:
+            for k in a.keys:
+                print(f"would remove {k} from this machine's queue (unless claimed)")
+            return 0
         return taskq.main(["rm", *a.keys])
     hub = _hub()
     missing = [k for k in a.keys if k not in hub]

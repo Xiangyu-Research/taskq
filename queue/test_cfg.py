@@ -411,6 +411,11 @@ setenv(TASKQ_CONFIG="/keep")
 new = project.export(PJ)
 ok("project.export: already set vars are unchanged, the rest are set", os.environ["TASKQ_CONFIG"] == "/keep" and os.environ["TASKQ_REPO"] == PJ
    and "TASKQ_CONFIG" not in new and "TASKQ_PLUGINS" in new)
+_ps = os.path.join(T, "proj_s")
+setenv(TASKQ_CONFIG="/other/conf", TASKQ_PLUGINS="/other/plugins")
+project.export(_ps, force=True)
+ok("project.export force (an explicit --project): set over, and another project's TASKQ_CONFIG it does not state is removed",
+   "TASKQ_CONFIG" not in os.environ and os.environ["TASKQ_PLUGINS"] == os.path.join(_ps, "one") and os.environ["TASKQ_REPO"] == _ps)
 setenv(TASKQ_CONFIG=None, TASKQ_REPO=None, TASKQ_PROJECT=None, TASKQ_PLUGINS=None)
 
 
@@ -429,6 +434,11 @@ r = proj_sh(T)
 ok("project.py sh: not found -> prints nothing, exit 1", r.returncode == 1 and r.stdout == "" and ".taskq.toml" in r.stderr)
 r = proj_sh(T, "--project", PJ)
 ok("project.py sh --project", r.returncode == 0 and f"export TASKQ_REPO={PJ}\n" in r.stdout)
+r = proj_sh(T, "--project", os.path.join(T, "proj_s"), TASKQ_CONFIG="/other/conf", TASKQ_REPO="/other")
+ok("project.py sh --project: prints every one it states, unsets another project's leftovers",
+   r.returncode == 0 and "unset TASKQ_CONFIG\n" in r.stdout and f"export TASKQ_REPO={T}/proj_s\n" in r.stdout)
+r = proj_sh(T, "--project", T)
+ok("project.py sh --project <a dir without .taskq.toml>: exit 1, prints nothing", r.returncode == 1 and r.stdout == "" and ".taskq.toml" in r.stderr)
 r = subprocess.run([sys.executable, os.path.join(HERE, "project.py")], capture_output=True, text=True)
 ok("project.py: bad args -> usage, exit 2", r.returncode == 2 and "project.py sh" in r.stderr)
 

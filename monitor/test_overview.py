@@ -97,6 +97,13 @@ finally:
     O.TS.compute = _tc
 ok("since: a running task carries its start on the executor from taskstate, others null", T[A]["since"] == 123.0 and T[B]["since"] is None)
 
+_off = O.build(dict(s, taskq={"hub": dict(s["taskq"]["hub"], enabled=False)}), relay=relay)
+T = {t["key"]: t for t in _off["tasks"]}
+ok("queue switch off: queued tasks keep their queue state and rank, the switch shows in queue.enabled",
+   _off["queue"]["enabled"] is False and T[A]["queue"]["state"] == "claimed" and T["extra/key"]["queue"]["rank"] == 2)
+import health as H  # noqa: E402
+ok("progress snapshot: the hub queue not read -> nothing written", H.progress_snapshot(dict(s, taskq={"hub": None}), None) == 0)
+
 # the store's machine is also an executor: relay's record of its root has the same label as the store read directly
 _lab = (O.M.MACHINES["hub"] or {}).get("label", "hub")
 o = O.build(s, relay=dict(relay, **{_lab: dict(name="hub", time=NOW.timestamp(), tasks={}, seglogs=[])}))

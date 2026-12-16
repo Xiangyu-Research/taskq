@@ -175,6 +175,9 @@ tq("add", "--nice", "50", "--exp", "arch_m")
 before = keys()
 f0, f1 = "D101_alpha/V_m/0", "D101_alpha/V_m/1"
 ok("rm --exp -n: nothing removed", cli("rm", "--exp", "arch_m", "-n") == 0 and keys() == before and f0 in before)
+os.environ["TASKQ_MACHINE"] = "site-res"
+ok("rm -n off the hub: nothing removed", cli("rm", f0, "-n") == 0 and keys() == before)
+os.environ["TASKQ_MACHINE"] = "hub"
 ok("rm: keys and --exp together, or --only without --exp: refused", cli("rm", "--exp", "arch_m", f0) == 2 and cli("rm", "--only", "frag=0", f0) == 2
    and keys() == before)
 tq("take", "--worker", "site-res", f0)

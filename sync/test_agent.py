@@ -209,6 +209,21 @@ def clock_tests():
         ok("agent.py cron: one line every minute replaces the earlier ones with the mark, other lines stay",
            open(os.path.join(h, "crontab.txt")).read().splitlines() == [
                "0 3 * * * backup", "* * * * * /usr/bin/python3 /x/agent.py ensure m > /dev/null 2>&1 # taskq-agent m"], r.stdout + r.stderr)
+        before = open(os.path.join(h, "crontab.txt")).read()
+        for why, rc_ok in (("crontab: cannot open spool", False), ("no crontab for me", True)):
+            with open(os.path.join(fb, "crontab"), "w") as f:
+                f.write(f'#!/bin/bash\nf={h}/crontab.txt\nif [[ $1 == -l ]]; then echo "{why}" >&2; exit 1; else cat > "$f"; fi\n')
+            with open(os.path.join(h, "crontab.txt"), "w") as f:
+                f.write(before)
+            r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3", "/x/agent.py"], capture_output=True, text=True,
+                               env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
+            after = open(os.path.join(h, "crontab.txt")).read()
+            if rc_ok:
+                ok("agent.py cron: no crontab yet -> just the agent line", r.returncode == 0 and after.splitlines() == [
+                    "* * * * * /usr/bin/python3 /x/agent.py ensure m > /dev/null 2>&1 # taskq-agent m"], r.stderr)
+            else:
+                ok("agent.py cron: crontab -l failing otherwise -> exit 1, the crontab is left as it was",
+                   r.returncode == 1 and after == before and "left unchanged" in r.stderr, r.stderr)
     finally:
         A.BOOT_ID = old_boot
         if old_home is None:

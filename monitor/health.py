@@ -416,9 +416,12 @@ def update(P, now, db, dry=False, unseen=()):
 
 def progress_snapshot(s, db):
     """Each task's hub queue state, progress, machine and word (taskstate.py, as taskq status shows it) -> the progress table
-    (only what changed). Machine: where taskstate puts it, else where its best copy is; progress likewise."""
+    (only what changed). Machine: where taskstate puts it, else where its best copy is; progress likewise. The hub queue not read ->
+    nothing written (every task would look not queued)."""
     import events
     import overview
+    if (s.get("taskq") or {}).get(M.hub()) is None:
+        return 0
     tasks = [dict(key=t["key"], state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
                   data=dict(epochs=(t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for t in overview.build(s)["tasks"]]
     return events.snapshot(db, tasks)

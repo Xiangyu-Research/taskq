@@ -12,6 +12,7 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 
     cp -r deploy/hub /data/apps/taskq-hub && cd /data/apps/taskq-hub
     cp .env.example .env && chmod 600 .env    # then fill it in
+    mkdir -p home && sudo chown <HUB_UID>:<HUB_GID> home    # the hub's home, owned by the account inside (Docker would make it as root)
     docker compose up -d --build
 
 `.env`:

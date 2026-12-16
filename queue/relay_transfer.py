@@ -317,8 +317,8 @@ def layout(ex):
 def resend(name, say=print):
     """Replace the specs of tasks staged to this machine in the remote queue (only existing ones, add nothing) with what staging
     would send now: the hub's current recipe and params (same lookup as stage, so taskq set on the hub reaches the executor);
-    the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views or
-    placed paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
+    the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views, placed
+    paths, outputs or cleanup paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
     params follow what was sent."""
     keys = ST.keys_of(ST.load_state(), name)
     specs, sent = [], {}
@@ -333,9 +333,9 @@ def resend(name, say=print):
             continue
         else:
             lay = layout(ex)
-            moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [f for f in ("views", "placed") if lay[f] != k.get(f)]
+            moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [f for f in ("views", "placed", "outs", "cleanup") if lay[f] != k.get(f)]
             if moved:
-                say(f"{key} not updated: its inputs changed since staging ({', '.join(moved)}); stage it again")
+                say(f"{key} not updated: its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
                 continue
             rec, params = real["recipe"], ex["params"]
         specs.append(S.sendable(S.resolve(rec, params)))

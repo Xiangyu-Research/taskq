@@ -2,6 +2,7 @@
 set -euo pipefail
 T=${TASKQ_HOME:-$HOME/.local/share/taskq}
 : "${TASKQ_PROJECT:?set TASKQ_PROJECT (.env)}"
+[[ -w $HOME ]] || { echo "$HOME is not writable by uid $(id -u): chown the home dir next to docker-compose.yml to HUB_UID:HUB_GID" >&2; exit 1; }
 case ${1:-run} in
     run)
         if [[ ! -d $T/.git ]]; then

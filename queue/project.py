@@ -13,7 +13,8 @@ Lookup order: an explicit dir (--project; taskq passes it to child processes via
 current dir. Standard library only, no core modules imported.
 
     python3 project.py sh [--project dir]   export statements for bash (TASKQ_REPO, TASKQ_PROJECT, TASKQ_CONFIG, TASKQ_PLUGINS; ones already set
-                                            are not printed); no project found prints nothing and exits 1
+                                            are not printed; with --project all are, and those it does not state are unset); no
+                                            project found, or a dir without .taskq.toml, prints nothing and exits 1
 """
 import json
 import os
@@ -199,8 +200,12 @@ def origin(root):
 
 def export(root, force=False):
     """Set the project's env vars in os.environ (ones already set are unchanged; force: --project was explicit, overwrite) -> the
-    newly set {name: value}."""
-    new = {k: v for k, v in env_of(root).items() if force or k not in os.environ}
+    newly set {name: value}. With force, the ENV_VARS this project does not state are removed (left over from another project)."""
+    env = env_of(root)
+    new = {k: v for k, v in env.items() if force or k not in os.environ}
+    if force:
+        for k in set(ENV_VARS) - set(env):
+            os.environ.pop(k, None)
     os.environ.update(new)
     return new
 
@@ -212,12 +217,19 @@ def main(argv):
     if not argv or argv[0] != "sh" or len(argv) not in (1, 3) or (len(argv) == 3 and argv[1] != "--project"):
         print(__doc__.split("\n\n")[-1].rstrip(), file=sys.stderr)
         return 2
-    root = find(argv[2] if len(argv) == 3 else None)
+    force = len(argv) == 3
+    root = find(argv[2] if force else None)
     if not root:
         print(f"project.py: no {NAME} above {os.getcwd()} and TASKQ_PROJECT is not set", file=sys.stderr)
         return 1
-    for k, v in env_of(root).items():
-        if k not in os.environ:
+    if not os.path.isfile(os.path.join(root, NAME)):
+        print(f"project.py: {root} has no {NAME}", file=sys.stderr)
+        return 1
+    env = env_of(root)
+    for k in sorted(set(ENV_VARS) - set(env)) if force else ():
+        print(f"unset {k}")
+    for k, v in env.items():
+        if force or k not in os.environ:
             print(f"export {k}={shlex.quote(v)}")
     return 0
 

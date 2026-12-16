@@ -133,8 +133,8 @@ if (( ${#TASK_INPUTS[@]} )); then
 fi
 export TASK_INPUTS_ROOT
 trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
-# own process group so a stop takes the whole group; the task's command gets the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
-( eval "$ACT" && cd "$RUN_DIR" && export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH" && exec setsid -w bash -c "$TASK_CMD" ) >> "$LOG" 2>&1 < /dev/null &
+# own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
+( task_env; eval "$ACT" && cd "$RUN_DIR" && export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH" && exec setsid -w bash -c "$TASK_CMD" ) >> "$LOG" 2>&1 < /dev/null &
 train_pid=$! train_up=1
 watch_boss "$train_pid" > /dev/null 2>&1 < /dev/null & WPID=$!
 wait "$train_pid"; rc=$?; train_up=

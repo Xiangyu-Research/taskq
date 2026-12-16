@@ -56,7 +56,7 @@ def wait_for(cond, what, t=15):
 
 FAKE_CRONTAB = """#!/bin/bash
 f=$HOME/crontab.txt
-if [[ $1 == -l ]]; then [[ -f $f ]] && cat "$f"; elif [[ $1 == - ]]; then cat > "$f.new" && mv "$f.new" "$f"; fi
+if [[ $1 == -l ]]; then if [[ -f $f ]]; then cat "$f"; else echo "no crontab for $(id -un)" >&2; exit 1; fi; elif [[ $1 == - ]]; then cat > "$f.new" && mv "$f.new" "$f"; fi
 """
 # fake ssh: record the args, run the command here (swapping the bundle's core for this checkout)
 FAKE_SSH = """#!/bin/bash

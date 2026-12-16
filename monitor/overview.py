@@ -109,7 +109,7 @@ def build(s, relay=None):
     now = s.get("now") or datetime.now()
     hub = M.hub()
     q = (s.get("taskq") or {}).get(hub)
-    queue = list((q or {}).get("tasks") or []) if q and q.get("enabled") else []
+    queue = list((q or {}).get("tasks") or [])
     rank = {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != proto.S_DONE)}
     qt = {t["key"]: t for t in queue}
     seen = [n for n in M.MACHINES if n in (s.get("ok") or {})]

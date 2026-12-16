@@ -904,9 +904,10 @@ API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last
 # its workspace (queue/taskstate.py dir_rows), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
-# hub, labels, words: as in API_SUMMARY; task: API_TASK (null for a task the listings leave out); why: the object of taskq show
-# --json (its own times are text); page: the text taskq show prints
-API_TASK_PAGE = ("version", "now", "hub", "labels", "words", "key", "task", "why", "page")
+# hub, labels, queue_ok, words: as in API_SUMMARY (queue_ok false: why and page say only what the experiment table and executors
+# show); task: API_TASK (null for a task the listings leave out); why: the object of taskq show --json (its own times are text);
+# page: the text taskq show prints
+API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page")
 # hub, labels: as in API_SUMMARY; transfers: [API_TRANSFER] the hub jobs running that move data (all but env builds), oldest first
 API_TRANSFERS = ("version", "now", "hub", "labels", "transfers")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;

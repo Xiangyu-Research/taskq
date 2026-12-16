@@ -107,6 +107,7 @@ TYPES = {  # type name -> (check, how to write it)
     "strs": (_strs, "a string or a list of strings"),
     "strs?": (lambda v: v is None or _strs(v), "a string, a list of strings or None"),
     "int": (lambda v: isinstance(v, int) and not isinstance(v, bool), "an integer"),
+    "int+": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1, "a positive integer"),
     "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
     "num?": (lambda v: v is None or _num(v), "a number or None"),
     "bool": (lambda v: isinstance(v, bool), "True / False"),
@@ -115,7 +116,7 @@ TYPES = {  # type name -> (check, how to write it)
     "dict": (lambda v: isinstance(v, dict), "a dict"),
     "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
     "regex": (_regex, "a regex"),
-    "pair": (lambda v: v is None or _tup(v, 2), "a 2-tuple"),
+    "pair": (lambda v: _tup(v, 2) and all(_num(x) for x in v), "a 2-number tuple"),
     "pair?": (lambda v: v is None or _tup(v, 2), "a 2-tuple or None"),
     "triple?": (lambda v: v is None or _tup(v, 3) and all(_num(x) for x in v), "a 3-number tuple or None"),
     "disk?": (lambda v: v is None or _tup(v, 3) and isinstance(v[0], str) and _num(v[1]) and (v[2] is None or _num(v[2])),
@@ -519,6 +520,9 @@ def check_experiments(r):
         r.note(g, f"no experiments (.taskq.toml experiments = {cfg.setting('experiments')!r})")
     for e in exps:
         r.checked(g)
+        for k, (t, _, _) in schema.EXP_FIELDS.items():
+            if k in e and not TYPES[t][0](e[k]):
+                r.bad(g, f"experiment {e['id']}: {k} must be {TYPES[t][1]}, got {e[k]!r}")
         for k, v in (e.get("each") or {}).items():
             if not isinstance(v, (list, tuple)) or not v:
                 r.bad(g, f"experiment {e['id']}: each[{k!r}] must be a non-empty list")

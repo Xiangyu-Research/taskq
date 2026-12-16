@@ -551,7 +551,11 @@ def cron(m, py, me=None):
     me = me or os.path.abspath(__file__)
     tag = "%s %s" % (MARK, m)
     r = subprocess.Popen(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    old = r.communicate()[0].decode()
+    out, err = r.communicate()
+    if r.returncode != 0 and "no crontab" not in err.decode(errors="replace").lower():
+        sys.stderr.write("crontab -l failed, crontab left unchanged: %s\n" % err.decode(errors="replace").strip())
+        return 1
+    old = out.decode() if r.returncode == 0 else ""
     keep = [ln for ln in old.splitlines() if not ln.rstrip().endswith(tag)]
     line = "%s %s ensure %s > /dev/null 2>&1 %s" % (py, me, m, tag)
     new = "\n".join(keep + ["* * * * * " + line]) + "\n"

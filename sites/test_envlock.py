@@ -577,6 +577,11 @@ ok("the spec changed after locking: the lock is stale and building from it is re
    "older layer.yml" in (M.lock_stale("layer") or "") and "taskq env lock layer" in (load_err("layer") or ""))
 ok("a venv with a current lock: its hash is the spec plus its lock, as before (envs built from current locks keep their hash)",
    M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == sha(eyml + M.lock_bytes(M.lock_path("ext"))))
+_bad = os.path.join(os.path.dirname(M.lock_path("ext")), "broken.json")
+with open(_bad, "w") as f:
+    f.write("{not json")
+ok("a corrupt lock file reads as no lock (None), not a JSON error that stops every placement", M.lock_bytes(_bad) is None)
+os.remove(_bad)
 spec("plain", "base: base\npip:\n  - six==1.16.0\n")  # a venv without a lock
 hp = M.spec_hash("plain")
 ok("a venv without a lock: its hash takes in its base's (every locked variant), and is stable",

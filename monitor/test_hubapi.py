@@ -122,6 +122,14 @@ ok("steps: most tasks first, counts by word name without zeros that add up to th
 ok("done and failed in the window", (s["done"], s["failed"]) == (1, 1))
 ok("an unreadable hub queue: queue_ok false, the documents are still made",
    HA.summary(NOW, dict(d, queue=None))["queue_ok"] is False and HA.tasks(NOW, dict(d, queue=None))["queue_ok"] is False)
+_ls = taskq.local_status
+taskq.local_status = lambda *a, **k: (_ for _ in ()).throw(taskq.DiskError("unreadable"))
+try:
+    _tp = HA.task(NOW, RUN, dict(d, queue=None))
+finally:
+    taskq.local_status = _ls
+ok("an unreadable hub queue: the task document is still made (queue_ok false), the queue is not read again",
+   _tp["queue_ok"] is False and tuple(_tp) == P.API_TASK_PAGE and _tp["key"] == RUN)
 
 t = HA.tasks(NOW, d)
 T = {x["key"]: x for x in t["tasks"]}

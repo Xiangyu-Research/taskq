@@ -84,6 +84,8 @@ edit("machines.py", "\n}\n", '\n    "loc1": dict(label="L1", hostname=r"x1", sch
      '    "loc3": dict(label="L3", hostname=r"x3", ssh="fake-l3", scheduler="resident", workers=[dict(gpu="0")]),\n'
      '    "loc4": dict(label="L4", hostname=r"x4", scheduler="resident", root="/tmp/loc4", workers=[dict(gpu="0")]),\n'
      '    "loc5": dict(label="L5", hostname=r"x5", ssh="loc2"),\n}\n')
+edit("machines.py", "budget=(100, 50), ready=2", "budget=None, ready=2")
+edit("machines.py", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\"),", "dict(gpu=\"1\", slot=2), dict(gpu=\"1\", slots=-1),")
 edit("specs/alt.yml", "pip: []", 'pip: ["pkg{bogus}"]')
 edit("specs/alt2.check.py", "import sys", "def (")
 rc, out, err = run("--quick", env={"TASKQ_CONFIG": cfgdir, "TASKQ_PROJECT": pdir})
@@ -91,6 +93,8 @@ ok("broken config: exit 1", rc == 1)
 ok("unknown field: names the machine and field, suggests taskq machines fields",
    "MACHINES['site-slurm']: unknown field partition" in err
    and "workers[0] of MACHINES['site-res']: unknown field slot" in err and "taskq machines fields" in err)
+ok("budget must be two numbers, a worker's slots a positive integer",
+   "MACHINES['site-res']: budget must be a 2-number tuple, got None" in err and "workers[1] of MACHINES['site-res']: slots must be a positive integer, got -1" in err, err)
 ok("a worker's window: two HH:MM times; a bad one names the worker and the form",
    "workers[2] of MACHINES['site-res']: window must be (\"HH:MM\", \"HH:MM\") with two different times, or None, got ('9:00', '17:00')" in err
    and "workers[3] of MACHINES['site-res']" not in err, err)
@@ -316,6 +320,9 @@ e0["each"] = dict(frag="0")
 msgs = problems("experiments", "steps")
 ok("step has the wrong type (device), out is empty, each is not a list", f"step {e0['after'][0]['name']}: device must be gpu or cpu" in msgs
    and "out and done each need at least one entry" in msgs and f"experiment {e0['id']}: each['frag'] must be a non-empty list" in msgs)
+restore()
+exps[0]["nice"] = "high"
+ok("an experiment field of the wrong type (nice) is reported", f"experiment {exps[0]['id']}: nice must be an integer, got 'high'" in problems("experiments"))
 restore()
 e0 = exps[0]
 e0["after"][-1] = dict(e0["after"][-1], cmd="echo {nosuch}")
