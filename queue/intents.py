@@ -134,7 +134,7 @@ def _target(t, to, restart, verb):
 
 def _clear_skips(key, site):
     with taskq.Lock():
-        taskq.ST().keep_lines("skips", key, lambda ln: ln.split("\t")[1:2] != [site])
+        taskq.ST().keep_lines("skips", key, lambda ln: taskq.skip_record(ln)[1] != site)
 
 
 def _hub_only(cmd):
@@ -202,11 +202,12 @@ def rm_exp(a):
     if _hub_only("rm --exp"):
         return proto.EXIT["no_queue"]
     import experiments as E
+    try:
+        want = taskq.only_of(a.only) or {}
+    except taskq.S.SpecError as err:
+        print(f"taskq rm: {err}", file=sys.stderr)
+        return 2
     e = E.experiment(a.exp)
-    want = {}
-    for kv in a.only:
-        k, _, v = kv.partition("=")
-        want[k] = [x for x in v.split(",") if x]
     table = [t for t in E.tasks().values() if t["exp"] == a.exp and all(str(t["each"].get(k)) in vs for k, vs in want.items())]
     pats = [f"*/{E.label(e, t)}" for t in table] if e else []
     if e and not want:

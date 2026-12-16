@@ -1427,4 +1427,35 @@ rc6, out6 = tqm(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, **dbe), "queue/events.
 check("problems --all stays allowed there; note without TASKQ_ROOT (the project's hub() helper) goes to the hub's database",
       rc5 == 0 and rc6 == 0 and out6 == "recorded")
 
+
+# a task's part log scans (recent_stalls) skip the logs of a task whose key extends it (y/a and y/a/b: y__a__ prefixes y__a__b__...)
+TQP, DP = os.path.join(T, "taskq_prefix"), os.path.join(T, "data_prefix")
+os.makedirs(TQP)
+os.makedirs(os.path.join(DP, proto.TASK_LOGS))
+open(os.path.join(TQP, "tasks.jsonl"), "w").close()
+
+
+def tqp(*args, stdin=None):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DP),
+                       capture_output=True, text=True, input=stdin)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+tqp("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("y/a"), cspec("y/a/b")]))
+held = {}
+for _ in range(2):
+    rc, out = tqp("next", "--worker", "w9", "--envs", "stats", "--log-tag", "w9-1", "--exclude", *held)
+    held[out.splitlines()[0]] = out.splitlines()[-1]
+t_p = time.time() - 600
+with open(os.path.join(DP, proto.TASK_LOGS, f"{taskq.safe('y/a/b')}{proto.SAFE}w9-1_{proto.LOG_PART}1.log"), "w") as f:
+    f.write(f"job w9-1 @ n1, task=y/a/b, part 1, env stats, code c1, 2026-01-01 00:00:00\n"
+            f"{proto.STALL_LINE} {time.strftime('%F %T', time.localtime(t_p))}: {why1}\n")
+for k in held:
+    tqp("release", "--worker", "w9", "--token", held[k], k)
+r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DP),
+                   capture_output=True, text=True)
+st = {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
+check("status --json stall: y/a/b's stall is its own, not also y/a's (the part log scan allows no SAFE after the key's prefix)",
+      sorted(held) == ["y/a", "y/a/b"] and st["y/a/b"]["stall"] == dict(t=int(t_p), why=why1) and st["y/a"]["stall"] is None, st)
+
 fixture.finish()

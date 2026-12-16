@@ -53,12 +53,11 @@ def machine_of(job):
 
 
 def log_files(key, data):
-    """This task's part logs (not another task's with a longer key: no SAFE after the prefix)."""
-    pre = proto.safe(key) + proto.SAFE
+    """This task's part logs (proto.is_part_log)."""
+    sk = proto.safe(key)
     d = os.path.join(data, proto.TASK_LOGS)
-    out = [p for p in glob.glob(os.path.join(glob.escape(d), glob.escape(pre) + "*.log"))
-           if proto.SAFE not in os.path.basename(p)[len(pre):]]
-    return sorted(out)
+    return sorted(p for p in glob.glob(os.path.join(glob.escape(d), glob.escape(sk + proto.SAFE) + "*.log"))
+                  if proto.is_part_log(os.path.basename(p), sk))
 
 
 def parse(path, key, now=None):

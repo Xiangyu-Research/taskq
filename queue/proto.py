@@ -9,6 +9,7 @@ Standard library only, no imports of other scheduler files (site_ops.py on execu
   python3 proto.py timings  the README's timings table (TIMINGS), with its markers
 """
 import json
+import re
 import sys
 
 VERSION = 1  # included in cross-version command output (status --json, collect --json); fields are add-only, bump only when changed
@@ -104,6 +105,7 @@ PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent (spec.eta_at
 DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
 STALL_LINE = "STALLED"         # a part log line starting with it = stopped by the worker as stalled (consume.py writes and counts)
 STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a stall reads in that line and in the failure reason (class stall)
+STALL_WHY_RX = re.escape(STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")  # STALL_WHY as a regex
 
 # ---------------- GPU usage records (monitor/gpu_log.sh writes; the pass reads) ----------------
 GPU_LOG_SUB = "gpu_usage"        # in this machine's own state dir (cfg.machine_state: its root's state/ when the table gives it a root); override with GPU_LOG_DIR
@@ -136,6 +138,12 @@ SAFE = "__"
 def safe(key):
     """key -> filename (claim records, stops, part logs)."""
     return key.replace("/", SAFE)
+
+
+def is_part_log(name, safe_key):
+    """name is a part log file of the task whose safe() is safe_key, not of one with a longer key (no SAFE after the prefix)."""
+    pre = safe_key + SAFE
+    return name.startswith(pre) and SAFE not in name[len(pre):]
 
 
 def task_log(key, job, part=1, kind="part"):

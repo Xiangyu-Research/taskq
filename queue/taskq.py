@@ -376,12 +376,17 @@ def tail_reason(tail, width=200):
     return why
 
 
-def fail_time(tail):
-    """When a failure record was written -> epoch seconds; None when it has no readable time."""
+def stamp_time(s):
+    """A local "%Y-%m-%d %H:%M:%S" time (failure records, skip records, stall lines) -> epoch seconds; None when unreadable."""
     try:
-        return time.mktime(time.strptime((tail or {}).get("time") or "", "%Y-%m-%d %H:%M:%S"))
+        return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
     except (ValueError, TypeError):
         return None
+
+
+def fail_time(tail):
+    """When a failure record was written -> epoch seconds; None when it has no readable time."""
+    return stamp_time((tail or {}).get("time") or "")
 
 
 def retry_due(tail, done):
@@ -409,16 +414,15 @@ def skipped(key):
     return {w for _, w, _ in skips(key)}
 
 
+def skip_record(ln):
+    """One skips/ line (time, worker[, reason], tab-separated) -> (epoch seconds or None, worker or None, reason)."""
+    f = ln.split("\t")
+    return stamp_time(f[0]), f[1] if len(f) > 1 else None, f[2] if len(f) > 2 else ""
+
+
 def skips(key=None):
     """Records in skips/ -> [(timestamp, worker, reason)]: a task this machine cannot run (usually does not fit); only this machine stops claiming it, and it is not a failure. key=None: all tasks."""
-    out = []
-    for ln in ST().lines("skips", key):
-        f = ln.split("\t")
-        try:
-            out.append((time.mktime(time.strptime(f[0], "%Y-%m-%d %H:%M:%S")), f[1], f[2] if len(f) > 2 else ""))
-        except (ValueError, IndexError):
-            pass
-    return out
+    return [r for r in map(skip_record, ST().lines("skips", key)) if r[0] is not None and r[1] is not None]
 
 
 def stopped_info(key):
@@ -457,13 +461,8 @@ def _mark_released(key, worker, why):
 
 def recent_failures(window=proto.DRAIN_WINDOW):
     """Tasks whose failure record was written in the last window seconds."""
-    cut, n = time.time() - window, 0
-    for name in ST().names("failtail"):
-        try:
-            n += time.mktime(time.strptime(json.loads(ST().get("failtail", name) or "")["time"], "%Y-%m-%d %H:%M:%S")) >= cut
-        except (ValueError, KeyError, TypeError):
-            pass
-    return n
+    cut = time.time() - window
+    return sum(t is not None and t >= cut for t in (fail_time(fail_tail(name)) for name in ST().names("failtail")))
 
 
 def recent_stalls(keys):
@@ -477,26 +476,27 @@ def recent_stalls(keys):
     for k in keys:
         r = released_info(k)
         if r and r[2] == proto.RELEASE_WHY["back"] and r[0] > cut:
-            want[k] = safe(k) + proto.SAFE
+            want[k] = safe(k)
     try:
         data = cfg.data_dir() if want else ""
     except Exception:  # noqa: BLE001
         data = ""
     if not data:
         return {}
+    pres = tuple(sk + proto.SAFE for sk in want.values())
     try:
         with os.scandir(os.path.join(data, proto.TASK_LOGS)) as it:
-            logs = [e for e in it if e.name.startswith(tuple(want.values()))]
+            logs = [e for e in it if e.name.startswith(pres)]
     except OSError:
         return {}
     line = re.compile(proto.LOG_STALLED)
-    why = re.compile(re.escape(proto.STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+"))
+    why = re.compile(proto.STALL_WHY_RX)
     out = {}
-    for k, pre in want.items():
+    for k, sk in want.items():
         n, last = 0, None
         for e in logs:
             try:
-                if not e.name.startswith(pre) or e.stat().st_mtime <= cut:
+                if not proto.is_part_log(e.name, sk) or e.stat().st_mtime <= cut:
                     continue
                 with open(e.path, "rb") as f:
                     f.seek(max(0, e.stat().st_size - proto.FAIL_TAIL_READ))
@@ -505,10 +505,10 @@ def recent_stalls(keys):
                 continue
             n += len(hits)
             for m in filter(None, map(line.match, hits)):
-                try:
-                    t = int(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")))
-                except ValueError:
+                t = stamp_time(m.group(1))
+                if t is None:
                     continue
+                t = int(t)
                 if last is None or t >= last["t"]:
                     w = why.search(m.group(2))
                     last = dict(t=t, why=w.group(0) if w else m.group(2).strip())
