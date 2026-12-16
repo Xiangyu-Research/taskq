@@ -260,7 +260,7 @@ P.GIT_WAIT = 3
 
 def stepped(after, error=None):
     t = time.time() + after
-    with open(HL.state_file(), "w") as f:
+    with open(HL.cfg.hub_run_path(), "w") as f:
         json.dump(dict(git=dict(start=t, end=t + 0.1, error=error)), f)
 
 
@@ -274,7 +274,7 @@ for err, want in (("boom", "syncing it failed: boom"), (None, "synced with its o
     got = reach(f"example.com/lab/demo {B}") or ""
     ok(f"reach: the git step it asked for ended {'failing' if err else 'without the commit'}: refused at once, saying so",
        want in got and time.time() - t0 < 8, got)
-os.remove(HL.state_file())
+os.remove(HL.cfg.hub_run_path())
 lp.git_start, lp.git_result = 100.0, dict(core=False, project=False)
 lp.git_done(105.0)
 g1 = dict(beat["git"])
@@ -303,7 +303,7 @@ beat3 = {}
 
 
 def save3():
-    with open(HL.state_file(), "w") as f:
+    with open(HL.cfg.hub_run_path(), "w") as f:
         json.dump(beat3, f)
 
 

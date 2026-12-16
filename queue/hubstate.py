@@ -47,10 +47,8 @@ def _read():
 
 
 def _write():
-    db = D.connect(create=True)
-    if db is None or not D.writable(db):
-        if db is not None:
-            db.close()
+    db = D.connect_write()
+    if db is None:
         raise RuntimeError(f"cannot write the hub database {D.path()} (on a network file system, or created by a newer taskq)")
     return db
 

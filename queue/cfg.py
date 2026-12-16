@@ -241,11 +241,25 @@ def _proto():
     return proto
 
 
+def hub_run_path():
+    """hub-run.json in the state dir: taskq hub run's heartbeat and loop state (monitor/hubrun.py writes it)."""
+    return state(_proto().HUB_RUN + ".json")
+
+
+def hub_run_state():
+    """hub-run.json as read; missing or unreadable -> {}."""
+    import json
+    try:
+        with open(hub_run_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
 def hub_run():
     """The pid of the hub run (taskq hub run) up on this machine: its heartbeat file names a live process running it; else None."""
     try:
-        with open(state(_proto().HUB_RUN + ".json")) as f:
-            pid = int(__import__("json").load(f)["pid"])
+        pid = int(hub_run_state()["pid"])
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return pid if b"\0hub\0run" in f.read() else None
     except Exception:  # noqa: BLE001  no config, no file, no such process: none up

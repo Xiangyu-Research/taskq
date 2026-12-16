@@ -28,6 +28,7 @@ OVERDUE, RUNNING, SENDING, READY, BACK = W["overdue"], W["running"], W["sending"
 FAILED, MISSING, STOPPED, BAD, PENDING, NOT_QUEUED, DONE = (W["failed"], W["missing"], W["stopped"], W["bad"], W["pending"],
                                                             W["not_queued"], W["done"])
 ORDER = tuple(W.values())
+WORD_NAME = {text: name for name, text in W.items()}
 # hub queue state -> word; claimed by a worker on the hub itself, or unclaimed but its log still changing (busy), it is running
 HUB_WORDS = {P.S_FAILED: FAILED, P.S_INPUT: MISSING, P.S_STOPPED: STOPPED, P.S_BAD: BAD, P.S_DONE: DONE,
              P.S_FREE: PENDING, P.S_STALE: PENDING, P.S_BUSY: RUNNING, P.S_CLAIMED: RUNNING}
@@ -58,6 +59,11 @@ def dir_rows(dirs):
         for d in inside:
             cut[d] = min(len(r) + 1, len(parts[d]))
     return {d: ("/".join(parts[d][:cut[d]]) + "/", "/".join(parts[d][:max(cut[d], len(parts[d]) - 1)]) + "/") for d in n}
+
+
+def ranks(queue):
+    """Hub queue tasks -> {key: position among the unfinished ones, 1-based}."""
+    return {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
 
 
 def compute(queue, sites, stored, now):

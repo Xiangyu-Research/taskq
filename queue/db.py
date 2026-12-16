@@ -84,13 +84,7 @@ def dry_path(p):
         return _DRY[p]
     q = p
     if not on_netfs(os.path.dirname(p) or "."):
-        v = None
-        if os.path.exists(p):
-            src = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30, isolation_level=None)
-            try:
-                v = src.execute("PRAGMA user_version").fetchone()[0]
-            finally:
-                src.close()
+        v = schema_version(p) if os.path.exists(p) else None
         if not v or v < VERSION:
             d = tempfile.mkdtemp(prefix="taskq-dry-")
             atexit.register(shutil.rmtree, d, True)
@@ -139,7 +133,7 @@ def connect(create=False, ro=False, p=None):
         db = sqlite3.connect(p, timeout=30, isolation_level=None)
         db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=30000")
-    v = db.execute("PRAGMA user_version").fetchone()[0]
+    v = user_version(db)
     if v > VERSION and not ro:
         db.close()
         return connect(ro=True, p=p)
@@ -151,16 +145,34 @@ def connect(create=False, ro=False, p=None):
     return db
 
 
+def connect_write(p=None):
+    """connect(create=True) when the connection can write -> it; else None (a read-only one is closed)."""
+    db = connect(create=True, p=p)
+    if db is not None and not writable(db):
+        db.close()
+        return None
+    return db
+
+
+def user_version(db):
+    return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def schema_version(p):
+    """The schema of the existing database file p, read through a read-only connection, whatever its version."""
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30, isolation_level=None)
+    try:
+        return user_version(c)
+    finally:
+        c.close()
+
+
 def behind(p=None):
     """The database is in a schema older than this code's -> what to tell the user; else None."""
     p = p or path()
     if not os.path.exists(p) or on_netfs(os.path.dirname(p) or "."):
         return None
-    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
-    try:
-        v = c.execute("PRAGMA user_version").fetchone()[0]
-    finally:
-        c.close()
+    v = schema_version(p)
     if 0 < v < VERSION:
         return (f"the hub database {p} is at schema {v}, this taskq needs schema {VERSION}: run `taskq self migrate` on the hub "
                 "(it lists the steps; --apply runs them)")
@@ -170,7 +182,7 @@ def behind(p=None):
 def migrate(db):
     """Fresh database -> SCHEMA; an older schema -> RuntimeError (nothing changed)."""
     with tx(db):
-        cur = db.execute("PRAGMA user_version").fetchone()[0]
+        cur = user_version(db)
         if cur == VERSION:
             return
         if cur or db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
@@ -206,7 +218,7 @@ def writable(db):
     """Read-only connection (mode=ro, or a database newer than this code) -> False."""
     try:
         db.execute("BEGIN IMMEDIATE")
-        db.execute(f"PRAGMA user_version={db.execute('PRAGMA user_version').fetchone()[0]}")
+        db.execute(f"PRAGMA user_version={user_version(db)}")
         db.execute("ROLLBACK")
         return True
     except sqlite3.OperationalError:

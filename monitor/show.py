@@ -24,8 +24,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
-NAME = {v: k for k, v in P.TASK_WORDS.items()}
-
 
 def hm(t):
     if isinstance(t, str):
@@ -36,9 +34,10 @@ def hm(t):
     return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "?"
 
 
-def gather(key, q=None):
+def gather(key, q=None, rows=None):
     """-> dict with every part taskq show prints, or None when the key is unknown (neither in the hub queue nor the experiment table).
-    q: the hub queue's tasks when already read (taskq.local_status, with every field for key)."""
+    q: the hub queue's tasks when already read (taskq.local_status, with every field for key); rows: taskstate.compute of q when
+    already made."""
     import events
     import hubstate as HS
     import intents as I
@@ -50,10 +49,12 @@ def gather(key, q=None):
     q = taskq.local_status((key,)).get("tasks") or [] if q is None else q
     x = next((t for t in q if t["key"] == key), None)
     db = PR.open_db(write=False)
-    w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now()).get(key)
+    if rows is None:
+        rows = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
+    w = rows.get(key)
     if x is None and w is None:
         return None
-    word = NAME.get(w["word"], w["word"]) if w else "not_queued"
+    word = TS.WORD_NAME.get(w["word"], w["word"]) if w else "not_queued"
     out = dict(key=key, word=word, text=P.TASK_WORDS.get(word, word), where=(w or {}).get("where"), frac=(w or {}).get("frac"),
                eta=(w or {}).get("eta").strftime("%m-%d %H:%M") if (w or {}).get("eta") else None, queued=x is not None)
     places = []

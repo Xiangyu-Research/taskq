@@ -7,7 +7,6 @@ Both keep the same records under the same names (proto.safe(key)): a record file
 body, so a record reads the same whichever store holds it. Only the hub queue has a master switch: the "queue" row in the switch
 table (off when its value is "off"); a file queue is always on.
 """
-import contextlib
 import glob
 import json
 import os
@@ -201,20 +200,10 @@ class DbStore:
     def q(self, sql, args=()):
         return self.conn().execute(sql, args)
 
-    @contextlib.contextmanager
     def tx(self):
-        """One write transaction (BEGIN IMMEDIATE ... COMMIT, ROLLBACK on error); inside one already, part of it."""
-        c = self.conn()
-        if c.in_transaction:
-            yield c
-            return
-        c.execute("BEGIN IMMEDIATE")
-        try:
-            yield c
-        except BaseException:
-            c.execute("ROLLBACK")
-            raise
-        c.execute("COMMIT")
+        """One write transaction (db.tx: BEGIN IMMEDIATE ... COMMIT, ROLLBACK on error); inside one already, part of it."""
+        import db as D
+        return D.tx(self.conn())
 
     def where(self):
         return f"{self.p} (queue tables)"
@@ -319,8 +308,8 @@ class DbStore:
             c.execute("DELETE FROM claim WHERE name=?", (safe(key),))
 
     def enabled(self):
-        return self.q("SELECT 1 FROM switch WHERE name='queue' AND target='' AND value='off' AND (until IS NULL OR until > ?)",
-                      (time.time(),)).fetchone() is None
+        import switches
+        return switches.queue_off() is None
 
 
 def hub_db():

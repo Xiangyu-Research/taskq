@@ -89,7 +89,7 @@ def upgrade_db(c, say):
     """Run DB_STEPS on connection c from its schema up to db.VERSION, in one transaction."""
     import db as D
     with D.tx(c):
-        for v in range(c.execute("PRAGMA user_version").fetchone()[0] + 1, D.VERSION + 1):
+        for v in range(D.user_version(c) + 1, D.VERSION + 1):
             DB_STEPS[v][1](c, say, False)
             c.execute(f"PRAGMA user_version={v}")
 
@@ -293,12 +293,7 @@ def main(argv):
         problems.append(f"hub database {dbp}: on a network filesystem ({D.fstype(os.path.dirname(dbp))}), where it is not used")
         say(problems[-1])
     else:
-        db_v = None
-        if os.path.exists(dbp):
-            c = sqlite3.connect(dbp)
-            c.execute("PRAGMA query_only=ON")
-            db_v = c.execute("PRAGMA user_version").fetchone()[0]
-            c.close()
+        db_v = D.schema_version(dbp) if os.path.exists(dbp) else None
         if db_v is not None and db_v > D.VERSION:
             problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
             say(problems[-1])
