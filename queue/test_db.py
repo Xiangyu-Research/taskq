@@ -41,6 +41,10 @@ db = D.connect(create=True)
 ok("create=True: made and migrated", db is not None and db.execute("PRAGMA user_version").fetchone()[0] == D.VERSION
    and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal" and D.writable(db))
 ok("read-only connection is not writable", not D.writable(D.connect(ro=True)))
+_cw = D.connect_write()
+ok("connect_write: a writable connection; schema_version reads the file's schema", _cw is not None and D.writable(_cw)
+   and D.schema_version(D.path()) == D.VERSION)
+_cw.close()
 
 EV.add("relay", "site-a claimed demo/a/0", key="demo/a/0", kind="claim", site="site-a")
 EV.lines("advance", ["queued x", "queued y"])
@@ -210,6 +214,8 @@ ok("update_relay: a dropped record goes; the file list only it named stays until
 db.execute(f"PRAGMA user_version={D.VERSION + 1}")
 nd = D.connect(create=True)
 ok("database newer than the code: opened read-only, never migrated down", nd is not None and not D.writable(nd))
+ok("database newer than the code: connect_write gives None, schema_version still reads it",
+   D.connect_write() is None and D.schema_version(D.path()) == D.VERSION + 1)
 EV.add("relay", "after newer")
 ok("events.add on a newer database: spooled, not lost", "after newer" in open(EV.spool_path()).read())
 try:

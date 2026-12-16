@@ -175,8 +175,8 @@ def main(argv):
                 return 2
     if cfg.refuse_in_task(f"problems {a.cmd}", D.path()):
         return 2
-    db = open_db()
-    if db is None or not D.writable(db):
+    db = D.connect_write()
+    if db is None:
         print(f"taskq: cannot write the database at {D.path()} (on a network file system, or created by a newer taskq)", file=sys.stderr)
         return 1
     if a.cmd == "post":

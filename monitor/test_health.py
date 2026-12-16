@@ -464,7 +464,7 @@ PR.clear(_wdb, "board"), PR.clear(_wdb, "ring")
 import types  # noqa: E402
 got = {}
 relay_calls = []
-H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(): got.update(P))
+H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None: got.update(P))
 rl = types.ModuleType("relay")
 rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]

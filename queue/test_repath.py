@@ -6,7 +6,9 @@ a file under OLD, a relative one, a link record, progress, stored, a mark, an in
   2. after the tree moved, --apply while a pass holds the pass lock, while step 2 is claimed or placed on an executor: refused, nothing changed;
   3. --apply rewrites the keys (task, mark, progress, stored, intent), params and the link record, re-points
      the absolute link and leaves the relative one and the event log; the moved step 1 reads as done and taskq show finds it,
-     advance queues nothing twice; run again it changes nothing.
+     advance queues nothing twice; run again it changes nothing;
+  4. every table of the hub database is read by repath's plan (rewritten, or checked for a refusal) or is in LEFT, the tables it
+     leaves on purpose.
     python3 queue/test_repath.py
 """
 import json
@@ -145,5 +147,21 @@ r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the moved step ({(r.stdout + r.stderr).strip()[-300:]})", r.returncode == 0 and f"workspace {W2}" in r.stdout)
 rc, out = run(OLD, NEW, "--apply")
 ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to change" in out)
+
+# ---- 4. every table is covered ----
+import re  # noqa: E402
+import sqlite3  # noqa: E402
+import repath  # noqa: E402
+LEFT = dict(log="the event log keeps old keys", problem="rebuilt by each pass", meta="hub bookkeeping, no task keys or paths",
+            linkset="relative paths only", switch="machine names only")
+mem = sqlite3.connect(":memory:", isolation_level=None)
+mem.executescript(D.SCHEMA)
+seen = []
+mem.set_trace_callback(seen.append)
+repath.plan(mem, repath.Mover(OLD, NEW), None)
+read = {t for sql in seen for t in re.findall(r"\bFROM\s+(\w+)", sql)}
+tables = set(re.findall(r"CREATE TABLE (\w+)", D.SCHEMA))
+ok(f"every hub database table is read by repath or left on purpose (not covered: {sorted(tables - read - set(LEFT))}; "
+   f"listed but read: {sorted(read & set(LEFT))})", tables <= read | set(LEFT) and not read & set(LEFT) and set(LEFT) <= tables)
 
 fixture.finish()

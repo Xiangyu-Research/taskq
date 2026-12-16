@@ -24,7 +24,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
-NAME = {text: word for word, text in P.TASK_WORDS.items()}
 CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"])
 
 
@@ -62,14 +61,15 @@ def head(now):
 
 def rower(d):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
+    import taskstate as TS
     queue = list((d["queue"] or {}).get("tasks") or [])
     qt = {t["key"]: t for t in queue}
-    rank = {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
+    rank = TS.ranks(queue)
 
     def row(t):
         x = qt.get(t["key"]) or {}
         return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], title=t.get("title"), group=t.get("group"),
-                                    word=NAME[t["word"]], where=t["where"],
+                                    word=TS.WORD_NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
                                     rank=rank.get(t["key"]), note=None if x.get("state") == P.S_CLAIMED else x.get("note") or None))
@@ -77,7 +77,8 @@ def rower(d):
 
 
 def count(c):
-    return {NAME[w]: n for w, n in c.items() if w in NAME and n}
+    import taskstate as TS
+    return {TS.WORD_NAME[w]: n for w, n in c.items() if w in TS.WORD_NAME and n}
 
 
 # ---------------- documents ----------------
@@ -120,10 +121,12 @@ def task(now, key, d=None):
     import taskstate as TS
     import show
     d = SU.read_local(now, (key,)) if d is None else d
-    o = show.gather(key, (d["queue"] or {}).get("tasks") or [])
+    q = (d["queue"] or {}).get("tasks") or []
+    rows = TS.compute(q, d["relay"], d.get("stored", ()), now)
+    o = show.gather(key, q, rows)
     if o is None:
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
-    t = TS.compute((d["queue"] or {}).get("tasks") or [], d["relay"], d.get("stored", ()), now).get(key)
+    t = rows.get(key)
     return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=d["queue"] is not None, key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 

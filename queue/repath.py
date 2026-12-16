@@ -91,10 +91,11 @@ def plan(db, mv, jobs_dir):
     if clash:
         blockers.append(f"the hub queue has these keys already: {', '.join(clash[:EXAMPLES])}")
     names = {P.safe(k): P.safe(v) for k, v in keys.items()}
+    orig = {P.safe(k): k for k in keys}
     for name, info in db.execute("SELECT name, info FROM claim"):
         if name in names or mv.name(name):
             a = (jload(info) or {}) if info else {}
-            blockers.append(f"{name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
+            blockers.append(f"{orig.get(name) or name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
     for t in ("mark", "line"):
         for rid, name in db.execute(f"SELECT rowid, name FROM {t}"):
             n2 = names.get(name) or mv.name(name)

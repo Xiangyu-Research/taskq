@@ -40,7 +40,7 @@ def log(msg):
 
 
 def paths():
-    return cfg.state(P.HUB_RUN + ".json"), cfg.state(P.HUB_RUN + ".lock")
+    return cfg.hub_run_path(), cfg.state(P.HUB_RUN + ".lock")
 
 
 def boot():
@@ -215,7 +215,7 @@ def locked(me, fd):
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
-        loop = Loop(beat, save, log, time.time(), prev=HL.read_state())
+        loop = Loop(beat, save, log, time.time(), prev=cfg.hub_run_state())
         next_step, moved = 0, None
         while True:
             now = time.time()

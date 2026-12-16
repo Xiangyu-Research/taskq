@@ -20,8 +20,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
-NAME = {v: k for k, v in P.TASK_WORDS.items()}
-
 
 def words():
     """-> ({key: word name}, keys in the hub queue)."""
@@ -33,7 +31,7 @@ def words():
     q = taskq.local_status().get("tasks") or []
     db = PR.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
-    return {k: NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
+    return {k: TS.WORD_NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
 
 
 def moving():

@@ -5,7 +5,6 @@
     taskq hub poke [--wait]    ask for a pass now (--wait: until it has run, then print how it ended)
 """
 import argparse
-import json
 import os
 import signal
 import subprocess
@@ -28,18 +27,6 @@ import push as PU  # noqa: E402
 TIMERS = ("progress", "git", "housekeep", "heartbeat")
 HOUR = 3600
 WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
-
-
-def state_file():
-    return cfg.state(P.HUB_RUN + ".json")
-
-
-def read_state():
-    try:
-        with open(state_file()) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
 
 
 def taskq(*args):
@@ -119,7 +106,7 @@ def reach(at, root):
         raise RuntimeError(f"the hub's clone does not have {commit[:12]}, and taskq hub run, which syncs it, is not up")
     asked = time.time()
     HS.poke("git")
-    lo = read_state().get("loop") or {}
+    lo = cfg.hub_run_state().get("loop") or {}
     busy = lo.get("state") == "pass" and lo.get("since")
     when = f"once the pass running since {datetime.fromtimestamp(lo['since']):%H:%M} ends" if busy else "now"
     print(f"taskq: waiting for the hub's clone to reach {commit[:12]} (taskq hub run syncs it {when}; at most {P.GIT_WAIT // 60} min)",
@@ -129,7 +116,7 @@ def reach(at, root):
         time.sleep(2)
         if has():
             return
-        g = read_state().get("git") or {}
+        g = cfg.hub_run_state().get("git") or {}
         if (g.get("start") or 0) >= asked and g.get("end"):
             if g.get("error"):
                 raise RuntimeError(f"the hub's clone does not have {commit[:12]}: syncing it failed: {g['error']}")
@@ -358,7 +345,7 @@ def main(argv):
         return 0
     end, held = time.time() + 2 * P.PASS_MAX + 120, False
     while time.time() < end:
-        lp = read_state().get("last_pass") or {}
+        lp = cfg.hub_run_state().get("last_pass") or {}
         if name in (lp.get("names") or []) and lp.get("rc") == P.EXIT["pass_busy"]:
             if not held:
                 print("taskq hub poke: another pass holds the lock; waiting for it", file=sys.stderr)

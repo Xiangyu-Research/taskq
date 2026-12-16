@@ -331,12 +331,13 @@ def cause_line(ids, cur):
     return text if len(ids) == 1 else f"{text} (+{len(ids) - 1} more with the same cause; taskq problems lists them)"
 
 
-def update(P, now, db, dry=False, unseen=()):
+def update(P, now, db, dry=False, unseen=(), can_write=None):
     """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
     message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
     without any of them ends it. A problem stays listed as it was until PROBLEM_GONE_PASSES passes in a row miss it, and while
     the machine it was read from is in unseen (this pass could not read it); one back within PROBLEM_KEEP of going is listed
-    but not pushed again. In quiet hours only urgent ones are pushed; the rest go with a pass when they end."""
+    but not pushed again. In quiet hours only urgent ones are pushed; the rest go with a pass when they end. can_write: db can
+    be written (probed when None)."""
     old = PR.problems(db)[0] if db else {}
     for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
         if proto.alert_type(pid) == "posted" or pid not in P and unread_from(pid, o, unseen):
@@ -402,7 +403,9 @@ def update(P, now, db, dry=False, unseen=()):
         except Exception as e:  # noqa: BLE001  push failed: try again next pass
             sent_ok = False
             log.append(f"push failed: {e}")
-        if db is not None and PR.D.writable(db):
+        if can_write is None:
+            can_write = db is not None and PR.D.writable(db)
+        if can_write:
             PR.save_problems(db, cur, stamp)
             gone = {**{k: v for k, v in gone.items() if k not in cur},
                     **{k: dict(v, gone=stamp) for k, v in old.items() if k not in cur and proto.alert_type(k) != "posted"}}
@@ -550,9 +553,8 @@ def running(s):
 def loop_alerts():
     """What the hub loop noticed but only a pass reports (hub-run.json loop.alerts): {problem id: text}."""
     try:
-        with open(cfg.state(proto.HUB_RUN + ".json")) as f:
-            return (json.load(f).get("loop") or {}).get("alerts") or {}
-    except (OSError, ValueError, AttributeError):
+        return (cfg.hub_run_state().get("loop") or {}).get("alerts") or {}
+    except AttributeError:
         return {}
 
 
@@ -583,13 +585,13 @@ def housekeep(db):
     return out
 
 
-def progress(a, db):
+def progress(a, db, can_write):
     """The progress pass (observation only, while tasks run): progress and ETA rows, GPU use and GPU usage logs, executors that
     run tasks read again (relay.observe). Acts on nothing, pushes nothing."""
     import relay
     s = gather(observe=True)
     read = relay.observe(s)
-    if db is not None and PR.D.writable(db):
+    if can_write:
         progress_snapshot(s, db)
         with PR.D.tx(db):
             PR.D.set_meta(db, "gpulog", s.get("gpulog") or {})
@@ -612,7 +614,8 @@ def one_pass(a):
         return 1
     import events
     db = PR.open_db(write=not a.dry_run)
-    if not a.dry_run and db is not None and PR.D.writable(db):
+    can_write = not a.dry_run and db is not None and PR.D.writable(db)
+    if can_write:
         C.changed("load_error", None)
         try:
             events.flush(db)
@@ -626,7 +629,7 @@ def one_pass(a):
         print("\n".join(housekeep(db)) or "nothing to do")
         return 0
     if a.progress:
-        return progress(a, db)
+        return progress(a, db, can_write)
     lap("open")
     code_stuck = {}
     if not a.dry_run:  # the store's bundle before anything runs in it
@@ -722,12 +725,14 @@ def one_pass(a):
     if isinstance(took, (int, float)) and took > proto.PASS_SLOW:
         P[alert_id("health", "slow")] = problem(f"the last pass took {took / 60:.0f} min; events waited behind it"
                                                 + slowest(PR.D.get_meta(db, "pass_steps") or {}), data=dict(took=took))
-    if not a.dry_run and (db is None or not PR.D.writable(db)):
+    if not a.dry_run and not can_write:
+        can_write = db is not None and PR.D.writable(db)
+    if not a.dry_run and not can_write:
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every pass will push these problems again", level="urgent")
-    update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s))
+    update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write)
     lap("push")
-    if not a.dry_run and db is not None and PR.D.writable(db):
+    if can_write:
         try:
             progress_snapshot(s, db)
         except Exception as e:  # noqa: BLE001

@@ -110,7 +110,7 @@ def build(s, relay=None):
     hub = M.hub()
     q = (s.get("taskq") or {}).get(hub)
     queue = list((q or {}).get("tasks") or [])
-    rank = {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != proto.S_DONE)}
+    rank = TS.ranks(queue)
     qt = {t["key"]: t for t in queue}
     seen = [n for n in M.MACHINES if n in (s.get("ok") or {})]
     # by (kind, name), not label: the store read directly and the same machine's executor root read by relay share a label
