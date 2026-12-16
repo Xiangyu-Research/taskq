@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, data_sizes) and the
-Slurm top-up rules (topup_plan, slurm_plan), using fake queue state and contacting no machine.
+"""Tests for refill.py: sending tasks (choose: pick an executor by capacity; places, holders, progress, data_sizes), using fake
+queue state and contacting no machine.
 
     python3 queue/test_refill.py
 """
-import copy
 import os
 import sys
 
@@ -16,11 +15,9 @@ fixture.use()
 sys.path.insert(0, HERE)
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 import refill as R  # noqa: E402
+import slurm as SL  # noqa: E402
 
 D = fixture.tmpdir()
-NN, UM = "V_save", "V_m"
-DS = {101: "D101_alpha", 103: "D103_alpha_one", 111: "D111_beta"}
-PP = "prepared/"
 
 
 ok = fixture.ok
@@ -28,62 +25,6 @@ ok = fixture.ok
 
 def tq(key, nice, order, state="free", worker=None, skipped_by=()):
     return dict(key=key, nice=nice, order=order, state=state, worker=worker, kind="-", host=worker, skipped_by=list(skipped_by))
-
-
-K_T14 = f"D121_alphagamma/{NN}/0"   # ① but 62 GB of data does not fit
-K_T1C = [f"D103_alpha_one/{NN}/{f}" for f in range(3)]
-K_UM = f"D101_alpha/{UM}/1"
-QUEUE = [tq(K_T14, 0, 1), tq(K_UM, 50, 2), tq(K_T1C[0], 50, 3), tq(K_T1C[1], 50, 4), tq(K_T1C[2], 100, 5)]
-
-
-def snap(queue=QUEUE):
-    return dict(ok={"hub": True, "site-slurm": True}, src={"hub": {"tasks": {}}, "site-slurm": {"tasks": {}}},
-                taskq={"hub": dict(enabled=True, tasks=copy.deepcopy(list(queue)), recent_skips={})}, jobs={"hub": []})
-
-
-# ---------------- Slurm top-up ----------------
-QOS = {"long": "1-12:00:00", "normal": "08:00:00"}
-p, why = R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 216, 0), "normal": (10, 138, 0)}, QOS)
-ok("now: old jobs far over the cap, add none", p == [] and "full" in why)
-p, _ = R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 9, 0), "normal": (10, 3, 0)}, QOS)
-ok("long has 1 free, normal 7: fill the quotas with long 1, normal 7", p == [("long", "1-12:00:00", 1, "gpu"), ("normal", "08:00:00", 7, "gpu")])
-p, _ = R.topup_plan(snap()["taskq"]["hub"], {"long": (None, 4, 0), "normal": (10, 10, 0)}, QOS)
-ok("QOS has no queue cap: use SUBMIT_CAP", p == [("long", "1-12:00:00", R.SL.SUBMIT_CAP - 4, "gpu")])
-p, _ = R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 6, 0)}, {"long": ("3-00:00:00", 2)})
-ok("reserve 2 slots: cap 10, 6 present, add 2", p == [("long", "3-00:00:00", 2, "gpu")])
-p, why = R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 8, 0)}, {"long": ("3-00:00:00", 2)})
-ok("reserve 2 slots: 8 present, add none", p == [] and "full" in why)
-done_q = [tq(K_T14, 0, 1, "done"), tq(K_UM, 50, 2, "claimed", "486191")]
-ok("nothing unclaimed but some running: still fill (accumulate queue time)", R.topup_plan(snap(queue=done_q)["taskq"]["hub"], {"long": (10, 2, 0), "normal": (10, 0, 0)}, QOS)[0]
-   == [("long", "1-12:00:00", 8, "gpu"), ("normal", "08:00:00", 10, "gpu")])
-ok("no unclaimed and none running: add none", R.topup_plan(snap(queue=[tq(K_T14, 0, 1, "done")])["taskq"]["hub"], {"long": (10, 0, 0), "normal": (10, 0, 0)}, QOS)[0] == [])
-ok("stale claims count as unclaimed", R.topup_plan(snap(queue=[tq(K_T14, 0, 1, "stale")])["taskq"]["hub"], {"long": (10, 0, 0), "normal": (10, 10, 0)}, QOS)[0] != [])
-paused = snap()["taskq"]["hub"] | {"paused": True}
-ok("queue paused: add none", R.topup_plan(paused, {"long": (10, 0, 0), "normal": (10, 0, 0)}, QOS)[0] == [])
-ok("cannot read one QOS's job count: add none", R.topup_plan(snap()["taskq"]["hub"], {"long": (10, 0, 0)}, QOS)[0] == [])
-# fill the quota
-two = [tq(K_T14, 0, 1), tq(K_UM, 50, 2), tq(K_T1C[0], 50, 3, "claimed", "486191")]
-p, _ = R.topup_plan(snap(queue=two)["taskq"]["hub"], {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
-ok("2 prepared, 10 free slots: add 10", p == [("long", "3-00:00:00", 10, "gpu")])
-p, why = R.topup_plan(snap(queue=two)["taskq"]["hub"], {"long": (10, 4, 2)}, {"long": ("3-00:00:00", 1)})
-ok("reserve 1, 4 present (2 queued): add 5", p == [("long", "3-00:00:00", 5, "gpu")])
-p, why = R.topup_plan(snap(queue=[tq(K_T14, 0, 1, "done")])["taskq"]["hub"], {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
-ok("no GPU tasks: add none", p == [] and "no GPU tasks" in why)
-ok("slurm.parse: needs 5 fields, one short counts as unreadable", R.SL.parse("QOS|long|10|3|1\nQOS|normal|10|2\n")["counts"] == {"long": (10, 3, 1)})
-ok("duplicates of sites/slurm.py removed from refill", not any(hasattr(R, f) for f in ("topup_probe", "parse_qos")))
-
-# CPU-only tasks (device=cpu): GPU workers are not topped up for them
-K_EV = "eval/D101_alpha/x/frag_0"
-ev_spec = dict(key=K_EV, env="base", place=["site-slurm"], device="cpu")
-cpu_q = [tq(K_T14, 0, 1, "done"), dict(tq(K_EV, -100, 2), spec=ev_spec), dict(tq(K_EV + "b", -100, 3), spec=dict(ev_spec, key=K_EV + "b"))]
-cq = snap(queue=cpu_q)["taskq"]["hub"]
-p, why = R.topup_plan(cq, {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 2)})
-ok("only unclaimed CPU-only tasks: no GPU worker top-up", p == [] and "GPU tasks" in why)
-
-CONF = dict(gpu={"long": ("3-00:00:00", 2)})
-ST0 = dict(counts={"long": (10, 0, 0)})
-for q_ in (cq, snap()["taskq"]["hub"]):
-    ok(f"slurm_plan = topup_plan of the gpu qos ({q_ is cq})", R.slurm_plan(q_, ST0, CONF) == R.topup_plan(q_, ST0["counts"], CONF["gpu"]))
 
 
 # ---------------- sending tasks: choose ----------------
@@ -230,7 +171,7 @@ finally:
 ok("holders: executors with progress that are usable now (not paused, not the hub); this pass's views replace the last pass's",
    held == {"h/c": ["site-res"], "h/b": ["site-slurm"]})
 ok("site_progress: ran counts as progress, empty does not", R.site_progress({"ran": True}) and not R.site_progress({}) and not R.site_progress(None))
-probe = R.SL.probe("site-slurm")
+probe = SL.probe("site-slurm")
 ok("job-count probe uses the jobs gpu qos and reads no squeue command column", "for q in long;" in probe and "%o" not in probe)
 
 # files on that side unreadable (spec.collect stuck): count as progress, do not hand out as new

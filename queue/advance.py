@@ -14,6 +14,7 @@ CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
+import schema  # noqa: E402
 from proto import alert_id  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "monitor"))
@@ -63,7 +64,7 @@ def queue_params(i):
         p["inputs_cmd"] = st["inputs_cmd"]
     if st.get("verify"):
         p["verify"] = st["verify"]
-    p.update({k: st[k] for k in ("quiet_min", "hours", "resumable") if st.get(k) is not None and st.get(k) is not False})
+    p.update({k: st[k] for k in schema.TIME_KEYS if st.get(k) is not None and st.get(k) is not False})
     return p
 
 

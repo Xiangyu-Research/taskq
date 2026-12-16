@@ -1,9 +1,10 @@
 """The resident executor type (scheduler="resident" in the table; interface in executors.py): one worker per workers entry,
 each run as a job named by its worker id in <root>/proto.ROOT["jobs"] (queue/jobs.py, from the bundle in use). The status
-script reads that jobs dir (read_status); refill.resident_plan decides which workers to start and start_worker starts them."""
+script reads that jobs dir (read_status); resident_plan decides which workers to start and start_worker starts them."""
 import os
 import shlex
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import remote as R  # noqa: E402
@@ -53,13 +54,59 @@ def parse_status(name, raw):
     return dict(jobs=raw if isinstance(raw, list) else None)
 
 
-def plan(name, rs, run):
+def resident_plan(name, rs):
+    """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
+    queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
+    proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
+    none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when it is
+    not drained and a staged unclaimed task of its kind is there."""
+    if rs.get("jobs") is None:
+        return [], "cannot read its workers' jobs", {}
+    import events
     import refill
-    return refill.resident_plan(name, rs)
+    import switches
+    L, subs, why, failed, now = M.machine(name)["label"], [], [], {}, time.time()
+    last = {j["name"]: j for j in rs["jobs"]}
+    for w in M.workers(name):
+        j, retry = last.get(w["id"]), None
+        if j and j["state"] == "running":
+            why.append(f"{w['id']} is running")
+            continue
+        if switches.drained(name, w["name"]):
+            why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
+            continue
+        if j and j["state"] == "failed":
+            last_run = f"its job {j['id']} exited {j['rc']}"
+            done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
+            if len(done) >= tries:
+                failed[alert_id("site", name, "worker", w["id"])] = alert(
+                    f"{L} {w['id']} failed: {last_run} after {len(done)} automatic restarts; read taskq jobs log {j['id']} {name},"
+                    f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))
+                why.append(f"{w['id']} failed ({last_run}), restarts used up")
+                continue
+            at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
+            if now < at:
+                why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
+                continue
+            retry = f"{last_run}; restart {len(done) + 1} of {tries}"
+        if not refill.unclaimed(rs["taskq"], w["kind"]):
+            why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
+            continue
+        subs.append(dict(w, retry=retry) if retry else w)
+    return subs, "; ".join(why), failed
+
+
+def plan(name, rs, run):
+    return resident_plan(name, rs)
 
 
 def describe(w):
     return f"start {w['id']}"
+
+
+def owns_jobtag(name, tag):
+    """A worker writes its worker id, plus -<start time>."""
+    return any(tag == w["id"] or tag.startswith(w["id"] + "-") for w in M.workers(name))
 
 
 def job_ends(name, rs, known, run, now):

@@ -1,5 +1,5 @@
 """The Slurm executor type (machines with scheduler="slurm"; interface in executors.py): read job counts per QOS, share slots,
-submit GPU worker jobs. plan decides how many to submit (refill.py slurm_plan) and start_workers submits them: the job script
+submit GPU worker jobs. plan decides how many to submit (slurm_plan) and start_workers submits them: the job script
 queue/worker.sbatch starts worker_start.sh under the root's code/current when the job starts (so it uses that bundle), with partition, cards,
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
@@ -154,16 +154,45 @@ def distribute(qos, counts, room, kind):
     return out
 
 
-def plan(name, rs, run):
-    """Jobs kinds with a qos, submitted by refill.slurm_plan → subs [(QOS, time limit, count, kind)]."""
+def training(tq):
+    """Number of claimed (running) tasks in the queue that need a GPU."""
+    return sum(1 for t in tq["tasks"] if t["state"] == proto.S_CLAIMED and (t.get("spec") or {}).get("device", "gpu") == "gpu")
+
+
+def topup_plan(tq, counts, qos):
+    """-> ([(QOS, time limit per part, parts to add)], why not). counts: {QOS: (queue cap or None, current parts, parts
+    still queued)}. When this machine has GPU tasks (prepared but unclaimed, or running), fill each QOS quota so queued
+    jobs keep accumulating queue time. How many run at once is up to the cluster QOS; extra jobs wait for running ones
+    to finish, by which time that side has its ready tasks prepared; a worker that starts with no task waits IDLE_MAX and
+    ends (the slurm plugin in consume.py). If neither exists, add nothing."""
     import refill
+    if not tq:
+        return [], "cannot read the task queue"
+    if tq.get("paused"):
+        return [], "task queue refuses claims (on-disk format)"
+    if not refill.unclaimed(tq, "gpu") and not training(tq):
+        return [], "no GPU tasks in the queue (none prepared, none running)"
+    if any(q not in counts for q in qos):
+        return [], f"cannot read the job count for {next(q for q in qos if q not in counts)}"
+    out = distribute(qos, counts, sum((counts[q][0] or SUBMIT_CAP) for q in qos), "gpu")
+    return out, "" if out else "all QOS full"
+
+
+def slurm_plan(tq, st, conf):
+    """GPU worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, "gpu")], why not). st: status; conf:
+    qos_of(machine)."""
+    return topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
+
+
+def plan(name, rs, run):
+    """Jobs kinds with a qos, submitted by slurm_plan → subs [(QOS, time limit, count, kind)]."""
     conf_ = qos_of(name)
     if not conf_:
         return [], "no jobs kind has a qos in the machine table", {}
     st = status(name, run)
     if st is None:
         return [], "cannot read job counts", {}
-    return refill.slurm_plan(rs["taskq"], st, conf_) + ({},)
+    return slurm_plan(rs["taskq"], st, conf_) + ({},)
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"
@@ -277,6 +306,11 @@ def end_words(f, uid, j):
     return dict(state=st, why=why, started=started, before=other and not started, cut=cut)
 
 
+def owns_jobtag(name, tag):
+    """A worker writes its Slurm job id."""
+    return tag.isdecimal()
+
+
 def describe(sub):
     return f"submit {sub[2]} {R.wname(sub[3])} to {sub[0]}"
 
@@ -315,7 +349,7 @@ def submit_cmd(name, qos, time_, kind):
 
 
 def start_workers(name, subs, run):
-    """Submit subs (refill.slurm_plan's [(QOS, time limit, how many, kind)], one random name per job from the table's
+    """Submit subs (slurm_plan's [(QOS, time limit, how many, kind)], one random name per job from the table's
     job_names) → [dict(qos, time, n=how many, kind, ids, err)]; an error stops that QOS."""
     res = []
     for q, t, n, k in subs:

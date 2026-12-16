@@ -171,7 +171,7 @@ CODE_CLAIM_SLACK = 3600      # also keep bundles touched since this long before 
 # from the failure; any other class needs you at once (relay.plan)
 RETRY_CLASSES = ("killed", "oom")
 RETRY_WAITS = (30 * 60, 90 * 60, 270 * 60)  # a failure of a class in RETRY_CLASSES is run again on its executor after each wait
-WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (refill.resident_plan)
+WORKER_WAITS = (0, 30 * 60, 60 * 60)  # a resident worker that failed is started again after each wait (resident.resident_plan)
 XFER_WAITS = (0, 0)          # a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again)
 META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (export, have, place; no bulk data) may take this long plus
                              # META_PER_FILE per input file, at most META_MAX; then they fail and the staging is retried (only the push of

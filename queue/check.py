@@ -139,19 +139,22 @@ TYPES = {  # type name -> (check, how to write it)
 assert {t for tab in schema.TABLES for t, _, _ in getattr(schema, tab).values()} <= set(TYPES)
 
 
+def wrong_types(d, table):
+    """The fields of d (those in table) whose value is not of their type -> {field: what it must be}, in table order."""
+    return {k: TYPES[t][1] for k, (t, _, _) in table.items() if k in d and not TYPES[t][0](d[k])}
+
+
 def fields(r, g, where, d, table):
     """The fields of d: unknown, missing required and wrongly typed ones are all reported."""
     r.checked(g)
     for k in sorted(set(d) - set(table)):
         r.bad(g, f"{where}: unknown field {k} (taskq machines fields shows what may be written)")
-    for k, (t, df, _) in table.items():
-        if k not in d:
-            if df is schema.REQUIRED:
-                r.bad(g, f"{where}: missing required field {k}")
-            continue
-        ok, how = TYPES[t]
-        if not ok(d[k]):
-            r.bad(g, f"{where}: {k} must be {how}, got {d[k]!r}")
+    bad = wrong_types(d, table)
+    for k, (_, df, _) in table.items():
+        if k not in d and df is schema.REQUIRED:
+            r.bad(g, f"{where}: missing required field {k}")
+        elif k in bad:
+            r.bad(g, f"{where}: {k} must be {bad[k]}, got {d[k]!r}")
 
 
 # ---------------- machine table ----------------
@@ -520,17 +523,15 @@ def check_experiments(r):
         r.note(g, f"no experiments (.taskq.toml experiments = {cfg.setting('experiments')!r})")
     for e in exps:
         r.checked(g)
-        for k, (t, _, _) in schema.EXP_FIELDS.items():
-            if k in e and not TYPES[t][0](e[k]):
-                r.bad(g, f"experiment {e['id']}: {k} must be {TYPES[t][1]}, got {e[k]!r}")
+        for k, how in wrong_types(e, schema.EXP_FIELDS).items():
+            r.bad(g, f"experiment {e['id']}: {k} must be {how}, got {e[k]!r}")
         for k, v in (e.get("each") or {}).items():
             if not isinstance(v, (list, tuple)) or not v:
                 r.bad(g, f"experiment {e['id']}: each[{k!r}] must be a non-empty list")
     for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
         r.checked(g)
-        for k, (t, _, _) in schema.STEP_FIELDS.items():
-            if k in st and not TYPES[t][0](st[k]):
-                r.bad(g, f"step {st['name']}: {k} must be {TYPES[t][1]}, got {st[k]!r}")
+        for k, how in wrong_types(st, schema.STEP_FIELDS).items():
+            r.bad(g, f"step {st['name']}: {k} must be {how}, got {st[k]!r}")
         if len(st["out"]) < 1 or not st["done"]:
             r.bad(g, f"step {st['name']}: out and done each need at least one entry")
     named = E.named_steps()

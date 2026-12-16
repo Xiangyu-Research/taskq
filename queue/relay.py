@@ -677,8 +677,9 @@ def stranded(s, ctxs, now=None):
 
 def topup(name, rs, run=None):
     """→ (workers to start, why none, {problem id: alert} for previous workers that failed), decided by the machine's executor
-    type (sites/executors.py plan; resident: each worker in the table, Slurm: refill.slurm_plan); adapters just read state and
-    start them; none on a drained machine (taskq drain). run: fn(name, command) → (exit code, output, error), replaced in tests."""
+    type's plan, the one place that decides how many (sites/executors.py; resident.resident_plan: each worker in the table,
+    slurm.slurm_plan: the QOS quotas); none on a drained machine (taskq drain). run: fn(name, command) → (exit code, output,
+    error), replaced in tests."""
     d = switches.machine_drained(name, [w["name"] for w in M.workers(name)])
     if d:
         return [], f"drained ({switches.why(d)})", {}

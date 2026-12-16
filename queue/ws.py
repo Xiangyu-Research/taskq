@@ -67,13 +67,14 @@ def as_list(v):
 def params_for(path, step, steps, data, label=None):
     """Hub queue params of step `step` (from 1) of the workspace dir `path` (real absolute path), whose pipeline steps are `steps` (dicts with
     schema.WS_STEP_FIELDS, defaults filled), for a store whose data dir is `data`."""
+    import schema
     s = steps[step - 1]
     p = dict(key=key_of(path, step), ws=path, step=step, n=len(steps), cmd=step_cmd(as_list(s["cmd"]), step),
              env=as_list(s["env"]), out=exec_rel(path, data), done=[done_rel(step)], device=s.get("device") or "gpu")
     for k in ("res", "place", "out_gb", "vars"):
         if s.get(k):
             p[k] = s[k]
-    p.update({k: s[k] for k in ("quiet_min", "hours", "resumable") if s.get(k) is not None and s.get(k) is not False})
+    p.update({k: s[k] for k in schema.TIME_KEYS if s.get(k) is not None and s.get(k) is not False})
     if label:
         p["label"] = label
     if s.get("name"):

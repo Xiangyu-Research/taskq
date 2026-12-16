@@ -256,7 +256,7 @@ table). This file and `../README.md` refer to them by name.
 | `BACKUP_EVERY` | 24 h | a backup machine's backup_paths are copied there again this long after the last copy started |
 | `HEARTBEAT_EVERY` | 10 min | TASKQ_HEARTBEAT is fetched this often while hub run is healthy |
 | `RETRY_WAITS` | 30 min, 90 min, 270 min | a failure of a class in RETRY_CLASSES is run again on its executor after each wait |
-| `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (refill.resident_plan) |
+| `WORKER_WAITS` | 0 s, 30 min, 1 h | a resident worker that failed is started again after each wait (resident.resident_plan) |
 | `XFER_WAITS` | 0 s, 0 s | a failed transfer (stage / fetch) of one claim is queued again after each wait (since the bundle last changed; relay.again) |
 | `RETRY_KEEP` | 3 d | automatic retries further apart than this count from zero again |
 | `DRAIN_FAILS` | 3 | this many different tasks failing on one executor within DRAIN_WINDOW (counted since its drain last changed; tasks of one workspace dir or one experiment count once, classes in DRAIN_SKIP not at all) drain it (soft) with the reason and a pushed problem, until taskq drain <machine> --clear |
@@ -448,13 +448,13 @@ A machine's `scheduler` names its executor type, a module registered in `sites/e
 | `check(name, m)` | `taskq check` | problems with the fields this type needs |
 | `workers(name, m)` | `mtab.workers` | worker list |
 | `status_args(name)`, `read_status(A)`, `parse_status(name, raw)` | `relay.remote_status`, `site_ops status` | extra status args; the raw read on the executor (inside the bundle); the hub's parse into the remote status (`jobs`, `squeue`) |
-| `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `refill.resident_plan`, `refill.slurm_plan`) and their problems; start them |
+| `plan(name, rs, run)`, `describe(sub)`, `start(name, subs, run)` | `relay.topup`, `taskq plan`, `relay.submit` | which workers to start this pass (built-ins: `resident.resident_plan`, `slurm.slurm_plan`) and their problems; start them |
 | `env_launch(name, m, minutes)` | env builds (`sites/envs.py`) | how a build runs on a CPU there (None: nice, no GPUs, time limit) |
 | `worker_cmd(name, w)` | `taskq machines show` | the command that starts a worker, or None |
 
 #### Workers in Slurm jobs
 
-The hub tops up Slurm executors in each pass through `refill.slurm_plan` (`sites/slurm.py` submits the jobs): when the machine
+The hub tops up Slurm executors in each pass through `slurm.slurm_plan` (`sites/slurm.py`, which also submits the jobs): when the machine
 has tasks needing a GPU (ready and unclaimed, or training), fill every QOS quota in the machine's `jobs` gpu `qos` so queued jobs
 keep accumulating queue time. Slurm executors run only GPU worker jobs; pure CPU tasks go to resident CPU workers.
 Each job is `sbatch R/code/current/.../queue/worker.sbatch R/code/current/.../worker_start.sh`, every option on the command line (a script

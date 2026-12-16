@@ -223,16 +223,14 @@ def env_root(name):
 
 
 def machine_of_jobtag(tag):
-    """A job name from the task logs → the machine's label: all digits is a Slurm job id; resident workers write
-    "worker id-time" (the id starts with the machine name)."""
-    if re.fullmatch(r"\d+", tag):
-        labels = sorted({MACHINES[n]["label"] for n in names("slurm")})
-        pre = os.path.commonprefix(labels).strip()
-        return labels[0] if len(labels) == 1 else (pre or "Slurm")
-    for n in MACHINES:
-        if any(tag == w["id"] or tag.startswith(w["id"] + "-") for w in workers(n)):
-            return MACHINES[n]["label"]
-    return tag
+    """A job name from the task logs → the label of the machine whose executor type owns it (owns_jobtag in sites/executors.py);
+    several machines (a job id any of them could have given) → their labels' common prefix, else their type's name; none → the tag."""
+    import executors as X
+    own = [n for n in MACHINES if getattr(X.get(MACHINES[n].get("scheduler")), "owns_jobtag", lambda n, t: False)(n, tag)]
+    labels = sorted({MACHINES[n]["label"] for n in own})
+    if len(labels) <= 1:
+        return labels[0] if labels else tag
+    return os.path.commonprefix(labels).strip() or "/".join(sorted({MACHINES[n]["scheduler"] for n in own})).title()
 
 
 # ---------------- envs ----------------

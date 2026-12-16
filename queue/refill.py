@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""How tasks are sent to executors (choose, Site) and how workers are topped up (resident_plan; Slurm: topup_plan, slurm_plan);
-queue/relay.py calls this each pass. The rules are described in queue/README.md; places come from the experiment table's step
-place (read again every pass), Slurm job limits from each jobs kind's qos in the machine table.
+"""How tasks are sent to executors (choose, Site); queue/relay.py calls this each pass. How many workers to start is each executor
+type's plan (sites/executors.py), which may use the type-neutral counts here (unclaimed). The rules are described in queue/README.md;
+places come from the experiment table's step place (read again every pass).
 """
 import os
 import sys
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
-import switches  # noqa: E402
-from proto import S_CLAIMED, UNCLAIMED  # noqa: E402
+from proto import UNCLAIMED  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import experiments as E  # noqa: E402
-import slurm as SL  # noqa: E402
-import remote as R  # noqa: E402
 import spec as S  # noqa: E402
 
 class Why:
@@ -306,76 +302,7 @@ def add(step, key, cmd, to, label, **meta):
                       wake=cfg.state(proto.WAKE), **meta)
 
 
-# ---------------- Slurm top-up ----------------
+# ---------------- worker counts ----------------
 def unclaimed(tq, device):
     """Number of unclaimed (free / stale) tasks in the queue whose device is this one."""
     return sum(1 for t in tq["tasks"] if t["state"] in UNCLAIMED and (t.get("spec") or {}).get("device", "gpu") == device)
-
-
-def training(tq):
-    """Number of claimed (running) tasks in the queue that need a GPU."""
-    return sum(1 for t in tq["tasks"] if t["state"] == S_CLAIMED and (t.get("spec") or {}).get("device", "gpu") == "gpu")
-
-
-def topup_plan(tq, counts, qos):
-    """-> ([(QOS, time limit per part, parts to add)], why not). counts: {QOS: (queue cap or None, current parts, parts
-    still queued)}. When this machine has GPU tasks (prepared but unclaimed, or running), fill each QOS quota so queued
-    jobs keep accumulating queue time. How many run at once is up to the cluster QOS; extra jobs wait for running ones
-    to finish, by which time that side has its ready tasks prepared; a worker that starts with no task waits IDLE_MAX and
-    ends (the slurm plugin in consume.py). If neither exists, add nothing."""
-    if not tq:
-        return [], "cannot read the task queue"
-    if tq.get("paused"):
-        return [], "task queue refuses claims (on-disk format)"
-    if not unclaimed(tq, "gpu") and not training(tq):
-        return [], "no GPU tasks in the queue (none prepared, none running)"
-    if any(q not in counts for q in qos):
-        return [], f"cannot read the job count for {next(q for q in qos if q not in counts)}"
-    out = SL.distribute(qos, counts, sum((counts[q][0] or SL.SUBMIT_CAP) for q in qos), "gpu")
-    return out, "" if out else "all QOS full"
-
-
-def slurm_plan(tq, st, conf):
-    """GPU worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, "gpu")], why not). st: sites/slurm.py
-    status; conf: sites/slurm.py's qos_of(machine)."""
-    return topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
-
-
-def resident_plan(name, rs):
-    """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
-    queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of
-    proto.WORKER_WAITS (the sub carries retry: why), and once those restarts are used up it is an alert until taskq retry worker;
-    none yet, done after its idle time, stopped, or lost to a reboot, nothing to wait for. A worker is started only when it is
-    not drained and a staged unclaimed task of its kind is there."""
-    if rs.get("jobs") is None:
-        return [], "cannot read its workers' jobs", {}
-    import events
-    L, subs, why, failed, now = M.machine(name)["label"], [], [], {}, time.time()
-    last = {j["name"]: j for j in rs["jobs"]}
-    for w in M.workers(name):
-        j, retry = last.get(w["id"]), None
-        if j and j["state"] == "running":
-            why.append(f"{w['id']} is running")
-            continue
-        if switches.drained(name, w["name"]):
-            why.append(f"{w['id']} is drained ({switches.why(switches.drained(name, w['name']))})")
-            continue
-        if j and j["state"] == "failed":
-            last_run = f"its job {j['id']} exited {j['rc']}"
-            done, tries = events.retries(proto.RETRY_WORKER + w["id"], name, now), len(proto.WORKER_WAITS)
-            if len(done) >= tries:
-                failed[proto.alert_id("site", name, "worker", w["id"])] = proto.alert(
-                    f"{L} {w['id']} failed: {last_run} after {len(done)} automatic restarts; read taskq jobs log {j['id']} {name},"
-                    f" then taskq retry worker {name}/{w['name']}", worker=w["id"], start=False, retries=len(done))
-                why.append(f"{w['id']} failed ({last_run}), restarts used up")
-                continue
-            at = (done[-1] if done else now) + proto.WORKER_WAITS[len(done)]
-            if now < at:
-                why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
-                continue
-            retry = f"{last_run}; restart {len(done) + 1} of {tries}"
-        if not unclaimed(rs["taskq"], w["kind"]):
-            why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
-            continue
-        subs.append(dict(w, retry=retry) if retry else w)
-    return subs, "; ".join(why), failed

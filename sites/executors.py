@@ -22,9 +22,11 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   env_launch(name, m, minutes) -> command prefix that runs an env build on a CPU there, or None for the local form (nice, no
                                GPUs, minutes limit); a bad entry raises ValueError (envs.runner)
   worker_cmd(name, w)          -> the command that starts worker w, or None (taskq machines show)
-A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches).
+A resident type also provides stop_worker(name, run, w) -> (ok, output): stop worker w for a drain (relay.push_switches), and
+jobs_cmd(name, sub, *args) -> the shell form of queue/jobs.py <sub> on its jobs dir there (relay, monitor/health.py).
 A type may provide job_hours(name) -> hours one worker job may run at most, None = no limit (refill.too_long: a task with hours
-above it goes elsewhere unless resumable).
+above it goes elsewhere unless resumable), and owns_jobtag(name, tag) -> whether a job tag in the task logs (proto.ENV jobtag)
+came from one of machine name's workers (mtab.machine_of_jobtag, for display).
 """
 import importlib
 import os

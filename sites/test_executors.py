@@ -29,7 +29,8 @@ def registry():
     assert EX.of("site-res") is RS and EX.of("site-slurm") is SL and EX.of("site-slurm2") is SL and EX.of("hub") is None
     names = ("RESIDENT", "check", "workers", "status_args", "read_status", "parse_status", "plan", "describe", "start", "job_ends", "env_launch", "worker_cmd")
     assert [k for k in names for m in (RS, SL) if not hasattr(m, k)] == [] and EX.resident() == ["resident"]
-    assert hasattr(RS, "stop_worker") and not hasattr(SL, "stop_worker")
+    assert all(hasattr(RS, k) and not hasattr(SL, k) for k in ("stop_worker", "jobs_cmd"))
+    assert all(hasattr(m, "owns_jobtag") for m in (RS, SL))
     old = M.MACHINES["site-res"]["scheduler"]
     M.MACHINES["site-res"]["scheduler"] = "nope"
     try:
@@ -40,7 +41,7 @@ def registry():
     finally:
         M.MACHINES["site-res"]["scheduler"] = old
     ok("registry: built-in resident and slurm, of(name) by the table's scheduler (None without one, LookupError for an unregistered one), "
-       "both provide the whole interface, the resident one also stop_worker")
+       "both provide the whole interface and owns_jobtag, the resident one also stop_worker and jobs_cmd")
 
 
 def types():
@@ -82,6 +83,26 @@ def types():
         f"job_names 'zz' is not in slurm.STYLES ({sorted(SL.STYLES)})"]
     assert SL.check("x", dict(jobs=dict(gpu={}), job_names="star")) == []
     ok("table checks: resident needs workers; Slurm needs jobs, writes no workers, job_names in STYLES")
+
+
+def jobtags():
+    w = M.workers("site-res")[0]
+    assert RS.owns_jobtag("site-res", w["id"]) and RS.owns_jobtag("site-res", w["id"] + "-20261107120001")
+    assert not RS.owns_jobtag("site-res", w["id"] + "x") and not RS.owns_jobtag("site-res", "4711")
+    assert SL.owns_jobtag("site-slurm", "4711") and not SL.owns_jobtag("site-slurm", "") and not SL.owns_jobtag("site-slurm", w["id"])
+    ok("owns_jobtag: resident owns its worker ids (alone or with -<start time>), Slurm owns job ids (all digits)")
+    s1, s2 = M.MACHINES["site-slurm"], M.MACHINES["site-slurm2"]
+    assert (s1["label"], s2["label"]) == ("Slurm", "Slurm2")
+    assert M.machine_of_jobtag(w["id"] + "-1") == M.MACHINES["site-res"]["label"] and M.machine_of_jobtag("4711") == "Slurm"
+    assert M.machine_of_jobtag("nobody-1") == "nobody-1"
+    try:
+        M.MACHINES["site-slurm"] = dict(s1, label="Big")
+        assert M.machine_of_jobtag("4711") == "Slurm"
+        M.MACHINES["site-slurm2"] = dict(s2, scheduler=None)
+        assert M.machine_of_jobtag("4711") == "Big"
+    finally:
+        M.MACHINES["site-slurm"], M.MACHINES["site-slurm2"] = s1, s2
+    ok("mtab.machine_of_jobtag asks each type: one owner -> its label; several -> their labels' common prefix, else the type's name; none -> the tag")
 
 
 def read_status():
@@ -132,6 +153,7 @@ def via():
 def main():
     registry()
     types()
+    jobtags()
     read_status()
     via()
     print("all passed")

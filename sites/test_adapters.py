@@ -2,6 +2,7 @@
 """Tests for sites/resident.py, slurm.py, remote.py, mtab.py (workers) and queue/setup.sh (taskq site setup): resident workers
 really start, stop and get lost as jobs; Slurm parsing and submit commands from fake outputs; setup.sh and gpu_log.sh's single
 instance really run with fake crontab, ssh and nvidia-smi."""
+import ast
 import inspect
 import json
 import os
@@ -22,6 +23,7 @@ fixture.use()
 import remote as R  # noqa: E402
 import resident as RS  # noqa: E402
 import slurm as SL  # noqa: E402
+import executors as EX  # noqa: E402
 import mtab as M  # noqa: E402
 import cfg  # noqa: E402
 import proto  # noqa: E402
@@ -416,6 +418,63 @@ def slurm_job_ends():
        "(cancel); time limit → cut (limit); preemption → cut (preempt); your own cancels, node failures and the rest cut nothing")
 
 
+def slurm_topup():
+    """topup_plan / slurm_plan on fake queue state: fill each QOS quota while GPU tasks are there."""
+    def tq(key, state="free", worker=None, **kw):
+        return dict(key=key, state=state, worker=worker, **kw)
+
+    def q(tasks=None):
+        return dict(enabled=True, tasks=[tq("a/0"), tq("b/1"), tq("c/0"), tq("c/1"), tq("c/2")] if tasks is None else tasks, recent_skips={})
+
+    qos = {"long": "1-12:00:00", "normal": "08:00:00"}
+    p, why = SL.topup_plan(q(), {"long": (10, 216, 0), "normal": (10, 138, 0)}, qos)
+    assert p == [] and "full" in why, (p, why)
+    ok("topup_plan: old jobs far over the cap, add none")
+    p, _ = SL.topup_plan(q(), {"long": (10, 9, 0), "normal": (10, 3, 0)}, qos)
+    assert p == [("long", "1-12:00:00", 1, "gpu"), ("normal", "08:00:00", 7, "gpu")], p
+    ok("topup_plan: long has 1 free, normal 7: fill the quotas with long 1, normal 7")
+    p, _ = SL.topup_plan(q(), {"long": (None, 4, 0), "normal": (10, 10, 0)}, qos)
+    assert p == [("long", "1-12:00:00", SL.SUBMIT_CAP - 4, "gpu")], p
+    ok("topup_plan: QOS has no queue cap: use SUBMIT_CAP")
+    p, _ = SL.topup_plan(q(), {"long": (10, 6, 0)}, {"long": ("3-00:00:00", 2)})
+    assert p == [("long", "3-00:00:00", 2, "gpu")], p
+    ok("topup_plan: reserve 2 slots: cap 10, 6 present, add 2")
+    p, why = SL.topup_plan(q(), {"long": (10, 8, 0)}, {"long": ("3-00:00:00", 2)})
+    assert p == [] and "full" in why, (p, why)
+    ok("topup_plan: reserve 2 slots: 8 present, add none")
+    p, _ = SL.topup_plan(q([tq("a/0", "done"), tq("b/1", "claimed", "486191")]), {"long": (10, 2, 0), "normal": (10, 0, 0)}, qos)
+    assert p == [("long", "1-12:00:00", 8, "gpu"), ("normal", "08:00:00", 10, "gpu")], p
+    ok("topup_plan: nothing unclaimed but some running: still fill (accumulate queue time)")
+    assert SL.topup_plan(q([tq("a/0", "done")]), {"long": (10, 0, 0), "normal": (10, 0, 0)}, qos)[0] == []
+    ok("topup_plan: no unclaimed and none running: add none")
+    assert SL.topup_plan(q([tq("a/0", "stale")]), {"long": (10, 0, 0), "normal": (10, 10, 0)}, qos)[0] != []
+    ok("topup_plan: stale claims count as unclaimed")
+    assert SL.topup_plan(q() | {"paused": True}, {"long": (10, 0, 0), "normal": (10, 0, 0)}, qos)[0] == []
+    ok("topup_plan: queue paused: add none")
+    assert SL.topup_plan(q(), {"long": (10, 0, 0)}, qos)[0] == []
+    ok("topup_plan: cannot read one QOS's job count: add none")
+    two = [tq("a/0"), tq("b/1"), tq("c/0", "claimed", "486191")]
+    p, _ = SL.topup_plan(q(two), {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
+    assert p == [("long", "3-00:00:00", 10, "gpu")], p
+    ok("topup_plan: 2 prepared, 10 free slots: add 10")
+    p, _ = SL.topup_plan(q(two), {"long": (10, 4, 2)}, {"long": ("3-00:00:00", 1)})
+    assert p == [("long", "3-00:00:00", 5, "gpu")], p
+    ok("topup_plan: reserve 1, 4 present (2 queued): add 5")
+    p, why = SL.topup_plan(q([tq("a/0", "done")]), {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 0)})
+    assert p == [] and "no GPU tasks" in why, (p, why)
+    ok("topup_plan: no GPU tasks: add none")
+    assert SL.parse("QOS|long|10|3|1\nQOS|normal|10|2\n")["counts"] == {"long": (10, 3, 1)}
+    ok("slurm.parse: needs 5 fields, one short counts as unreadable")
+    ev = dict(env="base", place=["site-slurm"], device="cpu")
+    cq = q([tq("a/0", "done"), tq("ev/0", spec=dict(ev, key="ev/0")), tq("ev/1", spec=dict(ev, key="ev/1"))])
+    p, why = SL.topup_plan(cq, {"long": (10, 0, 0)}, {"long": ("3-00:00:00", 2)})
+    assert p == [] and "GPU tasks" in why, (p, why)
+    ok("topup_plan: only unclaimed CPU-only tasks: no GPU worker top-up")
+    conf, st = dict(gpu={"long": ("3-00:00:00", 2)}), dict(counts={"long": (10, 0, 0)})
+    assert all(SL.slurm_plan(x, st, conf) == SL.topup_plan(x, st["counts"], conf["gpu"]) for x in (cq, q()))
+    ok("slurm_plan = topup_plan of the gpu qos")
+
+
 def main():
     ws = {w["name"]: w for w in M.workers("site-res")}
     w, w0, cw = ws["gpu1"], ws["gpu0"], ws["cpu"]
@@ -542,8 +601,14 @@ def main():
         assert [r["ids"] for r in res] == [[], []] and res[0]["err"] == "QOSMaxSubmitJobPerUserLimit" and len(fake.calls) == 2
         ok("slurm.start_workers: a submit error stops that QOS and moves on to the next")
         assert not any(hasattr(SL, f) for f in ("ensure_workers", "jobs", "sbatch_cmd"))
-        assert "refill.slurm_plan(" in inspect.getsource(SL.plan) and "refill.resident_plan(" in inspect.getsource(RS.plan)
-        ok("how many to start is computed only in refill (resident_plan, slurm_plan); the types' plan reads state and calls it")
+        import refill
+        assert "slurm_plan(" in inspect.getsource(SL.plan) and "resident_plan(" in inspect.getsource(RS.plan)
+        assert not any(hasattr(refill, f) for f in ("slurm_plan", "topup_plan", "resident_plan", "training", "topup_probe", "parse_qos"))
+        tree = list(ast.walk(ast.parse(inspect.getsource(refill))))
+        imported = {a.name for n in tree if isinstance(n, ast.Import) for a in n.names} | {n.module for n in tree if isinstance(n, ast.ImportFrom)}
+        assert not imported & set(EX.TYPES), imported
+        ok("how many to start is computed only in each type's plan (resident_plan, slurm_plan); refill holds no type's plan and imports no type")
+        slurm_topup()
         slurm_job_ends()
     finally:
         M.MACHINES["site-slurm2"]["jobs"] = old

@@ -3,7 +3,7 @@
   1. no hub database: no switches; set / clear / expiry each write one event; bad names, values, machines
      and workers are refused; prune removes what has ended;
   2. readers: pause (mtab.paused), queue off (qstore.DbStore.enabled, expiry honoured);
-  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, refill.resident_plan skips a drained worker,
+  3. drain: site_doc per worker id, relay.topup starts nothing on a drained machine, resident.resident_plan skips a drained worker,
      relay.push_switches writes the executor's copy once, stops running hard-drained resident workers; consumers/drain.py reads
      that copy (admit, tick, expiry);
   4. the command line: drain / pause / queue, each with --clear (no executor contacted: the next pass pushes), and switches.
@@ -115,11 +115,12 @@ ok("drain_rows: the whole machine drained -> its row alone, also with no workers
 SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
 import refill  # noqa: E402
+import resident  # noqa: E402
 rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(kind="gpu"), kind="gpu")]))
 orig_unclaimed = refill.unclaimed
 refill.unclaimed = lambda tq, kind: True
 try:
-    subs, why, _ = refill.resident_plan("site-res", rs)
+    subs, why, _ = resident.resident_plan("site-res", rs)
 finally:
     refill.unclaimed = orig_unclaimed
 ok("resident_plan: a drained worker is not started", g0["id"] not in [w["id"] for w in subs] and "drained" in why, (subs, why))
