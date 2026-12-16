@@ -41,13 +41,11 @@ def sub(R, k):
 
 
 def rel_ok(r, depth=1):
-    """A path relative to the data dir: not absolute, no .., at least depth levels."""
-    if ".." in str(r).split("/"):  # before normalising: a/b/.. would become a, which is not what was written
+    """A path relative to the data dir and inside it (common.rel_under), at least depth levels -> normalised."""
+    n = C.rel_under(r, depth)
+    if n is None:
         raise Bad(f"bad path: {r}")
-    r = os.path.normpath(r)
-    if r.startswith("/") or len(r.split("/")) < depth:
-        raise Bad(f"bad path: {r}")
-    return r
+    return n
 
 
 def done_missing(D, out, done):
@@ -576,17 +574,7 @@ def op_pull(A):
     inbox = os.path.join(D, proto.RELAY_INBOX, proto.safe(sp["key"]))
     out = inbox + ".real"
     shutil.rmtree(out, ignore_errors=True)
-    want = {i[0]: list(i[1:]) for i in A["items"]}
-    for dp, _, fs in os.walk(inbox):
-        for f in fs:
-            p = os.path.join(dp, f)
-            x = os.lstat(p)
-            rel = os.path.relpath(p, inbox)
-            if (rel in want and stat.S_ISREG(x.st_mode) and x.st_size == want[rel][0]
-                    and x.st_mtime_ns // proto.MTIME_RES == want[rel][1] // proto.MTIME_RES):
-                want.pop(rel)
-            else:
-                os.remove(p)
+    want = reuse(inbox, {i[0]: list(i[1:]) for i in A["items"]})
     todo = [(r, *v) for r, v in want.items()]
     bad = T.pull(A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, todo) if todo else []
     if bad:

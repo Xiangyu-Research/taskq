@@ -1,6 +1,6 @@
 """Workspace copies coming back (queue/ws.py): what was sent (proto.WS_SENT), the copy's listing over there and the workspace dir as it
-is now -> what to take, keep beside (proto.WS_FROM) or delete, and putting that in place with the done markers last. Stdlib and proto
-only: it runs on the store.
+is now -> what to take, keep beside (proto.WS_FROM) or delete, and putting that in place with the done markers last. Stdlib, proto
+and common only: it runs on the store.
 An entry is [size, mtime ns] for a file or the target (relative to the workspace dir) for a link; absent is None. A link the
 workspace dir holds was sent as a link to the file or dir it points to, placed beside the copy over there; it never comes back."""
 import json
@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 
+import common as C
 import proto as P
 
 
@@ -151,46 +152,10 @@ def read_sent(ws):
         return None
 
 
-def tmp_of(p):
-    return f"{p}.{os.getpid()}{P.TMP}"
-
-
-def fsync(p):
-    try:
-        fd = os.open(p, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def write(p, data):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    t = tmp_of(p)
-    with open(t, "w") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(t, p)
-
-
 def write_sent(ws, step, to, files, links=()):
     """Record what the copy of step `step` was sent to executor `to` with: files [[rel, size, mtime ns]] (rel to ws), links [[rel,
     target relative to the data dir over there]] (never brought back)."""
-    write(os.path.join(ws, P.WS_SENT), json.dumps(dict(step=step, to=to, files=sorted(files), links=sorted(links))))
-
-
-def link(target, p):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    t = tmp_of(p)
-    if os.path.lexists(t):
-        os.remove(t)
-    os.symlink(target, t)
-    os.replace(t, p)
+    C.atomic_write(os.path.join(ws, P.WS_SENT), json.dumps(dict(step=step, to=to, files=sorted(files), links=sorted(links))))
 
 
 def dirs_up(ws, rels):
@@ -213,7 +178,7 @@ def apply(ws, inbox, p, dev, frm, logs=(), log_dirs=(), done=()):
     def put(rel, dst):
         q = os.path.join(ws, dst)
         if isinstance(dev[rel], str):
-            link(os.path.relpath(os.path.join(ws, dev[rel]), os.path.dirname(q)), q)
+            C.atomic_link(os.path.relpath(os.path.join(ws, dev[rel]), os.path.dirname(q)), q)
             return
         src = os.path.join(inbox, rel)
         if not os.path.exists(src) and same(entry(q, ws), dev[rel]):
@@ -240,21 +205,13 @@ def apply(ws, inbox, p, dev, frm, logs=(), log_dirs=(), done=()):
             q = os.path.join(ld, os.path.basename(lp))
             if os.path.abspath(q) == os.path.abspath(lp):
                 continue
-            os.makedirs(ld, exist_ok=True)
-            t = tmp_of(q)
-            shutil.copy2(lp, t)
-            os.replace(t, q)
+            C.atomic_copy(lp, q)
             moved.append(q)
     rels = p["take"] + [beside(r, frm) for r in p["both"]] + p["gone"]
-    for q in moved + dirs_up(ws, rels) + list(log_dirs):
-        fsync(q)
+    C.fsync_paths(moved + dirs_up(ws, rels) + list(log_dirs))
     for rel in reversed(list(done)):
-        q = os.path.join(ws, rel)
-        os.makedirs(os.path.dirname(q), exist_ok=True)
-        open(tmp_of(q), "w").close()
-        os.replace(tmp_of(q), q)
-    for q in dirs_up(ws, done):
-        fsync(q)
+        C.atomic_write(os.path.join(ws, rel), "")
+    C.fsync_paths(dirs_up(ws, done))
     try:
         os.remove(os.path.join(ws, P.WS_SENT))
     except FileNotFoundError:

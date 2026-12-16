@@ -14,6 +14,7 @@ CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 cfg.use_config()
+import common as C  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 from taskq_api import RelayError  # noqa: E402
@@ -110,9 +111,9 @@ def droppable(keys, key, paths):
 
 
 def safe_rel(rel):
-    """A path relative to R/data: not absolute, no .., at least two levels (never remove the first level under data)."""
-    r = os.path.normpath(rel)
-    if r.startswith("/") or ".." in r.split("/") or len(r.split("/")) < 2:
+    """A path relative to R/data and inside it (common.rel_under), at least two levels (never remove the first level under data)."""
+    r = C.rel_under(rel, 2)
+    if r is None:
         raise RelayError(f"bad path: {rel}")
     return r
 

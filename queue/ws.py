@@ -12,6 +12,7 @@ import math
 import os
 import re
 
+import common as C
 import proto as P
 
 
@@ -245,8 +246,7 @@ def put_linked(path, dirs):
     """Record the other workspaces the links of the workspace dir path point into (proto.WS_LINKED; its steps wait for them)."""
     f = os.path.join(path, P.WS_LINKED)
     if dirs or os.path.exists(f):
-        import ws_merge as W
-        W.write(f, json.dumps(sorted(dirs)))
+        C.atomic_write(f, json.dumps(sorted(dirs)))
 
 
 def waits_of(path):

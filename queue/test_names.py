@@ -342,8 +342,17 @@ def test_path():
     ok("generic fetch: files in the parent not in extra, and files in views, fail")
 
 
+def test_rel():
+    sp = dict(key="t/1")
+    for bad, depth in (("a/..", 1), ("a/b/../c", 1), ("a/b/../c/d", 2), ("/etc/x", 1), ("", 1), (".", 1), ("a", 2)):
+        fails(N._rel, sp, "file", bad, depth, has="must be inside the data dir")
+    assert N._rel(sp, "file", "a/./b/") == "a/b" and N._rel(sp, "view", "a/b", 2) == "a/b"
+    ok("paths in a spec: a .. anywhere (also one that normalises away), absolute, empty or the data dir itself are refused")
+
+
 if __name__ == "__main__":
     setup()
+    test_rel()
     test_train()
     test_infer_needs()
     test_infer()

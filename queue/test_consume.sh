@@ -254,7 +254,7 @@ assert w.idle_wait("nothing", 1200, 0) == 7
 idle = load("gpu_idle")
 Q, A = "--query-gpu=index,memory.used", "--query-compute-apps=pid,used_memory"
 smi = {("0", Q): "0, 100\n", ("0", A): "", ("1", Q): "1, 2000\n", ("1", A): "", ("GPU-abc", Q): "3, 0\n", ("GPU-abc", A): ""}
-idle._smi = lambda g, *q: smi.get((g, q[0]))
+idle._smi = lambda g, *q: None if smi.get((g, q[0])) is None else [[x.strip() for x in ln.split(",")] for ln in smi[(g, q[0])].splitlines() if ln.strip()]
 assert idle.probe("0") == ("free", ""), idle.probe("0")
 assert idle.probe("0,1") == ("busy", ""), idle.probe("0,1")  # someone else's memory on the second GPU
 assert idle.probe("GPU-abc") == ("free", "")                  # by UUID
@@ -280,10 +280,14 @@ def failed(*a, **k):
     return types.SimpleNamespace(returncode=9, stdout="0, 0\n")
 def late(*a, **k):
     raise subprocess.TimeoutExpired("nvidia-smi", 60)
+real_run = subprocess.run
 for run in (failed, late):
-    real.subprocess = types.SimpleNamespace(run=run, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError)
-    assert real._smi("0", Q) is None, run
-real.subprocess = subprocess; path = os.environ["PATH"]; os.environ["PATH"] = t + "/nowhere"
+    subprocess.run = run
+    try:
+        assert real._smi("0", Q) is None, run
+    finally:
+        subprocess.run = real_run
+path = os.environ["PATH"]; os.environ["PATH"] = t + "/nowhere"
 assert real._smi("0", Q) is None
 os.environ["PATH"] = path
 print("ok")

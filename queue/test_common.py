@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for common.py: remote command time limits, private dirs, atomic writes with a mode, locks, backup_down. Temp files, no machines.
+"""Tests for common.py: remote command time limits, private dirs, atomic writes with a mode, locks, backup_down, relative paths,
+/proc fields, nvidia-smi rows. Temp files, no machines.
     python3 queue/test_common.py
 """
 import os
@@ -83,5 +84,35 @@ ok("backup_down: the pause has not ended -> reason", C.backup_down().startswith(
 SW.drop("pause", bk)
 ok("backup_down: unreachable this time -> reason; usable -> None", C.backup_down({bk: False}) == f"{bk} is unreachable this time"
    and C.backup_down({bk: True}) is None and C.backup_down() is None)
+
+# rel_under: strict relative paths (.. checked before normalising)
+for bad, depth in (("a/..", 1), ("a/b/../c", 1), ("a/b/../c/d", 2), ("..", 1), ("/a", 1), ("/a/b", 2), ("", 1), (".", 1), ("./", 1),
+                   ("a", 2), (None, 1), (3, 1)):
+    ok(f"rel_under: {bad!r} (depth {depth}) -> None", C.rel_under(bad, depth) is None)
+ok("rel_under: clean paths come back normalised", C.rel_under("a/./b//c/", 3) == "a/b/c" and C.rel_under("a") == "a"
+   and C.rel_under("a..b/c", 2) == "a..b/c")
+
+# proc_stat / proc_scan: this process's fields from /proc
+st = C.proc_stat(os.getpid())
+ok("proc_stat: own process -> state, parent, group, session, start ticks", st and int(st[1]) == os.getppid() and int(st[2]) == os.getpgrp()
+   and int(st[3]) == os.getsid(0) and int(st[19]) > 0)
+ok("proc_stat: no such process -> None", C.proc_stat(2 ** 22 + 1) is None)
+ok("proc_scan: lists this process with the same fields", dict(C.proc_scan()).get(os.getpid(), [None])[:4] == st[:4])
+
+# gpu_query: rows of a fake nvidia-smi; failing or missing -> None
+fb = os.path.join(T, "fakebin")
+os.makedirs(fb)
+with open(os.path.join(fb, "nvidia-smi"), "w") as f:
+    f.write('#!/bin/bash\n[[ $1 == -i && $2 == 9 ]] && { echo "no such GPU"; exit 6; }\nprintf "0, 100 MiB\\n\\n1 , 2048 MiB\\n"\n')
+os.chmod(os.path.join(fb, "nvidia-smi"), 0o755)
+path0 = os.environ["PATH"]
+os.environ["PATH"] = fb + os.pathsep + path0
+try:
+    ok("gpu_query: one row per line, fields stripped, blank lines left out", C.gpu_query("--query-gpu=index,memory.used") == [["0", "100 MiB"], ["1", "2048 MiB"]])
+    ok("gpu_query: nvidia-smi fails -> None (unknown), not its output", C.gpu_query("-i", "9", "--query-gpu=index") is None)
+    os.environ["PATH"] = os.path.join(T, "nothing")
+    ok("gpu_query: no nvidia-smi -> None", C.gpu_query("--query-gpu=index") is None)
+finally:
+    os.environ["PATH"] = path0
 
 fixture.finish()

@@ -193,6 +193,58 @@ def under(p, d):
     return p == d or p.startswith(d.rstrip("/") + "/")
 
 
+def rel_under(r, depth=1):
+    """A path relative to a dir and strictly inside it -> its normalised form; None when it is not a string, empty, absolute, holds
+    a .. (checked before normalising: a/b/.. would become a), is the dir itself, or has fewer than depth levels."""
+    if not isinstance(r, (str, os.PathLike)):
+        return None
+    s = os.fspath(r)
+    if not isinstance(s, str) or not s or s.startswith("/") or ".." in s.split("/"):
+        return None
+    n = os.path.normpath(s)
+    if n == "." or len(n.split("/")) < depth:
+        return None
+    return n
+
+
+def proc_stat(pid):
+    """The fields of /proc/<pid>/stat after the command name, as strings: [0] state, [1] parent pid, [2] process group, [3] session,
+    [19] start time in clock ticks since boot; None when there is no such process."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            _, sep, rest = f.read().rpartition(")")
+    except OSError:
+        return None
+    r = rest.split()
+    return r if sep and len(r) > 19 else None
+
+
+def proc_scan():
+    """Every process in /proc -> (pid, proc_stat fields) one by one; zombies included."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for n in names:
+        if n.isdigit():
+            st = proc_stat(n)
+            if st:
+                yield int(n), st
+
+
+def gpu_query(*q, timeout=60):
+    """nvidia-smi with arguments q (GPU selection, a --query-..., its --format=csv,...) -> one row per line of output, fields split at
+    commas and stripped; None when it cannot tell (missing, timed out, failed)."""
+    import subprocess
+    try:
+        r = subprocess.run(["nvidia-smi", *q], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return [[x.strip() for x in ln.split(",")] for ln in r.stdout.splitlines() if ln.strip()]
+
+
 def du(paths, skip_top=(), follow=False):
     """Disk used (bytes) by paths (files or dirs): hardlinks count once -> (total, the part outside skip_top).
     skip_top: top-level names under the first path (such as the root's code) are not counted in the second number.

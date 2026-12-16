@@ -1,10 +1,10 @@
 """A second training on one GPU: once ADD_AFTER seconds have passed since the last start, the last 10 records show average GPU utilization below UTIL_MAX and half the memory is free (the pad's share counts as free), claim another."""
 import os
 import re
-import subprocess
 import time
 from collections import deque
 
+import common as C
 import proto
 
 
@@ -47,10 +47,8 @@ def gpu_stats(csv, nvsel=()):
         pass
     used = total = 0
     try:
-        out = subprocess.run(["nvidia-smi", *nvsel, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60).stdout
-        a = out.split("\n")[0].replace(" ", "").split(",")
+        a = C.gpu_query(*nvsel, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits")[0]
         used, total = int(a[0]), int(a[1])
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError):
         pass
     return (sum(u) // len(u) if u else 0), len(u), used, total
