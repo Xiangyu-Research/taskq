@@ -96,6 +96,8 @@ def compute(queue, sites, stored, now, definitions=None):
         row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
         if row["word"] == RUNNING:
             pg = S.progress_of(f)
+            if f.get("runs") and f["runs"][-1].get("phase"):
+                row["phase"] = f["runs"][-1]["phase"]
             row.update(since=f.get("since"), frac=pg["frac"], eta=pg["eta"], last=pg["last"] if not f.get("final") else None,
                        epochs=pg["epochs"], total=pg["total"])
             if row["eta"] and row["eta"].timestamp() < now.timestamp() - P.SUMMARY_OVERDUE:

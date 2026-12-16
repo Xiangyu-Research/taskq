@@ -182,13 +182,21 @@ p2 = S.progress_of(c2)
 want = datetime.fromtimestamp(int(t1) + 600 + 1800)
 ok("collect: a second point -> finish estimated from the rate (2 per 10 min, 6 left -> 30 min after the last write)",
    p2["frac"] == 0.4 and p2["eta"] is not None and abs((p2["eta"] - want).total_seconds()) <= 2
-   and [n for _, n in S.progress_cache(gr)["guest/c"]] == [2, 4])
+   and [n for _, n in S.progress_cache(gr)["guest/c"]["points"]] == [2, 4])
 c2b = S.collect([cs], gr)["tasks"]["guest/c"]
 ok("collect: unchanged progress file -> same points", c2b["runs"][0]["tl"] == c2["runs"][0]["tl"])
 open(pf, "w").write('{"done": 1, "total": 10}')
 os.utime(pf, (t1 + 900, t1 + 900))
 ok("collect: progress file went back (rewritten from the start) -> points start over",
    [n for _, n in S.collect([cs], gr)["tasks"]["guest/c"]["runs"][0]["tl"]] == [1])
+open(pf, "w").write('{"done": 5, "total": 10, "phase": "Prediction"}')
+now_stage = S.collect([cs], gr)["tasks"]["guest/c"]
+ok("a new phase never inherits its predecessor's rate", S.progress_of(now_stage)["eta"] is None)
+open(pf, "w").write(json.dumps(dict(done=60, total=100, phase="Prediction", started=int(t1), initial=40)))
+os.utime(pf, (t1 + 300, t1 + 300))
+resume = S.collect([cs], gr)["tasks"]["guest/c"]
+ok("resume at 40%, gain 20% in 300 sec, remaining 600 sec", abs(S.progress_of(resume)["eta"].timestamp() - t1 - 900) < 2)
+ok("progress predating the current claim gives no ETA", S.progress_of(dict(resume, since=t1+301))["eta"] is None)
 for _d in ("gone/a", "other/b"):
     os.makedirs(os.path.join(gr, _d))
     open(os.path.join(gr, _d, proto.PROGRESS_FILE), "w").write('{"done": 1, "total": 5}')

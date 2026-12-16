@@ -117,6 +117,17 @@ ok("push: no .tunnelpart left, work dir there deleted", not any(p.endswith(".tun
 r = run("push", HOST, src, "st/pushed", lst)
 ok("push again: existing files skipped, still all match", r.returncode == 0 and same(src, dst, FILES) and "4 files match" in r.stdout)
 
+os.symlink("top.pth", os.path.join(src, "alias"))
+os.link(os.path.join(src, "top.pth"), os.path.join(src, "second"))
+rc = subprocess.run([sys.executable, "-c", "import tunnel,sys; assert not tunnel.push(sys.argv[1],sys.argv[2],sys.argv[3],"
+                     "['top.pth','alias','second'], inputs=True)", HOST, src, "st/aliases"], cwd=HERE, env=ENV, capture_output=True, text=True)
+al = Path(HOME, "st/aliases")
+ok("two aliases of a task input cross the tunnel once, retaining three independent names",
+   rc.returncode == 0 and "transfer of 1 files" in rc.stdout and same(src, al, ["top.pth","alias","second"])
+   and len({p.stat().st_ino for p in al.iterdir()}) == 3, rc.stdout + rc.stderr)
+os.unlink(os.path.join(src, "alias"))
+os.unlink(os.path.join(src, "second"))
+
 tp = os.path.join(dst, "top.pth")
 other = os.urandom(FILES["top.pth"])
 open(tp, "wb").write(other)
@@ -559,6 +570,49 @@ with patch.object(tunnel, "transfer", mutate):
     except RuntimeError:
         ok("source changed while copying: previous backup and index survive",
            snap.read_bytes() == previous and (dest / "a").read_bytes() == safe)
+# A disappearing temporary file must not turn into endless retries or remove its older backup.
+def vanished(*args, **kwargs):
+    (source_tree / "a").unlink()
+    return ["a"]
+
+
+with patch.object(tunnel, "transfer", vanished):
+    ok("source deleted during transfer keeps the previous backup and leaves the inventory",
+       not backup()["bad"] and (dest / "a").read_bytes() == safe and "a" not in json.loads(snap.read_text())["entries"])
+
+admitted = threading.Event()
+
+
+def background_copy():
+    with tunnel.take_lock(HOST, background=True):
+        admitted.set()
+
+
+with patch.object(tunnel, "LOCK", T + "/priority"):
+    with tunnel.take_lock(HOST):
+        worker = threading.Thread(target=background_copy)
+        worker.start()
+        assert not admitted.wait(0.1)
+    worker.join(3)
+    ok("a waiting backup resumes after the foreground transfer", admitted.is_set())
+# A completed page of a full audit survives interruption. A forced audit ignores it.
+one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
+make(one, {"p": 7, "q": 8})
+resume = dict(name="hub", src=one, dst=two, index=T + "/resume.json")
+scan = tunnel.scan
+with patch.object(proto, "BACKUP_LIST", 1):
+    with patch.object(tunnel, "scan", side_effect=[(None, {}), KeyboardInterrupt()]):
+        try:
+            tunnel.mirror(**resume)
+            raise AssertionError("second page did not interrupt")
+        except KeyboardInterrupt:
+            pass
+    with patch.object(tunnel, "scan", wraps=scan) as listing:
+        result = tunnel.mirror(**resume)
+        ok("resume checks only the unacknowledged page", listing.call_count == 1 and result["cached"] == 1
+           and same(one, two, ["p", "q"]))
+        ok("forced audit rechecks both pages", not tunnel.mirror(**resume, full=True)["cached"] and listing.call_count == 3)
+
 unsafe = Path(T) / "outside"
 unsafe.mkdir()
 (dest / "dir").rename(dest / "before")

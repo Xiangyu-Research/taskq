@@ -106,9 +106,11 @@ cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/t
 printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
-(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
+(unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 TASKQ_STALL_MAX=2 TASKQ_STOP_WAIT=1 TASKQ_GIVEUP=3 TASKQ_BEAT=1 \
   FAKE_ESCAPE=t/z FAKE_ESCAPE_SECS=25 PATH=$T/binz:$PATH exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6z.out" 2>&1 &
 wpid=$!
+waitfor 30 '[[ -s $FAKE_LOG.escape ]]'
+python3 "$HERE/taskq.py" stop t/z > /dev/null
 waitfor 30 'grep -q "unstoppable training" $T/w6z.out'
 ln -sfn b "$T/code/current"
 waitfor 20 'grep -q "following unstoppable t/z" $T/w6z.out'

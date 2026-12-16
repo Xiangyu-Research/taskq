@@ -652,10 +652,10 @@ def test_assign():
         ok("assignment: claim only while fewer than ready are reserved over there (including not yet staged); do not assign when full, out of room or inputs are missing on the store; record the reason in why")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("take", K0)]}, out
+        assert out == {NAME: [("drop", K), ("release", K), ("take", K0)]}, out
         out, _, _ = run([mtask(K), mtask(K0, "free", None, nice=-100, order=5)] + cands[:1], {NAME: (RS(rtask(K, "free")), st)})
-        assert out == {NAME: [("take", K0), ("take", K2)]}, out
-        ok("nice < 0 (post-training inference) takes no ready slot: claim it even when full, first")
+        assert out == {NAME: [("drop", K), ("release", K), ("take", K0), ("take", K2)]}, out
+        ok("negative nice uses the same idle swap and ready capacity as every other task")
 
         late = [mtask(K2, "free", None, nice=6), mtask(K3, "free", None, nice=7)]
         out, why, _ = run([mtask(K), mtask(K5, nice=6)] + late, {NAME: (RS(rtask(K, "stopped"), rtask(K5, "free")), st2)})

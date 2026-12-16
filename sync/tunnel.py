@@ -13,6 +13,7 @@ machine run one at a time; different machines share one file server process.
   tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
+import fcntl
 import fnmatch
 import hashlib
 import hmac
@@ -35,7 +36,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
@@ -59,7 +60,7 @@ MTIME_RES = 10 ** 9  # proto.MTIME_RES: mtimes compared to the whole second
 # GET / with CHALLENGE_HEADER: a nonce -> "ok <LEVEL> <proof>", proof = HMAC of the nonce with the key only this
 # account can read (<server dir>/serve.key): a transfer process uses a server only when it proves it is ours, and restarts
 # our server of an older version
-SERVER_VERSION = 18  # raise it whenever what the server answers changes; 18: task words ready and pending, the summary's finish estimate, hub API 6
+SERVER_VERSION = 19  # 19: explicit 410 for a source removed mid-transfer, hub API 6
 # what a server answers and what a caller asks for at least: twice the version, plus one in a copy that has the console's
 # files (the installed core; an executor bundle has none). A server started from a bundle copy satisfies bundle copies, and
 # the hub's own copy restarts it with the console
@@ -351,7 +352,11 @@ def handler(reg, key, box=None, web=None):
                 return self.reply(200, S.sent[rel].encode()) if rel in S.sent else self.reply(404)
             size = S.files[rel][0]
             h, n = hashlib.md5(), 0
-            with open(os.path.join(S.src, rel), "rb") as f:
+            try:
+                stream = open(os.path.join(S.src, rel), "rb")
+            except FileNotFoundError:
+                return self.reply(410)
+            with stream as f:
                 self.send_response(200)
                 self.send_header("Content-Length", str(size))
                 self.send_header("Cache-Control", NO_CACHE)
@@ -620,9 +625,24 @@ def lock_path(name=None):
     return base if name is None else f"{base}.{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}"
 
 
-def take_lock(name):
-    """Transfers for one machine run one at a time; different machines run at once. → the held lock (released when the process exits)."""
-    return core().flock(lock_path(name), waiting=lambda: log(f"another tunnel transfer to {name} is running, waiting for it"))
+@contextmanager
+def take_lock(name, background=False):
+    """Foreground transfers register while queued. Backups wait for a gap between them."""
+    path = lock_path(name)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".foreground", "a") as gate:
+        if background:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log(f"backup waiting for task transfers to {name}")
+                fcntl.flock(gate, fcntl.LOCK_EX)
+        else:
+            fcntl.flock(gate, fcntl.LOCK_SH)
+        with core().flock(path, waiting=lambda: log(f"another tunnel transfer to {name} is running, waiting for it")):
+            if background:
+                fcntl.flock(gate, fcntl.LOCK_UN)
+            yield
 
 
 def status_cmd(wd):
@@ -734,7 +754,7 @@ def hard_link(a, b):
         return False
 
 
-def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False):
+def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False, background=False):
     """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
     import proto
     if not files:
@@ -743,7 +763,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
     if not force_remote and local(name):
         log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
         return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
-    with take_lock(name):
+    with take_lock(name, background):
         if not sending:
             files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
             if not files:
@@ -751,7 +771,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
         total = sum(v[0] for v in files.values())
         serve = Session(files, src=src) if sending else Session(files, dst=dst)
         try:
-            plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK)
+            plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK, background=background)
             log(proto.XFER_START.format(files=len(files), gb=total / 1e9, where=f"{direction} {name}:{root}"))
             t0 = time.monotonic()
             bad = rounds(name, serve, plan)
@@ -774,6 +794,9 @@ def rounds(name, serve, plan):
     mode, got = ("_fetch", serve.sent) if serve.src is not None else ("_send", serve.done)
     bad = list(files)
     for k in range(ROUNDS + 1):
+        if k and plan.get("background") and serve.src:
+            if any(not os.path.isfile(os.path.join(serve.src, r)) for r in bad):
+                break
         if k:
             log(f"retry {len(bad)} missing (round {k})")
         serve.poll()
@@ -797,12 +820,50 @@ def rounds(name, serve, plan):
     return bad
 
 
-def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES):
+def copy_aliases(top, aliases, resolution):
+    """Materialize verified input aliases locally. Independent copies preserve write isolation."""
+    import os
+    import shutil
+    import stat
+    import tempfile
+
+    bad = []
+    for name, original, size, mtime in aliases:
+        src, dst = os.path.join(top, original), os.path.join(top, name)
+        try:
+            st = os.lstat(src)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_mtime_ns // resolution != mtime // resolution:
+                bad.append(name)
+                continue
+            parent = os.path.dirname(dst)
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
+                part = tmp.name
+            try:
+                shutil.copyfile(src, part)
+                os.chmod(part, st.st_mode & 0o777)
+                os.utime(part, ns=(mtime, mtime))
+                with open(part, "rb") as f:
+                    os.fsync(f.fileno())
+                if os.stat(part).st_size != size or os.stat(src).st_ctime_ns != st.st_ctime_ns:
+                    bad.append(name)
+                    continue
+                os.replace(part, dst)
+            finally:
+                if os.path.exists(part):
+                    os.unlink(part)
+        except OSError:
+            bad.append(name)
+    return bad
+
+
+def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, inputs=False):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
     match a few times (ROUNDS); return the ones still bad. A missing receipt never deletes a destination file.
     link: on the same machine, hard links where possible. backup: a source file gone meanwhile is left out."""
-    files = {}
+    files, sources, aliases = {}, {}, []
+    dedup = inputs and not local(name)
     for r in rels:
         try:
             st = os.stat(os.path.join(src, r))
@@ -811,7 +872,16 @@ def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES):
                 continue
             raise
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
-    return transfer(name, src, dst, files, sending=True, resolution=resolution, link=link)
+        if dedup:
+            original = sources.setdefault((st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns), r)
+            if original != r:
+                aliases.append([r, original, st.st_size, st.st_mtime_ns])
+                del files[r]
+    bad = transfer(name, src, dst, files, sending=True, resolution=resolution, link=link)
+    if aliases and not bad:
+        log(f"reusing {len(aliases)} input aliases on {name}, {sum(a[2] for a in aliases) / 1e9:.2f} GB saved")
+        bad = remote(name, copy_aliases, dst, aliases, resolution or 1, timeout=3600)
+    return bad
 
 
 def pull(name, src, dst, items, resolution=MTIME_RES):
@@ -911,11 +981,16 @@ def tree(top, pending, limit, rels=None):
         elif stat.S_ISLNK(st.st_mode):
             entries[r] = os.readlink(os.path.join(top, r))
         elif stat.S_ISDIR(st.st_mode):
+            if rels is not None:
+                raise RuntimeError(f"backup source became a directory: {r}")
             pending.append(r)
 
     if rels is not None:
         for r in rels:
-            record(r, os.lstat(os.path.join(top, r)))
+            try:
+                record(r, os.lstat(os.path.join(top, r)))
+            except FileNotFoundError:
+                continue
     else:
         while pending and len(entries) < limit:
             d = pending.pop()
@@ -923,7 +998,10 @@ def tree(top, pending, limit, rels=None):
                 raise RuntimeError(f"backup source directory changed: {d}")
             with os.scandir(os.path.join(top, d)) as it:
                 for e in it:
-                    record(os.path.join(d, e.name), e.stat(follow_symlinks=False))
+                    try:
+                        record(os.path.join(d, e.name), e.stat(follow_symlinks=False))
+                    except FileNotFoundError:
+                        continue
     return pending, entries
 
 
@@ -972,6 +1050,7 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
         raise RuntimeError("backup index must be outside the source tree")
     with core().flock(index + ".lock") if index else nullcontext():
         identity = [source, src, name, dst]
+        dirty, completed = None, set()
         old, checked, now = None, None, time.time()
         if index:
             try:
@@ -983,13 +1062,23 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
                 pass
             dirty = index + ".dirty"
             fresh = isinstance(checked, (int, float)) and 0 <= now - checked < proto.BACKUP_VERIFY_EVERY
-            full = full or not fresh or os.path.exists(dirty)
-            core().atomic_write(dirty, "")
+            interrupted = os.path.exists(dirty)
+            if interrupted and not full:
+                try:
+                    with open(dirty) as f:
+                        since = float(f.readline())
+                        if 0 <= now - since < proto.BACKUP_VERIFY_EVERY:
+                            completed = set(f.read().splitlines())
+                except ValueError:  # legacy empty marker or incomplete write
+                    pass
+            full = full or not fresh or interrupted
+            if not completed:
+                core().atomic_write(dirty, f"{now}\n", mode=0o600)
         else:
             full = True
         current = {} if index else None
         try:
-            out = _mirror(name, src, dst, moved or {}, source, old, current, full)
+            out = _mirror(name, src, dst, moved or {}, source, old, current, full, dirty, completed)
             if not index:
                 del out["cached"]
                 return out
@@ -1005,7 +1094,7 @@ def mirror(name, src, dst, moved=None, *, source=None, index=None, full=False):
             raise RuntimeError(f"backup of {src}: {e}") from e
 
 
-def _mirror(name, src, dst, moved, source, old, current, full):
+def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed):
     import proto
     out = dict(files=0, bytes=0, links=0, same=0, cached=0, bad=[])
     # A no-ssh agent may share the host without sharing the store's container mounts.
@@ -1027,42 +1116,81 @@ def _mirror(name, src, dst, moved, source, old, current, full):
         return page
 
     batch, replacing = {}, set()
-    size, limit = 0, proto.BACKUP_BATCH
+    size, limit, count = 0, proto.BACKUP_BATCH, proto.BACKUP_FILES
     if source:
         staging = proto.path("tmp", "backup")
         os.makedirs(staging, exist_ok=True)
         limit = min(limit, shutil.disk_usage(staging).free)
 
+    def still_present():
+        seen = read(list(batch))
+        for r in list(batch):
+            if r not in seen:
+                log(f"backup source gone, keeping any existing copy: {r}")
+                del batch[r]
+                replacing.discard(r)
+                if current is not None:
+                    current.pop(r, None)
+            elif seen[r] != batch[r]:
+                raise RuntimeError(f"backup source changed during transfer: {r}")
+
     def send():
-        nonlocal size
+        nonlocal size, limit, count
         if not batch:
             return
+        still_present()
+        size = sum(v[0] for v in batch.values())
+        if not batch:
+            return
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here:
             if source:
                 if size > shutil.disk_usage(here).free:
                     raise RuntimeError(f"not enough free space at {staging} to relay {size} bytes")
                 files = {r: v[:2] for r, v in batch.items()}
-                failed = transfer(source, src, here, files, sending=False, resolution=1, force_remote=True)
-                if failed:
-                    raise RuntimeError(f"{source}: failed to stage {failed[0]}")
+                failed = transfer(source, src, here, files, sending=False, resolution=1, force_remote=True, background=True)
+                still_present()
+                for r in failed:
+                    if r in batch:
+                        raise RuntimeError(f"{source}: failed to stage {r}")
             files = {r: (v[0], v[1], v[3]) for r, v in batch.items()}
             # Remote sources already have a private staged snapshot. For mutable local replacements
             # also pin the digest before transfer so a concurrent rewrite cannot displace a good backup.
             for r in replacing:
-                files[r] += (md5_of(os.path.join(here, r)),)
-            if read(list(batch)) != batch:
-                raise RuntimeError("backup source changed during staging")
-            out["bad"] += transfer(name, here, dst, files, sending=True, resolution=None, force_remote=agent)
-            if read(list(batch)) != batch:
-                raise RuntimeError("backup source changed during transfer")
+                try:
+                    files[r] += (md5_of(os.path.join(here, r)),)
+                except FileNotFoundError:
+                    files.pop(r)
+            if len(files) != len(batch):
+                still_present()
+                if files.keys() != batch.keys():
+                    raise RuntimeError("backup source changed during checksumming")
+            failed = transfer(name, here, dst, files, sending=True, resolution=None, force_remote=agent, background=True)
+            still_present()
+            out["bad"] += [r for r in failed if r in batch]
+        elapsed = max(time.monotonic() - started, 1)
+        ratio = proto.BACKUP_SECONDS / elapsed
+        if size >= limit or elapsed >= proto.BACKUP_SECONDS or size >= limit // 2:
+            limit = min(proto.BACKUP_BATCH, max(1, int(size * ratio)))
+        if len(batch) >= count or elapsed >= proto.BACKUP_SECONDS:
+            count = min(proto.BACKUP_FILES, max(1, int(len(batch) * ratio)))
         out["files"] += len(batch)
-        out["bytes"] += size
+        out["bytes"] += sum(v[0] for v in batch.values())
         batch.clear()
         replacing.clear()
         size = 0
 
     def compare(changed):
         nonlocal size
+        # Only reuse acknowledged pages of a recent interrupted audit, with identical
+        # source signatures, rewritten links and endpoints. Forced audits start empty.
+        if full and dirty:
+            page = json.dumps([source, src, name, dst, changed], sort_keys=True)
+            digest = hashlib.sha256(page.encode()).hexdigest()
+            if digest in completed:
+                out["cached"] += len(changed)
+                out["same"] += sum(not isinstance(v, str) for v in changed.values())
+                return
         _, there = remote(name, scan, dst, list(changed), True, timeout=1800, force_remote=agent)
         links = {}
         for r, v in changed.items():
@@ -1074,7 +1202,7 @@ def _mirror(name, src, dst, moved, source, old, current, full):
                   and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
                 out["same"] += 1
             else:
-                if size + v[0] > limit or len(batch) >= proto.BACKUP_LIST:
+                if size + v[0] > limit or len(batch) >= min(count, proto.BACKUP_LIST):
                     send()
                 batch[r] = v
                 if not source and had is not None:
@@ -1083,6 +1211,11 @@ def _mirror(name, src, dst, moved, source, old, current, full):
         if links:
             out["bad"] += remote(name, put_links, dst, links, timeout=1800, force_remote=agent)
             out["links"] += len(links)
+        if full and dirty:
+            send()
+            if not out["bad"] and changed.keys() <= current.keys():
+                with open(dirty, "a") as journal:
+                    journal.write(digest + "\n")
 
     changed = {}
     while pending:
@@ -1110,13 +1243,16 @@ def _mirror(name, src, dst, moved, source, old, current, full):
 
 # ---------------- remote side ----------------
 
-def retry(f, what):
-    for i in range(5):
+def retry(f, what, attempts=5):
+    for i in range(attempts):
         try:
             return f()
+        except FileNotFoundError:
+            return None
         except Exception as e:
             err = e
-            time.sleep(RETRY * (i + 1))
+            if i + 1 < attempts:
+                time.sleep(RETRY * (i + 1))
     print(f"failed {what}: {getattr(err, 'stderr', '') or err}", flush=True)
     return None
 
@@ -1137,8 +1273,13 @@ def remote_fetch(plan):
         if plan.get("token"):
             cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
         cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
-        return subprocess.run(["curl", "-sSf", "--retry", "5", "--retry-all-errors", "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
-                              input=cfg, text=True, check=True, capture_output=True).stdout  # address and token stay out of the process list
+        retries = [] if plan.get("background") else ["--retry", "5", "--retry-all-errors"]
+        p = subprocess.run(["curl", "-sSf", *retries, "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
+                           input=cfg, text=True, capture_output=True)
+        if p.returncode == 22 and "410" in p.stderr:
+            raise FileNotFoundError(rel)
+        p.check_returncode()
+        return p.stdout  # address and token stay out of the process list
 
     def one(item):
         rel, size, mtime, mode, *expected = item
@@ -1160,7 +1301,7 @@ def remote_fetch(plan):
                     raise IOError(f"received only {n} / {size} bytes")
                 return md5_of(part), curl(rel, "md5=1").strip()
             try:
-                got = retry(get, rel)
+                got = retry(get, rel, 1 if plan.get("background") else 5)
                 if got is None:
                     return
                 digest, sent = got

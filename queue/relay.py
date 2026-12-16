@@ -548,7 +548,7 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
                        envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
-                       drained=drained, cap={k: R.ready(name) for k in kinds}, ws=ws)
+                       drained=drained, ws=ws)
     return site
 
 
@@ -874,6 +874,8 @@ def site_view(name, rs, st):
             state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
             out[real] = dict(state=state, worker=a.get("worker"), runs=f.get("runs") or [], final=f.get("final"),
                              resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {}, since=a.get("since"))
+            if a.get("idle_since"):
+                out[real]["idle_since"] = a["idle_since"]
             if rec.get("claim_token"):
                 out[real]["claim_token"] = rec["claim_token"]
     return out

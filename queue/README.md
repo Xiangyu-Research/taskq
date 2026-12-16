@@ -286,7 +286,7 @@ table). This file and `../README.md` refer to them by name.
 | `FRESH_LOG` | 15 min | a part log updated within this long counts as still running (not claimed) |
 | `SITE_FRESH` | 2 h | executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported |
 | `FETCH_LATE` | 1 h | a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported |
-| `PROGRESS_KEEP` | 6 h | PROGRESS_CACHE keeps points this recent (spec.eta_at uses the last 3 h) |
+| `PROGRESS_KEEP` | 6 h | PROGRESS_CACHE keeps points this recent |
 | `AGENT_SKEW` | 5 min | an agent's signed request may differ from the hub's clock by this much (sync/agent_box.py) |
 | `API_CACHE` | 10 s | seconds an answer also serves later requests for the same document and parameters |
 | `API_TIMEOUT` | 1 min | seconds one document may take (it is not made then) |
@@ -295,7 +295,7 @@ table). This file and `../README.md` refer to them by name.
 | `GIT_WAIT` | 10 min | seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT) |
 | `STOP_POLL` | 5 s | a worker looks for stop requests (taskq stop) of its running tasks this often |
 | `STOP_WAIT` | 20 s | then it gives the stopped training this long to exit before SIGKILL, and releases the task |
-| `STALL_WINDOW` | 7 d | a task that stalls again within this long of an earlier stall (its part logs) records a failure |
+| `STALL_WINDOW` | 7 d | legacy worker stall event lookback |
 | `UNREADABLE_WAIT` | 10 min | a task whose data disk could not be read is released and not claimed by that worker again for this long |
 | `AGENT_STALE` | 2 min | a machine whose agent has not called for this long is unreachable: xssh exits 255 at once |
 | `AGENT_CATCHUP` | 10 min | clock entries missed while the agent was down still run, once each, when due this recently (sync/agent.py keeps a copy) |
@@ -415,8 +415,8 @@ on stdin (from a file only its account can read, already unlinked), `run_task.sh
 `archive_task.sh` gets the spec the same way, and the worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
-for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal, stall
-handling, a claim taken over) release the task without a failure; a task whose training or `run_task.sh` dies of a signal the worker
+for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal,
+a claim taken over) release the task without a failure; a task whose training or `run_task.sh` dies of a signal the worker
 did not send (an out-of-memory killer, an admin) is released as a failure, which the hub retries as `killed` (see "Failures").
 
 #### Env vars of workers and tasks
@@ -571,8 +571,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
    to the machine with its progress; tasks whose inputs are already there come first. For `Site.fit`, the machine needs
    an eligible worker that is not drained, an active environment, a free slot (ready unclaimed below the
-   machine's `ready`; when full it may swap out one without progress; negative nice needs none, but goes to a machine with a free slot
-   first, else to the one with the fewest tasks beyond its free slots per `ready`, so a batch spreads over the machines), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
+   machine's `ready`; when full it may swap out one without progress; all priorities need capacity), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`). Executors on one disk share the reserve. Each task reserves its remaining estimated output, floored at zero.
    Extra bytes written by one task never raise the free space available to others.
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
@@ -595,15 +594,13 @@ since its drain last changed; classes in `proto.DRAIN_SKIP`, `stall` and `oom`, 
 one workspace dir or of one experiment count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
-`taskq drain <machine> --clear`. Inside one job, the worker's own guards
-stay: a task whose log and output dir did not change for its step's `quiet_min` (else the worker's 30 minutes) stalls: it is stopped,
-released and not claimed again by that job; stalling again within `STALL_WINDOW` records a failure whose reason says so
-(`proto.STALL_WHY`, e.g. "stalled: no output for 95 min (limit 30 min)"; class `stall`, also shown in alerts instead of the last
-log line). A stall released to run again is one hub event (`proto.EV_STALL`, `taskq events --kind stall`): the executor's status
-gives each task's last such stall (field `stall`) and the relay logs it once (relay state `stalls`). A
+`taskq drain <machine> --clear`. A live task retains its claim even without log or output changes. After `quiet_min`
+(default 30 minutes) without observed CPU, I/O or output changes, the worker checks per-process GPU activity
+and reports inactivity on its heartbeat. This warning never stops the task. Real exits, explicit stops, loss of ownership
+and job deadlines still apply. Historical stall events remain readable. A
 Slurm job whose tasks fail shortly after start (two failing within 10 minutes of starting, inside an hour) stops claiming and ends,
 so one bad node stops without draining the whole cluster; a resident worker keeps claiming and relies on the hub's drain. When the worker's own cgroup (a Slurm job, else its session) counted OOM kills since a run
-started (`memory.events`, or `memory.oom_control` on cgroup v1), the stall line and the failure reason say so, and the failure
+started (`memory.events`, or `memory.oom_control` on cgroup v1), the failure reason says so, and the failure
 is classed `oom`: a data loader killed for memory often leaves training waiting instead of failing.
 
 A task claimed for an executor where no worker can run it for `STRANDED_WAIT` (every worker of its kind drained with no end time,
@@ -762,7 +759,7 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
   The hub runs a job per target every `BACKUP_EVERY`. A source scan still runs each time. An index on the store lets
   unchanged files skip destination checks until `BACKUP_VERIFY_EVERY`. Run `taskq internal backup <machine> --full`
   to check destination sizes and mtimes immediately, for example after restoring a disk. This does not compare file hashes.
-  The transfer uses `BACKUP_LIST` entries per check and about `BACKUP_BATCH` bytes per push. Links to copied paths
+  The transfer uses `BACKUP_LIST` entries per check and adaptive batches capped at `BACKUP_FILES` files and `BACKUP_BATCH` bytes (except a larger single file) per push. Each batch yields to queued task transfers. Missing source files leave the existing destination intact. Links to copied paths
   point to the copy. Deleting a source file leaves its backup intact.
 
 #### Transfer
@@ -892,8 +889,8 @@ its own:
   503, never 502 or 504, for which Cloudflare puts its own page in place of the hub's. Any other method than GET and HEAD is
   refused with 405 and `Allow`.
 - **Page** (`sync/ui/`, served at `/ui/`). The overview puts alerts first, then completion, running and waiting counts,
-  the finish estimate, running tasks in ETA order, machine status, current transfers and progress by step. The summary and
-  transfer preview load independently. Use `/` to search tasks, or select a machine, count or step to open a filtered list.
+  the finish estimate, running tasks in ETA order, machine status, current transfers and each running task’s own stage. The summary and
+  transfer preview load independently. Use `/` to search tasks, or select a machine or count to open a filtered list.
   Search, filters and sort order are in the URL. Each task shows its state and suggested next step with the full scheduling
   report under **Full scheduling details**. Transfers distinguish the current batch from the cumulative bytes sent.
   The page updates every minute while visible, offers manual refresh and keeps the last reading with a warning on failure.
@@ -1064,3 +1061,23 @@ Core source:
 ## Adding things
 
 Where a new field, command, constant, executor difference, scheduling method or result path goes: `../CLAUDE.md` "Style".
+
+### Priorities, progress and forecasts
+
+Experiment stages inherit the experiment priority. Per-task stages follow the submitted source priority.
+An independent FINAL task keeps its own priority. The worker accepts progress written atomically to
+`TASKQ_PROGRESS`, for example `{"phase":"Analysis","done":12,"total":30}`. A stage can include
+`started` (Unix seconds) and `initial` (completed before this run). With those values the first new
+sample gives the remaining time. Otherwise the rate uses observations from the same stage and claim.
+A new phase or total starts another series. The task's done markers still determine success.
+
+The finish forecast uses historical stage runtimes, assignment restrictions, worker slots and observed
+transfer durations. It includes registered dependent stages. Missing baselines and blocked tasks are shown
+separately. External scheduler delays, new jobs and changes to capacity can shift this estimate.
+Task input aliases with identical source identity and version cross the network once and become independent
+local copies. Directories stay whole and existing workspace links keep their own targets.
+
+Task transfers take priority at the next backup batch boundary. Background batches adapt to measured
+throughput, targeting a minute with at most 2 GB or 2,000 files. One larger file travels intact.
+A missing source leaves the destination copy in place. An interrupted audit can reuse acknowledged
+pages until the verification interval expires. A forced audit checks all pages again.

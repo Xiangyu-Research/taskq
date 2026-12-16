@@ -177,7 +177,7 @@ def problem(pid, p):
             if sub == "drained":
                 return f"{site} was drained automatically after several different tasks failed there; check it, then taskq drain {part[1]} --clear"
             if sub == "stagelock" and "hours" in d:
-                return f"One transfer to {site} has held its staging lock for {d['hours']} h; every other transfer there waits behind it"
+                return f"One transfer to {site} has held its staging lock for {d['hours']} h. Other input transfers wait. See Transfers for channel activity."
             if sub == "jobs" and "why" in d:
                 return f"Worker jobs on {site} keep being cancelled before they start (the last one {d['why']})"
             if sub == "cut" and d.get("limit"):

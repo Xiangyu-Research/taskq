@@ -346,7 +346,7 @@ def transitions(db, since, states):
     return [dict(t=t, key=k, state=st) for t, k, st in db.execute(sql, [first, since, *states, first, *states])]
 
 
-def runs(db, since):
+def runs(db, since, moves=None):
     """Stretches each task spent running or overdue (the progress rows' words, taskstate.py) from since on -> [dict(key, start,
     end, done, cut)] oldest first. end: the next row with another word (None: none yet); done: that word is done or coming back;
     cut: the task's first row from since on already said running, so the stretch began earlier."""
@@ -355,10 +355,19 @@ def runs(db, since):
     W = proto.TASK_WORDS
     on, fin = (W["running"], W["overdue"]), (W["done"], W["back"])
     out, cur, seen = [], {}, set()
-    for t, k, w in db.execute("SELECT t, key, json_extract(data, '$.word') FROM progress WHERE t>=? ORDER BY key, t", (since,)):
+    previous = {}
+    for t, k, site, w in db.execute("SELECT t, key, site, json_extract(data, '$.word') FROM progress WHERE t>=? ORDER BY key, t", (since,)):
+        if moves is not None and k in previous:
+            at, machine, before = previous[k]
+            if before != w and before in (W["sending"], W["back"]) and w in (*on, W["ready"], W["done"]):
+                moves.append((k, machine or site, before, t - at))
+        if k not in previous or w != previous[k][2]:
+            previous[k] = t, site, w
         r = cur.get(k)
         if w in on and r is None:
             cur[k] = dict(key=k, start=t, end=None, done=False, cut=k not in seen)
+            if moves is not None:
+                cur[k]["site"] = site
         elif w not in on and r is not None:
             r.update(end=t, done=w in fin)
             out.append(cur.pop(k))

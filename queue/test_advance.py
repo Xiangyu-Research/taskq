@@ -90,7 +90,9 @@ p = next(t for t in todo if t["id"] == "infer/t0_f0")
 ok("parameters: recipe command key, step, cmd ({data} left), out, done, inputs, nice",
    p["params"]["key"] == "infer/t0_f0" and p["params"]["step"] == "infer" and "{data}/results/" in p["params"]["cmd"]
    and p["params"]["out"] == INST["infer/t0_f0"].outputs[0] and p["params"]["done"] == ["MANIFEST.json"]
-   and p["nice"] == -100 and p["params"]["verify"] == "toy_infer" and "--stage needs:infer" in p["params"]["inputs_cmd"])
+   and p["nice"] == E.experiment("t0")["nice"] and p["params"]["verify"] == "toy_infer" and "--stage needs:infer" in p["params"]["inputs_cmd"])
+todo, _ = A.plan(snap(queue=[dict(key=t00, state=proto.S_DONE, nice=77)]))
+ok("downstream priority follows the source task", next(x["nice"] for x in todo if x["id"] == "infer/t0_f0") == 77)
 todo, _ = A.plan(snap(queue=[dict(key="infer/t0_f0", state=proto.S_FREE)]))
 ok("already in the queue: not queued again", adds(todo) == [])
 finish("infer/t0_f0")

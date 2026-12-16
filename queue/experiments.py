@@ -106,8 +106,8 @@ def entry(rq, e):
     own = (R.RECIPES.get(e["recipe"]) or {}).get("params") or {}
     fields = {k: v for k, v in e["params"].items() if k in schema.RECIPE_FIELDS and k not in own and k not in FIXED}
     return dict(e, **meta, params={k: v for k, v in e["params"].items() if k not in fields}, fields=fields, rq=rq,
-                after=[schema.defaults(schema.STEP_FIELDS, x) for x in e["after"]],
-                group_after=[schema.defaults(schema.STEP_FIELDS, x) for x in e["group_after"]])
+                after=[schema.defaults(schema.STEP_FIELDS, dict(x, nice=e["nice"])) for x in e["after"]],
+                group_after=[schema.defaults(schema.STEP_FIELDS, dict(x, nice=e["nice"])) for x in e["group_after"]])
 
 
 BAD_ENTRY = (spec.SpecError, KeyError, TypeError, ValueError, AttributeError)  # a malformed entry: left out and reported, the rest load

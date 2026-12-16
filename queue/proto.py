@@ -162,10 +162,10 @@ WORKER_LOGS = "logs/workers"   # workers, GPU pad, Slurm's %x_%j.out
 LOG_PART = "part"
 SEGLOG_CACHE = "logs/seglogs.json"  # under the data dir: what collect last read from each part log (spec.seg_logs), so unchanged logs are not reread
 PROGRESS_FILE = "PROGRESS.json"  # in a task's out dir: {"done": n, "total": m}, written by its command (path in TASKQ_PROGRESS)
-PROGRESS_CACHE = "logs/progress.json"  # under the data dir: {out dir: [[time, done], ...]} collect saw in each PROGRESS_FILE (spec.progress_points)
-PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent (spec.eta_at uses the last 3 h)
+PROGRESS_CACHE = "logs/progress.json"  # under the data dir: stage identity and (time, done) observations from each PROGRESS_FILE (spec.progress_points)
+PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent
 DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
-STALL_LINE = "STALLED"         # a part log line starting with it = stopped by the worker as stalled (consume.py writes and counts)
+STALL_LINE = "STALLED"         # legacy part log line recording an automatic stall stop
 STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a stall reads in that line and in the failure reason (class stall)
 STALL_WHY_RX = re.escape(STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")  # STALL_WHY as a regex
 
@@ -229,7 +229,7 @@ BEAT = 5 * 60          # worker heartbeat interval
 MIN_LEFT = 3600        # claim only with more than this many seconds remaining in the allocation
 STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
 STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
-STALL_WINDOW = 7 * 86400  # a task that stalls again within this long of an earlier stall (its part logs) records a failure
+STALL_WINDOW = 7 * 86400  # legacy worker stall event lookback
 STALL_FAILS = 2  # that many stall lines in a task's part logs changed within STALL_WINDOW (this one included) record a failure; fewer: released to run again
 UNREADABLE_WAIT = 10 * 60  # a task whose data disk could not be read is released and not claimed by that worker again for this long
 # old bundle cleanup (relay.deploy cleans the root's code/, relay_bundle.prune cleans bundles built on the hub)
@@ -795,7 +795,9 @@ SWITCH_TOP = ("version", "switches")
 ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
-BACKUP_BATCH = 20 * 10 ** 9  # bytes per push during a backup: transfers to that machine queued meanwhile go between two pushes
+BACKUP_BATCH = 2 * 10 ** 9  # cap per background push, except an individual larger file
+BACKUP_FILES = 2000
+BACKUP_SECONDS = 60  # adapt the next batch to measured throughput
 # lines a tunnel transfer writes to its hub job's log (sync/tunnel.py), after the time ("%Y-%m-%d %H:%M:%S "); the transfers
 # document reads them back (monitor/hubapi.py): a batch starts, how far it is (every TUNNEL_POLL seconds), it ends
 XFER_START = "tunnel transfer of {files} files, {gb:.2f} GB {where}"  # where: "to <machine>:<dir>" or "from <machine>:<dir>"
@@ -1030,7 +1032,7 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # exp: its experiment (null: none); where: the machine it is on (null: nowhere yet); frac: 0..1 done; eta: estimated finish;
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
-API_TASK = ("key", "exp", "step", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
+API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
             "title", "group")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
@@ -1040,12 +1042,12 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # page: the text taskq show prints
 API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page")
 # hub, labels: as in API_SUMMARY; transfers: [API_TRANSFER] the hub jobs running that move data (all but env builds), oldest first
-API_TRANSFERS = ("version", "now", "hub", "labels", "transfers")
+API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups")
 # id, name, step, to (the machine it is for), label (what it does, in words): its hub job's; started: when the job started;
 # moved / total: bytes of the batch under way (null: none, or no progress line yet); speed: bytes per second between its last
 # two progress lines (null: fewer than two); average: bytes per second over the batch so far; last: its latest progress line;
 # sent: bytes of the batches this job finished, plus moved; batches: how many it finished
-API_TRANSFER = ("id", "name", "step", "to", "label", "started", "moved", "total", "speed", "average", "last", "sent", "batches")
+API_TRANSFER = ("id", "name", "step", "to", "label", "started", "moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass

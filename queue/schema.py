@@ -85,7 +85,7 @@ RESOURCE_KEYS = ("cpus", "mem", "gpu_mem", "local_inputs")
 _RES = ("dict", {}, f"resources: {', '.join(RESOURCE_KEYS)} (local_inputs=1 copies inputs to node-local disk after start)")
 _OUT_GB = ("num?", None, "roughly how many GB of output (leaves room when choosing a machine; None = proto.OUT_GB)")
 _TIME = {
-    "quiet_min": ("int?", None, "minutes without log or output updates before stopping a stalled task, None uses the worker's limit"),
+    "quiet_min": ("int?", None, "minutes without observed activity before an advisory, None uses the worker's limit"),
     "hours": ("num?", None, "estimated hours per run, checked against job limits unless the task can resume"),
     "resumable": ("bool", False, "continues from its own checkpoint, so a shorter job limit is fine (resume patterns count too)"),
 }
@@ -142,7 +142,7 @@ STEP_FIELDS = {
     "temp": ("strs", (), "temp files under the first output (wildcards; dir/** for everything under a dir; never a done marker): after "
                          "every step using them is done and they are fetched, the store deletes them and records it in the event log"),
     "rerun": ("bool", False, "redo when an input is newer than the output"),
-    "nice": ("int", 0, "nice in the hub queue"),
+    "nice": ("int", 0, "priority for independent FINAL tasks; experiment stages inherit their source priority"),
     "only": ("dict?", None, "per-task steps: only for tasks where each takes these values ({param: [values...]})"),
     "place": ("strs?", None, "allowed executors in preference order, frozen at submission"),
     "label": ("str?", None, "plain name in pushes and progress reports; None = the step name"),

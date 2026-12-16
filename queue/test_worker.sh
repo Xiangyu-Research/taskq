@@ -154,17 +154,16 @@ check "missing inputs: claim released" '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
 rm -rf "$TASKQ_DIR/inputs"
 fi
 
-# 2f. stalled task (log and output dir both unchanged): stop, release, no failure, claim the next; one that keeps writing its output dir is not stalled
+# 2f. idle and busy tasks finish normally
 if want 2f; then
 reset
 table << EOF
 t/a base
 t/b base
 EOF
-SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=3 FAKE_HANG=t/a FAKE_BUSY=t/b FAKE_BUSY_SECS=5 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
-check "stalled: stopped, released, no failure" 'grep -q "^term t/a" $T/train.log && grep -q "t/a: stalled: no output for .*treating it as stalled" $T/w2f.out && grep -q "stalled t/a stopped" $T/w2f.out && [[ ! -e $TASKQ_DIR/failtail/t__a ]]'
-check "after the stalled task stops, this job claims the next one" 'grep -q "end .* t/b" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
-check "one that keeps writing its output dir (not the log) is not stalled" '! grep -q "t/b: log and output dir unchanged" $T/w2f.out'
+SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=2 FAKE_SECS=6 FAKE_BUSY=t/b FAKE_BUSY_SECS=5 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
+check "silent training finishes normally" 'grep -q "end .* t/a" $T/train.log && ! grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failtail/t__a ]]'
+check "output directory changes keep a training active" 'grep -q "end .* t/b" $T/train.log && ! grep -q "t/b: no observed activity" $T/w2f.out'
 check "all claims released" '[[ -z $(ls $TASKQ_DIR/claims 2> /dev/null) ]]'
 fi
 

@@ -68,7 +68,7 @@ def rower(d):
 
     def row(t):
         x = qt.get(t["key"]) or {}
-        return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], title=t.get("title"), group=t.get("group"),
+        return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=TS.WORD_NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
@@ -164,8 +164,13 @@ def transfers(now, d=None):
     import cfg
     import jobs
     d = d or cfg.state(P.JOBS)
-    rows = []
+    rows, backups = [], {}
     for j in jobs.jobs(d):
+        if j.get("step") == P.BACKUP and j.get("to"):
+            b = backups.setdefault(j["to"], dict(machine=j["to"], success=None))
+            if j["state"] == "done":
+                b["success"] = epoch(j.get("ended"))
+            b.update(state=j["state"], next=epoch(j["started"] + P.BACKUP_EVERY))
         if j["state"] != "running" or j.get("step") == P.ENV_BUILD:
             continue
         try:
@@ -175,9 +180,20 @@ def transfers(now, d=None):
                 text = f.read().decode("utf-8", "replace")
         except OSError:
             text = ""
-        rows.append(cut(P.API_TRANSFER, dict(moving(text), id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"),
+        last = text.rstrip().splitlines()[-1] if text.strip() else ""
+        waiting = None
+        channel = j.get("to")
+        if m := re.search(r"another tunnel transfer to (\S+) is running", last):
+            channel, waiting = m[1], "transfer"
+        elif "another transfer to " in last and "waiting for it" in last:
+            waiting = "staging"
+        elif "backup waiting for task transfers" in last:
+            waiting = "foreground"
+        elif m := re.search(r"tunnel transfer of .* (?:to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
+            channel = m[1]
+        rows.append(cut(P.API_TRANSFER, dict(moving(text), waiting=waiting, channel=channel, id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"),
                                              label=j.get("label"), started=epoch(j.get("started")))))
-    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows))
+    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values())))
 
 
 DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers)

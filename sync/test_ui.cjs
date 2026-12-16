@@ -7,14 +7,14 @@ const base = { version: 6, now, checked: now - 30, queue_ok: true, labels: { one
   words: ["overdue", "running", "ready", "failed", "pending", "done"].map(w => [w, w]) };
 const running = [
   { key: "train/small", step: "train", exp: "sun", where: "one", word: "running", frac: 0.45, eta: now + 90000 },
-  { key: "train/<b>& ?#%例", step: "train", exp: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180 },
+  { key: "train/<b>& ?#%例", step: "train", phase: "Verification", exp: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180 },
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, step:"score", word:"done"}))];
 const summary = { ...base, attention: [], machines: running.map(t => ({
   name:t.where, label:base.labels[t.where], count:{running:1}, slots:1, running:[t], held:[]
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:205}}],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
-const transfer = { id:7, step:"backup", name:"backup:one", to:"one", total:200, moved:50, sent:650, batches:3, speed:0 };
+const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:0 };
 
 async function test(browser) {
   const p = await browser.newPage();
@@ -54,8 +54,10 @@ async function test(browser) {
   await p.waitForSelector(".mini");
   assert.deepEqual(requests.sort(), ["summary","transfers"]);
   assert.match(await text(".mini"), /First/);
+  assert.doesNotMatch(await text(".overview"), /Progress by step/);
+  assert.match(await text(".running"), /Verification/);
   assert.match(await text(".mini"), /Batch 4[\s\S]*25%[\s\S]*650 B/);
-  assert.match(await text(".forecast"), /1 without/);
+  assert.match(await text(".forecast"), /1 not yet estimated/);
   assert.equal(await p.locator(".running .identity").first().getAttribute("aria-label"), running[1].key);
   for (const w of [320,390,768,1024,1440]) await fits(w);
   await p.click(".running button");
@@ -91,7 +93,8 @@ async function test(browser) {
   await p.fill("#search","missing");
   assert.match(await text(".results"),/No matching/);
   await p.click(".matches button");
-  await p.selectOption('[aria-label="All steps"]',"score");
+  assert.equal(await p.locator('[aria-label="All steps"]').count(),0);
+  await p.fill("#search","score");
   await p.click(".more");
   assert.equal(await p.locator(".task-row .identity").count(),205);
   await p.click(".task-row:last-child .identity");
@@ -101,9 +104,11 @@ async function test(browser) {
   assert.equal(await p.locator(".task-row .identity").count(),205);
   assert.ok(await p.evaluate(() => window.scrollY > 1000));
   await fits(390);
+  transfers = [transfer, {id:8, name:"stage:one", step:"relay_stage", to:"one", channel:"one", waiting:"transfer",sent:0}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
-  assert.match(await text(".command"),/taskq jobs log 7/);
+  assert.equal(await p.locator(".command").filter({hasText:"taskq jobs log 7"}).count(),1);
+  assert.match(await text(".transfers"),/Waiting for transfer channel · #7 backup/);
   await fits(320);
   transfers = [];
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
@@ -136,6 +141,6 @@ async function test(browser) {
 }
 
 (async () => {
-  const browser = await (process.argv.includes("--webkit") ? webkit : chromium).launch();
+  const browser = await (process.argv.includes("--webkit") ? webkit : chromium).launch({executablePath:process.env.TQTEST_BROWSER});
   try { await test(browser); } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode=1; });

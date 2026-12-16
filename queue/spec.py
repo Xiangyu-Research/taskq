@@ -32,7 +32,7 @@ import stat
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # the scheduler code root
@@ -544,19 +544,22 @@ def facts(items, root):
     return out
 
 
-def eta_at(runs, nep, hours=3):
-    """A running task: speed over the last hours in the latest run's training log -> when it reaches nep epochs; cannot tell
-    (fewer than two points, rate not positive, already there) -> None."""
-    tl = max(runs, key=lambda r: r["end"] or "").get("tl") or [] if runs else []
-    pts = [(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"), e) for t, e in tl]
-    if len(pts) < 2 or not nep:
+def eta_at(runs, nep, since=None):
+    """Extrapolate the current stage only, excluding progress before a resume."""
+    last = max(runs, key=lambda r: r["end"] or "") if runs else {}
+    pts = [(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"), e) for t, e in last.get("tl") or []]
+    if since:
+        pts = [(t, e) for t, e in pts if t.timestamp() >= int(since)]
+    if not pts or not nep:
         return None
-    recent = [q for q in pts if q[0] >= pts[-1][0] - timedelta(hours=hours)]
-    a, b = (recent if len(recent) >= 2 else pts[-2:])[0], pts[-1]
-    rate = (b[1] - a[1]) / max((b[0] - a[0]).total_seconds(), 1)  # epochs / second
-    if rate <= 0 or b[1] >= nep:
+    a, first = pts[0]
+    b, done = pts[-1]
+    if done >= nep or done <= first or b <= a:
         return None
-    return b[0] + timedelta(seconds=(nep - b[1]) / rate)
+    try:
+        return b + (b - a) * ((nep - done) / (done - first))
+    except OverflowError:
+        return None
 
 
 def total_of(f):
@@ -584,7 +587,7 @@ def progress_of(f):
         out["frac"] = 1.0
     elif total:
         out["frac"] = min(out["epochs"] / total, 1.0)
-        out["eta"] = eta_at(runs, total)
+        out["eta"] = eta_at(runs, total, f.get("since"))
     return out
 
 
@@ -595,14 +598,23 @@ def progress_json(fd, seen=None):
     p = os.path.join(fd, P.PROGRESS_FILE)
     try:
         d = json.load(open(p))
-        done = int(d.get("done") or 0)
+        done = max(0, int(d.get("done") or 0))
         mt = os.path.getmtime(p)
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, OverflowError, TypeError, AttributeError):
         return None
     total = d.get("total")
-    pts = progress_points(seen, mt, done)
+    total = int(total) if isinstance(total, (float, int)) and 0 < total < 2**63 else None
+    phase = d["phase"][:100] if isinstance(d.get("phase"), str) else ""
+    started, initial = d.get("started"), d.get("initial", 0)
+    if not (isinstance(started, (int, float)) and 0 < started <= mt and isinstance(initial, int) and 0 <= initial <= done):
+        started, initial = None, 0
+    identity = [phase, total, started]
+    prior = seen.get("points") if isinstance(seen, dict) and seen.get("stage") == identity else []
+    pts = progress_points(prior, mt, done)
+    if started:
+        pts = [[started, initial], [mt, done]]
     tl = [[time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a)), n] for a, n in pts]
-    return dict(start=None, end=tl[-1][0], epochs_done=done, total=int(total) if isinstance(total, (int, float)) else None, tl=tl), pts
+    return dict(start=None, end=tl[-1][0], epochs_done=done, total=total, tl=tl, phase=phase), dict(stage=identity, points=pts)
 
 
 def progress_points(seen, mt, done):
@@ -618,6 +630,8 @@ def progress_points(seen, mt, done):
 
 def good_points(seen):
     """Points as kept in PROGRESS_CACHE, damaged ones left out."""
+    if isinstance(seen, dict):
+        seen = seen.get("points")
     return [list(x) for x in (seen if isinstance(seen, list) else []) if isinstance(x, list) and len(x) == 2
             and all(isinstance(v, (int, float)) for v in x)]
 

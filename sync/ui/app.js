@@ -145,7 +145,7 @@
   function identity(t) {
     const i = t.key.indexOf("/");
     const split = i > 0 && t.key.length > 32;
-    const sub = [t.exp, split ? t.key.slice(i + 1) : t.title || t.step].filter(Boolean);
+    const sub = [t.phase || t.title || t.step, t.exp, split ? t.key.slice(i + 1) : null].filter(Boolean);
     return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":t.key},
       h("strong", null, split ? t.key.slice(0, i) : t.key), h("small", null, sub.join(" · ")));
   }
@@ -153,13 +153,13 @@
   function progress(t, now) {
     if (t.word === "done") return h("span", {class:"positive"}, icon("check", 14), "100%");
     if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? span(now - t.since) + " elapsed" : "—");
-    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total} rounds` : null}, meter(t.frac), pct(t.frac));
+    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(t.frac), pct(t.frac));
   }
   function eta(t, now) {
     if (t.word === "overdue") return state(t.word);
-    if (!t.eta) return h("span", {class:"muted"}, "—");
+    if (!t.eta || t.eta <= now) return h("span", {class:"muted"}, "—");
     return h("span", {class:"estimate"}, time(t.eta, now), h("small", null,
-      t.eta <= now ? "Due now" : "in " + span(t.eta - now)));
+      "in " + span(t.eta - now)));
   }
 
   function choice(title, options, value, change) {
@@ -199,8 +199,8 @@
       h("span", {class:"metric-name"}, icon(name, 18), title), h("strong", null, value), h("small", null, text));
     const estimate = !d.queue_ok ? "Unknown" : f.eta ? day(f.eta) : f.unknown || f.tasks ? "Unknown" : f.stuck ? "Blocked" : "Complete";
     const reason = [
-      f.tasks ? `${fmt(f.tasks)} tasks based on the last ${span(f.over)}` : "",
-      f.unknown ? `${f.unknown} without a baseline` : "",
+      f.tasks ? `${fmt(f.tasks)} tasks in the forecast` : "",
+      f.unknown ? `${f.unknown} not yet estimated` : "",
       f.stuck ? `${f.stuck} blocked` : "",
     ].filter(Boolean).join(" · ");
     const hours = Math.round(d.window / 3600);
@@ -222,7 +222,7 @@
     const blocked = ["failed","bad","missing","stopped"].filter(w => n[w]);
     const machineIssues = d.machines.filter(m => m.paused || m.stale || m.held.length);
     const issues = d.attention.map(a => {
-      const key = a.id.startsWith("overdue:") && a.id.slice(8);
+      const key = /^(?:idle|overdue):(.+)$/.exec(a.id)?.[1];
       return notice([key ? h("a", {href:taskLink(key)}, a.text) : a.text,
         a.since ? h("span", {class:"muted"}, " · Since ", time(a.since, d.now)) : null]);
     });
@@ -258,16 +258,6 @@
       }) : empty("No machines configured"));
   }
 
-  function steps(d, open) {
-    const busy = d.steps.filter(s => s.count.done !== s.total), finished = d.steps.filter(s => s.count.done === s.total);
-    const row = s => h("a", {class:"step-row", href:taskList([], {step:s.step})},
-      h("strong", null, s.step), meter((s.count.done || 0) / s.total),
-      h("span", null, fmt(s.count.done || 0), " / ", fmt(s.total)),
-      h("small", null, legend.order.filter(w => w !== "done" && s.count[w]).map(w => `${s.count[w]} ${said(w)}`).join(" · ") || "Complete"));
-    return h("section", {class:"panel steps"}, h("div", {class:"section-title"}, h("h2", null, "Progress by step")),
-      busy.map(row), finished.length ? h("details", {open}, h("summary", null, plural(finished.length, "completed step")), finished.map(row)) : null);
-  }
-
   const empty = text => h("p", {class:"empty muted"}, text);
   function Overview() {
     const root = h("div", {class:"overview"});
@@ -286,7 +276,7 @@
       running.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Running tasks"), count(rows.length),
         h("div", {class:"actions"}, toggle, jump(taskList(active), "View all"))),
         rows.length ? h("div", {class:"run-list"},
-          h("div", {class:"run-row headings"}, h("span", null,"Task"), h("span", null,"Machine"), h("span", null,"Progress"), h("span", null,"ETA ↓")),
+          h("div", {class:"run-row headings"}, h("span", null,"Task"), h("span", null,"Machine"), h("span", null,"Progress"), h("span", null,"Stage ETA ↓")),
           rows.slice(0, soon ? rows.length : 12).map(t => h("div", {class:"run-row"}, identity(t), h("span", {class:"where"}, label(t.where)),
             progress(t, doc.now), eta(t, doc.now), icon("right",15))),
           !soon && rows.length > 12 ? jump(taskList(active,{sort:"eta"}), "All running tasks") : null) :
@@ -298,10 +288,9 @@
         doc = d;
         const n = totals(d), issues = attention(d,n);
         const status = issues.length ? "Needs attention" : !d.checked ? "Awaiting first pass" : "All clear";
-        const open = root.querySelector(".steps details")?.open;
         document.title = `taskq · ${issues.length ? status : (n.running || 0) + " running"}`;
         const extras = [];
-        if (d.finish.unknown) extras.push(`${d.finish.unknown} without run history`);
+        if (d.finish.unknown) extras.push(`${d.finish.unknown} not yet estimated`);
         if (d.finish.stuck) extras.push(`${d.finish.stuck} blocked`);
         runs();
         if (!transfers.firstChild) transfers.append(empty("Reading transfers…"));
@@ -311,11 +300,11 @@
           issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
             h("summary",null,plural(issues.length-2,"more alert")), issues.slice(2)) : "",
           metrics(d,n),
-          h("div", {class:"columns"}, h("div", {class:"stack"}, running, d.steps.length ? steps(d,open) : null),
-            h("aside", {class:"stack"}, machines(d), transfers,
+          h("div", {class:"columns"}, h("div", {class:"stack"}, running, transfers),
+            h("aside", {class:"stack"}, machines(d),
               d.queue_ok && (d.finish.tasks || extras.length) ? h("div", {class:"forecast"}, h("strong", null, "Finish estimate"),
                 h("p", null, d.finish.eta ? [time(d.finish.eta,d.now), " · "] : null,
-                  `${plural(d.finish.tasks,"task")} based on the last ${span(d.finish.over)}.`,
+                  `${plural(d.finish.tasks,"task")} including dependent work. Uses runtime history, worker slots and transfers.`,
                   extras.length ? " Excludes " + extras.join(" and ") + "." : "")) : null)));
       },
       async secondary(seq) {
@@ -323,7 +312,7 @@
         try { d = await get("transfers"); } catch { /* The summary remains useful when transfers are unavailable. */ }
         if (seq !== S.seq) return;
         transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Transfers"), d ? count(d.transfers.length) : null, jump("#transfers","View all")),
-          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]));
+          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]), backupStatus(d));
       },
     };
   }
@@ -331,8 +320,8 @@
   // ---------------- task browser ----------------
   const collator = new Intl.Collator(undefined, {numeric:true});
   const COLS = [
-    ["key", "Task"], ["exp", "Experiment"], ["step", "Step"], ["word", "State"],
-    ["where", "Machine"], ["frac", "Progress"], ["eta", "ETA"], ["rank", "Queue"], ["nice", "Nice"], ["note", "Note"],
+    ["key", "Task"], ["exp", "Experiment"], ["word", "State"],
+    ["where", "Machine"], ["frac", "Progress"], ["eta", "Stage ETA"], ["rank", "Queue"], ["nice", "Priority"], ["note", "Note"],
   ];
 
   function compare(a,b) {
@@ -342,7 +331,8 @@
   }
 
   function Tasks(params) {
-    const f = Object.fromEntries(["q","machine","step","sort","dir"].map(k => [k,params.get(k) || ""]));
+    const f = Object.fromEntries(["q","machine","sort","dir"].map(k => [k,params.get(k) || ""]));
+    f.q ||= params.get("step") || "";
     if (!COLS.some(([k]) => k === f.sort)) f.sort = "";
     const w = params.get("word");
     const words = new Set(w && w !== "all" ? w.split(",").filter(Boolean) : []);
@@ -356,7 +346,7 @@
     const more = btn("more", "", () => { limit += PAGE; history.replaceState({limit}, ""); draw(); });
     const title = h("div"), warning = h("div");
     const reset = btn("jump", "Clear filters", () => {
-      f.q = f.step = f.machine = search.value = "";
+      f.q = f.machine = search.value = "";
       words.clear();
       change();
     });
@@ -397,16 +387,16 @@
       const select = (k, title, values) => choice(title, [["",title], ...[...new Set([...values, f[k]].filter(Boolean))].sort()
         .map(v => [v, k === "machine" ? label(v) : v])], f[k], value => { f[k] = value; change(); });
       const sorts = COLS.map(([id,text]) => [id, text + (id === f.sort && f.dir ? " ↓" : "")]);
-      filters.replaceChildren(select("machine","All machines",doc.tasks.map(t => t.where)), select("step","All steps",doc.tasks.map(t => t.step)),
+      filters.replaceChildren(select("machine","All machines",doc.tasks.map(t => t.where)),
         choice("Sort by", [["","Default order"], ...sorts], f.sort, k => { f.sort=k; f.dir=""; change(); }),
         btn("icon-btn", icon("sort"), () => { f.sort ||= "word"; f.dir = f.dir ? "" : "desc"; change(); }));
       filters.lastChild.setAttribute("aria-label","Reverse sort order");
       const terms = f.q.toLowerCase().split(/\s+/).filter(Boolean);
       const counts = {};
       const base = doc.tasks.filter(t => {
-        if ((f.machine && t.where !== f.machine) || (f.step && t.step !== f.step)) return false;
+        if (f.machine && t.where !== f.machine) return false;
         if (terms.length) {
-          const hay = [t.key,t.exp,t.step,t.title,label(t.where),t.where,t.note,said(t.word)].join(" ").toLowerCase();
+          const hay = [t.key,t.exp,t.phase,t.step,t.title,label(t.where),t.where,t.note,said(t.word)].join(" ").toLowerCase();
           if (!terms.every(q => hay.includes(q))) return false;
         }
         counts[t.word] = (counts[t.word] || 0) + 1;
@@ -422,11 +412,11 @@
       chips.replaceChildren(chip("",base.length), ...legend.order.filter(w => counts[w] || words.has(w)).map(w => chip(w,counts[w] || 0)));
       const rows = base.filter(t => !words.size || words.has(t.word)).sort(order);
       total.textContent = fmt(rows.length) + " of " + fmt(doc.tasks.length) + " tasks";
-      reset.hidden = !(words.size || f.q || f.step || f.machine);
+      reset.hidden = !(words.size || f.q || f.machine);
       const heading = (k,text) => h("button", {type:"button", "aria-label":"Sort by " + text, onclick:() => sort(k)},
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
       const headers = h("div", {class:"task-row headings"}, heading("key","Task"), heading("word","State"), heading("where","Machine"),
-        heading("frac","Progress"),heading("eta","ETA"), heading("rank","Queue"),heading("nice","Nice"));
+        heading("frac","Progress"),heading("eta","Stage ETA"), heading("rank","Queue"),heading("nice","Priority"));
       body.replaceChildren(headers, ...rows.slice(0,limit).map(t => h("div", {class:"task-row"},
         h("div", {class:"info"}, identity(t), t.note ? h("small",{class:"note",title:t.note},t.note) : null),
         state(t.word), h("span", {class:"where"}, label(t.where) || "—"),
@@ -466,14 +456,14 @@
         if (t) {
           if (t.where) rows.push(["Machine", h("a", {href:taskList([],{machine:t.where})}, label(t.where))]);
           if (t.exp) rows.push(["Experiment", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
-          rows.push(["Step", h("a", {href:taskList([],{step:t.step})},t.step)]);
+          rows.push(["Stage", t.phase || t.title || t.step]);
           if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
-          if (t.epochs != null) rows.push(["Rounds", t.total ? `${t.epochs} / ${t.total}` : t.epochs]);
-          if (t.eta) rows.push(["Expected finish",full(t.eta)]);
+          if (t.total) rows.push(["Completed", `${t.epochs} / ${t.total}`]);
+          if (t.eta > d.now) rows.push(["Stage finish",full(t.eta)]);
           if (t.since) rows.push(["Running since", [time(t.since,d.now)," · " + span(d.now-t.since)]]);
           if (t.last) rows.push(["Latest progress", [time(t.last,d.now)," · " + span(d.now-t.last) + " ago"]]);
           if (t.rank) rows.push(["Queue position","#" + fmt(t.rank)]);
-          if (t.nice != null) rows.push(["Nice", t.nice]);
+          if (t.nice != null) rows.push(["Priority", t.nice]);
           if (t.note) rows.push(["Note",t.note]);
         }
         root.replaceChildren(back, pageTitle("Task details",d,t ? state(t.word) : null),
@@ -498,19 +488,34 @@
     return Number((b / 1000 ** k).toFixed(k ? 2 : 0)) + " " + ["B","KB","MB","GB","TB"][k];
   }
 
+  function backupStatus(d) {
+    return (d?.backups || []).map(b => h("p", {class:"backup-status"},
+      h("strong", null, (d.labels[b.machine] || b.machine) + " backup · " + b.state),
+      h("small", null, [b.success ? "Last success " + full(b.success) : "No recent success recorded",
+        b.state !== "running" && b.next > d.now ? "Next " + time(b.next,d.now) : null].filter(Boolean).join(" · "))));
+  }
+
   function transfer(x, d, mini) {
     const speed = x.speed == null ? "Measuring…" : size(x.speed) + "/s";
     const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
     const batch = x.total > 0 && x.moved != null;
+    const same = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel);
+    const holder = same.find(y => !y.waiting && y.total != null);
+    const queued = same.filter(y => y.waiting).length;
+    const why = x.waiting === "staging" ? "Waiting for input staging" :
+      x.waiting === "foreground" ? "Paused for task transfers" : x.waiting ? "Waiting for transfer channel" : "";
+    const wait = why && holder ? why + " · #" + holder.id + " " + (holder.step || holder.name).replace(/^relay_/,"") : why;
+    const remaining = x.speed > 0 && batch && x.total > x.moved ? span((x.total-x.moved)/x.speed) : null;
     const facts = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
       ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
       ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
     return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null},
-      h("div", {class:"route"}, icon("transfers",18), h("strong",null,name), x.to ? [icon("arrow",14),d.labels[x.to] || x.to] : null,
+      h("div", {class:"route"}, icon("transfers",18), h("strong",null,name), x.channel || x.to ? [icon("arrow",14),d.labels[x.channel || x.to] || x.channel || x.to] : null,
         h("small",null,mini ? speed : "Job #" + x.id)),
       !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
-      batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
+      wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
         h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
+      !wait && batch && (queued || remaining) ? h("small",null,[remaining && remaining+" left in batch",queued ? queued+" waiting" : ""].filter(Boolean).join(" · ")) : null,
       mini ? h("small",null,size(x.sent) + " transferred in total") :
         [h("dl", {class:"facts"}, facts.map(([k,v]) => h("div",null,h("dt",null,k),h("dd",null,v)))),
           h("div",{class:"command"},h("code",null,"taskq jobs log " + x.id),copyButton("taskq jobs log " + x.id,"Copy command"))]);
@@ -524,7 +529,7 @@
         document.title = "taskq · Transfers";
         root.replaceChildren(pageTitle("Transfers",d,count(d.transfers.length)),
           d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
-            h("section", {class:"panel"}, empty("No active transfers")));
+            h("section", {class:"panel"}, empty("No active transfers")), backupStatus(d));
       },
     };
   }

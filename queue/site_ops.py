@@ -512,7 +512,7 @@ def op_push(A):
             os.makedirs(os.path.dirname(q), exist_ok=True)
             os.symlink(os.path.realpath(p), q)
             rels.append(r)
-        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"))
+        return T.push(A["to"], tmp, f"{troot}/{proto.ROOT[A['into']]}", sorted(rels), link=not A.get("copy"), inputs=A["into"] == "data")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

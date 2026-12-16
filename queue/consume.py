@@ -164,6 +164,8 @@ class Run:
         self.outdir, self.safe, self.jtag = outdir or "", safe or proto.safe(key), jtag or ""
         self.stalled, self.why, self.sid = stalled, why or "", sid
         self.ended, self.rc = False, None
+        self.activity, self.sampled, self.idle_since = None, 0, None
+        self.active_at = self.started
 
 
 class Worker:
@@ -202,7 +204,6 @@ class Worker:
         self.EARLY_FAIL = num("TASKQ_EARLY_FAIL", 600)
         self.FAIL_WINDOW = num("TASKQ_FAIL_WINDOW", 3600)
         self.STALL_MAX = num("TASKQ_STALL_MAX", 1800)
-        self.STALL_FAILS = proto.STALL_FAILS
         self.GIVEUP = num("TASKQ_GIVEUP", 180)
         self.BEAT = num("TASKQ_BEAT", proto.BEAT)
         self.STOP_POLL = num("TASKQ_STOP_POLL", proto.STOP_POLL)
@@ -404,52 +405,48 @@ class Worker:
     def task_log(self, r):
         return os.path.join(self.data, proto.TASK_LOGS, f"{r.safe}{proto.SAFE}{r.jtag or self.W}_{proto.LOG_PART}1.log")
 
-    def stalls(self, safe):
-        d, n = os.path.join(self.data, proto.TASK_LOGS), 0
-        cut = time.time() - proto.STALL_WINDOW
-        try:
-            for e in os.scandir(d):
-                if proto.is_part_log(e.name, safe) and e.stat().st_mtime > cut:
-                    with open(e.path, errors="replace") as f:
-                        n += sum(1 for ln in f if ln.startswith(proto.STALL_LINE))
-        except OSError:
-            pass
-        return n
-
     def limit(self, r):
         return r.quiet or self.STALL_MAX
 
-    def stall_why(self, r):
-        """The stall as this run's part log records it (proto.STALL_WHY), else as its limit gives it."""
-        try:
-            with open(self.task_log(r), errors="replace") as f:
-                got = [m.group(0) for ln in f if ln.startswith(proto.STALL_LINE) for m in [re.search(proto.STALL_WHY_RX, ln)] if m]
-        except OSError:
-            got = []
-        return got[-1] if got else proto.STALL_WHY.format(quiet=self.limit(r) // 60, limit=self.limit(r) // 60)
-
-    def release_stalled(self, r, ran):
-        key, n = r.key, self.stalls(r.safe)
-        if n >= self.STALL_FAILS:
-            say(f"{key} stalled again within {proto.span(proto.STALL_WINDOW)} ({n} times); recording a failure")
-            self.fail(key, f"{self.stall_why(r)}; stalled {n} times within {proto.span(proto.STALL_WINDOW)}", ran, r)
-        else:
-            self.tq("release", key)
-            self.exclude(key)
-
-    def quiet_since(self, r):
-        """Seconds since the task's log or output dir last changed; unreadable → None."""
-        now = int(time.time())
-        m = (out_of(["timeout", "20", "stat", "-c", "%Y", self.task_log(r)]) or "").strip()
-        if not m.isdigit():
-            return None
-        age, lim = now - int(m), self.limit(r)
-        if age < lim or not (r.outdir and os.path.isdir(r.outdir)):
-            return age
-        hit = out_of(["timeout", "60", "find", r.outdir, "-newermt", f"@{now - lim}", "-print", "-quit"])
-        if hit is None:
-            return None
-        return 0 if hit.strip() else age
+    def check_activity(self, r, now):
+        """An advisory only. Compare work by this process tree, not utilization of the entire node."""
+        limit = self.limit(r)
+        if now - r.sampled < min(limit, 60):
+            return
+        r.sampled = now
+        pids = set(tree(r.pid))
+        signature = []
+        for pid in sorted(pids):
+            st = C.proc_stat(pid)
+            if not st:
+                continue
+            io = []
+            try:
+                with open(f"/proc/{pid}/io") as f:
+                    io = [line for line in f if line.startswith(("rchar:", "wchar:"))]
+            except OSError:
+                pass
+            signature.append((pid, st[19], st[11:15], io))
+        for path in (self.task_log(r), r.outdir, os.path.join(r.outdir, proto.PROGRESS_FILE) if r.outdir else ""):
+            if path:
+                try:
+                    signature.append(os.stat(path).st_mtime_ns)
+                except OSError:
+                    pass
+        if not signature or r.activity is None or signature != r.activity:
+            r.active_at = now
+        r.activity = signature
+        if now - r.active_at >= limit and self.device == "gpu":
+            rows = out_of(["nvidia-smi", "pmon", "-c", "1", "-s", "u"], timeout=3) or ""
+            for line in rows.splitlines():
+                f = line.split()
+                if len(f) >= 4 and f[1].isdigit() and int(f[1]) in pids and f[3].isdigit() and int(f[3]):
+                    r.active_at = now
+                    break
+        idle = r.active_at if now - r.active_at >= limit else None
+        if idle and not r.idle_since:
+            say(f"{r.key}: no observed activity for {int(now-idle)} seconds; keeping the task running")
+        r.idle_since = idle
 
     # ---------- processes ----------
     def ended(self, r):
@@ -778,9 +775,6 @@ class Worker:
             del self.runs[pid]
             if r.why == "lost":
                 say(f"{key} stopped (the claim is no longer this job's; not releasing)")
-            elif r.why == "stall":
-                say(f"stalled {key} stopped; releasing, this job will not claim it again")
-                self.release_stalled(r, ran)
             elif r.stalled:
                 say(f"{key} stopped; releasing")
                 self.tq("release", key)
@@ -835,9 +829,6 @@ class Worker:
             del self.zomb[pid]
             if r.why == "lost":
                 say(f"unstoppable {r.key} finally stopped (the claim is no longer this job's; not releasing)")
-            elif r.why == "stall":
-                say(f"unstoppable {r.key} finally stopped; releasing")
-                self.release_stalled(r, 0)
             elif r.why == "signal":
                 sig = signame(r.rc) or "a signal"
                 say(f"{r.key} finally stopped; releasing and recording a failure (its run_task.sh was killed by {sig}, not by this worker)")
@@ -846,7 +837,7 @@ class Worker:
                 say(f"unstoppable {r.key} finally stopped; releasing")
                 self.tq("release", r.key)
 
-    def watch_stalls(self, now):
+    def watch_runs(self, now):
         for pid, r in list(self.runs.items()):
             if r.stalled:
                 if now - r.stalled >= self.GIVEUP:
@@ -856,27 +847,13 @@ class Worker:
                 elif now - r.stalled >= self.GIVEUP // 3:
                     self.stop_tree(r, signal.SIGKILL)
                 continue
-            lim = self.limit(r)
-            if now - r.started < lim:
-                continue
-            q = self.quiet_since(r)
-            if q is None or q < lim:
-                continue
-            oom, why = self.oom_note(r), proto.STALL_WHY.format(quiet=q // 60, limit=lim // 60)
-            say(f"{r.key}: {why} (log and output dir unchanged){oom}; treating it as stalled: stopping, releasing, claiming the next")
-            try:
-                with open(self.task_log(r), "a") as f:
-                    f.write(f"{proto.STALL_LINE} {ts()}: {why}, job {self.W} stopped it{oom}\n")
-            except OSError:
-                pass
-            r.stalled, r.why = now, "stall"
-            self.stop_tree(r)
+            self.check_activity(r, now)
 
     def beat(self, now):
         for r in self.all_runs():
             if r.why == "lost":
                 continue
-            if self.tq("beat", r.key, "--strict", quiet=True) != X["lost"]:
+            if self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True) != X["lost"]:
                 continue
             say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
             r.why = "lost"
@@ -922,7 +899,7 @@ class Worker:
             now = time.time()
             self.reap(now)
             now = time.time()
-            self.watch_stalls(now)
+            self.watch_runs(now)
             if not self.end:
                 self.end = self.end_of()
             if now - last_beat >= self.BEAT:

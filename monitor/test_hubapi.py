@@ -259,6 +259,10 @@ ok("sent: the batches finished plus what the one under way moved; batches: how m
 ok("a batch with no progress line yet: nothing moved, its size, no speed",
    (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
 ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] == 0, X[5])
+fake_job(6, "relay_stage", "site-slurm", at(100, "another tunnel transfer to site-slurm is running, waiting for it"))
+waiting = HA.transfers(NOW, JD)
+ok("show a task waiting for a backup on the same machine", waiting["transfers"][-1]["waiting"] == "transfer"
+   and waiting["transfers"][-1]["channel"] == "site-slurm" and waiting["backups"][0]["state"] == "running")
 ok("no jobs dir: no transfers", HA.transfers(NOW, os.path.join(JD, "nope"))["transfers"] == [])
 
 # A split hub renders from local queue rows and the most recent successful store check.

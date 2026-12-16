@@ -677,6 +677,10 @@ def cmd_beat(a):
             ci = claim_info(key)
             if owns(ci, a):
                 ci["beat"] = time.time()
+                if getattr(a, "idle_since", None):
+                    ci["idle_since"] = a.idle_since
+                else:
+                    ci.pop("idle_since", None)
                 ST().claim_put(key, ci)
             elif ci is not None or _no_claim(key):  # unreadable records do not count as lost
                 lost.append(key)
@@ -1330,6 +1334,8 @@ def _status(tasks, full, snapshot):
         ci = claim_info(t["key"]) or {}
         row = dict(t, spec=specs[t["key"]], state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                    assigned=ci.get("assigned"), beat=ci.get("beat"))
+        if ci.get("idle_since"):
+            row["idle_since"] = ci["idle_since"]
         row.pop("resolved", None)
         if ci.get("assigned") and ci.get("token"):
             row["claim_token"] = ci["token"]
@@ -1464,6 +1470,7 @@ def _parser(alias):
             p.add_argument("keys", nargs="+")
         else:
             p.add_argument("key")
+    sub.choices["beat"].add_argument("--idle-since", type=float, help=argparse.SUPPRESS)
     sub.choices["beat"].add_argument("--strict", action="store_true", help=f"some claims are no longer ours: print those keys and exit {LOST}")
     p = sub.choices["release"]
     p.add_argument("--lock-wait", type=float, help="wait at most this many seconds for the lock (default same as other commands; workers use a short one when stopped)")

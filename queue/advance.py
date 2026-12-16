@@ -120,7 +120,7 @@ def plan(s):
             busy.add(root)
             nice = prev["nice"]
         else:
-            nice = i.step["nice"]
+            nice = queued.get(i.task, {}).get("nice", i.step["nice"])
         todo.append(dict(op="add", id=k, nice=nice, params=i.spec["params"], resolved=i.spec, queued=k in queued))
     for i in inst.values():
         if i.id in flow.external or not (i.step and i.step.get("temp")) or i.id not in done:
