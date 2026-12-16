@@ -169,9 +169,9 @@ def op_list(A):
         for p in glob.glob(os.path.join(os.path.dirname(os.path.join(D, outs[0])), x)):
             if os.path.isfile(p) and not os.path.islink(p):
                 add(p)
-    pre = proto.safe(A["key"]) + proto.SAFE
-    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(pre) + "*")):
-        if proto.SAFE not in os.path.basename(p)[len(pre):]:
+    sk = proto.safe(A["key"])
+    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(sk + proto.SAFE) + "*")):
+        if proto.is_part_log(os.path.basename(p), sk):
             add(p)
     miss = done_missing(D, outs[0], A["done"])
     return dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
@@ -223,9 +223,8 @@ def op_drop(A):
                 n += 1
         except Bad:
             continue
-    pre = A["logs"] + proto.SAFE
-    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(pre) + "*")):
-        if proto.SAFE not in os.path.basename(p)[len(pre):]:
+    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(A["logs"] + proto.SAFE) + "*")):
+        if proto.is_part_log(os.path.basename(p), A["logs"]):
             os.remove(p)
     return n
 

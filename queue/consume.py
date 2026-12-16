@@ -405,7 +405,7 @@ class Worker:
         cut = time.time() - proto.STALL_WINDOW
         try:
             for e in os.scandir(d):
-                if e.name.startswith(safe + proto.SAFE) and e.stat().st_mtime > cut:
+                if proto.is_part_log(e.name, safe) and e.stat().st_mtime > cut:
                     with open(e.path, errors="replace") as f:
                         n += sum(1 for ln in f if ln.startswith(proto.STALL_LINE))
         except OSError:
@@ -417,10 +417,9 @@ class Worker:
 
     def stall_why(self, r):
         """The stall as this run's part log records it (proto.STALL_WHY), else as its limit gives it."""
-        rx = re.escape(proto.STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")
         try:
             with open(self.task_log(r), errors="replace") as f:
-                got = [m.group(0) for ln in f if ln.startswith(proto.STALL_LINE) for m in [re.search(rx, ln)] if m]
+                got = [m.group(0) for ln in f if ln.startswith(proto.STALL_LINE) for m in [re.search(proto.STALL_WHY_RX, ln)] if m]
         except OSError:
             got = []
         return got[-1] if got else proto.STALL_WHY.format(quiet=self.limit(r) // 60, limit=self.limit(r) // 60)

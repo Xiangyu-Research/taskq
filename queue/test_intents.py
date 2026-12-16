@@ -4,7 +4,7 @@ with the fixture config; no executor is contacted (the pass carries stops there)
   1. rm: unclaimed removed at once; in use stopped in the hub queue only, removed once released; resumed meanwhile: dropped;
   2. move: stop, release, resume, sent only to the target (only()), done once assigned there; refusals; drop undoes the stop;
   3. dry passes change nothing; a move past its deadline expires, alerting only while its task is still held or stopped; rm --exp: -n
-     lists, --only.
+     lists, --only (a malformed one refused).
     python3 queue/test_intents.py
 """
 import os
@@ -186,5 +186,11 @@ rest = keys()
 ok("rm --exp --only: free ones of those params removed, the one in use left for an rm intent, the others stay",
    rc == 0 and f0 in rest and f1 not in rest and sorted(rest) == sorted(k for k in before if k != f1) and it_of(f0, "rm")["state"] == I.ACTIVE, rest)
 ok("taskq intents --json lists the active ones", I.rows() and all(r["state"] == I.ACTIVE for r in I.rows()))
+before = keys()
+b = io.StringIO()
+with contextlib.redirect_stderr(b):
+    rc = cli("rm", "--exp", "arch_m", "--only", "frag")
+ok("rm --exp with a malformed --only: refused with the reason, nothing removed",
+   rc == 2 and "--only needs param=value" in b.getvalue() and keys() == before, (rc, b.getvalue()))
 
 fixture.finish()
