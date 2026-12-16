@@ -107,10 +107,10 @@ def _put(dst, written, rel, srcp):
 
 
 def _rel(spec, what, r, depth=1):
-    r = os.path.normpath(r)
-    if r.startswith("/") or ".." in r.split("/") or len(r.split("/")) < depth:
+    n = C.rel_under(r, depth)
+    if n is None:
         raise RelayError(f"{spec['key']}: bad {what} {r} (must be inside the data dir{', at least two levels' if depth > 1 else ''})")
-    return r
+    return n
 
 
 def export_ws(spec, root):

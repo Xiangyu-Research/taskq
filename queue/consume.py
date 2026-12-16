@@ -21,6 +21,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import common as C  # noqa: E402
 import proto  # noqa: E402
 
 CORE = cfg.CORE
@@ -61,23 +62,18 @@ def out_of(cmd, timeout=60, any_rc=False, **kw):
     return r.stdout if r.returncode == 0 or any_rc else None
 
 
+def _pst(st):
+    return st[0], int(st[1]), int(st[2]), int(st[3])
+
+
 def pstat(pid):
     """→ (state, ppid, process group, session); None when there is no such process."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            s = f.read()
-    except OSError:
-        return None
-    r = s[s.rindex(")") + 2:].split()
-    return r[0], int(r[1]), int(r[2]), int(r[3])
+    st = C.proc_stat(pid)
+    return _pst(st) if st else None
 
 
 def procs():
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            st = pstat(int(d))
-            if st:
-                yield int(d), st
+    return ((p, _pst(st)) for p, st in C.proc_scan())
 
 
 def session_alive(sid):
@@ -596,16 +592,18 @@ class Worker:
 
     # ---------- GPU records ----------
     def nvsmi(self, *q, timeout=60):
-        return out_of(["nvidia-smi", *self.nvsel, *q], timeout=timeout)
+        """common.gpu_query on this worker's GPUs (nvsel) → rows, or None when nvidia-smi cannot tell."""
+        return C.gpu_query(*self.nvsel, *q, timeout=timeout)
 
     def monitor(self):
         while not self.mon_stop.is_set():
-            try:
-                with open(self.gpucsv, "a") as f:
-                    subprocess.run(["nvidia-smi", *self.nvsel, "--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu",
-                                    "--format=csv,noheader"], stdout=f, stderr=subprocess.DEVNULL, timeout=60)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            rows = self.nvsmi("--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu", "--format=csv,noheader")
+            if rows:
+                try:
+                    with open(self.gpucsv, "a") as f:
+                        f.write("".join(", ".join(r) + "\n" for r in rows))
+                except OSError:
+                    pass
             self.mon_stop.wait(60)
 
     # ---------- starting training ----------
@@ -905,16 +903,12 @@ class Worker:
             f"memory {self.mem_mb}M ({self.task_cpus} CPUs per training), envs {self.envs}, time limit {lim}, code {self.commit}")
         self.gpu_gb = None
         if self.device == "gpu":
-            sys.stdout.flush()
-            try:
-                subprocess.run(["nvidia-smi", *self.nvsel, "--query-gpu=index,name,memory.total", "--format=csv,noheader"],
-                               stderr=subprocess.DEVNULL, timeout=60)  # record the GPU model in the log
-            except (OSError, subprocess.SubprocessError):
-                pass
+            for r in self.nvsmi("--query-gpu=index,name,memory.total", "--format=csv,noheader") or []:
+                print(", ".join(r), flush=True)
             threading.Thread(target=self.monitor, daemon=True).start()
-            g = ((self.nvsmi("--query-gpu=memory.total", "--format=csv,noheader,nounits") or "").split("\n")[0]).strip()
-            if g.isdigit():
-                self.gpu_gb = (int(g) + 512) // 1024
+            rows = self.nvsmi("--query-gpu=memory.total", "--format=csv,noheader,nounits")
+            if rows and rows[0][0].isdigit():
+                self.gpu_gb = (int(rows[0][0]) + 512) // 1024
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
         last_beat = time.time()

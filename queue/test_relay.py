@@ -1682,7 +1682,7 @@ def test_e2e_path(pre):
     ok("cleanup: with enough free space nothing goes; below the soft limit the cold inputs are removed (empty parents too) and leave cold; "
        "the other task's inputs stay")
 
-    for bad in ("/etc", "a/../../x", "in"):
+    for bad in ("/etc", "a/../../x", "in", "a/b/../c/d", "a/b/..", ""):
         try:
             ST.safe_rel(bad)
             raise AssertionError(bad)

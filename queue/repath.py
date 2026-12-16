@@ -10,6 +10,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import common as C  # noqa: E402
 import proto as P  # noqa: E402
 import ws  # noqa: E402
 
@@ -156,10 +157,7 @@ def links(top, mv, apply):
                     if t2:
                         out.append((e.path, t2))
                         if apply:
-                            import ws_merge as W
-                            tmp = W.tmp_of(e.path)
-                            os.symlink(t2, tmp)
-                            os.replace(tmp, e.path)
+                            C.atomic_link(t2, e.path)
                 elif e.is_dir(follow_symlinks=False):
                     go(e.path)
     go(top)
@@ -186,7 +184,7 @@ def files(wss, mv, apply):
             if n:
                 res["linked"].append(f)
                 if apply:
-                    W.write(f, json.dumps(sorted(new)))
+                    C.atomic_write(f, json.dumps(sorted(new)))
         try:
             text = open(os.path.join(d, P.WS_FILE), encoding="utf-8").read().splitlines()
         except OSError:
@@ -209,7 +207,6 @@ def main(argv):
     if a.apply and not os.path.isdir(new):
         ap.error(f"{new} is not a dir: move the tree first")
     import cfg
-    import common as C
     import db as D
     cfg.use_config()
     mv = Mover(old, new)

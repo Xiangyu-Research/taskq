@@ -166,6 +166,22 @@ def hub_side():
     ok("put_files / files_of: a sorted list of input files stored once by id; a list no record names stays until sweep_files")
 
 
+def strict_paths():
+    import site_ops as SO
+    from taskq_api import RelayError
+    for bad, depth in (("a/..", 1), ("a/b/../c", 1), ("a/b/../c/d", 2), ("/etc", 1), ("/a/b", 2), ("", 1), (".", 1), ("./", 1),
+                       ("..", 1), ("a", 2)):
+        for fn, err in ((SO.rel_ok, SO.Bad), (G.safe_rel, RelayError)):
+            try:
+                fn(bad, depth) if fn is SO.rel_ok else fn(bad)
+                raise AssertionError((fn.__name__, bad))
+            except err as e:
+                assert "bad path" in str(e), e
+    assert SO.rel_ok("a/./b//c", 2) == "a/b/c" and G.safe_rel("a/b/") == "a/b" and SO.rel_ok("a") == "a"
+    ok("site_ops.rel_ok and relay_store.safe_rel: a .. anywhere (also one that normalises away), absolute, empty or the data dir "
+       "itself are refused with their own error; clean paths come back normalised")
+
+
 def push_local(tmp):
     """push from a store root to the hub machine (ssh None: a local copy), into data and pkgs."""
     import mtab as M
@@ -201,6 +217,7 @@ def main():
         have_place(tmp)
         gc_local(tmp)
         hub_side()
+        strict_paths()
         push_local(tmp)
         pull_listing(tmp)
     finally:

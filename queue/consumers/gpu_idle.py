@@ -3,8 +3,9 @@ has no one else's processes and others' memory on it is <= 500 MiB; otherwise do
 state changes, or every 30 minutes). When nvidia-smi cannot tell (missing, failing, timing out, unreadable output) the GPU does not
 count as free either."""
 import os
-import subprocess
 import time
+
+import common as C
 
 
 def active(w):
@@ -35,12 +36,7 @@ def admit(w):
 
 
 def _smi(gpu, *q):
-    """nvidia-smi -i gpu's output; None when it cannot tell (missing, timed out, failed)."""
-    try:
-        r = subprocess.run(["nvidia-smi", "-i", gpu, *q], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 else None
+    return C.gpu_query("-i", gpu, *q)
 
 
 def probe(cvd):
@@ -49,23 +45,22 @@ def probe(cvd):
     "unknown" when nvidia-smi cannot tell (missing, failed, timed out, unreadable output), why says which."""
     n = 0
     for g in [x.strip() for x in cvd.split(",") if x.strip()]:
-        out = _smi(g, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
-        if out is None:
+        rows = _smi(g, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
+        if rows is None:
             return "unknown", f"nvidia-smi failed for GPU {g}"
-        a = [x.strip() for x in (out.split("\n") + [""])[0].split(",")]
+        a = rows[0] if rows else []
         if len(a) != 2 or not (a[0].isdigit() and a[1].isdigit()):
-            return "unknown", f"nvidia-smi gave {out.strip()[:60]!r} for GPU {g}"
+            return "unknown", f"nvidia-smi gave {'; '.join(', '.join(r) for r in rows)[:60]!r} for GPU {g}"
         used = int(a[1])
         apps = _smi(g, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
         if apps is None:
             return "unknown", f"nvidia-smi failed listing the processes on GPU {g}"
         mine = 0
-        for ln in apps.split("\n"):
-            b = [x.strip() for x in ln.split(",")]
+        for b in apps:
             if not b[0]:
                 continue
             if not b[0].isdigit():
-                return "unknown", f"nvidia-smi listed {ln.strip()[:60]!r} on GPU {g}"
+                return "unknown", f"nvidia-smi listed {', '.join(b)[:60]!r} on GPU {g}"
             try:
                 if os.stat(f"/proc/{b[0]}").st_uid != os.getuid():
                     return "busy", ""

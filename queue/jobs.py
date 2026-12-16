@@ -34,6 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import common as C  # noqa: E402
 import proto as P  # noqa: E402
 
 F = P.JOB_FILES
@@ -60,20 +61,13 @@ def read_json(p):
 
 
 def write_json(p, o):
-    tmp = f"{p}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(o, f, ensure_ascii=False)
-    os.replace(tmp, p)
+    C.atomic_write(p, json.dumps(o, ensure_ascii=False))
 
 
 def ticks(pid):
     """Start time of process pid in clock ticks since boot (tells a reused pid apart), or None when it is not there."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            rest = f.read().rsplit(")", 1)[1].split()
-    except (OSError, IndexError):
-        return None
-    return None if rest[0] == "Z" else int(rest[19])
+    st = C.proc_stat(pid)
+    return None if not st or st[0] == "Z" else int(st[19])
 
 
 def alive(pt):
@@ -144,9 +138,7 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         except (OSError, ValueError):
             jid = 1
         jid = max([jid] + [i + 1 for i in ids(d)])
-        with open(nxt + ".tmp", "w") as f:
-            f.write(f"{jid + 1}\n")
-        os.replace(nxt + ".tmp", nxt)
+        C.atomic_write(nxt, f"{jid + 1}\n")
         write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
     subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid)], env=env, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -217,22 +209,7 @@ def stop(d, which, sig="TERM"):
 
 def group(pgid):
     """The live (not zombie) processes of process group pgid, from /proc → [pid]."""
-    out = []
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return out
-    for n in names:
-        if not n.isdigit():
-            continue
-        try:
-            with open(f"/proc/{n}/stat") as f:
-                rest = f.read().rsplit(")", 1)[1].split()
-        except (OSError, IndexError):
-            continue
-        if rest[0] != "Z" and int(rest[2]) == pgid:
-            out.append(int(n))
-    return sorted(out)
+    return sorted(p for p, st in C.proc_scan() if st[0] != "Z" and int(st[2]) == pgid)
 
 
 def stop_all(d, which):
