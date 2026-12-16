@@ -1,10 +1,11 @@
 """Workspace copies coming back (queue/ws.py): what was sent (proto.WS_SENT), the copy's listing over there and the workspace dir as it
 is now -> what to take, keep beside (proto.WS_FROM) or delete, and putting that in place with the done markers last. Stdlib, proto
 and common only: it runs on the store.
-An entry is [size, mtime ns] for a file or the target (relative to the workspace dir) for a link; absent is None. A link the
-workspace dir holds was sent as a link to the file or dir it points to, placed beside the copy over there; it never comes back."""
+An entry is [size, mtime ns] for a file or the target (relative to the workspace dir) for a link; absent is None. Links sent with
+the workspace stay as they were on the store. A new link inside the copy comes back as a relative link."""
 import json
 import os
+import re
 import shutil
 import stat
 
@@ -13,7 +14,7 @@ import proto as P
 
 
 class Unsent(Exception):
-    """The workspace dir holds something that cannot be sent."""
+    """The workspace cannot be sent or merged safely."""
 
 
 def own(rel):
@@ -23,18 +24,19 @@ def own(rel):
 
 
 def link_target(ws, rel):
-    """The symlink rel in the workspace dir ws -> the real path it points to: a readable file or dir outside ws that does not hold
-    ws, not hidden and not holding the home dir; a dangling link or anything else -> Unsent with the reason."""
+    """The symlink rel in the workspace dir ws -> the real path it points to: a file or dir in the copy or an external
+    input that does not hold ws or the home dir; a dangling link or anything else -> Unsent with the reason."""
     p = os.path.join(ws, rel)
     t, w = os.path.realpath(p), os.path.realpath(ws)
     if not os.path.exists(t):
         raise Unsent(f"{rel} is a link to {os.readlink(p)}, which does not exist: fix or remove the link")
-    if t == w or t.startswith(w + "/"):
-        raise Unsent(f"{rel} is a link into the workspace itself ({t}): only links to files and dirs outside it can be sent")
-    if w.startswith(t.rstrip("/") + "/"):
+    if C.under(w, t):
         raise Unsent(f"{rel} is a link to {t}, which holds the workspace: link something inside it instead")
     home = os.path.realpath(os.path.expanduser("~"))
-    if any(c.startswith(".") for c in t.split("/")) or home == t or home.startswith(t.rstrip("/") + "/"):
+    if C.under(t, w):
+        if C.under(p, t) or C.under(t, os.path.join(w, P.WS_DIR)):
+            raise Unsent(f"{rel} links to its parent or {P.WS_DIR}: {t}")
+    elif any(c.startswith(".") for c in t.split("/")) or C.under(home, t):
         raise Unsent(f"{rel} is a link to {t}: a hidden path or one holding the home dir is never sent")
     if not os.path.isdir(t) and not os.path.isfile(t):
         raise Unsent(f"{rel} is a link to {t}, which is not a regular file or dir")
@@ -85,19 +87,18 @@ def scan(ws, links=None):
         raise Unsent(f"no workspace dir {ws}")
     files, links = {}, {} if links is None else links
 
-    def raise_(e):
-        raise e
-    for dp, dns, fs in os.walk(ws, onerror=raise_):
-        if dp == ws and P.WS_DIR in dns:
-            dns.remove(P.WS_DIR)
-        for n in fs + dns:
-            p = os.path.join(dp, n)
-            rel = os.path.relpath(p, ws)
-            x = os.lstat(p)
-            if stat.S_ISLNK(x.st_mode):
-                links[rel] = link_target(ws, rel)
-            elif stat.S_ISREG(x.st_mode):
-                files[rel] = [x.st_size, x.st_mtime_ns]
+    for p, x in C.walk_files(ws, skip=(P.WS_DIR,)):
+        rel = os.path.relpath(p, ws)
+        if re.search(r"[\s\x00-\x1f\x7f*?\[]", rel):
+            raise Unsent(f"{rel!r}: no whitespace, control characters, *, ? or [ in the names inside a workspace")
+        if stat.S_ISLNK(x.st_mode):
+            links[rel] = link_target(ws, rel)
+        elif not stat.S_ISREG(x.st_mode):
+            raise Unsent(f"{rel} is not a regular file")
+        elif not os.access(p, os.R_OK):
+            raise Unsent(f"cannot read {rel}")
+        else:
+            files[rel] = [x.st_size, x.st_mtime_ns]
     return files
 
 
@@ -136,9 +137,9 @@ def plan(sent, dev, local):
         s, lo = sent.get(rel), local.get(rel)
         if same(d, s) or same(d, lo):
             continue
-        (take if lo is None and s is None or same(lo, s) else both).append(rel)
+        (take if lo == s else both).append(rel)  # both measured on the store, so use full mtime precision
     for rel, s in sorted(sent.items()):
-        if rel not in dev and same(local.get(rel), s):
+        if rel not in dev and local.get(rel) == s:
             gone.append(rel)
     return dict(take=take, both=both, gone=gone)
 
@@ -168,30 +169,41 @@ def dirs_up(ws, rels):
     return sorted(out)
 
 
-def apply(ws, inbox, p, dev, frm, logs=(), log_dirs=(), done=()):
+def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
     """Put plan p in place in the workspace dir ws: taken files from inbox/<rel> (same filesystem: renamed), links as relative links,
     changed-on-both-sides files and links beside their local version; deletions (and the dirs they empty); part logs (paths under
     inbox's sibling log dir, copied into each of log_dirs); flush all that; then the done markers (rels to ws, in order, the first
     last), flushed with their dirs; finally the sent list and the inbox go."""
     moved = []
 
-    def put(rel, dst):
+    def check(dst):
         q = os.path.join(ws, dst)
+        if via_link(ws, dst) or entry(q, ws) != local.get(dst):
+            raise Unsent(f"{dst} changed in {ws} while fetching; retry the merge")
+        return q
+
+    def put(rel, dst):
+        q = check(dst)
+        if rel != dst and local.get(dst) is not None:
+            if same(local[dst], dev[rel]):
+                return  # already placed by a partial merge
+            raise Unsent(f"{dst} already exists in {ws}; move it aside before retrying")
         if isinstance(dev[rel], str):
             C.atomic_link(os.path.relpath(os.path.join(ws, dev[rel]), os.path.dirname(q)), q)
             return
         src = os.path.join(inbox, rel)
-        if not os.path.exists(src) and same(entry(q, ws), dev[rel]):
-            return
         os.makedirs(os.path.dirname(q), exist_ok=True)
         os.replace(src, q)
         moved.append(q)
+    # Preflight before moving anything, then check each destination again right before changing it.
+    for r in p["take"] + [beside(r, frm) for r in p["both"]] + p["gone"]:
+        check(r)
     for rel in p["take"]:
         put(rel, rel)
     for rel in p["both"]:
         put(rel, beside(rel, frm))
     for rel in p["gone"]:
-        q = os.path.join(ws, rel)
+        q = check(rel)
         os.remove(q)
         d = os.path.dirname(q)
         while d != ws and d.startswith(ws + "/"):

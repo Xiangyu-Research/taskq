@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -108,6 +110,44 @@ AGENT_LITERALS = {"boot id"}
 
 
 class ProtoAlone(unittest.TestCase):
+    def test_dry_run(self):
+        for command in ("add", "submit"):
+            for flag in ("-n", "--dry-run"):
+                self.assertEqual(proto.hub_command(command, ["step", flag]), "read")
+                self.assertEqual(proto.hub_command(command, ["step", "--", flag]), "change")
+                self.assertIsNone(proto.hub_command(command, [flag, "--help"]))
+
+    def test_account_paths(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, TASKQ_HOME=""):
+            for name in ("config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "workflows", "executor", "store", "hub", "agent"):
+                self.assertEqual(proto.path(name), os.path.join(home, ".taskq", name))
+                self.assertEqual(proto.path(name, "file", expand=False), f"~/.taskq/{name}/file")
+            self.assertEqual(proto.hub_state_dir(), os.path.join(home, ".taskq/hub/state"))
+            self.assertEqual(os.listdir(home), [])  # path lookup alone is read-only
+            old = os.path.join(home, ".local/share/taskq")
+            os.makedirs(os.path.join(old, "bin"))
+            open(os.path.join(old, "bin/taskq"), "w").close()
+            self.assertEqual(proto.path("core"), old)
+            os.environ["TASKQ_HOME"] = "~/custom"
+            self.assertEqual(proto.path("core"), os.path.join(home, "custom"))
+
+    def test_shared_site_mount(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, TASKQ_CONFIG="/project/config"):
+            old, new = os.path.join(home, ".config/taskq"), os.path.join(home, ".taskq/config")
+            os.makedirs(old)
+            for name in ("machines.py", "live.json", "ntfy_topic", "ntfy_token"):
+                open(os.path.join(old, name), "w").close()
+            self.assertEqual(proto.path("config"), old)
+            self.assertEqual(proto.site_file(proto.HUB_PROJECT), os.path.join(old, "hub-project.json"))
+            os.makedirs(new)
+            self.assertEqual(proto.path("config"), old)
+            for name in ("machines.py", "live.json"):
+                open(os.path.join(new, name), "w").close()
+            self.assertEqual(proto.path("config"), new)
+            self.assertEqual(proto.site_file(proto.LIVE), os.path.join(new, "live.json"))
+            self.assertEqual(proto.site_file(proto.PUSH_TOPIC), os.path.join(old, "ntfy_topic"))
+            self.assertEqual(proto.site_file(proto.PUSH_TOKEN), os.path.join(old, "ntfy_token"))
+
     def test_stdlib_only(self):
         tree = ast.parse(read(os.path.join(HERE, "proto.py")))
         mods = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
@@ -243,6 +283,11 @@ class NoCopies(unittest.TestCase):
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent
         self.assertEqual({a: getattr(agent, a) for a in AGENT_COPIES}, {a: getattr(proto, p) for a, p in AGENT_COPIES.items()})
+        for key, (kind, template) in agent.FILES.items():
+            new, old = agent.file_paths(key, "m")
+            suffix = "/" + template.format("m")
+            self.assertEqual("~/" + new, proto.BASE_PATHS[kind] + suffix)
+            self.assertEqual("~/" + old, proto.LEGACY_DIRS["state" if kind == "logs" else kind] + suffix)
 
 
 if __name__ == "__main__":

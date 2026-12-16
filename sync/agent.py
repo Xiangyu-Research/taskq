@@ -8,7 +8,7 @@ protocol is in the README ("Agents").
     agent.py run <machine>           the agent itself (foreground; holds the lock)
     agent.py cron <machine> <python> [<agent.py>]  the one crontab line that keeps the agent running (marked "# taskq-agent
                                      <machine>"; replaces older lines with that mark); <agent.py> defaults to the installed one
-    agent.py path                    print where the agent is installed (~/.local/share/taskq-agent/agent.py)
+    agent.py path                    print where the agent is installed (~/.taskq/agent/agent.py)
     agent.py clock <machine>         set this machine's clock from stdin: JSON [[when, shell command], ...]
     agent.py stop <machine>          stop the running agent
     agent.py selftest                exit 0 (an update is checked with it before it is installed)
@@ -20,7 +20,7 @@ machine booted; the very first start, with no record of an earlier boot, runs no
 are made up for at most CATCHUP seconds back, each command once. Commands run in bash with the agent's clean environment
 in their own session, are not waited for, and their output goes to agent-<machine>.clock.log next to the agent log.
 
-Config: ~/.config/taskq/agent-<machine>.json {machine, url, key} (0600, written by taskq site agent install); TASKQ_AGENT_HOME
+Config: ~/.taskq/config/agent-<machine>.json {machine, url, key} (0600, written by taskq site agent install); TASKQ_AGENT_HOME
 overrides ~ (tests). Every request is signed with the machine's key (sign()); commands and code from the hub carry the hub's
 signature and are refused without it. Standard library only and Python 3.6 compatible: it runs on login nodes with an old python.
 """
@@ -53,7 +53,10 @@ MARK = "# taskq-agent"
 CATCHUP = 600  # seconds: after a gap (agent down, machine asleep), clock entries due within this long still run, once each
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
-CODE_REL = os.path.join(".local", "share", "taskq-agent", "agent.py")
+LEGACY = {"agent": ".local/share/taskq-agent", "config": ".config/taskq", "state": ".local/state/taskq", "logs": ".local/state/taskq"}
+FILES = {"code": ("agent", "agent.py"), "config": ("config", "agent-{}.json"), "clock": ("config", "agent-{}.clock.json"),
+         "lock": ("state", "agent-{}.lock"), "tick": ("state", "agent-{}.clock"),
+         "log": ("logs", "agent-{}.log"), "clock_log": ("logs", "agent-{}.clock.log")}
 
 
 def sign(key, *parts):
@@ -68,32 +71,57 @@ def home():
     return os.environ.get("TASKQ_AGENT_HOME") or os.path.expanduser("~")
 
 
+def locations(kind, filename):
+    """HOME-relative paths matching the core's account layout. The installer chooses on the target machine."""
+    return os.path.join(".taskq", kind, filename), os.path.join(LEGACY[kind], filename)
+
+
+def file_paths(key, machine=None):
+    kind, template = FILES[key]
+    return locations(kind, template.format(machine))
+
+
+def path(key, machine=None):
+    new, old = (os.path.join(home(), rel) for rel in file_paths(key, machine))
+    return old if not os.path.exists(new) and os.path.exists(old) else new
+
+
 def code_path():
-    return os.path.join(home(), CODE_REL)
+    return path("code")
 
 
 def conf_path(m):
-    return os.path.join(home(), ".config", "taskq", "agent-%s.json" % m)
+    return path("config", m)
 
 
 def lock_path(m):
-    return os.path.join(home(), ".local", "state", "taskq", "agent-%s.lock" % m)
+    return path("lock", m)
+
+
+def lock_paths(m):
+    # Old cron entries may still run the old agent. Both lock files matter, unless the directories are linked.
+    new, old = (os.path.join(home(), rel) for rel in file_paths("lock", m))
+    if not os.path.exists(old):
+        return [new]
+    if not os.path.exists(new):
+        return [old]
+    return [new] if os.path.samefile(new, old) else [new, old]
 
 
 def log_path(m):
-    return os.path.join(home(), ".local", "state", "taskq", "agent-%s.log" % m)
+    return path("log", m)
 
 
 def clock_path(m):
-    return os.path.join(home(), ".config", "taskq", "agent-%s.clock.json" % m)
+    return path("clock", m)
 
 
 def clock_state_path(m):
-    return os.path.join(home(), ".local", "state", "taskq", "agent-%s.clock" % m)
+    return path("tick", m)
 
 
 def clock_log_path(m):
-    return os.path.join(home(), ".local", "state", "taskq", "agent-%s.clock.log" % m)
+    return path("clock_log", m)
 
 
 def code_sha():
@@ -511,22 +539,36 @@ def clean_env():
 
 
 def hold_lock(m):
-    os.makedirs(os.path.dirname(lock_path(m)), exist_ok=True)
-    fd = os.open(lock_path(m), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    os.ftruncate(fd, 0)
-    os.write(fd, ("%d\n" % os.getpid()).encode())
-    return fd
+    """Hold every distinct lock for this machine until the process exits."""
+    held = []
+    for path in lock_paths(m):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        held.append(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            for f in held:
+                os.close(f)
+            return None
+    for fd in held:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+    return held
 
 
 def running_pid(m):
-    """Pid of the agent holding the lock, or None."""
+    """Pid of the agent holding a current or legacy lock, or None."""
+    for filename in lock_paths(m):
+        pid = lock_pid(filename)
+        if pid:
+            return pid
+    return None
+
+
+def lock_pid(path):
     try:
-        fd = os.open(lock_path(m), os.O_RDWR)
+        fd = os.open(path, os.O_RDWR)
     except OSError:
         return None
     try:
@@ -591,8 +633,7 @@ def main(argv):
         print(code_path())
         return 0
     if len(argv) >= 2 and argv[0] == "run":
-        fd = hold_lock(argv[1])
-        if fd is None:
+        if hold_lock(argv[1]) is None:
             return 0  # another agent for this machine already runs here
         Agent(argv[1]).loop()
     if len(argv) == 2 and argv[0] == "ensure":

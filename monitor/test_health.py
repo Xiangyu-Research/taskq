@@ -8,12 +8,14 @@ import os
 import time
 import sys
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
 import fixture  # noqa: E402
 fixture.use()
+os.environ["HOME"] = fixture.tmpdir()
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 os.environ["TASKQ_STATE"] = fixture.tmpdir()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "queue"))
@@ -37,6 +39,16 @@ PH = "site-res"  # the resident executor in the test config (ssh fake-res-host, 
 
 
 ok = fixture.ok
+
+with patch.dict(os.environ, HOME=fixture.tmpdir()):
+    H.mark_live()
+    live = H.proto.site_file(H.proto.LIVE)
+    ok("a project pass records its active directory", json.load(open(live))["repo"] == os.path.realpath(fixture.FIX))
+    with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch("project.origin", side_effect=AssertionError("project git")):
+        H.mark_live()
+        record = json.load(open(live))
+        ok("a standalone pass supersedes an old live project without consulting git",
+           record["repo"] is None and record["origin"] is None and record["t"] > 0, record)
 
 
 def ts(dt):
@@ -115,7 +127,7 @@ ok("the probe script: the GPU lines and GPU usage logs only when observing (a pr
    and "GPULOG" not in H.probe_script(H.M.machine(PH)))
 calls, scripts = [], {}
 saved = (H.run_on, H.RM.store_op, H.taskq.local_status)
-H.taskq.local_status = lambda: dict(enabled=True, tasks=[])  # hub queue
+H.taskq.local_status = lambda full=None: dict(enabled=True, tasks=[])  # hub queue
 RES_JOBS = [dict(id=4, name="gpu1", cmd="w", cwd="/", started=1.0, state="running", rc=None, ended=None, pid=42, stop=None)]
 RES_LINE = ["JOBS|" + json.dumps(RES_JOBS)]
 
@@ -483,6 +495,14 @@ ok("the store's bundle is updated first (relay.update_code, before gather), its 
 relay_calls.clear()
 H.main(["-n"])
 ok("a dry run (taskq plan) pushes no bundle", "code" not in relay_calls and "gather" in relay_calls)
+with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run", return_value=([], {})) as advance, \
+        patch.object(adv, "sync", create=True, return_value=[]) as sync:
+    with patch.object(cfg, "workflow_file", return_value=None):
+        H.main(["-n"])
+        ok("a workspace-only pass leaves previous experiment priorities alone", not advance.called and not sync.called)
+    with patch.object(cfg, "workflow_file", return_value="workflow.json"):
+        H.main(["-n"])
+        ok("a standalone workflow still advances steps and follows experiment priorities", advance.call_count == sync.call_count == 1)
 sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()

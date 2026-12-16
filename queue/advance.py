@@ -6,6 +6,7 @@ is newer than its done file; delete temp files once every user is done and fetch
 With advance off in .taskq.toml's [auto] only what would be queued is written. An error in the experiment table holds back only the instances it
 concerns and those after them (flow.blocked); it is reported as advance:flow. taskq plan shows what this pass would do (health.py -n).
 """
+import glob
 import os
 import sys
 
@@ -45,8 +46,8 @@ def fetching(s):
 
 
 def done_files(i):
-    """Every done alternative of a step instance (relative to the data dir)."""
-    return [f"{i.outputs[0]}/{a}" for d in proto.done_items(i.step["done"]) for a in d]
+    """Every literal done alternative, escaped for the store's probe and rm glob interface."""
+    return [glob.escape(f"{i.outputs[0]}/{a}") for d in proto.done_items(i.step["done"]) for a in d]
 
 
 def queue_params(i):
@@ -154,11 +155,11 @@ def plan(s):
     return todo, stuck
 
 
-def taskq_add(nice, params):
-    """Add to the hub queue (taskq.py add, in this process) -> (exit code, output)."""
+def add_steps(steps):
+    """Preflight all due steps and insert the valid ones in a single queue edit -> errors by key."""
     import taskq
-    rc, out, err = taskq.run(["add", "--nice", str(nice), "--recipe", *S.kv_args("command", params)])
-    return rc, (out + err).strip()
+    tasks = [dict(nice=t["nice"], recipe="command", params=t["params"], exp=None) for t in steps]
+    return taskq.add_tasks(tasks, preflight=True, partial=True)[2]
 
 
 def sync(dry=False, say=None, now=None):
@@ -205,19 +206,23 @@ def sync(dry=False, say=None, now=None):
 def run(s, dry=False, tq=None, store=None, say=None):
     """Called by health.py -> (list of what was done ("would ..." when only looking), stuck {problem id: explanation});
     say: a list that receives the lines for people (taskq plan prints them)."""
-    tq = tq or taskq_add
     store = store or RM.store_op
     todo, stuck = plan(s)
     live = cfg.auto("advance") and not dry
-    did, lines = [], []
+    did, lines, pending, failed = [], [], [], set()
     for t in todo:
         if t["op"] == "rerun":
             what = f"{t['id']}: delete the done files on the store and redo ({', '.join(t['files'])})"
             if live:
                 try:
-                    store("rm", dict(pats=t["files"]))
+                    pats = t["files"]
+                    store("rm", dict(pats=pats))
+                    left = store("probe", dict(pats=pats))
+                    if any(left.get(p, {}).get("n") != 0 for p in pats):
+                        raise RuntimeError("done files still present or not verified")
                     lines.append(f"redid {what}")
                 except RuntimeError as e:
+                    failed.add(t["id"])
                     stuck[alert_id("advance", "rerun", t["id"])] = f"{t['id']}: deleting done files failed ({e})"
             else:
                 lines.append(f"would redo {what}")
@@ -237,19 +242,22 @@ def run(s, dry=False, tq=None, store=None, say=None):
             else:
                 lines.append(f"would delete {what}")
             continue
-        if t["queued"]:
+        if t["queued"] or t["id"] in failed:
             continue  # a redo already in the queue can be claimed again once the done files are gone
-        what = f"{t['id']} (nice {t['nice']}): {t['params']['cmd']}"
-        if live:
-            rc, out = tq(t["nice"], t["params"])
-            if rc == 0:
-                did.append(t["id"])
-                lines.append(f"queued {what}")
-            else:
-                lines.append(f"error {t['id']}: {out[-200:]}")
-                stuck[alert_id("advance", "add", t["id"])] = f"{t['id']}: adding to the queue failed ({out[-200:]})"
+        pending.append(t)
+    errors = (tq or add_steps)(pending) if live and pending else {}
+    for t in pending:
+        k = t["id"]
+        what = f"{k} (nice {t['nice']}): {t['params']['cmd']}"
+        if k in errors:
+            out = errors[k][-200:]
+            lines.append(f"error {k}: {out}")
+            stuck[alert_id("advance", "add", k)] = f"{k}: adding to the queue failed ({out})"
+        elif live:
+            did.append(k)
+            lines.append(f"queued {what}")
         else:
-            did.append(f"would queue {t['id']}")
+            did.append(f"would queue {k}")
             lines.append(f"would queue {what}")
     lines += [f"not queued: {x}" for x in NOTES]
     if say is not None:

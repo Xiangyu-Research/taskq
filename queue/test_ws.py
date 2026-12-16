@@ -4,7 +4,7 @@ queue is a temp state dir and taskq.py add really runs.
   1. key round trip; a step's commands survive step_cmd (braces too), run one after another, and write the done marker only when all
      exit 0;
   2. load: a good pipeline file (defaults filled, size counted, .taskq left out); refused: unknown field, wrong type, no steps, empty
-     cmd, broken TOML, no pipeline file, a link into the workspace itself, bad characters in a name inside or in the path, the data dir
+     cmd, broken TOML, no pipeline file, a link to the workspace root, bad characters in a name inside or in the path, the data dir
      itself or a dir directly in it;
   3. submit: -n changes nothing; the first step without a done marker is queued (out_gb from the workspace size, nice kept); refused
      while a step is in the queue and not done, when every step is done, and for a broken workspace; quiet_min, hours and resumable
@@ -12,7 +12,7 @@ queue is a temp state dir and taskq.py add really runs.
   4. advance: the next step is queued only when the step is done, its copy has no relay record and the next key is not held or queued;
      dry only reports; a broken or shortened pipeline file -> a ws:pipeline problem, nothing queued;
   5. status, show --spec and the queue text name the step as "<label>, step i/n";
-  6. links and after: links to a file or dir outside are fine (not counted in the size), dangling ones, ones into the workspace, to
+  6. links and after: links to a file or dir outside are fine (not counted in the size), dangling ones, ones to the workspace root, to
      a dir holding it or to the data dir's top refused; after must name other workspaces; submit records the workspaces the links
      point into and refuses a cycle; the wait reasons (k/n steps done, none queued, a failed step, the last copy not removed, a
      pipeline file that does not read) and taskq show's line and suggestion;
@@ -161,8 +161,8 @@ why = refused(os.path.join(DATA, "proj/nopipe"))
 ok(f"load refuses: no pipeline file ({why})", why is not None and P.WS_FILE in why)
 W = workspace("proj/linked")
 os.symlink("train.py", os.path.join(W, "data.py"))
-why = refused(W)
-ok(f"load refuses: a link into the workspace itself ({why})", why is not None and "data.py" in why and "into the workspace itself" in why)
+w = ws.load(W, DATA)
+ok("an internal link is allowed and creates no dependency", w["links"]["data.py"] == os.path.join(W, "train.py") and not w["linked"])
 W = workspace("proj/spaced", files=(("sub/a b.txt", ""),))
 why = refused(W)
 ok(f"load refuses: whitespace in a name inside ({why})", why is not None and "a b.txt" in why)
@@ -335,7 +335,7 @@ ok(f"load: links to a file and a dir outside and into another workspace are fine
    and w["bytes"] == len('after = ["../wb"]\n' + SMALL) and w["after"] == [WB] and w["linked"] == [WB])
 write(os.path.join(DATA, "top.txt"), "t")
 for i, (what, target, word) in enumerate((("a dangling link", "nowhere.txt", "does not exist"),
-                                          ("a link into the workspace", P.WS_FILE, "into the workspace itself"),
+                                          ("a link to the workspace root", ".", "holds the workspace"),
                                           ("a link to a dir holding the workspace", os.path.join(DATA, "proj"), "holds the workspace"),
                                           ("a link to a file directly in the data dir", os.path.join(DATA, "top.txt"), "directly in it"))):
     W = workspace(f"proj/lk{i}", SMALL, files=())
@@ -433,4 +433,78 @@ r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "submit
 ok(f"bin/taskq submit: the value of --env stays as typed though a dir has that name ({r.returncode} {(r.stdout + r.stderr).strip()[-200:]})",
    r.returncode == 0 and "cpu, env w2," in r.stdout)
 
+# ---- 8. explicit TOML files, sequential parameter sweeps, shared directory protection ----
+root = workspace("proj/multi", '[[step]]\ncmd="true"\n')
+default = os.path.join(root, P.WS_FILE)
+sweep = write(os.path.join(root, "sweep.toml"), """
+[params]
+seed = [1, 2]
+variant = ["x", "y"]
+prefix = "two words"
+[[step]]
+name = "train"
+cmd = "echo {prefix:q} {seed} {variant} >> result"
+progress = "progress_json"
+[[step]]
+name = "evaluate"
+after = ["train"]
+cmd = "echo eval-{seed}-{variant} >> result"
+[[step]]
+name = "report"
+after = "evaluate"
+gather = true
+cmd = "echo report {seed_list:q} {variant_list:q} >> result"
+""")
+other = write(os.path.join(root, "other.toml"), '[[step]]\ncmd = "echo other"\n')
+ok("a directory and its explicit pipeline.toml have the same key, command and preview", submit(root, "-n") == submit(default, "-n"))
+keys = [ws.key_of(sweep, i) for i in range(1, 10)]
+rc, msg = submit(sweep, "-n")
+ok("an explicit file expands all parameter combinations, sequential steps and a single gather, with shell quoting",
+   rc == 0 and keys[0] in msg and keys[-1] in msg and "echo 'two words' 1 x" in msg and "report '1 2' 'x y'" in msg
+   and not os.path.exists(os.path.join(root, P.WS_DIR)) and keys[0] not in queue(), msg)
+r = subprocess.run([os.path.join(os.path.dirname(HERE), "bin", "taskq"), "submit", "sweep.toml", "-n"],
+                   cwd=root, capture_output=True, text=True, env=CLI)
+ok("bin/taskq submit FILE.toml resolves a relative file and previews the complete chain",
+   r.returncode == 0 and keys[0] in r.stdout and keys[-1] in r.stdout, r.stdout + r.stderr)
+rc, msg = submit(sweep, "--nice", 17)
+row = queue()[keys[0]]
+ok("a file has its own key and markers in the shared workspace, including progress in the spec",
+   rc == 0 and row["spec"]["ws"] == root and row["spec"]["out"] == "proj/multi"
+   and row["spec"]["progress"] == "progress_json" and row["spec"]["done"] == [P.WS_DONE + "/sweep.toml@1"]
+   and ws.title(row) == "sweep.toml, step 1/9 (train)", msg)
+ok("two files cannot run in the same workspace at the same time",
+   all(submit(p)[0] == P.EXIT["refused"] for p in (root, default, other, sweep)))
+rc, msg = ws.add(17, ws.step_params(other, 1, ws.load(other), DATA))
+ok("the queue lock rechecks collisions even when both submissions passed their initial checks",
+   rc == P.EXIT["refused"] and keys[0] in msg and ws.key_of(other, 1) not in queue(), msg)
+dependent = workspace("proj/dependent", 'after = ["../multi/sweep.toml"]\n[[step]]\ncmd = "true"\n')
+dep = ws.key_of(dependent, 1)
+ok("after accepts another pipeline file and counts its expanded steps",
+   "0/9 steps done" in ws.wait_reasons([dep], list(queue().values()), set())[dep])
+for i, key in enumerate(keys):
+    row = queue()[key]
+    assert row["nice"] == 17 and row["params"]["step"] == f"sweep.toml@{i+1}"
+    assert ws.key_of(*ws.step_source(root, row["params"]["step"])) == key
+    subprocess.run(["bash", "-c", row["spec"]["cmd"]], cwd=root, check=True)
+    assert ws.advance(snap(), relay={key}) == ([], {})
+    assert ws.advance(snap(), relay=set()) == (keys[i + 1:i + 2], {})
+expected = [line for seed in (1, 2) for variant in ("x", "y") for line in (f"two words {seed} {variant}", f"eval-{seed}-{variant}")]
+ok("later steps reread the right TOML and execute in product order; gather once at the end",
+   open(os.path.join(root, "result")).read().splitlines() == expected + ["report 1 2 x y"]
+   and ws.wait_reasons([dep], list(queue().values()), set()) == {})
+ok("one pipeline's done markers do not finish another or pipeline.toml",
+   submit(sweep)[0] == P.EXIT["ws_done"] and submit(default, "-n")[0] == 0 and submit(other)[0] == 0 and ws.key_of(other, 1) in queue())
+active = ws.key_of(other, 1)
+assert ws.wait_reasons([keys[0], active], [], {active}).keys() == {keys[0]}
+ok("if an old marker disappears, only one copy may be sent from the directory",
+   ws.wait_reasons([keys[0], active], [], set()).keys() == {active}
+   and ws.wait_reasons([keys[0]], [dict(queue()[active], state=P.S_CLAIMED)], set()).keys() == {keys[0]})
+for body, why in [('params={k=[]}', 'params.k'), ('params={k=[1,[2]]}', 'params.k'),
+                  ('params={k=1}\n[[step]]\ncmd="{missing}"', 'unknown {missing}'),
+                  ('[[step]]\ncmd="x"\nafter=["later"]', 'earlier step'),
+                  ('[[step]]\ncmd="x"\ngather=true', 'gather steps must come last'),
+                  ('[[step]]\ncmd="x"\nprogress="no_such_reader"', 'unknown progress')]:
+    bad = write(os.path.join(root, "bad.toml"), body + '\n[[step]]\nname="later"\ncmd="true"\n')
+    rc, msg = submit(bad, "-n")
+    ok("a bad pipeline is rejected before queueing: " + why, rc == P.EXIT["spec_refused"] and why in msg, msg)
 fixture.finish()

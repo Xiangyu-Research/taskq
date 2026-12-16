@@ -1,24 +1,34 @@
 #!/bin/bash
 set -euo pipefail
-T=${TASKQ_HOME:-$HOME/.local/share/taskq}
-: "${TASKQ_PROJECT:?set TASKQ_PROJECT (.env)}"
+case ${1:-run} in run|check) ;; *) exec "$@" ;; esac
+T=${TASKQ_HOME:-$HOME/.taskq/core}
+if [[ -z ${TASKQ_HOME:-} && ! -L $T && ! -f $T/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
+    T=$HOME/.local/share/taskq
+fi
+if [[ -z ${TASKQ_PROJECT:-} && -n ${HUB_PROJECT_ORIGIN:-} ]]; then
+    name=${HUB_PROJECT_ORIGIN%/}
+    name=${name##*/}; name=${name##*:}; name=${name%.git}
+    case $name in ''|.|..) echo "Cannot infer project name, set HUB_PROJECT in .env" >&2; exit 1 ;; esac
+    TASKQ_PROJECT=$HOME/.taskq/projects/$name
+    if [[ ! -L $TASKQ_PROJECT && ! -d $TASKQ_PROJECT/.git && -d $HOME/auto/$name/.git ]]; then
+        TASKQ_PROJECT=$HOME/auto/$name
+    fi
+fi
+mode=(--no-project)
+if [[ -n ${TASKQ_PROJECT:-} ]]; then mode=(--project "$TASKQ_PROJECT"); fi
 [[ -w $HOME ]] || { echo "$HOME is not writable by uid $(id -u): chown the home dir next to docker-compose.yml to HUB_UID:HUB_GID" >&2; exit 1; }
-case ${1:-run} in
-    run)
-        if [[ ! -d $T/.git ]]; then
-            mkdir -p "$(dirname "$T")"
-            git clone -q "${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}" "$T"
-        fi
-        bash "$T/install.sh"
-        if [[ ! -d $TASKQ_PROJECT/.git ]]; then
-            : "${HUB_PROJECT_ORIGIN:?set HUB_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
-            mkdir -p "$(dirname "$TASKQ_PROJECT")"
-            git clone -q --recurse-submodules "$HUB_PROJECT_ORIGIN" "$TASKQ_PROJECT"
-        fi
-        if [[ -n ${HUB_IDLE:-} ]]; then exec sleep infinity; fi
-        exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run ;;
-    check)
-        exec python3 "$T/bin/taskq" --project "$TASKQ_PROJECT" hub run --check ;;
-    *)
-        exec "$@" ;;
-esac
+if [[ ${1:-run} == check ]]; then
+    exec python3 "$T/bin/taskq" "${mode[@]}" hub run --check
+fi
+if [[ ! -d $T/.git ]]; then
+    mkdir -p "$(dirname "$T")"
+    git clone -q "${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}" "$T"
+fi
+TASKQ_HOME=$T bash "$T/install.sh"
+if [[ -n ${TASKQ_PROJECT:-} && ! -e $TASKQ_PROJECT/.git && ! -f $TASKQ_PROJECT/.taskq.toml ]]; then
+    : "${HUB_PROJECT_ORIGIN:?set HUB_PROJECT_ORIGIN (.env): $TASKQ_PROJECT is not cloned yet}"
+    mkdir -p "$(dirname "$TASKQ_PROJECT")"
+    git clone -q --recurse-submodules "$HUB_PROJECT_ORIGIN" "$TASKQ_PROJECT"
+fi
+if [[ -n ${HUB_IDLE:-} ]]; then exec sleep infinity; fi
+exec python3 "$T/bin/taskq" "${mode[@]}" hub run

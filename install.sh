@@ -1,12 +1,15 @@
 #!/bin/bash
-# Install taskq: clone to ${TASKQ_HOME:-~/.local/share/taskq}, link ~/.local/bin/taskq to its bin/taskq and its skills into
+# Install taskq: clone to ${TASKQ_HOME:-~/.taskq/core}, link ~/.local/bin/taskq to its bin/taskq and its skills into
 # ~/.claude/skills (skills/link.sh; only when ~/.claude exists). Repeating is fine:
 # an existing install is updated (taskq self update, pulls origin/main).
 #   bash install.sh
 #   curl -fsSL https://raw.githubusercontent.com/Xiangyu-Research/taskq/main/install.sh | bash
 # TASKQ_ORIGIN: clone source (default the GitHub repo).
 set -euo pipefail
-DEST=${TASKQ_HOME:-$HOME/.local/share/taskq}
+DEST=${TASKQ_HOME:-$HOME/.taskq/core}
+if [[ -z ${TASKQ_HOME:-} && ! -L $DEST && ! -f $DEST/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
+    DEST=$HOME/.local/share/taskq
+fi
 ORIGIN=${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}
 BIN=$HOME/.local/bin
 if [[ -d $DEST/.git ]]; then

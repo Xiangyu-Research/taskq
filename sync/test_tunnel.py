@@ -42,11 +42,12 @@ def cleanup():  # stop the server this test started even if the test fails midwa
 
 atexit.register(cleanup)
 HOME = os.path.join(T, "home")
-RWD = os.path.join(HOME, ".local/state/taskq/tunnel")  # work dir on the other side (plainhost)
+RWD = os.path.join(HOME, ".taskq/tmp/tunnel")  # work dir on the other side (plainhost)
 os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
-    f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\ncd "$HOME" && exec bash -c "$*"\n')
+    f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\n'
+            'if [[ -e "$HOME/no_receipt" && "$*" == *results.tsv* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
 os.makedirs(os.path.join(T, "bin"))
 with open(os.path.join(T, "bin", "curl"), "w") as f:
@@ -104,7 +105,7 @@ make(src, FILES)
 os.chmod(os.path.join(src, "a/b/y.bin"), 0o600)
 lst = os.path.join(T, "list")
 open(lst, "w").write("\n".join(FILES) + "\n")
-r = run("push", HOST, src, "st/pushed", lst)
+r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TASKQ_STATE=os.path.join(T, "hub-only")))
 dst = os.path.join(HOME, "st/pushed")
 ok("push exit code 0", r.returncode == 0)
 ok("push content and mtime match", same(src, dst, FILES))
@@ -325,7 +326,28 @@ os.utime(os.path.join(csrc, "top.json"), ns=(MT + 10, MT + 10))
 r = cp("-n", csrc, f"{HOST}:st/cp")
 ok("copy -n push: prints only the changed file (as it lands under DST), copies nothing", r.returncode == 0
    and r.stdout.splitlines() == ["proj/top.json", "would copy 1 files (0.00 GB), skip 6"] and os.stat(os.path.join(cpdst, "top.json")).st_mtime_ns == MT)
-os.utime(os.path.join(csrc, "top.json"), ns=(MT, MT))
+top = os.path.join(csrc, "top.json")
+dest = os.path.join(cpdst, "top.json")
+old = open(dest, "rb").read()
+open(top, "wb").write(bytes(x ^ 1 for x in old))
+os.utime(top, ns=(MT + 10, MT + 10))
+r = cp(top, f"{HOST}:st/cp/proj", env=dict(ENV, TUNNEL_TEST_BADMD5="top.json"))
+ok("copy: repeated failed checks leave the previous destination intact", r.returncode == 1 and open(dest, "rb").read() == old
+   and not os.path.exists(dest + ".tunnelpart"))
+r = cp(top, f"{HOST}:st/cp/proj", env=dict(ENV, TUNNEL_TEST_DROP="top.json"))
+ok("copy: retry replaces the old version even at the same size within one second",
+   r.returncode == 0 and "round 1" in r.stdout and same(csrc, cpdst, ["top.json"]))
+os.utime(top, ns=(MT, MT))
+r = cp(f"{HOST}:st/cp/proj/top.json", csrc)
+ok("copy pull uses the same exact mtime as the preview", r.returncode == 0 and same(csrc, cpdst, ["top.json"]))
+os.utime(top, ns=(MT, MT))
+receipt = os.path.join(HOME, "no_receipt")
+open(receipt, "w").close()
+try:
+    r = cp(top, f"{HOST}:st/cp/proj")
+finally:
+    os.unlink(receipt)
+ok("copy: even if every receipt is lost, the installed file survives", r.returncode == 1 and same(csrc, cpdst, ["top.json"]))
 r = cp("--exclude", "cache/", "--exclude", "*.log", csrc + "/", f"{HOST}:st/cp2")
 keep = [f for f in CP if not f.startswith(("cache/", "logs/"))]
 ok("copy push, a trailing / (the contents into DST), --exclude on any path component, with a trailing / directories only (the file sub2/cache stays)",
@@ -451,7 +473,7 @@ ok("site_ops.py backup: each dir to <into>/<its name> there, one @@JSON line wit
    and [(g["path"], g["same"], g["files"]) for g in got] == [(bsrc, 3, 0), (bws, 0, 1)] and same(bws, os.path.join(bk, "WS"), ["w.txt"]), r.stdout + r.stderr)
 r = subprocess.run([sys.executable, SITE_OPS, "backup"], input=json.dumps(dict(to=HOST, into=bk, paths=[os.path.join(T, "nosuch"), bws], data=T)),
                    capture_output=True, text=True, env=ENV)
-ok("site_ops.py backup: a dir missing here fails the operation after the others were copied, saying which",
+ok("site_ops.py backup: a missing directory fails the batch before copying",
    r.returncode != 0 and "nosuch is not a dir here" in r.stderr and "@@JSON" not in r.stdout, r.stdout + r.stderr)
 
 

@@ -1,10 +1,11 @@
 """Config field tables: machine table (MACHINES in machines.py), each machine's workers, the project file (.taskq.toml), experiment
 table (experiments and steps).
 Each entry is (type, default, one-line description). taskq check verifies against it (unknown fields are errors), taskq machines fields
-prints it, and a test checks the README config tables match it. Type names are in check.py's TYPES.
+prints it, and a test checks the README config tables match it. Type names are in TYPES below.
 """
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,7 +65,7 @@ PROJECT_FIELDS = {
     "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards over paths from the project root)"),
     "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
     "cron": ("cron", (), "[[time, subcommand(, machine)], ...]: taskq site setup puts each into the agent clock of its machine (default the hub), calling entry in that machine's repo (cloned from the hub repo's git origin when missing)"),
-    "state": ("str", "~/.local/state/taskq/", "state dir"),
+    "state": ("str", proto.HUB_STATE_DIR + "/", "state dir (also overrides account state when explicitly set)"),
     "name": ("str", "taskq", "prefix of push titles"),
     "glibc_floor": ("str?", None, "cap for env locks (micromamba solves and pip platforms); None = sites/envlock.py's GLIBC_FLOOR"),
     "auto": ("auto", {k: True for k in AUTO_SWITCHES}, "[auto] table: which automatic parts are on (each true unless set false): " + ", ".join(AUTO_SWITCHES)),
@@ -170,7 +171,8 @@ RECIPE_KEYS = ("params",)
 WS_FIELDS = {
     "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
     "step": ("steps", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
-    "after": ("strs", [], "workspace dirs (relative to this one, or absolute) that must have every step done before any step of this one is sent"),
+    "after": ("strs", [], "workspace dirs or pipeline files (relative to this dir, or absolute) that must finish before this pipeline is sent"),
+    "params": ("dict", {}, "template parameters: scalars and arrays, one run of the steps for every combination of array values"),
 }
 WS_STEP_FIELDS = {
     "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),
@@ -181,15 +183,30 @@ WS_STEP_FIELDS = {
     "place": _PLACE,
     "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),
     "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
+    "after": ("strs", [], "prerequisites by name; each must be an earlier step in this pipeline"),
+    "gather": ("bool", False, "run once after all parameter combinations; gather steps must come last"),
+    "progress": RECIPE_FIELDS["progress"],
     "quiet_min": _QUIET_MIN,
     "hours": _HOURS,
     "resumable": _RESUMABLE,
 }
 
 
+def strings(v):
+    """One string is one item, including when it contains path separators."""
+    return [v] if isinstance(v, str) else list(v or ())
+
+
 def defaults(table, entry):
     """Fill entry with the defaults of fields it omits (REQUIRED is not filled)."""
-    return {**{k: v[1] for k, v in table.items() if v[1] is not REQUIRED}, **entry}
+    out = {**{k: v[1] for k, v in table.items() if v[1] is not REQUIRED}, **entry}
+    for k, (kind, _, _) in table.items():
+        v = out.get(k)
+        if kind in ("strs", "strs?") and is_strs(v):
+            out[k] = strings(v)
+        elif kind == "strsmap" and TYPES[kind][0](v):
+            out[k] = {name: strings(x) for name, x in v.items()}
+    return out
 
 
 TABLES = {  # taskq machines fields prints these
@@ -199,6 +216,117 @@ TABLES = {  # taskq machines fields prints these
     "EXP_FIELDS": "experiments (EXPERIMENTS in each experiment table)",
     "STEP_FIELDS": "steps (after, group_after, FINAL in the experiment tables)",
     "RECIPE_FIELDS": "recipes (RECIPES in recipes.py)",
-    "WS_FIELDS": "a workspace's pipeline file (pipeline.toml at the top of the workspace dir)",
+    "WS_FIELDS": "a workspace's pipeline file (default pipeline.toml at the top of the workspace dir)",
     "WS_STEP_FIELDS": "the steps of a pipeline file ([[step]] tables)",
 }
+
+
+# ---------------- field types (the type names in schema.py's tables) ----------------
+def _tup(v, n=None):
+    return isinstance(v, (tuple, list)) and (n is None or len(v) == n)
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _regex(v):
+    try:
+        re.compile(v)
+        return isinstance(v, str)
+    except (re.error, TypeError):
+        return False
+
+
+def is_strs(v):
+    return isinstance(v, str) or _tup(v) and all(isinstance(x, str) for x in v)
+
+
+def _sched():
+    """Executor types (sites/executors.py)."""
+    import cfg
+    return list(cfg.executors().TYPES)
+
+
+def _window(v):
+    import switches
+    return switches.window_ok(v)
+
+
+class _Text:
+    """A description computed when shown."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __str__(self):
+        return self.f()
+
+
+TYPES = {  # type name -> (check, how to write it)
+    "str": (lambda v: isinstance(v, str), "a string"),
+    "str?": (lambda v: v is None or isinstance(v, str), "a string or None"),
+    "strs": (is_strs, "a string or a list of strings"),
+    "strs?": (lambda v: v is None or is_strs(v), "a string, a list of strings or None"),
+    "int": (lambda v: isinstance(v, int) and not isinstance(v, bool), "an integer"),
+    "int+": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1, "a positive integer"),
+    "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
+    "num?": (lambda v: v is None or _num(v), "a number or None"),
+    "bool": (lambda v: isinstance(v, bool), "True / False"),
+    "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
+    "window?": (_window, '("HH:MM", "HH:MM") with two different times, or None'),
+    "dict": (lambda v: isinstance(v, dict), "a dict"),
+    "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
+    "regex": (_regex, "a regex"),
+    "pair": (lambda v: _tup(v, 2) and all(_num(x) for x in v), "a 2-number tuple"),
+    "pair?": (lambda v: v is None or _tup(v, 2), "a 2-tuple or None"),
+    "triple?": (lambda v: v is None or _tup(v, 3) and all(_num(x) for x in v), "a 3-number tuple or None"),
+    "disk?": (lambda v: v is None or _tup(v, 3) and isinstance(v[0], str) and _num(v[1]) and (v[2] is None or _num(v[2])),
+              "(dir, GB, GB or None) or None"),
+    "roles": (lambda v: _tup(v) and is_strs(v) and set(v) <= {"hub", "store", "backup"}, "a tuple of hub, store, backup"),
+    "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
+    "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
+    "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
+    "strmaps": (lambda v: isinstance(v, dict) and all(TYPES["strmap"][0](x) for x in v.values()), "tables [<name>] of string = string"),
+    "strsmap": (lambda v: isinstance(v, dict) and all(is_strs(x) for x in v.values()), "a table of <name> = a string or a list of strings"),
+    "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
+    "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu"} and all(isinstance(o, dict) for o in v.values())
+             and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
+             "{gpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
+    "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
+    "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
+    "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),
+    "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "[[time, subcommand(, machine)], ...]"),
+}
+assert {t for tab in TABLES for t, _, _ in globals()[tab].values()} <= set(TYPES)
+
+
+def wrong_types(d, table):
+    """The fields of d (those in table) whose value is not of their type -> {field: what it must be}, in table order."""
+    return {k: TYPES[t][1] for k, (t, _, _) in table.items() if k in d and not TYPES[t][0](d[k])}
+
+
+def backup_errors(paths, data=None, local=False):
+    """Validate all destinations before the first transfer. Resolve links only on the store."""
+    if not is_strs(paths):
+        yield "expected a path or a list of paths"
+        return
+    seen, names = set(), set()
+    for path in strings(paths):
+        p = os.path.normpath(path)
+        name = os.path.basename(p)
+        if not os.path.isabs(path) or not name or (local and os.path.realpath(p) == "/"):
+            yield f"{path!r} must be an absolute path of a dir on the store other than /"
+            continue
+        if data and name == os.path.basename(data) and p != data:
+            yield f"{p} has the name of the store data dir {data}, whose archives go to <backup>/{name} there"
+        elif local and not os.path.isdir(p):
+            yield f"{p} is not a dir here on the store"
+        if name in names:
+            yield f"more than one path named {name}: each goes to <backup>/{name} there"
+        names.add(name)
+        for other in sorted(seen):
+            parent, child = sorted((p, other))
+            if child.startswith(parent + "/"):
+                yield f"{child} is inside {parent}, which is copied whole already"
+        seen.add(p)

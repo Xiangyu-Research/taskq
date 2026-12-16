@@ -30,23 +30,29 @@ python3 "$CORE/queue/spec.py" outputs --stdin <<< "$SPEC" | python3 -c '
 import json, os, sys
 core, ld, w = sys.argv[1:]
 sys.path.insert(0, os.path.join(core, "queue"))
-import fnmatch, proto as P
+import fnmatch, stat, proto as P, common as C
 o = json.load(sys.stdin)
 out = o["outs"][0]
 par = os.path.dirname(out)
-def files(d, keep=lambda n: True):
-    for top, _, names in os.walk(os.path.join(ld, d)):
-        for n in names:
-            p = os.path.join(top, n)
-            if keep(n) and not n.endswith(".tunnelpart") and os.path.isfile(p):
-                yield os.path.relpath(p, ld)
-got = {r for d in o["outs"] for r in files(d)}
-if par:
-    got |= {os.path.join(par, n) for n in os.listdir(os.path.join(ld, par)) if any(fnmatch.fnmatch(n, x) for x in o["extra"])
-            and os.path.isfile(os.path.join(ld, par, n))}
+got = set()
+for d in o["outs"]:
+    top = os.path.join(ld, d)
+    if d != out and not C.exists(top):  # optional fetch.also
+        continue
+    for p, st in C.walk_files(top):
+        if p.endswith(".tunnelpart"):
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            st = os.stat(p)
+        if stat.S_ISREG(st.st_mode):
+            got.add(os.path.relpath(p, ld))
+if par and o["extra"]:
+    for n in os.listdir(os.path.join(ld, par)):
+        if any(fnmatch.fnmatch(n, x) for x in o["extra"]) and stat.S_ISREG(os.stat(os.path.join(ld, par, n)).st_mode):
+            got.add(os.path.join(par, n))
 if o["logs"]:
     d, b = os.path.split(o["logs"])
-    if os.path.isdir(os.path.join(ld, d)):
+    if C.exists(os.path.join(ld, d)):
         got |= {os.path.join(d, n) for n in os.listdir(os.path.join(ld, d)) if n.startswith(b) and P.SAFE not in n[len(b):]}
 marks = {os.path.normpath(os.path.join(out, a)) for item in o["done"] for a in item} | {os.path.join(out, P.MANIFEST)}
 for name, rels in (("data", got - marks), ("markers", got & marks), ("all", got)):

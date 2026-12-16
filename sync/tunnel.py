@@ -95,20 +95,13 @@ def machines():
     return cfg.mtab()
 
 
-def state(*parts, **kw):
-    machines()
-    import cfg
-    return cfg.state(*parts, **kw)
-
-
 def account_state(*parts):
     """A path in this account's own state dir, the same whether or not this process runs inside an executor root
     (TASKQ_ROOT): the file server, its keys, agent mailboxes and transfer locks are one per account, shared by the hub's
     commands and store operations running from the hub machine's bundle."""
     machines()
     import cfg
-    base = os.environ.get("TASKQ_STATE") or cfg.state_home()
-    return os.path.expanduser(os.path.join(base, *parts))
+    return cfg.local_state(*parts)
 
 
 def ssh(name, cmd, check=True, input=None, timeout=300):
@@ -128,13 +121,13 @@ def md5_of(path):
     return m.hexdigest()
 
 
-def same(path, size, mtime):
-    """Whether path is a regular file (a symlink is not) with this size and mtime (ns, to the whole second): already there, not read."""
+def same(path, size, mtime, resolution=MTIME_RES):
+    """Match a regular file by size and mtime. Use whole seconds for scratch caches, exact nanoseconds for taskq copy."""
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_size == int(size) and st.st_mtime_ns // MTIME_RES == int(mtime) // MTIME_RES
+    return stat.S_ISREG(st.st_mode) and st.st_size == int(size) and st.st_mtime_ns // resolution == int(mtime) // resolution
 
 
 def settle(part, path):
@@ -660,13 +653,13 @@ def status_cmd(wd):
 
 def run_remote(name, mode, plan, serve, total):
     """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
-    results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else in the state dir."""
+    results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else under that account's tmp dir."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import proto
     m = entry(name)
     with open(__file__) as f:
         src = f.read()
-    base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else state("tunnel", expand=False)
+    base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
     script = "xfer.py"
     wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
     ssh(name, f"cat > {wd}/{script}", input=src)
@@ -715,7 +708,7 @@ def home_path(p):
     return os.path.join(os.path.expanduser("~"), os.path.expanduser(p))
 
 
-def local_copy(src, dst, files, link=False):
+def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
     """Executor on the same machine as this one: src/<rel> → dst/<rel> here directly, no tunnel. files {rel: (size, mtime_ns,
     ...)}: the source as stat'ed or listed (a source file no longer like that fails). A file there with that size and mtime
     is skipped (not read). link (push): a hard link when on the same filesystem, checked to be the source's inode and size;
@@ -729,7 +722,7 @@ def local_copy(src, dst, files, link=False):
             st = os.stat(a)
             if (st.st_size, st.st_mtime_ns) != (size, mtime):
                 raise IOError("changed since it was listed")
-            if same(b, size, mtime):
+            if same(b, size, mtime, resolution):
                 continue
             os.makedirs(os.path.dirname(b), exist_ok=True)
             if os.path.lexists(part):
@@ -788,11 +781,11 @@ def rounds(name, mode, serve, files, plan, got, still):
     return bad
 
 
-def push(name, src, dst, rels, link=True, backup=False):
+def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
-    match a few times (ROUNDS); return the ones still bad (deleted there). link: on the same machine, hard links where possible.
-    backup: a source file gone meanwhile is left out, and a bad file keeps what was there before (nothing is deleted there)."""
+    match a few times (ROUNDS); return the ones still bad. A missing receipt never deletes a destination file.
+    link: on the same machine, hard links where possible. backup: a source file gone meanwhile is left out."""
     files = {}
     for r in rels:
         try:
@@ -807,7 +800,7 @@ def push(name, src, dst, rels, link=True, backup=False):
     total = sum(v[0] for v in files.values())
     if local(name):
         log(f"local copy of {len(files)} files, {total / 1e9:.2f} GB to {dst}")
-        return local_copy(src, home_path(dst), files, link=link)
+        return local_copy(src, home_path(dst), files, link=link, resolution=resolution)
     lk = take_lock(name)
     serve = Session(files, src=src)
     try:
@@ -816,21 +809,18 @@ def push(name, src, dst, rels, link=True, backup=False):
         t0 = time.time()
 
         def still(bad, res):
-            bad = [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
-            if bad:
-                gone = [g for r in bad for g in ((r + ".tunnelpart",) if backup else (r, r + ".tunnelpart"))]
-                ssh(name, "cd " + core().q(dst) + " && rm -f -- " + " ".join(shlex.quote(g) for g in gone), check=False)
-            return bad
-        bad = rounds(name, "_fetch", serve, files, dict(base=url, token=serve.token, root=dst, npar=NPAR), serve.sent, still)
+            return [r for r in bad if not (res.get(r) == "=" or r in res and res[r] == (serve.sent.get(r) or md5_of(os.path.join(src, r))))]
+        plan = dict(base=url, token=serve.token, root=dst, npar=NPAR, resolution=resolution)
+        bad = rounds(name, "_fetch", serve, files, plan, serve.sent, still)
     finally:
         serve.close()
         lk.close()
     dt = time.time() - t0
-    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched (deleted); {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
+    log(protocol().XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
     return bad
 
 
-def pull(name, src, dst, items):
+def pull(name, src, dst, items, resolution=MTIME_RES):
     """src/<rel> on machine name → dst/<rel> here. items: [(rel, size, mtime_ns)] as listed there (a file no longer like that
     fails). A file here with that size and mtime is skipped; a received one gets that mtime. Retry files that did not
     arrive a few times (ROUNDS); return the ones still missing."""
@@ -838,8 +828,8 @@ def pull(name, src, dst, items):
     os.makedirs(dst, exist_ok=True)
     if local(name):
         log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB from {src}")
-        return local_copy(home_path(src), dst, files)
-    files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v)}
+        return local_copy(home_path(src), dst, files, resolution=resolution)
+    files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
     if not files:
         return []
     total = sum(v[0] for v in files.values())
@@ -1081,7 +1071,7 @@ def remote_fetch(plan):
         if rel in drop:
             print(f"failed {rel}: test", flush=True)
             return
-        if same(p, size, mtime):
+        if same(p, size, mtime, plan.get("resolution", MTIME_RES)):
             digest = "="
         else:
             def get():
@@ -1091,19 +1081,22 @@ def remote_fetch(plan):
                 if n != size:
                     raise IOError(f"received only {n} / {size} bytes")
                 return md5_of(part), curl(rel, "md5=1").strip()
-            got = retry(get, rel)
-            if got is None:
-                return
-            digest, sent = got
-            if rel == bad:
-                digest = "0" * 32
-            if digest != sent:
-                os.unlink(part)
-                print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
-                return
-            os.chmod(part, mode & MODE_BITS)
-            os.utime(part, ns=(mtime, mtime))
-            settle(part, p)
+            try:
+                got = retry(get, rel)
+                if got is None:
+                    return
+                digest, sent = got
+                if rel == bad:
+                    digest = "0" * 32
+                if digest != sent:
+                    print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
+                    return
+                os.chmod(part, mode & MODE_BITS)
+                os.utime(part, ns=(mtime, mtime))
+                settle(part, p)
+            finally:
+                if os.path.lexists(part):
+                    os.unlink(part)
         with lock:
             out.write(f"{rel}\t{digest}\n")
             out.flush()
@@ -1241,7 +1234,7 @@ def copy_main(argv):
         return 0
     bad = []
     if todo:
-        bad = pull(name, sroot, dpath, [(r, *src[r]) for r in todo]) if rs else push(name, sroot, dpath, todo)
+        bad = pull(name, sroot, dpath, [(r, *src[r]) for r in todo], resolution=1) if rs else push(name, sroot, dpath, todo, resolution=1)
     print(f"copied {len(todo) - len(bad)} files ({gb:.2f} GB), skipped {len(src) - len(todo)}, {len(bad)} missing or mismatched")
     return 1 if bad else 0
 

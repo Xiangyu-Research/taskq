@@ -9,14 +9,10 @@ def active(w):
 
 
 def setup(w):
-    e = os.environ
     x = w.table_worker(lambda x: x["id"] == w.W)
     if x.get("cpus") and 0 < int(x["cpus"]) < w.ncpu:
         w.ncpu = int(x["cpus"])
     w.slots = int(x.get("slots") or 1)
-    cvd = e.get("CUDA_VISIBLE_DEVICES", "")
-    if cvd.isdigit():
-        w.nvsel = ["-i", cvd]
     w.tag_each = True
     w.said_idle = None
     w.idle_mark = None

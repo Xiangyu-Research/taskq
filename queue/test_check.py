@@ -9,6 +9,7 @@ import copy
 import os
 import shutil
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -31,6 +32,14 @@ PLUG = os.path.relpath(os.path.join(HERE, "testdata", "plugins", "recipes.py"), 
 _files = B.contents(None)
 ok("bundle: plugin modules left out of the bundle (bundle_skip) are reported; the full bundle misses none",
    C.missing_plugins(_files) == [] and C.missing_plugins({k: v for k, v in _files.items() if k != PLUG}) == [PLUG])
+account = os.path.expanduser("~/.taskq/plugins/demo/readers")
+os.makedirs(account)
+with open(os.path.join(account, "extra.py"), "w") as f:
+    f.write("PROGRESS = {}")
+with patch.dict(os.environ, TASKQ_PLUGINS=os.path.dirname(account)):
+    reader = f"{B.BC}/plugins/0/readers/extra.py"
+    ok("bundle: check account progress readers at their packaged location",
+       C.missing_plugins({}) == [reader] and C.missing_plugins(B.config_files()) == [])
 
 _named = C.named_but_left_out({"a/run.sh": ("cat $HERE/model.digest; see LICENSE and notes.md\n", True), "a/x.py": ("open('big.json')", False)},
                               {"a/model.digest": "suffix", "a/LICENSE": "suffix", "a/notes.md": "suffix", "a/big.json": "too large",
@@ -47,6 +56,13 @@ rc, out, err = run("--only", "inputs")
 ok("inputs: every step with inputs_cmd really runs once (in an empty data dir) and lists inputs", rc == 0 and "inputs" in out and "ERROR [" not in err)
 rc, out, err = run("--only", "project")
 ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("project") and "machines" not in out)
+workflow = os.path.expanduser("~/.taskq/workflows/workflow.json")
+os.makedirs(os.path.dirname(workflow))
+with open(workflow, "w") as f:
+    f.write('{"version":1,"tables":[],"settings":{"task_vars":{"nosuch":{"X":"1"}}}}')
+rc, out, err = run("--only", "project", env={"TASKQ_STANDALONE": "1"})
+ok("standalone: validate workflow settings and point at the account file",
+   rc == 1 and "workflow.json task_vars names 'nosuch'" in err, err)
 
 # broken config copies
 bad = fixture.tmpdir()

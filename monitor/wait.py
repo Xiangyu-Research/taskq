@@ -58,6 +58,9 @@ def main(argv):
     ap.add_argument("--every", type=P.seconds, default=P.WAIT_POLL[0])
     try:
         a = ap.parse_args(argv)
+        if a.every <= 0:
+            ap.error("--every must be positive")
+        a.keys = list(dict.fromkeys(a.keys))
     except SystemExit as e:
         return P.WAIT_EXIT["usage"] if e.code else 0
     import taskq

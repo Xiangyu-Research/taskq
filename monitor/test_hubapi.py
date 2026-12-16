@@ -261,4 +261,22 @@ ok("a batch with no progress line yet: nothing moved, its size, no speed",
 ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] == 0, X[5])
 ok("no jobs dir: no transfers", HA.transfers(NOW, os.path.join(JD, "nope"))["transfers"] == [])
 
+# A split hub renders from local queue rows and the most recent successful store check.
+from unittest.mock import patch  # noqa: E402
+import relay_remote as RM  # noqa: E402
+q = taskq.local_status()
+q["tasks"][0]["state"] = "done"
+saved = taskq.store_status(q, NOW.timestamp() - P.SITE_FRESH)
+c = D.connect(create=True)
+with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "store_op", side_effect=AssertionError("remote read")):
+    ok("split hub before first pass: queued tasks still visible", HA.tasks(NOW)["queue_ok"])
+    D.set_meta(c, "store_status", saved)
+    sm = HA.summary(NOW)
+    ok("split hub reports old store data", sm["queue_ok"] and any(a["id"] == "stale:store" for a in sm["attention"]))
+    ok("split hub uses saved completion for the same task", HA.task(NOW, K[0])["task"]["word"] == "done")
+    saved["tasks"][K[0]]["added"] = "old"
+    D.set_meta(c, "store_status", saved)
+    ok("an older instance does not mark a new task done", HA.task(NOW, K[0])["task"]["word"] == "pending")
+c.close()
+
 fixture.finish()

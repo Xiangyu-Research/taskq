@@ -38,7 +38,13 @@ assert "~/mroot/state/" in script and "'~" not in script, script
 r, lines = run(script)
 assert lines["GPULOG"] == "2026-01-02 03:04:05", r.stdout
 script = health.probe_script(dict(disk=None, gpu_log=True, root=None), observe=True)
-assert f"{health.cfg.state_home()}gpu_usage/" in script, script
+for base, stamp in [(".local/state/taskq", "old"), (".taskq/state", "new")]:
+    logs = os.path.join(T, base, "gpu_usage")
+    os.makedirs(logs)
+    with open(os.path.join(logs, time.strftime("gpu_%Y-%m.csv")), "w") as f:
+        f.write(f"{stamp},0\n")
+    r, lines = run(script)
+    assert lines["GPULOG"] == stamp, r.stdout
 print("PASS:GPU records read from the machine's own state dir (its root's state/, else the state dir)")
 import jobs as JB  # noqa: E402
 jd = os.path.join(T, "jobs")

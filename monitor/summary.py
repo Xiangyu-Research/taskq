@@ -35,10 +35,10 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 # ---------------- reading ----------------
 def read_local(now, full=()):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored, runs);
-    queue: taskq.local_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
+    queue: taskq.display_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
     import taskq
     try:
-        queue = taskq.local_status(full)
+        queue = taskq.display_status(full)
     except taskq.DiskError:
         queue = None
     relay = HS.sites()
@@ -106,6 +106,11 @@ def build(d, now):
     tasks = TS.compute(list(qt.values()), relay, d.get("stored", ()), now)
     machines = []
     attention, by_cause = [], {}
+    if q and "store_at" in q:
+        at = q["store_at"]
+        if not at or now.timestamp() - at >= P.SITE_FRESH:
+            when = views.when(at, now.timestamp()) if at else "never"
+            attention.append(dict(id="stale:store", text=f"Store results last checked: {when}", since=None, more=[]))
     for p in d["problems"]:
         c = p.get("cause") or p["id"]
         if c in by_cause:

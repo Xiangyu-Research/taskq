@@ -5,6 +5,7 @@ Worker calls: next / beat / release / missing. Queue edits: add / set / show / r
 Each task is a recipe plus params; the spec decides env, command, outputs and done.
 """
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduler code
@@ -895,12 +897,12 @@ def cmd_take(a):
 
 # ---------------- add, edit ----------------
 def same_file(keys, have):
-    """New keys whose file name (safe) equals another key already in the queue or in this batch -> list of notes (claims, failures and logs all use the file name)."""
-    seen, bad = {safe(k): k for k in have}, []
+    """New keys whose file name (safe) equals another key already in the queue or in this batch -> notes by key (claims, failures and logs all use the file name)."""
+    seen, bad = {safe(k): k for k in have}, {}
     for k in keys:
         o = seen.setdefault(safe(k), k)
         if o != k:
-            bad.append(f"{k} and {o} both map to file name {safe(k)}")
+            bad[k] = f"{k} and {o} both map to file name {safe(k)}"
     return bad
 
 
@@ -911,23 +913,34 @@ def _resolve_new(t):
     return E.resolve_task(t["recipe"], t["params"], t.get("exp"))
 
 
-def _insert(new, nice, update_only=False):
-    """Insert new tasks (dict(key, exp, recipe, params[, spec])) into the queue; skip existing ones (a sent spec replaces the old spec). Resolve everything first; bad params are not added.
-    update_only (relay.py resend): only replace existing specs; report each unresolvable one (exit code 2), replace the rest; print keys not in the queue.
-    A running task whose out / done changed is not replaced yet (the worker holds the old spec, so the done check would mismatch; the next resend replaces it)."""
-    errs = []
-    with Lock():
-        tasks = read_tasks()
+def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run=False):
+    """Add tasks (exp, recipe, params, nice and optional sent spec) -> (exit code, messages, errors by key).
+    Resolve and preflight once outside the lock. Advance (partial) keeps valid tasks when others are bad.
+    Relay resend (update_only) replaces existing specs only and reports each one it cannot resolve."""
+    messages, errors, pairs = [], {}, []
+    for t in new:
+        try:
+            pairs.append((t, _resolve_new(t)))
+        except S.SpecError as e:
+            if not (partial or update_only):
+                raise
+            key = (t.get("spec") or t["params"]).get("key", "?")
+            errors[key] = f"{proto.REPLACE_REFUSED}{key}: {e}" if update_only else str(e)
+    if preflight:
+        specs = [s for _, s in pairs if not s.get("ws")]
+        if specs:
+            import check
+            for k, bad in check.preflight_by_key(specs).items():
+                errors[k] = "\n".join("cannot add: " + msg for msg in bad)
+            if errors and not partial:
+                return REFUSED, messages, errors
+            pairs = [(t, s) for t, s in pairs if s["key"] not in errors]
+    if not pairs:
+        return (X["spec_refused"] if errors else 0), messages, errors
+    with nullcontext() if dry_run else Lock():
+        tasks = read_tasks() if not dry_run or have_queue() else []
         have = {t["key"]: t for t in tasks}
-        order = max([t["order"] for t in tasks] or [0])
-        pairs = []
-        for t in new:
-            try:
-                pairs.append((t, _resolve_new(t)))
-            except S.SpecError as e:
-                if not update_only:
-                    raise
-                errs.append(f"{(t.get('spec') or {}).get('key', '?')}: {e}")
+        order = max((t["order"] for t in tasks), default=0)
         if update_only:
             for _, s in pairs:
                 if s["key"] not in have:
@@ -935,10 +948,12 @@ def _insert(new, nice, update_only=False):
             pairs = [(t, s) for t, s in pairs if s["key"] in have]
         bad = same_file([s["key"] for t, s in pairs if not (t.get("spec") and s["key"] in have)], have)
         if bad:
-            print("cannot add: " + "; ".join(bad), file=sys.stderr)
-            return X["spec_refused"]
-        clash = 0
+            errors.update({k: "cannot add: " + msg for k, msg in bad.items()})
+            if not partial:
+                return X["spec_refused"], messages, errors
         for t, s in pairs:
+            if s["key"] in bad:
+                continue
             if s["key"] in have:
                 old = have[s["key"]]
                 if t.get("spec") and old.get("spec") != t["spec"]:
@@ -949,21 +964,25 @@ def _insert(new, nice, update_only=False):
                     old.update(spec=t["spec"], recipe=t["recipe"], params=t["params"])
                     if was and (was["out"], was["done"]) != (s["out"], s["done"]):
                         old["added"] = time.time()  # outputs changed: older logs do not count as half-done for this run
-                    print(f"spec replaced: {s['key']}")
+                    messages.append(f"{'would replace spec' if dry_run else 'spec replaced'}: {s['key']}")
                 elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):  # name clash with --recipe
-                    print(f"a task with this name and a different spec exists, not added: {s['key']} (existing {old.get('recipe')} {json.dumps(old.get('params'), ensure_ascii=False)})", file=sys.stderr)
-                    clash += 1
+                    errors[s["key"]] = f"a task with this name and a different spec exists, not added: {s['key']} (existing {old.get('recipe')} {json.dumps(old.get('params'), ensure_ascii=False)})"
                 else:
-                    print(f"exists, skipped: {s['key']}")
+                    messages.append(f"exists, skipped: {s['key']}")
                 continue
+            if s.get("ws") and not t.get("spec"):
+                import ws
+                active = ws.busy(tasks, s["ws"])
+                if active:
+                    return REFUSED, messages, {s["key"]: f"{s['ws']} already has a queued step: {active}"}
             order += 1
-            tasks.append(dict(t, key=s["key"], order=order, nice=nice, added=time.time()))
+            tasks.append(dict(t, key=s["key"], order=order, added=time.time()))
             have[s["key"]] = tasks[-1]
-            print(f"added: {nice:>5} {s['key']} ({t['recipe']}, env {','.join(S.envs_of(s))})")
-        write_tasks(tasks)
-    for e in errs:
-        print(proto.REPLACE_REFUSED + e, file=sys.stderr)
-    return proto.EXIT["spec_refused"] if errs or clash else 0
+            verb = "would add" if dry_run else "added"
+            messages.append(f"{verb}: {t['nice']:>5} {s['key']} ({t['recipe']}, env {','.join(S.envs_of(s))})")
+        if not dry_run:
+            write_tasks(tasks)
+    return (X["spec_refused"] if errors else 0), messages, errors
 
 
 def _differs(a, b):
@@ -1015,29 +1034,16 @@ def cmd_add(a):
             return _err("pass --exp, --recipe or --spec-stdin", 2)
         if a.nice is None:
             return _err("pass --nice", 2)
-        if not a.spec_stdin and not a.update_only and here() == queue_host():
-            bad = _preflight(new)
-            if bad:
-                for b in bad:
-                    print(f"cannot add: {b}", file=sys.stderr)
-                return REFUSED
-        return _insert(new, a.nice, update_only=a.update_only)
+        preflight = not a.spec_stdin and not a.update_only and not cfg.on_executor() and here() == queue_host()
+        rc, messages, errors = add_tasks([dict(t, nice=a.nice) for t in new], preflight=preflight, update_only=a.update_only, dry_run=a.dry_run)
+        for msg in messages:
+            print(msg)
+        for msg in errors.values():
+            print(msg, file=sys.stderr)
+        return rc
     except S.SpecError as e:
         print(f"cannot add: {e}", file=sys.stderr)
         return proto.EXIT["spec_refused"]
-
-
-def _preflight(new):
-    """Hub only: what check.preflight finds in the specs about to be added (none when the check itself cannot run)."""
-    import experiments as E
-    try:
-        specs = [sp for sp in (E.resolve_task(n["recipe"], n["params"], n.get("exp")) for n in new) if not sp.get("ws")]
-        if not specs:  # a workspace step runs in its workspace's copy, not in the bundle
-            return []
-        import check
-        return check.preflight(specs)
-    except Exception:  # noqa: BLE001  a spec error is reported by _insert
-        return []
 
 
 def cmd_set(a):
@@ -1104,7 +1110,7 @@ def cmd_set_nice(a):
 RECORDS = ("stopped", "inputs", "released", "failtail")  # records removed together with the task (executor queues also remove skips/)
 
 
-def cmd_remove(a):
+def cmd_remove(a, guard=None):
     """Remove tasks nobody is working on (for example, move steps queued on a stopped executor back to the hub). Not removed when a live claim exists (any state) or the part log just changed. Removal also deletes the failure record, stop, missing-input and release records and the stale claim (the same key added later is a new task); skips/ are removed only in an executor queue (records with a spec), and kept in the hub queue (a machine that cannot run it may still be able to later).
     Result files are left alone. Exit code 0 removed (keys already absent are skipped); REFUSED not removed; GONE none of them were in the queue (nothing removed).
     The tasks' files are read before the lock (they may be on the store); claims and records are checked under it."""
@@ -1117,6 +1123,8 @@ def cmd_remove(a):
     with Lock():
         tasks = read_tasks()
         by = {t["key"]: t for t in tasks}
+        if guard is not None and not guard(by):  # a delayed removal must still own this task's stop
+            return GONE
         missing = [k for k in a.keys if k not in by]
         bad = []
         for k in a.keys:
@@ -1142,8 +1150,9 @@ def cmd_remove(a):
         write_tasks([t for t in tasks if t["key"] not in keys])
         for k in keys:
             ST().forget(k, RECORDS + (("skips",) if by[k].get("spec") else ()))  # only stale claims are left
-    for k in keys:
-        print(f"removed: {k}")
+    if guard is None:
+        for k in keys:
+            print(f"removed: {k}")
     return 0
 
 
@@ -1223,12 +1232,58 @@ def cmd_show(a):
 
 
 # ---------------- status ----------------
-def local_status(full=None):
+def display_status(full=None):
+    """Hub views never contact a remote store. Scheduling always calls local_status with live facts."""
+    if cfg.data_dir():
+        return local_status(full)
+    import db as D
+    c = D.connect(ro=True)
+    try:
+        snapshot = D.get_meta(c, "store_status", {})
+    finally:
+        if c is not None:
+            c.close()
+    status = local_status(full, snapshot=snapshot)
+    status["store_at"] = snapshot.get("at")
+    return status
+
+
+def store_status(queue, at):
+    """Only the store observations that a split hub needs to display its queue."""
+    return dict(at=at, tasks={t["key"]: dict(added=t.get("added"), done=t["state"] == proto.S_DONE,
+                                             log_age=t.get("log_age"), progress=t.get("progress"))
+                               for t in queue["tasks"] if t.get("spec")})
+
+
+def _saved_facts(tasks, snapshot):
+    now = time.time()
+    at = snapshot.get("at", now)
+    saved = snapshot.get("tasks", {})
+    out = {}
+    for t in tasks:
+        if spec_of(t) is None:
+            continue
+        row = saved.get(t["key"], {})
+        if row.get("added") != t.get("added"):
+            row = {}
+        age = row.get("log_age")
+        out[t["key"]] = dict(at=now, done=row.get("done", False), log_age=None if age is None else age + max(0, now - at),
+                             tag_age={}, out_age=None, resumable=row.get("progress", False), ran=False)
+    return out
+
+
+def local_status(full=None, *, snapshot=None):
     """Queue and each task's state (taskq status --json). full: the keys that get every field (proto.STATUS_FIELDS); the others get
     their task line with spec, state, note, worker, host, since, assigned and beat, for which the data dir is read only for done
     markers and, when not done, the training log (the hub API); None: every key. Unreadable data dir -> DiskError."""
-    tasks = read_tasks()
-    F = facts(tasks, full)
+    if _DB is not None:
+        with _DB.status_reads() as tasks:
+            return _status(tasks, full, snapshot)
+    return _status(read_tasks(), full, snapshot)
+
+
+def _status(tasks, full, snapshot):
+    F = facts(tasks, full) if snapshot is None else _saved_facts(tasks, snapshot)
     out = []
     tails = ST().names("failtail")
     stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
@@ -1249,9 +1304,10 @@ def local_status(full=None):
                         out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                         skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
                         fail_tail=ft, retry_at=retry_at(t["key"], ft), stall=stalls.get(t["key"])))
-    day = [w for ts, w, _ in skips() if ts >= time.time() - 86400]
+    cut = time.time() - 86400
+    day = Counter(w for ts, w, _ in skips() if ts >= cut)
     return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),
-                recent_skips={w: day.count(w) for w in set(day)})
+                recent_skips=dict(day))
 
 
 def run(args):
@@ -1378,14 +1434,20 @@ def main(argv):
     p = sub.add_parser("take")
     p.add_argument("--worker", required=True)
     p.add_argument("key")
-    p = sub.add_parser("add")
+    submit = argv[:1] == ["submit"]
+    p = named("add", "submit")
+    p.add_argument("-n", "--dry-run", action="store_true", help="validate and show which tasks would be added without changing the queue")
     p.add_argument("--nice", type=int, help="nice; with --exp, use the table's nice when omitted")
-    p.add_argument("--exp")
+    p.add_argument("--exp", required=submit)
     p.add_argument("--only", action="append", default=[], metavar="PARAM=VALUE[,VALUE...]")
-    p.add_argument("--recipe")
-    p.add_argument("--spec-stdin", action="store_true", help="read resolved specs from stdin (one or a list, the format of spec.py resolve; used by the hub's relay to send tasks)")
-    p.add_argument("--update-only", action="store_true", help="only replace existing specs, do not add new ones (relay.py resend)")
-    p.add_argument("args", nargs="*", help="--recipe k=v params")
+    if submit:
+        p.add_argument("file", nargs="?", metavar="workflow.json")
+        p.set_defaults(spec_stdin=False, update_only=False)
+    else:
+        p.add_argument("--recipe")
+        p.add_argument("--spec-stdin", action="store_true", help="read resolved specs from stdin (one or a list, the format of spec.py resolve; used by the hub's relay to send tasks)")
+        p.add_argument("--update-only", action="store_true", help="only replace existing specs, do not add new ones (relay.py resend)")
+        p.add_argument("args", nargs="*", help="--recipe k=v params")
     p = sub.add_parser("set")
     p.add_argument("key")
     p.add_argument("kv", nargs="+")
@@ -1408,10 +1470,14 @@ def main(argv):
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")
-    cmd = {"nice": "set-nice", "rm": "remove"}.get(a.cmd, a.cmd)
+    if submit and a.file:
+        active = cfg.workflow_file()
+        if not active or os.path.realpath(a.file) != os.path.realpath(active):
+            return _err("submit --exp requires the installed workflow.json so queued tasks can resolve it later", 2)
+    cmd = {"nice": "set-nice", "rm": "remove", "submit": "add"}.get(a.cmd, a.cmd)
     if cmd in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
         return X["no_queue"]
-    if cmd in ("add", "set", "set-nice", "take", "show", "remove", "stop", "resume", "status") and not have_queue() and off_hub(a.cmd):
+    if cmd in ("add", "set", "set-nice", "take", "show", "remove", "stop", "resume", "status") and (submit or not have_queue()) and off_hub(a.cmd):
         return X["no_queue"]
     rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
               set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,

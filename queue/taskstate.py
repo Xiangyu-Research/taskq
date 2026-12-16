@@ -71,8 +71,9 @@ def compute(queue, sites, stored, now):
     qt = {t["key"]: t for t in queue or []}
     tasks, dirs = {}, {}
     for t in S.all_tasks(list(qt.values())):
-        k, sp = t["key"], t["spec"]
+        k = t["key"]
         x = qt.get(k)
+        sp = t["spec"] or x or {}
         word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
         w = WS.of_task(sp)
         if w:

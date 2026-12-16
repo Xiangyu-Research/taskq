@@ -1,19 +1,31 @@
 # taskq
 
-A general task scheduler: a hub queue on one machine (the hub), executors (workstations with resident workers, Slurm clusters)
-joined through a machine table that claim tasks from the queue, train, and release them. Data has one home (the store): inputs are
-sent from the store to executors, results are fetched back to the store and archived to a backup machine when needed (as are chosen dirs of the store, regularly), and executor
-disk is only a staging area. Downstream steps (inference, evaluation, summaries, ...) are queued automatically from the experiment table.
+taskq queues work on a hub, runs it on workstations or Slurm and brings results back to the workspace.
+Put a file named `pipeline.toml` beside your scripts and input files in a directory the hub can see.
 
-On the hub, `taskq hub run` runs a scheduling pass every `PASS_EVERY` and whenever a command that changes the queue or a hub job
-wakes it: check every machine, push problems, queue downstream steps, send tasks to executors, top up workers, and fetch results
-([`queue/README.md`](queue/README.md) "The hub loop", "Timings"). The scheduler knows no specific model or training code: how a kind of task runs,
-which env and data it needs, and how it counts as done all live in the project's recipes (plugins) and experiment table; how many
-tasks share a GPU and when to yield memory follows live state (GPU utilisation, memory, failure records).
+```toml
+[params]
+seed = [1, 2]
 
-A project uses it through only four things: a project file (`.taskq.toml`), a config dir (`machines.py`; by default the site settings
-dir `~/.config/taskq`, shared by every project on the machine), a plugins dir, and the command line.
-Mechanisms, config fields and how to write plugins are in [`queue/README.md`](queue/README.md).
+[[step]]
+name = "run"
+cmd = "python run.py --seed {seed:q}"
+
+[[step]]
+gather = true
+cmd = "python report.py --seeds {seed_list}"
+```
+
+```bash
+taskq submit ./job -n                 # preview
+taskq submit ./job                    # same work as taskq submit ./job/pipeline.toml
+taskq submit ./other/trial.toml       # a named pipeline in its own input directory
+taskq status --all
+```
+
+The hub queues one step at a time and runs the last step once after both seeds.
+A workspace needs no Git checkout, project file or plugin. Configure the machines once on the account.
+For scheduling, transfers and task configuration see [how taskq works](queue/README.md).
 
 ## Install
 
@@ -21,29 +33,67 @@ Mechanisms, config fields and how to write plugins are in [`queue/README.md`](qu
 bash install.sh      # in a clone of taskq; to curl install.sh without cloning first, see the top of install.sh
 ```
 
-It clones to `${TASKQ_HOME:-~/.local/share/taskq}` and links `~/.local/bin/taskq` to its `bin/taskq`; `TASKQ_ORIGIN` changes the clone
+It clones to `${TASKQ_HOME:-~/.taskq/core}` and links `~/.local/bin/taskq` to its `bin/taskq`; `TASKQ_ORIGIN` changes the clone
 source. Repeating is fine: an existing install is updated (`taskq self update`, pulls `origin/main`).
 
 Claude Code skills for operating taskq are in [`skills/`](skills/): `taskq-check` (check, alerts and failures), `taskq-ship` (releasing
 changes), `taskq-add` (adding work to the queue) and `taskq-slurm` (Slurm executors: next GPU, utilisation, cancellation risk, priority). `install.sh` runs `skills/link.sh`, which links them into `~/.claude/skills` when `~/.claude` exists;
 run it again after an update that adds or removes a skill (on the hub, `taskq hub run` runs it after each `taskq self update` it does). The skills hold only what
-is general; the site's notes on its machines and operations go in `~/.config/taskq/notes/<skill name without taskq->.md` (`check.md`,
+is general; the site's notes on its machines and operations go in `~/.taskq/config/notes/<skill name without taskq->.md` (`check.md`,
 `add.md`, ...), valid for every project and for workspaces with no project, and a project adds its own in `.claude/taskq/<same name>`.
 Each skill reads the site note first, then the project's, which wins on project matters.
 
-Needs: Python 3 (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
-`<config>/specs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
+Needs: Python 3.11+ for pipeline TOML (the core uses only the standard library; PyYAML is needed on the hub only to lock and build envs from env specs
+`~/.taskq/envs/*.yml`), ssh; `python3` on executors' PATH (envs come from env specs or hand-made venvs).
 `taskq site setup [machine]` writes a machine's agent clock (the GPU usage log at boot and the project's timed commands). For
 another machine with a root it first brings that machine's bundle up to date (as `taskq site bundle`), so what it writes there comes
 from the current core and project, and a new machine can be set up before a pass has reached it.
 
-## Project (`.taskq.toml`)
+## Directories
+
+Use `taskq path` to see the paths on this account and the targets of links. A single name such as `taskq path logs` prints
+one path for scripts. `taskq path --machine NAME` shows the table and account defaults without contacting that machine.
+A leading `~` belongs to that account. Use `taskq path site` for site settings and `taskq path config` for the current project.
+
+| Under `~/.taskq/` | Contents |
+|---|---|
+| `config/`, `core/`, `agent/` | Machine settings, installed scheduler and standalone agent |
+| `plugins/` | Trusted recipes, labels and progress readers, optionally in one directory per plugin |
+| `envs/` | Shared environment specifications, checks and locks. Built environments stay on each executor. |
+| `workflows/` | Optional saved experiments in `workflow.json` and their runtime files |
+| `projects/` | Working copies for automation. Keep development checkouts separate. |
+| `state/`, `logs/` | Local agent and file service state, agent logs and links to existing task and worker logs |
+| `hub/state/` | Hub queue database, locks, jobs, snapshots and scheduling records |
+| `executor/`, `store/` | Machine roots. The site can keep these on another disk. |
+| `cache/`, `tmp/` | Disposable files. Default test reports go to `tmp/tests/`. |
+
+For an existing installation, run `taskq self layout` on each account, including inside the hub container.
+Review the preview and use `taskq self layout --apply` to create links. The command skips missing sources, checks
+for conflicting destinations first and leaves open files and their original names in place. It is safe to repeat.
+The installation, settings and state under the old account directories remain usable during upgrades.
+Keep the old paths while these links, services, jobs or mount points use them. Explicit settings still take priority.
+A workspace keeps its own `.taskq/` records with its files.
+
+## Migrating saved experiments
+
+Run `taskq --project DIR self export OUT` on a trusted project. It executes its experiment tables locally and writes
+a new staging directory containing `workflows/` and any `plugins/`. Review the files and copy those directories under
+`~/.taskq/` on the hub and submitting account. Check scripts for paths pointing back to the checkout. Retain the current
+machine table, environment files and database. Run `taskq --no-project check` and compare `taskq path db` with
+`taskq --no-project path db` before switching the service. Active workers finish with their pinned bundle.
+See [hub deployment](deploy/hub/README.md) for the container switch.
+
+Use `taskq submit --exp NAME -n` to preview a saved experiment. The explicit form
+`taskq submit ~/.taskq/workflows/workflow.json --exp NAME --only seed=1` selects the same installed file.
+Keep the file available for queued tasks and later steps. New independent jobs can use any workspace TOML file.
+
+## Optional legacy project (`.taskq.toml`)
 
 Put a `.taskq.toml` in the project root: the project's settings (`taskq machines fields PROJECT_FIELDS`; dirs relative to the
 project root), e.g.
 
 ```toml
-config = "config"                         # the dir holding machines.py (default ~/.config/taskq)
+config = "config"                         # the dir holding machines.py (default ~/.taskq/config)
 plugins = ["plugins"]                     # plugins dir (recipes.py, labels.py, readers/)
 experiments = "exps/*/experiments.py"     # experiment tables
 bundle = ["exps", "plugins"]              # project dirs carried in executor bundles
@@ -58,13 +108,11 @@ FAST_LOADER = "1"
 cluster = ["OMP_NUM_THREADS"]
 ```
 
-Project lookup order: `taskq --project <dir>` (passed to children through `TASKQ_PROJECT`) > search upward from the current dir for
-`.taskq.toml` > the hub's project as this machine knows it (installed taskq only): `~/.config/taskq/live.json` on the hub, else
-`~/.config/taskq/hub-project.json`, the project whose commands this machine last ran in the hub's container. So a command typed in a
-workspace dir works. The config dir is `TASKQ_CONFIG` when set, else the project file's `config`, else the site settings dir
-`~/.config/taskq`: a plain dir (not a repo) holding the machine table, `specs/` and the site's notes (`notes/`) next to the small
-state files taskq writes there; executor bundles carry its `*.py` and `specs/`. Each pass on the hub writes `~/.config/taskq/live.json`
-(the repo it runs and its git origin): the hub's file service makes the web console's documents in that repo.
+Use `--no-project` to ignore project discovery or `--project DIR` to select a legacy checkout.
+The installed account workflow takes precedence over a nearby project file. Without a workflow, taskq recognizes
+`TASKQ_PROJECT` and a project file above the current directory. A recorded hub project is a fallback only on
+an installed account without a machine table. `TASKQ_CONFIG` selects a machine configuration directory.
+An explicit plugin list replaces the account plugins, including when the list is empty.
 
 | file | what it holds |
 |---|---|
@@ -91,7 +139,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq add` | add a task: experiment table (--exp) or recipe (--recipe) |
-| `taskq submit` | queue a workspace dir (`pipeline.toml` at its top): its first step without a done marker; each later step is queued once the one before is back; no step is sent while a workspace in its `after` or one its links point into has steps left; in a dir without `pipeline.toml`, `--cmd` writes a one-step one from the flags first (`taskq submit . --cmd "python train.py" --gpu --env torch`; `--hours`, `--place`, `--var NAME=value`), and never overwrites one; a step's env may be an env file in the workspace (`env = "environment.yml"`), locked at submit and built where the step goes when it is not built there yet (`--nice`, `-n`: only show; queue/README.md "Workspaces") |
+| `taskq submit` | queue a saved experiment (`--exp NAME`), a pipeline TOML file or a workspace dir (`pipeline.toml` at its top): its first step without a done marker; each later step is queued once the one before is back; no step is sent while a workspace in its `after` or one its links point into has steps left; in a dir without `pipeline.toml`, `--cmd` writes a one-step one from the flags first (`taskq submit . --cmd "python train.py" --gpu --env torch`; `--hours`, `--place`, `--var NAME=value`), and never overwrites one; a step's env may be an env file in the workspace (`env = "environment.yml"`), locked at submit and built where the step goes when it is not built there yet (`--nice`, `-n`: only show; queue/README.md "Workspaces") |
 | `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
 | `taskq set` | change a task's params |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
@@ -165,11 +213,14 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq hub get` | one document of the hub API as a line of JSON: what the web console reads (<document> [<parameter>=<value>...]; `index` lists them) |
 | `taskq hub run` | on the hub (the main process of its container, deploy/hub/, or of a bare host's service): keep its clock and file server running and schedule (a pass when woken and every `PASS_EVERY`, queue/README.md "The hub loop"), in the foreground until stopped; starts itself again in place when the code changes (`--check`: whether one is up here) |
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
-| `taskq path` | where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project) |
+| `taskq path` | show account paths, or print one (`[NAME] [--machine MACHINE]`) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
 | `taskq self update` | pull origin/main (5 retries; stays on the old version when it cannot) |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
+| `taskq self export` | snapshot a trusted project into a new directory for review and migration |
+| `taskq self layout` | preview links from the account directory to existing files on this machine (`--apply` creates them) |
+| `taskq self clean` | remove generated test logs and reports under the default test directory (`-n` previews) |
 | `taskq self migrate` | rewrite old on-disk formats and the hub database schema to current ones (run once at a cutover; lists by default, --apply changes) |
 | `taskq self repath` | after a dir tree on the hub's host moved (OLD/x is now NEW/x), `taskq self repath OLD NEW` rewrites the hub's records and workspace links naming OLD (lists by default, --apply changes; queue/README.md "Moving a dir tree") |
 

@@ -10,6 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduling code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import common as C  # noqa: E402
 import proto  # noqa: E402
 from proto import UNCLAIMED  # noqa: E402
 cfg.use_config()
@@ -50,6 +51,25 @@ def places(sp):
     out = have if p is None else [n for n in p if n in have]
     lim = sp.get("place")
     return [n for n in out if lim is None or n in lim]
+
+
+def worker_fit(w, sp):
+    """Only reject known shortfalls. CPU workers always run one task, as in consume.Worker."""
+    slots = 1 if w["kind"] == "cpu" else w["slots"]
+    mb = S.mem_mb(w.get("mem"))
+    return S.fits(sp.get("res"), C.slot_cpus(w.get("cpus"), slots), mb // slots if mb else None)
+
+
+def eligible(name, sp):
+    """Worker names that can claim sp and, if none, why each is ruled out."""
+    fits, short = [], []
+    for w in M.workers(name, kind_of(sp)):
+        ok, why = worker_fit(w, sp)
+        if ok:
+            fits.append(w["name"])
+        else:
+            short.append(f"{w['name']}: {why}")
+    return fits, "" if fits else "; ".join(short)
 
 
 def job_hours(name):
@@ -118,22 +138,21 @@ def holders(fresh=None):
 class Site:
     """One executor's remaining room for this pass (relay.py builds it from that side's state).
     room {kind: free slots} (nice < 0 does not take one, see left and load); ready: inputs already there (relative to the data dir);
-    envs: built envs; root: (disk id, GB free) of the root, which holds inputs and outputs (executors on one disk share
-    the budget); its free space already has each task's out_gb deducted
-    and the outputs it has written added back; keep: GB that must stay free after inputs and outputs (the second
+    envs: built envs; root: (disk id, GB free) of the root, which holds inputs and outputs. Executors on one disk share
+    their budget. reserved: GB still needed by existing tasks. keep: GB that must stay free after inputs and outputs (the second
     item of machines.py budget); block(key, spec) -> why this executor will not take it this pass; idle {kind: [dict(key, nice, out=its out_gb)]}:
     prepared but unclaimed tasks with no progress, the one most worth yielding first; when full, yield one per kind
     to make room for a more important task; busy: this executor holds tasks of its own (queued, running or not yet fetched),
     whose space comes back when they finish, so too little space is a wait ("disk"), not "noroom" (waiting will not help);
-    drained {kind: why}: kinds drained there (taskq drain on the machine, or on every worker of that kind), which take no task;
+    drained {worker name: why}: workers drained there, which take no task;
     cap {kind: the machine's ready}; ws {env: dict(state, why)}: envs made from workspace env files there (envs.ws_view), which any
     executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None, cap=None,
-                 ws=None):
+                 ws=None, reserved=0):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.ws, self.builds = dict(ws or {}), set()
-        self.root, self.keep, self.busy = root, keep, busy
+        self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.drained, self.cap = dict(drained or {}), dict(cap or {})
         self.take, self.swaps, self.urgent = [], [], {}  # tasks taken this pass; [(yielded, swapped in)]; {kind: nice < 0 tasks taken}
@@ -164,8 +183,12 @@ class Site:
         k = kind_of(sp)
         if k not in self.room:
             return Why("worker", f"no {k} worker")
-        if k in self.drained:
-            return Why("drained", f"{k} workers drained ({self.drained[k]})")
+        if self.drained or sp.get("res"):
+            names, why = eligible(self.name, sp)
+            if not names:
+                return Why("worker", why or f"no {k} worker")
+            if all(w in self.drained for w in names):
+                return Why("drained", f"matching {k} workers drained ({self.drained[names[0]]})")
         envs = S.envs_of(sp)
         miss = set(envs) - self.envs
         ws = {e for e in miss if proto.is_ws_env(e)}
@@ -187,7 +210,7 @@ class Site:
         back = swap["out"] if swap else 0.0
         left = self.root[1] - planned.get(self.root[0], 0.0) + back - out - gb
         if left < self.keep:
-            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left + self.keep:.0f} GB left, "
+            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left:.0f} GB left, "
                                   f"need to keep {self.keep:.0f} GB)")
         why = self.block(t["key"], sp) if self.block else None
         if why:
@@ -222,6 +245,17 @@ def choose(tasks, sites, specs, held=None, sizes=None, only=None):
     lower out_gb),
     errors={key: error} (its spec or a plugin raised: that task is not sent, the others go on))."""
     held, sizes, only, planned, why, by_site, nowhere, noroom, errors = held or {}, sizes or {}, only or {}, {}, {}, {}, [], [], {}
+
+    # Use one free-space reading (the lower one if they differ) and the stricter reserve for a shared disk.
+    disks = {}
+    for site in sites.values():
+        disks.setdefault(site.root[0], []).append(site)
+    for disk, group in disks.items():
+        free = min(s.root[1] for s in group)
+        keep = max(s.keep for s in group)
+        planned[disk] = sum(s.reserved for s in group)
+        for site in group:
+            site.root, site.keep = (disk, free), keep
 
     def one(t):
         rec, sp = specs[t["key"]]
@@ -303,6 +337,7 @@ def add(step, key, cmd, to, label, **meta):
 
 
 # ---------------- worker counts ----------------
-def unclaimed(tq, device):
+def unclaimed(tq, device, worker=None):
     """Number of unclaimed (free / stale) tasks in the queue whose device is this one."""
-    return sum(1 for t in tq["tasks"] if t["state"] in UNCLAIMED and (t.get("spec") or {}).get("device", "gpu") == device)
+    return sum(1 for t in tq["tasks"] if t["state"] in UNCLAIMED and kind_of(t.get("spec") or {}) == device
+               and (worker is None or worker_fit(worker, t.get("spec") or {})[0]))

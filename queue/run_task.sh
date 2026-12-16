@@ -24,6 +24,9 @@ ARGS_JSON=  # this task's arguments as a JSON list: spec.py gets them on stdin, 
 if [[ ${1:-} == --stdin ]]; then IFS= read -r -d '' ARGS_JSON; exec < /dev/null; fi  # read first; nothing after reads this stdin
 eval "$(python3 "$HERE/proto.py" sh)"; [[ -n ${TQ_SAFE:-} ]] || { echo "cannot read $HERE/proto.py" >&2; exit 2; }  # shared names and exit codes TQ_*
 CORE=$(cd "$HERE/.." && pwd)  # scheduler core root; the user's repo root REPO (TASKQ_REPO, else like cfg.py)
+if [[ $CORE == */scripts/taskq && -f $CORE/VERSION && -f $CORE/../../.taskq.toml ]]; then
+    unset TASKQ_REPO TASKQ_PROJECT TASKQ_CONFIG TASKQ_PLUGINS TASKQ_STANDALONE
+fi
 if [[ -n ${TASKQ_REPO:-} ]]; then REPO=$TASKQ_REPO; elif [[ $CORE == */scripts/taskq ]]; then REPO=${CORE%/scripts/taskq}; else eval "$(python3 "$CORE/queue/project.py" sh 2> /dev/null)"; REPO=${TASKQ_REPO:-$CORE}; fi
 (( $# >= 1 )) && [[ $1 != --stdin || $# == 1 ]] || { echo "usage: run_task.sh <recipe> k=v... | --spec <JSON> | --stdin (the arguments as a JSON list on stdin)" >&2; exit "$TQ_EXIT_RUN_BAD"; }
 [[ $1 == --stdin ]] || ARGS_JSON=$(printf '%s\0' "$@" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split("\0")[:-1]))')

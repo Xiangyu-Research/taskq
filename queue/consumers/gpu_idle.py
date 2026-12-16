@@ -44,7 +44,7 @@ def probe(cvd):
     there are no one else's processes and others' memory is <= 500 MiB (our own account's processes do not count); "busy";
     "unknown" when nvidia-smi cannot tell (missing, failed, timed out, unreadable output), why says which."""
     n = 0
-    for g in [x.strip() for x in cvd.split(",") if x.strip()]:
+    for g in C.gpu_ids(cvd):
         rows = _smi(g, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
         if rows is None:
             return "unknown", f"nvidia-smi failed for GPU {g}"

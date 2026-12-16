@@ -149,4 +149,23 @@ ok("hub_db(): the database on the hub (none made yet); never with TASKQ_DIR or a
    (pick(), pick(TASKQ_DIR="/x"), pick(TASKQ_ROOT="/x"), pick(TASKQ_QSTORE="files"), pick(TASKQ_DIR="/x", TASKQ_QSTORE="db"))
    == ("DbStore", "NoneType", "NoneType", "NoneType", "DbStore") and not os.path.exists(os.path.join(T, "sel.db")))
 
+# Full and lean status must not query claims and marks per key.
+import taskq  # noqa: E402
+store = taskq.ST()
+tasks = [dict(key=f"cmd/{i}", order=i, nice=0, recipe="command", added=i,
+              params=dict(key=f"cmd/{i}", out=f"out/{i}", done="done", cmd="true", env="base")) for i in range(100)]
+store.write_tasks(tasks)
+store.add_line("skips", "cmd/1", time.strftime("%F %T") + "\tw1\treason")
+for full in (None, ()):
+    sql = []
+    store.conn().set_trace_callback(sql.append)
+    result = taskq.local_status(full)
+    store.conn().set_trace_callback(None)
+    ok(f"status full={full}: batch reads regardless of task count", len(sql) <= 10 and len(result["tasks"]) == 100
+       and all(t["state"] == "free" for t in result["tasks"]), sql[:12])
+    if full is None:
+        ok("batch reads retain skip records", result["tasks"][1]["skipped_by"] == ["w1"])
+store.put("stopped", "cmd/1", "stop")
+ok("the next call sees fresh rows", taskq.local_status(())["tasks"][1]["state"] == "stopped")
+
 fixture.finish()

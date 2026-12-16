@@ -520,8 +520,11 @@ M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler
                         envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec", "stats": "spec"}, workers=[dict(gpu="0")])
 ok("a venv follows the base env's variant when that variant has a lock, else default",
    M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "default" and M.spec_variant("tl", "base") == "cu128")
-ok("readiness hashes by the variant used here", M.ready_envs("tl", {"base": M.spec_hash("base", "cu128")}) >= {"base"}
-   and "base" not in M.ready_envs("tl", {"base": M.spec_hash("base")}))
+def ready(h):
+    return M.ready_envs("tl", L.EV.site_states("tl", dict(envs_st={"base": dict(ok=h, active=True)})))
+
+
+ok("readiness hashes by the variant used here", "base" in ready(M.spec_hash("base", "cu128")) and "base" not in ready(M.spec_hash("base")))
 t = L.targets()
 ok("--all: base envs first; base uses default and the variants written on machines; a venv with placeholders locks both variants; the rest default",
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))

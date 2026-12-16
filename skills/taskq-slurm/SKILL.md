@@ -9,7 +9,7 @@ Read only, except the fixes the project's rules allow without asking. Cancelling
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `~/.config/taskq/notes/slurm.md` exists, read it first: the site's notes on its machines and operations, valid for every project and for workspaces with no project, such as the cluster's limits (cancellation rules, memory floor, per-user GPUs, submit slots, QOS time limits). Then, if `<project root>/.claude/taskq/slurm.md` exists, read it: it holds the project's own rules and wins over this file and the site notes on project matters. Machine names and partitions come from `taskq machines names` and the machine table (`jobs.gpu`).
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `$(taskq path site)/notes/slurm.md` exists, read it first: the site's notes on its machines and operations, valid for every project and for workspaces with no project, such as the cluster's limits (cancellation rules, memory floor, per-user GPUs, submit slots, QOS time limits). Then, if `<project root>/.claude/taskq/slurm.md` exists, read it: it holds the project's own rules and wins over this file and the site notes on project matters. Machine names and partitions come from `taskq machines names` and the machine table (`jobs.gpu`).
 
 ## Utilisation
 

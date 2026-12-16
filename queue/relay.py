@@ -130,25 +130,27 @@ def deploy(name, bid, path, claims=None, switch=True):
 BUNDLE_REF = "origin/main"  # commit to build bundles from (pinned in tests; pushing main elsewhere does not change it)
 
 
-def bundle_key(commit, core):
-    """Cache key of the bundle built from commit and core: also the bundle rules (dirs / skips), so a bundle built under other
-    rules is never reused."""
-    rules = hashlib.sha256(repr(RB.rules(commit or BUNDLE_REF)).encode()).hexdigest()[:12]
-    return f"{commit}:{core}:{rules}"
+def bundle_key(commit, core, config=None):
+    """Include both the rules and the site files that come from outside git."""
+    if config is None:
+        config = RB.config_files()
+    rules = hashlib.sha256(repr(RB.rules(commit)).encode()).hexdigest()[:12]
+    return f"{commit}:{core}:{rules}:{RB.bundle_id(config)}"
 
 
 def wanted_bundle():
     """The bundle every executor should use (the same everywhere) → (name, path on the hub): built from BUNDLE_REF in the
     project repo and RB.CORE_REF in the core repo. When the key (bundle_key) is unchanged and the bundle still exists, reuse
     the recorded one (bundle_for in relay's bookkeeping) instead of rebuilding."""
-    commit = subprocess.run(["git", "-C", REPO, "rev-parse", BUNDLE_REF], capture_output=True, text=True).stdout.strip()
+    commit = RB.project_ref(BUNDLE_REF)
     core = subprocess.run(["git", "-C", cfg.CORE, "rev-parse", RB.CORE_REF], capture_output=True, text=True).stdout.strip()
-    key = bundle_key(commit, core)
+    config = RB.config_files()
+    key = bundle_key(commit, core, config)
     had = ST.load_state().get("bundle_for") or {}
     bid = had.get(key)
     path = os.path.join(os.path.expanduser(RB.OUT), bid) if bid else None
     if not path or not os.path.isdir(path):
-        bid, path = RB.build(commit or BUNDLE_REF, core=core or RB.CORE_REF)
+        bid, path = RB.build(commit, core=core or RB.CORE_REF, config=config)
         new = {} if bid in had.values() else dict(bundle_since=time.time())  # the code changed: failed transfers get fresh tries (again)
         ST.update_state(lambda x: x.update(bundle_for={key: bid}, **new))
     return bid, path
@@ -492,11 +494,11 @@ def fail_group(t):
     return w[0] if w else f"exp:{t['exp']}" if t.get("exp") else t["key"]
 
 
-def site_for(name, rs, st, mtq, ws=None):
+def site_for(name, rs, st, mtq, ws=None, states=None):
     """This machine's room this pass → refill.Site (ws: envs.ws_view there).
     Reserved tasks (claimed but not started: staging, queued over there, or stopped and about to resume) count against the machine's ready per worker
     kind; reserve out_gb for the outputs of every remote task (queued, running, done but not fetched, plus claimed but not yet
-    staged) and add back what they have already written (out_used). A kind drained there (the machine, or every worker of that
+    staged) less what each has already written. A kind drained there (the machine, or every worker of that
     kind) takes no task."""
     c, kinds, keys = RM.conf(name), M.kinds(name), ST.keys_of(st, name)
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
@@ -522,9 +524,11 @@ def site_for(name, rs, st, mtq, ws=None):
             have[k] = have.get(k, 0) + 1
             mine.append(t)
     on = set(rt) | {t["key"] for t in mine if remote(t) is None}
-    root_gb = (rs.get("free", 0) + (rs.get("out_used") or 0)) / 1e9 - sum(refill.out_gb(spec.get(k) or {}) for k in on)
+    used = rs.get("out_by_task") or {}
+    reserved = {k: max(0, refill.out_gb(spec.get(k) or {}) - used.get(k, 0) / 1e9) for k in on}
+    root_gb = rs.get("free", 0) / 1e9
     rootk = (c["ssh"], rs.get("dev"))  # machines on the same disk share one deduction
-    idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=refill.out_gb(spec[t["key"]]))
+    idle_by = {k: [dict(key=t["key"], nice=t["nice"], out=reserved[t["key"]])
                    for t in sorted((t for t in mine if refill.kind_of(spec[t["key"]]) == k and idle(t)), key=lambda t: (-t["nice"], -t["order"]))]
                for k in kinds}
     refused = RT.refused(st, name)
@@ -534,11 +538,13 @@ def site_for(name, rs, st, mtq, ws=None):
         if rf and rf.get("bundle") == rs.get("bundle"):
             return f"its queue refused this spec with the bundle {rf['bundle']} ({rf.get('err')}); waits for its next bundle"
         return None
-    drained = {k: switches.machine_drained(name, [w["name"] for w in M.workers(name, k)]) for k in kinds}
-    envs = M.ready_envs(name, rs.get("envs_ok")) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
+    drained = {w["name"]: switches.why(d) for w in M.workers(name) if (d := switches.drained(name, w["name"]))}
+    if states is None:
+        states = EV.site_states(name, rs)
+    envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
     site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
-                       envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on),
-                       drained={k: switches.why(d) for k, d in drained.items() if d}, cap={k: R.ready(name) for k in kinds}, ws=ws)
+                       envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
+                       drained=drained, cap={k: R.ready(name) for k in kinds}, ws=ws)
     return site
 
 
@@ -575,7 +581,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         if c.get("rs") is None:
             why[n] = "unreachable"
             continue
-        sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"))
+        sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"), c.get("envs"))
     need = {p for t in tasks for p in specs[t["key"]][1].get("inputs") or [] if any(p not in x.ready for x in sites.values())}
     try:
         sizes = refill.data_sizes(need, lambda pats: RM.store_op("probe", dict(pats=pats, size=True)))
@@ -609,7 +615,7 @@ def assign(s, ctxs, stuck=None, placed=None):
         out[n] = ops
         if not out[n]:
             mine = sorted({r for pairs in res["by_site"].values() for m, r in pairs if m == n})
-            why[n] = (", ".join(mine[:3]) or ", ".join(f"{k} workers drained ({w})" for k, w in site.drained.items())
+            why[n] = (", ".join(mine[:3]) or ", ".join(f"{w} drained ({why_})" for w, why_ in site.drained.items())
                       or "no task in the queue can go to it")
     return out, why
 
@@ -648,14 +654,16 @@ def stranded(s, ctxs, now=None):
             if a is None or key in busy or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now):
                 continue
             k = refill.kind_of(t["spec"])
-            ws_ = [w["name"] for w in M.workers(n, k)]
+            ws_, short = refill.eligible(n, t["spec"])
             rows = switches.drain_rows(n, ws_, now) if ws_ else []
             if ws_ and (not rows or any(r.get("until") for r in rows)):
                 continue
             h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
             if h * 3600 < proto.STRANDED_WAIT:
                 continue
-            why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})" if rows else f"{L} has no {k} worker"
+            why = f"{L}: {short}" if short else f"{L} has no {k} worker"
+            if rows:
+                why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})"
             try:
                 half = refill.site_progress(view.get(key)) or refill.progress(s, key)
             except Exception:  # noqa: BLE001
@@ -664,7 +672,7 @@ def stranded(s, ctxs, now=None):
                 back.setdefault(n, []).extend([dict(op="drop", key=key), dict(op="release", key=key, why=f"{why}; handed back to the hub queue")])
                 continue
             try:
-                to = [x for x in refill.places(t["spec"]) if x != n]
+                to = [x for x in refill.places(t["spec"]) if x != n and refill.eligible(x, t["spec"])[0]]
             except Exception:  # noqa: BLE001
                 to = []
             stuck[alert_id("site", n, "stranded", key)] = alert(
@@ -847,11 +855,11 @@ def log(lines, name):
     events.lines("relay", lines, site=name)
 
 
-def env_problem(name, rs, ws=None):
-    """The spec envs name needs that are not ready (sites/envs.py not_ready on the marker files the status read), and the envs
+def env_problem(name, states, ws=None):
+    """The spec envs name needs that are not ready (envs.site_states), and the envs
     made from workspace env files whose build failed there (ws: envs.ws_view) → one problem site:<machine>:env naming each with
     its state and the command that builds them (only recorded while every one is building); {} when all are ready."""
-    bad = EV.not_ready(name, rs["envs_st"], rs["now"])
+    bad = {k: v for k, v in states.items() if v != proto.ENV_STATE["ok"]}
     wb = {k: d for k, d in (ws or {}).items() if d["state"] in (proto.ENV_STATE["failed"], proto.ENV_STATE["nospace"])}
     if not bad and not wb:
         return {}
@@ -987,10 +995,10 @@ def prepare(s, name, dry):
     st = ST.load_state()
     acts, stuck = plan(s, name, rs, st)
     ws_ = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub())) if rs is not None else {}
-    if rs is not None and "envs_st" in rs:
-        stuck.update(env_problem(name, rs, ws_))
+    states = EV.site_states(name, rs) if rs is not None else {}
+    stuck.update(env_problem(name, states, ws_))
     stuck.update(RT.lock_problem(name))
-    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_)
+    return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_, envs=states)
 
 
 def cleanup(name, rs):

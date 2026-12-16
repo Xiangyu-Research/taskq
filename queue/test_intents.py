@@ -97,6 +97,8 @@ k = K[2]
 tq("take", "--worker", "site-res", k)
 ok("move to a machine that is not an executor: refused", cli("move", k, "--to", "hub") == taskq.REFUSED and not I.rows(key=k))
 import spec as S  # noqa: E402
+_cpu = S.sendable(S.resolve("command", dict(key="c/1", cmd="true", env="base", out="c/1", done="DONE", device="cpu", res=dict(cpus=10))))
+ok("move refuses if every worker has too few CPUs", "cpus needs 10 CPUs, only 8" in I._target(dict(key="c/1", spec=_cpu), "site-res", False, "move"))
 _long = S.sendable(S.resolve("command", dict(key="l/1", cmd="true", env="base", out="l/1", done="DONE", hours=80)))
 ok("move of a task whose hours exceed the target's job time limit: refused with the reason, fine where it fits or when resumable",
    "needs about 80 h, longer than one job may run on site-slurm (72 h)" in (I._target(dict(key="l/1", spec=_long), "site-slurm", False, "move") or "")
@@ -192,5 +194,75 @@ with contextlib.redirect_stderr(b):
     rc = cli("rm", "--exp", "arch_m", "--only", "frag")
 ok("rm --exp with a malformed --only: refused with the reason, nothing removed",
    rc == 2 and "--only needs param=value" in b.getvalue() and keys() == before, (rc, b.getvalue()))
+
+# ---- 4. delayed removals are bound to the task and the exact stop written by rm ----
+def pending_rm(k):
+    tq("take", "--worker", "site-res", k)
+    cli("rm", k)
+    return it_of(k, "rm")
+
+
+for mode in ("resume", "restop", "replace", "drop", "expiry", "concurrent-drop"):
+    k = "safe/" + mode
+    add = ("add", "--nice", "2", "--recipe", "command", f"key={k}", "cmd=true", "env=base", f"out={k}", "done=DONE")
+    tq(*add)
+    it = pending_rm(k)
+    tq("release", "--worker", "site-res", k)
+    if mode == "resume":
+        tq("resume", k)
+    elif mode == "restop":
+        tq("stop", "--why", "manual", k)
+    elif mode == "replace":
+        tq("rm", k)
+        tq(*add)
+    elif mode == "drop":
+        cli("intents", "--drop", str(it["id"]))
+    elif mode == "expiry":
+        backdate(it, proto.INTENT_KEEP + 60)
+    else:
+        original = taskq.facts
+
+        def drop_during_read(*a):
+            cli("intents", "--drop", str(it["id"]))
+            return original(*a)
+
+        taskq.facts = drop_during_read
+    I.run()
+    if mode == "concurrent-drop":
+        taskq.facts = original
+    stop = taskq.stopped_info(k)
+    ok(f"rm after release, {mode}: keep the task and only a manual stop",
+       k in keys() and it_of(k, "rm")["state"] == ("expired" if mode == "expiry" else "dropped")
+       and (stop and stop.endswith("manual") if mode == "restop" else not stop))
+
+# ---- 5. exact experiment membership, with numeric each values ----
+fixture.read_tables(fixture.exp_tables(dict(numeric="""
+EXPERIMENTS = [dict(id="numbers", recipe="toy", params=dict(ds="X77"), each=dict(frag=[0, 1]),
+    after=[dict(name="part", env="base", cmd="true", out="parts/{frag}", done="OK", place="site-res")],
+    group_after=[dict(name="gather", env="base", cmd="echo {frag_list}", out="parts-all", done="OK", inputs=["parts/{frag}"])])]
+""")))
+import advance  # noqa: E402
+import experiments as E  # noqa: E402
+from flow import compile as FC  # noqa: E402
+tq("add", "--exp", "numbers", "--only", "frag=0")
+num = [t for t in taskq.read_tasks() if t.get("exp") == "numbers"]
+ok("numeric --only matches and keeps the original int", len(num) == 1 and num[0]["params"]["frag"] == 0)
+tq("add", "--exp", "numbers")
+derived = [i for i in FC.build().instances.values() if i.step and i.exp == "numbers"]
+ok("group_after expands numeric each; one place is one machine",
+   E.place_of("part") == ["site-res"] and derived[-1].step["cmd"] == "echo 0 1" and derived[-1].inputs == ["parts/0", "parts/1"])
+ok("queue the derived steps", not advance.add_steps([dict(nice=1, params=advance.queue_params(i)) for i in derived]))
+for k in ("adhoc/numbers", "adhoc/numbers_f0"):
+    tq("add", "--nice", "0", "--recipe", "command", f"key={k}", "cmd=true", "env=base", f"out={k}", "done=OK")
+for flags, expected in [(("--only", "frag=0"), {"X77/V_save/0", "part/numbers_f0"}),
+                        ((), {"X77/V_save/1", "part/numbers_f1", "gather/numbers"})]:
+    before = set(keys())
+    b = io.StringIO()
+    with contextlib.redirect_stdout(b):
+        cli("rm", "--exp", "numbers", "-n", *flags)
+    preview = {ln.removeprefix("would remove ") for ln in b.getvalue().splitlines()}
+    cli("rm", "--exp", "numbers", *flags)
+    ok("rm --exp preview and removal include only owned tasks and derived steps", preview == before - set(keys()) == expected,
+       (preview, before - set(keys())))
 
 fixture.finish()

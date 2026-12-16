@@ -140,13 +140,26 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         jid = max([jid] + [i + 1 for i in ids(d)])
         C.atomic_write(nxt, f"{jid + 1}\n")
         write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
-    subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid)], env=env, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    t0 = time.time()
-    while time.time() - t0 < START_WAIT and not os.path.exists(path(d, jid, "pid")) and not os.path.exists(path(d, jid, "rc")):
+    try:
+        r = subprocess.run([sys.executable or "python3", os.path.abspath(__file__), "_run", d, str(jid)], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        r.check_returncode()
+    except (OSError, subprocess.CalledProcessError) as e:
+        write_json(path(d, jid, "rc"), dict(rc=getattr(e, "returncode", 127), ended=time.time()))
+        raise RuntimeError(f"job {jid} ({name}) did not start: wrapper failed ({e})") from e
+    deadline = time.monotonic() + START_WAIT
+    while True:
+        # A fast command may publish both records between reads. The pid record always comes first.
+        ended = os.path.exists(path(d, jid, "rc"))
+        pids = read_json(path(d, jid, "pid"))
+        if isinstance(pids, dict) and pids.get("main") and pids.get("wrapper"):
+            break
+        if ended:
+            raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
+        if time.monotonic() >= deadline:
+            # The detached wrapper might still start. Keep the reservation until STARTING elapses.
+            raise RuntimeError(f"job {jid} ({name}): timed out waiting for the wrapper to report startup")
         time.sleep(0.02)
-    if not os.path.exists(path(d, jid, "pid")) and os.path.exists(path(d, jid, "rc")):
-        raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
     prune(d)
     return jid
 

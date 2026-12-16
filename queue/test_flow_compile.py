@@ -173,6 +173,13 @@ def own(exps, final):
 ok(any("falls in its own output" in p for p in compiled(own)), "an input inside its own output")
 
 
+def own_glob(exps, final):
+    final[0].update(out=["xx/out"], inputs=["xx/*/file"])
+
+
+ok(any("falls in its own output" in p for p in compiled(own_glob)), "a wildcard input may not match the step's own output")
+
+
 def temp_errs(*pats, done=None):
     def edit(exps, final):
         st = step_of(exps, "t0", "infer")

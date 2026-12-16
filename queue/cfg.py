@@ -9,6 +9,7 @@ machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root)
     cfg.py cron [machine]            the cron setting's entries that run on that machine (default the hub): "time<TAB>subcommand" per line
     cfg.py gpu-log-dir               this machine's GPU usage records dir (gpu_log_dir)
     cfg.py repo                      the project's root (REPO)
+    cfg.py project                   active project root (empty in standalone mode)
 
 Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below (KINDS) are taken for each kind; other names
 (helpers, imports) do not enter the core; a plugin exporting none is an error. A plugin imports only taskq_api (taskq_api.py) from
@@ -21,11 +22,26 @@ the core, never other core modules.
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
 """
 import importlib.util
+import json
+from functools import lru_cache
 import os
 import sys
 
 CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the scheduler code root (when embedded in the user's repo it is <repo>/scripts/taskq)
 _EMBED = os.path.join("scripts", "taskq")
+_BUNDLED = (CORE.endswith(os.sep + _EMBED) and os.path.isfile(os.path.join(CORE, "VERSION"))
+            and os.path.isfile(os.path.join(CORE, "..", "..", ".taskq.toml")))
+
+
+def _proto():
+    if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import proto
+    return proto
+
+
+def _no_project():
+    return not _BUNDLED and os.environ.get("TASKQ_STANDALONE") == "1"
 
 
 def _project():
@@ -40,14 +56,18 @@ def _project():
 
 
 def _user_repo():
-    """The user's repo root: TASKQ_REPO; when unset, embedded as <repo>/scripts/taskq means that repo; otherwise TASKQ_PROJECT or
-    the dir holding the .taskq.toml found upwards from the current dir (project.py); when none, CORE."""
-    v = os.environ.get("TASKQ_REPO")
-    if v:
-        return os.path.abspath(os.path.expanduser(v))
-    if CORE.endswith(os.sep + _EMBED):
-        return CORE[:-len(_EMBED) - 1]
-    return _project().find() or CORE
+    """A bundle always uses its own root. Without a project, run account workflows from their own directory."""
+    if not _no_project():
+        v = os.environ.get("TASKQ_REPO")
+        if v and not _BUNDLED:
+            return os.path.abspath(os.path.expanduser(v))
+        if CORE.endswith(os.sep + _EMBED):
+            return CORE[:-len(_EMBED) - 1]
+        project = _project().find()
+        if project:
+            return project
+    p = _proto()
+    return p.path("workflows") if os.path.isfile(p.path("workflows", p.WORKFLOW_FILE)) else CORE
 
 
 REPO = _user_repo()
@@ -84,13 +104,15 @@ _SETTINGS = {}
 
 def project_dir():
     """The dir holding .taskq.toml: TASKQ_PROJECT, else REPO."""
-    v = os.environ.get("TASKQ_PROJECT")
+    v = None if _BUNDLED or _no_project() else os.environ.get("TASKQ_PROJECT")
     return os.path.abspath(os.path.expanduser(v)) if v else REPO
 
 
 def project_conf():
     """The project file (project_dir()/.taskq.toml, project.py) as written -> dict; no such file -> None (TASKQ_PROJECT names a
     dir without one -> error: never fall back to the default state dir silently)."""
+    if _no_project():
+        return None
     d = project_dir()
     if d not in _PROJECT:
         pj = _project()
@@ -103,6 +125,39 @@ def project_conf():
     return _PROJECT[d]
 
 
+def standalone():
+    return project_conf() is None
+
+
+def workflow_file():
+    """Only a standalone account or its packaged copy can supply the default workflow."""
+    p = os.path.join(REPO, _proto().WORKFLOW_FILE)
+    return p if (_BUNDLED or standalone()) and os.path.isfile(p) else None
+
+
+WORKFLOW_SETTINGS = ("bundle", "bundle_skip", "task_vars", "task_unset")
+
+
+@lru_cache(maxsize=1)
+def workflow():
+    """Data only. The workflow cannot redirect the queue, site configuration or plugin loader."""
+    path = workflow_file()
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("tables"), list):
+        raise ValueError(f"{path}: expected version 1 and a list of tables")
+    conf = data.get("settings", {})
+    if not isinstance(conf, dict) or set(conf).difference(WORKFLOW_SETTINGS):
+        raise ValueError(f"{path}: allowed settings are {', '.join(WORKFLOW_SETTINGS)}")
+    for key in ("bundle", "bundle_skip"):
+        value = conf.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            raise ValueError(f"{path}: {key} must be a list of paths")
+    return data
+
+
 def _repo_rel(p):
     return p if os.path.isabs(p) else os.path.normpath(os.path.relpath(os.path.join(project_dir(), p), REPO))
 
@@ -111,10 +166,11 @@ def settings():
     """The project settings (schema.PROJECT_FIELDS, defaults filled in, auto over all on); path fields relative to REPO."""
     d = project_dir()
     if d not in _SETTINGS:
-        from schema import PROJECT_FIELDS, PROJECT_PATHS
-        conf = project_conf() or {}
-        out = {k: v[1] for k, v in PROJECT_FIELDS.items()}
-        out.update({k: v for k, v in conf.items() if k in PROJECT_FIELDS})
+        from schema import PROJECT_FIELDS, PROJECT_PATHS, defaults
+        conf = project_conf() if not standalone() else workflow().get("settings", {})
+        out = defaults(PROJECT_FIELDS, {k: v for k, v in conf.items() if k in PROJECT_FIELDS})
+        if "state" not in conf:
+            out["state"] = _proto().hub_state_dir(expand=False) + "/"
         out["auto"] = {**PROJECT_FIELDS["auto"][1], **(conf.get("auto") or {})}
         for k in PROJECT_PATHS:
             v = out[k]
@@ -141,11 +197,18 @@ def auto(name):
 
 def config_dir():
     """Config dir: TASKQ_CONFIG > .taskq.toml's config > the site settings dir (proto.CONFIG_DIR)."""
-    v = os.environ.get("TASKQ_CONFIG")
+    v = None if _BUNDLED else os.environ.get("TASKQ_CONFIG")
     if v:
         return os.path.expanduser(v)
     c = (project_conf() or {}).get("config")
-    return os.path.normpath(os.path.join(project_dir(), os.path.expanduser(c))) if c else os.path.expanduser(_proto().CONFIG_DIR)
+    return os.path.normpath(os.path.join(project_dir(), os.path.expanduser(c))) if c else _proto().path("config")
+
+
+def specs_dir():
+    """Specs and locks form one directory. Bundles and explicit configs always use their own copy."""
+    if _BUNDLED or os.environ.get("TASKQ_CONFIG") or (project_conf() or {}).get("config"):
+        return os.path.join(config_dir(), "specs")
+    return _proto().path("envs")
 
 
 def mtab():
@@ -173,8 +236,15 @@ def use_config():
 
 
 def state_home():
-    """The configured state dir (without expanding ~, ending in /): the state setting."""
+    """The configured hub state dir (without expanding ~, ending in /)."""
     return setting("state").rstrip("/") + "/"
+
+
+def local_state(*parts, expand=True):
+    """Account state shared by local processes, independent of the executor root and the hub database."""
+    base = os.environ.get("TASKQ_STATE") or (project_conf() or {}).get("state") or _proto().path("state", expand=False)
+    p = base.rstrip("/") + "/" + "/".join(parts)
+    return os.path.expanduser(p) if expand else p
 
 
 def state(*parts, expand=True):
@@ -191,6 +261,10 @@ def state(*parts, expand=True):
     else:
         p = (base or state_home()).rstrip("/") + "/" + rel
     return os.path.expanduser(p) if expand else p
+
+
+def db_path():
+    return os.environ.get("TASKQ_DB") or state(_proto().DB)
 
 
 def refuse_in_task(cmd, path):
@@ -232,13 +306,6 @@ def data_dir():
     M = mtab()
     me = M.whoami()
     return M.expand(M.machine(me)["data"]) if me and M.machine(me).get("data") else ""
-
-
-def _proto():
-    if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import proto
-    return proto
 
 
 def hub_run_path():
@@ -294,6 +361,7 @@ def machine_state(*parts):
             r = None
         if r:
             return os.path.expanduser("/".join([r.rstrip("/"), _proto().ROOT["state"], *parts]))
+        return local_state(*parts)
     return state(*parts)
 
 
@@ -316,15 +384,19 @@ def env(name, default=None):
 
 
 def plugin_dirs():
-    """Plugin dirs: TASKQ_PLUGINS (even empty when set) > .taskq.toml's plugins > no plugins without a .taskq.toml."""
-    v = os.environ.get("TASKQ_PLUGINS")
-    if v is None:
-        conf = project_conf()
-        if conf is None:
-            return []
-        p = conf.get("plugins") or []
-        return [os.path.join(project_dir(), d) for d in ([p] if isinstance(p, str) else p)]
-    return [os.path.expanduser(d) for d in v.split(os.pathsep) if d]
+    """Explicit lists (even empty) replace account plugins. Discover only the root and its immediate children."""
+    v = None if _BUNDLED else os.environ.get("TASKQ_PLUGINS")
+    if v is not None:
+        return [os.path.expanduser(d) for d in v.split(os.pathsep) if d]
+    conf = project_conf() or {}
+    if _BUNDLED or "plugins" in conf:
+        return [os.path.join(project_dir(), os.path.expanduser(d)) for d in _project()._plugins(conf.get("plugins"))]
+    root = _proto().path("plugins")
+    if not os.path.isdir(root):
+        return []
+    dirs = [root] + [os.path.join(root, d) for d in sorted(os.listdir(root)) if not d.startswith((".", "_")) and d != "readers"]
+    return [d for d in dirs if os.path.isdir(os.path.join(d, "readers"))
+            or any(os.path.isfile(os.path.join(d, name + ".py")) for name in KINDS)]
 
 
 KINDS = {
@@ -404,6 +476,8 @@ if __name__ == "__main__":
         print(gpu_log_dir())
     elif a == ["repo"]:
         print(REPO)
+    elif a == ["project"]:
+        print("" if standalone() else project_dir())
     elif a[:1] == ["get"] and len(a) == 2:
         try:
             v = setting(a[1])

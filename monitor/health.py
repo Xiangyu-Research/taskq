@@ -23,11 +23,11 @@ import cfg  # noqa: E402
 import proto  # noqa: E402
 from proto import alert_id  # noqa: E402
 import switches  # noqa: E402
+from hubloop import mark_live  # noqa: E402
 from push import logged, once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 PR = None
 try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
-    REPO = cfg.REPO  # root of the user's repo
     cfg.use_config()
     import mtab as M  # noqa: E402
     import remote as R  # noqa: E402  sites/remote.py
@@ -94,13 +94,6 @@ def jobs_of(probe):
     return js if isinstance(js, list) else None
 
 
-def own_state(m, *parts):
-    """A path in machine m's own state dir as m sees it (cfg.machine_state over there: its root's state/, else the state
-    dir), shell-quoted with a leading ~ left for m to expand."""
-    base = f"{m['root'].rstrip('/')}/{proto.ROOT['state']}" if m.get("root") else cfg.state_home().rstrip("/")
-    return R.q("/".join([base, *parts]))
-
-
 def probe_script(m, observe=False, jobs=None):
     """What to check on a probed machine (mtab.probed; per machine-table fields), one "item|value" per line. observe: also its
     GPUs and its GPU usage log (observations: a progress pass and taskq overview read them, a scheduling pass does not); jobs:
@@ -109,7 +102,14 @@ def probe_script(m, observe=False, jobs=None):
     if m["disk"]:
         lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
     if m["gpu_log"] and observe:
-        lines.append(f'echo "GPULOG|$(tail -1 {own_state(m, proto.GPU_LOG_SUB)}/$(date +{proto.GPU_LOG_FILE}) 2>/dev/null | cut -d, -f1)"')
+        # Match cfg.machine_state on the probed machine. Only that machine can see its old log directory.
+        state = f"{m['root'].rstrip('/')}/{proto.ROOT['state']}" if m.get("root") else (cfg.project_conf() or {}).get("state")
+        logs = os.path.join(state or proto.STATE_DIR, proto.GPU_LOG_SUB)
+        lines.append(f"logs={R.q(logs)}")
+        if not state:
+            old = os.path.join(proto.LEGACY_DIRS["state"], proto.GPU_LOG_SUB)
+            lines.append(f'[ -d "$logs" ] || logs={R.q(old)}')
+        lines.append(f'echo "GPULOG|$(tail -1 "$logs/$(date +{proto.GPU_LOG_FILE})" 2>/dev/null | cut -d, -f1)"')
     return "\n".join(lines) + "\n"
 
 
@@ -142,7 +142,7 @@ def gather(remote=True, observe=False):
     s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
     # the hub queue is on the hub: collecting job status needs the queued tasks
     try:
-        s["taskq"][hub] = taskq.local_status()
+        s["taskq"][hub] = taskq.local_status() if remote else taskq.display_status()
     except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this pass (relay still swaps the bundle)
         s["taskq"][hub], s["why"]["taskq"] = None, str(e)
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
@@ -509,24 +509,10 @@ def web_front():
     try:
         import tunnel
         import web
-        v = M.machine(M.hub()).get("ui_proxy") or ()
-        web.record(tunnel.srv_dir(), [v] if isinstance(v, str) else v)
+        web.record(tunnel.srv_dir(), M.machine(M.hub())["ui_proxy"])
     except Exception as e:  # noqa: BLE001
         return f"{type(e).__name__}: {e}"[:300]
     return None
-
-
-def mark_live():
-    """Record this pass's project as the hub's live one (proto.LIVE): the file service's documents and runs use it."""
-    import project
-    root = os.environ.get("TASKQ_REPO")
-    if not root or not os.path.isfile(os.path.join(root, project.NAME)):
-        return
-    path = os.path.expanduser(proto.LIVE)
-    try:
-        C.atomic_write(path, json.dumps(dict(repo=os.path.realpath(root), origin=project.origin(root), t=int(time.time()))))
-    except OSError as e:
-        print(f"{path} not written: {e}", file=sys.stderr)
 
 
 def format_refused(dry):
@@ -663,10 +649,12 @@ def one_pass(a):
     # An error in these steps (including an import error) must not stop the pass itself (alerts and the ledger depend on it):
     # report it and carry on.
     events, stuck, after = list(revived), {}, []
+    done, stuck2 = [], {}
     try:  # queue downstream steps first, so what this pass queues is sent in it
-        import advance  # queue/advance.py: queue the next step per experiment table
-        done, stuck2 = advance.run(s, dry=a.dry_run, say=after)
-        done = done + advance.sync(dry=a.dry_run, say=after)
+        if not cfg.standalone() or cfg.workflow_file():
+            import advance  # queue/advance.py: queue the next step per experiment table
+            done, stuck2 = advance.run(s, dry=a.dry_run, say=after)
+            done = done + advance.sync(dry=a.dry_run, say=after)
         if done and not a.dry_run:
             try:
                 s["taskq"][M.hub()] = taskq.local_status()
@@ -738,7 +726,11 @@ def one_pass(a):
         except Exception as e:  # noqa: BLE001
             print(f"progress snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
         try:
+            queue = (s.get("taskq") or {}).get(M.hub())
+            saved = taskq.store_status(queue, s["now"].timestamp()) if queue is not None and not cfg.data_dir() else None
             with PR.D.tx(db):
+                if saved is not None:
+                    PR.D.set_meta(db, "store_status", saved)
                 PR.D.set_meta(db, "pass_took", round(time.time() - t0))
                 PR.D.set_meta(db, "pass_steps", steps)
                 PR.D.set_meta(db, "pass_running", running(s))

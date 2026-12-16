@@ -48,7 +48,7 @@ VERSION = 10
 
 
 def path():
-    return os.environ.get("TASKQ_DB") or cfg.state(proto.DB)
+    return cfg.db_path()
 
 
 def fstype(p):

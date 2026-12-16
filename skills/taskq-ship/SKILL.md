@@ -9,13 +9,13 @@ Light testing: unit tests plus at most one real run, then release. No repeated b
 
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. Outside any project, `~/.config/taskq/live.json` on the hub names the repo the hub runs. If `~/.config/taskq/notes/ship.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/ship.md` exists, read it and follow it: it lists the project's tests, how its code reaches the machines, and how it records changes, and wins over the site notes on project matters.
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. Outside any project, `$(taskq path site)/live.json` on the hub names the repo the hub runs. If `$(taskq path site)/notes/ship.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/ship.md` exists, read it and follow it: it lists the project's tests, how its code reaches the machines, and how it records changes, and wins over the site notes on project matters.
 
 ## Two sides, released separately
 
 - **The core** is its own repo; pushing to its `main` is going live (its `CLAUDE.md` "Sync and release").
 - **The project** releases through its own repo, as its notes describe.
-- **The site settings** (`~/.config/taskq` on the hub: the machine table, env specs, site notes) are a plain dir, not a repo: a change there applies from the hub's next pass without a push, and reaches executors in the bundle that pass builds.
+- **The site settings** (`$(taskq path site)` on the hub: the machine table, env specs, site notes) are a plain dir, not a repo: a change there applies from the hub's next pass without a push, and reaches executors in the bundle that pass builds.
 - When both change: push the core first, then the project, so the core arrives before anything needs it.
 
 ## Steps
@@ -23,7 +23,7 @@ The project root is `$TASKQ_PROJECT`, or the nearest directory above the current
 1. **Before changing**: pull both repos; for a script, check on each machine involved whether it is running before touching it (the core's `CLAUDE.md`).
 2. **Test**: for a core change, the core's `CLAUDE.md` "Tests". If the change touches what plugins or project scripts rely on, also run the project's plugin tests and `taskq check`.
 3. **New scheduler scripts**: run once in a clean environment, as the core's `CLAUDE.md` describes (`plan` with `--project <project>`, where the hub runs).
-4. **Docs with code**: keep the project's rules (its `.claude/taskq/` notes) and the site notes (`~/.config/taskq/notes/`) in step with the change; the core's `CLAUDE.md` says which core docs to update.
+4. **Docs with code**: keep the project's rules (its `.claude/taskq/` notes) and the site notes (`$(taskq path site)/notes/`) in step with the change; the core's `CLAUDE.md` says which core docs to update.
 5. **Commit and push**: the commit message says what changed and why; `git pull --rebase`, `git push`, never force-push. Batch changes to files executors use (comments included) into one push, because each one rebuilds the bundle.
 6. **Verify it took effect**:
    - Core: within a few minutes (the hub's git check) `taskq self version` on the hub is the commit you pushed. If it is urgent, run `taskq self update`.

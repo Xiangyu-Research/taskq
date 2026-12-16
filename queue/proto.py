@@ -9,10 +9,76 @@ Standard library only, no imports of other scheduler files (site_ops.py on execu
   python3 proto.py timings  the README's timings table (TIMINGS), with its markers
 """
 import json
+import os
 import re
 import sys
 
 VERSION = 1  # included in cross-version command output (status --json, collect --json); fields are add-only, bump only when changed
+
+# ---------------- account layout (independent of project discovery and machine roles) ----------------
+BASE_DIR = "~/.taskq"
+BASE_PATHS = {name: f"{BASE_DIR}/{name}" for name in (
+    "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "workflows", "executor", "store", "hub", "agent")}
+WORKFLOW_FILE = "workflow.json"
+HOME_DIR = BASE_PATHS["core"]  # installed scheduler; TASKQ_HOME may name another installation
+CONFIG_DIR = BASE_PATHS["config"]
+STATE_DIR = BASE_PATHS["state"]  # state local to an account, independent of the hub and executor roots
+HUB_DIR = BASE_PATHS["hub"]
+HUB_STATE_DIR = HUB_DIR + "/state"
+HUB_VIEW = HUB_DIR + "/runtime"  # optional alias on the host for displaying the container database path only
+LEGACY_DIRS = {"config": "~/.config/taskq", "core": "~/.local/share/taskq", "state": "~/.local/state/taskq",
+               "agent": "~/.local/share/taskq-agent"}
+LIVE = CONFIG_DIR + "/live.json"  # hub's live project {repo, origin, t}, shared with the host and file service
+HUB_PROJECT = CONFIG_DIR + "/hub-project.json"  # {repo} last used by the host to run commands in the hub container
+
+
+def _existing(current, old, marker=None):
+    """Choose one whole directory. An empty directory from setup must not hide existing work."""
+    new, previous = map(os.path.expanduser, (current, old))
+    if os.path.islink(new) or not os.path.isdir(previous):
+        return current
+    if marker:
+        for directory, value in ((new, current), (previous, old)):
+            if os.path.isfile(os.path.join(directory, marker)):
+                return value
+    try:
+        with os.scandir(new) as entries:
+            if next(entries, None) is not None:
+                return current
+    except FileNotFoundError:
+        pass
+    return old
+
+
+def path(name, *parts, expand=True):
+    """Account path. Keep ~ for shell commands when expand=False. No project config or machine table is needed."""
+    base = BASE_PATHS[name]
+    if name == "core" and os.environ.get("TASKQ_HOME"):
+        base = os.environ["TASKQ_HOME"]
+    elif name == "envs":
+        base = _existing(base, path("config", "specs", expand=False))
+    elif name in LEGACY_DIRS:
+        marker = {"config": "machines.py", "core": "bin/taskq", "agent": "agent.py"}.get(name)
+        base = _existing(base, LEGACY_DIRS[name], marker)
+    p = os.path.join(base, *parts)
+    return os.path.expanduser(p) if expand else p
+
+
+def hub_state_dir(expand=True):
+    """Keep the queue database, locks and hub state together when upgrading an existing installation."""
+    p = _existing(HUB_STATE_DIR, LEGACY_DIRS["state"], DB)
+    return os.path.expanduser(p) if expand else p
+
+
+def site_file(filename):
+    """Account settings shared with the hub. An existing file in the old mount is still usable during a move."""
+    current = os.path.expanduser(filename)
+    if not filename.startswith(CONFIG_DIR + "/") or os.path.lexists(current):
+        return current
+    rel = filename[len(CONFIG_DIR) + 1:]
+    old = os.path.join(os.path.expanduser(LEGACY_DIRS["config"]), rel)
+    return old if os.path.isfile(old) else path("config", rel)
+
 
 # ---------------- executor root R (the root in the machine table machines.py; relay.py creates it, the bundle's worker uses it) ----------------
 ROOT = dict(
@@ -113,8 +179,8 @@ GPU_LOG_FILE = "gpu_%Y-%m.csv"   # one per month (strftime)
 GPU_LOG_PID = "gpu_log.pid"      # in the GPU log dir: pid of the running gpu_log.sh, locked (flock) while it runs, so a second start exits
 # ---------------- pushes to the phone (monitor/push.py; the hub's deployment sets TASKQ_PUSH_URL, TASKQ_PUSH_DETAIL) ----------------
 PUSH_URL = "https://ntfy.sh"
-PUSH_TOPIC = "~/.config/taskq/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
-PUSH_TOKEN = "~/.config/taskq/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
+PUSH_TOPIC = CONFIG_DIR + "/ntfy_topic"  # file holding the channel name (the name does not go in a repo)
+PUSH_TOKEN = CONFIG_DIR + "/ntfy_token"  # file holding an access token, sent as Authorization: Bearer when it exists
 # ---------------- boot ----------------
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
@@ -164,6 +230,7 @@ LOCK_KEEP = 30
 LOCK_DEAD, LOCK_REMOTE, LOCK_MAX = 120, 600, 900
 LOCK_WAIT = 0.5        # retry interval while waiting for a lock
 BEAT = 5 * 60          # worker heartbeat interval
+MIN_LEFT = 3600        # claim only with more than this many seconds remaining in the allocation
 STOP_POLL = 5          # a worker looks for stop requests (taskq stop) of its running tasks this often
 STOP_WAIT = 20         # then it gives the stopped training this long to exit before SIGKILL, and releases the task
 STALL_WINDOW = 7 * 86400  # a task that stalls again within this long of an earlier stall (its part logs) records a failure
@@ -227,11 +294,6 @@ def fail_class(tail):
 SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported
 FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
-HOME_DIR = "~/.local/share/taskq"  # where install.sh clones taskq unless TASKQ_HOME says otherwise; bin/taskq forwards to the hub's container only from there
-CONFIG_DIR = "~/.config/taskq"  # the site settings dir: the config dir (machines.py, specs/) unless TASKQ_CONFIG or the project file names one; notes/ holds the site notes skills read
-LIVE = "~/.config/taskq/live.json"  # the hub's live project {repo, origin, t}: each pass writes it; the file service makes documents there (sync/web.py)
-HUB_PROJECT = "~/.config/taskq/hub-project.json"  # {repo}: the project bin/taskq last ran a command of in the hub's container from
-# (in_hub); a command typed where no project is found uses it, or LIVE on the hub itself
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
 PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waited behind it
 PASS_MAX = 30 * 60           # hub run kills a pass still running after this long
@@ -262,7 +324,7 @@ PROBLEM_GONE_PASSES = 2      # a problem is gone once this many passes in a row 
 # the time constants the READMEs refer to by name; their values are in the README's timings table (python3 proto.py timings)
 TIMINGS = ("DEBOUNCE", "PASS_GAP", "PASS_EVERY", "PASS_SLOW", "PASS_MAX", "CRASH_BACKOFF", "AGENT_REVIVE", "AGENT_DOWN",
            "PROGRESS_EVERY", "GIT_EVERY", "GIT_ALERT", "HOUSEKEEP_EVERY", "BACKUP_EVERY", "HEARTBEAT_EVERY", "RETRY_WAITS",
-           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
+           "WORKER_WAITS", "XFER_WAITS", "RETRY_KEEP", "DRAIN_FAILS", "DRAIN_WINDOW", "STRANDED_WAIT", "BEAT", "MIN_LEFT", "STALE_BEAT", "FRESH_LOG", "SITE_FRESH", "FETCH_LATE", "PROGRESS_KEEP", "AGENT_SKEW",
            "API_CACHE", "API_TIMEOUT", "API_WAIT", "API_STALE", "GIT_WAIT",
            "STOP_POLL", "STOP_WAIT", "STALL_WINDOW", "UNREADABLE_WAIT", "AGENT_STALE", "AGENT_CATCHUP", "HUB_STEP", "HUB_LATE",
            "JOB_KEEP", "EVENTS_BACK", "INTENT_KEEP", "SUMMARY_WINDOW", "SUMMARY_RUNS", "SUMMARY_PACE")
@@ -607,7 +669,8 @@ ENV = dict(
     TASKQ_DIR=("test", "queue dir (tests only); when unset cfg.state('taskq'); when set the on-disk format stamp is not checked (common.format_problem)"),
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
     TASKQ_CONFIG=("run", "config dir (machines.py, specs/); when unset the project's .taskq.toml config, else CONFIG_DIR (cfg.py)"),
-    TASKQ_PLUGINS=("run", "plugins dirs, several separated by :; when unset the project's .taskq.toml plugins (cfg.py)"),
+    TASKQ_PLUGINS=("run", "plugin dirs, several separated by :; defaults to project plugins or ~/.taskq/plugins (cfg.py)"),
+    TASKQ_STANDALONE=("run", "1 = ignore project discovery and use only the account's workflow (--no-project)"),
     TASKQ_STATE=("run", "root of the state dir; when unset the state setting in .taskq.toml (cfg.py)"),
     TASKQ_REPO=("run", "the user's repo root; when unset: <repo> if the core is embedded in <repo>/scripts/taskq, otherwise project.py finds the project, else the core itself"),
     TASKQ_PROJECT=("run", "the user's project root (with .taskq.toml, whose settings cfg.py reads); when unset searches upward from the current dir (project.py)"),
@@ -653,7 +716,7 @@ ENV["TASKQ_SEEN"] = ("run", "the paths a command names, as {real path: \"<device
 ENV["TASKQ_DRY"] = ("run", "1 = this process and its children only read (set by bin/taskq for the read commands of HUB_COMMANDS and by taskq plan): a missing hub database is made, and one older than this code upgraded, in a private copy, never in place (db.dry_path)")
 # local executor (a machine in machines.py with ssh=None that is also the hub): the hub process's own variables are not passed to it (as when
 # sshing elsewhere), otherwise its worker and taskq.py would use the hub's config, data dir and queue. relay_remote.site_argv and sites/resident.py worker commands strip them
-HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
+HUB_ONLY_ENV = ("TASKQ_CONFIG", "TASKQ_PLUGINS", "TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_STANDALONE", "TASKQ_DATA", "TASKQ_DIR", "TASKQ_STATE",
                 "TASKQ_LIB", "TASKQ_ENVS", "TASKQ_MACHINE", "TASKQ_LAST", "TASKQ_TASK")
 ENV["TASKQ_TEST_SETUP_BUNDLE"] = ("test", "the command taskq site setup <name> runs instead of relay.py bundle, given the name (tests that cannot push a bundle)")
 ENV["TASKQ_SWITCH_HOLD"] = ("test", "seconds self migrate keeps unclaimed tasks aside after switching a bundle (default SWITCH_HOLD_S)")
@@ -671,6 +734,7 @@ ENV.update(
     SETUP_GPU_LOG=("run", "the machine's gpu_log, passed by queue/setup.sh when it runs itself on that machine; unset: read from the machine table there"),
     SETUP_ORIGIN=("run", "the hub repo's git origin, passed by queue/setup.sh likewise; unset: the local repo's origin"),
     HUB_IDLE=("run", "1 = the hub container starts without taskq hub run, for maintenance (deploy/hub/entry.sh)"),
+    HUB_PROJECT_ORIGIN=("run", "optional project Git origin cloned by the hub container (deploy/hub/entry.sh)"),
     TUNNEL_URL=("test", "the file server's public address instead of the store's transfer (sync/tunnel.py)"),
     TUNNEL_BIND=("test", "the address the file server listens on instead of the store's transfer (sync/tunnel.py, agent_box.py, health.py)"),
     TUNNEL_LOCK=("test", "lock file of tunnel pushes, whose dir also holds the file server's files (sync/tunnel.py; default in the account's state dir)"),
@@ -970,7 +1034,8 @@ HUB_COMMANDS = {
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal archive", "internal backup", "internal pass")},
 }
-HUB_RAISES = {"intents": ("--drop",), "problems": ("post", "clear"), "self repath": ("--apply",)}  # options or subcommands that make a read command change something
+HUB_RAISES = {"intents": ("--drop",), "self repath": ("--apply",)}
+HUB_ACTIONS = {"jobs": ("stop",), "problems": ("post", "clear")}  # only the first argument selects a subcommand
 HUB_BARE = ("site setup",)  # commands of HUB_COMMANDS that run where they are typed when given no arguments
 GIT_WAIT = 600  # seconds a command waits for the hub's clone to have the caller's commit (TASKQ_AT)
 
@@ -986,7 +1051,11 @@ def hub_command(words, rest):
     kind = HUB_COMMANDS.get(words)
     if kind is None or (words in HUB_BARE and not rest) or given(rest, ("-h", "--help")):
         return None
-    return "change" if kind == "change" or given(rest, HUB_RAISES.get(words, ())) else "read"
+    if words in ("add", "submit") and given(rest, ("-n", "--dry-run")):
+        return "read"
+    if rest and rest[0] in HUB_ACTIONS.get(words, ()):
+        return "change"
+    return "change" if given(rest, HUB_RAISES.get(words, ())) else kind
 
 # ---------------- for bash ----------------
 def sh_vars():

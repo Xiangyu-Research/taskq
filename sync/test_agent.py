@@ -25,6 +25,11 @@ T = fixture.tmpdir(prefix="test_agent_")
 os.chmod(T, 0o700)
 HOME = os.path.join(T, "home")
 os.makedirs(HOME)
+INST = os.path.join(HOME, ".taskq/agent/agent.py")
+CONF = os.path.join(HOME, ".taskq/config/agent-site-res.json")
+LOCK = os.path.join(HOME, ".taskq/state/agent-site-res.lock")
+LOG = os.path.join(HOME, ".taskq/logs/agent-site-res.log")
+OLD_LOCK = os.path.join(HOME, ".local/state/taskq/agent-site-res.lock")
 SRV = os.path.join(T, "tunnel_srv")
 MB = os.path.join(SRV, "agent", "site-res")
 XSSH = os.path.join(HERE, "xssh")
@@ -52,7 +57,7 @@ def pid_of(path):
 
 
 def cleanup():  # stop the agent and the server this test started (only these pids)
-    for p in (os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"), os.path.join(SRV, "serve.pid")):
+    for p in (LOCK, OLD_LOCK, os.path.join(SRV, "serve.pid")):
         pid = pid_of(p)
         if pid:
             try:
@@ -224,13 +229,47 @@ def clock_tests():
             else:
                 ok("agent.py cron: crontab -l failing otherwise -> exit 1, the crontab is left as it was",
                    r.returncode == 1 and after == before and "left unchanged" in r.stderr, r.stderr)
-        inst = os.path.join(h, ".local", "share", "taskq-agent", "agent.py")
+        inst = os.path.join(h, ".taskq", "agent", "agent.py")
         p = subprocess.run([sys.executable, CODE, "path"], capture_output=True, text=True, env=env)
         r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3"], capture_output=True, text=True,
                            env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
         ok("agent.py path: the installed agent, outside the taskq clone; cron without <agent.py> points at it",
            p.stdout == inst + "\n" and r.returncode == 0 and open(os.path.join(h, "crontab.txt")).read().splitlines() == [
                f"* * * * * /usr/bin/python3 {inst} ensure m > /dev/null 2>&1 # taskq-agent m"], (p.stdout, r.stderr))
+        # A partially upgraded machine: old files still used individually, even after other files moved.
+        for fn, old, path in [(A.clock_path, ".config/taskq", "config/agent-m.clock.json"),
+                              (A.clock_state_path, ".local/state/taskq", "state/agent-m.clock"),
+                              (A.clock_log_path, ".local/state/taskq", "logs/agent-m.clock.log")]:
+            current = os.path.join(h, ".taskq", path)
+            previous = os.path.join(h, old, os.path.basename(path))
+            os.makedirs(os.path.dirname(previous), exist_ok=True)
+            os.replace(current, previous)
+            ok(f"clock: existing {path} kept at the old location", fn("m") == previous)
+        A.set_clock("m", [["* * * * *", "echo tick"]])
+        tick("2026-11-22 13:35")
+        ok("clock: an old state keeps its last minute, other machines start in the new layout",
+           not got and A.clock_path("other") == os.path.join(h, ".taskq/config/agent-other.clock.json"))
+        old_lock = os.path.join(h, ".local/state/taskq/agent-m.lock")
+        new_lock = os.path.join(h, ".taskq/state/agent-m.lock")
+        open(old_lock, "a").close()
+        held = A.hold_lock("m")
+        try:
+            open(new_lock, "a").close()
+            ok("a new empty lock does not mask an older running agent",
+               A.running_pid("m") == os.getpid() and A.hold_lock("m") is None and A.ensure("m") == 0)
+        finally:
+            for fd in held:
+                os.close(fd)
+        held = A.hold_lock("m")
+        ok("both names are locked to prevent a second launch", A.lock_pid(old_lock) == A.lock_pid(new_lock) == os.getpid())
+        for fd in held:
+            os.close(fd)
+        os.unlink(new_lock)
+        os.symlink(old_lock, new_lock)
+        held = A.hold_lock("m")
+        ok("a link to the original lock is locked only once", held and len(held) == 1 and A.running_pid("m") == os.getpid())
+        for fd in held:
+            os.close(fd)
     finally:
         A.BOOT_ID = old_boot
         if old_home is None:
@@ -250,8 +289,8 @@ def main():
 
     r = box("install", "site-res", "--no-cron")
     ok("install starts the agent and sees it call", r.returncode == 0 and "calling the hub" in r.stdout, r.stdout + r.stderr)
-    ok("install puts the agent and its private config in HOME", os.path.isfile(os.path.join(HOME, ".local/share/taskq-agent/agent.py")) and
-       os.stat(os.path.join(HOME, ".config/taskq/agent-site-res.json")).st_mode & 0o077 == 0)
+    ok("install puts code, private config, locks and logs under .taskq",
+       all(os.path.isfile(p) for p in (INST, CONF, LOCK, LOG)) and os.stat(CONF).st_mode & 0o077 == 0 and LOG in r.stdout)
     os.unlink(os.path.join(HOME, "used_ssh"))  # install itself uses ssh (the bootstrap); nothing after it may
 
     r = x(HOST, "echo out; echo err >&2; exit 7")
@@ -326,7 +365,7 @@ def main():
     ok("timed-out caller -> remote command stopped", r.returncode in (124, 255) and not remote_procs(3172), r.returncode)
 
     # info.json keeps the last few processes that called: two agents of one machine taking turns are seen by the file server
-    pid0 = pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-res.lock"))
+    pid0 = pid_of(LOCK)
     i = wait_info(lambda i: i.get("pairs"))
     ok("info.json keeps the process that called (pid, host, time); one process: no turns",
        i and [p[0] for p in i["pairs"]] == [pid0] and i["pairs"][0][1] and bx("B.turns()") == {}, (i, bx("B.turns()")))
@@ -362,8 +401,8 @@ def main():
             break
         time.sleep(0.5)
     ok("agent updates itself to the hub's agent.py, written where it is installed",
-       info.get("sha") == want and A.sha256(open(os.path.join(HOME, ".local/share/taskq-agent/agent.py"), "rb").read()) == want, info)
-    ok("updated agent kept its lock (same pid after exec)", pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-res.lock")) == pid0)
+       info.get("sha") == want and A.sha256(open(INST, "rb").read()) == want, info)
+    ok("updated agent kept its lock (same pid after exec)", pid_of(LOCK) == pid0)
     r = x(HOST, "echo after-update")
     ok("commands still run after the update", r.stdout == "after-update\n", repr(r))
 
@@ -372,7 +411,7 @@ def main():
     ok("status --json: up, enabled, installed", rows and rows[0]["up"] and rows[0]["enabled"] and rows[0]["installed"], r.stdout)
 
     # agent stopped: once its heartbeat is stale, xssh fails at once with 255 (like ssh that cannot connect)
-    subprocess.run([sys.executable, os.path.join(HOME, ".local/share/taskq-agent/agent.py"), "stop", "site-res"], env=ENV, timeout=30)
+    subprocess.run([sys.executable, INST, "stop", "site-res"], env=ENV, timeout=30)
     os.utime(os.path.join(MB, "seen"), (time.time() - 100, time.time() - 100))
     t0 = time.time()
     r = x(HOST, "echo should-not-run", timeout=120)
@@ -383,6 +422,20 @@ def main():
     t0 = time.time()
     r = x(HOST, "echo back")
     ok("start brings it back", r.stdout == "back\n", repr(r))
+
+    # Move only the fixture's files to simulate a previous installation.
+    subprocess.run([sys.executable, INST, "stop", "site-res"], env=ENV, timeout=30, check=True)
+    old_log = os.path.join(HOME, ".local/state/taskq/agent-site-res.log")
+    old_conf = os.path.join(HOME, ".config/taskq/agent-site-res.json")
+    old_code = os.path.join(HOME, ".local/share/taskq-agent/agent.py")
+    for p, previous in [(INST, old_code), (LOCK, OLD_LOCK), (CONF, old_conf), (LOG, old_log)]:
+        os.makedirs(os.path.dirname(previous), exist_ok=True)
+        os.replace(p, previous)
+    r = box("start", "site-res")
+    ok("start finds the old code, config and lock", r.returncode == 0 and x(HOST, "echo old").stdout == "old\n", repr(r))
+    r = box("install", "site-res", "--no-cron")
+    ok("reinstall keeps each existing file in place", r.returncode == 0 and old_log in r.stdout and not any(
+        os.path.exists(p) for p in (INST, LOCK, CONF, LOG)) and os.stat(old_conf).st_mode & 0o077 == 0, repr(r))
 
     # start and install over the real ssh for an ssh_master machine: refused while its persistent connection is down
     calls, down = os.path.join(T, "ssh_calls"), os.path.join(T, "ssh_master_down")
@@ -427,12 +480,12 @@ def main():
     # store operations run from the hub machine's bundle (TASKQ_ROOT set) use the same file server dir as the hub's commands
     probe = "import sys; sys.path.insert(0, sys.argv[1]); import tunnel; print(tunnel.srv_dir(), tunnel.lock_path())"
     env = {k: v for k, v in ENV.items() if k not in ("TUNNEL_LOCK", "TASKQ_ROOT", "TASKQ_STATE")}
-    st = os.path.join(T, "acct_state")
-    os.makedirs(st, mode=0o700, exist_ok=True)
-    dirs = [subprocess.run([sys.executable, "-c", probe, os.path.join(CORE, "sync")], capture_output=True, text=True,
-                           env=dict(env, TASKQ_STATE=st, **extra)) for extra in ({}, {"TASKQ_ROOT": os.path.join(T, "someroot")})]
-    ok("file server dir and transfer locks do not depend on TASKQ_ROOT",
-       dirs[0].returncode == 0 and dirs[0].stdout == dirs[1].stdout and dirs[0].stdout.startswith(st), [r.stdout + r.stderr for r in dirs])
+    for extra, st in [({}, os.path.join(HOME, ".taskq/state")), ({"TASKQ_STATE": os.path.join(T, "acct_state")}, os.path.join(T, "acct_state"))]:
+        dirs = [subprocess.run([sys.executable, "-c", probe, os.path.join(CORE, "sync")], capture_output=True, text=True,
+                               env=dict(env, **extra, **root)) for root in ({}, {"TASKQ_ROOT": os.path.join(T, "someroot")})]
+        ok("file server and transfer locks use account state independently of TASKQ_ROOT",
+           all(r.returncode == 0 and r.stdout.strip() == f"{st}/tunnel_srv {st}/tunnel_push.lock" for r in dirs),
+           [r.stdout + r.stderr for r in dirs])
 
     # the server's prune runs while a caller writes its command (write_atomic: a temp file, then a rename)
     pd = os.path.join(T, "prune_dir")

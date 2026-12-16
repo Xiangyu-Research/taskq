@@ -108,7 +108,7 @@ def setup():
         return r, cron
 
     def clock(me):
-        with open(os.path.join(home, ".config", "taskq", f"agent-{me}.clock.json")) as f:
+        with open(os.path.join(home, ".taskq", "config", f"agent-{me}.clock.json")) as f:
             return json.load(f)
 
     r, cron = run("site-res")
@@ -155,7 +155,7 @@ def setup():
     ok("site setup (an executor with the agent installed, without agent in the table): crontab gets the agent's one line every minute, "
        "which runs its clock")
 
-    os.remove(os.path.join(home, ".config", "taskq", "agent-site-res.clock.json"))
+    os.remove(os.path.join(home, ".taskq", "config", "agent-site-res.clock.json"))
     r, cron = run("hub", "site-res")
     assert r.returncode == 0, r.stdout + r.stderr
     a = open(os.path.join(home, "ssh.argv")).read().splitlines()
@@ -426,6 +426,24 @@ def slurm_topup():
     def q(tasks=None):
         return dict(enabled=True, tasks=[tq("a/0"), tq("b/1"), tq("c/0"), tq("c/1"), tq("c/2")] if tasks is None else tasks, recent_skips={})
 
+    name = "site-slurm"
+    job = M.MACHINES[name]["jobs"]["gpu"]
+    old = job["qos"]
+    try:
+        limits = {"short": "00:30:00", "edge": ("01:00:00", 0)}
+        job["qos"] = limits
+        assert proto.MIN_LEFT == 3600 and SL.job_hours(name) == 0 and not M.workers(name)
+        assert not SL.topup_plan(q(), {}, limits)[0] and not SL.plan(name, {}, Fake([]))[0]
+        limits["ok"] = "01:30:00"
+        errors = SL.check(name, M.machine(name))
+        assert len(errors) == 2 and all(any(k in e for e in errors) for k in ("short", "edge")), errors
+        assert SL.job_hours(name) == 1.5 and M.workers(name)
+        assert SL.topup_plan(q(), {"ok": (1, 0, 0)}, limits)[0] == [("ok", "01:30:00", 1, "gpu")]
+        assert not SL.usable_limits({"bad": "100:00:00:00", "bad2": "0-"})
+        assert SL.usable_limits({"a": "1-00", "b": "0-01:30", "c": "90"}) == {"a": 86400, "b": 5400, "c": 5400}
+    finally:
+        job["qos"] = old
+    ok("QOS at or below the worker claim threshold: flagged at check and excluded from placement and submissions")
     qos = {"long": "1-12:00:00", "normal": "08:00:00"}
     p, why = SL.topup_plan(q(), {"long": (10, 216, 0), "normal": (10, 138, 0)}, qos)
     assert p == [] and "full" in why, (p, why)

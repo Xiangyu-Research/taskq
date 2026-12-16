@@ -68,13 +68,12 @@ def run(fn, prog, argv):
     return exit_code(rc)
 
 
-def call(mod, argv, prog):
-    """mod.main(argv) (a main() without parameters reads sys.argv)."""
-    m = load(mod)
-    if m is None or not hasattr(m, "main"):
+def call(mod, argv, prog, entry="main"):
+    """Call a module's entry point. A function without parameters reads sys.argv."""
+    fn = getattr(load(mod), entry, None)
+    if fn is None:
         return missing(f"{mod}.py command line", argv, prog)
-    takes = bool(inspect.signature(m.main).parameters)
-    return run((lambda: m.main(argv)) if takes else m.main, prog, argv)
+    return run((lambda: fn(argv)) if inspect.signature(fn).parameters else fn, prog, argv)
 
 
 def missing(what, argv, prog):
@@ -136,13 +135,18 @@ class Group:
         return "\n".join(lines + ["", f"help for one command: {prog} <command> --help"])
 
 
-def py(mod, *pre, prog="taskq"):
+def py(mod, *pre, prog="taskq", entry="main"):
     """Call mod.main([*pre, *argv]) in-process."""
-    return lambda argv, _p: call(mod, [*pre, *argv], prog)
+    return lambda argv, _p: call(mod, [*pre, *argv], prog, entry)
 
 
 def sh(rel):
     return lambda argv, prog: bash(rel, argv, prog)
+
+
+def cmd_submit(argv, prog):
+    module = "taskq" if any(x == "--exp" or x.startswith("--exp=") for x in argv) else "ws"
+    return call(module, ["submit", *argv], "taskq")
 
 
 def cmd_status(argv, prog):
@@ -192,11 +196,10 @@ def cmd_machines(argv, prog):
 
 
 def cmd_path(argv, prog):
-    if len(argv) != 1 or argv[0] not in ("api", "core", "db"):
-        say(f"usage: {prog} api|core|db")
-        return USAGE
-    print(CORE if argv[0] == "core" else load("db").path() if argv[0] == "db" else os.path.join(CORE, "queue"))
-    return OK
+    if argv in (["core"], ["api"]):
+        print(CORE if argv == ["core"] else os.path.join(CORE, "queue"))
+        return OK
+    return call("layout", argv, prog, "show")
 
 
 def git(*args, at=CORE):
@@ -248,9 +251,8 @@ RELAY_DOC = {"export": "what sending a task needs: files to transfer, views, dir
 TREE = {
     # queue
     "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", py("taskq", "add"), own_help=True),
-    "submit": Cmd("queue a workspace dir (pipeline.toml at its top): its first step without a done marker; each later step is queued once "
-                  "the one before is back; --cmd in a dir without pipeline.toml writes a one-step one first (--nice, -n: only show)",
-                  py("ws", "submit"), own_help=True, dirs=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var")),
+    "submit": Cmd("queue a directory, a pipeline TOML file or a saved experiment (--exp NAME). Preview with -n",
+                  cmd_submit, own_help=True, dirs="paths", takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var", "--exp", "--only")),
     "patch": Cmd("send a workspace's files changed since its step went out (or the named ones) into that step's copy on its executor, "
                  "so they come back without side files (-n: only show)", py("ws", "patch"), own_help=True, dirs="paths"),
     "set": Cmd("change a task's params", py("taskq", "set"), own_help=True),
@@ -336,14 +338,21 @@ TREE = {
     }),
     "dag": Cmd("order between instances (--dot draws it, --check verifies, --who FILE: whose output a file is)", py("flow.cli", "dag", prog="taskq"), own_help=True),
     "check": Cmd("check the whole project (config, plugins, experiment table, all tasks)", py("check", prog="taskq check"), own_help=True),
-    "path": Cmd("where things are: api (queue/, for plugins), core (the core's root), db (the hub database; in a project)", cmd_path, "api|core|db",
+    "path": Cmd("list paths or print one (api, core, db, home, site, config, plugins, envs, workflows, project, projects, agent, state, hub, store, executor, data, logs, cache, tmp)",
+                cmd_path, "[NAME] [--machine MACHINE]",
                 project=lambda rest: rest[:1] == ["db"]),
     "machines": Cmd("machine table (get, names, activate, show...)", cmd_machines, own_help=True),
     "self": Group("taskq itself", {
+        "export": Cmd("export a trusted legacy project into a new directory for standalone use",
+                      py("migrate", prog="taskq self export", entry="export_main"), own_help=True),
         "update": Cmd("pull origin/main (retry 5 times, stay at the current version when it cannot)", cmd_update, project=False),
         "version": Cmd("version", cmd_version, project=False),
         "test": Cmd("run all core tests (each with its own temp HOME, several at a time, result table)", py("run_tests", prog="taskq self test"),
                     own_help=True, project=False),
+        "layout": Cmd("link existing directories into the account layout (preview unless --apply)",
+                      py("layout", prog="taskq self layout"), own_help=True, project=False),
+        "clean": Cmd("remove generated logs and reports from the default test directory (-n to preview)",
+                     py("run_tests", prog="taskq self clean", entry="clean"), own_help=True, project=False),
         "migrate": Cmd("rewrite old on-disk formats and the hub database schema to the current ones (run once at cutover; lists by default, --apply writes)",
                        py("migrate", prog="taskq self migrate"), own_help=True),
         "repath": Cmd("after a dir tree moved (OLD/x is now NEW/x): rewrite the hub's records and workspace links naming OLD (lists by default, --apply writes)",
@@ -389,14 +398,15 @@ SECTIONS = [("queue", ["add", "submit", "patch", "set", "nice", "show", "status"
 
 def top_help():
     w = max(len(n) for _, ns in SECTIONS for n in ns) + 2
-    lines = ["usage: taskq [--project DIR] <command> [args...]", "",
-             "Task queue and scheduler. Project: --project, or .taskq.toml up from the current dir.", ""]
+    lines = ["usage: taskq [--no-project | --project DIR] <command> [args...]", "",
+             "Run a workspace with taskq submit DIR or taskq submit FILE.toml.", ""]
     for title, names in SECTIONS:
         lines.append(f"{title}:")
         lines += [f"  {n:{w}}{TREE[n].summary}" for n in names]
         lines.append("")
     hidden = [n for n, c in TREE.items() if c.hidden]
-    lines += ["options:", "  --project DIR   project root (with .taskq.toml)",
+    lines += ["options:", "  --no-project    use the account configuration even inside a legacy project",
+              "  --project DIR   legacy project root (with .taskq.toml)",
               "  --here          run here; without it, on another machine on the hub's host, commands that run on the hub run in",
               "                  its container (queue/README.md \"Commands on the hub\")", "  --version       version", "  -h, --help      this page", "",
               f"help for one command: taskq <command> --help. Low-level commands ({', '.join(hidden)}): taskq <name> --help"]
@@ -515,8 +525,9 @@ def in_hub(cmd, argv, kind, here, root, typed=True, seen=None):
         import project
         env["TASKQ_AT"] = f"{project.origin(root) or ''} {head}"
     tty = ["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []
+    mode = ["--project", h.get("repo") or root] if root else ["--no-project"]
     return [*proto.HUB_EXEC, *tty, *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], h["container"],
-            "taskq", "--project", h.get("repo") or root, *cmd.split(), *argv]
+            "taskq", *mode, *cmd.split(), *argv]
 
 
 def use_project(explicit):
@@ -524,11 +535,25 @@ def use_project(explicit):
     -> (root, whether it is the hub's project for want of one here: hub_project)."""
     sys.path.insert(0, os.path.join(CORE, "queue"))
     import project
+    import proto
+    if explicit:
+        os.environ.pop("TASKQ_STANDALONE", None)
+    elif os.environ.get("TASKQ_STANDALONE") == "1" or (
+            not os.environ.get("TASKQ_PROJECT") and not os.environ.get("TASKQ_REPO")
+            and os.path.isfile(proto.path("workflows", proto.WORKFLOW_FILE))):
+        os.environ["TASKQ_STANDALONE"] = "1"
+        if os.environ.get("TASKQ_PROJECT"):
+            for key in ("TASKQ_PLUGINS", "TASKQ_CONFIG"):
+                os.environ.pop(key, None)
+        for key in ("TASKQ_REPO", "TASKQ_PROJECT"):
+            os.environ.pop(key, None)
+        return None, False
     root = project.find(explicit)
     given = explicit or os.environ.get("TASKQ_PROJECT")
     if given and not os.path.isfile(os.path.join(root, project.NAME)):
         raise ValueError(f"{root} has no {project.NAME}")
-    hub = None if root else hub_project()
+    # Only older installations with no account configuration need a recorded project.
+    hub = None if root or os.path.isfile(proto.path("config", "machines.py")) or os.environ.get("TASKQ_CONFIG") else hub_project()
     if root or hub:
         project.export(root or hub, force=bool(explicit))
     return root or hub, bool(hub)
@@ -537,7 +562,7 @@ def use_project(explicit):
 def installed():
     """This core is the installed one (TASKQ_HOME, else proto.HOME_DIR), not a checkout or a bundle."""
     import proto
-    return os.path.realpath(CORE) == os.path.realpath(os.environ.get("TASKQ_HOME") or os.path.expanduser(proto.HOME_DIR))
+    return os.path.realpath(CORE) == os.path.realpath(proto.path("core"))
 
 
 def hub_project():
@@ -550,7 +575,7 @@ def hub_project():
         return None
     for p in (proto.LIVE, proto.HUB_PROJECT):
         try:
-            with open(os.path.expanduser(p)) as f:
+            with open(proto.site_file(p)) as f:
                 repo = json.load(f).get("repo")
         except (OSError, ValueError, AttributeError):
             continue
@@ -563,7 +588,7 @@ def remember_hub(root):
     """Record root as the project whose commands this machine runs in the hub's container (proto.HUB_PROJECT), when it changed."""
     import json
     import proto
-    p = os.path.expanduser(proto.HUB_PROJECT)
+    p = proto.site_file(proto.HUB_PROJECT)
     try:
         with open(p) as f:
             if json.load(f).get("repo") == root:
@@ -583,6 +608,7 @@ def has_config():
 
 
 def main(argv):
+    original = argv[:]
     explicit, here = None, False
     while argv and argv[0].startswith("-"):
         a = argv.pop(0)
@@ -592,6 +618,10 @@ def main(argv):
         if a == "--version":
             print(f"taskq {version()}")
             return OK
+        if a == "--no-project":
+            os.environ["TASKQ_STANDALONE"] = "1"
+            explicit = None
+            continue
         if a == "--here":
             here = True
             continue
@@ -622,6 +652,9 @@ def main(argv):
     if node.wants_help(rest):
         print(node.help(prog))
         return OK
+    at = os.environ.pop("TASKQ_AT", None)
+    if at:
+        initial_env = os.environ.copy()
     seen = None
     if node.dirs:
         why = unseen(os.environ.pop("TASKQ_SEEN", "") or "null")
@@ -634,28 +667,33 @@ def main(argv):
     kind = proto.hub_command(cmd, rest)
     if kind == "read":
         os.environ["TASKQ_DRY"] = "1"
-    if not (node.project(rest) if callable(node.project) else node.project):
-        return node.fn(rest, prog)
     try:
+        if not (node.project(rest) if callable(node.project) else node.project):
+            if cmd in ("path", "self layout") and rest not in (["api"], ["core"], ["site"]):
+                use_project(explicit)
+            return node.fn(rest, prog)
         root, fell = use_project(explicit)
+        if at and root and kind == "change":
+            try:
+                load("hubloop").reach(at, root)
+            except RuntimeError as e:
+                print(f"taskq {cmd}: {e}", file=sys.stderr)
+                return ERR
+            # The checkout may now have different paths, plugins and state. Re-read all
+            # of them, including the imported modules, without repeating the wait.
+            os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *original], initial_env)
         hub = in_hub(cmd, rest, kind, here, root, typed=not fell, seen=seen)
     except ValueError as e:
         print(f"taskq {cmd}: {e}", file=sys.stderr)
         return USAGE
     if hub:
-        remember_hub(root)
+        if root:
+            remember_hub(root)
         os.execvp(hub[0], hub)
     if not has_config():
-        say(f"no project found: no .taskq.toml in {os.getcwd()} or above it, and no hub project recorded on this machine; "
-            "pass --project DIR (or set TASKQ_PROJECT) with the project's dir")
+        say(f"no project found or configured machines.py missing. Set up {proto.path('config', 'machines.py')} "
+            "or pass --project DIR for a legacy project")
         return USAGE
-    at = os.environ.pop("TASKQ_AT", None)
-    if at and kind == "change":
-        try:
-            load("hubloop").reach(at, root)
-        except RuntimeError as e:
-            print(f"taskq {cmd}: {e}", file=sys.stderr)
-            return ERR
     try:
         rc = node.fn(rest, prog)
     except (FileNotFoundError, NotADirectoryError) as e:  # data dir absent (not created, disk not mounted): say which one, no traceback
@@ -669,6 +707,9 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
+    except ValueError as e:
+        say(str(e))
+        sys.exit(USAGE)
     except KeyboardInterrupt:
         sys.exit(130)
     except BrokenPipeError:

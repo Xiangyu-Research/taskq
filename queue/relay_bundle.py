@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Code bundles for executors: one bundle for all executors, named by content hash.
-It contains the scheduler files executors need (RUNTIME), the core commit, the project .taskq.toml and config dir (one outside the
-repo: its *.py and specs/ under config/, which the bundle's .taskq.toml names), and the code
-under the project's bundle setting (minus bundle_skip). Nothing is generated per machine: TASKQ_MACHINE and TASKQ_ROOT
+It contains the scheduler files executors need (RUNTIME), the core commit, a .taskq.toml pointing at the packaged machine
+table, specs and plugins, and the files the project or account workflow lists (minus bundle_skip).
+Nothing is generated per machine: TASKQ_MACHINE and TASKQ_ROOT
 tell it which machine and root to use (cfg.py). A bundle is checked by compiling, bash -n and a secret scan; building is
 content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_KEEP (prune).
 
@@ -25,10 +25,23 @@ CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import proto  # noqa: E402
+import schema  # noqa: E402
 REPO = cfg.REPO  # project repo root
 cfg.use_config()
 
 OUT = cfg.state("relay", "bundles", expand=False)
+
+
+def git_project():
+    """A project must own its Git root. Never use a parent checkout or the core as an implicit project."""
+    return not cfg.standalone() and os.path.exists(os.path.join(REPO, ".git"))
+
+
+def project_ref(ref):
+    """An empty ref means the account workflow or a local project with no Git checkout."""
+    return git("rev-parse", "--verify", ref).strip() if git_project() else ""
+
+
 def conf_rel():
     """Where the config dir sits in the bundle (relative to the bundle root): its place in the repo when it is inside it
     (included as is), otherwise config (config_files copies it in)."""
@@ -43,26 +56,28 @@ def conf_path(name):
 def _tops(bundle):
     """Dirs or files in the project repo that go into the bundle: the bundle setting, plus the config dir and the plugin dirs
     inside the repo when they are not already inside one of those."""
-    tops = list(bundle or ())
+    tops = list(schema.strings(bundle))
     for c in ([conf_rel() or "."] if config_in_repo() else []) + plugin_tops():
         if not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
             tops.append(c)
     return tuple(tops)
 
 
-def plugin_tops():
-    """Plugin dirs inside the project repo, relative to it."""
-    out = []
-    for d in cfg.plugin_dirs():
+def _repo_dir(d):
+    """A tracked project directory. Account files stay external even if installed with symlinks."""
+    account = os.path.relpath(os.path.abspath(d), os.path.expanduser(proto.BASE_DIR)).split(os.sep)[0]
+    if git_project() and account not in ("config", "plugins", "envs"):
         rel = os.path.relpath(os.path.realpath(d), os.path.realpath(REPO))
         if rel != ".." and not rel.startswith("../"):
-            out.append(rel)
-    return out
+            return rel
+
+
+def plugin_tops():
+    return [rel for d in cfg.plugin_dirs() if (rel := _repo_dir(d)) is not None]
 
 
 def config_in_repo():
-    r = os.path.relpath(os.path.realpath(cfg.config_dir()), os.path.realpath(REPO))
-    return not (r == ".." or r.startswith("../"))
+    return _repo_dir(cfg.config_dir()) is not None
 
 
 TOPS = _tops(cfg.setting("bundle"))
@@ -71,21 +86,21 @@ SKIP = tuple(cfg.setting("bundle_skip"))  # globs kept out of the bundle (fnmatc
 
 def own_project():
     """Is the project file the repo root's own (not one TASKQ_PROJECT names elsewhere, as tests do)."""
-    return os.path.realpath(cfg.project_dir()) == os.path.realpath(REPO)
+    return not cfg.standalone() and os.path.realpath(cfg.project_dir()) == os.path.realpath(REPO)
 
 
 def rules(commit):
     """(TOPS, SKIP) for a bundle of commit: read from .taskq.toml as of that commit, so the dirs and skips always match the files
     taken from it (a process that loaded an older .taskq.toml still builds the right bundle). The loaded ones when commit is
     None or the repo has no .taskq.toml of its own at commit."""
-    text = project_file(commit) if commit is not None and own_project() else None
+    text = project_file(commit) if commit and own_project() and git_project() else None
     if text is None:
         return TOPS, SKIP
     try:
         conf = cfg._project().loads(text)
     except Exception as err:
         raise BundleError(f"cannot read {PROJECT_FILE} at {commit}: {type(err).__name__}: {err}") from None
-    return _tops(conf.get("bundle")), tuple(conf.get("bundle_skip") or ())
+    return _tops(conf.get("bundle")), tuple(schema.strings(conf.get("bundle_skip")))
 BC = proto.BUNDLE_CORE  # where the core sits in the bundle (fixed, independent of where the local core lives)
 CORE_REF = "HEAD"  # core files come from this commit of the core repo (the installed checkout)
 # Scheduler files executors need (relative to the core root; placed under BC/ in the bundle): worker entry point and loop,
@@ -99,7 +114,7 @@ RUNTIME = (
     "queue/consumers/drain.py",
     "queue/taskq.py", "queue/qstore.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py", "queue/recipes.py", "queue/experiments.py",
     "queue/site_ops.py", "queue/schema.py", "queue/inputs.py", "queue/worker.sbatch",
-    "queue/setup.sh", "queue/jobs.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
+    "queue/setup.sh", "queue/jobs.py", "queue/layout.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect, archive; workspace copies and merges)
@@ -242,12 +257,49 @@ def _core_owned(path):
     return path == BC or path.startswith(BC + "/")
 
 
+def _local_entries(specs):
+    """Only explicitly listed paths in the local runtime tree. Skip hidden data, symlinks and the packaged core."""
+    files = {}
+    root = os.path.realpath(REPO)
+    # An explicit "." can include config/ and plugins/. These have narrower inclusion rules in config_files.
+    separate = {os.path.realpath(d) for d in (cfg.config_dir(), cfg.specs_dir(), *cfg.plugin_dirs())} - {root}
+    account = os.path.realpath(os.path.expanduser(proto.BASE_DIR))
+    for spec in specs:
+        top = os.path.normpath(spec)
+        if os.path.isabs(top) or top == ".." or top.startswith("../"):
+            raise BundleError(f"bundle path outside {REPO}: {spec}")
+        if top != "." and any(x.startswith(".") for x in top.split(os.sep)):
+            continue
+        p = os.path.join(REPO, top)
+        real = os.path.realpath(p)
+        if real != os.path.normpath(os.path.join(root, top)):
+            raise BundleError(f"bundle path crosses a symlink: {spec}")
+        if os.path.commonpath([real, account]) == real:
+            raise BundleError(f"cannot include the account directory in a bundle: {spec}")
+        if any(os.path.commonpath([real, d]) == d for d in separate):
+            continue
+        if not os.path.exists(p):
+            raise BundleError(f"missing bundle path: {p}")
+        walk = os.walk(p) if os.path.isdir(p) else [(os.path.dirname(p), [], [os.path.basename(p)])]
+        for d, dirs, names in walk:
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x != "__pycache__" and os.path.realpath(os.path.join(d, x)) not in separate]
+            for name in names:
+                f = os.path.join(d, name)
+                rel = os.path.relpath(f, REPO)
+                if name.startswith(".") or _core_owned(rel) or os.path.islink(f) or not os.path.isfile(f):
+                    continue
+                files[rel] = (rel, "100755" if os.access(f, os.X_OK) else "100644", None, os.path.getsize(f), REPO, f)
+    return list(files.values())
+
+
 def project_entries(commit, specs=None, tops=None):
     """Files in the project repo (specs defaults to TOPS, relative to the repo root, placed at the same path in the bundle). Skip
     the core when it is a submodule; BC/ in the bundle belongs to the core. When the core is this repo (a standalone checkout
     running the core's tests), take it as usual."""
     cr = core_in_repo()
     specs = list(TOPS if tops is None else tops) if specs is None else specs
+    if not git_project():
+        return _local_entries(specs)
     if cr == ".":
         return _entries(commit, specs, REPO)
     return [e for e in _entries(commit, specs, REPO, skip={x for x in (cr, BC) if x}) if not _core_owned(e[0])]
@@ -258,7 +310,7 @@ def core_entries(core, tops=None):
     in TOPS falls inside the core (when the core is in the project repo, such as test config)."""
     cr = core_in_repo()
     tops = TOPS if tops is None else tops
-    extra = [] if cr is None else list(tops) if cr == "." else _inside(tops, cr)
+    extra = [] if cr is None or not git_project() else list(tops) if cr == "." else _inside(tops, cr)
     return _entries(core, list(RUNTIME) + extra, CORE, prefix=BC + "/")
 
 
@@ -267,7 +319,8 @@ def source_files(commit, core=CORE_REF):
     core (commit None reads both worktrees)."""
     core = None if commit is None else core
     tops, skip = rules(commit)
-    ents = [e for e in project_entries(commit, tops=tops) + core_entries(core, tops) if e[1].startswith("100") and _wanted(e[0], e[3], skip)]
+    project = project_entries(commit, tops=tops) if git_project() else []  # config_files snapshots non-Git files for the cache
+    ents = [e for e in project + core_entries(core, tops) if e[1].startswith("100") and _wanted(e[0], e[3], skip)]
     return dict(sorted(_load(ents).items()))
 
 
@@ -306,51 +359,68 @@ def project_file(commit):
         return None
 
 
+def plugin_paths():
+    """Yield (bundle dir, required files, external). Only recipes and progress readers run on executors."""
+    for i, d in enumerate(cfg.plugin_dirs()):
+        rel = _repo_dir(d)
+        files = {}
+        recipe = os.path.join(d, "recipes.py")
+        if os.path.isfile(recipe):
+            files["recipes.py"] = recipe
+        readers = os.path.join(d, "readers")
+        if os.path.isdir(readers):
+            for name in sorted(os.listdir(readers)):
+                f = os.path.join(readers, name)
+                if name.endswith(".py") and not name.startswith((".", "test_")) and os.path.isfile(f):
+                    files["readers/" + name] = f
+        if files or rel is not None:
+            yield rel or f"{BC}/plugins/{i}", files, rel is None
+
+
 def config_files():
-    """When the config dir is outside the repo (the site settings dir, TASKQ_CONFIG): its top-level .py files and every file under
-    specs/ (env specs, checks, locks) as is → {path in the bundle: (content bytes, executable)}; its other files (state, notes)
-    stay out. When inside the repo, TOPS brings it in → {}."""
-    if config_in_repo():
-        return {}
-    d = cfg.config_dir()
-    names = [f for f in sorted(os.listdir(d)) if f.endswith(".py") and os.path.isfile(os.path.join(d, f))]
-    for top, dirs, fs in os.walk(os.path.join(d, "specs")):
-        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
-        names += [os.path.relpath(os.path.join(top, f), d) for f in sorted(fs) if os.path.isfile(os.path.join(top, f))]
+    """Snapshot everything outside Git once for both the cache key and the build. Never walk the account root."""
     out = {}
-    for f in names:
-        with open(os.path.join(d, f), "rb") as fh:
-            out[conf_path(f.replace(os.sep, "/"))] = (fh.read(), False)
+
+    def add(dest, path):
+        with open(path, "rb") as f:
+            out[dest] = (f.read(), False)
+
+    if not git_project():
+        out.update(_load([e for e in project_entries(None) if _wanted(e[0], e[3])]))
+        if workflow := cfg.workflow_file():
+            add(proto.WORKFLOW_FILE, workflow)
+        out[PROJECT_FILE] = (project_text(None).encode(), False)
+    if not config_in_repo():
+        machines = os.path.join(cfg.config_dir(), "machines.py")
+        if os.path.isfile(machines):
+            add(conf_path("machines.py"), machines)
+        specs = cfg.specs_dir()
+        if os.path.isdir(specs):
+            for name in sorted(os.listdir(specs)):
+                if name.startswith(".") or not name.endswith((".yml", ".check.py", proto.LOCK_SUFFIX)):
+                    continue
+                p = os.path.join(specs, name)
+                if os.path.isfile(p):
+                    add(conf_path("specs/" + name), p)
+    for dest, files, external in plugin_paths():
+        if external:
+            for name, path in files.items():
+                add(dest + "/" + name, path)
     return out
 
 
 def project_text(commit):
-    """The bundle's .taskq.toml: the repo's own at commit, with config pointed at conf_rel() when the config dir is outside the
-    repo (config_files copies it there); generated (gen_project) when the repo has none."""
-    toml = project_file(commit) if own_project() else None
-    if toml is None:
-        return gen_project(rules(commit)[0])
-    if config_in_repo():
-        return toml
+    """Pin config and plugins to the bundle, including the case where no plugins are installed."""
+    toml = project_file(commit if git_project() else None) if own_project() else None
     P = cfg._project()
-    conf = P.loads(toml)
-    return P.dump({"config": conf_rel() or ".", **{k: v for k, v in conf.items() if k != "config"}})
-
-
-def gen_project(tops=None):
-    """Generate .taskq.toml in the bundle when the repo has none of its own (config from TASKQ_CONFIG, settings from the project
-    file TASKQ_PROJECT names): config at conf_rel(), the plugins that made it into the bundle, then every other setting that
-    is not its default (paths are relative to the repo root, which is the bundle root)."""
-    from schema import PROJECT_FIELDS
-    plug = []
-    for d in cfg.plugin_dirs():
-        rel = os.path.relpath(os.path.realpath(d), os.path.realpath(REPO))
-        if not rel.startswith("..") and any(t.rstrip("/") in ("", ".") or rel == t or rel.startswith(t.rstrip("/") + "/") for t in (TOPS if tops is None else tops)):
-            plug.append(rel)
-    out = dict(config=conf_rel() or ".", plugins=plug)
-    s = cfg.settings()
-    out.update({k: v for k, v in s.items() if k not in out and v != PROJECT_FIELDS[k][1]})
-    return cfg._project().dump(out)
+    if toml is None:
+        from schema import PROJECT_FIELDS
+        conf = {k: v for k, v in cfg.settings().items() if k not in ("state", "config", "plugins") and v != PROJECT_FIELDS[k][1]}
+    else:
+        conf = P.loads(toml)
+    conf["config"] = conf_rel() or "."
+    conf["plugins"] = [name for name, _, _ in plugin_paths()]
+    return P.dump(conf)
 
 
 # ---------------- checks ----------------
@@ -377,12 +447,14 @@ def check(d, files):
 
 
 # ---------------- building ----------------
-def contents(commit="origin/main", core=CORE_REF):
+def contents(commit="origin/main", core=CORE_REF, config=None):
     """→ {path in the bundle: (text, executable)}. Project files come from commit, core files from core in the core repo
     (commit None reads both worktrees)."""
     core = None if commit is None else core
     out = {}
-    for path, (raw, exe) in {**source_files(commit, core), **config_files()}.items():
+    if config is None:
+        config = config_files()
+    for path, (raw, exe) in {**source_files(commit, core), **config}.items():
         try:
             text = raw.decode()
         except UnicodeDecodeError as err:
@@ -391,7 +463,8 @@ def contents(commit="origin/main", core=CORE_REF):
     if conf_path("machines.py") not in out:
         raise BundleError(f"the bundle has no {conf_path('machines.py')}: the config dir {cfg.config_dir()} has no machines.py"
                           + (" tracked by git" if config_in_repo() else ""))
-    out[PROJECT_FILE] = (project_text(commit), False)
+    if PROJECT_FILE not in out:
+        out[PROJECT_FILE] = (project_text(commit), False)
     hits = secret_hits(out)
     if hits:
         raise BundleError("the bundle contains something that looks like a secret: " + "; ".join(f"{f}:{n} {w}…" for f, n, w in hits[:10]))
@@ -402,15 +475,17 @@ def contents(commit="origin/main", core=CORE_REF):
 def bundle_id(files):
     h = hashlib.sha256()
     for path in sorted(set(files) - {VERSION}):
-        data = files[path][0].encode()
+        data = files[path][0]
+        if isinstance(data, str):
+            data = data.encode()
         h.update(f"{path}\0{len(data)}\0{int(bool(files[path][1]))}\0".encode() + data)
     return h.hexdigest()[:16]
 
 
-def build(commit="origin/main", out=None, core=CORE_REF):
+def build(commit="origin/main", out=None, core=CORE_REF, config=None):
     """Build a bundle → (bundle name, path). commit=None: read the worktree (tests only). Reuse a bundle with the same name
     (touch it; prune uses the mtime to decide age)."""
-    files = contents(commit, core)
+    files = contents(commit, core, config)
     bid = bundle_id(files)
     out = os.path.expanduser(out or OUT)
     path = os.path.join(out, bid)

@@ -182,13 +182,14 @@ class Worker:
         self.mem_mb = 0
         self.slots = None
         self.end, self.end_text, self.get_end = 0, "none", None
-        self.nvsel = []
+        cards = C.gpu_ids(os.environ.get("CUDA_VISIBLE_DEVICES", ""))
+        self.nvsel = ["-i", ",".join(cards)] if cards else []
         self.tag_each = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_now = lambda: 0
         self.ADD_AFTER = num("TASKQ_ADD_AFTER", 900)
         self.UTIL_MAX = num("TASKQ_UTIL_MAX", 90)
-        self.MIN_LEFT = num("TASKQ_MIN_LEFT", 3600)
+        self.MIN_LEFT = num("TASKQ_MIN_LEFT", proto.MIN_LEFT)
         self.PATIENCE = num("TASKQ_PATIENCE", 0 if self.device == "cpu" else 1200)
         self.ERR_MAX = num("TASKQ_ERR_MAX", 600)
         self.IDLE_MAX = num("TASKQ_IDLE_MAX", 2400)
@@ -236,7 +237,7 @@ class Worker:
             sys.exit(1)
         if self.slots is None or self.device == "cpu":
             self.slots = 1
-        self.task_cpus = max(1, self.ncpu // self.slots)
+        self.task_cpus = C.slot_cpus(self.ncpu, self.slots)
         self.logdir = os.path.join(self.data, proto.WORKER_LOGS)
         os.makedirs(self.logdir, exist_ok=True)
         self.gpucsv = os.path.join(self.logdir, f"worker_{self.W}_gpu.csv")
@@ -905,9 +906,9 @@ class Worker:
             for r in self.nvsmi("--query-gpu=index,name,memory.total", "--format=csv,noheader") or []:
                 print(", ".join(r), flush=True)
             threading.Thread(target=self.monitor, daemon=True).start()
-            rows = self.nvsmi("--query-gpu=memory.total", "--format=csv,noheader,nounits")
-            if rows and rows[0][0].isdigit():
-                self.gpu_gb = (int(rows[0][0]) + 512) // 1024
+            memory = C.gpu_memory(self.nvsel)
+            if memory:
+                self.gpu_gb = (min(total for _, total in memory.values()) + 512) // 1024
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
         last_beat = time.time()

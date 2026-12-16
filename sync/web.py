@@ -10,7 +10,7 @@ tidying to match is not found, so the proxy and this file cannot disagree about 
 
 The front proxies are the hub's ui_proxy in the machine table. The file service reads neither the table nor the hub database:
 each pass hands the proxy addresses over in <server dir>/proto.UI_FRONT (record), and the file service reads it again whenever
-it changes. So whichever checkout or bundle started the service, it takes people from the proxies the hub's live project names.
+it changes. So whichever checkout or bundle started the service, it takes people from the proxies the hub names.
 
   GET <UI_PREFIX>                              the console page (sync/ui/, read from disk each time)
   GET <UI_PREFIX><API_PATH>                    proto.API_HELLO: the API version and who is signed in
@@ -18,7 +18,7 @@ it changes. So whichever checkout or bundle started the service, it takes people
 
 HEAD is answered like GET, without the body; any other method gets 405 with Allow; a path that is none of these is 404.
 
-A document is made by taskq hub get in a child process, in the hub's live project (proto.LIVE), so documents follow taskq self
+A document is made by taskq hub get in a child process, using the hub's current mode (proto.LIVE), so documents follow taskq self
 update and a project sync without a restart here, and a fault in one cannot take transfers down. An answer, a refusal the
 command printed included, serves later requests for the same document and parameters for API_CACHE seconds, whoever asks;
 requests for one being made wait for it; at most API_BUILDS are made at once. When a new one is slow to come (a cold or busy
@@ -104,13 +104,14 @@ class Slot:
 
 
 def live_project(live=None):
-    """The hub's live project as each pass records it (live: that file, default proto.LIVE) -> its dir; raises LookupError
-    when there is none."""
+    """Current project directory, or None for an explicit standalone record. Missing or corrupt records cannot select a mode."""
     try:
-        with open(live or os.path.expanduser(P.LIVE)) as f:
+        with open(live or P.site_file(P.LIVE)) as f:
             o = json.load(f)
     except (OSError, ValueError):
         o = None
+    if isinstance(o, dict) and "repo" in o and o["repo"] is None:
+        return None
     repo = o.get("repo") if isinstance(o, dict) else None
     if not isinstance(repo, str) or not os.path.isfile(os.path.join(repo, project.NAME)):
         raise LookupError("the hub has no live project yet (each pass records it)")
@@ -123,13 +124,14 @@ class Documents:
     made, and waits for it. When the answer kept is a document (not a refusal) at most API_STALE old, the request waits only
     API_WAIT and then gets that one instead, while the new one is still made for the requests after it. A refusal the command
     printed (4xx) is kept like a document; a failure (5xx: timeout, crash) is not kept and goes only to the requests that waited
-    for it. A request gets (Answer, seconds since its making started). cmd: taskq (tests give their own), run as <cmd> --project
-    <the live project> hub get <document> <name>=<value>...; live: the file naming the hub's live project (default proto.LIVE)."""
+    for it. A request gets (Answer, seconds since its making started). cmd: taskq (tests give their own), run as <cmd>
+    [--project DIR | --no-project] hub get <document> <name>=<value>...; live: the hub's active mode (default proto.LIVE)."""
 
     def __init__(self, d, cmd=None, log=None, live=None):
         self.d = d
         self.cmd = cmd or [sys.executable, os.path.join(CORE, "bin", "taskq")]
         self.live = live
+        self.repo = None
         self.log = log or (lambda msg: None)
         self.cond = threading.Condition()
         self.slots = {}  # (document, parameters) -> Slot
@@ -144,12 +146,19 @@ class Documents:
 
     def get(self, name, params):
         key = (name, tuple(sorted(params)))
+        try:
+            repo = live_project(self.live)
+        except LookupError as e:
+            return refusal("failed", str(e)), 0
         with self.cond:
+            if self.repo != repo:
+                self.slots.clear()  # never serve a cached answer from another project or mode
+                self.repo = repo
             now = time.monotonic()
             s = self.slots.get(key) or self.place(key, now)
             if s is not None:
                 return self.wait(s, name, params, now)
-        a, made = self.make(name, params)  # every place is in use or fresh: made for this request alone
+        a, made = self.make(repo, name, params)  # every place is in use or fresh: made for this request alone
         return a, time.monotonic() - made
 
     def place(self, key, now):
@@ -173,7 +182,7 @@ class Documents:
         done, alt = s.done, self.stand_in(s, now)
         if not s.building:
             s.building = True
-            threading.Thread(target=self.build, args=(s, name, params), daemon=True).start()
+            threading.Thread(target=self.build, args=(s, self.repo, name, params), daemon=True).start()
         end = now + (P.API_WAIT if alt else P.API_TIMEOUT + WAIT_SLACK)
         s.users += 1
         try:
@@ -190,9 +199,9 @@ class Documents:
             return alt[0], time.monotonic() - alt[1]
         return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), time.monotonic() - now
 
-    def build(self, s, name, params):
+    def build(self, s, repo, name, params):
         """Make the slot's answer in a thread of its own."""
-        a, made = self.make(name, params)
+        a, made = self.make(repo, name, params)
         with self.cond:
             kept = a.status < 500
             if kept:
@@ -200,15 +209,15 @@ class Documents:
             s.last, s.done, s.building = (a, kept), s.done + 1, False
             self.cond.notify_all()
 
-    def make(self, name, params):
+    def make(self, repo, name, params):
         """-> (the Answer, when the command started (monotonic))."""
         env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS}
+        if repo is None and env.get("TASKQ_STANDALONE") == "1" and os.environ.get("TASKQ_CONFIG"):
+            env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
+        mode = ["--no-project"] if repo is None else ["--project", repo]
         with self.room:
             made = time.monotonic()
-            try:
-                argv = [*self.cmd, "--project", live_project(self.live), "hub", "get", name, *[f"{k}={v}" for k, v in params]]
-            except LookupError as e:
-                return refusal("failed", str(e)), made
+            argv = [*self.cmd, *mode, "hub", "get", name, *[f"{k}={v}" for k, v in params]]
             try:
                 r = subprocess.run(argv, cwd=self.d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=P.API_TIMEOUT)
             except subprocess.TimeoutExpired:

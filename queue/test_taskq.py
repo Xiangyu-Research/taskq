@@ -478,12 +478,20 @@ open(os.path.join(TQ3B, "tasks.jsonl"), "w").close()
 tq3b = runner(dict(ENV, TASKQ_DIR=TQ3B), "split")
 
 
+rc, out, _ = tq3b("add", "--exp", "t15g", "--only", "frag=0", "-n")
+check("preview expands the requested subset without writing or locking the queue",
+      rc == 0 and out.count("would add:") == 1 and "D116_gamma/V_save_n470/0" in out
+      and os.listdir(TQ3B) == ["tasks.jsonl"] and not taskq.read_tasks(os.path.join(TQ3B, "tasks.jsonl")))
 rc, out, _ = tq3b("add", "--exp", "t15g", "--only", "frag=0")
 ts = taskq.read_tasks(os.path.join(TQ3B, "tasks.jsonl"))
 check("add --exp without --nice: uses the nice from the experiment table", rc == 0 and [t["key"] for t in ts] == ["D116_gamma/V_save_n470/0"]
       and ts[0]["nice"] == E.experiment("t15g")["nice"])
 rc, out, err = tq3b("add", "--recipe", "command", "key=toy/n", "cmd=true", "env=base", "out=toy/n", 'done=["DONE"]')
 check("add --recipe without --nice: error, not added", rc != 0 and "--nice" in err and len(taskq.read_tasks(os.path.join(TQ3B, "tasks.jsonl"))) == 1)
+rc, out, _ = tq3b("add", "--dry-run", "--exp", "t15g", "--only", "frag=0,1", "--nice", "8")
+check("preview lists existing and new keys separately and preserves the existing queue",
+      rc == 0 and "exists, skipped: D116_gamma/V_save_n470/0" in out and "would add:     8 D116_gamma/V_save_n470/1" in out
+      and len(taskq.read_tasks(os.path.join(TQ3B, "tasks.jsonl"))) == 1)
 want = [t["key"] for t in E.expand(E.experiment("t16"))]
 rc, out, _ = tq3b("add", "--exp", "t16")
 rc2, out2, _ = tq3b("add", "--exp", "t16")

@@ -144,7 +144,7 @@ def test_rules_from_commit(T):
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     pf = os.path.join(d, B.PROJECT_FILE)
     with open(pf, "w") as f:
-        f.write('bundle = ["a"]\nbundle_skip = ["a/s.py"]\n\n[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
+        f.write('bundle = "bin"\nbundle_skip = "*.bak"\n\n[task_vars.m1]\nX = "1"\n\n[task_unset]\nm2 = ["Y"]\n')
     for a in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "c")):
         subprocess.run(["git", *a], cwd=d, env=env, check=True, capture_output=True)
     with open(pf, "w") as f:
@@ -156,7 +156,7 @@ def test_rules_from_commit(T):
         text = B.project_file("HEAD")
     finally:
         B.REPO, os.environ["TASKQ_PROJECT"] = saved, proj
-    assert own and at_commit == (("a",), ("a/s.py",)) and wd == (B.TOPS, B.SKIP), (own, at_commit, wd)
+    assert own and at_commit == (("bin",), ("*.bak",)) and wd == (B.TOPS, B.SKIP), (own, at_commit, wd)
     pj = cfg._project()
     assert pj.loads(text) == pj.parse(text) and pj.loads(text)["task_vars"] == {"m1": {"X": "1"}} \
         and pj.loads(text)["task_unset"] == {"m2": ["Y"]}, text
@@ -271,6 +271,13 @@ def test_in_bundle(T, bid, path):
     os.makedirs(os.path.join(R, "queue"))
     open(os.path.join(R, "queue", "tasks.jsonl"), "w").close()
     env = dict(TASKQ_ROOT=R, TASKQ_MACHINE=NAME)
+    cli = ["python3", os.path.join(cur, cfg.bundle_rel("bin", "taskq"))]
+    got = run(cli + ["path", "executor"], env)
+    assert got.returncode == 0 and got.stdout.strip() == R, got
+    got = run(cli + ["self", "layout"], env)
+    assert got.returncode == 0 and got.stdout.strip(), got
+    ok("account paths and migration preview work inside the executor bundle")
+
     mp = os.path.join(cur, cfg.bundle_rel("sites"), "mtab.py")
     assert run(["python3", mp, "whoami"], env).stdout.strip() == NAME
     assert NAME in run(["python3", mp, "names", "slurm"], env).stdout.split()
@@ -346,7 +353,7 @@ def test_in_bundle(T, bid, path):
        "export (reaches the plugin; what is missing is data, not modules)")
 
 
-HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_remote", "relay_store", "relay_transfer",
+HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",
             "slurm_eta", "switches", "taskstate", "web")
 
 
@@ -434,6 +441,9 @@ def test_worker_in_bundle(T):
     to bundling and run those files separately. Three files run at once."""
     R = os.path.join(T, "R2")
     _, path = B.build(None, out=os.path.join(R, "code"))
+    # Test case 1 needs two slots. Bundled workers read the packaged table even with a stray TASKQ_CONFIG.
+    with open(os.path.join(path, B.conf_path("machines.py")), "a") as f:
+        f.write('\nfor _job in MACHINES["site-slurm"]["jobs"].values():\n    _job["slots"] = 2\n')
     fake = os.path.join(path, os.path.dirname(B.conf_rel()))  # FAKE from the bundle machine table (testdata/)
     for d in {fake, os.path.join(path, BQ, "testdata")}:  # fake venvs (bin/activate is not code, so not in the bundle) for the bundle's config and for fixture.sh's
         shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(d, "venv"), dirs_exist_ok=True)

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -156,6 +157,18 @@ class Jobs(unittest.TestCase):
             J.start(self.d, "x", "true", cwd=os.path.join(self.d, "nowhere"))
         self.assertIn("nowhere", str(e.exception))
         self.assertEqual(J.get(self.d, 1)["state"], "failed")
+
+    def test_wrapper_failure_and_handshake_timeout(self):
+        with patch.object(J.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+            with self.assertRaisesRegex(RuntimeError, "wrapper failed"):
+                J.start(self.d, "w", "true")
+        self.assertEqual(J.get(self.d, 1)["state"], "failed")
+        with patch.object(J.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), patch.object(J, "START_WAIT", 0):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                J.start(self.d, "w", "true")
+            with self.assertRaises(J.Busy):
+                J.start(self.d, "w", "true")
+        self.assertEqual(J.get(self.d, 2, now=time.time() + J.STARTING + 1)["state"], "lost")
 
     def test_prune(self):
         ids = [J.start(self.d, n, c) for n, c in (("a", "true"), ("a", "exit 1"), ("b", "exit 1"), ("c", "exit 1"), ("c", "true"))]

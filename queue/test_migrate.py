@@ -46,7 +46,7 @@ else:
     os.makedirs(os.environ["HOME"])
 HOME = os.environ["HOME"]
 os.environ.pop("TASKQ_AGENT_HOME", None)
-STATE = os.path.join(HOME, ".local", "state", "taskq")  # testdata .taskq.toml state
+STATE = os.path.join(HOME, ".taskq", "hub", "state")  # testdata .taskq.toml state
 os.environ["TASKQ_DB"] = os.path.join(STATE, "taskq.db")
 os.environ.pop("TASKQ_STATE", None)
 sys.path.insert(0, HERE)
@@ -455,6 +455,13 @@ ok(f"no hub database yet: listed with the schema --apply makes, nothing made ({o
 rc, out, err = run("--apply", real=True)
 ok(f"... --apply makes it, alone ({out.strip()[-300:]} {err.strip()[-300:]})",
    rc == 0 and f"hub database {DBP}: schema {D.VERSION}" in out and dbv() == D.VERSION)
+os.remove(DBP)
+sqlite3.connect(DBP).close()
+rc, out, err = run("--apply", real=True)
+ok("an existing empty database is initialized like a missing one", rc == 0 and dbv() == D.VERSION, (out, err))
+dbv(0)
+rc, out, err = run("--apply", real=True)
+ok("an unversioned database with tables is refused", rc == 1 and "tables with no schema version" in out + err and dbv() == 0)
 c9 = sqlite3.connect(DBP, isolation_level=None)
 c9.executescript("""CREATE TABLE notice(name TEXT PRIMARY KEY, text TEXT NOT NULL, since TEXT NOT NULL, at TEXT, push INTEGER NOT NULL DEFAULT 0);
 INSERT INTO notice VALUES('board', 'the board is stale', '2026-11-20 10:00:05', NULL, 1);

@@ -14,7 +14,6 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import common as C  # noqa: E402
 import experiments as E  # noqa: E402
 import spec as S  # noqa: E402
 from flow.model import EACH, GATHER, GLOBAL, SOURCE, Flow, Instance  # noqa: E402
@@ -194,7 +193,9 @@ def build(exps=None, final=None, queue_tasks=()):
     for st in final or []:
         step(GLOBAL, st, st["name"], "", {}, lab=st["name"])
 
-    outs, shared = Outs(), Outs()
+    outs, shared, rejected = Outs(), Outs(), Outs()
+    for pat, why in E.rejected_outputs().items():
+        rejected.add(norm(S.fill(pat, _Wild())), why)
     for i in inst.values():
         for o in i.outputs:
             outs.add(o, i.id)
@@ -212,13 +213,16 @@ def build(exps=None, final=None, queue_tasks=()):
         problem(msg, ids)
     for i in inst.values():
         for p in i.inputs:
-            own = [o for o in i.outputs if C.under(p, o) or C.under(o, p)]
-            if own:
-                problem(f"input {p} of {i.id} falls in its own output {own[0]} (inputs and outputs must not overlap)", [i.id])
-            src = outs.match(p) - {i.id}
+            src = outs.match(p)
+            if i.id in src:
+                problem(f"input {p} of {i.id} falls in its own output (inputs and outputs must not overlap)", [i.id])
+                src.remove(i.id)
+            invalid = rejected.match(p)
+            if invalid:
+                bad.setdefault(i.id, []).append(f"input {p} belongs to an invalid step: {min(invalid)}")
             if src:
                 i.deps += [d for d in list(inst) + list(ghosts) if d in src and d not in i.deps]  # in experiment table order
-            elif not shared.match(p):
+            elif not invalid and not shared.match(p):
                 i.raw.append(p)
     for msg, ids in _cycles(inst):
         problem(msg, ids)

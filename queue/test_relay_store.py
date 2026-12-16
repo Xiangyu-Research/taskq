@@ -146,7 +146,7 @@ def hub_side():
     ok("relay_store.gc: asks the machine only when it has a budget, something is cold and free space is below the soft limit")
 
     st = dict(cold={"m": {"ds/a": 1.0, "ds/b/x.bin": 2.0, "ds/c": 3.0, "other/y": 4.0}})
-    hit = G.warm(st, "m", ["ds/a/f.bin", "ds/b", "ds/c"])
+    hit = G.warm(st, "m", iter(["ds/a/f.bin", "ds/b", "ds/c"]))
     assert sorted(hit) == ["ds/a", "ds/b/x.bin", "ds/c"] and st["cold"] == {"m": {"other/y": 4.0}}, (hit, st)
     G.warm(st, "m", ["other/y"])
     assert st["cold"] == {}, st

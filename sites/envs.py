@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an env from <config dir>/specs/<name>.yml and its lock (envlock.py) on a machine's CPU only (a Slurm CPU-partition
+"""Build an env from <name>.yml in the configured envs directory and its lock (envlock.py) on a machine's CPU only (a Slurm CPU-partition
 srun, or a nice process that cannot see the GPUs), then run <name>.check.py in it. The build is offline from the hub's
 wheelhouse (pushed first into an executor's package dir, <root>/pkgs), each file checked against its sha256 in the lock:
 a Python env unpacks its standalone Python and installs its wheels with that Python's pip, a venv builds on its base env,
@@ -70,7 +70,7 @@ def load(env):
 
 
 def check_file(env):
-    """The check run in the built env: <config dir>/specs/<env>.check.py; an env from a workspace's env file has none (None)."""
+    """The check run in the built env: <env>.check.py next to its spec. Workspace env files have no check."""
     if proto.is_ws_env(env):
         return None
     p = os.path.join(M.SPECS, f"{env}.check.py")
@@ -236,7 +236,9 @@ def build_script(name, env, v=None, store=None, drop=False):
          f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
          'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
          'export PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1',
+         ': > "$T/used"',
          "while read -r k h fn md5; do\n"
+         "  [[ -n $k ]] || continue\n"
          '  s="$BL/${h:0:2}/$h"\n'
          '  if [[ ! -f $s ]]; then echo "missing package $fn ($s)"; exit 1; fi\n'
          '  c=$(sha256sum < "$s")\n'
@@ -441,10 +443,9 @@ def wanted(name):
     return out
 
 
-def not_ready(name, rows, now):
-    """{env: state} of the envs this machine needs (wanted) that are not ok; rows, now: the marker files read there (site_ops
-    env_states: the status read's envs_st, or read_rows)."""
-    return {k: s for k, s in classify(rows, wanted(name), now).items() if s != ES["ok"]}
+def site_states(name, rs):
+    """Classify this status snapshot once for both alerts and placement. A hash alone cannot confirm activation."""
+    return classify(rs.get("envs_st") or {}, wanted(name), rs.get("now") or time.time())
 
 
 def todo(name, st, envs=None):

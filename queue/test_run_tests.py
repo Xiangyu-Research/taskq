@@ -75,11 +75,12 @@ res, _, note, _ = run("test_g.sh", 'touch "$HOME/left_here"\necho PASS:x\n')
 ok("a file that writes to HOME: noted", res == RT.PASS and "wrote HOME: left_here" in note)
 
 os.environ.update(TQTEST_SOMETHING="v 1", TASKQ_CONFIG="/should/not/pass", SOME_OTHER="x")
+expected = {"PATH", "LANG", "HOME", "TMPDIR"} | {k for k in os.environ if k.startswith("TQTEST_")}
 env = RT.child_env()
 _, _, _, log = run("test_h.py", "import json, os\nprint(json.dumps(sorted(os.environ)))\nprint(os.environ.get('TQTEST_SOMETHING'))\n", env=env)
 seen = json.loads(log.splitlines()[0])
 ok("environment: only PATH, LANG, HOME, TMPDIR and TQTEST_* settings (no TASKQ_*, nothing else from the caller)",
-   set(seen) - {"PWD", "SHLVL", "_"} == {"PATH", "LANG", "HOME", "TMPDIR", "TQTEST_SOMETHING"} and log.splitlines()[1] == "v 1")
+   set(seen) - {"PWD", "SHLVL", "_"} == expected and log.splitlines()[1] == "v 1")
 
 found = RT.discover()
 ok("discover: test files under queue/, sites/, sync/ and monitor/, this one included",

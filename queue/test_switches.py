@@ -114,16 +114,10 @@ ok("drain_rows: the whole machine drained -> its row alone, also with no workers
    [r["target"] for r in SW.drain_rows("site-res", ["gpu0", "gpu1"])] == ["site-res"] == [r["target"] for r in SW.drain_rows("site-res")])
 SW.drop("drain", "site-res")
 SW.drop("drain", "site-res/gpu1")
-import refill  # noqa: E402
 import resident  # noqa: E402
-rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(kind="gpu"), kind="gpu")]))
-orig_unclaimed = refill.unclaimed
-refill.unclaimed = lambda tq, kind: True
-try:
-    subs, why, _ = resident.resident_plan("site-res", rs)
-finally:
-    refill.unclaimed = orig_unclaimed
-ok("resident_plan: a drained worker is not started", g0["id"] not in [w["id"] for w in subs] and "drained" in why, (subs, why))
+rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dict(device="gpu"))]))
+subs, why, _ = resident.resident_plan("site-res", rs)
+ok("resident_plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
 SW.put("drain", "site-res", "soft")
 subs, why, _ = relay.topup("site-res", rs)

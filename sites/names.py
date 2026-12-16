@@ -115,8 +115,8 @@ def _rel(spec, what, r, depth=1):
 
 def export_ws(spec, root):
     """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; the whole
-    copy is its output. What a link in it points to goes to that path's own place over there (ws.exec_rel; a dir is a view), shared
-    like inputs; links lists [the link in the copy, that place, the real path on the store]."""
+    copy is its output. Internal links point into the copy, external targets go to their own paths (ws.exec_rel) shared like
+    other inputs. links lists [the link in the copy, its target, the real path on the store]."""
     import ws as WS
     import ws_merge as W
     out = _rel(spec, "output dir", spec["out"], 2)
@@ -125,6 +125,9 @@ def export_ws(spec, root):
         files = W.scan(spec["ws"], links)
         got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
         for r, t in sorted(links.items()):
+            if C.under(t, spec["ws"]):
+                ls.append([f"{out}/{r}", f"{out}/{os.path.relpath(t, spec['ws'])}", t])
+                continue
             to = _rel(spec, f"place of the link {r}", WS.exec_rel(t, root), 2)
             if C.under(to, out) or C.under(out, to):
                 raise RelayError(f"{spec['key']}: the link {r} points to {t}, whose place over there ({to}) overlaps the copy ({out})")

@@ -17,6 +17,20 @@ def _cfg():
     return cfg
 
 
+def walk_files(top, skip=()):
+    """Yield (path, lstat) for every non-directory entry. Skip these top-level names, never follow links or swallow read errors."""
+    import stat
+    with os.scandir(top) as entries:
+        for e in entries:
+            if e.name in skip:
+                continue
+            st = e.stat(follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                yield from walk_files(e.path)
+            else:
+                yield e.path, st
+
+
 def tmp_of(path):
     """Name of a half-written path (same dir, with pid, ending in proto.TMP): rename over it when done."""
     return f"{path}.{os.getpid()}{_proto().TMP}"
@@ -232,6 +246,38 @@ def proc_scan():
                 yield int(n), st
 
 
+def slot_cpus(cpus, slots):
+    """CPUs per concurrent task, or None when the host's CPU count is not known yet."""
+    return max(1, int(cpus) // slots) if str(cpus).isdigit() and int(cpus) > 0 else None
+
+
+def gpu_ids(cvd):
+    """CUDA_VISIBLE_DEVICES as a list of nvidia-smi indices or UUIDs."""
+    return [g.strip() for g in cvd.split(",") if g.strip()]
+
+
+def gpu_memory(nvsel):
+    """Allocated GPUs → {index: (used, total) MiB}. Require an unambiguous reading for every device."""
+    ids = gpu_ids(nvsel[1]) if nvsel else []
+    rows = gpu_query(*nvsel, "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits")
+    if not rows or len(rows) != (len(ids) or 1):
+        return {}
+    out = {}
+    for row in rows:
+        if len(row) != 4:
+            return {}
+        idx, uuid, used, total = row
+        if not (idx.isdigit() and used.isdigit() and total.isdigit() and int(total)) or idx in out:
+            return {}
+        if ids:
+            match = [g for g in ids if g == idx or g.startswith("GPU-") and uuid.startswith(g)]
+            if len(match) != 1:
+                return {}
+            ids.remove(match[0])
+        out[idx] = int(used), int(total)
+    return out
+
+
 def gpu_query(*q, timeout=60):
     """nvidia-smi with arguments q (GPU selection, a --query-..., its --format=csv,...) -> one row per line of output, fields split at
     commas and stripped; None when it cannot tell (missing, timed out, failed)."""
@@ -245,11 +291,13 @@ def gpu_query(*q, timeout=60):
     return [[x.strip() for x in ln.split(",")] for ln in r.stdout.splitlines() if ln.strip()]
 
 
-def du(paths, skip_top=(), follow=False):
+def du(paths, skip_top=(), follow=False, seen=None):
     """Disk used (bytes) by paths (files or dirs): hardlinks count once -> (total, the part outside skip_top).
     skip_top: top-level names under the first path (such as the root's code) are not counted in the second number.
     follow: symlinks count as their target's content (how much to transfer: the content is transferred); otherwise not."""
-    used, rest, seen = 0, 0, set()
+    used, rest = 0, 0
+    if seen is None:
+        seen = set()  # share across calls to count hard links only once
     for top in paths:
         if os.path.isfile(top) and (follow or not os.path.islink(top)):
             walk = [(os.path.dirname(top), [], [os.path.basename(top)])]
@@ -341,7 +389,7 @@ def run_on(name, cmd, timeout=120, input=None):
 
 # ---------------- Skip the log when nothing changed ----------------
 def changed(name, value):
-    """value differs from the recorded one -> record it and return True; same -> False. Stored at last/<name>.json in the state dir (such as ~/.local/state/taskq/last/)."""
+    """value differs from the recorded one -> record it and return True; same -> False. Stored at last/<name>.json in the state dir."""
     import re
     d = os.path.expanduser(os.environ.get("TASKQ_LAST") or _cfg().state(_proto().LAST, expand=False))  # env var for tests only
     p = os.path.join(d, re.sub(r"[^\w.-]", "_", name) + ".json")

@@ -36,7 +36,7 @@ import schema  # noqa: E402
 
 MACHINES = _data.MACHINES
 KINDS = ("gpu", "cpu")
-SPECS = os.path.join(os.path.dirname(os.path.abspath(_data.__file__)), "specs")  # spec-built envs: <config dir>/specs/<env>.yml
+SPECS = cfg.specs_dir()
 
 
 class FieldError(KeyError):
@@ -246,7 +246,7 @@ def is_spec(e):
 
 
 def spec_dir(env):
-    """Where env's spec and locks are: <config dir>/specs, or for an env made from a workspace's env file (proto.is_ws_env) the
+    """Where env's spec and locks are: the configured specs directory or, for a workspace env (proto.is_ws_env), the
     hub state dir's proto.WS_ENVS."""
     return cfg.state(proto.WS_ENVS) if proto.is_ws_env(env) else SPECS
 
@@ -384,14 +384,10 @@ def spec_variant(name, env):
     return "default"
 
 
-def ready_envs(name, oks=None):
-    """Env names usable on this machine: venv entries always count; a "spec" entry needs the remote <name>.ok
-    (oks: {name: hash}) to match the current spec (plus the lock of the variant used here)."""
-    out = set()
-    for env, e in (machine(name)["envs"] or {}).items():
-        if not is_spec(e) or ((oks or {}).get(env) and oks[env] == spec_hash(env, spec_variant(name, env))):
-            out.add(env)
-    return out
+def ready_envs(name, states=None):
+    """Usable declared envs: venv entries and spec entries classified as ready by envs.classify."""
+    return {env for env, e in (machine(name)["envs"] or {}).items()
+            if not is_spec(e) or (states or {}).get(env) == proto.ENV_STATE["ok"]}
 
 
 def activate(name, env):

@@ -14,7 +14,7 @@ ENVS = {"base": ("venv", "~/venvs/base")}
 
 MACHINES = {
     "hub": dict(label="hub", hostname=LOCAL, ssh=None, roles=("hub", "store"),
-                root="~/taskq-example/root", data="~/taskq-example/data",
+                root="~/.taskq/example/root", data="~/.taskq/example/data",
                 transfer=("https://transfer.example.invalid", "127.0.0.1:18090")),
     "gpubox": dict(label="GPU workstation", hostname=r"gpubox", ssh="gpubox.example.invalid", scheduler="resident",
                    root="/srv/taskq", worker_env="base", envs=ENVS, workers=[dict(gpu="0"), dict(cpus=4)], ready=1),

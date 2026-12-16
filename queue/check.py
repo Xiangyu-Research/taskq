@@ -39,7 +39,7 @@ try:  # wrong or duplicate plugin tables raise on import; report them as a plugi
 except Exception as e:  # noqa: BLE001
     PLUGIN_ERR = e
 import schema  # noqa: E402
-import switches  # noqa: E402
+from schema import TYPES, wrong_types, _tup, _sched  # noqa: E402
 
 GROUPS = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps", "inputs", "raw", "bundle")
 SLOW = ("inputs", "raw", "bundle")
@@ -60,88 +60,9 @@ class Report:
         self.counts[group] = self.counts.get(group, 0) + n
 
 
-# ---------------- field types (the type names in schema.py's tables) ----------------
-def _tup(v, n=None):
-    return isinstance(v, (tuple, list)) and (n is None or len(v) == n)
-
-
-def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
-def _regex(v):
-    try:
-        re.compile(v)
-        return isinstance(v, str)
-    except (re.error, TypeError):
-        return False
-
-
-def _strs(v):
-    return isinstance(v, str) or _tup(v) and all(isinstance(x, str) for x in v)
-
-
-def _sched():
-    """Executor types (sites/executors.py)."""
-    return list(cfg.executors().TYPES)
-
-
 def _etype(t):
     """Executor type t's module; not one → None."""
     return cfg.executors().get(t)
-
-
-class _Text:
-    """A description computed when shown."""
-
-    def __init__(self, f):
-        self.f = f
-
-    def __str__(self):
-        return self.f()
-
-
-TYPES = {  # type name -> (check, how to write it)
-    "str": (lambda v: isinstance(v, str), "a string"),
-    "str?": (lambda v: v is None or isinstance(v, str), "a string or None"),
-    "strs": (_strs, "a string or a list of strings"),
-    "strs?": (lambda v: v is None or _strs(v), "a string, a list of strings or None"),
-    "int": (lambda v: isinstance(v, int) and not isinstance(v, bool), "an integer"),
-    "int+": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1, "a positive integer"),
-    "int?": (lambda v: v is None or isinstance(v, int) and not isinstance(v, bool), "an integer or None"),
-    "num?": (lambda v: v is None or _num(v), "a number or None"),
-    "bool": (lambda v: isinstance(v, bool), "True / False"),
-    "hours?": (lambda v: v is None or _tup(v, 0) or (_tup(v, 2) and all(isinstance(x, int) and 0 <= x < 24 for x in v)), "[start hour, end hour] or []"),
-    "window?": (switches.window_ok, '("HH:MM", "HH:MM") with two different times, or None'),
-    "dict": (lambda v: isinstance(v, dict), "a dict"),
-    "dict?": (lambda v: v is None or isinstance(v, dict), "a dict or None"),
-    "regex": (_regex, "a regex"),
-    "pair": (lambda v: _tup(v, 2) and all(_num(x) for x in v), "a 2-number tuple"),
-    "pair?": (lambda v: v is None or _tup(v, 2), "a 2-tuple or None"),
-    "triple?": (lambda v: v is None or _tup(v, 3) and all(_num(x) for x in v), "a 3-number tuple or None"),
-    "disk?": (lambda v: v is None or _tup(v, 3) and isinstance(v[0], str) and _num(v[1]) and (v[2] is None or _num(v[2])),
-              "(dir, GB, GB or None) or None"),
-    "roles": (lambda v: _tup(v) and set(v) <= {"hub", "store", "backup"}, "a tuple of hub, store, backup"),
-    "sched?": (lambda v: v is None or v in _sched(), _Text(lambda: f"{', '.join(_sched())} or None")),
-    "device": (lambda v: v in ("gpu", "cpu"), "gpu or cpu"),
-    "strmap": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()), "{string: string}"),
-    "strmaps": (lambda v: isinstance(v, dict) and all(TYPES["strmap"][0](x) for x in v.values()), "tables [<name>] of string = string"),
-    "strsmap": (lambda v: isinstance(v, dict) and all(_strs(x) for x in v.values()), "a table of <name> = a string or a list of strings"),
-    "envs": (lambda v: isinstance(v, dict), "{env name: definition}"),
-    "jobs": (lambda v: isinstance(v, dict) and set(v) <= {"gpu"} and all(isinstance(o, dict) for o in v.values())
-             and all(o.get("slots") is None or (type(o["slots"]) is int and o["slots"] >= 1) for o in v.values()),
-             "{gpu: dict(partition, gres, cpus, mem, slots=trainings at once, a positive int)}"),
-    "workers": (lambda v: _tup(v) and all(isinstance(w, dict) for w in v), "list of workers (each a dict, see WORKER_FIELDS)"),
-    "steps": (lambda v: _tup(v) and all(isinstance(s, dict) for s in v), "list of steps (dicts)"),
-    "auto": (lambda v: isinstance(v, dict), "a table [auto] of name = true / false"),
-    "cron": (lambda v: _tup(v) and all(_tup(x) and len(x) in (2, 3) and all(isinstance(y, str) for y in x) for x in v), "[[time, subcommand(, machine)], ...]"),
-}
-assert {t for tab in schema.TABLES for t, _, _ in getattr(schema, tab).values()} <= set(TYPES)
-
-
-def wrong_types(d, table):
-    """The fields of d (those in table) whose value is not of their type -> {field: what it must be}, in table order."""
-    return {k: TYPES[t][1] for k, (t, _, _) in table.items() if k in d and not TYPES[t][0](d[k])}
 
 
 def fields(r, g, where, d, table):
@@ -167,27 +88,14 @@ def check_backup_paths(r, M, g):
     except LookupError:
         st = data = None
     for n, m in M.MACHINES.items():
-        paths = m.get("backup_paths") or ()
-        if not paths or not isinstance(paths, (list, tuple)):
+        paths = m.get("backup_paths")
+        if not paths or not TYPES["strs"][0](paths):
             continue
         where = f"MACHINES[{n!r}] backup_paths"
         if "backup" not in (m.get("roles") or ()):
             r.bad(g, f"{where}: only a backup machine (role backup) takes backup_paths")
-        norm = [os.path.normpath(p) for p in paths]
-        for p, q in zip(paths, norm):
-            if not os.path.isabs(p) or q == "/":
-                r.bad(g, f"{where}: {p!r} must be an absolute path of a dir on the store")
-            elif data and os.path.basename(q) == os.path.basename(data) and q != data:
-                r.bad(g, f"{where}: {p} has the name of the store data dir {data}, whose archives go to <backup>/{os.path.basename(data)} there")
-            elif st and M.whoami() == st and not os.path.isdir(q):
-                r.bad(g, f"{where}: {p} is not a dir here on the store")
-        names = [os.path.basename(q) for q in norm]
-        for x in sorted({x for x in names if names.count(x) > 1}):
-            r.bad(g, f"{where}: more than one path named {x}: each goes to <backup>/<its name> there")
-        for p in norm:
-            for q in norm:
-                if p != q and q.startswith(p.rstrip("/") + "/"):
-                    r.bad(g, f"{where}: {q} is inside {p}, which is copied whole already")
+        for problem in schema.backup_errors(paths, data, st and M.whoami() == st):
+            r.bad(g, f"{where}: {problem}")
 
 
 def check_machines(r):
@@ -244,7 +152,7 @@ def check_machines(r):
                       f"so it belongs to the hub's machine ({hub}), which must be the store too and have transfer")
             import ipaddress
             v = M.MACHINES[n]["ui_proxy"]
-            for a in [v] if isinstance(v, str) else v if _tup(v) else ():
+            for a in schema.strings(v) if TYPES["strs"][0](v) else ():
                 try:
                     plain = str(ipaddress.ip_address(a)) == a
                 except ValueError:
@@ -333,13 +241,13 @@ PLACEHOLDERS = {"torch_mm", "abi", "cp"}  # placeholders allowed in pip packages
 
 
 def check_specs(r, M):
-    """<config dir>/specs/*.yml: readable, with a compilable <name>.check.py, only known placeholders in pip, and every torch variant
+    """Every configured *.yml: readable, with a compilable <name>.check.py, only known placeholders in pip, and every torch variant
     can generate an env build script on a fake executor. Counted in the machines group."""
     g = "machines"
     try:
         import envs as EV
     except ImportError as e:
-        r.note(g, f"cannot read env descriptions ({e}), not checking specs/")
+        r.note(g, f"cannot read env descriptions ({e}), not checking {M.SPECS}")
         return
     names = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
     check_locks(r, M, names)
@@ -351,7 +259,7 @@ def check_specs(r, M):
             p = EV.check_file(n)
             compile(open(p, encoding="utf-8").read(), p, "exec")
         except ImportError as e:
-            r.note(g, f"cannot read env descriptions ({e}), not checking specs/")
+            r.note(g, f"cannot read env descriptions ({e}), not checking {M.SPECS}")
             return
         except Exception as e:  # noqa: BLE001  EnvError, SyntaxError, yaml errors
             r.bad(g, f"env description {n}: {type(e).__name__}: {e}")
@@ -404,15 +312,16 @@ def check_project(r):
     import spec as S
     M = cfg.mtab()
     g = "project"
+    source = ".taskq.toml"
     try:
         conf = cfg.project_conf()
+        if conf is None:
+            source = PR.WORKFLOW_FILE
+            conf = cfg.workflow().get("settings", {})
     except Exception as e:  # noqa: BLE001
-        r.bad(g, f"cannot read the project file: {type(e).__name__}: {e}")
+        r.bad(g, f"cannot read {source}: {type(e).__name__}: {e}")
         return
-    if conf is None:
-        r.note(g, f"no .taskq.toml in {cfg.project_dir()}: every setting is its default")
-        conf = {}
-    fields(r, g, ".taskq.toml", conf, schema.PROJECT_FIELDS)
+    fields(r, g, source, conf, schema.PROJECT_FIELDS)
     auto = conf.get("auto")
     for k, v in (auto if isinstance(auto, dict) else {}).items():
         if k not in PR.AUTO_SWITCHES:
@@ -430,10 +339,10 @@ def check_project(r):
         v = conf.get(k) or {}
         for mn, names in sorted(v.items()) if TYPES[schema.PROJECT_FIELDS[k][0]][0](v) else ():
             if mn not in every:
-                r.bad(g, f".taskq.toml {k} names {mn!r}, not a machine in the machine table")
-            bad = [x for x in ([names] if isinstance(names, str) else names) if not S.VAR_NAME.fullmatch(x)]
+                r.bad(g, f"{source} {k} names {mn!r}, not a machine in the machine table")
+            bad = [x for x in schema.strings(names) if not S.VAR_NAME.fullmatch(x)]
             if bad:
-                r.bad(g, f".taskq.toml {k} {mn}: not shell variable names (letters, digits and _, not starting with a digit): {', '.join(map(repr, bad))}")
+                r.bad(g, f"{source} {k} {mn}: not shell variable names (letters, digits and _, not starting with a digit): {', '.join(map(repr, bad))}")
 
 
 # ---------------- plugins ----------------
@@ -486,7 +395,7 @@ def check_plugins(r):
         check_functions(r)
     check_labels(r)
     for d in cfg.plugin_dirs():
-        for p in sorted(glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "*", "*.py"))):
+        for p in sorted(glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "readers", "*.py"))):
             if "/tests/" in p or os.path.basename(p).startswith("test_"):
                 continue
             r.checked(g)
@@ -523,17 +432,12 @@ def check_experiments(r):
         r.note(g, f"no experiments (.taskq.toml experiments = {cfg.setting('experiments')!r})")
     for e in exps:
         r.checked(g)
-        for k, how in wrong_types(e, schema.EXP_FIELDS).items():
-            r.bad(g, f"experiment {e['id']}: {k} must be {how}, got {e[k]!r}")
-        for k, v in (e.get("each") or {}).items():
-            if not isinstance(v, (list, tuple)) or not v:
-                r.bad(g, f"experiment {e['id']}: each[{k!r}] must be a non-empty list")
+        for error in E.field_errors(e, schema.EXP_FIELDS):
+            r.bad(g, f"experiment {e['id']}: {error}")
     for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
         r.checked(g)
-        for k, how in wrong_types(st, schema.STEP_FIELDS).items():
-            r.bad(g, f"step {st['name']}: {k} must be {how}, got {st[k]!r}")
-        if len(st["out"]) < 1 or not st["done"]:
-            r.bad(g, f"step {st['name']}: out and done each need at least one entry")
+        for error in E.field_errors(st, schema.STEP_FIELDS):
+            r.bad(g, f"step {st['name']}: {error}")
     named = E.named_steps()
     for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
         first = named.get(st["name"])
@@ -582,7 +486,6 @@ def check_flow(r):
             if not any(M.workers(n, dev) for n in ex):
                 r.bad(g, f"step {k} needs a {dev} worker but no executor has one")
             continue
-        p = [p] if isinstance(p, str) else p
         bad = [n for n in p if n not in ex]
         if bad:
             r.bad(g, f"step {k}: place has {bad}, not executors")
@@ -711,25 +614,30 @@ def check_bundle(r):
     if tests:
         r.note(g, f"the bundle has test files ({len(tests)}, e.g. {tests[0]}); add unwanted ones to .taskq.toml bundle_skip")
     for f in missing_plugins(files):
-        r.bad(g, f"plugin {f} is not in the bundle (.taskq.toml bundle / bundle_skip): executors and the store load plugins from their bundle")
+        r.bad(g, f"plugin {f} is not in the bundle: executors and the store load plugins from their bundle")
     for f, why, by in named_but_left_out(files, B.left_out(None)):
-        r.bad(g, f"{f} is tracked and named in {by}, but the bundle leaves it out ({why}): executors would not have it; "
+        r.bad(g, f"{f} is named in {by}, but the bundle leaves it out ({why}): executors would not have it; "
                  + ("give it a suffix the bundle takes (.txt, .json, …)" if why == "suffix" else f"keep it under {B.SMALL_MAX >> 20} MB"))
 
 
 def preflight(specs, ref="origin/main"):
+    return [msg for messages in preflight_by_key(specs, ref).values() for msg in messages]
+
+
+def preflight_by_key(specs, ref="origin/main"):
     """Specs about to be added to the hub queue -> [problems that would only show on the executor]: a {name} left unfilled in cmd or
     inputs_cmd ({data} and {repo} are filled there), a repo file named there that the bundle (built from ref) leaves out or does not
-    have. Its own errors (no git, no bundle rules) -> []."""
+    have. Grouped by key so a pass can skip just those tasks. Its own errors (no git, no bundle rules) -> {}."""
     import relay_bundle as B
     try:
         tops, skip = B.rules(ref)
         shipped = {e[0] for e in B.project_entries(ref, tops=tops) if e[1].startswith("100") and B._wanted(e[0], e[3], skip)}
         gone = B.left_out(ref)
     except Exception:  # noqa: BLE001
-        return []
-    out = []
+        return {}
+    problems = {}
     for sp in specs:
+        out = []
         for field in ("cmd", "inputs_cmd"):
             cmd = sp.get(field) or ""
             for name in sorted(set(re.findall(r"(?<!\$)\{([A-Za-z_]\w*)\}", cmd)) - {"data", "repo"}):
@@ -746,9 +654,11 @@ def preflight(specs, ref="origin/main"):
                 if w in gone:
                     out.append(f"{sp['key']}: {w} in its {field} is left out of the bundle ({gone[w]}); executors would not have it")
                 elif os.path.isfile(os.path.join(B.REPO, w)) and w not in shipped:
-                    out.append(f"{sp['key']}: {w} in its {field} is not in the bundle built from {ref} (commit and push it, or it is outside"
-                               " the bundle's dirs)")
-    return list(dict.fromkeys(out))
+                    source = ref if B.git_project() else B.REPO
+                    out.append(f"{sp['key']}: {w} in its {field} is not in the bundle built from {source} (check bundle and bundle_skip)")
+        if out:
+            problems[sp["key"]] = list(dict.fromkeys(out))
+    return problems
 
 
 def named_but_left_out(files, gone):
@@ -769,15 +679,10 @@ def named_but_left_out(files, gone):
 
 
 def missing_plugins(files):
-    """Plugin modules in the project repo that a bundle with these files leaves out (path relative to the repo)."""
+    """Required plugin files missing from a bundle, using the same mapping as the builder."""
     import relay_bundle as B
-    out = []
-    for d in cfg.plugin_dirs():
-        rel = os.path.relpath(os.path.realpath(d), os.path.realpath(B.REPO))
-        if rel == ".." or rel.startswith("../") or not os.path.isdir(d):
-            continue
-        out += [f for f in (os.path.normpath(os.path.join(rel, x)) for x in sorted(os.listdir(d)) if x.endswith(".py")) if f not in files]
-    return out
+    expected = (os.path.normpath(os.path.join(d, name)) for d, names, _ in B.plugin_paths() for name in names)
+    return [p for p in expected if p not in files]
 
 
 CHECKS = dict(machines=check_machines, project=check_project, plugins=check_plugins, experiments=check_experiments, flow=check_flow,

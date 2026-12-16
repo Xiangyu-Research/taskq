@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -20,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import cfg as _cfg  # noqa: E402
 import proto as P  # noqa: E402
 import spec as S  # noqa: E402
+import site_ops as SO  # noqa: E402
 import ws as WS  # noqa: E402
 import ws_merge as W  # noqa: E402
 
@@ -78,8 +80,13 @@ def test_scan(tmp):
             assert "bad" in str(e) and word in str(e), e
         finally:
             os.remove(p)
-    refused("a.txt", "into the workspace itself")
-    refused("sub", "into the workspace itself")
+    for target in ("a.txt", "sub"):
+        os.symlink(target, os.path.join(ws, "latest"))
+        W.scan(ws, links)
+        assert links["latest"] == os.path.join(ws, target)
+        os.remove(os.path.join(ws, "latest"))
+    refused(".taskq/done", ".taskq")
+    refused(".", "holds the workspace")
     refused("nowhere", "does not exist")
     refused(tmp, "holds the workspace")
     os.makedirs(os.path.join(tmp, ".hid", "k"), exist_ok=True)
@@ -89,7 +96,7 @@ def test_scan(tmp):
         raise AssertionError("a missing workspace dir should be refused")
     except W.Unsent as e:
         assert "no workspace dir" in str(e), e
-    ok("scan: a link into the workspace, to a dir holding it, to a hidden path, or dangling is refused with the way out; a missing workspace dir too")
+    ok("scan: a link to .taskq, to a dir holding the workspace, to a hidden path, or dangling is refused with the way out; a missing workspace dir too")
     os.symlink("../x.txt", os.path.join(ds, "d", "again.txt"))
     os.symlink("..", os.path.join(ds, "d", "up"))
     try:
@@ -147,21 +154,11 @@ class Rig:
         W.write_sent(self.ws, 1, self.M.hub(), sent)
 
     def listing(self):
-        items, links = [], []
-        for dp, dns, fs in os.walk(self.copy):
-            for n in fs + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
-                p = os.path.join(dp, n)
-                rel = os.path.relpath(p, self.X)
-                if os.path.islink(p):
-                    t = os.readlink(p)
-                    links.append([rel, os.path.relpath(os.path.normpath(os.path.join(os.path.dirname(p), t)), self.X)])
-                else:
-                    items.append([rel, os.path.getsize(p), os.stat(p).st_mtime_ns])
-        lg = os.path.join(self.X, P.TASK_LOGS)
-        for n in sorted(os.listdir(lg)) if os.path.isdir(lg) else []:
-            p = os.path.join(lg, n)
-            items.append([os.path.relpath(p, self.X), os.path.getsize(p), os.stat(p).st_mtime_ns])
-        return items, links
+        o = S.outputs(self.sp)
+        with patch.object(SO, "root", return_value=os.path.dirname(self.X)):
+            got = SO.op_list(dict(o, key=self.sp["key"]))
+        assert got["workspace"] and not got["bad"]
+        return got["items"], got["links"]
 
     def pull(self, items=None, links=None, env=None):
         it, ln = self.listing()
@@ -269,6 +266,86 @@ def test_pull_links(tmp):
        "to write through a link in the workspace dir -> refused before anything is written")
 
 
+def test_workspace_files(tmp):
+    g = Rig(tmp, "user_tmp", True)
+    g.send({"same.tmp": "keep", "edit.tmp": "old", "gone.tmp": "old"})
+    g.put(g.copy, "edit.tmp", "changed")
+    os.remove(os.path.join(g.copy, "gone.tmp"))
+    g.put(g.copy, WS.done_rel(1), "")
+    rc, res, err = g.pull()
+    assert not rc and res["deleted"] == ["gone.tmp"] and g.text("same.tmp") == "keep" and g.text("edit.tmp") == "changed", err
+    ok("list and pull: a workspace's .tmp files are merged like all other user files")
+
+
+def test_fetch_edits(tmp):
+    from types import SimpleNamespace
+    g = Rig(tmp, "edits", True)
+    g.send({"out": "old", "remove": "old", "rename": "old"})
+    g.put(g.copy, "out", "result")
+    g.put(g.copy, "rename", "another result")
+    os.remove(os.path.join(g.copy, "remove"))
+    g.put(g.copy, WS.done_rel(1), "")
+    items, links = g.listing()
+    args = dict(items=items, links=links, frm=g.M.hub())
+
+    def pull(frm, src, dest, todo):
+        for r, *_ in todo:
+            os.makedirs(os.path.dirname(os.path.join(dest, r)), exist_ok=True)
+            shutil.copy2(os.path.join(g.copy, r), os.path.join(dest, r))
+        g.put(g.ws, "out", "saved")
+        g.put(g.ws, "remove", "saved")
+        os.rename(os.path.join(g.ws, "rename"), os.path.join(g.ws, "moved"))
+        return []
+
+    with patch.object(SO, "root", return_value=tmp), patch.object(SO, "reach", return_value=tmp):
+        try:
+            SO.pull_ws(args, g.D, g.sp, S, SimpleNamespace(pull=pull))
+            raise AssertionError("changed workspace should force a new plan")
+        except SO.Bad as e:
+            assert "changed" in str(e), e
+    assert g.text("out") == g.text("remove") == "saved" and g.text("moved") == "old"
+    assert g.text(os.path.join(P.WS_IN, "out")) == "result" and WS.done_rel(1) not in g.files()
+    side = W.beside("out", g.M.hub())
+    g.put(g.ws, side, "previous conflict")
+    rc, _, err = g.pull()
+    assert rc and "already exists" in err and g.text(side) == "previous conflict", err
+    os.rename(os.path.join(g.ws, side), os.path.join(g.ws, "saved"))
+    rc, res, err = g.pull()
+    assert not rc and len(res["conflicts"]) == 2 and g.text(side) == "result" and "rename" not in g.files(), err
+    assert g.text("out") == g.text("remove") == "saved" and g.text("moved") == "old"
+    ok("save, rename and edit a deletion during transfer: retry uses the cached files, keeps local edits and protects a prior conflict")
+
+
+def test_changed_instance(tmp):
+    from types import SimpleNamespace
+    g = Rig(tmp, "instance", True)
+    g.send({"code": "old"})
+    g.put(g.copy, "code", "new result")
+    g.put(g.copy, WS.done_rel(1), "")
+    items, links = g.listing()
+
+    def replace_sent(*args):
+        W.write_sent(g.ws, 2, g.M.hub(), [])
+        return []
+
+    with patch.object(SO, "root", return_value=tmp), patch.object(SO, "reach", return_value=tmp):
+        try:
+            SO.pull_ws(dict(items=items, links=links, frm=g.M.hub()), g.D, g.sp, S, SimpleNamespace(pull=replace_sent))
+            raise AssertionError("the sent list changed")
+        except SO.Bad as e:
+            assert P.WS_SENT in str(e) and "changed" in str(e), e
+    assert g.text("code") == "old" and W.read_sent(g.ws)["step"] == 2 and WS.done_rel(1) not in g.files()
+    key = g.sp["key"]
+    os.remove(os.path.join(g.copy, WS.done_rel(1)))
+    for tasks in ([], [dict(key=key, state=P.S_FREE, added=2)]):
+        r, n, mt = g.put(os.path.join(g.copy, P.WS_IN), "code", "patch")
+        old = W.entry(os.path.join(g.copy, r), g.copy)
+        with patch.object(SO, "root", return_value=os.path.dirname(g.X)), patch.object(SO, "local_status", return_value=dict(tasks=tasks)):
+            result = SO.op_ws_patch(dict(apply=True, added=1, key=key, out=g.out, files=[[r, n, mt, old]]))
+        assert result["refused"] and open(os.path.join(g.copy, r)).read() == "new result", result
+    ok("pull checks the sent record again; patch refuses a step removed or queued again with the same key")
+
+
 HOOK = '''import os, sys
 _n = int(os.environ.get("WS_TEST_STOP_AFTER") or 0)
 if _n and sys.argv and sys.argv[0].endswith("site_ops.py"):
@@ -325,6 +402,9 @@ def main():
         test_pull(tmp, True)
         test_pull(tmp, False)
         test_pull_links(tmp)
+        test_workspace_files(tmp)
+        test_fetch_edits(tmp)
+        test_changed_instance(tmp)
         test_halfway(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

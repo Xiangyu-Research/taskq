@@ -234,7 +234,7 @@ w = types.SimpleNamespace(ncpu=64, W="site-res-gpu1", say=said.append)
 w.table_worker = lambda pick: consume.Worker.table_worker(w, pick)
 os.environ["TASKQ_SLOTS"] = "1"; os.environ["TASKQ_CPUS"] = "8"; os.environ["CUDA_VISIBLE_DEVICES"] = "1"  # old env vars: not read
 res.setup(w)
-assert (w.ncpu, w.slots, w.nvsel, w.tag_each) == (64, 3, ["-i", "1"], True) and not said, (vars(w), said)  # gpu1 sets no cpus
+assert (w.ncpu, w.slots, w.tag_each) == (64, 3, True) and not said, (vars(w), said)  # gpu1 sets no cpus
 w.W = "site-res-cpu"; res.setup(w)
 assert (w.ncpu, w.slots) == (16, 3) and not said, (vars(w), said)
 w.W, w.ncpu = "site-res-gpu9", 64; res.setup(w)
@@ -250,6 +250,31 @@ assert w.can_add() == (False, "consumer plugin bad: admit failed"), w.can_add()
 assert w.idle_wait("nothing", 1050, 0) == 7 and w.idle_wait("nothing", 1200, 0) is None
 w.zomb = {1: None}
 assert w.idle_wait("nothing", 1200, 0) == 7
+# Device selection belongs to the worker for resident and Slurm alike.
+os.environ.pop("WORKER_TEST_GPU")
+os.environ["WORKER_ID"] = "site-res-gpu1"
+gpu = t + "/usage.csv"
+with open(gpu, "w") as f:
+    for i in range(10):
+        f.write("t, 0, 10 MiB, 81920 MiB, 100 %\nt, 1, 20 MiB, 16384 MiB, 5 %\n")
+orig_query = share.C.gpu_query
+try:
+    for cvd in ("GPU-b", "1", "0, 1"):
+        os.environ["CUDA_VISIBLE_DEVICES"] = cvd
+        worker = consume.Worker()
+        assert worker.nvsel == ["-i", cvd.replace(" ", "")]
+        cards = [["0", "GPU-aaa", "10", "81920"], ["1", "GPU-bbb", "20", "16384"]]
+        share.C.gpu_query = lambda *args: cards if "," in cvd else cards[1:]
+        assert share.gpu_stats(gpu, worker.nvsel) == (100 if "," in cvd else 5, 10, 20, 16384)
+    assert share.gpu_stats(gpu) == (0, 0, 0, 0)  # several cards, no selection
+    with open(gpu, "a") as f:
+        f.write("t, 1, 20 MiB, 16384 MiB, N/A\n" * 10)
+    assert share.gpu_stats(gpu, ["-i", "0,1"])[1] == 0
+    share.C.gpu_query = lambda *args: cards[:1]
+    assert share.gpu_stats(gpu, ["-i", "GPU-b"]) == (0, 0, 0, 0)
+    assert share.gpu_stats(gpu, ["-i", "0,1"]) == (0, 0, 0, 0)
+finally:
+    share.C.gpu_query = orig_query
 # gpu_idle: every GPU in CUDA_VISIBLE_DEVICES (index or UUID) must be free; nvidia-smi failing or saying nothing readable is not free
 idle = load("gpu_idle")
 Q, A = "--query-gpu=index,memory.used", "--query-compute-apps=pid,used_memory"

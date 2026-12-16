@@ -49,6 +49,10 @@ ok("places: a step with no entry = executors with this worker kind, in machine-t
 ok("places: CPU-only goes only to executors with CPU workers", R.places(dict(device="cpu")) == ["site-res"])
 ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places(dict(step="infer")) == ["site-slurm", "site-res"])
 ok("places: then intersected with the spec's place", R.places(dict(step="infer", place=["site-res"])) == ["site-res"])
+cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
+for place in ("site-slurm2", ["site-slurm2"]):
+    sp = R.S.resolve("command", dict(cmd, place=place))
+    ok(f"places: {place!r} does not also allow site-slurm", R.places(sp) == ["site-slurm2"])
 ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
    R.places(dict(step="eval")) == R.places(dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])
 four = [ctq(f"c/{i}", order=i) for i in range(4)]
@@ -107,6 +111,21 @@ got, _ = pick([ctq("i/1", inputs=["in/a"])], [site("site-res", dict(gpu=1)), sit
 ok("inputs already there first (whatever the preference)", got == {"i/1": "site-slurm2"})
 got, res = pick([ctq("i/2", inputs=["in/b"])], [site("site-res", dict(gpu=1))], sizes={"in/b": None})
 ok("input not on the store: not sent, say which is missing", got == {} and "input not on the store: in/b" in res["why"]["i/2"])
+got, res = pick([ctq("cpu/a", device="cpu", res=dict(cpus=10)), ctq("cpu/b", device="cpu", res=dict(cpus=8))],
+                [site("site-res", dict(cpu=1))])
+ok("CPU limit applies before reserving a ready slot", got == {"cpu/b": "site-res"} and "only 8" in res["why"]["cpu/a"])
+workers = R.M.MACHINES["site-res"]["workers"]
+try:
+    R.M.MACHINES["site-res"]["workers"] = [dict(cpus=12, gpu="0", slots=2), dict(cpus=10, gpu="1"), dict(gpu="2")]
+    ok("each GPU worker offers its CPUs per slot, unknown capacity stays eligible",
+       R.eligible("site-res", dict(res=dict(cpus=10))) == (["gpu1", "gpu2"], ""))
+    got, res = pick([ctq("g/1", res=dict(cpus=10))], [site("site-res", dict(gpu=1), drained=dict(gpu1="away", gpu2="away"))])
+    ok("all large enough workers are drained", not got and "drained" in res["why"]["g/1"])
+finally:
+    R.M.MACHINES["site-res"]["workers"] = workers
+ok("Slurm caps apply per slot", not R.worker_fit(dict(kind="gpu", slots=2, cpus=30, mem="60G"), dict(res=dict(mem="32G")))[0]
+   and R.worker_fit(dict(kind="gpu", slots=2, cpus=30, mem="60G"), dict(res=dict(cpus=15, mem="30G")))[0])
+
 # space: after inputs + outputs (out_gb, default proto.OUT_GB) at least keep remains; executors on one disk share the budget
 disk = (("fake", "dev1"), 50.0)
 got, res = pick([ctq("g/1", inputs=["in/c"]), ctq("g/2", order=2, inputs=["in/d"])],
@@ -143,9 +162,9 @@ got, _ = pick([ctq(f"u/{i}", nice=-1, order=i) for i in range(7)],
               [site("site-res", dict(gpu=1), cap=dict(gpu=1)), site("site-slurm", dict(gpu=2), cap=dict(gpu=2))])
 ok("nice < 0 batch: free slots in preference order, then the least loaded per ready slot, so it spreads instead of piling onto the first",
    [got[f"u/{i}"] for i in range(7)] == ["site-res", "site-slurm", "site-slurm", "site-res", "site-slurm", "site-slurm", "site-res"])
-got, _ = pick([ctq("d/1"), ctq("d/2", nice=-1, order=2)], [site("site-res", dict(gpu=1), drained=dict(gpu="away")), site("site-slurm", dict(gpu=1))])
+got, _ = pick([ctq("d/1"), ctq("d/2", nice=-1, order=2)], [site("site-res", dict(gpu=1), drained=dict(gpu0="away", gpu1="away")), site("site-slurm", dict(gpu=1))])
 ok("drained kind: never sent there, whatever the nice; the next executor takes it", got == {"d/1": "site-slurm", "d/2": "site-slurm"})
-got, res = pick([ctq("d/3"), ctq("d/4", device="cpu", order=2)], [site("site-res", dict(gpu=1, cpu=1), drained=dict(gpu="away"))])
+got, res = pick([ctq("d/3"), ctq("d/4", device="cpu", order=2)], [site("site-res", dict(gpu=1, cpu=1), drained=dict(gpu0="away", gpu1="away"))])
 ok("drained kind: only that kind stops; the reason is in why", got == {"d/4": "site-res"} and "gpu workers drained (away)" in res["why"]["d/3"])
 got, res = pick([ctq("e/1", env="stats")], [site("site-res", dict(gpu=1), envs=("base",)), site("site-slurm", dict(gpu=1))])
 ok("executor without the env is not used, go to the next", got == {"e/1": "site-slurm"})

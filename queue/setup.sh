@@ -18,6 +18,11 @@ unset TASKQ_PROG
 rc=0
 [[ -z ${1:-} ]] || $M get "$1" label > /dev/null 2>&1 || rc=$?
 (( rc != TQ_EXIT_GONE )) || { echo "$PROG: no $1 in the machine table" >&2; exit "$rc"; }
+project=$($C project)
+project_origin() {
+    [[ -n $project && -e $project/.git ]] || return 0
+    git -C "$project" remote get-url origin 2> /dev/null || true
+}
 if [[ -n ${1:-} ]]; then
     how=$($M via "$1") || exit 1
     if [[ $how == here ]]; then
@@ -33,23 +38,34 @@ if [[ -n ${1:-} ]]; then
             [[ $out == unchanged ]] || echo "$out"
         fi
         [[ $how == agent* ]] && to=(--machine "${how#agent }") || to=("${how#ssh }")
-        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GPU_LOG='$($M get "$1" gpu_log)' SETUP_ORIGIN='$(git -C "$($C repo)" remote get-url origin 2> /dev/null || true)' bash $core/queue/setup.sh"
+        exec "$CORE/sync/xssh" "${to[@]}" "TASKQ_MACHINE='$1' SETUP_GPU_LOG='$($M get "$1" gpu_log)' SETUP_ORIGIN='$(project_origin)' bash $core/queue/setup.sh"
     fi
 fi
 me=$($M whoami) || { echo "this machine ($(hostname -s)) is not in the machine table (machines.py)" >&2; exit 1; }
-core=$($M get . core) H=$($M get . repo)
-[[ -n $H ]] || H=$($C repo)
+H='' entry='' mine=''
+if [[ -n $project ]]; then
+    core=$($M get . core) H=$($M get . repo)
+    [[ -n $H ]] || H=$project
+    entry=$($C get entry) mine=$($C cron "$me")
+fi
 clock=()
 if [[ -n ${SETUP_GPU_LOG-$($M get . gpu_log)} ]]; then
-    if [[ -n $core && $CORE == "$(readlink -f "$core")" ]]; then gl="bash $(printf %q "$core/monitor/gpu_log.sh")"
-    else gl="TASKQ_PROJECT=$(printf %q "$H") bash $(printf %q "$CORE/monitor/gpu_log.sh")"; fi
+    if [[ -z $H ]]; then
+        gl="TASKQ_STANDALONE=1 bash $(printf %q "$CORE/monitor/gpu_log.sh")"
+        [[ -z ${TASKQ_CONFIG:-} ]] || gl="TASKQ_CONFIG=$(printf %q "$TASKQ_CONFIG") $gl"
+    elif [[ -n $core && $CORE == "$(readlink -f "$core")" ]]; then
+        gl="bash $(printf %q "$core/monitor/gpu_log.sh")"
+    else
+        gl="TASKQ_PROJECT=$(printf %q "$H") bash $(printf %q "$CORE/monitor/gpu_log.sh")"
+    fi
     clock+=("@reboot"$'\t'"TASKQ_MACHINE=$me $gl")
 fi
-entry=$($C get entry) mine=$($C cron "$me")
 if [[ -n $entry && -n $mine ]]; then
-    origin=${SETUP_ORIGIN-$(git -C "$($C repo)" remote get-url origin 2> /dev/null || true)}
-    [[ -d $H/.git || -n $origin ]] || { echo "$me: $H is not cloned and the hub repo has no git origin to clone it from" >&2; exit 1; }
-    [[ -d $H/.git ]] || git clone -q --recurse-submodules "$origin" "$H"
+    if [[ ! -e $H/.git && ! -f $H/$entry ]]; then
+        origin=${SETUP_ORIGIN-$(project_origin)}
+        [[ -n $origin ]] || { echo "$me: $H is not cloned and the hub repo has no git origin to clone it from" >&2; exit 1; }
+        git clone -q --recurse-submodules "$origin" "$H"
+    fi
     while IFS=$'\t' read -r when sub; do
         [[ -n $when ]] && clock+=("$when"$'\t'"bash $H/$entry $sub")
     done <<< "$mine"

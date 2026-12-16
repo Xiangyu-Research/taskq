@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -77,6 +78,8 @@ with open(LIVEF, "w") as f:
 with open(FAKE, "w") as f:
     f.write('''import json, os, sys, time
 a = sys.argv[1:]
+if a[0] == "--no-project":
+    a[:1] = ["--project", None]
 assert a[0] == "--project" and a[2:4] == ["hub", "get"], a
 name, p = a[4], dict(x.split("=", 1) for x in a[5:])
 def mark(c):
@@ -159,6 +162,19 @@ b = docs.get("echo", [("key", "a/b/2"), ("n", "中")])[0]
 ok("kept by parameters: another value is another document", b is not a and body(b)["argv"][1] == "key=a/b/2" and runs() == "se")
 docs.slots[("echo", (("key", "a/b/1"), ("n", "中")))].made -= P.API_CACHE
 ok("made again once it is API_CACHE old", docs.get("echo", [("key", "a/b/1"), ("n", "中")])[0] is not a and runs() == "se")
+with open(LIVEF, "w") as f:
+    json.dump(dict(repo=None, origin=None, t=1), f)
+solo = docs.get("echo", [("key", "a/b/1"), ("n", "中")])[0]
+ok("switching to standalone drops cached project answers and old project variables",
+   body(solo)["live"] is None and body(solo)["project"] == [] and runs() == "se", body(solo))
+with patch.dict(os.environ, TASKQ_STANDALONE="1", TASKQ_CONFIG=D):
+    solo = docs.get("echo", [("key", "b")])[0]
+    ok("a standalone service keeps its explicit site config", body(solo)["project"] == ["TASKQ_CONFIG"] and runs() == "se", body(solo))
+with open(LIVEF, "w") as f:
+    json.dump({}, f)
+ok("a missing repo field cannot enable standalone mode", kind(docs.get("echo", [])[0]) == (500, "failed") and runs() == "")
+with open(LIVEF, "w") as f:
+    json.dump(dict(repo=LP, origin=None, t=2), f)
 big = docs.get("big", [])[0]
 ok("an answer over 1 KB is also kept compressed", big.gz is not None and gzip.decompress(big.gz) == big.raw and len(big.raw) > 5000)
 runs()
@@ -379,7 +395,7 @@ ok("the record taken away: no web side", ask(port, U, **USER) == NONE)
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------
 home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T, "real")
-os.makedirs(os.path.join(home, ".config", "taskq"))
+os.makedirs(os.path.join(home, ".taskq", "config"))
 os.makedirs(proj)
 os.mkdir(E, 0o700)
 _conf = web.project.load(fixture.FIX)
@@ -390,7 +406,8 @@ for _k in ("config", "plugins", "experiments", "bundle"):
         _conf[_k] = [os.path.normpath(os.path.join(fixture.FIX, x)) for x in _conf[_k]]
 with open(os.path.join(proj, web.project.NAME), "w") as f:
     f.write(web.project.dump(_conf))
-with open(os.path.join(home, os.path.relpath(os.path.expanduser(P.LIVE), os.path.expanduser("~"))), "w") as f:
+live = os.path.join(home, ".taskq/config/live.json")
+with open(live, "w") as f:
     json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
 web.record(E, ("127.0.0.1",))
 eport = fixture.free_port(29000, 32000)
@@ -423,8 +440,10 @@ up(eport)
 s, o = doc("index")
 ok("index: the documents of proto.API_DOCS, made by taskq hub get in the live project", s == 200 and tuple(o) == P.API_INDEX
    and [d["name"] for d in o["documents"]] == list(P.API_DOCS), (s, o, open(os.path.join(E, "serve.log")).read()))
+os.makedirs(os.path.join(home, ".config/taskq"))
+os.replace(live, os.path.join(home, ".config/taskq/live.json"))
 s, o = doc("summary")
-ok("summary", s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
+ok("summary: the same file service finds the previous live.json location", s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
 s, o = doc("tasks")
 ok("tasks", s == 200 and tuple(o) == P.API_TASKS and len(o["tasks"]) > 0 and all(tuple(t) == P.API_TASK for t in o["tasks"]), (s, str(o)[:300]))
 key = o["tasks"][0]["key"] if s == 200 else "none"
@@ -435,6 +454,12 @@ ok("transfers", s == 200 and tuple(o) == P.API_TRANSFERS and isinstance(o["trans
 ok("refusals from the command: a task that is not there, a missing parameter, one it does not take, a document that is not one",
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])
+shutil.copy(os.path.join(fixture.CONFIG, "machines.py"), os.path.dirname(live))
+with open(live, "w") as f:
+    json.dump(dict(repo=None, origin=None, t=int(time.time())), f)
+s, o = doc("summary")
+ok("the same file service now builds documents without a project, despite the old live record",
+   s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
 time.sleep(2.5)
 ok("the file service stays up past its idle time while a front proxy is recorded, and its log says whom the web side is for",
    real.poll() is None and "for the front proxy at 127.0.0.1" in open(os.path.join(E, "serve.log")).read())

@@ -207,10 +207,14 @@ for s in TERM KILL; do
     table << EOF
 t/k base
 EOF
-    FAKE_SECS=60 SLURM_JOB_ID=900215 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w7$s.out" 2>&1 &
+    FAKE_PID="$T/train.$s.pid" FAKE_SECS=60 SLURM_JOB_ID=900215 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w7$s.out" 2>&1 &
     wpid=$!
-    waitfor 30 'grep -q "^start .* t/k" $T/train.log 2> /dev/null && pgrep -xf "bash $T/fake_train.sh t/k" > /dev/null'
-    kill -$s "$(pgrep -xf "bash $T/fake_train.sh t/k")"
+    if waitfor 30 '[[ -s $T/train.$s.pid ]] && read -r train_pid < "$T/train.$s.pid"'; then
+        kill -"$s" "$train_pid"
+    else
+        cat "$T/w7$s.out"
+        check "fake training reported its PID" false
+    fi
     wait $wpid; rc=$?
     code=$(( 128 + $(kill -l $s) ))
     check "training killed by SIG$s from outside: exit code $code, released as a failure, the worker goes on" '[[ $rc == 0 && -z $(ls $TASKQ_DIR/claims) ]] && grep -q "killed by SIG$s (exit code $code), not stopped by the worker" $TASKQ_DIR/failtail/t__k && grep -q "t/k was killed by SIG$s (run_task.sh exit code $code), not stopped by this worker" $T/w7$s.out && [[ $(grep -c ^start $T/train.log) == 1 ]]'

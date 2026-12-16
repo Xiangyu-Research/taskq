@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import sys
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # the scheduler code root
@@ -40,13 +41,19 @@ def _check_fields(where, d, table):
         raise spec.SpecError(f"{where}: missing required fields {', '.join(miss)}")
 
 
-def step(st):
-    """Fill a step with defaults; out, done, inputs, env and temp become lists."""
-    st = schema.defaults(schema.STEP_FIELDS, st)
-    for k in ("out", "done", "inputs", "env", "temp"):
-        v = st.get(k)
-        st[k] = [v] if isinstance(v, str) else list(v or [])
-    return st
+def field_errors(d, table):
+    """Value checks shared by table loading and taskq check, before defaults are filled."""
+    errors = [f"{k} must be {how}, got {d[k]!r}" for k, how in schema.wrong_types(d, table).items()]
+    if table is schema.STEP_FIELDS:
+        for k in ("name", "cmd", "env", "out", "done"):
+            v = d.get(k)
+            if isinstance(v, (str, tuple, list)) and (not v or any(not str(x).strip() for x in schema.strings(v))):
+                errors.append("out and done each need at least one entry" if k in ("out", "done") else f"{k} needs non-empty values")
+    elif isinstance(d.get("each"), dict):
+        for k, v in d["each"].items():
+            if not isinstance(v, (list, tuple)) or not v:
+                errors.append(f"each[{k!r}] must be a non-empty list")
+    return errors
 
 
 def check_experiment(path, e):
@@ -54,6 +61,9 @@ def check_experiment(path, e):
     otherwise SpecError naming the file, the experiment and the field."""
     where = f"experiment {e.get('id') if isinstance(e, dict) else repr(e)[:40]} in {path}"
     _check_fields(where, e, schema.EXP_FIELDS)
+    errors = field_errors(e, schema.EXP_FIELDS)
+    if errors:
+        raise spec.SpecError(f"{where}: {'; '.join(errors)}")
     each = e.get("each") or {}
     for st in e.get("after") or []:
         only = st.get("only") if isinstance(st, dict) else None
@@ -73,8 +83,9 @@ def check_experiment(path, e):
 
 def check_step(where, st):
     _check_fields(where, st, schema.STEP_FIELDS)
-    if st.get("device", "gpu") not in ("gpu", "cpu"):
-        raise spec.SpecError(f"{where}: device is gpu or cpu")
+    errors = field_errors(st, schema.STEP_FIELDS)
+    if errors:
+        raise spec.SpecError(f"{where}: {'; '.join(errors)}")
     if st.get("verify") and st["verify"] not in R.VERIFY:
         raise spec.SpecError(f"{where}: verify {st['verify']} is not in recipes.py VERIFY (have: {', '.join(R.VERIFY) or 'none'})")
 
@@ -94,20 +105,25 @@ def entry(rq, e):
     own = (R.RECIPES.get(e["recipe"]) or {}).get("params") or {}
     fields = {k: v for k, v in e["params"].items() if k in schema.RECIPE_FIELDS and k not in own and k not in FIXED}
     return dict(e, **meta, params={k: v for k, v in e["params"].items() if k not in fields}, fields=fields, rq=rq,
-                after=[step(x) for x in e["after"]], group_after=[step(x) for x in e["group_after"]])
+                after=[schema.defaults(schema.STEP_FIELDS, x) for x in e["after"]],
+                group_after=[schema.defaults(schema.STEP_FIELDS, x) for x in e["group_after"]])
 
 
 BAD_ENTRY = (spec.SpecError, KeyError, TypeError, ValueError, AttributeError)  # a malformed entry: left out and reported, the rest load
 
 
-def load():
-    """-> (experiment list, FINAL step list), with defaults filled; each experiment gains rq (the dir name of its table). Each table
-    loads on its own: a table that cannot be imported, an experiment or FINAL step with bad fields, an experiment whose tasks do not
-    resolve, a duplicate experiment id or a task name two experiments share leaves out just the entries involved (every experiment
-    with that id or task name), listed in errors(); the rest load as usual."""
-    if "exps" in _cache:
-        return _cache["exps"], _cache["final"]
-    exps, final, errs = [], [], []
+def tables(errs):
+    """Yield raw tables so export and queue resolution share exactly one reader."""
+    path = cfg.workflow_file()
+    if path:
+        for i, table in enumerate(cfg.workflow()["tables"]):
+            rel = f"{path} table {i + 1}"
+            if (not isinstance(table, dict) or not isinstance(table.get("rq"), str)
+                    or not isinstance(table.get("experiments"), list) or not isinstance(table.get("final", []), list)):
+                errs.append(f"{rel}: expected rq, experiments and optional final")
+                continue
+            yield rel, dict(table, final=table.get("final", []))
+        return
     pat = cfg.setting("experiments")
     for path in sorted(glob.glob(os.path.join(REPO, pat))) if pat else []:
         rq, rel = os.path.basename(os.path.dirname(path)), os.path.relpath(path, REPO)
@@ -119,20 +135,47 @@ def load():
         except Exception as err:  # noqa: BLE001  any error in the table's own code leaves out this table only
             errs.append(f"{rel} cannot be loaded, its experiments and FINAL steps are left out: {type(err).__name__}: {err}")
             continue
+        yield rel, dict(rq=rq, experiments=got, final=fin)
+
+
+def load():
+    """-> (experiment list, FINAL step list), with defaults filled; each experiment gains rq (the dir name of its table). Each table
+    loads on its own: a table that cannot be imported, an experiment or FINAL step with bad fields, an experiment whose tasks do not
+    resolve, a duplicate experiment id or a task name two experiments share leaves out just the entries involved (every experiment
+    with that id or task name), listed in errors(); the rest load as usual."""
+    if "exps" in _cache:
+        return _cache["exps"], _cache["final"]
+    exps, final, errs = [], [], []
+    rejected = {}
+
+    def reject(st, reason):
+        # Keep known output patterns so their readers cannot mistake them for raw data.
+        out = st.get("out") if isinstance(st, dict) else None
+        if isinstance(out, (str, list, tuple)):
+            rejected.update({o: reason for o in schema.strings(out) if isinstance(o, str) and o})
+
+    for rel, table in tables(errs):
+        rq, got, fin = table["rq"], table["experiments"], table["final"]
         for e in got:
             try:
                 check_experiment(rel, e)
                 exps.append(entry(rq, e))
             except BAD_ENTRY as err:
                 errs.append(f"{_msg(err)} (experiment left out)")
+                if isinstance(e, dict):
+                    for key in ("after", "group_after"):
+                        if isinstance(e.get(key), (tuple, list)):
+                            for st in e[key]:
+                                reject(st, errs[-1])
         for st in fin:
             try:
                 check_step(f"step {st.get('name')} in {rel} FINAL", st)
-                final.append(step(st))
+                final.append(schema.defaults(schema.STEP_FIELDS, st))
             except BAD_ENTRY as err:
                 errs.append(f"{_msg(err)} (step left out)")
+                reject(st, errs[-1])
     ids = [e["id"] for e in exps]
-    dup = sorted({i for i in ids if ids.count(i) > 1})
+    dup = sorted(i for i, count in Counter(ids).items() if count > 1)
     if dup:
         errs.append(f"duplicate experiment ids in the tables: {', '.join(dup)} (every experiment with one of these ids is left out)")
     by_exp, owner = {}, {}
@@ -156,6 +199,8 @@ def load():
     exps = [e for e in exps if e["id"] in by_exp and e["id"] not in gone]
     _cache["tasks"] = {t["key"]: t for e in exps for t in by_exp[e["id"]]}
     _cache["errors"] = errs
+    _cache["rejected"] = rejected
+    _cache["by_id"] = {e["id"]: e for e in exps}
     _cache["exps"], _cache["final"] = exps, final
     return exps, final
 
@@ -191,6 +236,11 @@ def errors():
     return list(_cache["errors"])
 
 
+def rejected_outputs():
+    load()
+    return _cache["rejected"]
+
+
 def _missing(what):
     """Not found: NotFound when the tables loaded whole; while they have errors it may be an entry left out, so a plain SpecError."""
     errs = errors()
@@ -204,7 +254,8 @@ def experiment(eid):
     pending = _cache.get("pending")
     if pending is not None:  # load is expanding the experiments: those read so far
         return pending.get(eid)
-    return next((e for e in load()[0] if e["id"] == eid), None)
+    load()
+    return _cache["by_id"].get(eid)
 
 
 def resolve_task(recipe, params, exp=None):
@@ -217,10 +268,16 @@ def resolve_task(recipe, params, exp=None):
     return spec.resolve(recipe, {**((e or {}).get("fields") or {}), **params}, exp=exp)
 
 
+def matches(params, only):
+    """Compare CLI and table filters as text, preserving the parameter types in the task."""
+    return all(k in params and str(params[k]) in map(str, vs) for k, vs in (only or {}).items())
+
+
 def expand(e, only=None):
     """One experiment -> [dict(key, exp, recipe, params, spec, each)] (one per combination of each; only={param: [values]} expands
     just those values)."""
-    each = {k: [v for v in vs if not only or k not in only or v in only[k]] for k, vs in (e.get("each") or {}).items()}
+    filters = {k: set(map(str, vs)) for k, vs in (only or {}).items()}
+    each = {k: [v for v in vs if k not in filters or str(v) in filters[k]] for k, vs in (e.get("each") or {}).items()}
     bad = sorted(set(only or {}) - set(each))
     if bad:
         raise spec.SpecError(f"{e['id']} does not expand over {', '.join(bad)} (each has: {', '.join(each) or 'none'})")
@@ -236,9 +293,7 @@ def expand(e, only=None):
 def applies(st, t):
     """Whether step st applies to task t: without only it applies to all; with only, every each param of t must be among the values
     listed for it."""
-    only = st.get("only") or {}
-    each = t.get("each") or {}
-    return all(str(each.get(k)) in [str(v) for v in vs] for k, vs in only.items())
+    return matches(t.get("each") or {}, st.get("only"))
 
 
 def steps_of(t, e=None):
@@ -278,7 +333,7 @@ def group_names(e):
     (values space-separated; {<param>_list:q} quotes them) + the experiment's names."""
     ts = expand(e)
     common = {k: v for k, v in ts[0]["spec"]["names"].items() if all(t["spec"]["names"].get(k) == v for t in ts)}
-    lists = {f"{k}_list": " ".join(vs) for k, vs in (e.get("each") or {}).items()}
+    lists = {f"{k}_list": " ".join(map(str, vs)) for k, vs in (e.get("each") or {}).items()}
     return dict(common, exp=e.get("exp", ""), id=e["id"], **lists, **(e.get("names") or {}))
 
 

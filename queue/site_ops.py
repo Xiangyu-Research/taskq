@@ -93,7 +93,7 @@ def op_place(A):
 
 
 def op_ws_links(A):
-    """out: a workspace step's copy; links [[link in the copy, target]] (relative to the data dir; the target placed like an input):
+    """out: a workspace step's copy; links [[link in the copy, target]] (relative to the data dir; target inside the copy or external):
     under the lock make each link (relative, temp link then rename) whose target is there → dict(missing=[targets not there])."""
     R = root()
     D = sub(R, "data")
@@ -103,8 +103,8 @@ def op_ws_links(A):
         miss = []
         for rel, to in A["links"]:
             r, t = rel_ok(rel), rel_ok(to, 2)
-            if not C.under(r, out) or r == out or C.under(t, out) or C.under(out, t):
-                raise Bad(f"link {r} -> {t}: the link must be inside the copy {out} and its target outside it")
+            if not C.under(r, out) or r == out or C.under(r, t) or C.under(t, os.path.join(out, proto.WS_DIR)):
+                raise Bad(f"link {r} -> {t}: invalid link or target for the copy {out}")
             p = os.path.join(D, r)
             if not os.path.exists(os.path.join(D, t)):
                 miss.append(t)
@@ -118,10 +118,6 @@ def op_ws_links(A):
 
 
 # ---------------- fetch ----------------
-def raise_(e):
-    raise e
-
-
 def op_list(A):
     """out: the main dir; outs: dirs to fetch (out and the rest); done; exclude: file names not to fetch; extra: files in out's
     parent to fetch too; key: part logs; inputs: this task's input files (relative paths, recorded at stage time).
@@ -137,8 +133,8 @@ def op_list(A):
     ins = sorted({rel_ok(r) for r in A.get("inputs") or []}, key=len, reverse=True)
     items, links, bad = [], [], []
 
-    def add(p):
-        x = os.lstat(p)
+    def add(p, x=None):
+        x = x or os.lstat(p)
         items.append([os.path.relpath(p, D), x.st_size, x.st_mtime_ns])
 
     def link(p):
@@ -154,17 +150,19 @@ def op_list(A):
 
     for o in outs:
         top = os.path.join(D, o)
-        if not os.path.isdir(top):
+        if not C.exists(top):
             continue
-        for dp, dns, fs in os.walk(top, onerror=raise_):  # never silently skip unreadable subdirs (would count a partial fetch as done)
-            for f in fs + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
-                p = os.path.join(dp, f)
-                if any(fnmatch.fnmatch(f, x) for x in A["exclude"]) or f.endswith(proto.TMP):  # excluded names: skip files and links alike
-                    continue
-                if os.path.islink(p):
-                    link(p)
-                elif os.path.isfile(p):
-                    add(p)
+        for p, st in C.walk_files(top):
+            f = os.path.basename(p)
+            # A workspace omission means "delete on the store". Its .tmp files are ordinary user files.
+            if not A.get("workspace") and (f.endswith(proto.TMP) or any(fnmatch.fnmatch(f, x) for x in A["exclude"])):
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                link(p)
+            elif stat.S_ISREG(st.st_mode):
+                add(p, st)
+            elif A.get("workspace"):
+                raise Bad(f"{p} is not a regular file or link")
     for x in A["extra"]:
         for p in glob.glob(os.path.join(os.path.dirname(os.path.join(D, outs[0])), x)):
             if os.path.isfile(p) and not os.path.islink(p):
@@ -174,7 +172,10 @@ def op_list(A):
         if proto.is_part_log(os.path.basename(p), sk):
             add(p)
     miss = done_missing(D, outs[0], A["done"])
-    return dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
+    res = dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
+    if A.get("workspace"):
+        res["workspace"] = True
+    return res
 
 
 def remove(D, rel):
@@ -277,18 +278,18 @@ def executor_type(t):
 
 
 def outputs_used(data, specs):
-    """Bytes the queued tasks' outputs (spec out under data) already use (views are links, not counted): offsets the space
-    reserved for them when choosing an executor. Only those dirs are walked: walking the whole data dir took minutes on a
-    parallel file system and pushed the status read past its timeout."""
-    outs = set()
+    """Bytes written per task, counting a hard link only once across tasks. Walk only queued output dirs."""
+    seen, used = set(), {}
     for s in specs:
         if not s.get("out"):
             continue
         try:
-            outs.add(rel_ok(s["out"]))
+            p = os.path.join(data, rel_ok(s["out"]))
         except Bad:
             continue
-    return C.du([p for p in (os.path.join(data, o) for o in sorted(outs)) if os.path.lexists(p)])[0]
+        if not os.path.islink(p):
+            used[s["key"]] = C.du([p], seen=seen)[0]
+    return used
 
 
 def op_status(A):
@@ -305,7 +306,8 @@ def op_status(A):
     free = shutil.disk_usage(R).free
     out_used = outputs_used(sub(R, "data"), sp)
     return dict(taskq=st, tasks=col.get("tasks"), seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
-                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"]}, envs_st=envs_st, now=int(time.time()), out_used=out_used,
+                envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
+                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]},
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
@@ -614,6 +616,8 @@ def pull_ws(A, D, sp, S, T):
     sent = W.read_sent(ws)
     if sent is None:
         raise Bad(f"{sp['key']}: no {proto.WS_SENT} in {ws} (what its copy was sent with), cannot merge it back")
+    if sent["to"] != frm or sent["step"] != sp["params"]["step"]:
+        raise Bad(f"{sp['key']}: {proto.WS_SENT} in {ws} belongs to another step or executor")
     o = S.outputs(sp)
     sl = {r for r, _ in sent.get("links") or []}
     dev, logs, off = {}, {}, []
@@ -634,6 +638,8 @@ def pull_ws(A, D, sp, S, T):
             continue
         if not C.under(r, out) or r == out or not C.under(t, out):
             raise Bad(f"{sp['key']}: link {rel} in the workspace copy points outside it ({t}); only links within the copy come back")
+        if C.under(r, t) or C.under(t, os.path.join(out, proto.WS_DIR)):
+            raise Bad(f"{sp['key']}: invalid internal link {r} -> {t}")
         if not W.own(os.path.relpath(r, out)):
             dev[os.path.relpath(r, out)] = os.path.relpath(t, out)
     listed = {os.path.relpath(rel_ok(i[0]), out) for i in A["items"]}
@@ -651,8 +657,11 @@ def pull_ws(A, D, sp, S, T):
     if via:
         raise Bad(f"{sp['key']}: {via[0]} would be written or deleted through the link {via[1]} in {ws}; replace that link by a dir, then retry")
     need = {r: dev[r] for r in p["take"] if not isinstance(dev[r], str)}
-    need.update({r: dev[r] for r in p["both"] if not isinstance(dev[r], str)
-                 and not W.same(W.entry(os.path.join(ws, W.beside(r, frm)), ws), dev[r])})
+    for r in p["both"]:
+        side = W.beside(r, frm)
+        local[side] = W.entry(os.path.join(ws, side), ws)
+        if local[side] is None and not isinstance(dev[r], str):
+            need[r] = dev[r]
     inbox = os.path.join(ws, proto.WS_IN)
     logd = os.path.join(ws, proto.WS_LOGS)
     troot = reach(frm)
@@ -661,8 +670,14 @@ def pull_ws(A, D, sp, S, T):
     bad += T.pull(frm, f"{troot}/{proto.ROOT['data']}/{proto.TASK_LOGS}", logd, [(n, *v) for n, v in logs.items()]) if logs else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-    W.apply(ws, inbox, p, dev, frm, logs=[os.path.join(logd, n) for n in sorted(logs)],
-            log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]])
+    with lock(root()):
+        if W.read_sent(ws) != sent:
+            raise Bad(f"{sp['key']}: {proto.WS_SENT} changed while fetching; retry the merge")
+        try:
+            W.apply(ws, inbox, p, dev, frm, local, logs=[os.path.join(logd, n) for n in sorted(logs)],
+                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]])
+        except W.Unsent as e:
+            raise Bad(str(e)) from None
     return dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)), links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
                 deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
 
@@ -672,7 +687,10 @@ def op_sent(A):
     import ws_merge as W
     if not os.path.isdir(A["ws"]):
         raise Bad(f"no workspace dir {A['ws']}")
-    W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
+    with lock(root()):
+        if "expected" in A and W.read_sent(A["ws"]) != A["expected"]:
+            raise Bad(f"{proto.WS_SENT} changed during patch; retry the patch")
+        W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
     return True
 
 
@@ -681,7 +699,7 @@ def op_ws_patch(A):
     None]] (taskq patch): without apply -> dict(state: key's state in this queue, there: the rels the copy already has in that version,
     changed: the others whose version in the copy is no longer the one sent). apply: under the data lock each file the store pushed
     under <copy>/proto.WS_IN with that size and mtime replaces the copy's, except where the copy changed since it was sent; the inbox
-    goes -> dict(state, moved, changed, missing)."""
+    goes -> dict(state, moved, changed, missing). Refuse if the checked task instance (added) left or finished meanwhile."""
     import ws_merge as W
     R = root()
     out = rel_ok(A["out"], 2)
@@ -691,18 +709,27 @@ def op_ws_patch(A):
     files = [(rel_ok(f[0]), f[1], f[2], f[3]) for f in A["files"]]
     if any(r == proto.WS_DIR or r.startswith(proto.WS_DIR + "/") for r, *_ in files):
         raise Bad(f"taskq's own files ({proto.WS_DIR}) are not patched")
-    state = op_states(A).get(A["key"])
+
+    def current():
+        task = next((t for t in local_status()["tasks"] if t["key"] == A["key"]), {})
+        return task.get("state"), task.get("added")
 
     def changed(rel, was):
+        if W.via_link(copy, rel):
+            return True
         now = W.entry(os.path.join(copy, rel), copy)
         return not W.same(now, was) if was else now is not None
     if not A.get("apply"):
-        there = [r for r, size, mtime, _ in files if W.same(W.entry(os.path.join(copy, r), copy), [size, mtime])]
-        return dict(state=state, there=there, changed=[r for r, _, _, was in files if r not in there and changed(r, was)])
+        state, added = current()
+        there = {r for r, size, mtime, _ in files if not W.via_link(copy, r) and W.same(W.entry(os.path.join(copy, r), copy), [size, mtime])}
+        return dict(state=state, added=added, there=sorted(there), changed=[r for r, _, _, was in files if r not in there and changed(r, was)])
     inbox = os.path.join(copy, proto.WS_IN)
     moved, chg, miss = [], [], []
     L = lock(R)
     try:
+        state, added = current()
+        if state in (None, proto.S_DONE) or added is None or added != A.get("added"):
+            return dict(state=state, refused=True, moved=[], changed=[], missing=[])
         for rel, size, mtime, was in files:
             src = os.path.join(inbox, rel)
             if not W.same(W.entry(src, inbox), [size, mtime]):
@@ -715,8 +742,8 @@ def op_ws_patch(A):
                 moved.append(rel)
         C.fsync_paths([os.path.join(copy, r) for r in moved] + W.dirs_up(copy, moved))
     finally:
-        L.close()
         shutil.rmtree(inbox, ignore_errors=True)
+        L.close()
     return dict(state=state, moved=moved, changed=chg, missing=miss)
 
 
@@ -748,15 +775,17 @@ def op_archive(A):
 
 def op_backup(A):
     """to: the backup machine; into: its backup dir; paths: dirs here → each copied to <into>/<its name> there (tunnel.mirror:
-    files and symlinks new or changed since, nothing deleted there) → [dict(path, files, bytes, links, same)]. A dir missing
-    here, an unreachable machine or files not copied → Bad, after every dir was tried."""
+    files and symlinks new or changed since, nothing deleted there) → [dict(path, files, bytes, links, same)]. Validate the whole list before copying."""
+    import schema
+    data = os.path.normpath(os.path.expanduser(A["data"])) if A.get("data") else None
+    errors = list(schema.backup_errors(A["paths"], data, local=True))
+    if errors:
+        raise Bad("; ".join(errors))
     T = mods()[3]
-    moved = {os.path.normpath(p): os.path.join(A["into"], os.path.basename(os.path.normpath(p))) for p in A["paths"]}
+    paths = map(os.path.normpath, schema.strings(A["paths"]))
+    moved = {p: os.path.join(A["into"], os.path.basename(p)) for p in paths}
     out, errs = [], []
     for here, there in moved.items():
-        if not os.path.isdir(here):
-            errs.append(f"{here} is not a dir here")
-            continue
         print(f"backup of {here} to {A['to']}:{there}", file=sys.stderr, flush=True)
         try:
             r = T.mirror(A["to"], here, there, moved)

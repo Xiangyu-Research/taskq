@@ -143,7 +143,7 @@ fi
 
 # gpu_stats / pad_now read real files (fake nvidia-smi): these two functions in consume.py's plugins consumers/gpu_share.py and gpu_pad.py
 if want gpu; then
-mkdir -p "$T/bin"; printf '#!/bin/bash\necho "30000, 81920"\n' > "$T/bin/nvidia-smi"; chmod +x "$T/bin/nvidia-smi"
+mkdir -p "$T/bin"; printf '#!/bin/bash\necho "0, GPU-abc, 30000, 81920"\n' > "$T/bin/nvidia-smi"; chmod +x "$T/bin/nvidia-smi"
 GPUCSV=$T/gpu.csv PADBASE=$T/pad
 for i in $(seq 12); do echo "2026/10/18 10:$i, 0, 30000 MiB, 81920 MiB, $(( i <= 2 ? 0 : 60 )) %"; done > "$GPUCSV"
 unset WORKER_TEST_GPU
@@ -154,8 +154,8 @@ print(gpu_pad.pad_now(sys.argv[2]))' "$HERE" "$PADBASE"; }
 NVSEL=()
 check "gpu_stats: only the last 10 utilization records (earlier 0% does not count), memory from nvidia-smi" '[[ $(PATH=$T/bin:$PATH gpu_stats) == "60 10 30000 81920" ]]'
 check "gpu_stats: sample count 0 without records" '[[ $(GPUCSV=$T/none PATH=$T/bin:$PATH gpu_stats) == "0 0 30000 81920" ]]'
-printf '#!/bin/bash\n[[ "$*" == "-i 1 "* ]] && echo "5000, 24576" || echo "30000, 81920"\n' > "$T/bin/nvidia-smi"
-check "gpu_stats: NVSEL=(-i 1) reads only that GPU's memory" '[[ $(NVSEL=(-i 1); PATH=$T/bin:$PATH gpu_stats) == "60 10 5000 24576" ]]'
+printf '#!/bin/bash\n[[ "$*" == "-i 1 "* ]] && echo "1, GPU-xyz, 5000, 24576" || echo "0, GPU-abc, 30000, 81920"\n' > "$T/bin/nvidia-smi"
+check "gpu_stats: NVSEL=(-i 1) reads only that GPU's memory" '[[ $(NVSEL=(-i 1); PATH=$T/bin:$PATH gpu_stats) == "0 0 5000 24576" ]]'
 echo 12000 > "$PADBASE.mib"
 check "pad_now: <base>.mib just updated, use it" '[[ $(pad_now) == 12000 ]]'
 touch -d "-2 minutes" "$PADBASE.mib"

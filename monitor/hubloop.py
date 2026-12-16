@@ -5,6 +5,7 @@
     taskq hub poke [--wait]    ask for a pass now (--wait: until it has run, then print how it ended)
 """
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -29,8 +30,22 @@ HOUR = 3600
 WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
 
 
+def mark_live():
+    """Publish the active mode before the file server starts and after each pass. A null repo clears an old project."""
+    import common
+    import project
+    root = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
+    origin = project.origin(root) if root and os.path.exists(os.path.join(root, ".git")) else None
+    path = P.site_file(P.LIVE)
+    try:
+        common.atomic_write(path, json.dumps(dict(repo=root, origin=origin, t=int(time.time()))))
+    except OSError as e:
+        print(f"{path} not written: {e}", file=sys.stderr)
+
+
 def taskq(*args):
-    return [os.path.join(CORE, "bin", "taskq"), "--project", cfg.REPO, *args]
+    mode = ["--no-project"] if cfg.standalone() else ["--project", cfg.project_dir()]
+    return [os.path.join(CORE, "bin", "taskq"), *mode, *args]
 
 
 def env():
@@ -69,9 +84,9 @@ def run_git(d, *args):
     return r.stdout.strip()
 
 
-def git_sync(repo):
-    """T:git: the core's origin moved -> taskq self update and skills/link.sh; the hub's project clone, fetched, behind its
-    origin/main -> reset to it -> dict(core=moved, project=moved), raises RuntimeError."""
+def git_sync(repo=None):
+    """T:git: the core's origin moved -> taskq self update and skills/link.sh; the optional project clone, fetched, behind its
+    origin/main -> fast-forward to it -> dict(core=moved, project=moved), raises RuntimeError."""
     out = dict(core=False, project=False)
     far, here = remote_head(CORE)
     if far != here:
@@ -80,9 +95,15 @@ def git_sync(repo):
             raise RuntimeError(f"taskq self update: {(r.stderr or r.stdout).strip()[-200:]}")
         subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
         out["core"] = True
+    if not repo or not os.path.exists(os.path.join(repo, ".git")):
+        return out
     run_git(repo, "fetch", "-q", "origin")
     if run_git(repo, "rev-parse", "origin/main") != run_git(repo, "rev-parse", "HEAD"):
-        run_git(repo, "reset", "-q", "--hard", "origin/main")
+        if run_git(repo, "status", "--porcelain"):
+            raise RuntimeError(f"{repo} has local changes, refusing to update")
+        if run_git(repo, "merge-base", "HEAD", "origin/main") != run_git(repo, "rev-parse", "HEAD"):
+            raise RuntimeError(f"{repo} has local commits, refusing to update")
+        run_git(repo, "merge", "-q", "--ff-only", "origin/main")
         out["project"] = True
     return out
 
@@ -152,6 +173,9 @@ class Loop:
         self.publish(now)
 
     def children(self):
+        # Git owns subprocesses in another thread. Defer all reaping until it joins.
+        if self.git is not None:
+            return None
         return {self.proc["p"].pid} if self.proc else set()
 
     def publish(self, now):
@@ -204,8 +228,6 @@ class Loop:
                     pass
             self.wakes, self.dirty, self.last_start = {}, {}, now
             why = ", ".join(sorted(reasons, key=reasons.get))[:600] or f"{P.PASS_EVERY // 60} min since the last pass"
-        else:
-            self.timers[mode] = now
         args = self.pass_cmd + ["--why", why] + ([f"--{mode}"] if mode != "schedule" else [])
         self.log(f"pass ({mode}): {why}")
         p = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True, env=env())
@@ -232,7 +254,11 @@ class Loop:
             self.fails, self.retry_at = 0, 0.0
             if pr["mode"] == "schedule":
                 self.read_meta()
+            else:
+                self.timers[pr["mode"]] = pr["start"]
         else:
+            if pr["mode"] == "schedule":
+                self.last_start = 0  # also retry periodic passes with no wake files
             for r, t in pr["reasons"].items():
                 self.dirty.setdefault(r, t)
             if rc == P.EXIT["pass_busy"]:
@@ -296,7 +322,7 @@ class Loop:
 
     def _git(self):
         try:
-            self.git_result = git_sync(cfg.REPO)
+            self.git_result = git_sync(None if cfg.standalone() else cfg.project_dir())
         except Exception as e:  # noqa: BLE001
             self.git_result = e
 
@@ -308,7 +334,7 @@ class Loop:
             self.log(f"syncing the hub's clones failed: {r}")
             self.git_fail = self.git_fail or now
             if now - self.git_fail > P.GIT_ALERT:
-                self.alert(pid, f"The hub cannot sync its taskq and project clones for {(now - self.git_fail) / HOUR:.0f} h: {r}", now)
+                self.alert(pid, f"The hub cannot sync its code for {(now - self.git_fail) / HOUR:.0f} h: {r}", now)
             self.save()
             return
         self.git_fail = None
@@ -316,7 +342,7 @@ class Loop:
         if r["core"]:
             self.log("taskq updated from its origin")
         if r["project"]:
-            self.log(f"{cfg.REPO} reset to its origin: starting again in place")
+            self.log(f"{cfg.project_dir()} fast-forwarded to its origin: starting again in place")
             self.restart = True
         self.save()
 

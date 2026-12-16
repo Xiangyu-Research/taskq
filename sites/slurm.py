@@ -60,17 +60,27 @@ def qos_of(name):
     return {k: o["qos"] for k, o in (M.machine(name)["jobs"] or {}).items() if (o or {}).get("qos")}
 
 
-def job_hours(name):
-    """Hours one worker job may run at most (the longest time limit in its qos); None = no limit known."""
+def usable_limits(qos):
+    """QOS a worker can claim in, with their limits in seconds (None for unlimited)."""
     import slurm_eta
-    lims = []
-    for q in qos_of(name).values():
-        for v in q.values():
-            try:
-                lims.append(slurm_eta.dur(v if isinstance(v, str) else v[0]))
-            except (ValueError, TypeError, IndexError):
-                lims.append(None)
-    return None if not lims or None in lims else max(lims) / 3600
+    if _qos_bad(qos):
+        return {}
+    out = {}
+    for q, v in qos.items():
+        t = v if isinstance(v, str) else v[0]
+        seconds = slurm_eta.dur(t)
+        if t == "UNLIMITED" or seconds == 0:
+            out[q] = None
+        elif seconds is not None and seconds > proto.MIN_LEFT:
+            out[q] = seconds
+    return out
+
+
+def job_hours(name):
+    """Longest usable limit in hours, None when unlimited or unknown, zero when every QOS is too short."""
+    qos = qos_of(name).get("gpu")
+    limits = usable_limits(qos or {}).values()
+    return None if not qos or None in limits else max(limits, default=0) / 3600
 
 
 def _qos_bad(q):
@@ -84,6 +94,9 @@ def check(name, m):
     q = ((m.get("jobs") or {}).get("gpu") or {}).get("qos")
     if q is not None and _qos_bad(q):
         out.append(f"jobs gpu: {_qos_bad(q)}")
+    elif q:
+        for key in sorted(q.keys() - usable_limits(q)):
+            out.append(f"jobs gpu: QOS {key} needs a valid time limit longer than {proto.MIN_LEFT // 60} minutes")
     if m.get("workers"):
         out.append("a slurm executor does not write workers (it submits jobs from jobs)")
     if m.get("job_names") is not None and m["job_names"] not in STYLES:
@@ -93,7 +106,8 @@ def check(name, m):
 
 def workers(name, m):
     """One per jobs entry (name and kind are the jobs keys)."""
-    return [dict(name=k, id=f"{name}-{k}", kind=k, gpu=None, cpus=o.get("cpus"), slots=o.get("slots") or 1) for k, o in (m["jobs"] or {}).items()]
+    return [dict(name=k, id=f"{name}-{k}", kind=k, gpu=None, cpus=o.get("cpus"), mem=o.get("mem"), slots=o.get("slots") or 1)
+            for k, o in (m["jobs"] or {}).items() if o.get("qos") is None or usable_limits(o["qos"])]
 
 
 def status_args(name):
@@ -113,7 +127,7 @@ def parse_status(name, raw):
 def probe(name):
     """One line per GPU QOS "QOS|name|submit limit|our queued and running jobs|of which still queued (not started)"; any
     command failing fails the whole probe (not counted as 0). QOS come from the jobs gpu entry's qos."""
-    return "set -e; for q in " + " ".join(qos_of(name)["gpu"]) + "; do lim=$(sacctmgr -nP show qos $q format=maxsubmitpu); " \
+    return "set -e; for q in " + " ".join(usable_limits(qos_of(name)["gpu"])) + "; do lim=$(sacctmgr -nP show qos $q format=maxsubmitpu); " \
         "ids=$(squeue -u $USER -h -r -q $q -o %i); pd=$(squeue -u $USER -h -r -q $q -t PD -o %i); " \
         "echo \"QOS|$q|$lim|$(printf '%s' \"$ids\" | grep -c . || true)|$(printf '%s' \"$pd\" | grep -c . || true)\"; done"
 
@@ -159,7 +173,7 @@ def training(tq):
     return sum(1 for t in tq["tasks"] if t["state"] == proto.S_CLAIMED and (t.get("spec") or {}).get("device", "gpu") == "gpu")
 
 
-def topup_plan(tq, counts, qos):
+def topup_plan(tq, counts, qos, worker=None):
     """-> ([(QOS, time limit per part, parts to add)], why not). counts: {QOS: (queue cap or None, current parts, parts
     still queued)}. When this machine has GPU tasks (prepared but unclaimed, or running), fill each QOS quota so queued
     jobs keep accumulating queue time. How many run at once is up to the cluster QOS; extra jobs wait for running ones
@@ -170,29 +184,35 @@ def topup_plan(tq, counts, qos):
         return [], "cannot read the task queue"
     if tq.get("paused"):
         return [], "task queue refuses claims (on-disk format)"
-    if not refill.unclaimed(tq, "gpu") and not training(tq):
+    if not refill.unclaimed(tq, "gpu", worker) and not training(tq):
         return [], "no GPU tasks in the queue (none prepared, none running)"
+    qos = {q: qos[q] for q in usable_limits(qos)}
+    if not qos:
+        return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim"
     if any(q not in counts for q in qos):
         return [], f"cannot read the job count for {next(q for q in qos if q not in counts)}"
     out = distribute(qos, counts, sum((counts[q][0] or SUBMIT_CAP) for q in qos), "gpu")
     return out, "" if out else "all QOS full"
 
 
-def slurm_plan(tq, st, conf):
+def slurm_plan(tq, st, conf, worker=None):
     """GPU worker jobs a Slurm machine should add -> ([(QOS, time limit, how many, "gpu")], why not). st: status; conf:
     qos_of(machine)."""
-    return topup_plan(tq, st["counts"], conf["gpu"]) if conf.get("gpu") else ([], "")
+    return topup_plan(tq, st["counts"], conf["gpu"], worker) if conf.get("gpu") else ([], "")
 
 
 def plan(name, rs, run):
     """Jobs kinds with a qos, submitted by slurm_plan → subs [(QOS, time limit, count, kind)]."""
     conf_ = qos_of(name)
-    if not conf_:
+    if not conf_.get("gpu"):
         return [], "no jobs kind has a qos in the machine table", {}
+    workers = M.workers(name, "gpu")
+    if not workers:
+        return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim", {}
     st = status(name, run)
     if st is None:
         return [], "cannot read job counts", {}
-    return slurm_plan(rs["taskq"], st, conf_) + ({},)
+    return slurm_plan(rs["taskq"], st, conf_, workers[0]) + ({},)
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"

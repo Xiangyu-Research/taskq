@@ -7,6 +7,7 @@ Run once per install layout:
   outside the repo (TASKQ_REPO points elsewhere).
 """
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -80,7 +81,7 @@ def child():
 
 
 def child_conf(site):
-    """The config dir outside the repo (a site settings dir): its *.py and specs/ go into the bundle under conf_rel(), its state
+    """The config dir outside the repo (a site settings dir): machines.py and env files go into the bundle under conf_rel(), its state
     files and other dirs do not, and the bundle's .taskq.toml names that place even when the repo's own names none."""
     import shutil
     sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -89,7 +90,7 @@ def child_conf(site):
     shutil.copytree(fixture.CONFIG, site, ignore=shutil.ignore_patterns("__pycache__"))
     put = {"specs/base.yml": "python: \"3.11\"\n", "specs/base.check.py": "print(1)\n", "specs/base.cu12.lock.json": "{}\n",
            "specs/extra/req.txt": "numpy\n", "live.json": "{}\n", "ntfy_topic": "t\n", "agent-hub.clock.json": "{}\n",
-           "notes/check.md": "rules\n", "old/x.py": "X = 1\n"}
+           "notes/check.md": "rules\n", "old/x.py": "X = 1\n", "secrets.py": "SECRET = 1\n", "specs/notes.json": "{}\n"}
     for f, text in put.items():
         os.makedirs(os.path.dirname(os.path.join(site, f)), exist_ok=True)
         with open(os.path.join(site, f), "w") as fh:
@@ -101,10 +102,10 @@ def child_conf(site):
     import relay_bundle as B
     assert not B.config_in_repo() and B.conf_rel() == "config", B.conf_rel()
     files = B.contents(None)
-    spec = {f for f in put if f.startswith("specs/")}
+    spec = {f for f in put if f.startswith("specs/base.")}
     got = {f[len("config/"):] for f in files if f.startswith("config/")}
-    want = {f for f in os.listdir(site) if f.endswith(".py")} | {os.path.relpath(os.path.join(d, f), site) for d, _, fs in
-                                                                 os.walk(os.path.join(site, "specs")) for f in fs}
+    want = {"machines.py"} | {f"specs/{f}" for f in os.listdir(os.path.join(site, "specs"))
+                              if f.endswith((".yml", ".check.py", ".lock.json"))}
     assert spec <= want and "live.json" not in want, want
     assert got == want, sorted(got ^ want)
     assert all(files["config/" + f][0] == put[f] for f in spec)
@@ -116,18 +117,113 @@ def child_conf(site):
         own = cfg._project().loads(B.project_text(None))
     finally:
         B.own_project, B.project_file = keep
-    assert own == {"config": "config", "plugins": ["p"], "name": "N", "auto": {"advance": False}}, own
-    print(f"PASS:{cfg.CORE_REL}: a config dir outside the repo puts its *.py and specs/ (subdirs too) under config/ in the bundle, "
+    assert own == {"config": "config", "plugins": B.plugin_tops(), "name": "N", "auto": {"advance": False}}, own
+    print(f"PASS:{cfg.CORE_REL}: a config dir outside the repo puts machines.py and env specs, checks and locks under config/ in the bundle, "
           "not its state files, notes/ or other dirs; the bundle's .taskq.toml (generated, or the repo's own without config) names config")
 
 
+def child_account():
+    """Exercise a real worktree bundle under a throwaway account, with and without a project."""
+    sys.path.insert(0, HERE)
+    import cfg
+    import relay_bundle as B
+    assert B.project_ref("origin/main") == ""
+    if not cfg.standalone():
+        files = B.contents(None)
+        assert "src/run.py" in files and "src/skip.py" not in files and "outside.py" not in files
+        assert "config/credentials.json" not in files
+        assert not any("/plugins/" in name for name in files)
+        assert cfg._project().loads(files[B.PROJECT_FILE][0])["plugins"] == []
+        print("PASS:a project without Git uses only its explicit bundle paths and plugin list")
+        return
+    root = Path(cfg.REPO)
+    if not cfg.workflow_file():
+        assert set(B.contents(None)) == B.RUNTIME_B | {B.VERSION, B.PROJECT_FILE, "config/machines.py"}
+        print("PASS:without a project or workflow, just the runtime, machine table and bundle metadata")
+        return
+    external = B.config_files()
+    bid, bundle = B.build(None, out=Path.home() / "out", config=external)
+    bundle = Path(bundle)
+    files = {str(f.relative_to(bundle)) for f in bundle.rglob("*") if f.is_file()}
+    assert files - B.RUNTIME_B == {B.VERSION, B.PROJECT_FILE, "config/machines.py", "workflow.json", "src/run.py",
+                                    "config/specs/base.yml", "config/specs/base.check.py", "config/specs/base.default.lock.json",
+                                    f"{B.BC}/plugins/0/recipes.py", f"{B.BC}/plugins/1/readers/progress.py"}, files - B.RUNTIME_B
+    assert (bundle / "workflow.json").read_bytes() == (root / "workflow.json").read_bytes()
+    wrong = str(Path.home() / "unrelated")
+    env = dict(os.environ, TASKQ_REPO=wrong, TASKQ_PROJECT=wrong, TASKQ_CONFIG=wrong, TASKQ_PLUGINS=wrong,
+               TASKQ_STANDALONE="1")
+    verify = """import cfg
+import spec
+assert cfg.plugins("recipes")[0].RECIPES == {"old": {}}
+assert "account" in spec.PROGRESS
+assert cfg.workflow_file()
+assert cfg.mtab().MACHINES == {}
+assert open(cfg.mtab().spec_path("base")).read() == "base"
+assert cfg.setting("task_vars") == {"m": {"X": "1"}}
+"""
+    for rel in ("workflows/src/run.py", "plugins/recipes.py", "envs/base.default.lock.json"):
+        before = B.bundle_id(B.config_files())
+        (Path.home() / ".taskq" / rel).write_text("# changed")
+        assert before != B.bundle_id(B.config_files()), rel
+    assert B.build(None, out=Path.home() / "out", config=external)[0] == bid
+    subprocess.run([sys.executable, "-c", verify], cwd=bundle / B.BC / "queue", env=env, check=True)
+    for invalid in ("../config", "/tmp", "src/link.py"):
+        try:
+            B.project_entries(None, [invalid])
+        except B.BundleError:
+            continue
+        raise AssertionError(invalid)
+    print("PASS:account bundle pins plugins, env locks and workflow code, rejects escaping paths and tracks changes")
+
+
+def test_account(home):
+    def put(name, body=""):
+        f = home / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body)
+        return f
+
+    def run(cwd):
+        env = {"HOME": str(home), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+        subprocess.run([sys.executable, __file__, "--account"], cwd=cwd, env=env, check=True)
+
+    put(".taskq/config/machines.py", "MACHINES = {}")
+    put(".taskq/config/local.py", "private")
+    put(".taskq/config/agent-m.json", "private")
+    run(home)
+    put(".taskq/envs/base.yml", "base")
+    put(".taskq/envs/base.check.py")
+    put(".taskq/envs/base.default.lock.json", "{}")
+    put(".taskq/envs/notes.json")
+    put(".taskq/plugins/recipes.py", 'RECIPES = {"old": {}}')
+    put(".taskq/plugins/backup.py")
+    put(".taskq/plugins/p/readers/progress.py", 'PROGRESS = {"account": None}')
+    put(".taskq/plugins/p/readers/test_x.py")
+    put(".taskq/workflows/workflow.json", '{"version":1,"settings":{"bundle":["src"],"task_vars":{"m":{"X":"1"}}},"tables":[]}')
+    src = put(".taskq/workflows/src/run.py")
+    (src.parent / "link.py").symlink_to(home / ".taskq/config/local.py")
+    put(".taskq/workflows/src/.git/config.py")
+    put(".taskq/workflows/private.py")
+    run(home)
+    project = put("project/.taskq.toml", 'config = "config"\nbundle = ["src", "config"]\nbundle_skip = "*/skip.py"\nplugins = []\n').parent
+    put("project/config/machines.py", "MACHINES = {}")
+    put("project/config/credentials.json", "{}")
+    put("project/src/run.py")
+    put("project/src/skip.py")
+    put("project/outside.py")
+    run(project)
+
+
 def main():
+    if sys.argv[1:] == ["--account"]:
+        return child_account()
     if sys.argv[1:] == ["--child"]:
         return child()
     if sys.argv[1:2] == ["--child-conf"]:
         return child_conf(sys.argv[2])
     core = os.path.dirname(HERE)
     with tempfile.TemporaryDirectory(prefix="test_bundle_paths.") as T:
+        test_account(Path(T) / "home")
         os.makedirs(os.path.join(T, "proj", "scripts"))
         os.symlink(core, os.path.join(T, "proj", "scripts", "taskq"))
         os.makedirs(os.path.join(T, "other"))

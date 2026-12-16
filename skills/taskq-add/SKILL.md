@@ -1,15 +1,23 @@
 ---
 name: taskq-add
-description: Add new work to a taskq project's hub queue end to end: entry in the experiment table, the project's own preparation, `taskq check`, a real smoke run, commit and push, `taskq add`, a sanity check of the first task once it runs, and a report with GPU hours and queue position. Use when the user says 加一个实验、把 X 排上、新开一组训练、这个也训一下、换种子再训, or "queue this experiment", "add these runs".
+description: Submit a workspace directory or TOML file to taskq, or add a saved experiment to the hub queue end to end: entry in the experiment table, the project's own preparation, `taskq check`, a real smoke run, commit and push, `taskq add`, a sanity check of the first task once it runs, and a report with GPU hours and queue position. Use when the user says 加一个实验、把 X 排上、新开一组训练、这个也训一下、换种子再训, or "queue this experiment", "add these runs".
 ---
 
 # Add work to the queue
 
 Goal: new work in the hub queue that runs and continues through its later steps without anyone watching.
 
+## Workspace submission
+
+For a directory or TOML file, read the site notes in `$(taskq path site)/notes/add.md` when present.
+Inspect the input files and commands. Use a local `pipeline.toml` or a named pipeline, and shared environments
+from `taskq path envs`. Run `taskq submit PATH -n`, then `taskq submit PATH` when authorized and check
+`taskq status --all`. For a saved experiment use `taskq submit --exp NAME`, with `-n` for preview.
+Use the project procedure below only for a legacy checkout.
+
 ## Project notes
 
-The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `~/.config/taskq/notes/add.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/add.md` exists, read it and follow it: it says where the experiment table is, what each entry needs, how inputs and environments are prepared, which project tests to run and where the decision is recorded. It wins over this file and the site notes on project matters.
+The project root is `$TASKQ_PROJECT`, or the nearest directory above the current one holding `.taskq.toml`. If `$(taskq path site)/notes/add.md` exists, read it first and follow it: the site's notes on its machines and operations, valid for every project and for workspaces with no project. Then, if `<project root>/.claude/taskq/add.md` exists, read it and follow it: it says where the experiment table is, what each entry needs, how inputs and environments are prepared, which project tests to run and where the decision is recorded. It wins over this file and the site notes on project matters.
 
 ## Steps
 

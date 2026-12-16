@@ -119,19 +119,20 @@ def kv(line):
 
 def dur(s):
     """Slurm duration ([days-]hh:mm:ss, mm:ss, mm) → seconds; unlimited or invalid → None."""
-    if not s or s in ("UNLIMITED", "INVALID", "Partition_Limit"):
+    if not s or not re.fullmatch(r"(?:\d+-)?\d+(?::\d+){0,2}", s):
         return None
     days = 0
-    if "-" in s:
+    has_days = "-" in s
+    if has_days:
         d, s = s.split("-", 1)
         days = int(d)
     p = [int(x) for x in s.split(":")]
     if len(p) == 3:
         sec = p[0] * 3600 + p[1] * 60 + p[2]
     elif len(p) == 2:
-        sec = (p[0] * 3600 + p[1] * 60) if days else (p[0] * 60 + p[1])
+        sec = (p[0] * 3600 + p[1] * 60) if has_days else (p[0] * 60 + p[1])
     else:
-        sec = p[0] * 60
+        sec = p[0] * (3600 if has_days else 60)
     return days * 86400 + sec
 
 

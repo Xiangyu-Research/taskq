@@ -10,6 +10,7 @@ The copy itself (tunnel.mirror, site_ops.py backup) is tested in sync/test_tunne
 import io
 import os
 import sys
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -118,5 +119,26 @@ out = io.StringIO()
 with redirect_stdout(out):
     rc = B.main(["run", "--help"])
 ok("taskq internal backup --help: the usage, exit 0", rc == 0 and "taskq internal backup <machine>" in out.getvalue(), (rc, out.getvalue()))
+
+import relay_remote as RM  # noqa: E402
+import site_ops  # noqa: E402
+import schema  # noqa: E402
+
+M.MACHINES[BK]["backup_paths"] = "/srv/demo/data"
+with patch.object(RM, "store_op", return_value=[]) as call, redirect_stdout(io.StringIO()):
+    rc = B.main(["run", BK])
+ok("one backup path stays one path in the store operation", rc == 0 and call.call_args.args[1]["paths"] == ["/srv/demo/data"])
+ok("a bare string is checked like its list form", list(schema.backup_errors("relative")) == list(schema.backup_errors(["relative"])) != [])
+link = os.path.join(T, "root-link")
+os.symlink("/", link)
+for invalid in ("/", "//", "relative", link, "/other/" + os.path.basename(T), 42):
+    with patch.object(site_ops, "mods") as mods:
+        try:
+            site_ops.op_backup(dict(paths=[T, invalid], to=BK, into="/archive"))
+        except site_ops.Bad:
+            pass
+        else:
+            raise AssertionError(invalid)
+        ok(f"invalid backup path {invalid}: refuse the whole batch before transfer", not mods.called)
 
 fixture.finish()

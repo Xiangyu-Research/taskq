@@ -28,6 +28,8 @@ NAME = ".taskq.toml"
 
 def find(explicit=None, start=None):
     """The project root (absolute path); not found -> None."""
+    if not explicit and os.environ.get("TASKQ_STANDALONE") == "1":
+        return None
     for v in (explicit, os.environ.get("TASKQ_PROJECT")):
         if v:
             return os.path.abspath(os.path.expanduser(v))

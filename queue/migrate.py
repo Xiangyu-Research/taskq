@@ -89,6 +89,9 @@ def upgrade_db(c, say):
     """Run DB_STEPS on connection c from its schema up to db.VERSION, in one transaction."""
     import db as D
     with D.tx(c):
+        if not D.user_version(c):
+            D.migrate(c)
+            return
         for v in range(D.user_version(c) + 1, D.VERSION + 1):
             DB_STEPS[v][1](c, say, False)
             c.execute(f"PRAGMA user_version={v}")
@@ -294,14 +297,21 @@ def main(argv):
         say(problems[-1])
     else:
         db_v = D.schema_version(dbp) if os.path.exists(dbp) else None
-        if db_v is not None and db_v > D.VERSION:
+        unversioned = False
+        if db_v == 0:
+            with contextlib.closing(sqlite3.connect(dbp)) as c:
+                unversioned = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone())
+        if unversioned:
+            problems.append(f"hub database {dbp}: tables with no schema version; cannot migrate automatically")
+            say(problems[-1])
+        elif db_v is not None and db_v > D.VERSION:
             problems.append(f"hub database {dbp}: schema {db_v}, newer than this code's {D.VERSION} (update taskq first)")
             say(problems[-1])
         elif db_v and db_v < MIN_SCHEMA:
             problems.append(f"hub database {dbp}: schema {db_v}: this taskq upgrades schema {MIN_SCHEMA} on (run self migrate of an older taskq first)")
             say(problems[-1])
         else:
-            db_todo = not db_v or db_v < D.VERSION
+            db_todo = db_v is None or db_v < D.VERSION
             say(f"hub database {dbp}: " + ("none yet" if db_v is None else f"schema {db_v}")
                 + (f", --apply brings it to schema {D.VERSION}" if db_todo else ", nothing to do"))
             if db_v and db_v < D.VERSION:
@@ -384,6 +394,58 @@ def main(argv):
         return 1
     say(f"migration complete, every place in format {proto.FORMAT} ({time.strftime('%F %T')}); start taskq hub run again")
     return 0
+
+
+def export_main(argv):
+    """Snapshot a trusted project into a fresh staging directory. No queue or live account writes."""
+    from pathlib import Path
+    import cfg
+    import experiments as E
+    import relay_bundle as B
+    import schema
+
+    parser = argparse.ArgumentParser(description="Export the project's experiment data, scripts and plugins. Reads trusted Python tables.")
+    parser.add_argument("out", type=Path, help="new directory for workflows/ and plugins/")
+    args = parser.parse_args(argv)
+    if cfg.standalone():
+        parser.error("pass --project DIR before self export")
+    if args.out.exists():
+        parser.error(f"{args.out} already exists")
+    errs = []
+    rows = list(E.tables(errs))
+    if errs:
+        parser.error("\n".join(errs))
+    settings = {k: cfg.setting(k) for k in cfg.WORKFLOW_SETTINGS if cfg.setting(k)}
+    settings["bundle"] = list(schema.strings(settings.get("bundle")))
+    doc = dict(version=1, settings=settings, tables=[t for _, t in rows])
+    skip = {rel for rel, _ in rows}
+    dirs = [Path(d).resolve() for d in cfg.plugin_dirs()]
+    files = {}
+    for d in dirs:
+        for path in [d / "recipes.py", d / "labels.py", *sorted(d.glob("readers/*.py"))]:
+            if not path.is_file() or path.name.startswith((".", "test_")):
+                continue
+            name = f"plugins/{d.name}/{path.relative_to(d)}"
+            if name in files:
+                parser.error(f"duplicate plugin file {name}")
+            files[name] = (path.read_bytes(), False)
+    entries = B.project_entries(None, specs=settings["bundle"])
+    scripts = B._load([e for e in entries if e[0] not in skip and e[1].startswith("100") and B._wanted(e[0], e[3])
+                       and not any(d in Path(e[5]).resolve().parents for d in dirs)])
+    settings["bundle"] = [path for path in settings["bundle"] if B._inside(scripts, os.path.normpath(path)) or path == "."]
+    content = json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    files.update({"workflows/" + k: v for k, v in scripts.items()})
+    files[f"workflows/{proto.WORKFLOW_FILE}"] = (content.encode(), False)
+    hits = B.secret_hits({k: (data.decode(errors="replace"),) for k, (data, _) in files.items()})
+    if hits:
+        parser.error(f"possible secret in {hits[0][0]} line {hits[0][1]}")
+    args.out.mkdir(mode=0o700, parents=True)
+    for name, (data, executable) in files.items():
+        dest = args.out / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        dest.chmod(0o700 if executable else 0o600)
+    print(f"{args.out}: {sum(len(t['experiments']) for _, t in rows)} experiments, {len(scripts)} runtime files, {len(dirs)} plugin directories")
 
 
 if __name__ == "__main__":

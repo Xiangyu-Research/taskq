@@ -1,28 +1,50 @@
-"""Workspaces: a task is a workspace dir on the hub's disk with a pipeline file (proto.WS_FILE; fields schema.WS_FIELDS, steps
-schema.WS_STEP_FIELDS). Each step is one task in the hub queue (recipe proto.WS_RECIPE, key <workspace dir path without the leading />@<step>):
+"""Workspaces: a pipeline TOML and its containing directory on the hub (fields schema.WS_FIELDS and WS_STEP_FIELDS).
+Each step is one task in the hub queue (recipe proto.WS_RECIPE, key <pipeline identity without the leading />@<step>):
 the workspace dir is sent to the chosen executor (under its data dir at exec_rel), the step's commands run there one after another in that
 copy, and the whole copy comes back to the workspace dir, merged against what was sent (proto.WS_SENT); a done marker under proto.WS_DONE
-is written last. The next step is queued once the step before is back. A link in the workspace dir is sent as a link to the file or
-dir it points to, which goes to that path's own place over there (exec_rel) and never comes back. Steps wait (are not sent) while a
+is written last. The next step is queued once the step before is back. Internal links stay inside the copy. An external link's
+target goes to its own place over there (exec_rel) and never comes back. Steps wait (are not sent) while a
 workspace in the pipeline's after, or one its links point into (proto.WS_LINKED), has steps left.
 """
 import base64
+import itertools
 import json
 import math
 import os
 import re
+import shlex
 
 import common as C
 import proto as P
+import schema
+
+
+def source(path):
+    """Pipeline identity: a real directory for pipeline.toml, the real filename for any other TOML."""
+    return os.path.dirname(path) if os.path.basename(path) == P.WS_FILE and not os.path.isdir(path) else path
+
+
+def pipeline(path):
+    return path if path.endswith(".toml") and not os.path.isdir(path) else os.path.join(path, P.WS_FILE)
+
+
+def directory(path):
+    return os.path.dirname(pipeline(path))
+
+
+def step_id(path, step):
+    """The step token travels with the copy in sent.json. Keep the original number for pipeline.toml."""
+    name = os.path.basename(pipeline(path))
+    return step if name == P.WS_FILE else f"{name}{P.WS_SEP}{step}"
 
 
 def key_of(path, step):
-    """Workspace dir (real absolute path) and step (from 1) -> task key."""
-    return f"{path.lstrip('/')}{P.WS_SEP}{step}"
+    """Pipeline identity and step (from 1) -> task key."""
+    return f"{source(path).lstrip('/')}{P.WS_SEP}{step}"
 
 
 def parse_key(key):
-    """Task key -> (workspace dir path, step), or None when it is not a workspace step's key."""
+    """Task key -> (pipeline identity, step), or None when it is not a workspace step's key."""
     path, sep, step = (key or "").rpartition(P.WS_SEP)
     if not sep or not path or not step.isdigit() or int(step) < 1:
         return None
@@ -51,7 +73,7 @@ def step_cmd(cmds, step):
     """A step's commands -> the one shell command the task runs in the copy: each command with bash in turn, stopping at the first
     that exits non-zero; the done marker is written (temp file, then rename) only once all of them exited 0. Each command travels
     base64-encoded, so no {name} in it is read as a template."""
-    marker = done_rel(step)
+    marker = shlex.quote(done_rel(step))
     run = " && ".join(_RUN.format(base64.b64encode(c.encode()).decode()) for c in cmds)
     return f"{run} && mkdir -p {P.WS_DONE} && : > {marker}.part && mv -f {marker}.part {marker}"
 
@@ -61,18 +83,14 @@ def commands_of(cmd):
     return [base64.b64decode(b).decode() for b in _RUN_RE.findall(cmd or "")]
 
 
-def as_list(v):
-    return [v] if isinstance(v, str) else list(v or [])
-
-
 def params_for(path, step, steps, data, label=None):
     """Hub queue params of step `step` (from 1) of the workspace dir `path` (real absolute path), whose pipeline steps are `steps` (dicts with
     schema.WS_STEP_FIELDS, defaults filled), for a store whose data dir is `data`."""
-    import schema
     s = steps[step - 1]
-    p = dict(key=key_of(path, step), ws=path, step=step, n=len(steps), cmd=step_cmd(as_list(s["cmd"]), step),
-             env=as_list(s["env"]), out=exec_rel(path, data), done=[done_rel(step)], device=s.get("device") or "gpu")
-    for k in ("res", "place", "out_gb", "vars"):
+    root, token = directory(path), step_id(path, step)
+    p = dict(key=key_of(path, step), ws=root, step=token, n=len(steps), cmd=step_cmd(schema.strings(s["cmd"]), token),
+             env=schema.strings(s["env"]), out=exec_rel(root, data), done=[done_rel(token)], device=s.get("device") or "gpu")
+    for k in ("res", "place", "out_gb", "vars", "progress"):
         if s.get(k):
             p[k] = s[k]
     p.update({k: s[k] for k in schema.TIME_KEYS if s.get(k) is not None and s.get(k) is not False})
@@ -88,7 +106,6 @@ class WsError(ValueError):
 
 
 HEADROOM = 1.2  # room a step needs on the executor: this many times the workspace's GB plus the step's out_gb, rounded up
-_BAD_REL = re.compile(r"[\s\x00-\x1f\x7f*?\[]")
 _BAD_PATH = re.compile(r"[\s\x00-\x1f\x7f*?\[{}]")
 
 
@@ -99,61 +116,86 @@ def store_data():
     return os.path.realpath(M.expand(M.data()))
 
 
-def scan(path, links=None):
-    """Every file and dir under the workspace dir (its own proto.WS_DIR left out) -> total bytes of its files; its links go into the
-    dict links as {rel: real target} (ws_merge.link_target); a link that cannot be sent, a special file, an unreadable file or dir,
-    or a path with whitespace, control or wildcard characters -> WsError."""
-    total, links = 0, {} if links is None else links
-
-    def fail(e):
-        raise WsError(f"cannot read {e.filename}: {e.strerror}")
-    for d, ds, fs in os.walk(path, onerror=fail):
-        rd = os.path.relpath(d, path)
-        if rd == ".":
-            ds[:] = [x for x in ds if x != P.WS_DIR]
-        for name in ds + fs:
-            p, rel = os.path.join(d, name), os.path.normpath(os.path.join(rd, name))
-            if _BAD_REL.search(rel):
-                raise WsError(f"{rel!r}: no whitespace, control characters, *, ? or [ in the names inside a workspace")
-            if os.path.islink(p):
-                links[rel] = link_target(path, rel)
-                continue
-            if name in ds:
-                if not os.access(p, os.R_OK | os.X_OK):
-                    raise WsError(f"cannot read the dir {rel}")
-                continue
-            st = os.lstat(p)
-            if not os.path.isfile(p):
-                raise WsError(f"{rel} is not a regular file")
-            if not os.access(p, os.R_OK):
-                raise WsError(f"cannot read {rel}")
-            total += st.st_size
-    return total
+def expand(doc, filename):
+    """Validate and expand in declaration order. Each combination runs its whole chain, then gather runs once."""
+    import check
+    import spec as S
+    r = check.Report()
+    check.fields(r, "ws", filename, doc, schema.WS_FIELDS)
+    steps = doc.get("step")
+    if not steps and "step" in doc:
+        r.bad("ws", f"{filename}: no [[step]]")
+    if r.problems:
+        raise WsError("; ".join(m for _, m in r.problems))
+    names, each, shared = set(), {}, {}
+    for k, v in doc.get("params", {}).items():
+        if not S.VAR_NAME.fullmatch(k) or k in S.BUILTIN:
+            raise WsError(f"{filename}: invalid or reserved parameter {k!r}")
+        vals = v if isinstance(v, list) else [v]
+        if not vals or any(not isinstance(x, (str, int, float)) or isinstance(x, float) and not math.isfinite(x) for x in vals):
+            raise WsError(f"{filename}: params.{k} must be a scalar or a nonempty array of scalars")
+        if isinstance(v, list):
+            each[k] = list(map(str, vals))
+        else:
+            shared[k] = str(v)
+    regular, gather = [], []
+    for i, raw in enumerate(steps, 1):
+        where = f"{filename} step {i}"
+        check.fields(r, "ws", where, raw, schema.WS_STEP_FIELDS)
+        if r.problems:
+            raise WsError("; ".join(m for _, m in r.problems))
+        st = schema.defaults(schema.WS_STEP_FIELDS, raw)
+        for k in ("cmd", "env"):
+            if k in raw and not any(x.strip() for x in st[k]):
+                raise WsError(f"{where}: {k} is empty")
+        for prev in st["after"]:
+            if prev not in names:
+                raise WsError(f"{where}: after {prev!r} must name an earlier step")
+        if st["name"]:
+            names.add(st["name"])
+        if st["gather"]:
+            gather.append(st)
+        elif gather:
+            raise WsError(f"{where}: gather steps must come last")
+        else:
+            regular.append(st)
+    if not (shared or each):
+        return regular + gather  # ordinary bash braces are literal for pipelines without parameters
+    lists = {k + "_list": " ".join(vs) for k, vs in each.items()}
+    if lists.keys() & (shared.keys() | each.keys()):
+        raise WsError(f"{filename}: a parameter conflicts with a generated _list name")
+    out = []
+    try:
+        if regular:
+            for combo in itertools.product(*each.values()):
+                out.extend(S.fill(regular, shared | dict(zip(each, combo))))
+        out.extend(S.fill(gather, {**shared, **lists}))
+    except S.SpecError as e:
+        raise WsError(f"{filename}: {e}") from None
+    if any(not any(c.strip() for c in st["cmd"]) for st in out):
+        raise WsError(f"{filename}: cmd is empty after parameter expansion")
+    return out
 
 
 def load(path, data=None, doc=None, lock=True):
-    """Workspace dir (real absolute path) -> dict(label, steps, bytes): the pipeline file's fields with the defaults of schema.WS_FIELDS
-    and WS_STEP_FIELDS filled (cmd, env and place as lists; an env file of the workspace as the env made from it, env_files), bytes the
-    size of its files. data: the store's data dir (None: read it from the machine table); doc: the pipeline file's contents (None: read
-    it); lock=False: env files are named, not locked. Anything that keeps it from being queued -> WsError."""
+    """Pipeline identity -> label, expanded steps, size and dependencies. lock=False leaves env files unlocked."""
     import tomllib
-    import check
-    import schema
     import spec as S
-    if not os.path.isdir(path):
-        raise WsError(f"{path} is not an existing dir")
-    if _BAD_PATH.search(path):
-        raise WsError(f"{path!r}: no whitespace, control characters, *, ?, [ or braces in a workspace's path")
+    path = source(path)
+    root, f = directory(path), pipeline(path)
+    if not os.path.isdir(root):
+        raise WsError(f"{root} is not an existing dir")
+    if _BAD_PATH.search(path) or "|" in os.path.basename(f):
+        raise WsError(f"{path!r}: no whitespace, control characters, *, ?, [ or braces in a workspace's path or | in its pipeline name")
     why = S.bad_key(key_of(path, 1))
     if why:
         raise WsError(f"{path} cannot be a task name: {why}")
     data = store_data() if data is None else data
-    rel = exec_rel(path, data)
+    rel = exec_rel(root, data)
     if rel == "." or len(rel.split("/")) < 2:
-        raise WsError(f"{path} is the store's data dir or directly in it: put the workspace at least one dir further down")
-    f = os.path.join(path, P.WS_FILE)
+        raise WsError(f"{root} is the store's data dir or directly in it: put the workspace at least one dir further down")
     if doc is None and not os.path.isfile(f):
-        raise WsError(f"no {P.WS_FILE} in {path} (taskq submit {path} --cmd <command> writes one)")
+        raise WsError(f"no {os.path.basename(f)} in {root} (taskq submit {root} --cmd <command> writes {P.WS_FILE})")
     try:
         if doc is None:
             with open(f, "rb") as fh:
@@ -162,27 +204,20 @@ def load(path, data=None, doc=None, lock=True):
         raise WsError(f"cannot read {f}: {e.strerror}") from None
     except tomllib.TOMLDecodeError as e:
         raise WsError(f"{f}: {e}") from None
-    r = check.Report()
-    check.fields(r, "ws", P.WS_FILE, doc, schema.WS_FIELDS)
-    steps = doc.get("step") if isinstance(doc.get("step"), list) else []
-    if "step" in doc and not steps:
-        r.bad("ws", f"{P.WS_FILE}: no [[step]]")
-    for i, st in enumerate(steps, 1):
-        if not isinstance(st, dict):
-            continue
-        check.fields(r, "ws", f"{P.WS_FILE} step {i}", st, schema.WS_STEP_FIELDS)
-        for k in ("cmd", "env"):
-            if k in st and check.TYPES["strs"][0](st[k]) and not [x for x in as_list(st[k]) if x.strip()]:
-                r.bad("ws", f"{P.WS_FILE} step {i}: {k} is empty")
-    if r.problems:
-        raise WsError("; ".join(m for _, m in r.problems))
-    out = []
-    for st in steps:
-        st = schema.defaults(schema.WS_STEP_FIELDS, st)
-        st.update(cmd=as_list(st["cmd"]), env=env_files(path, as_list(st["env"]), lock), place=None if st["place"] is None else as_list(st["place"]))
-        out.append(st)
+    out = expand(doc, os.path.basename(f))
+    envs = {}
+    for st in out:
+        k = tuple(st["env"])
+        if k not in envs:
+            envs[k] = env_files(root, st["env"], lock)
+        st["env"] = envs[k]
     links = {}
-    w = dict(label=doc.get("label"), steps=out, bytes=scan(path, links))
+    import ws_merge as W
+    try:
+        size = sum(n for n, _ in W.scan(root, links).values())
+    except (W.Unsent, OSError) as e:
+        raise WsError(str(e)) from None
+    w = dict(label=doc.get("label") or (os.path.basename(path) if path != root else None), steps=out, bytes=size)
     w.update(waits_in(path, doc, links, data))
     return w
 
@@ -199,14 +234,6 @@ def env_files(path, envs, lock=True):
         raise WsError(str(e)) from None
 
 
-def link_target(path, rel):
-    import ws_merge as W
-    try:
-        return W.link_target(path, rel)
-    except W.Unsent as e:
-        raise WsError(str(e)) from None
-
-
 def owner(t):
     """A real path -> the nearest dir at or above it with a pipeline file (the workspace it lies in), or None."""
     d = t if os.path.isdir(t) else os.path.dirname(t)
@@ -219,32 +246,34 @@ def owner(t):
 
 def after_of(path, doc):
     """A pipeline file's after (doc) -> real paths (relative ones from the workspace dir path)."""
-    return [os.path.realpath(os.path.join(path, a)) for a in as_list(doc.get("after"))]
+    root = directory(path)
+    return [source(os.path.realpath(os.path.join(root, a))) for a in schema.strings(doc.get("after"))]
 
 
 def waits_in(path, doc, links, data):
     """The pipeline file's after (doc) and the workspace's links (scan) checked -> dict(after: real paths, links, linked: the other
     workspaces the links point into). A dir in after that is not another workspace, or a link whose target has no place of its
     own over there (exec_rel: the store's data dir or directly in it, or overlapping the copy) -> WsError."""
-    after = after_of(path, doc)
-    for a, d in zip(as_list(doc.get("after")), after):
+    after, root = after_of(path, doc), directory(path)
+    for a, d in zip(schema.strings(doc.get("after")), after):
         if d == path:
             raise WsError(f"after: {a} is this workspace")
-        if not os.path.isfile(os.path.join(d, P.WS_FILE)):
-            raise WsError(f"after: {a} is not a workspace (no {P.WS_FILE} in {d})")
-    out = exec_rel(path, data)
-    for rel, t in sorted(links.items()):
+        if not os.path.isfile(pipeline(d)):
+            raise WsError(f"after: {a} is not a workspace (no {pipeline(d)})")
+    out = exec_rel(root, data)
+    external = {r: t for r, t in links.items() if not C.under(t, root)}
+    for rel, t in sorted(external.items()):
         r = exec_rel(t, data)
         if r == "." or len(r.split("/")) < 2:
             raise WsError(f"{rel} links to {t}, the store's data dir or a path directly in it: link something further down")
         if r == out or r.startswith(out + "/") or out.startswith(r + "/"):
             raise WsError(f"{rel} links to {t}, whose place over there ({r}) overlaps the workspace's copy ({out})")
-    return dict(after=after, links=links, linked=sorted({o for o in map(owner, links.values()) if o and o != path}))
+    return dict(after=after, links=links, linked=sorted({o for o in map(owner, external.values()) if o and o != root}))
 
 
 def put_linked(path, dirs):
     """Record the other workspaces the links of the workspace dir path point into (proto.WS_LINKED; its steps wait for them)."""
-    f = os.path.join(path, P.WS_LINKED)
+    f = os.path.join(directory(path), P.WS_LINKED)
     if dirs or os.path.exists(f):
         C.atomic_write(f, json.dumps(sorted(dirs)))
 
@@ -254,19 +283,19 @@ def waits_of(path):
     (proto.WS_LINKED) -> sorted real paths; a pipeline file or record that does not read -> WsError."""
     import tomllib
     try:
-        with open(os.path.join(path, P.WS_FILE), "rb") as fh:
+        with open(pipeline(path), "rb") as fh:
             doc = tomllib.load(fh)
-        with open(os.path.join(path, P.WS_LINKED)) as fh:
+        with open(os.path.join(directory(path), P.WS_LINKED)) as fh:
             got = json.load(fh)
     except FileNotFoundError as e:
-        if e.filename.endswith(P.WS_FILE):
-            raise WsError(f"no {P.WS_FILE} in {path}") from None
+        if e.filename == pipeline(path):
+            raise WsError(f"no {os.path.basename(e.filename)} in {directory(path)}") from None
         got = []
     except (OSError, ValueError) as e:
-        raise WsError(f"cannot read {getattr(e, 'filename', None) or P.WS_FILE} in {path}: {e}") from None
+        raise WsError(f"cannot read {getattr(e, 'filename', None) or os.path.basename(pipeline(path))} in {directory(path)}: {e}") from None
     a = doc.get("after", [])
     if not (isinstance(a, str) or isinstance(a, list) and all(isinstance(x, str) for x in a)) or not isinstance(got, list):
-        raise WsError(f"{path}/{P.WS_FILE}: after is not a list of dirs")
+        raise WsError(f"{pipeline(path)}: after is not a list of dirs or pipeline files")
     return sorted((set(after_of(path, doc)) | set(got)) - {path})
 
 
@@ -290,13 +319,12 @@ def left(d, tasks, relay, failed):
     tasks: its steps' tasks in the hub queue; relay: keys with a relay record; failed: keys failed over there."""
     import tomllib
     try:
-        with open(os.path.join(d, P.WS_FILE), "rb") as fh:
-            st = tomllib.load(fh).get("step")
-        n = len(st) if isinstance(st, list) else 0
+        with open(pipeline(d), "rb") as fh:
+            n = len(expand(tomllib.load(fh), os.path.basename(pipeline(d))))
     except FileNotFoundError:
-        return f"waiting for {d}, which is not a workspace (no {P.WS_FILE})"
+        return f"waiting for {d}, which is not a workspace (no {os.path.basename(pipeline(d))})"
     except (OSError, ValueError) as e:
-        return f"waiting for {d}, whose {P.WS_FILE} does not read ({e})"
+        return f"waiting for {d}, whose {os.path.basename(pipeline(d))} does not read ({e})"
     k = len(done_steps(d, n))
     bad = sorted(t["key"] for t in tasks if t["key"] in failed or t.get("state") in (P.S_FAILED, P.S_BAD) or t.get("bad"))
     if bad and k < n:
@@ -312,12 +340,20 @@ def wait_reasons(keys, tasks, relay, failed=()):
     """Workspace steps (task keys) -> {key: why it is not sent} for those whose workspace waits for another (waits_of, left).
     tasks: the hub queue's tasks; relay: keys with a relay record; failed: keys failed on an executor."""
     by, memo, out, failed = {}, {}, {}, set(failed)
+    # Removing an old done marker can make two steps runnable. Only one copy may own sent.json.
+    active = staged_dirs(relay)
     for t in tasks:
         x = parse_key(t["key"])
         if x:
             by.setdefault(x[0], []).append(t)
+            if t.get("state") in (P.S_CLAIMED, P.S_BUSY) and t.get("recipe") == P.WS_RECIPE:
+                active.setdefault(directory(x[0]), t["key"])
     for key in keys:
         path = parse_key(key)[0]
+        root = directory(path)
+        if root in active and active[root] != key:
+            out[key] = f"waiting for {active[root]} to release the workspace {root}"
+            continue
         try:
             dirs = waits_of(path)
         except WsError as e:
@@ -327,25 +363,52 @@ def wait_reasons(keys, tasks, relay, failed=()):
         why = [w for w in why if w]
         if why:
             out[key] = "; ".join(why)
+        else:
+            active[root] = key
     return out
 
 
-def step_params(path, step, w, data):
+def step_params(path, step, w, data, warnings=None):
     """Hub queue params of step `step` of the loaded workspace w (load): params_for, with out_gb the room the step needs over there
     (the workspace's size with HEADROOM plus what the step says it adds); checked by resolving the spec -> params, or WsError."""
     import spec as S
     p = params_for(path, step, w["steps"], data, w["label"])
     p["out_gb"] = max(1, math.ceil(w["bytes"] * HEADROOM / 1e9 + float(p.get("out_gb") or 0)))
     try:
-        S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, p)[1:]))
+        sp = S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, p)[1:]))
     except S.SpecError as e:
         raise WsError(f"step {step}: {e}") from None
+    if warnings is not None and sp.get("hours"):
+        import refill
+        opts = refill.places(sp)
+        limits = refill.too_long(sp, opts)
+        if opts and set(opts) <= set(limits):
+            name = f" ({p['name']})" if p.get("name") else ""
+            warnings.append(f"step {step}{name} {refill.long_why(sp, limits)}")
     return p
 
 
 def done_steps(path, n):
     """Steps (from 1) whose done marker is in the workspace dir."""
-    return [i for i in range(1, n + 1) if os.path.isfile(os.path.join(path, done_rel(i)))]
+    root = directory(path)
+    return [i for i in range(1, n + 1) if os.path.isfile(os.path.join(root, done_rel(step_id(path, i))))]
+
+
+def step_source(root, token):
+    """Reverse step_id using just the directory and the persisted token, even if the file has moved."""
+    name, sep, i = str(token).rpartition(P.WS_SEP)
+    if sep and (not name.endswith(".toml") or "/" in name) or not i.isdecimal() or int(i) <= 0:
+        raise ValueError("invalid workspace step")
+    return os.path.join(root, name) if name else root, int(i)
+
+
+def busy(tasks, root):
+    """Recheck under the hub queue lock, so concurrent submissions cannot write the same workspace."""
+    for t in tasks:
+        p = t.get("params") or {}
+        if t.get("recipe") == P.WS_RECIPE and p.get("ws") == root and not os.path.isfile(os.path.join(root, done_rel(p.get("step")))):
+            return t["key"]
+    return None
 
 
 def of_task(t):
@@ -354,7 +417,8 @@ def of_task(t):
     if (t or {}).get("recipe") != P.WS_RECIPE or not p.get("ws"):
         return None
     try:
-        i, n = int(p["step"]), int(p["n"])
+        _, i = step_source(p["ws"], p["step"])
+        n = int(p["n"])
     except (KeyError, TypeError, ValueError):
         return None
     return dict(ws=p["ws"], step=i, n=n, label=p.get("label") or os.path.basename(p["ws"]), name=p.get("name"))
@@ -368,7 +432,8 @@ def title(t):
 
 def describe(nice, p):
     """What adding these params does, on one line."""
-    bits = [f"step {p['step']}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
+    _, i = step_source(p["ws"], p["step"])
+    bits = [f"step {i}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
             f"env {','.join(p['env'])}" if p["env"] else "no env"]
     if p.get("place"):
         bits.append(f"place {','.join(p['place'])}")
@@ -376,22 +441,8 @@ def describe(nice, p):
         if p.get(k):
             bits.append(f"{k} " + ",".join(f"{n}={v}" for n, v in p[k].items()))
     bits.append(f"out_gb {p['out_gb']}")
-    bits += [f"{k} {p[k]}" for k in ("quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
+    bits += [f"{k} {p[k]}" for k in ("progress", "quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
-
-
-def too_long(path, w, data):
-    """Steps of the loaded workspace w that no executor they may go to runs in one job (refill.too_long) -> lines for people."""
-    import refill
-    import spec as S
-    out = []
-    for i, st in enumerate(w["steps"], 1):
-        sp = S.resolve(P.WS_RECIPE, S.parse_kv(S.kv_args(P.WS_RECIPE, step_params(path, i, w, data))[1:]))
-        opts = refill.places(sp)
-        lims = refill.too_long(sp, opts)
-        if opts and set(opts) <= set(lims):
-            out.append(f"step {i}" + (f" ({st['name']})" if st.get("name") else "") + f" {refill.long_why(sp, lims)}")
-    return out
 
 
 def add(nice, p):
@@ -437,11 +488,11 @@ def submit(argv):
     workspace whose done marker is missing; with --cmd, in a dir without a pipeline file, write a one-step one (one_step) first."""
     import argparse
     import sys
-    import schema
     import taskq
     ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
-                                 f"({P.WS_DONE}/<step>); each later step is queued once the one before is back")
-    ap.add_argument("dir", help=f"the workspace dir ({P.WS_FILE} at its top)")
+                                 f"({P.WS_DONE}/<step>); each later step is queued once the one before is back",
+                                 epilog="Saved experiments: taskq submit [workflow.json] --exp NAME [--only PARAM=VALUE] [--nice N] [-n]")
+    ap.add_argument("dir", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
     ap.add_argument("--cmd", action="append", help=f"the dir has no {P.WS_FILE}: write one with one step running this command with "
@@ -455,7 +506,7 @@ def submit(argv):
     a = ap.parse_args(argv)
     if taskq.off_hub("submit"):
         return P.EXIT["no_queue"]
-    path = os.path.realpath(a.dir)
+    path = source(os.path.realpath(a.dir))
 
     def refuse(msg, rc):
         print(f"taskq submit: {msg}", file=sys.stderr)
@@ -464,9 +515,11 @@ def submit(argv):
     if flags and not a.cmd:
         return refuse(f"{', '.join(flags)} go with --cmd (the step it writes); without it {P.WS_FILE} says how the steps run",
                       P.EXIT["spec_refused"])
-    new = None
+    new, warnings = None, []
     try:
         data = store_data()
+        if a.cmd and not os.path.isdir(os.path.realpath(a.dir)):
+            raise WsError("--cmd needs a workspace directory")
         if a.cmd and os.path.lexists(os.path.join(path, P.WS_FILE)):
             raise WsError(f"{path} has a {P.WS_FILE} already, which --cmd does not overwrite: run taskq submit {path} without --cmd "
                           "to queue it as written, or change or delete that file")
@@ -474,30 +527,34 @@ def submit(argv):
             new = one_step(a)
         w = load(path, data, new and new[0], lock=not a.dry_run)
         n = len(w["steps"])
-        for i in range(1, n + 1):
-            step_params(path, i, w, data)
+        params = [step_params(path, i, w, data, warnings) for i in range(1, n + 1)]
         cycle(path, w)
     except WsError as e:
         return refuse(e, P.EXIT["spec_refused"])
-    done = done_steps(path, n)
+    done = set(done_steps(path, n))
     i = next((i for i in range(1, n + 1) if i not in done), None)
     if i is None:
-        return refuse(f"every step of {path} is done ({P.WS_DONE}/1 to {n}); delete a done marker to run that step again",
+        return refuse(f"every step of {path} is done ({done_rel(step_id(path, 1))} to {n}); delete a done marker to run that step again",
                       P.EXIT["ws_done"])
-    mine = {t["key"]: t for t in taskq.local_status(()).get("tasks") or [] if (parse_key(t["key"]) or ("",))[0] == path}
-    busy = sorted(k for k, t in mine.items() if t.get("state") != P.S_DONE)
-    if busy:
-        return refuse(f"already in the hub queue and not done: {', '.join(busy)}", P.EXIT["refused"])
-    p = step_params(path, i, w, data)
+    p = params[i - 1]
+    root = p["ws"]
+    mine = {t["key"]: t for t in taskq.local_status(()).get("tasks") or [] if (t.get("params") or {}).get("ws") == root}
+    pending = sorted(k for k, t in mine.items() if t.get("state") != P.S_DONE)
+    if pending:
+        return refuse(f"already in the hub queue and not done: {', '.join(pending)}", P.EXIT["refused"])
     if p["key"] in mine:
-        return refuse(f"{p['key']} is in the hub queue as done though {done_rel(i)} is missing: taskq rm {p['key']} first", P.EXIT["refused"])
-    for ln in too_long(path, w, data):
+        return refuse(f"{p['key']} is in the hub queue as done though {p['done'][0]} is missing: taskq rm {p['key']} first", P.EXIT["refused"])
+    if root in staged_dirs(relay_keys()):
+        return refuse(f"{root} still has a copy on an executor; wait for its removal", P.EXIT["refused"])
+    for ln in warnings:
         print(f"taskq submit: warning: {ln}", file=sys.stderr)
-    f = os.path.join(path, P.WS_FILE)
+    f = pipeline(path)
     if a.dry_run:
         if new:
             print(f"would write {f}:\n" + "".join(f"  {ln}\n" for ln in new[1].splitlines()), end="")
         print(f"would add {describe(a.nice, p)}")
+        for later in params[i:]:
+            print(f"then {describe(a.nice, later)}")
         return 0
     if new:
         try:
@@ -512,26 +569,31 @@ def submit(argv):
     return rc
 
 
+def relay_keys():
+    import relay_store as ST
+    return {key for site in (ST.load_state().get("keys") or {}).values() for key in site}
+
+
+def staged_dirs(keys):
+    return {directory(x[0]): key for key in keys if (x := parse_key(key))}
+
+
 def due(s, relay=None):
-    """Workspace steps due in the hub queue (s: health.py's gather) -> [(task, next key)]: tasks of recipe proto.WS_RECIPE that are done,
-    have a later step, whose copy is on no executor any more (no relay record of their key) and whose next step is not in the queue.
-    relay: keys with a relay record (None: read them)."""
+    """Completed tasks that may advance once their executor copy is removed and the directory is free."""
     import cfg
-    M = cfg.mtab()
-    tasks = ((s.get("taskq") or {}).get(M.hub()) or {}).get("tasks") or []
-    if relay is None:
-        import relay_store as ST
-        st = ST.load_state()
-        relay = {k for n in M.MACHINES for k in ST.keys_of(st, n)}
+    tasks = ((s.get("taskq") or {}).get(cfg.mtab().hub()) or {}).get("tasks") or []
+    active = set(staged_dirs(relay_keys() if relay is None else relay))
+    active.update(w["ws"] for t in tasks if t.get("state") != P.S_DONE and (w := of_task(t)))
     have = {t["key"] for t in tasks}
     out = []
     for t in tasks:
         x = of_task(t)
-        if x is None or t.get("state") != P.S_DONE or x["step"] >= x["n"] or t["key"] in relay:
+        if x is None or t.get("state") != P.S_DONE or x["step"] >= x["n"] or x["ws"] in active:
             continue
-        nk = key_of(x["ws"], x["step"] + 1)
+        nk = key_of(parse_key(t["key"])[0], x["step"] + 1)
         if nk not in have:
             out.append((t, nk))
+            active.add(x["ws"])
     return out
 
 
@@ -548,13 +610,15 @@ def advance(s, dry=False, say=None, tq=None, relay=None):
     for t, nk in todo:
         x = of_task(t)
         try:
-            if not os.path.isfile(os.path.join(x["ws"], done_rel(x["step"]))):
-                raise WsError(f"{done_rel(x['step'])} is not in the workspace")
-            w = load(x["ws"], data)
+            path = parse_key(t["key"])[0]
+            marker = done_rel(t["params"]["step"])
+            if not os.path.isfile(os.path.join(x["ws"], marker)):
+                raise WsError(f"{marker} is not in the workspace")
+            w = load(path, data, lock=not dry)
             if len(w["steps"]) <= x["step"]:
-                raise WsError(f"{P.WS_FILE} has {len(w['steps'])} steps now")
-            p = step_params(x["ws"], x["step"] + 1, w, data)
-            cycle(x["ws"], w)
+                raise WsError(f"{os.path.basename(pipeline(path))} has {len(w['steps'])} steps now")
+            p = step_params(path, x["step"] + 1, w, data)
+            cycle(path, w)
         except WsError as e:
             stuck[P.alert_id("ws", "pipeline", t["key"])] = f"{x['ws']}: step {x['step'] + 1} not queued: {e}"
             continue
@@ -587,7 +651,7 @@ def to_patch(path, sent, names=()):
     files no longer here). A name that is no file or dir of the workspace, or a workspace that cannot be sent -> WsError."""
     import ws_merge as W
     try:
-        now = {r: e for r, e in W.scan(path).items() if isinstance(e, list)}
+        now = W.scan(path)
     except (W.Unsent, OSError) as e:
         raise WsError(str(e)) from None
     have = {f[0]: f[1:] for f in sent.get("files") or []}
@@ -616,14 +680,15 @@ def patch(argv):
     import ws_merge as W
     ap = argparse.ArgumentParser(prog="taskq patch", description="send the files of a workspace changed since its current step went "
                                  "to an executor into that step's copy there (the copy then comes back without side files for them)")
-    ap.add_argument("dir", help=f"the workspace dir ({P.WS_FILE} at its top)")
+    ap.add_argument("dir", metavar="DIR|FILE.toml", help="the workspace directory or its active pipeline TOML")
     ap.add_argument("files", nargs="*", help="only these files or dirs (paths, or relative to the workspace dir); default: every file "
                     "changed since the step went out")
     ap.add_argument("-n", "--dry-run", action="store_true", help="only show what would be sent")
     a = ap.parse_args(argv)
     if taskq.off_hub("patch"):
         return P.EXIT["no_queue"]
-    path = os.path.realpath(a.dir)
+    target = os.path.realpath(a.dir)
+    path = directory(target)
 
     def refuse(msg, rc=P.EXIT["refused"]):
         print(f"taskq patch: {msg}", file=sys.stderr)
@@ -631,7 +696,13 @@ def patch(argv):
     sent = W.read_sent(path)
     if sent is None:
         return refuse(f"no step of {path} is at an executor (no {P.WS_SENT}): nothing to patch")
-    key, to = key_of(path, sent["step"]), sent["to"]
+    try:
+        identity, step = step_source(path, sent["step"])
+    except (KeyError, ValueError):
+        return refuse(f"{path}: invalid step in {P.WS_SENT}")
+    if path != target and source(target) != identity:
+        return refuse(f"{target} has no copy on an executor; the current step belongs to {pipeline(identity)}")
+    key, to = key_of(identity, step), sent["to"]
     rec = ST.keys_of(ST.load_state(), to).get(key)
     if not rec or not rec.get("outs"):
         return refuse(f"{key}: the hub has no record of its copy on {to} (back already, or not staged yet): nothing to patch")
@@ -668,6 +739,8 @@ def patch(argv):
         return refuse(f"{key} is not in the {L} queue (staging it may not have ended): nothing sent")
     if chk["state"] == P.S_DONE:
         return refuse(f"{key} has finished on {L} and its copy comes back with a coming pass: nothing sent")
+    if chk.get("added") is None:
+        return refuse(f"{key}: cannot identify this step on {L}: try again after {L} switches to the current bundle", 1)
     for r in chk["changed"]:
         print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
     todo = [f for f in args["files"] if f[0] not in chk["changed"] and f[0] not in chk["there"]]
@@ -687,9 +760,11 @@ def patch(argv):
             return refuse(f"sending to {L} failed, nothing replaced: {e}", 1)
         if bad:
             return refuse(f"{len(bad)} files did not reach {L} ({', '.join(bad[:3])}), nothing replaced: run taskq patch again", 1)
-        res, rc = op(dict(files=todo, apply=True))
+        res, rc = op(dict(files=todo, apply=True, added=chk["added"]))
         if res is None:
             return rc
+        if res.get("refused"):
+            return refuse(f"{key}: the step finished, was removed or was replaced on {L} during the upload; nothing patched")
     for r in res["changed"]:
         print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
     for r in res["missing"]:
@@ -700,7 +775,7 @@ def patch(argv):
             return refuse(f"{key}: its copy came back or was sent again meanwhile; {P.WS_SENT} left as it is", 1)
         have.update({r: send[r] for r in done})
         try:
-            RM.store_op("sent", dict(sent, ws=path, files=[[r, *e] for r, e in sorted(have.items())]))
+            RM.store_op("sent", dict(sent, ws=path, expected=sent, files=[[r, *e] for r, e in sorted(have.items())]))
         except RuntimeError as e:
             return refuse(f"the copy on {L} has the files, but {P.WS_SENT} was not updated ({e}): run taskq patch again", 1)
     if chk["there"]:

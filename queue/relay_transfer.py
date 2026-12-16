@@ -232,9 +232,10 @@ def waiting(key, path, ex, say=print):
     """A workspace step about to be sent (ex: its export): record the other workspaces its links point into now (ws.put_linked), then
     → whether it waits for another workspace (ws.wait_reasons; the next pass hands it back, with the reason)."""
     import ws as WS
-    WS.put_linked(path, sorted({o for o in (WS.owner(t) for _, _, t in ex.get("links") or []) if o and o != path}))
+    external = (t for _, _, t in ex.get("links") or [] if not C.under(t, path))
+    WS.put_linked(path, sorted({o for o in map(WS.owner, external) if o and o != path}))
     try:
-        if not WS.waits_of(path):
+        if not WS.waits_of(WS.parse_key(key)[0]):
             return False
     except WS.WsError:
         pass
@@ -373,12 +374,13 @@ def fetch(name, key, say=print):
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)
     try:
-        res = RM.op(name, "list", dict(out=real["out"], done=o["done"], exclude=o["exclude"], extra=o["extra"],
-                                       outs=k.get("outs") or o["outs"], key=key, inputs=ST.files_of(k)))
+        res = RM.op(name, "list", dict(o, out=real["out"], outs=k.get("outs") or o["outs"], key=key, inputs=ST.files_of(k)))
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
     if not res["done"]:
         raise RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
+    if real.get("ws") and not res.get("workspace"):
+        raise RelayError(f"{key}: incomplete workspace listing, wait for {name} to switch to the current bundle")
     if res["bad"]:
         raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     try:

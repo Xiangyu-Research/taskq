@@ -89,7 +89,7 @@ def resident_plan(name, rs):
                 why.append(f"{w['id']} failed ({last_run}); started again from {time.strftime('%H:%M', time.localtime(at))}")
                 continue
             retry = f"{last_run}; restart {len(done) + 1} of {tries}"
-        if not refill.unclaimed(rs["taskq"], w["kind"]):
+        if not refill.unclaimed(rs["taskq"], w["kind"], w):
             why.append(f"no staged unclaimed {R.kname(w['kind'])}task over there for {w['id']}")
             continue
         subs.append(dict(w, retry=retry) if retry else w)

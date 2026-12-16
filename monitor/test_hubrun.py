@@ -16,6 +16,7 @@ import re
 import signal
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
@@ -27,6 +28,7 @@ os.environ.update(HOME=HOME, TASKQ_MACHINE="hub")
 os.environ.pop("TASKQ_AGENT_HOME", None)
 sys.path.insert(0, HERE)
 import hubrun as HR  # noqa: E402
+import db as D  # noqa: E402
 import jobs as JB  # noqa: E402
 import mtab  # noqa: E402
 import proto as P  # noqa: E402
@@ -59,6 +61,36 @@ rc, _, err = quiet(HR.main, [])
 os.close(held)
 ok("one already up here (its lock): refused, naming its pid", rc == 1 and "another one is up here (pid 4242)" in err, (rc, err))
 
+# An upgrade can leave an empty new state directory beside the live database and lock.
+with patch.dict(os.environ, HOME=fixture.tmpdir(), TASKQ_STANDALONE="1", TASKQ_STATE="", TASKQ_DB=""), \
+        patch.dict(HR.cfg._SETTINGS, clear=True):
+    old = os.path.expanduser(P.LEGACY_DIRS["state"])
+    os.makedirs(os.path.expanduser(P.HUB_STATE_DIR))
+    db = D.connect_write(os.path.join(old, P.DB))
+    D.set_meta(db, "pass_running", 7)
+    db.close()
+    db = D.connect(ro=True)
+    ok("standalone startup reopens the legacy hub database", D.get_meta(db, "pass_running") == 7)
+    db.close()
+    with open(os.path.join(old, P.HUB_RUN + ".lock"), "w") as held_file, \
+            patch.object(HR, "transfer", side_effect=AssertionError("a second hub must not start")):
+        fcntl.flock(held_file, fcntl.LOCK_EX)
+        held_file.write("4243\n")
+        held_file.flush()
+        rc, _, err = quiet(HR.main, [])
+        ok("standalone startup honors the legacy hub lock", rc == 1 and "pid 4243" in err, err)
+
+# A lingering repo in the table cannot turn the standalone hub back into a project hub.
+with patch.dict(os.environ, TASKQ_STANDALONE="1", SETUP_GPU_LOG="1"), patch.dict(mtab.MACHINES["hub"], repo="/previous/project"):
+    with patch.object(HR, "locked", return_value=0):
+        ok("standalone startup ignores a previous repo", HR.run() == 0)
+    A.set_clock("hub", [["* * * * *", "echo previous"]])
+    rc = HR.setup()
+    clock = json.load(open(A.clock_path("hub")))
+    ok("standalone setup replaces old project commands with a GPU clock independent of the project",
+       rc == 0 and len(clock) == 1 and clock[0][0] == "@reboot" and "TASKQ_STANDALONE=1" in clock[0][1]
+       and "TASKQ_PROJECT" not in clock[0][1] and "gpu_log.sh" in clock[0][1], (rc, clock))
+
 # ---- 2 ----
 ok("boot: the kernel's boot id and the start of pid 1 in clock ticks", HR.boot() == f"{A.boot_id()}/{JB.ticks(1)}", HR.boot())
 setups, setups_rc, started, served, boots = [], [], [], [], ["b1/100"]
@@ -81,6 +113,9 @@ A.clock_start = lambda m, w, c: started.append(c)
 A.set_clock("hub", [["@reboot", "echo boot"], ["* * * * *", "echo tick"]])
 beat = new_beat()
 t0 = (time.time() // 60) * 60
+with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HR, "setup", return_value=3):
+    quiet(HR.step, "hub", new_beat(), None, t0)
+    ok("standalone startup cannot run old clock commands if setup fails", not started, started)
 setups_rc[:] = [3]
 quiet(HR.step, "hub", beat, "127.0.0.1:1", t0)
 ok("first step: setup (its exit code kept), then the clock (the first record of a boot runs no @reboot) and the file server",
@@ -127,6 +162,10 @@ HR.reap()
 ok("reap: a child that ended and nobody waits for is collected", had == "Z" and not os.path.exists(f"/proc/{kid}"), had)
 kid = os.posix_spawnp("true", ["true"], dict(os.environ))
 HR.time.sleep(0.5)
+loop = HR.Loop({}, lambda: None, lambda msg: None, time.time())
+loop.git = object()
+HR.reap(loop.children())
+ok("defer reaping while the git thread owns children", os.path.exists(f"/proc/{kid}"))
 HR.reap(keep={kid})
 ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 

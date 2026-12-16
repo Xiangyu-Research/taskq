@@ -763,13 +763,24 @@ def test_assign():
 
         on = (rtask(K, "claimed", "1"), rtask("D9_h/tr/0", "done"), rtask("D9_h/tr/1", "claimed", "2"))
         OUT = proto.OUT_GB
-        sep = RS(*on, free=(3 * OUT + 38) * 1e9, out_used=12e9, dev=1)
+        sep = RS(*on, free=(3 * OUT + 38) * 1e9, out_by_task={K: 8e9, "D9_h/tr/0": 4e9}, dev=1)
         out, _, _ = run([mtask(K)] + cands, {NAME: (sep, st)})
         assert out == {NAME: [("take", K2)]}, out  # 3×OUT+38+12 free; after reserving OUT for each of the 3 remote tasks 50 is left: one claim (10 input + OUT) leaves 30, the second 10 < 30
-        out, why, _ = run([mtask(K)] + cands, {NAME: (dict(sep, out_used=0), st)})
+        out, why, _ = run([mtask(K)] + cands, {NAME: (dict(sep, out_by_task={}), st)})
         assert out == {NAME: []} and "no room" in why[NAME], (out, why)
         ok("reserve out_gb (default proto.OUT_GB) for every remote task (done but not fetched, and claimed this pass) and add back what they already wrote; "
            "inputs and outputs both count against the root's disk")
+
+        # An overrun must not cancel another task's unwritten reservation or manufacture free space.
+        full = RS(*on, free=65e9, out_by_task={K: 80e9}, dev=1)
+        out, why, _ = run([mtask(K)] + cands, {NAME: (full, st)})
+        assert out[NAME] == [] and "25 GB left" in why[NAME], (out, why)
+        with mpatch(NAME, ssh="fake-shared"), mpatch("site-slurm", ssh="fake-shared"):
+            a = RS(rtask(K, "claimed", "1"), free=55e9, dev=7)
+            b = RS(free=55e9, dev=7)
+            out, why, _ = run([mtask(K)] + cands, {NAME: (a, st), "site-slurm": (b, {})})
+            assert out == {NAME: [], "site-slurm": []}, (out, why)
+        ok("existing reservations count across sites sharing a disk, each task offsets at most its own reservation")
 
         out, why, _ = run([mtask(K)] + cands, {NAME: (None, st)})
         assert out == {} and why[NAME] == "unreachable", (out, why)
@@ -1145,6 +1156,11 @@ def test_stranded():
         assert stuck[sid]["msg"].startswith(f"{K} is half-done on") and "has no cpu worker. Start it over elsewhere (taskq move" in stuck[sid]["msg"] \
             and "drain" not in stuck[sid]["msg"], stuck
         R2 = "site-res"
+        large = dict(cpu, worker=R2, spec=dict(cpu["spec"], res=dict(cpus=10)))
+        back, _ = run([large], name=R2)
+        assert "cpus needs 10 CPUs, only 8" in back[R2][1][2], back
+        assert not relay.topup(R2, dict(jobs=[], taskq=dict(tasks=[dict(large, state="free")])))[0]
+        ok("stranded: a staged task too large for every worker is handed back without restarting idle workers")
         res = mtask(K, worker=R2, since=now - W - 2 * H)
         drain(f"{R2}/gpu1", W + H)
         assert run([res], name=R2) == ({}, {})
@@ -1697,9 +1713,9 @@ def test_ws():
     step's command in the copy, fetch it back and merge, judge done on the store, drop the copy; the second step sees the first's
     results and a file the first deleted stays deleted."""
     import ws as WS
-    steps = [dict(cmd=["cat in.txt > out1.txt", "echo one >> out1.txt", "rm rm_me.txt", "mkdir -p sub && echo s > sub/s.txt"],
+    steps = [dict(cmd=["cat in.txt > out1.txt", "echo one >> out1.txt", "rm rm_me.txt", "mkdir -p sub && echo s > sub/s.txt", "ln -s out1.txt latest"],
                   env=["pt"], device="cpu"),
-             dict(cmd=["test ! -e rm_me.txt", "cat out1.txt sub/s.txt > out2.txt"], env=["pt"], device="cpu")]
+             dict(cmd=["test ! -e rm_me.txt", "test -L latest", "cat latest sub/s.txt > out2.txt"], env=["pt"], device="cpu")]
     D = os.path.join(RROOT, "data")
     wss = [os.path.join(TN.ROOT, "proj", "wsA"), os.path.join(T, "elsewhere", "wsB")]
     specs = {}
@@ -1734,7 +1750,7 @@ def test_ws():
             sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
             copy = os.path.join(D, sp["out"])
             assert sent["step"] == n and sent["to"] == NAME and sorted(f[0] for f in sent["files"]) == sorted(
-                os.path.relpath(os.path.join(dp, f), copy) for dp, _, fs in os.walk(copy) for f in fs), sent
+                os.path.relpath(os.path.join(dp, f), copy) for dp, _, fs in os.walk(copy) for f in fs if not os.path.islink(os.path.join(dp, f))), sent
             assert not os.path.exists(os.path.join(copy, proto.WS_DIR)), "taskq's own dir is not sent"
             run(sp)
             TN.wb(os.path.join(ws, "local.txt"), b"mine")
@@ -1868,23 +1884,25 @@ def test_ws_waits():
        "yet over there is handed back with it; once the other is done it is staged")
 
 
-def test_patch():
+def test_patch(filename=proto.WS_FILE):
     """taskq patch (ws.patch): files changed in a workspace after its step went out reach the copy over there and the sent list records
     them, so the copy comes back without side files for them; a file the step changed over there is kept; -n changes nothing; a
     finished step is refused; a running one gets a warning; an executor whose bundle lacks ws_patch refuses and says to try again."""
     import ws as WS
     import ws_merge as W
     D = os.path.join(RROOT, "data")
-    ws = os.path.realpath(os.path.join(TN.ROOT, "proj", "wsP"))
+    ws = os.path.realpath(os.path.join(TN.ROOT, "proj", "wsP", filename[:-5]))
     t0 = time.time() - 100
 
     def put(p, text, dt=0):
         TN.wb(p, text.encode())
         os.utime(p, (t0 + dt, t0 + dt))
-    for rel, text in (("run.sh", "v1"), ("cfg.txt", "c1"), ("old.txt", "o"), ("sub/a.txt", "a"), (proto.WS_FILE, "")):
+    for rel, text in (("run.sh", "v1"), ("cfg.txt", "c1"), ("old.txt", "o"), ("sub/a.txt", "a"), (filename, "")):
         put(os.path.join(ws, rel), text)
     steps = [dict(cmd=["cat run.sh new.txt > out.txt"], env=["pt"], device="cpu")]
-    sp = S.resolve(proto.WS_RECIPE, WS.params_for(ws, 1, steps, TN.ROOT))
+    source = WS.source(os.path.join(ws, filename))
+    sp = S.resolve(proto.WS_RECIPE, WS.params_for(source, 1, steps, TN.ROOT))
+    token = sp["params"]["step"]
     key, copy = sp["key"], os.path.join(D, sp["out"])
     relay.taskq.ST().claim_new(key, dict(worker=NAME))
     with patched(RT, lookup=lambda k: sp):
@@ -1892,13 +1910,15 @@ def test_patch():
     sent0 = json.load(open(os.path.join(ws, proto.WS_SENT)))
     real_op, L = RM.op, M.machine(NAME)["label"]
 
-    def run(*argv, state=None):
+    def run(*argv, state=None, finish=False):
         def op(name, what, data=None, *a, **kw):
+            if finish and what == "ws_patch" and data.get("apply"):
+                put(os.path.join(copy, WS.done_rel(token)), "")
             r = real_op(name, what, data, *a, **kw)
             return dict(r, state=state) if what == "ws_patch" and state else r
         o = io.StringIO()
         with patched(RM, op=op), contextlib.redirect_stdout(o), contextlib.redirect_stderr(o):
-            rc = WS.patch([ws, *argv])
+            rc = WS.patch([source, *argv])
         return rc, o.getvalue()
     put(os.path.join(ws, "run.sh"), "v22", 10)
     put(os.path.join(ws, "new.txt"), "n", 10)
@@ -1919,7 +1939,7 @@ def test_patch():
     assert not os.path.exists(os.path.join(copy, proto.WS_IN)), "the inbox in the copy goes"
     sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
     have, now = {f[0]: f[1:] for f in sent["files"]}, W.scan(ws)
-    assert (sent["step"], sent["to"]) == (1, NAME) and have["run.sh"] == now["run.sh"] and have["new.txt"] == now["new.txt"], sent
+    assert (sent["step"], sent["to"]) == (token, NAME) and have["run.sh"] == now["run.sh"] and have["new.txt"] == now["new.txt"], sent
     assert have["cfg.txt"] == {f[0]: f[1:] for f in sent0["files"]}["cfg.txt"] and "old.txt" in have, sent
     ok("taskq patch: changed and new files replace the copy's (its inbox goes), the sent list records their new versions, a file the "
        "step changed over there is kept (exit 3), a running step gets a warning with taskq stop / resume")
@@ -1957,6 +1977,12 @@ def test_patch():
     assert rc == 1 and f"try again after {L} switches to the current bundle" in out, out
     rc, out = run(state=proto.S_DONE)
     assert rc == proto.EXIT["refused"] and "has finished on" in out and open(os.path.join(copy, "run.sh")).read() == "v22", out
+    before = W.read_sent(ws)
+    rc, out = run(finish=True)
+    assert rc == proto.EXIT["refused"] and "nothing patched" in out and W.read_sent(ws) == before, out
+    assert open(os.path.join(copy, "run.sh")).read() == "v22" and not os.path.exists(os.path.join(copy, proto.WS_IN))
+    os.remove(os.path.join(copy, WS.done_rel(token)))
+    ok("taskq patch: completion during upload leaves the copy and sent list unchanged")
     ok("taskq patch: an executor whose bundle has no ws_patch refuses and the command says to try again once it switches bundle; a step "
        "that finished over there is not patched")
     r = subprocess.run(["bash", "-c", sp["cmd"]], cwd=copy, capture_output=True, text=True)
@@ -1966,7 +1992,7 @@ def test_patch():
     side = sorted(os.path.relpath(os.path.join(dp, f), ws) for dp, _, fs in os.walk(ws) for f in fs if proto.WS_FROM in f)
     assert side == [f"cfg.txt{proto.WS_FROM}{NAME}"], side
     assert [open(os.path.join(ws, r)).read() for r in ("out.txt", "run.sh", "new.txt", "sub/a.txt")] == ["v22n", "v333", "n", "a2"]
-    assert not os.path.exists(os.path.join(ws, "old.txt")) and os.path.exists(os.path.join(ws, proto.WS_DONE, "1"))
+    assert not os.path.exists(os.path.join(ws, "old.txt")) and os.path.exists(os.path.join(ws, WS.done_rel(token)))
     with patched(RT, lookup=lambda k: sp):
         assert RT.drop_remote(NAME, key) is None
     relay.taskq.ST().claim_drop(key)
@@ -1990,9 +2016,9 @@ def test_outputs_used():
     put("res/old/f0/ck.pth", 5_000_000)
     os.link(os.path.join(D, "pred/b/f1/x.nii.gz"), os.path.join(D, "pred/b/f1/y.nii.gz"))
     os.symlink(os.path.join(D, "res/old/f0/ck.pth"), os.path.join(D, "res/a/f0/view.pth"))
-    specs = [dict(out="res/a/f0"), dict(out="pred/b/f1"), dict(out="res/a/f0"), dict(out="gone/f9"), dict(out="../x"), dict(out=None), {}]
-    assert SO.outputs_used(D, specs) == a + b, (SO.outputs_used(D, specs), a, b)
-    assert SO.outputs_used(D, []) == 0
+    specs = [dict(key=str(i), out=o) for i, o in enumerate(("res/a/f0", "pred/b/f1", "res/a/f0", "gone/f9", "../x", None))]
+    assert SO.outputs_used(D, specs) == {"0": a, "1": b, "2": 0, "3": 0}
+    assert SO.outputs_used(D, []) == {}
     shutil.rmtree(D)
     ok("status out_used: walks only the queued tasks' out dirs (hard links once, symlinks not counted); other results, missing and bad paths ignored")
 
@@ -2053,6 +2079,13 @@ def test_env_problem():
         c = pass_({"base": dict(ok=hb, active=True), "alt": dict(ok=EV.vhash("alt", "default"), active=True)})
         assert c["stuck"] == {}, c["stuck"]
         ok("check failed, no space, spec changed are listed; only building: recorded, not pushed (level info); all ready: no problem")
+        for row, ready in ((dict(ok=hb, active=True), True), (dict(ok=hb, active=False), False),
+                           (dict(ok=hb, active=True, building=f"{hb} {now - 60}"), False), (dict(ok=hb), False)):
+            c = pass_({"base": row})
+            site = relay.site_for(NAME, RS(envs_ok={"base": hb}), {}, {}, states=c["envs"])
+            assert ("base" in site.envs) == ready == ("base" not in c["stuck"][pid]["data"]["envs"]), c
+        assert "base" not in relay.site_for(NAME, RS(envs_ok={"base": hb}), {}, {}).envs
+        ok("placement and alerts agree on ready, building, missing activation and legacy hash-only status")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         calls = []
         ST.update_state(lambda st: st.setdefault("cold", {}).update({NAME: {"zz/new/a": 2.0, "zz/old/b": 1.0}}))
@@ -2262,6 +2295,33 @@ def test_bundle_since():
         ST.update_state(lambda x: (x.clear(), x.update(saved)))
     assert t1 and t2 == t1 and t3 > t1, (t1, t2, t3)
     ok("bundle_since moves only when the wanted bundle changes")
+
+    from unittest.mock import patch
+    cfgdir = fixture.tmpdir()
+    d = os.path.join(cfgdir, "specs")
+    os.mkdir(d)
+    def write(path, text):
+        with open(os.path.join(cfgdir, path), "w") as f:
+            f.write(text)
+    write("machines.py", "workers = 1")
+    with patch.dict(os.environ, TASKQ_CONFIG=cfgdir), patched(relay.RB, OUT=fixture.tmpdir(), source_files=lambda *a: {}):
+        try:
+            first, _ = relay.wanted_bundle()
+            write("machines.py", "workers = 2")
+            second, path = relay.wanted_bundle()
+            assert first != second and open(os.path.join(path, "config", "machines.py")).read() == "workers = 2"
+            write("specs/env.default.lock.json", "v1")
+            third, _ = relay.wanted_bundle()
+            write("specs/env.default.lock.json", "v2")
+            fourth, _ = relay.wanted_bundle()
+            assert len({first, second, third, fourth}) == 4
+            for f in ("notes", "topic", "live.json"):
+                write(f, "ignore")
+            with patched(relay.RB, build=lambda *a, **kw: None):
+                assert relay.wanted_bundle()[0] == fourth
+        finally:
+            ST.update_state(lambda x: (x.clear(), x.update(saved)))
+    ok("the bundle cache follows external machines.py and env locks, and ignores files not carried by the bundle")
 
 
 def test_parallel_same_target(sp):
@@ -2685,6 +2745,7 @@ if __name__ == "__main__":
     test_ws_links()
     test_ws_waits()
     test_patch()
+    test_patch("extra.toml")
     test_outputs_used()
     test_env_remote()
     test_env_problem()

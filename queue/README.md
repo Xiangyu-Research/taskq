@@ -44,15 +44,24 @@ each part runs, where files live, and how to add things.
 
 ## Switches and config
 
-Config lives in three places: the project file `.taskq.toml` (settings), the machine table `machines.py` in the config dir, and
-the experiment tables (each step's executors and wording). The config dir is `TASKQ_CONFIG` when set, else the project file's
-`config`, else the site settings dir `~/.config/taskq` (`proto.CONFIG_DIR`): one plain dir per machine, not a repo, shared by every
-project and by workspaces with no project, holding the machine table, the env specs `specs/` (with their checks and locks) and the
-site's notes `notes/` that the skills read, next to the small state files taskq writes there (`live.json`, `ntfy_topic`,
-`agent-*.json`). It is read as it is, so a change applies from the next command or pass; a bundle carries its `*.py` and `specs/`
-under `config/` (nothing else from it), and the bundle's `.taskq.toml` names that place. Fields, types, defaults and meanings are in `queue/schema.py`:
+Each account has one machine table in `~/.taskq/config/machines.py`, plugins under `~/.taskq/plugins/`, and
+environment specifications, checks and locks under `~/.taskq/envs/`. The config directory also holds site notes in
+`notes/` and runtime settings such as `live.json`, `ntfy_topic` and `agent-*.json`. An explicit `TASKQ_CONFIG`
+or project config uses its own `specs/`. Existing installations may link `envs/` to `config/specs/`.
+Executor bundles pin the machine table, environment files, recipes and readers. They ignore host plugin overrides.
+
+The optional `~/.taskq/workflows/workflow.json` contains `version = 1` and an array `tables`. Each table holds a
+group name `rq`, an array `experiments` (EXP_FIELDS) and optional `final` steps (STEP_FIELDS). Its top-level
+`settings` may specify `bundle`, `bundle_skip`, `task_vars` and `task_unset`. Runtime paths are relative to
+the workflow directory. Only explicitly listed runtime files and directories are packaged. The hub loads JSON directly.
+`taskq submit --exp NAME` preserves experiment task keys, priorities and dependencies.
+
+Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
 RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
+Fields marked `strs` accept a single string as a one-item list. The loader normalizes both forms before use.
+Changes in the machine table or specs outside the project also invalidate the bundle cache. The bundle uses the same files
+that determined the cache key.
 
 ### Machine table
 
@@ -65,7 +74,8 @@ resident, slurm; see "Executor types"):
   name of the job the worker runs as (see "Jobs").
 - `scheduler="slurm"`: write `jobs=dict(gpu=...)` (sbatch options, plus `qos` and `slots`; Slurm executors run only GPU worker jobs).
   `qos` says how many jobs and how long: `{QOS: (time limit per job, jobs left for others)}` fills each QOS up to its limit minus
-  the reserve. Without `qos` it submits no jobs.
+  the reserve. Finite job limits must exceed `MIN_LEFT` so a worker can claim a task. The hub skips shorter limits and
+  `taskq check` reports them. Without `qos` it submits no jobs.
   An entry's `slots` (default 1) is how many trainings one job runs at once (not an sbatch option: the worker reads the entry from the
   machine table when the job starts, so a change applies to jobs already queued); each
   task then gets its share of the job's cores and memory.
@@ -89,14 +99,21 @@ again, so a pushed change applies from the next pass.
   own), then exports each `task_vars` entry not set (non-empty) already. They reach executors in the bundle's `.taskq.toml`; workspace
   steps get neither. `taskq check` reports a machine name not in the machine table.
 
-Push settings belong to the hub's deployment, not the project: the channel name is in `~/.config/taskq/ntfy_topic` and an access token
-in `~/.config/taskq/ntfy_token` (files on the hub, not in the repo); `TASKQ_PUSH_URL` is the ntfy server (default https://ntfy.sh;
+Push settings belong to the hub's deployment, not the project: the channel name is in `~/.taskq/config/ntfy_topic` and an access token
+in `~/.taskq/config/ntfy_token` (files on the hub, not in the repo); `TASKQ_PUSH_URL` is the ntfy server (default https://ntfy.sh;
 https only, except on this machine); `TASKQ_PUSH_DETAIL=0` makes a push say only how many items need attention, never task names,
 paths or error text; `TASKQ_HEARTBEAT` is a URL `taskq hub run` fetches every `HEARTBEAT_EVERY` while its passes succeed, so an outside dead-man's
 switch alerts when they stop. The hub container sets them from `HUB_PUSH_URL`, `HUB_PUSH_DETAIL` and `HUB_HEARTBEAT` (deploy/hub/README.md).
 
 State dir order: `TASKQ_STATE` > `TASKQ_ROOT` (processes on an executor: queue in `R/queue`, the rest in `R/state`) > the `state` setting
-(default `~/.local/state/taskq/`). Data dir order: `TASKQ_DATA` > `TASKQ_ROOT/data` > the machine table's `data` when this machine is the store.
+(default `~/.taskq/hub/state/`). Data dir order: `TASKQ_DATA` > `TASKQ_ROOT/data` > the machine table's `data` when this machine is the store.
+
+Account directories are defined in `proto.py`. Existing installs under `~/.local/share/taskq`, settings under
+`~/.config/taskq` and state under `~/.local/state/taskq` are detected before starting fresh. `taskq self layout --apply`
+links directories as units so SQLite and its WAL, queues and locks stay together. Log aliases follow the existing files.
+Machine roots and data paths remain authoritative. The file service and agent use account state under `~/.taskq/state`.
+An explicit state setting still applies to the file service. A host may link `~/.taskq/hub/runtime` to a container's
+persisted hub state for `taskq path db`. This display alias never changes the database opened by the scheduler.
 
 ### Day-to-day switches
 
@@ -146,7 +163,7 @@ spec the same way. Any other param the recipe does not list is an error.
 
 ### Plugins
 
-Plugins are found by filename in the plugins dirs (`.taskq.toml`'s `plugins` list, or `TASKQ_PLUGINS`, several separated by `:`); only these names are read per kind, and they import only
+Plugins are found by filename under `~/.taskq/plugins/` and its direct subdirectories (overrides are `TASKQ_PLUGINS`, separated by `:`, or a legacy `plugins` list); only these names are read per kind, and they import only
 `taskq_api` (`queue/taskq_api.py`). Plugins dirs inside the repo are carried in the executor bundle without listing them:
 
 | file | exports | purpose |
@@ -223,8 +240,8 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 - **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
   progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
 - **git**, every `GIT_EVERY`, between passes: when the core's origin has a new commit, `taskq self update` and `skills/link.sh`; then
-  fetch the hub's project clone, and when it is behind its `origin/main`, reset it hard to that and start `taskq hub run` again in
-  place. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
+  fetch the hub's project clone and fast-forward a clean checkout to `origin/main`, then restart `taskq hub run` in place.
+  Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
   (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
 - **heartbeat**, every `HEARTBEAT_EVERY` while passes succeed: fetch `TASKQ_HEARTBEAT` when the hub's deployment sets it.
@@ -263,6 +280,7 @@ table). This file and `../README.md` refer to them by name.
 | `DRAIN_WINDOW` | 1 h | the window of DRAIN_FAILS |
 | `STRANDED_WAIT` | 6 h | a task waiting on an executor where no worker can run it (each worker of its kind drained with no end time, none of its kind, or the machine paused) this long: handed back to the hub queue when it has no progress there, else a problem naming taskq move (relay.stranded) |
 | `BEAT` | 5 min | worker heartbeat interval |
+| `MIN_LEFT` | 1 h | claim only with more than this many seconds remaining in the allocation |
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
 | `FRESH_LOG` | 15 min | a part log updated within this long counts as still running (not claimed) |
 | `SITE_FRESH` | 2 h | executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported |
@@ -342,8 +360,10 @@ them, `--drop ID` gives one up and undoes the stop it made. An intent not finish
 it is reported once (`intent:<id>`) unless it is a move whose task already waits free in the hub queue, stopped by no one: then only
 the pin to its target is lifted, and the task goes wherever it can like any other.
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
-  resumed meanwhile, the removal is dropped. Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
-  does this for the experiment's tasks in the hub queue (the next advance queues again what the experiment table still wants); `-n`
+  resuming it or replacing it with a new task of the same name cancels the removal. The intent checks the original task and its
+  own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
+  Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
+  selects the experiment's queue entries and the matching step instances from the flow (a shared key suffix alone never matches); `-n`
   only shows what would be done.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
@@ -526,11 +546,12 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    first -> arrival order. Each task's possible executors = its step's `place` (read from the experiment table; training: any) intersected
    with the spec's `place`, limited to machines with that worker kind (gpu / cpu), and to one executor for a task under `taskq move`; drop
    machines that skipped it (`skipped_by`; all skipped -> report `tqblocked`); a half-done task only goes
-   to the machine with its progress; tasks whose inputs are already there come first. A machine must pass each of (`Site.fit`): has that
-   worker kind not drained (`taskq drain` on the machine or on every worker of that kind), env ready, free slot (ready unclaimed below the
+   to the machine with its progress; tasks whose inputs are already there come first. For `Site.fit`, the machine needs
+   an eligible worker that is not drained, an active environment, a free slot (ready unclaimed below the
    machine's `ready`; when full it may swap out one without progress; negative nice needs none, but goes to a machine with a free slot
    first, else to the one with the fewest tasks beyond its free slots per `ready`, so a batch spreads over the machines), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
-   (`site_ops probe`).
+   (`site_ops probe`). Executors on one disk share the reserve. Each task reserves its remaining estimated output, floored at zero.
+   Extra bytes written by one task never raise the free space available to others.
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
    not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
    How many to start is computed only here; adapters in `sites/` only read state and follow instructions.
@@ -598,7 +619,7 @@ its outputs with the unknown names as wildcards); the others go on. `taskq check
 1. checks on the store whether each instance is done (all `done` files present; still being fetched does not count);
 2. adds to the hub queue any instance whose prerequisites are done, which is not done itself, not blocked by an error, and is not in the
    queue (recipe `command`, key = instance id, `step` = step name); which machine it goes to is decided by the step's `place` when sending;
-3. steps with `rerun=True`: when an input is newer than the done file, delete the done file on the store and queue it again;
+3. steps with `rerun=True`: when an input is newer than the done file, delete the literal done filenames on the store, verify their absence, then queue it again;
 4. `temp`: after every instance using it is done and its results are on the store, delete those temp files on the store and record it in
    events. The store deletes files and links only: a matching directory goes once it is empty (`dir/**` empties one), and one that still
    holds files is reported. While entries are left out of the experiment tables (or a step's inputs cannot be filled) no temp files are
@@ -611,6 +632,15 @@ previous pass (meta `exp_nice`), its tasks in the hub queue still at the old nic
 it to an executor already holding the task). A nice set by hand differs from the old value and is left alone.
 
 ### Workspaces
+
+`taskq submit DIR` and `taskq submit DIR/pipeline.toml` use the same task keys and markers.
+`taskq submit DIR/trial.toml` takes the containing directory as the workspace and uses `trial.toml@N` as its step token.
+Two files in one directory share data, so only one can be active at a time. Use `taskq patch DIR/trial.toml` for its running step.
+
+Optional `[params]` scalars are shared. Arrays expand into combinations in declaration order. The steps run serially
+for each combination. Use `{seed:q}` for a shell-quoted value. Trailing `gather = true` steps run once with
+`{seed_list}` holding the values separated by spaces. A step's `after` can name earlier steps. The top-level
+`after` waits for other workspaces or named pipeline files.
 
 A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
 step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), and
@@ -644,12 +674,14 @@ matches labels as well as keys and counts the matches per dir holding their work
 or not queued yet share one "other steps" row at the end; one with a task running, waiting, failed or otherwise unfinished keeps its
 own.
 
-A link must point to a readable file or dir that exists outside the workspace dir (not into it, nor to a dir holding it), and not to the
+A link inside the workspace can refer to another readable file or dir in the same workspace. The target must exist and cannot
+be a parent of the link or under `.taskq`. The executor recreates the link inside its copy. An external link must point to
+a readable file or dir outside the workspace, away from any ancestor of the workspace, and cannot point to the
 store's data dir or a path directly in it; a hidden path (any part starting with `.`) or one holding the home dir is never sent. What it points to (its real path) goes to that path's own place on the executor,
 `R/data/<exec_rel>` (the same rule as the workspace dir), like any input: once per executor, shared by the tasks there, skipped when
 size and mtime match, and cleaned up through cold (a linked dir is a view). The copy gets a link at the same place pointing there
-(site_ops `ws_links`, after `place`: an executor whose bundle lacks it fails the stage, which is retried). Links are never brought
-back and never count as conflicts: fetch leaves the workspace's links as they are, and refuses a result that puts a file or dir where
+(site_ops `ws_links`, after `place`: an executor whose bundle lacks it fails the stage, which is retried). Fetch keeps the links the workspace sent and can bring back a new link within the copy.
+It refuses a result that puts a file or dir where
 a link was sent or would write or delete through a link of the workspace dir. When what a link points to changed on the store while
 another unfinished task on that executor still reads the old version, the stage is held until that task is done (relay state `in_use`;
 `taskq show` says by which task).
@@ -661,12 +693,16 @@ on an executor; `taskq show` and `taskq plan` say "waiting for <dir> (k/n steps 
 stays held until that is fixed). `taskq submit` refuses an `after` entry that is not another workspace and a cycle through after and
 links.
 
+A workspace fetch includes user files ending in `.tmp`. It waits for an executor bundle that can confirm a complete listing.
+The store checks the sent list and the local versions again before applying downloads or deletions. A concurrent edit stops
+the merge so the next attempt can plan again. A different existing conflict copy must be moved aside first.
+
 `taskq patch <dir> [file...] [-n]` sends the files changed in the workspace since its current step went out (against
 `.taskq/sent.json`, the list its copy was sent with), or only the named files or dirs, into that step's copy: the store pushes them
 under the copy's `.taskq/in`, then the executor's `ws_patch` moves each into place under its lock, except a file whose version in the
 copy is no longer the one sent (the step changed it: kept and named); a file the copy already has in that version is not sent again.
 The sent list then records the new versions, so these files come back without side files, and the task's events record the patch. A
-file deleted in the workspace stays in the copy. A step that has finished there is not patched; a running one keeps what it has read
+file deleted in the workspace stays in the copy. The executor rechecks the step and its queue entry under the lock before applying a patch. A step that has finished there is not patched; a running one keeps what it has read
 already (`taskq stop`, then `taskq resume` starts it again); a failed one runs with the new files on `taskq retry`. An executor whose
 bundle has no `ws_patch` yet refuses, and the command says to try again once it has switched bundle.
 
@@ -698,9 +734,10 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
 - **archive**: tasks with `archive=True` are backed up from the store to the backup machine by `queue/archive_task.sh` after the fetch:
   the outputs go through the same transfer as inputs (marker files last) to `<backup>/<the store data dir's name>` there, then one
-  listing of the backup checks the size and mtime of every file.
+  listing of the backup checks the size and mtime of every file. An unreadable subtree stops the archive before transfer.
 - **backups** (`queue/backup.py`): each dir in a backup machine's `backup_paths` (absolute paths on the store) is copied to
-  `<backup>/<its name>` there. A pass starts the copy as the hub job `backup:<machine>` when none has started in the last
+  `<backup>/<its name>` there. Before transferring any files the store checks the whole list for missing, nested or relative
+  directories, the filesystem root and duplicate destination names. A pass starts the copy as the hub job `backup:<machine>` when none has started in the last
   `BACKUP_EVERY` (not while the machine is paused or unreachable); `taskq internal backup <machine>` runs one now. The store's `backup`
   operation (`tunnel.mirror`) lists the target `BACKUP_LIST` entries at a time and sends files that are missing there or differ in size or
   mtime, in pushes of about `BACKUP_BATCH` bytes under the machine's transfer lock, so stagings to that machine go between two
@@ -715,11 +752,12 @@ Bulk files between the store and executors go through `sync/tunnel.py`: the stor
 downloads), fetching from it a pull (the other side uploads in chunks); `taskq check` asks for the store's `transfer` when any
 executor has ssh. A file already at the target as a regular file with the source's size and mtime is skipped without being read;
 any other is written to `<name>.tunnelpart`, checked against the size and MD5 of the bytes sent, flushed to disk, renamed into place
-and given the source's mtime. A file still wrong after a few rounds is removed at the target and reported. Transfers on the same
+and given the source's mtime. Failed uploads discard their temporary files and report the error. A missing receipt never deletes a prior copy. Transfers on the same
 machine (such as a store that is also an executor, or an executor with `ssh=None`) copy directly: a push hard-links when both sides
 share a filesystem (checking inode and size), anything else is copied and its MD5 compared with the source's. `taskq copy` copies a
 file or a tree by relative path to or from a machine the same way (one side `<machine or ssh name>:<path>`; `-n` lists, `-u` keeps
 copies at the target that are newer, `--exclude` / `--only` match path components); the other side is listed with one ssh command.
+`taskq copy` uses nanosecond mtimes for both its preview and the copy. Scratch caches allow whole-second precision.
 The public address must be https (plain http only to localhost; `taskq check` reports it). Each transfer is a session whose random
 token travels in a request header, never in the URL, and allows only the files in its list; received files never get setuid, setgid
 or sticky bits. One file server process on the listen address serves all sessions and exits when idle (never while `taskq hub run` is up on that
@@ -749,26 +787,26 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
 - Mailbox on the hub: `tunnel_srv/agent/<machine>/` in the state dir (`key`, `seen`, `info.json`, `inbox/`, `run/`; details in
   `sync/agent_box.py`). The file server stays up while any machine has a mailbox or a front proxy is recorded (The web
   console, below); on the hub `taskq hub run` keeps it up.
-- Security: each machine has its own key (on the hub in the mailbox, on the machine in `~/.config/taskq/agent-<machine>.json`,
+- Security: each machine has its own key (on the hub in the mailbox, on the machine in `~/.taskq/config/agent-<machine>.json`,
   both 0600). Every agent request is signed (timestamp within `AGENT_SKEW`, nonce never reused); commands, stdin and agent code from
   the hub carry the hub's signature, and the agent refuses anything without it, so the public address and the proxy in front of it
   cannot inject commands.
 - Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, so a machine without ssh keeps
   the agent it has: install refuses there; for a machine with `ssh_master` it refuses while that persistent connection is down,
-  since opening another would sign in again) puts `~/.local/share/taskq-agent/agent.py` and the key there, adds one crontab line (every minute: start it unless it
+  since opening another would sign in again) puts `~/.taskq/agent/agent.py` and the key there, adds one crontab line (every minute: start it unless it
   runs) and starts it. Then set `agent=True` for that machine in the machine table. The agent updates itself: when the
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Status: `taskq site agent status` (last call, host, python, version); an agent that has not called for `AGENT_REVIVE` is started
   again over ssh by the next pass (`AUTO["revive"]`, when that ssh can be opened safely), and one silent for `AGENT_DOWN` is reported
   (`agent:<machine>`; `taskq site agent start <machine>` starts it over ssh when cron cannot), as are two agents of one machine
   taking turns ("The hub loop"). The agent's own log is
-  `~/.local/state/taskq/agent-<machine>.log` on that machine.
+  `~/.taskq/logs/agent-<machine>.log` on that machine.
 - Clock: the agent also runs the machine's timed commands, so crontab holds only the agent's own line. `taskq site setup` writes
-  them into `~/.config/taskq/agent-<machine>.clock.json`: on a machine with `gpu_log`, the GPU usage log at `@reboot`
+  them into `~/.taskq/config/agent-<machine>.clock.json`: on a machine with `gpu_log`, the GPU usage log at `@reboot`
   (`monitor/gpu_log.sh`), and each `cron` entry of `.taskq.toml` for that machine (`python3 queue/cfg.py cron <machine>`:
   an entry names its machine third, by default the hub) calling the `entry` setting in that machine's repo. Times are crontab times in local time; `@reboot` runs once per boot (the boot id changed since the agent last ran).
   Minutes missed while the agent was down are made up for at most `AGENT_CATCHUP` back, each command once; commands run detached and
-  log their start and output to `~/.local/state/taskq/agent-<machine>.clock.log`. Stop the hub's clock with
+  log their start and output to `~/.taskq/logs/agent-<machine>.clock.log`. Stop the hub's clock with
   `echo '[]' | python3 "$(taskq path core)/sync/agent.py" clock <hub>` on the hub (in its container: `docker exec`), start it again
   with `taskq site setup`.
 - The hub takes no agent: `taskq hub run` (`monitor/hubrun.py`) runs its clock and the hub loop ("The hub loop"), in the foreground,
@@ -800,7 +838,7 @@ executor's own queue), outside a project, or for `--help`, which runs here. Each
 taskq, `TASKQ_HOME`) refuses such a command on that host: run the installed taskq, or the checkout inside the container.
 
 The command runs in the hub's clone of origin/main, not in the checkout it was typed in. A command that changes something (one
-`HUB_COMMANDS` calls `change`, or a read one with an option that changes, `HUB_RAISES`) typed in a git checkout is refused unless
+`HUB_COMMANDS` calls `change`, or a read one with a modifying option or subcommand in `HUB_RAISES` or `HUB_ACTIONS`, including `jobs stop`) typed in a git checkout is refused unless
 the checkout's HEAD is on origin/main (`push it first`); otherwise it carries the checkout's origin and commit (`TASKQ_AT`), and
 in the container it first waits until the hub's clone has that commit: when it does not yet, it asks `taskq hub run` for its git
 step now (wake kind `git`), which runs at once or when the running pass ends, and waits for it, at most `GIT_WAIT`; it stops
@@ -816,7 +854,9 @@ The hub's queue can be read in a browser at `<public address>/ui/`, by people on
 its own:
 
 - **Documents** (`monitor/hubapi.py`): `taskq hub get <document> [<parameter>=<value> ...]` prints one document of the hub API
-  as a line of JSON, on the hub, from what the last pass left on disk (it connects to no machine). `index` lists the
+  as a line of JSON, on the hub, from what the last pass left on disk (it connects to no machine). When the store is separate, the hub combines its current queue with
+  the last successful store observations. The summary flags missing or stale observations after `SITE_FRESH`.
+  Scheduling still checks the store directly. `index` lists the
   documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
   prints, each as data; `transfers` lists the data transfers the hub runs now (its jobs other than env builds), with how far and
   how fast each is, read from the progress lines the transfer writes to its job's log. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
@@ -824,7 +864,7 @@ its own:
   exits 2 (`bad_request`) or 4 (`not_found`).
 - **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v6/` (`proto.API_PATH`) says the API version and who is
   signed in; `GET /ui/api/v6/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
-  hub's live project (`~/.config/taskq/live.json`, so it follows `taskq self update` without a restart), kept `API_CACHE` for
+  hub's live project (`~/.taskq/config/live.json`, so it follows `taskq self update` without a restart), kept `API_CACHE` for
   later requests, at most 4 made at once, each within `API_TIMEOUT`. When a new one does not come within `API_WAIT` (a cold or
   busy disk), the request gets the document kept from before instead, when it is at most `API_STALE` old, while the new one is
   still made for the next request; a refusal never stands in, and a failure is not kept. `Age` says how many seconds ago an

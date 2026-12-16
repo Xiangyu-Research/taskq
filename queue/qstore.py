@@ -13,6 +13,8 @@ import os
 import shutil
 import threading
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import proto
 from common import atomic_write, write_json
@@ -236,15 +238,45 @@ class DbStore:
             c.executemany(f"INSERT OR REPLACE INTO task({','.join(COLS)}) VALUES({','.join('?' * len(COLS))})",
                           [r for k, r in rows.items() if have.get(k) != r])
 
+    @contextmanager
+    def status_reads(self):
+        """Read one consistent queue snapshot. End the read transaction before checking disk or calling the store."""
+        c = self.conn()
+        outer = not c.in_transaction
+        if outer:
+            c.execute("BEGIN")
+        try:
+            tasks, _ = self.read_tasks()
+            claims = {name: (info, t) for name, info, t in self.q("SELECT name, info, t FROM claim")}
+            marks = {}
+            for kind, name, body in self.q("SELECT kind, name, body FROM mark"):
+                marks.setdefault(kind, {})[name] = body
+            lines = {}
+            for kind, name, body in self.q("SELECT kind, name, body FROM line ORDER BY name, id"):
+                lines.setdefault(kind, {}).setdefault(name, []).extend(body.splitlines())
+        finally:
+            if outer:
+                c.rollback()
+        old = getattr(self._local, "status", None)
+        self._local.status = SimpleNamespace(claims=claims, marks=marks, lines=lines)
+        try:
+            yield sorted(tasks, key=lambda t: (t["nice"], t["order"]))
+        finally:
+            self._local.status = old
+
     # ---- claims ----
     def claim(self, key):
-        r = self.q("SELECT info FROM claim WHERE name=?", (safe(key),)).fetchone()
+        view = getattr(self._local, "status", None)
+        r = view.claims.get(safe(key)) if view else self.q("SELECT info FROM claim WHERE name=?", (safe(key),)).fetchone()
         try:
             return json.loads(r[0]) if r and r[0] is not None else None
         except ValueError:
             return None
 
     def claim_made(self, key):
+        view = getattr(self._local, "status", None)
+        if view:
+            return view.claims.get(safe(key), (None, None))[1]
         r = self.q("SELECT t FROM claim WHERE name=?", (safe(key),)).fetchone()
         return r[0] if r else None
 
@@ -270,6 +302,9 @@ class DbStore:
 
     # ---- records ----
     def get(self, kind, key):
+        view = getattr(self._local, "status", None)
+        if view:
+            return view.marks.get(kind, {}).get(safe(key))
         r = self.q("SELECT body FROM mark WHERE kind=? AND name=?", (kind, safe(key))).fetchone()
         return r[0] if r else None
 
@@ -280,12 +315,19 @@ class DbStore:
         return self.q("DELETE FROM mark WHERE kind=? AND name=?", (kind, safe(key))).rowcount > 0
 
     def names(self, kind):
+        view = getattr(self._local, "status", None)
+        if view:
+            return set(view.marks.get(kind, {}))
         return {r[0] for r in self.q("SELECT name FROM mark WHERE kind=?", (kind,))}
 
     def add_line(self, kind, key, line):
         self.q("INSERT INTO line(kind, name, body, t) VALUES(?,?,?,?)", (kind, safe(key), line, time.time()))
 
     def lines(self, kind, key=None):
+        view = getattr(self._local, "status", None)
+        if view:
+            rows = view.lines.get(kind, {})
+            return rows.get(safe(key), []) if key else [ln for group in rows.values() for ln in group]
         if key:
             rows = self.q("SELECT body FROM line WHERE kind=? AND name=? ORDER BY id", (kind, safe(key)))
         else:

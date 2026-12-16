@@ -85,6 +85,8 @@ def reap(keep=()):
     """Collect children that ended: the file server is started as ours (after starting again in place no Popen knows it), and
     as a container's pid 1 this process adopts the hub's job wrappers once the pass that started them has exited.
     keep: pids the loop waits for itself (left for it, and with them whoever ended after them, until next time)."""
+    if keep is None:  # another thread owns subprocesses
+        return
     while True:
         try:
             r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -136,8 +138,10 @@ def step(me, beat, bind, now, keep=()):
             log(f"taskq site setup: exit {beat['setup']}; again at the next step")
     beat["boot"] = beat["boot"] or boot()
     try:
-        for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"]):
-            log(f"clock {when}: {cmd}")
+        # An old clock may still call the previous project until setup replaces it.
+        if not beat["setup"] or not cfg.standalone():
+            for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"]):
+                log(f"clock {when}: {cmd}")
     except Exception as e:  # noqa: BLE001  the clock keeps going whatever one step does
         log(f"clock: step failed: {e}")
     if bind:
@@ -183,7 +187,7 @@ def run():
         print(f"taskq hub run: runs on the hub ({hub}); this is {me}", file=sys.stderr)
         return P.EXIT["no_queue"]
     repo = M.machine(me).get("repo")
-    if repo and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
+    if repo and not cfg.standalone() and os.path.realpath(os.path.expanduser(repo)) != os.path.realpath(cfg.REPO):
         print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
               f"timed commands use and keep up to date): run it with --project {repo}", file=sys.stderr)
         return 1
@@ -204,6 +208,7 @@ def locked(me, fd):
         return 1
     os.ftruncate(fd, 0)
     os.write(fd, f"{os.getpid()}\n".encode())
+    HL.mark_live()
 
     def stop(*_):
         raise Stop

@@ -46,7 +46,7 @@ def gather(key, q=None, rows=None):
     import switches
     import taskq
     import taskstate as TS
-    q = taskq.local_status((key,)).get("tasks") or [] if q is None else q
+    q = taskq.display_status((key,)).get("tasks") or [] if q is None else q
     x = next((t for t in q if t["key"] == key), None)
     db = PR.open_db(write=False)
     if rows is None:

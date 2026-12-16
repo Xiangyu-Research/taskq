@@ -105,7 +105,7 @@ def main(argv):
     m = M.machine(n)
     t0 = time.time()
     try:
-        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=list(m["backup_paths"])), timeout=P.MOVE_TIMEOUT, say=print)
+        got = RM.store_op("backup", dict(to=n, into=m["backup"], paths=m["backup_paths"]), timeout=P.MOVE_TIMEOUT, say=print)
     except RuntimeError as e:
         print(f"taskq internal backup {n}: {e}", file=sys.stderr)
         return 1

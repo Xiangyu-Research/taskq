@@ -16,10 +16,11 @@ Patterns: a file path or name, with * and ?, or part of a path (relay -> test_re
   Result: one line per file (test, result, seconds, count: lines starting "PASS:" plus unittest's Ran N tests, note:
         skip reason or skipped parts, things written to HOME) on stdout and in <dir>/report.tsv; each file's output in
         <dir>/log_<file>.txt; a failed or timed-out file's output also in <dir>/log_<file>.fail.txt, kept until that
-        file fails again. Default dir ~/.cache/taskq-test.
+        file fails again. Default dir ~/.taskq/tmp/tests.
   Exit code: 0 all pass (or skip), 1 some failed, 2 usage error (no matching tests).
 """
 import argparse
+import fcntl
 import fnmatch
 import os
 import re
@@ -30,13 +31,17 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from pathlib import Path
+
+import proto
 
 CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIRS = ("queue", "sites", "sync", "monitor")
 SKIP = 77  # the test says it skips (automake style)
 TEST_VARS = "TQTEST_"  # environment variables passed through to every test: settings for optional tests
 GPU_MARK = re.compile(r"^#\s*needs-gpu")
-OUT = "~/.cache/taskq-test"
+OUT = proto.path("tmp", "tests", expand=False)
 PASS, SKIPPED = "PASS", "SKIP"
 
 
@@ -172,6 +177,39 @@ def table(rows):
     return "\n".join(("  ".join(r[k] + " " * (w[k] - width(r[k])) for k in range(4)) + "  " + r[4]).rstrip() for r in cells)
 
 
+@contextmanager
+def report_lock(out):
+    """Serialize cleanup with the test runner without leaving lock files."""
+    fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"test directory in use: {out}") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def clean(argv):
+    ap = argparse.ArgumentParser(description=f"Remove only generated test reports and logs in {OUT}.")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="preview only")
+    a = ap.parse_args(argv)
+    out = Path(OUT).expanduser()
+    if out.is_symlink() or out.parent.is_symlink():
+        raise ValueError(f"refusing to clean through a link: {out}")
+    if not out.is_dir():
+        return
+    with report_lock(out):
+        names = {log_name(t, f) for t in discover() for f in (False, True)}
+        for name in sorted(names | {"report.tsv"}):
+            p = out / name
+            if p.is_file() and not p.is_symlink():
+                print(f"{'would remove' if a.dry_run else 'remove'} {p}")
+                if not a.dry_run:
+                    p.unlink()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="\n\n".join(__doc__.split("\n\n")[2:]))
@@ -192,6 +230,11 @@ def main(argv=None):
         return 0
     out = os.path.abspath(os.path.expanduser(a.out))
     os.makedirs(out, exist_ok=True)
+    with report_lock(out):
+        return run_tests(tests, a, out)
+
+
+def run_tests(tests, a, out):
     have = {log_name(t, f) for t in discover() for f in (False, True)}
     for f in os.listdir(out):  # logs left by tests that no longer exist
         if f.startswith("log_") and f.endswith(".txt") and f not in have:

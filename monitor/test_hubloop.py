@@ -9,7 +9,7 @@ script that records its arguments and ends as told; timings are shortened. Nothi
      PASS_MAX and pushed once;
   4. timers: housekeep and progress passes (progress only while tasks run), their last runs survive a restart;
   5. a git wake makes the git step due, no pass; reach waits for the hub's clone to have a command's commit (TASKQ_AT), and
-     stops early when the git step it asked for failed or ended without it; the git step fetches and resets the clone;
+     stops early when the git step it asked for failed or ended without it; the git step fetches and fast-forwards the clone;
   6. taskq hub poke --wait waits while another pass holds the lock.
     python3 monitor/test_hubloop.py
 """
@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue", "testdata"))
@@ -208,6 +209,27 @@ ps = passes()[n0:]
 ok("a restart: a pass again, the timers' last runs carried over (no housekeep or progress again)",
    len(ps) == 1 and "start of taskq hub run" in whys()[-1], ps)
 
+# Failed periodic passes carry no wake file. Only success consumes a timer.
+for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule", P.EXIT["pass_busy"])):
+    loop, _, _ = new_loop(timers=(mode,))
+    loop.dirty.clear()
+    loop.running = 1
+    now = time.time()
+    if mode != "schedule":
+        loop.last_start = now
+    ctl(rc=rc)
+    loop.maybe_start(now)
+    loop.proc["p"].wait(5)
+    loop.check_pass(now + 1)
+    ctl()
+    loop.maybe_start(now + 1 + P.PASS_GAP + 0.1)
+    if rc == 1:
+        ok("failed timer respects backoff", loop.proc is None and loop.retry_at > now)
+        loop.maybe_start(loop.retry_at)
+    ok(f"{mode} is retried without a wake after {rc}", loop.proc and loop.proc["mode"] == mode)
+    loop.proc["p"].wait(5)
+    loop.check_pass(loop.proc["start"] + 1)
+
 # ---- 5 ----
 import subprocess  # noqa: E402
 import threading  # noqa: E402
@@ -292,10 +314,38 @@ subprocess.run(["git", "-C", OTHER, "commit", "-q", "--allow-empty", "-m", "c"],
 subprocess.run(["git", "-C", OTHER, "push", "-q", "origin", "HEAD:main"], env=G, check=True, capture_output=True)
 C = subprocess.run(["git", "-C", OTHER, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 real_rh = HL.remote_head
+with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL, "remote_head", return_value=("same", "same")) as heads, \
+        patch.object(HL, "run_git", side_effect=AssertionError("project git")):
+    solo = HL.Loop({}, lambda: None, lambda _: None, time.time())
+    solo._git()
+    ok("standalone hub starts passes without a project and updates only taskq",
+       solo.pass_cmd[1:] == ["--no-project", "internal", "pass"] and solo.git_result == dict(core=False, project=False)
+       and heads.call_count == 1 and heads.call_args.args == (HL.CORE,), (solo.pass_cmd, solo.git_result))
+    ok("a project without a git checkout is left alone", HL.git_sync(HOME) == dict(core=False, project=False))
 HL.remote_head = lambda d: ("same", "same")
 moved = HL.git_sync(CLONE)
-ok("git step: the project clone fetched and reset to its origin's main when behind, left alone when not",
+ok("git step: the project clone fetched and fast-forwarded to its origin's main when behind, left alone when not",
    moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
+def refuses_sync(why):
+    before = git("rev-parse", "HEAD")
+    try:
+        HL.git_sync(CLONE)
+    except RuntimeError as e:
+        ok(f"git step preserves {why}", why in str(e) and git("rev-parse", "HEAD") == before, e)
+    else:
+        raise AssertionError(why)
+
+
+git("commit", "-q", "--allow-empty", "-m", "local")
+refuses_sync("local commits")
+git("reset", "-q", "--hard", B)  # sibling of the new origin/main
+refuses_sync("local commits")
+git("reset", "-q", "--hard", A)
+with open(os.path.join(CLONE, "pending"), "w") as f:
+    f.write("unsaved")
+git("add", "pending")
+refuses_sync("local changes")
+ok("git step leaves pending edits intact", git("show", ":pending") == "unsaved")
 HL.remote_head = real_rh
 
 # ---- 6 ----

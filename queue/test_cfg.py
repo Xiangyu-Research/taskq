@@ -42,8 +42,8 @@ def write(path, text):
 
 # config dir
 setenv(TASKQ_CONFIG=None)
-SITE = os.path.join(HOME, ".config", "taskq")  # the site settings dir
-ok("TASKQ_CONFIG unset, no project naming one -> the site settings dir ~/.config/taskq", cfg.config_dir() == SITE)
+SITE = os.path.join(HOME, ".taskq", "config")  # the site settings dir
+ok("TASKQ_CONFIG unset, no project naming one -> the site settings dir ~/.taskq/config", cfg.config_dir() == SITE)
 setenv(TASKQ_CONFIG="")
 ok("TASKQ_CONFIG empty -> the site settings dir", cfg.config_dir() == SITE)
 setenv(TASKQ_CONFIG="~/cfgx")
@@ -84,7 +84,7 @@ lay = {}
 for name, sub in (("embed", "scripts/taskq/queue"), ("alone", "queue")):
     d = os.path.join(T, "layout", name, sub)
     os.makedirs(d)
-    for n in ("cfg.py", "project.py"):
+    for n in ("cfg.py", "project.py", "proto.py"):
         with open(os.path.join(HERE, n)) as src, open(os.path.join(d, n), "w") as dst:
             dst.write(src.read())
     lay[name] = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import cfg; "
@@ -97,13 +97,13 @@ ok("cfg.rel: scripts/taskq/... when embedded, no prefix standalone (no ./)",
 # state dir
 os.makedirs(os.path.join(T, "c_none"))
 setenv(TASKQ_CONFIG=os.path.join(T, "c_none"), TASKQ_STATE=None)  # no .taskq.toml: the default state dir
-ok("TASKQ_STATE unset: taskq -> ~/.local/state/taskq/taskq", cfg.state("taskq") == os.path.join(HOME, ".local/state/taskq/taskq"))
-ok("TASKQ_STATE unset: a path under taskq", cfg.state("taskq", "claims", "k") == os.path.join(HOME, ".local/state/taskq/taskq/claims/k"))
-ok("TASKQ_STATE unset: other names under ~/.local/state/taskq/", cfg.state("tasks.json") == os.path.join(HOME, ".local/state/taskq/tasks.json"))
-ok("TASKQ_STATE unset: taskqx is not under taskq", cfg.state("taskqx") == os.path.join(HOME, ".local/state/taskq/taskqx"))
-ok("expand=False keeps ~ (for building remote commands)", cfg.state("taskq", expand=False) == "~/.local/state/taskq/taskq")
+ok("TASKQ_STATE unset: taskq -> ~/.taskq/hub/state/taskq", cfg.state("taskq") == os.path.join(HOME, ".taskq/hub/state/taskq"))
+ok("TASKQ_STATE unset: a path under taskq", cfg.state("taskq", "claims", "k") == os.path.join(HOME, ".taskq/hub/state/taskq/claims/k"))
+ok("TASKQ_STATE unset: other names under ~/.taskq/hub/state/", cfg.state("tasks.json") == os.path.join(HOME, ".taskq/hub/state/tasks.json"))
+ok("TASKQ_STATE unset: taskqx is not under taskq", cfg.state("taskqx") == os.path.join(HOME, ".taskq/hub/state/taskqx"))
+ok("expand=False keeps ~ (for building remote commands)", cfg.state("taskq", expand=False) == "~/.taskq/hub/state/taskq")
 setenv(TASKQ_STATE="")
-ok("TASKQ_STATE empty -> same as unset", cfg.state("taskq") == os.path.join(HOME, ".local/state/taskq/taskq"))
+ok("TASKQ_STATE empty -> same as unset", cfg.state("taskq") == os.path.join(HOME, ".taskq/hub/state/taskq"))
 setenv(TASKQ_STATE=os.path.join(T, "st") + "/")
 ok("TASKQ_STATE set: everything under it (trailing / dropped)",
    cfg.state("taskq") == os.path.join(T, "st/taskq") and cfg.state("tasks.json") == os.path.join(T, "st/tasks.json"))
@@ -116,8 +116,10 @@ ok("TASKQ_ROOT set (processes on an executor): taskq -> the root's queue",
    cfg.state("taskq", "claims") == os.path.join(HOME, "rt/queue/claims"))
 ok("TASKQ_ROOT set: other names under the root's state/, taskqx is not under taskq",
    cfg.state("tasks.json") == os.path.join(HOME, "rt/state/tasks.json") and cfg.state("taskqx") == os.path.join(HOME, "rt/state/taskqx"))
+ok("account state stays outside executor roots", cfg.local_state("serve") == os.path.join(HOME, ".taskq/state/serve"))
 setenv(TASKQ_STATE=os.path.join(T, "st"))
-ok("TASKQ_STATE beats TASKQ_ROOT", cfg.state("taskq") == os.path.join(T, "st/taskq"))
+ok("TASKQ_STATE beats TASKQ_ROOT and applies to account state too",
+   cfg.state("taskq") == cfg.local_state("taskq") == os.path.join(T, "st/taskq"))
 setenv(TASKQ_STATE=None)
 
 # data_dir()
@@ -165,6 +167,10 @@ ok("setting: TASKQ_PROJECT naming a dir without .taskq.toml -> error, no default
    "has no .taskq.toml" in setting_in(os.path.join(T, "c_empty"), "cfg.setting('name')"))
 c2 = project("c_bad", 'name = "x\n')
 ok("setting: a .taskq.toml that cannot be parsed -> error", "ERR" in setting_in(c2, "cfg.setting('name')"))
+short = project("short", 'bundle = "bin"\nbundle_skip = "*.bak"\n[task_unset]\nhub = "NAME"\n')
+ok("one string per list field is normalized once",
+   setting_in(short, "(cfg.setting('bundle'), cfg.setting('bundle_skip'), cfg.setting('task_unset'))", TASKQ_REPO=short)
+   == repr((["bin"], ["*.bak"], {"hub": ["NAME"]})))
 cp = project(os.path.join("rr", "proj"), 'experiments = "exps/*.py"\nbundle = ["bin", "/abs/x"]\n')
 ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
    setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'))", TASKQ_REPO=os.path.join(T, "rr"))
@@ -226,6 +232,8 @@ r2 = cfg_get(fixture.FIX, "set", "name")
 ok("cfg.py: bad args -> usage, non-zero exit", r.returncode != 0 and r2.returncode != 0 and "cfg.py get" in r.stderr)
 
 cs = project("c_state", 'state = "~/st_o"\n')
+ok("an explicit project state dir also applies to local services",
+   setting_in(cs, "cfg.local_state('serve', expand=False)", TASKQ_ROOT="~/worker") == repr("~/st_o/serve"))
 r = cfg_get(cs, "state", "taskq")
 ok("cfg.py state: the state setting replaces the default", r.returncode == 0 and r.stdout == os.path.join(HOME, "st_o/taskq") + "\n")
 r = cfg_get(cs, "state")
@@ -233,7 +241,28 @@ ok("cfg.py state: no name -> the dir itself, trailing /", r.returncode == 0 and 
 r = cfg_get(cs, "state", "taskq", TASKQ_STATE=os.path.join(T, "st2"))
 ok("cfg.py state: TASKQ_STATE beats the state setting", r.stdout == os.path.join(T, "st2/taskq") + "\n")
 r = cfg_get(c1, "state", "taskq")
-ok("cfg.py state: no state setting -> the core default", r.stdout == os.path.join(HOME, ".local/state/taskq/taskq") + "\n")
+ok("cfg.py state: no state setting -> the core default", r.stdout == os.path.join(HOME, ".taskq/hub/state/taskq") + "\n")
+
+# An existing account keeps one coherent hub state directory (locks, database and jobs).
+old_home = fixture.tmpdir()
+old_state = os.path.join(old_home, ".local/state/taskq")
+new_state = os.path.join(old_home, ".taskq/hub/state")
+write(os.path.join(old_state, "jobs", "1.json"), "{}")
+os.makedirs(new_state)
+ok("an empty new directory does not split old jobs from the database even before a db exists",
+   setting_in(c1, "(cfg.state('jobs'), __import__('db').path(), cfg.local_state('serve'))", HOME=old_home)
+   == repr(tuple(os.path.join(old_state, part) for part in ("jobs", proto.DB, "serve"))))
+write(os.path.join(old_state, proto.DB), "")
+write(os.path.join(new_state, "unrelated"), "")
+ok("an existing database takes priority over incidental files",
+   setting_in(c1, "cfg.state('jobs', expand=False)", HOME=old_home) == repr("~/.local/state/taskq/jobs"))
+write(os.path.join(new_state, proto.DB), "")
+ok("when both databases exist choose the new one, never mix in old jobs",
+   setting_in(c1, "(cfg.state('jobs'), __import__('db').path())", HOME=old_home)
+   == repr((os.path.join(new_state, "jobs"), os.path.join(new_state, proto.DB))))
+ok("explicit database and state overrides still win",
+   setting_in(cs, "(cfg.state('jobs'), __import__('db').path())", HOME=old_home, TASKQ_STATE="~/s", TASKQ_DB="/chosen.db")
+   == repr((os.path.join(old_home, "s/jobs"), "/chosen.db")))
 ccr = project("c_cron", 'cron = [["5 * * * *", "a"], ["@daily", "b"]]\nbundle = ["x", "y"]\n')
 r, r2 = cfg_get(ccr, "get", "cron"), cfg_get(ccr, "get", "bundle", TASKQ_REPO=ccr)
 ok("cfg.py get: a list of lists one per line, a flat list still joins with spaces", r.stdout == "5 * * * * a\n@daily b\n" and r2.stdout == "x y\n")
@@ -485,6 +514,33 @@ ok("cfg: embedded in <repo>/scripts/taskq means that repo (no searching upwards)
 os.remove(os.path.join(EMB, ".taskq.toml"))
 ok("cfg: embedded, no .taskq.toml at the repo root -> the site settings dir",
    cfg_in(os.path.join(PJ, "a"), "(cfg.REPO, cfg.config_dir())", layout="embed") == repr((EMB, SITE)))
+
+account = os.path.join(T, "account")
+base = os.path.join(account, ".taskq")
+plugins = os.path.join(base, "plugins")
+workflows = os.path.join(base, "workflows")
+workflow = write(os.path.join(workflows, "workflow.json"), "{}")
+for rel in ("recipes.py", "a/recipes.py", "b/readers/r.py", "ignored/deeper/recipes.py", ".old/recipes.py"):
+    write(os.path.join(plugins, rel), "RECIPES = {}")
+ok("cfg: account plugins may be flat or one directory deep, in deterministic order",
+   cfg_in(T, "(cfg.plugin_dirs(), len(cfg.plugins('recipes')))", HOME=account)
+   == repr(([plugins, plugins + "/a", plugins + "/b"], 2)))
+ok("cfg: named plugins or an explicit empty plugin list replace global plugins",
+   cfg_in(PJ, "cfg.plugin_dirs()", HOME=account) == repr([os.path.join(PJ, "p1"), os.path.join(PJ, "p/two")])
+   and cfg_in(T, "cfg.plugin_dirs()", HOME=account, TASKQ_PLUGINS="") == "[]")
+ok("cfg: --no-project ignores a parent project and inherited repo, picks the account runtime",
+   cfg_in(PJ, "(cfg.standalone(), cfg.REPO, cfg.project_dir(), cfg.workflow_file())", HOME=account,
+          TASKQ_PROJECT=PJ, TASKQ_REPO=PJ, TASKQ_STANDALONE="1") == repr((True, workflows, workflows, workflow)))
+ok("cfg: normal project selection isolates the workflow", cfg_in(PJ, "cfg.workflow_file()", HOME=account) == "None")
+old = os.path.join(base, "config", "specs")
+write(os.path.join(old, "base.yml"), "")
+ok("cfg: legacy specs stay active until the new directory contains files",
+   cfg_in(T, "cfg.specs_dir()", HOME=account) == repr(old))
+write(os.path.join(base, "envs", "base.yml"), "")
+ok("cfg: account env specs win over legacy files, explicit configs keep their own specs",
+   cfg_in(T, "cfg.specs_dir()", HOME=account) == repr(os.path.join(base, "envs"))
+   and cfg_in(PJ, "cfg.specs_dir()", HOME=account) == repr(os.path.join(PJ, "conf", "specs"))
+   and cfg_in(T, "cfg.specs_dir()", HOME=account, TASKQ_CONFIG="/fixture") == repr("/fixture/specs"))
 
 setenv(TASKQ_PLUGINS=None, TASKQ_CONFIG=None)
 fixture.finish()

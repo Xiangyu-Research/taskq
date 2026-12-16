@@ -3,7 +3,7 @@
 taskq site agent install|start|status.
 
 Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to the file server's sessions)
-    key                 the machine's secret (0600); the agent holds a copy in ~/.config/taskq/agent-<machine>.json
+    key                 the machine's secret (0600); the agent holds a copy in ~/.taskq/config/agent-<machine>.json
     seen, info.json     when the agent last called, and what it reported (host, pid, agent sha, python, commands running);
                         info.json also keeps the last PAIRS [pid, host, time of its last call] of the processes that called,
                         one entry per run of calls from one process (turns)
@@ -511,23 +511,27 @@ if sys.version_info < (3, 6):
     sys.exit("python %s is too old for the agent (3.6+)" % sys.version.split()[0])
 d = json.load(sys.stdin)
 h = os.environ.get("TASKQ_AGENT_HOME") or os.path.expanduser("~")
-p = os.path.join(h, d["path"])
-c = os.path.join(h, ".config", "taskq")
+def path(key):
+    new, old = (os.path.join(h, rel) for rel in d["paths"][key])
+    return old if not os.path.exists(new) and os.path.exists(old) else new
+p, py = path("code"), sys.executable
+if "code" not in d:
+    os.execv(py, [py, p, "ensure", d["machine"]])
+cf = path("config")
 os.makedirs(os.path.dirname(p), exist_ok=True)
-os.makedirs(c, mode=0o700, exist_ok=True)
+os.makedirs(os.path.dirname(cf), mode=0o700, exist_ok=True)
 with open(p + ".tmp", "w") as f:
     f.write(d["code"])
 os.replace(p + ".tmp", p)
-cf = os.path.join(c, "agent-%s.json" % d["machine"])
 fd = os.open(cf + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, json.dumps(d["conf"]).encode())
 os.close(fd)
 os.replace(cf + ".tmp", cf)
-py = sys.executable
 subprocess.call([py, p, "stop", d["machine"]])
 r1 = subprocess.call([py, p, "cron", d["machine"], py]) if d["cron"] else 0
 r2 = subprocess.call([py, p, "ensure", d["machine"]])
 print("crontab %s, agent %s, python %s %s" % ("ok" if r1 == 0 else "FAILED", "started" if r2 == 0 else "FAILED", py, sys.version.split()[0]))
+print("agent log: %s" % path("log"))
 sys.exit(1 if r2 else 0)
 '''
 
@@ -560,6 +564,13 @@ def on(name, script, inp, timeout=120):
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
+def bootstrap(name, **kwargs):
+    """Send both locations. Only the target account knows which files already exist."""
+    script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
+    paths = {k: A.file_paths(k, name) for k in ("code", "config", "log")}
+    return on(name, script, json.dumps(dict(machine=name, paths=paths, **kwargs)))
+
+
 def install(name, cron=True):
     T = tunnel()
     M = T.machines()
@@ -578,10 +589,8 @@ def install(name, cron=True):
     key = make_key(d, name)
     url = os.environ.get("TASKQ_AGENT_URL", me["transfer"][0])
     t0 = time.time()
-    script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
     try:
-        r = on(name, script, json.dumps(dict(code=code_bytes().decode(), path=A.CODE_REL, machine=name, cron=cron,
-                                             conf=dict(machine=name, url=url, key=key))))
+        r = bootstrap(name, code=code_bytes().decode(), cron=cron, conf=dict(machine=name, url=url, key=key))
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2
@@ -594,14 +603,13 @@ def install(name, cron=True):
             print(f"{name}: agent calling the hub ({url})")
             return 0
         time.sleep(0.5)
-    print(f"{name}: agent started but has not called the hub within 60s ({url}); see ~/{os.path.relpath(A.log_path(name), A.home())} there",
-          file=sys.stderr)
+    print(f"{name}: agent started but has not called the hub within 60s ({url}); see the agent log above", file=sys.stderr)
     return 1
 
 
 def start(name):
     try:
-        r = on(name, f"exec \"$(command -v python3)\" ~/{A.CODE_REL} ensure {shlex.quote(name)}", "")
+        r = bootstrap(name)
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2

@@ -47,7 +47,7 @@ def quiet(now):
 
 
 def topic_file():
-    return os.path.expanduser(proto.PUSH_TOPIC)
+    return proto.site_file(proto.PUSH_TOPIC)
 
 
 def name():
@@ -65,7 +65,7 @@ def push(msg, title=None, priority="default", tags=""):
         msg = f"{n} item{'s' if n > 1 else ''} need{'' if n > 1 else 's'} attention; details on the hub (taskq problems, taskq events)"
     q = urllib.parse.urlencode({"title": title or f"{name()} job", "priority": priority, "tags": tags})
     head = {}
-    tf = os.path.expanduser(proto.PUSH_TOKEN)
+    tf = proto.site_file(proto.PUSH_TOKEN)
     if os.path.isfile(tf):
         head["Authorization"] = "Bearer " + open(tf).read().strip()
     req = urllib.request.Request(f"{base}/{urllib.parse.quote(topic)}?{q}", data=msg.encode(), method="POST", headers=head)

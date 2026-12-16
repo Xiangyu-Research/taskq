@@ -122,8 +122,10 @@ def resolve(recipe, params, exp=None):
         if k in over:
             v = {**v, **over[k]} if isinstance(v, dict) and isinstance(over[k], dict) else over[k]
         s[k] = fill(v, p)
-    if isinstance(s["done"], str):
-        s["done"] = [s["done"]]
+    if s["place"] is not None:
+        if not schema.is_strs(s["place"]):
+            raise SpecError(f"place must name executors: {s['place']!r}")
+        s["place"] = schema.strings(s["place"])
     _check(s)
     s.update(recipe=recipe, params={k: v for k, v in params.items()}, exp=exp, names=p)
     _size_ok(sendable(s))
@@ -214,6 +216,8 @@ def _check(s, progress=True):
         raise SpecError(f"bad task name {s['key']!r}: {bad_key(s['key'])}")
     if "out" in s:
         _rel_ok(s["out"], "out")
+    if isinstance(s.get("done"), str):
+        s["done"] = [s["done"]]
     if "done" in s and not (isinstance(s["done"], list) and all(isinstance(x, str) and x for x in s["done"])):
         raise SpecError(f"done must be a list of filenames: {s['done']!r}")
     for x in s.get("done") or []:
@@ -247,7 +251,7 @@ def _check(s, progress=True):
         if v is None:
             continue
         if k == "mem":
-            if not re.fullmatch(r"\d+[KMGT]?", str(v)):
+            if mem_mb(v) is None:
                 raise SpecError(f"res.mem must look like 32G: {v!r}")
             res[k] = str(v)
             continue
@@ -300,10 +304,10 @@ def envs_of(s):
 
 
 def mem_mb(v):
-    """"32G" -> MB; None -> None."""
-    if v is None:
-        return None
+    """"32G" -> MB; absent or unrecognized -> None."""
     m = re.fullmatch(r"(\d+)([KMGT]?)", str(v))
+    if not m:
+        return None
     return int(m.group(1)) * {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 ** 2}[m.group(2)]
 
 
@@ -377,11 +381,15 @@ def outputs(s):
       exclude  files not to fetch (filenames)
       extra    files next to out to fetch and back up too (wildcards, e.g. *.json)
       archive  whether to back up to the backup machine after fetching to the store (archive_task.sh)
+      workspace  present for workspace steps: list every file so only real deletions propagate
       logs     part log filename prefix (relative to the data dir)"""
     f = s.get("fetch") or {}
-    return dict(outs=[os.path.normpath(o.strip("/")) for o in [s["out"]] + list(f.get("also") or [])],
-                done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
-                archive=bool(s.get("archive")), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
+    out = dict(outs=[os.path.normpath(o.strip("/")) for o in [s["out"]] + list(f.get("also") or [])],
+               done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
+               archive=bool(s.get("archive")), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
+    if s.get("ws"):
+        out["workspace"] = True
+    return out
 
 
 def owns(o, rel):
@@ -653,20 +661,20 @@ COLLECT_FIELDS = P.COLLECT_FIELDS
 
 def all_tasks(queue=()):
     """Tasks to register: those in the experiment table (in table order) plus those in the task queue but not in the table.
-    -> [dict(key, spec, e)] where e is the owning experiment (None for an ad-hoc task). queue: the task list from taskq state."""
+    -> [dict(key, spec, e)] where e is the owning experiment (None for an ad-hoc task), spec may be None for a bad queue entry."""
     import experiments as E
     out = [dict(key=k, spec=t["spec"], e=E.experiment(t["exp"])) for k, t in E.tasks().items()]
     have = {t["key"] for t in out}
     for t in queue:
-        if t["key"] not in have and t.get("spec"):
-            out.append(dict(key=t["key"], spec=t["spec"], e=None))
+        if t["key"] not in have:
+            out.append(dict(key=t["key"], spec=t.get("spec"), e=None))
             have.add(t["key"])
     return out
 
 
 def task_specs(queue=()):
     """Specs for collect() on each machine (only the fields it needs, to keep the amount sent over ssh small)."""
-    return [{k: t["spec"].get(k) for k in COLLECT_FIELDS} for t in all_tasks(queue)]
+    return [{k: t["spec"].get(k) for k in COLLECT_FIELDS} for t in all_tasks(queue) if t["spec"]]
 
 
 def collect(specs, root, wait=None):
@@ -846,8 +854,6 @@ def from_sent(text):
     miss = [k for k in ("key", "cmd", "out", "done", "inputs", "res", "vars") if k not in s]
     if miss:
         raise SpecError(f"the spec is missing fields {', '.join(miss)}")
-    if isinstance(s["done"], str):
-        s["done"] = [s["done"]]
     _check(s, progress=False)
     _size_ok(s)
     return s

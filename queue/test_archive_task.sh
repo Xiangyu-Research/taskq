@@ -96,6 +96,23 @@ rm "$T/hub/$OUT/final.ckpt"
 A > "$T/o2" 2>&1; rc=$?
 check "not fully fetched on the store (missing a done file): exit 1, nothing written to the backup" "(( rc == 1 )) && [[ -z \$(ls -A '$T/bk') ]]"
 
+world
+# Fail midway through enumeration even as root, then retry against the same store.
+mkdir -p "$T/fault"
+cat > "$T/fault/sitecustomize.py" << 'PY'
+import os
+scan = os.scandir
+def fault(path):
+    if path == os.path.join(os.environ["TASKQ_DATA"], os.environ["FAULT_DIR"]):
+        raise PermissionError("unreadable output")
+    return scan(path)
+os.scandir = fault
+PY
+PYTHONPATH="$T/fault" FAULT_DIR="$OUT/check" A > "$T/scan" 2>&1; rc=$?
+check "unreadable subtree: no backup or markers written" '(( rc != 0 )) && grep -q "unreadable output" "$T/scan" && [[ -z $(ls -A "$T/bk") ]]'
+A > "$T/retry" 2>&1; rc=$?
+check "retry after scan error copies the full tree" '(( rc == 0 )) && diff -r "$T/hub/$OUT" "$T/bk/hub/$OUT"'
+
 world; half
 A > "$T/o3" 2>&1; rc=$?
 check "half a file with the same name on the backup: completed and verified, exit 0" "(( rc == 0 )) && cmp -s '$T/hub/$OUT/final.ckpt' '$T/bk/hub/$OUT/final.ckpt'"

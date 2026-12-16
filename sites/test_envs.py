@@ -113,9 +113,13 @@ ok("mtab.py worker-activate: the worker_env's activation; an unknown machine →
    and r.stdout.strip().endswith("/venv/w0/bin/activate") and r2.returncode == proto.EXIT["gone"], r.stdout + r.stderr)
 ok("without .ok a spec env is not ready, a venv one always is", M.ready_envs("tsite") == {"old"})
 h = M.spec_hash("base", "cu128")  # tsite builds base's cu128 variant: without a lock that is not the default variant's hash
-ok("ready only when .ok matches", M.ready_envs("tsite", {"base": h}) == {"old", "base"}
-   and M.ready_envs("tsite", {"base": M.spec_hash("base")}) == {"old"})
-ok(".ok from an old spec → not ready", M.ready_envs("tsite", {"base": "0" * 64}) == {"old"})
+
+def ready(oks):
+    return M.ready_envs("tsite", E.site_states("tsite", dict(envs_st={e: dict(ok=v, active=True) for e, v in (oks or {}).items()})))
+
+
+ok("ready only when .ok matches", ready({"base": h}) == {"old", "base"} and ready({"base": M.spec_hash("base")}) == {"old"})
+ok(".ok from an old spec → not ready", ready({"base": "0" * 64}) == {"old"})
 ok("all envs of the existing machine entries (venvs) are ready",
    all(M.ready_envs(n) == set(M.machine(n).get("envs") or {}) for n in SAVE_M))
 
@@ -125,7 +129,7 @@ SPECS = {k: (None, dict(env=e, device="gpu")) for k, e in zip("abc", ("base", "o
 
 
 def got(oks):
-    site = refill.Site("tsite", {"gpu": 9}, envs=M.ready_envs("tsite", oks), root=(1, 1000.0))
+    site = refill.Site("tsite", {"gpu": 9}, envs=ready(oks), root=(1, 1000.0))
     refill.choose(TASKS, {"tsite": site}, SPECS)
     return sorted(t["key"] for t in site.take)
 
@@ -530,8 +534,8 @@ rows = {"cbase": dict(failed=f"{hc} {now - 60} rc 1"), "tiny": dict(failed=f"{ht
         "pbase": dict(ok=E.vhash("pbase", "default"), active=True)}
 st = E.classify(rows, {"cbase": "default", "tiny": "default"}, now)
 ok("states: rc → check failed, nospace → no space", st == {"cbase": "check failed", "tiny": "no space"})
-ok("not ready: every needed env whose state is not ok", E.not_ready("lsite", rows, now) == {"cbase": "check failed", "tiny": "no space"}
-   and E.not_ready("lsite", dict(rows, cbase=dict(ok=hc, active=True), tiny=dict(ok=ht, active=True)), now) == {})
+ok("site states: classify every needed env", E.site_states("lsite", dict(envs_st=rows, now=now))
+   == {"pbase": "ok", "cbase": "check failed", "tiny": "no space"})
 
 # build(): the executor checks the space first, the hub pushes the wheelhouse packages into its package dir, then it runs; no run
 # without space or with packages not put there; not reachable means no connection
@@ -702,6 +706,13 @@ PX = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", 
 DEAD = dict(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9",
             HTTPS_PROXY="http://127.0.0.1:9", PIP_INDEX_URL="http://127.0.0.1:9/simple")
 os.environ.update(DEAD)
+open(f"{LD}/specs/inherited.yml", "w").write("base: pbase\n")
+open(f"{LD}/specs/inherited.check.py", "w").write("import sys\nassert sys.prefix != sys.base_prefix\n")
+write_lock(M.SPECS, "inherited", "default", base="pbase")
+for drop in (False, True):
+    script = E.build_script("toff", "inherited", store=WH, drop=drop)
+    proc = subprocess.run(["bash"], input=script, capture_output=True, text=True)
+    ok(f"base env with no extra packages builds and cleans up (drop={drop})", proc.returncode == 0, proc.stdout + proc.stderr)
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
 ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push")], ops_run)

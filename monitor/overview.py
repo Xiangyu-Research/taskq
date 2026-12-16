@@ -130,17 +130,18 @@ def build(s, relay=None):
     for t in S.all_tasks(queue):
         key, sp, e = t["key"], t["spec"], t["e"]
         x = qt.get(key)
+        fields = sp or x or {}
         where, best = best_copy(sources, key)
         f = best[1] if best else None
         src = sources[where] if where else {}
         pg = S.progress_of(f)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         runs = (f or {}).get("runs") or []
-        o = S.outputs(sp)
+        out = S.outputs(sp)["outs"][0] if sp else None
         parts = parts_of(seglogs, key, sp)
         tasks.append(dict(
-            key=key, exp=e["id"] if e else None, recipe=sp.get("recipe"), params=E.jsonable(sp.get("params") or {}),
-            names=E.jsonable(sp.get("names") or {}), owner=None, out=o["outs"][0],
+            key=key, exp=e["id"] if e else None, recipe=fields.get("recipe"), params=E.jsonable(fields.get("params") or {}),
+            names=E.jsonable(fields.get("names") or {}), owner=None, out=out,
             checkpoint=None,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),

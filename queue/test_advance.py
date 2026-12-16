@@ -130,7 +130,7 @@ ok("input newer than the done file: delete the done file and redo (already in th
 todo, _ = A.plan(snap(queue=[dict(key="compare_all", state=proto.S_CLAIMED)]))
 ok("running: no redo", not [t for t in todo if t["id"] == "compare_all"])
 calls = []
-did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]), tq=lambda n, p: (calls.append(p["key"]) or (0, "")))
+did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
 ok("run: delete the done file on the store, do not add compare_all to the queue",
    not os.path.exists(os.path.join(DATA, ca.outputs[0], "compare_all.rec.json")) and "compare_all" not in calls and not stuck)
 finish("compare_all")
@@ -153,7 +153,7 @@ todo, _ = A.plan(snap())
 tp = [t for t in todo if t["op"] == "temp" and t["id"] == "infer/t0_f0"]
 ok("all downstream done: delete infer's temp files", tp and tp[0]["pats"] == [inf.outputs[0] + "/*/*.prob"])
 calls = []
-A.run(snap(), tq=lambda n, p: (calls.append(p["key"]) or (0, "")))
+A.run(snap(), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
 ok("run: delete *.prob on the store, leave other files (predictions, done)",
    not os.path.exists(prob) and os.path.exists(keep) and os.path.exists(os.path.join(DATA, inf.outputs[0], "MANIFEST.json")))
 ok("temp files already gone: not planned again (taskq plan does not list it, the store is not asked to delete)",
@@ -176,30 +176,30 @@ r = A.RM.store_op("rm", dict(pats=[out + "/scratch/**"]))
 ok("store rm: dir/** deletes every file under the dir, and the dirs once they are empty; the rest stays",
    r["n"] == 2 and r["dirs"] == 0 and not os.path.exists(os.path.join(DATA, out, "scratch")) and there() == [False, False, True, True])
 touch(inf.outputs[0] + "/G-A/b.prob")
-did, stuck = A.run(snap(), tq=lambda n, p: (0, ""), store=lambda what, data: dict(n=0, bytes=0, dirs=2))
+did, stuck = A.run(snap(), tq=lambda steps: {}, store=lambda what, data: dict(n=0, bytes=0, dirs=2))
 ok("run: temp patterns that only hit directories still holding files are reported (advance:temp), not passed over in silence",
    "2 matching directories" in stuck.get(proto.alert_id("advance", "temp", "infer/t0_f0"), ""))
-A.run(snap(), tq=lambda n, p: (0, ""))
+A.run(snap(), tq=lambda steps: {})
 
 # ---- 5. auto, errors ----
 os.remove(os.path.join(DATA, INST["eval/t0_f1"].outputs[0], "report/report.md"))
 cfg.settings()["auto"]["advance"] = False
 calls = []
-did, _ = A.run(snap(), tq=lambda n, p: (calls.append(p["key"]) or (0, "")))
+did, _ = A.run(snap(), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
 ok("advance off in [auto]: add no tasks, only write what would be queued", not calls and "would queue eval/t0_f1" in did)
 cfg.settings()["auto"]["advance"] = True
-did, _ = A.run(snap(), dry=True, tq=lambda n, p: (calls.append(p["key"]) or (0, "")))
+did, _ = A.run(snap(), dry=True, tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
 ok("dry: likewise adds nothing", not calls and "would queue eval/t0_f1" in did)
-did, stuck = A.run(snap(), tq=lambda n, p: (1, "lock timeout"))
+did, stuck = A.run(snap(), tq=lambda steps: {t["id"]: "lock timeout" for t in steps})
 ok("adding to the queue fails: reported", any("eval/t0_f1" in v and "lock timeout" in v for v in stuck.values()))
 import db as D  # noqa: E402
 import events as EV  # noqa: E402
 os.environ["TASKQ_DB"] = os.path.join(fixture.tmpdir(), "taskq.db")
 D.connect(create=True).close()
-A.run(snap(), dry=True, tq=lambda n, p: (0, ""))
+A.run(snap(), dry=True, tq=lambda steps: {})
 _db = D.connect()
 ok("dry run: the results-on-the-store set is not saved", EV.stored(_db) == set())
-A.run(snap(), tq=lambda n, p: (0, ""))
+A.run(snap(), tq=lambda steps: {})
 ok("run: saves the keys whose done files are on the store (taskq status shows unqueued ones as done), not the missing one",
    EV.stored(_db) == A.STORED and "eval/t0_f1" not in A.STORED and len(A.STORED) > 0)
 _db.close()
@@ -235,15 +235,15 @@ todo, stuck = A.plan(snap())
 M.MACHINES[HUB].update(ssh=None, root=hub_root)
 ok("store unreachable: queue nothing, report advance:store", not todo and list(stuck) == [proto.alert_id("advance", "store")])
 
-# ---- 6. really run taskq.py add ----
-rc, out = A.taskq_add(-100, A.queue_params(INST["eval/t0_f1"]))
+# ---- 6. add real steps ----
+errors = A.add_steps([dict(nice=-100, params=A.queue_params(INST["eval/t0_f1"]))])
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], capture_output=True, text=True, env=dict(os.environ, TASKQ_DATA=DATA))
 rows = (S.json_in(r.stdout) or {}).get("tasks") or []
 row = next((t for t in rows if t["key"] == "eval/t0_f1"), None)
-ok(f"taskq.py add really runs: eval/t0_f1 is in the queue, recipe command, with step ({rc} {out[-200:]})",
-   rc == 0 and row is not None and row["recipe"] == "command" and (row.get("spec") or {}).get("step") == "eval"
+ok(f"taskq.add_tasks: eval/t0_f1 is in the queue, recipe command, with step ({errors})",
+   not errors and row is not None and row["recipe"] == "command" and (row.get("spec") or {}).get("step") == "eval"
    and row.get("nice") == -100)
-rc, out = A.taskq_add(-100, A.queue_params(INST["eval/t0_f1"]))
+errors = A.add_steps([dict(nice=-100, params=A.queue_params(INST["eval/t0_f1"]))])
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], capture_output=True, text=True, env=dict(os.environ, TASKQ_DATA=DATA))
 ok("same key added again: not duplicated", [t["key"] for t in S.json_in(r.stdout)["tasks"]].count("eval/t0_f1") == 1)
 sp = S.resolve("command", S.parse_kv(S.kv_args("command", A.queue_params(INST["infer/t0_f0"]))[1:]))
@@ -274,5 +274,49 @@ ok("sync: tasks still at the old nice follow; one set by hand and other experime
    A.sync() == ["a/1"] and [t["nice"] for t in HUBQ] == [20, 7, 50])
 ok("sync, next pass: nothing more", A.sync() == [])
 E.load, TQ.read_tasks, TQ.write_tasks = saved
+
+# ---- 8. Invalid steps neither count as stored nor unblock other steps. ----
+fixture.read_tables(fixture.exp_tables(dict(extra="""
+EXPERIMENTS = []
+def st(name, out, done="OK", **kw):
+    return dict(name=name, out=out, env="base", cmd="true", done=done, **kw)
+FINAL = [st("noout", []), st("nodone", "missing", []), st("wrong", "wrong", nice="bad"),
+         st("reads_missing", "reads", inputs="missing/data"), st("later", "later", inputs="reads/report"),
+         st("fine", "unrelated"), st("literal", "literal", "sub[1]/r[1].txt|other?", rerun=True, inputs="new.dat")]
+""")))
+todo, stuck = A.plan(snap())
+ok("bad fields block only the invalid branch, including indirect readers",
+   "fine" in adds(todo) and not {"noout", "nodone", "wrong", "reads_missing", "later"} & (set(adds(todo)) | A.STORED)
+   and all(x in str(stuck) for x in ("noout", "nodone", "wrong")))
+marker = touch("literal/sub[1]/r[1].txt", age=7200)
+other = touch("literal/other?", age=7200)
+keep = [touch("literal/sub1/r1.txt"), touch("literal/other1")]
+touch("new.dat", age=60)
+
+
+def failed_delete(what, data):
+    raise RuntimeError("cannot remove")
+
+
+for op in (failed_delete, lambda what, data: {} if what == "rm" else A.RM.store_op(what, data)):
+    did, stuck = A.run(snap(), tq=lambda steps: {}, store=op)
+    ok("a failed deletion or markers left behind prevent requeue", "literal" not in did and "advance:rerun:literal" in stuck)
+did, stuck = A.run(snap(), tq=lambda steps: {})
+ok("rerun probes and removes only literal paths, including alternatives", "literal" in did
+   and not os.path.exists(marker) and not os.path.exists(other) and all(map(os.path.exists, keep)))
+fixture.read_tables(None)
+
+# ---- 9. One queue transaction for independent steps, even with a bad neighbor. ----
+batch = [dict(nice=n, params=dict(key=f"batch/{n}", cmd="true", out=f"batch/{n}", env="base", done=["DONE"])) for n in range(20)]
+batch.append(dict(nice=0, params=dict(batch[0]["params"], key="bad/name", out="../bad")))
+queries = []
+TQ.ST().conn().set_trace_callback(queries.append)
+try:
+    errors = A.add_steps(batch)
+finally:
+    TQ.ST().conn().set_trace_callback(None)
+ok("20 adds share one transaction, retain nice, and one bad task does not block the rest",
+   set(errors) == {"bad/name"} and queries.count("BEGIN IMMEDIATE") == 1 and sum(" FROM task" in q for q in queries) <= 2
+   and [t["nice"] for t in TQ.read_tasks() if t["key"].startswith("batch/")] == list(range(20)), errors)
 
 fixture.finish()

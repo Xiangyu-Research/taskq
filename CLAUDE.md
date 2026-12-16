@@ -1,8 +1,7 @@
 # Notes for Claude Code: changing the taskq core
 
-taskq is a general task scheduler (the hub queue lives on the hub; executors join through the machine table). A project uses it only
-through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins dir and the command line; structure, commands and conventions are in
-`README.md` and `queue/README.md`.
+taskq is a general task scheduler (the hub queue lives on the hub; executors join through the machine table). Use `taskq submit DIR` or `taskq submit FILE.toml` with account settings in `~/.taskq`.
+Legacy project support and migration are described in `README.md` and `queue/README.md`.
 
 ## Sync and release
 
@@ -24,7 +23,7 @@ through a project file (`.taskq.toml`), a config dir (`machines.py`), a plugins 
 
 - `skills/taskq-*` are Claude Code skills, held to the same rule as the core (`test_core_clean.py` scans them): nothing about a specific
   project or machine. Project specifics go in that project's `.claude/taskq/<add|check|ship|slurm>.md`; site specifics (machines,
-  operations) go in `~/.config/taskq/notes/<same name>`. Skills and `skills/link.sh` are not in executor bundles, so changing them
+  operations) go in `~/.taskq/config/notes/<same name>`. Skills and `skills/link.sh` are not in executor bundles, so changing them
   does not change the bundle. When a command or convention they mention changes, update them too.
 
 ## Tests
@@ -48,7 +47,7 @@ Each file runs at the core root with its own temp HOME and an environment holdin
 `TQTEST_*` settings for optional tests. Tests use a fake ssh;
 `test_real_ssh.py` sends the core's ssh commands through a real sshd instead when `TQTEST_SSH_HOST` names one that logs into this same
 machine as this user with key auth (an alias in `~/.ssh/config` works), and skips otherwise. One result line per file (result, seconds,
-count of "PASS:" lines, skip reason) is written to `~/.cache/taskq-test/report.tsv`, and each file's output to `log_<file>.txt` in the
+count of "PASS:" lines, skip reason) is written to `~/.taskq/tmp/tests/report.tsv`, and each file's output to `log_<file>.txt` in the
 same dir; a file that fails also leaves a copy in `log_<file>.fail.txt`, which only its next failure replaces. Tests missing numpy, rsync etc. exit 77 and count as skipped; a file that leaves out only some checks prints a `SKIP:`
 line for each, and the reasons go in its note. Exit codes: 0 all pass (or skip), 1 some failed, 2 no matching tests.
 
@@ -65,7 +64,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 <!-- tests -->
 | changed | run |
 |---|---|
-| `bin/taskq`, `monitor/wait.py` | `test_cli.py`, `test_cli_json.py`, `test_readme.py` |
+| `install.sh`, `deploy/hub/entry.sh`, `bin/taskq`, `queue/layout.py`, `monitor/wait.py` | `test_install.sh`, `test_layout.py`, `test_cli.py`, `test_cli_json.py`, `test_readme.py` |
 | `monitor/show.py` | `test_show.py`, `test_relay_store.py`, `test_ws.py` |
 | `README.md`, `queue/README.md`, `CLAUDE.md`, `queue/schema.py` | `test_readme.py`, `test_check.py` |
 | `queue/proto.py` | `test_protocol.py`, `test_core_clean.py`, then the full suite |

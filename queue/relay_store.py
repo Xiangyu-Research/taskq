@@ -47,8 +47,9 @@ def cold_of(st, name):
 def warm(st, name, paths):
     """Take every cold path overlapping paths (same, parent or child) out of cold (call inside update_state's fn) → those paths."""
     cold = cold_of(st, name)
+    paths = set(paths)
     anc = ancestors(paths)
-    hit = [p for p in cold if overlaps(p, set(paths), anc)]
+    hit = [p for p in cold if overlaps(p, paths, anc)]
     for p in hit:
         cold.pop(p)
     if not cold:

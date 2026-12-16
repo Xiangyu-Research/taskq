@@ -77,8 +77,8 @@ T18CMP = dict(name="t18cmp", label="follow-up comparison", env="base", device="c
 
 # ---------------- after all experiments: redo when an input is newer than the output ----------------
 FINAL = [dict(name="compare_all", label="comparison table", env="base", device="cpu", rerun=True,
-              cmd=PY + "compare_all.py --out {data}/demo/analysis/compare/all",
-              out="demo/analysis/compare/all", done="compare_all.rec.json",
+              cmd=PY + "compare_all.py --out {data}/demo/compare/all",
+              out="demo/compare/all", done="compare_all.rec.json",
               inputs=["demo/analysis/*/*/paired", "demo/analysis/*/*/" + ENS_TAG])]
 
 STEPS = {s["name"]: s for s in [INFER, EVAL, LPROB, EDIT, OOF, PAIRED, ENS, P1, P2, P2CMP, T18CMP]}
