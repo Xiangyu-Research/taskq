@@ -144,7 +144,7 @@ class Box:
             return send(h, 404)
         m = seg[2]
         key = read_key(self.d, m)
-        ts, nonce, sig = (h.headers.get(x, "") for x in ("X-Agent-Ts", "X-Agent-Nonce", "X-Agent-Sig"))
+        ts, nonce, sig = (h.headers.get(x, "") for x in (A.H_TS, A.H_NONCE, A.H_SIG))
         now = time.time()
         if not key or not ts.isdigit() or abs(now - int(ts)) > P.AGENT_SKEW or not re.fullmatch(r"[0-9a-f]{32}", nonce) or \
                 not A.hmac.compare_digest(sig, A.sign(key, "req", m, ts, nonce, method, h.path, A.sha256(body))) or \
@@ -152,9 +152,9 @@ class Box:
             return send(h, 403)
         mb = lambda *p: mailbox(self.d, m, *p)  # noqa: E731
         touch(mb("seen"))
-        if h.headers.get("X-Agent-Info"):
+        if h.headers.get(A.H_INFO):
             try:
-                self.note(m, json.loads(h.headers["X-Agent-Info"]), now)
+                self.note(m, json.loads(h.headers[A.H_INFO]), now)
             except ValueError:
                 pass
         op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
@@ -172,15 +172,15 @@ class Box:
                     with open(mb("run", f), "rb") as fh:
                         spec = fh.read()
                     try:
-                        return send(h, 200, spec, {"X-Agent-Code": sha})
+                        return send(h, 200, spec, {A.H_CODE: sha})
                     except OSError:  # the agent went away while it waited: leave the command for the next poll
                         os.rename(mb("run", f), mb("inbox", f))
                         return
                 if time.time() >= end:
-                    return send(h, 204, b"", {"X-Agent-Code": sha})
+                    return send(h, 204, b"", {A.H_CODE: sha})
                 time.sleep(0.05)
         if op == "code" and method == "GET":
-            return send(h, 200, code, {"X-Sig": A.sign(key, "code", m, sha)})
+            return send(h, 200, code, {A.H_DATA_SIG: A.sign(key, "code", m, sha)})
         if op == "alive" and method == "POST":
             try:
                 ids = [i for i in json.loads(body.decode()) if isinstance(i, str) and ID_RE.fullmatch(i)]
@@ -205,8 +205,8 @@ class Box:
                     fh.seek(off)
                     b = fh.read(min(A.CHUNK, size - off))
             last = int(eof and off + len(b) >= size)
-            return send(h, 200, b, {"X-Eof": str(last), "X-Cancel": str(int(cancel)),
-                                    "X-Sig": A.sign(key, "in", m, cid, off, A.sha256(b), last)})
+            return send(h, 200, b, {A.H_EOF: str(last), A.H_CANCEL: str(int(cancel)),
+                                    A.H_DATA_SIG: A.sign(key, "in", m, cid, off, A.sha256(b), last)})
         if op == "out" and method == "POST" and q.get("s") in ("out", "err"):
             p, off = mb("run", f"{cid}.{q['s']}"), int(q.get("off", "-1"))
             size = os.path.getsize(p) if os.path.exists(p) else 0
@@ -285,16 +285,20 @@ def tunnel():
     return T
 
 
+def common():
+    import common as C
+    return C
+
+
 def server(start=True):
     """→ (server dir, ensured): make sure the file server runs (it serves the mailbox) when start."""
     T = tunnel()
     d = T.srv_dir()
     if not start:
         return d, True
-    bind = os.environ.get("TUNNEL_BIND") or T.here()["transfer"][1]
     import contextlib
     with contextlib.redirect_stdout(sys.stderr):  # xssh's stdout is the command's output
-        return d, T.ensure_server(bind, d, T.server_key(d))
+        return d, T.ensure_server(T.bind(), d, T.server_key(d))
 
 
 def agent_machines():
@@ -336,7 +340,7 @@ def parse_ssh(argv):
 
 
 def real_ssh(argv):
-    p = os.environ.get("TASKQ_REAL_SSH", "ssh")
+    p = common().real_ssh_argv()[0]
     os.execvp(p, [p, *argv])
 
 
@@ -350,8 +354,7 @@ def xssh_main(argv):
         name = opts.get("machine") or (host if host in M.MACHINES else None)
         mailbox_here = M.whoami() == M.store()  # agents call the file service on the store: only there can their mailbox be used
         if name is None:
-            bare = host.split("@", 1)[-1]
-            name = next((n for n, m in ag.items() if m.get("ssh") in (host, bare)), None)
+            name = M.by_ssh(host, ag)
             if name is None or not mailbox_here:
                 real_ssh(argv)
         elif name not in M.MACHINES:
@@ -508,7 +511,7 @@ if sys.version_info < (3, 6):
     sys.exit("python %s is too old for the agent (3.6+)" % sys.version.split()[0])
 d = json.load(sys.stdin)
 h = os.environ.get("TASKQ_AGENT_HOME") or os.path.expanduser("~")
-p = os.path.join(h, ".local", "share", "taskq", "agent.py")
+p = os.path.join(h, d["path"])
 c = os.path.join(h, ".config", "taskq")
 os.makedirs(os.path.dirname(p), exist_ok=True)
 os.makedirs(c, mode=0o700, exist_ok=True)
@@ -541,8 +544,7 @@ def no_bootstrap(name):
     if not ent.get("ssh"):
         return (f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started from here; "
                 f"on {name} its crontab line starts it every minute (agent.py ensure {name})")
-    if ent.get("ssh_master") and subprocess.run([os.environ.get("TASKQ_REAL_SSH", "ssh"), "-O", "check", ent["ssh"]],
-                                                capture_output=True, timeout=30).returncode:
+    if ent.get("ssh_master") and not common().master_up(ent["ssh"]):
         return (f"its persistent ssh connection ({ent['ssh']}) is down, and opening another would sign in again (repeated sign-ins "
                 f"can lock the account): open it on this machine first, then try again")
     return None
@@ -554,8 +556,7 @@ def on(name, script, inp, timeout=120):
     why = no_bootstrap(name)
     if why:
         raise NoBootstrap(why)
-    cmd = [os.environ.get("TASKQ_REAL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-           tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
+    cmd = [*common().real_ssh_argv(), tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
     return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
 
 
@@ -579,7 +580,8 @@ def install(name, cron=True):
     t0 = time.time()
     script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
     try:
-        r = on(name, script, json.dumps(dict(code=code_bytes().decode(), machine=name, cron=cron, conf=dict(machine=name, url=url, key=key))))
+        r = on(name, script, json.dumps(dict(code=code_bytes().decode(), path=A.CODE_REL, machine=name, cron=cron,
+                                             conf=dict(machine=name, url=url, key=key))))
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2
@@ -592,14 +594,14 @@ def install(name, cron=True):
             print(f"{name}: agent calling the hub ({url})")
             return 0
         time.sleep(0.5)
-    print(f"{name}: agent started but has not called the hub within 60s ({url}); see ~/.local/state/taskq/agent-{name}.log there",
+    print(f"{name}: agent started but has not called the hub within 60s ({url}); see ~/{os.path.relpath(A.log_path(name), A.home())} there",
           file=sys.stderr)
     return 1
 
 
 def start(name):
     try:
-        r = on(name, f"exec \"$(command -v python3)\" ~/.local/share/taskq/agent.py ensure {shlex.quote(name)}", "")
+        r = on(name, f"exec \"$(command -v python3)\" ~/{A.CODE_REL} ensure {shlex.quote(name)}", "")
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2

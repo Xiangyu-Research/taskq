@@ -7,6 +7,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,11 @@ def bad(query):
         return str(e)
     return None
 
+
+js = open(os.path.join(HERE, "ui", "app.js")).read()
+api, speaks = re.search(r'\bAPI = "([^"]*)"', js), re.search(r"\bSPEAKS = (\d+)", js)
+ok("app.js speaks the hub API proto.py defines (its own copy, so a stale cached page is caught): SPEAKS and API",
+   api and speaks and int(speaks.group(1)) == P.API_VERSION and api.group(1) == P.API_PATH, (api and api.group(1), speaks and speaks.group(1)))
 
 # ---------------- the query ----------------
 ok("parameters: none for an empty query; names and values decoded (UTF-8, + is a space) in the order given",

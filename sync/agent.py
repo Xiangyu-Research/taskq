@@ -7,10 +7,11 @@ protocol is in the README ("Agents").
     agent.py ensure <machine>        start the agent in the background unless one already runs (cron, every minute)
     agent.py run <machine>           the agent itself (foreground; holds the lock)
     agent.py cron <machine> <python> [<agent.py>]  the one crontab line that keeps the agent running (marked "# taskq-agent
-                                     <machine>"; replaces older lines with that mark); <agent.py> defaults to this file
+                                     <machine>"; replaces older lines with that mark); <agent.py> defaults to the installed one
+    agent.py path                    print where the agent is installed (~/.local/share/taskq-agent/agent.py)
     agent.py clock <machine>         set this machine's clock from stdin: JSON [[when, shell command], ...]
     agent.py stop <machine>          stop the running agent
-    agent.py selftest                exit 0 (an update is checked with it before it replaces this file)
+    agent.py selftest                exit 0 (an update is checked with it before it is installed)
 
 Clock: besides running the hub's commands, the agent runs this machine's own timed commands (taskq site setup writes them:
 the project's cron entries in .taskq.toml, @reboot boot steps), so nothing else is in crontab.
@@ -42,6 +43,8 @@ import urllib.parse
 import uuid
 
 UA = "xfer/1"
+H_TS, H_NONCE, H_SIG, H_INFO, H_CODE = "X-Agent-Ts", "X-Agent-Nonce", "X-Agent-Sig", "X-Agent-Info", "X-Agent-Code"
+H_DATA_SIG, H_EOF, H_CANCEL = "X-Sig", "X-Eof", "X-Cancel"
 WAIT = int(os.environ.get("TASKQ_AGENT_WAIT", 25))  # seconds a long poll may hang on the hub (well inside Cloudflare's 100)
 ALIVE_EVERY = float(os.environ.get("TASKQ_AGENT_ALIVE", 10))  # seconds between reports of running commands
 SKEW = 900  # a command older than this (by the hub's clock) is refused: a replay, or the caller gave up long ago
@@ -50,6 +53,7 @@ MARK = "# taskq-agent"
 CATCHUP = 600  # seconds: after a gap (agent down, machine asleep), clock entries due within this long still run, once each
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+CODE_REL = os.path.join(".local", "share", "taskq-agent", "agent.py")
 
 
 def sign(key, *parts):
@@ -62,6 +66,10 @@ def sha256(b):
 
 def home():
     return os.environ.get("TASKQ_AGENT_HOME") or os.path.expanduser("~")
+
+
+def code_path():
+    return os.path.join(home(), CODE_REL)
 
 
 def conf_path(m):
@@ -128,8 +136,8 @@ class Http:
         full = self.prefix + path
         for attempt in (0, 1):
             ts, nonce = str(int(time.time())), uuid.uuid4().hex
-            h = {"User-Agent": UA, "Content-Length": str(len(body)), "X-Agent-Ts": ts, "X-Agent-Nonce": nonce,
-                 "X-Agent-Sig": sign(self.key, "req", self.m, ts, nonce, method, full, sha256(body))}
+            h = {"User-Agent": UA, "Content-Length": str(len(body)), H_TS: ts, H_NONCE: nonce,
+                 H_SIG: sign(self.key, "req", self.m, ts, nonce, method, full, sha256(body))}
             h.update(headers or {})
             try:
                 c = self.conn(timeout)
@@ -185,12 +193,12 @@ class Command:
                     continue
                 if st != 200:
                     return
-                eof = h.get("x-eof") == "1"
-                if not hmac.compare_digest(h.get("x-sig", ""), sign(self.a.key, "in", self.a.m, self.id, off, sha256(b), int(eof))):
+                eof = h.get(H_EOF.lower()) == "1"
+                if not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.a.key, "in", self.a.m, self.id, off, sha256(b), int(eof))):
                     log("%s: stdin chunk with a bad signature, stopping the command" % self.id)
                     self.kill()
                     return
-                if h.get("x-cancel") == "1":
+                if h.get(H_CANCEL.lower()) == "1":
                     self.kill()
                     return
                 while b:
@@ -271,7 +279,7 @@ class Agent:
                 ids = list(self.running)
             try:
                 st, _, b = self.http.call("POST", "/alive", body=json.dumps(ids).encode(), timeout=60,
-                                          headers={"X-Agent-Info": self.info()})
+                                          headers={H_INFO: self.info()})
                 if st == 200:
                     for cid in json.loads(b.decode()).get("cancel", []):
                         c = self.running.get(cid)
@@ -303,13 +311,14 @@ class Agent:
             self.http.call("POST", "/done/%s?rc=255" % cid)
 
     def update(self, want):
-        """The hub has another agent.py (sha want): fetch it, check it, replace this file and exec it. Only when idle."""
+        """The hub has another agent.py (sha want): fetch it, check it, install it (code_path) and exec it. Only when idle."""
         st, h, b = self.http.call("GET", "/code", timeout=120)
-        if st != 200 or sha256(b) != want or not hmac.compare_digest(h.get("x-sig", ""), sign(self.key, "code", self.m, want)):
+        if st != 200 or sha256(b) != want or not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.key, "code", self.m, want)):
             log("update to %s refused (status %s, digest or signature wrong)" % (want[:12], st))
             return False
-        me = os.path.abspath(__file__)
+        me = code_path()
         tmp = me + ".new"
+        os.makedirs(os.path.dirname(me), exist_ok=True)
         with open(tmp, "wb") as f:
             f.write(b)
         if subprocess.call([sys.executable, tmp, "selftest"]) != 0:
@@ -327,7 +336,7 @@ class Agent:
         log("agent %s up (pid %d, sha %s, hub %s)" % (self.m, os.getpid(), self.sha[:12], self.url))
         while True:
             try:
-                st, h, b = self.http.call("GET", "/next?wait=%d" % WAIT, headers={"X-Agent-Info": self.info()})
+                st, h, b = self.http.call("GET", "/next?wait=%d" % WAIT, headers={H_INFO: self.info()})
             except (OSError, http.client.HTTPException) as e:
                 log("hub unreachable (%s), retrying in %ds" % (e, pause))
                 time.sleep(pause)
@@ -342,7 +351,7 @@ class Agent:
                 self.accept(json.loads(b.decode()))
             elif st != 204:
                 time.sleep(5)
-            want = h.get("x-agent-code")
+            want = h.get(H_CODE.lower())
             if want and want != self.sha and want != refused and not self.running:
                 if not self.update(want):
                     refused = want
@@ -548,7 +557,7 @@ def ensure(m):
 
 
 def cron(m, py, me=None):
-    me = me or os.path.abspath(__file__)
+    me = me or code_path()
     tag = "%s %s" % (MARK, m)
     r = subprocess.Popen(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = r.communicate()
@@ -577,6 +586,9 @@ def stop(m):
 
 def main(argv):
     if argv[:1] == ["selftest"]:
+        return 0
+    if argv == ["path"]:
+        print(code_path())
         return 0
     if len(argv) >= 2 and argv[0] == "run":
         fd = hold_lock(argv[1])

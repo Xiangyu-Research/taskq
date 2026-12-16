@@ -755,7 +755,7 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   cannot inject commands.
 - Install: `taskq site agent install <machine>` (on the hub; the one step that still uses ssh, so a machine without ssh keeps
   the agent it has: install refuses there; for a machine with `ssh_master` it refuses while that persistent connection is down,
-  since opening another would sign in again) puts `~/.local/share/taskq/agent.py` and the key there, adds one crontab line (every minute: start it unless it
+  since opening another would sign in again) puts `~/.local/share/taskq-agent/agent.py` and the key there, adds one crontab line (every minute: start it unless it
   runs) and starts it. Then set `agent=True` for that machine in the machine table. The agent updates itself: when the
   hub's `agent.py` differs, it fetches it, checks signature and digest, runs its selftest and restarts on it while idle.
 - Status: `taskq site agent status` (last call, host, python, version); an agent that has not called for `AGENT_REVIVE` is started

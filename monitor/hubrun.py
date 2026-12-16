@@ -67,8 +67,8 @@ def setup():
 
 def transfer(me):
     import mtab as M
-    t = M.machine(me).get("transfer")
-    return t[1] if t else None
+    import tunnel as T
+    return T.bind() if M.machine(me).get("transfer") else None
 
 
 def server(bind):

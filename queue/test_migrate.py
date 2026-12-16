@@ -166,7 +166,7 @@ if DRIVER:
         install_fake(migrate)
     sys.exit(migrate.main(sys.argv[2:]))
 
-os.environ["TASKQ_SSH"] = FAKE_SSH
+os.environ.update(TASKQ_SSH=FAKE_SSH, TASKQ_REAL_SSH=FAKE_SSH)
 import common as C  # noqa: E402
 import migrate as MG  # noqa: E402
 import db as DB  # noqa: E402

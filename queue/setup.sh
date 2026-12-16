@@ -56,10 +56,10 @@ if [[ -n $entry && -n $mine ]]; then
 fi
 printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t", 1) for l in sys.stdin if l.strip()]))' \
     | python3 "$CORE/sync/agent.py" clock "$me"
-AG=${TASKQ_AGENT_HOME:-$HOME}/.local/share/taskq/agent.py hub=
+AG=$(python3 "$CORE/sync/agent.py" path) hub=
 [[ " $($M names hub) " == *" $me "* ]] && hub=1
 if [[ -z $hub && -f $AG ]] && command -v crontab > /dev/null; then
-    python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)" "$AG"
+    python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)"
     python3 "$AG" ensure "$me" || echo "$me: the agent did not start" >&2
 fi
 if [[ -n $hub ]]; then echo "$me: the hub, its clock runs under taskq hub run"

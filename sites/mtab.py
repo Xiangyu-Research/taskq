@@ -51,6 +51,12 @@ def machine(name):
     return schema.defaults(schema.MACHINE_FIELDS, MACHINES[name])
 
 
+def by_ssh(host, among=None):
+    """The machine whose ssh entry is host (with or without user@), among these names (default all); None when none is."""
+    hosts = (host, host.split("@", 1)[-1])
+    return next((n for n in (MACHINES if among is None else among) if MACHINES[n].get("ssh") in hosts), None)
+
+
 def label(name):
     """The machine's label; a name not in the table as it is."""
     return MACHINES[name]["label"] if name in MACHINES else name

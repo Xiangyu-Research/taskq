@@ -46,7 +46,7 @@ FAKE = os.path.join(T, "fake_ssh")
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
 PORT = fixture.free_port(14000, 20000)  # not from bind(0): see fixture.free_port
-os.environ.update(TASKQ_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
+os.environ.update(TASKQ_SSH=FAKE, TASKQ_REAL_SSH=FAKE, TUNNEL_URL=f"http://127.0.0.1:{PORT}", TUNNEL_BIND=f"127.0.0.1:{PORT}",
                   TUNNEL_POLL="0.1", TUNNEL_LOCK=os.path.join(T, "lock"),
                   TASKQ_LAST=os.path.join(T, "last"),
                   PATH=BIN + ":" + os.environ["PATH"])

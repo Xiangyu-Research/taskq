@@ -12,6 +12,7 @@ place are stand-ins, so nothing is started and no machine is contacted.
 import fcntl
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -226,5 +227,20 @@ finally:
     HR.os.execv, HR.time, HR.subprocess.run = real_execv, real_time, real_run
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+os.environ["TUNNEL_BIND"] = "127.0.0.1:1"
+try:
+    ok("the file server's bind: TUNNEL_BIND wins over the machine table, as for health and xssh",
+       HR.transfer("hub") == "127.0.0.1:1", HR.transfer("hub"))
+finally:
+    del os.environ["TUNNEL_BIND"]
+ok("without it, the hub's transfer bind", HR.transfer("hub") == mtab.machine("hub")["transfer"][1], HR.transfer("hub"))
+
+DEPLOY = os.path.join(os.path.dirname(HERE), "deploy", "hub")
+used = set(re.findall(r"\$\{(HUB_[A-Z_]+)", open(os.path.join(DEPLOY, "docker-compose.yml")).read()))
+example = set(re.findall(r"^#?\s*(HUB_[A-Z_]+)=", open(os.path.join(DEPLOY, ".env.example")).read(), re.M))
+table = {v for ln in open(os.path.join(DEPLOY, "README.md")) if ln.startswith("| `") for v in re.findall(r"`(HUB_[A-Z_]+)`", ln.split("|")[1])}
+ok("deploy/hub: every ${HUB_*} docker-compose.yml reads is in .env.example and in the README's .env table",
+   used and not used - example and not used - table, (sorted(used - example), sorted(used - table)))
 
 fixture.finish()

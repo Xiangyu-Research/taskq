@@ -65,13 +65,12 @@ def unreachable(name):
     if name == M.whoami():
         return None
     if m.get("agent"):
-        argv, why = [C.XSSH, "--machine", name, "-O", "check"], "its agent has not called lately"
-    elif m.get("ssh_master") and m.get("ssh"):
-        argv, why = C.ssh_argv()[:1] + ["-O", "check", m["ssh"]], "its persistent ssh connection is down"
-    else:
-        return None
-    import subprocess
-    return why if subprocess.run(argv, capture_output=True, timeout=30).returncode else None
+        import subprocess
+        down = subprocess.run([C.XSSH, "--machine", name, "-O", "check"], capture_output=True, timeout=30).returncode
+        return "its agent has not called lately" if down else None
+    if m.get("ssh_master") and m.get("ssh"):
+        return None if C.master_up(m["ssh"]) else "its persistent ssh connection is down"
+    return None
 
 
 def current_bundle(name):
