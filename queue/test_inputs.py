@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -193,14 +194,12 @@ def corrupt(f):
     return _md5(f)
 
 
-I.md5_of = corrupt
-try:
+# This copy runs in-process, so the child processes' STAGE_KEEP_GB=0 does not apply.
+with patch.object(I, "KEEP_GB", 0), patch.object(I, "md5_of", corrupt):
     rc, out = inproc(I.copy, L9, "k9")
-finally:
-    I.md5_of = _md5
 ok("MD5 mismatch: the file is not used, the view still points at the original, reported, no temp file left", rc == 0
    and "6/7 files" in out and "1 were not copied" in out and "MD5" in out and real_of(L9, "k9", BAD) == os.path.join(V, BAD)
-   and not os.path.exists(loc(L9, BAD)) and not any(f.endswith(".tmp") for d, _, fs in os.walk(L9) for f in fs))
+   and not os.path.exists(loc(L9, BAD)) and not any(f.endswith(".tmp") for d, _, fs in os.walk(L9) for f in fs), out)
 ok("MD5 mismatch: the other files switch to local copies", all(os.readlink(at(L9, "k9", r)) == loc(L9, r) for r in files if r != BAD))
 
 _kill = I.os.kill
