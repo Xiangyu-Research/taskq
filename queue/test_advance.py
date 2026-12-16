@@ -13,7 +13,6 @@ dir; store operations (done, probe, rm) really run site_ops.py.
   6. adding to the queue really runs taskq.py add (temp state dir); queued tasks carry step, key is the instance id.
     python3 queue/test_advance.py
 """
-import json
 import os
 import subprocess
 import sys
@@ -39,14 +38,7 @@ ok = fixture.ok
 DATA = fixture.tmpdir()
 M.MACHINES[M.hub()]["data"] = DATA
 HUB = M.hub()
-# code/current in the store's root (the hub entry, local) is a hand-built bundle: this core is at proto.BUNDLE_CORE and
-# .taskq.toml points to the test config and plugins; it runs with python3 from PATH (the one running the tests). The data
-# dir is passed by store_op (M.data())
-CUR = os.path.join(os.environ["HOME"], "demo_root", proto.ROOT["current"])
-os.makedirs(os.path.dirname(os.path.join(CUR, proto.BUNDLE_CORE)))
-os.symlink(os.path.dirname(HERE), os.path.join(CUR, proto.BUNDLE_CORE))
-with open(os.path.join(CUR, ".taskq.toml"), "w", encoding="utf-8") as f:
-    f.write(f"config = {json.dumps(os.environ['TASKQ_CONFIG'])}\nplugins = {json.dumps([fixture.PLUGINS])}\n")
+fixture.store_bundle(os.path.join(os.environ["HOME"], "demo_root"))
 INST = FC.build().instances
 
 

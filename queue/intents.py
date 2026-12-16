@@ -200,7 +200,7 @@ def remove(keys, dry):
 
 def rm_exp(a):
     if _hub_only("rm --exp"):
-        return 2
+        return proto.EXIT["no_queue"]
     import experiments as E
     e = E.experiment(a.exp)
     want = {}
@@ -226,7 +226,7 @@ def rm_exp(a):
 
 def cmd_move(a):
     if _hub_only("move"):
-        return 2
+        return proto.EXIT["no_queue"]
     t = _hub().get(a.key)
     if t is None:
         print(f"not in queue: {a.key}", file=sys.stderr)

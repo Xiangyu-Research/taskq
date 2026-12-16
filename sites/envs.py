@@ -117,7 +117,7 @@ def state_dir(m):
 
 def spec_activation(name, env):
     """Activation of an env built from its spec under env_root (a venv's base)."""
-    return "\n".join([DEACT, f"source {sh_path(M.env_root(name))}/{shlex.quote(env)}/.activate"])
+    return "\n".join([DEACT, f"source {sh_path(M.env_root(name))}/{shlex.quote(env)}/{proto.ENV_ACTIVATE}"])
 
 
 def heredoc(tag, text):
@@ -247,11 +247,11 @@ def build_script(name, env, v=None, store=None, drop=False):
          "done " + heredoc("FILES_EOF", "\n".join(rows)),
          'cat > "$T/req.txt" ' + heredoc("REQ_EOF", "\n".join(req)),
          'if [[ ! -e $P/.built && $(readlink "$ROOT/$N" || true) != "$(basename "$P")" ]]; then rm -rf "$P"; fi']
-    own = f'printf \'%s\\n\' {shlex.quote(DEACT)} "export PATH=\\"$P/bin:\\$PATH\\"" > "$P/.activate"'
+    own = f'printf \'%s\\n\' {shlex.quote(DEACT)} "export PATH=\\"$P/bin:\\$PATH\\"" > "$P/{proto.ENV_ACTIVATE}"'
     if sp.get("base"):
         act = spec_activation(name, sp["base"])
         L += [act, 'if [[ ! -x $P/bin/python ]]; then python3 -m venv --system-site-packages "$P"; fi',
-              f'printf \'%s\\n\' {shlex.quote(act)} "source \'$P/bin/activate\'" > "$P/.activate"']
+              f'printf \'%s\\n\' {shlex.quote(act)} "source \'$P/bin/activate\'" > "$P/{proto.ENV_ACTIVATE}"']
     elif lk.get("python"):
         L += [DEACT, f'if [[ ! -x $P/bin/python3 ]]; then mkdir -p "$P" && tar -xzf "$T/python/{lk["python"]["fn"]}" -C "$P" '
                      f'--strip-components=1; fi',
@@ -261,7 +261,7 @@ def build_script(name, env, v=None, store=None, drop=False):
               'export MAMBA_ROOT_PREFIX="$T/mamba" CONDA_PKGS_DIRS="$T/pkgs"',
               'if [[ ! -d $P/conda-meta ]]; then "$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null; fi',
               own]
-    L += ['source "$P/.activate"']
+    L += [f'source "$P/{proto.ENV_ACTIVATE}"']
     if lk.get("pip"):
         L += ['python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
               '--find-links "$T/wheels" -r "$T/req.txt"']
@@ -350,10 +350,9 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
         return 1, f"{name} has no space, did not build {env}: needs {r['need'] / 1e9:.1f} GB, {r['free'] / 1e9:.1f} GB free"
     if not relay:
         return go()
-    import relay_transfer as RT
     try:
         bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
-                                timeout=RT.MOVE_TIMEOUT, say=say)
+                                timeout=proto.MOVE_TIMEOUT, say=say)
         if bad:
             fns = {pkg_rel(x["sha256"]): x["fn"] for x in lock_items(lk)}
             raise RuntimeError(f"{len(bad)} of {len(files)} not transferred: {', '.join(sorted(fns.get(r, r) for r in bad)[:5])}")

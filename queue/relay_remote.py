@@ -146,7 +146,7 @@ def run_lines(argv, input, timeout, say):
     for th in ths:
         th.join(10)
     if rc is None:
-        return 124, "".join(out), "".join(err) + f"\ntimed out after {timeout} s"
+        return proto.EXIT["timeout"], "".join(out), "".join(err) + f"\ntimed out after {timeout} s"
     return rc, "".join(out), "".join(err)
 
 

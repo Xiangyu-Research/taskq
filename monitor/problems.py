@@ -174,7 +174,7 @@ def main(argv):
                 print(e, file=sys.stderr)
                 return 2
     if cfg.refuse_in_task(f"problems {a.cmd}", D.path()):
-        return 2
+        return proto.EXIT["no_queue"]
     db = open_db()
     if db is None or not D.writable(db):
         print(f"taskq: cannot write the database at {D.path()} (on a network file system, or created by a newer taskq)", file=sys.stderr)

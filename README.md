@@ -225,7 +225,7 @@ Exit codes (`proto.EXIT`):
 | command | exit codes |
 |---|---|
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
-| `taskq show`, `set`, `stop`, `nice`, `add --exp` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
+| `taskq show`, `set`, `stop`, `nice`, `add --exp`, `dag` | 4 not in the queue (or experiment table) (several keys: 4 when any is missing) |
 | `taskq add` | 2 a spec it cannot read (`--update-only`: one line starting `cannot replace: ` for each) |
 | `taskq submit` | 0 queued (or shown, `-n`); 2 the workspace cannot be queued (the reason on one line: no pipeline file, a field, an env file that is missing or does not lock, a link that cannot be sent, a name, its place, a cycle through `after` and links, a pipeline file there already with `--cmd`, a dir the hub does not see); 3 one of its steps is in the hub queue and not done, or the step to queue is there as done though its done marker is missing; 6 every step is done |
 | `taskq patch` | 0 sent (or nothing changed, or shown with `-n`); 1 the executor cannot be reached, a file did not arrive, or the code in use there cannot patch yet (try again once it switches bundle); 2 a named file is not in the workspace, or the hub does not see a path it names; 3 nothing to patch (no step out, the step finished there) or a file was kept because the step changed it over there |

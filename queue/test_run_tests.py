@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for run_tests.py (taskq self test): small test files in a temp dir run through run_one: pass with PASS lines and
-unittest's count, exit 77 = skip with its SKIP: reason, a passing file's SKIP: lines in its note, failure, timeout (the file's
-process group is stopped, its background child too), needs-gpu, files written to HOME; the environment holds only PATH, LANG,
-HOME, TMPDIR and TQTEST_* settings; discover and patterns.
+unittest's count, exit 77 = skip with its SKIP: reason, a passing file's SKIP: lines in its note, failure (its log kept as
+log_<file>.fail.txt), timeout (the file's process group is stopped, its background child too), needs-gpu, files written to
+HOME; the environment holds only PATH, LANG, HOME, TMPDIR and TQTEST_* settings; discover and patterns.
     python3 queue/test_run_tests.py
 """
 import argparse
@@ -51,6 +51,10 @@ res, cnt, note, _ = run("test_c.sh", 'echo "PASS:x"\necho "SKIP:no rsync on PATH
 ok("exit 77: SKIP with the reason from its SKIP: line", (res, note) == (RT.SKIPPED, "no rsync on PATH (copies with it)"))
 res, cnt, note, _ = run("test_d.py", "import sys\nprint('FAIL:x')\nsys.exit(3)\n")
 ok("a failing file: failed (exit code)", res == "failed (3)")
+FAIL_LOG = os.path.join(OUT, RT.log_name(os.path.join(T, "test_d.py"), fail=True))
+res, _, _, text = run("test_d.py", "print('PASS:now')\n")
+ok("a failing file's log is kept as log_<file>.fail.txt, and a later passing run leaves it",
+   res == RT.PASS and "PASS:now" in text and "FAIL:x" in open(FAIL_LOG).read())
 res, _, note, _ = run("test_e.sh", "# needs-gpu\necho PASS:x\n")
 ok("# needs-gpu without --gpu: skipped without running", res == RT.SKIPPED and "GPU" in note)
 res, _, _, _ = run("test_e2.sh", "# needs-gpu\necho PASS:x\n", gpu=True)

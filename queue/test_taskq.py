@@ -31,9 +31,25 @@ import experiments as E  # noqa: E402
 check = fixture.ok
 
 
-def tq(*args):
-    r = fixture.run(os.path.join(HERE, "taskq.py"), *args, env=ENV)
-    return r.returncode, (r.stdout + r.stderr).strip()  # messages go to stderr
+def runner(base, out="joined"):
+    """A function running taskq.py with the env base plus its env= -> (rc, stdout + stderr) (out "joined": messages go to
+    stderr), (rc, stdout, stderr) ("split") or (rc, stdout) ("stdout"); its stdin= is fed to taskq.py."""
+    def run(*args, stdin=None, env=None):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(base, **(env or {})),
+                           capture_output=True, text=True, input=stdin)
+        if out == "split":
+            return r.returncode, r.stdout.strip(), r.stderr.strip()
+        return r.returncode, r.stdout.strip() if out == "stdout" else (r.stdout + r.stderr).strip()
+    return run
+
+
+def status(env, rows=False):
+    """taskq.py status --json with env -> {key: its row} (rows) or {key: (state, note)}."""
+    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=env, capture_output=True, text=True)
+    return {t["key"]: t if rows else (t["state"], t["note"]) for t in taskq.S.json_in(r.stdout)["tasks"]}
+
+
+tq = runner(ENV)
 
 
 def part(ds, tr, f):
@@ -183,9 +199,7 @@ TQ2 = os.path.join(T, "taskq2")
 ENV2 = dict(ENV, TASKQ_DIR=TQ2)
 
 
-def tq2(*args, env=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=env or ENV2, capture_output=True, text=True)
-    return r.returncode, (r.stdout + r.stderr).strip()  # messages go to stderr
+tq2 = runner(ENV2)
 
 
 os.makedirs(TQ2)
@@ -359,9 +373,7 @@ TQ3 = os.path.join(T, "taskq3")
 ENV3 = dict(ENV, TASKQ_DIR=TQ3)
 
 
-def tq3(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=ENV3, capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+tq3 = runner(ENV3, "split")
 
 
 os.makedirs(TQ3)
@@ -463,9 +475,7 @@ os.makedirs(TQ3B)
 open(os.path.join(TQ3B, "tasks.jsonl"), "w").close()
 
 
-def tq3b(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQ3B), capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+tq3b = runner(dict(ENV, TASKQ_DIR=TQ3B), "split")
 
 
 rc, out, _ = tq3b("add", "--exp", "t15g", "--only", "frag=0")
@@ -492,15 +502,12 @@ for k in ks4[:2]:
     write_json(os.path.join(TQ4, "failtail", taskq.safe(k)), dict(time=time.strftime('%F %T'), job="1", log="", lines=[], why="x"))
 
 
-def tq4(*args, root=D4):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQ4, TASKQ_DATA=root),
-                       capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+tq4 = runner(dict(ENV, TASKQ_DIR=TQ4, TASKQ_DATA=D4), "split")
 
 
-rc, out, err = tq4("next", "--worker", "800", "--envs", ALL, root=os.path.join(T, "nosuch"))
+rc, out, err = tq4("next", "--worker", "800", "--envs", ALL, env=dict(TASKQ_DATA=os.path.join(T, "nosuch")))
 check("next: does not claim when the data dir cannot be read (exit code 12, says why)", rc == 12 and "cannot read" in err)
-rc, out, err = tq4("take", "--worker", "res-host", ks4[2], root=os.path.join(T, "nosuch"))
+rc, out, err = tq4("take", "--worker", "res-host", ks4[2], env=dict(TASKQ_DATA=os.path.join(T, "nosuch")))
 check("take: does not claim when the data dir cannot be read", rc == 10 and "cannot read" in out and not os.path.exists(os.path.join(TQ4, "claims", taskq.safe(ks4[2]))))
 rc, out, err = tq4("next", "--worker", "801", "--envs", ALL)
 check("failed tasks do not pause the queue: the one without a failure record is claimed", rc == 0 and out.startswith(ks4[2]))
@@ -514,10 +521,7 @@ os.makedirs(half)
 os.makedirs(D5, exist_ok=True)
 
 
-def tq5(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQ5, TASKQ_DATA=D5),
-                       capture_output=True, text=True)
-    return r.returncode, (r.stdout + r.stderr).strip()  # messages go to stderr
+tq5 = runner(dict(ENV, TASKQ_DIR=TQ5, TASKQ_DATA=D5))
 
 
 rc, out = tq5("next", "--worker", "900", "--envs", ALL)
@@ -556,16 +560,8 @@ with open(os.path.join(TQ6, "tasks.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in rows)
 
 
-def tq6(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQ6, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return r.returncode, (r.stdout + r.stderr).strip()
-
-
-def st6():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQ6, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return {t["key"]: (t["state"], t["note"]) for t in taskq.S.json_in(r.stdout)["tasks"]}
+ENV6 = dict(ENV, TASKQ_DIR=TQ6, TASKQ_DATA=DATA)
+tq6 = runner(ENV6)
 
 
 rc, out = tq6("remove", "nosuch/key")
@@ -577,9 +573,9 @@ with open(os.path.join(TQ6, "tasks.jsonl"), "a") as f:
 rc, out = tq6("next", "--worker", "970", "--envs", ALL, "--device", "cpu", "--exclude", "eval/x/frag_4")
 rc2, out2 = tq6("remove", "free/z")
 check("remove: a claimed task is not removed (exit code 3)", rc == 0 and out.startswith("free/z\n") and rc2 == taskq.REFUSED and "claimed" in out2
-      and "free/z" in st6())
+      and "free/z" in status(ENV6))
 rc, out = tq6("remove", "infer/x/frag_4", "eval/x/frag_4", "nosuch/key")
-s6 = st6()
+s6 = status(ENV6)
 check("remove: several in one batch -> all removed, others untouched; ones already absent are skipped, exit code 0", rc == 0 and "infer/x/frag_4" not in s6
       and "eval/x/frag_4" not in s6 and kt in s6 and "free/z" in s6 and "not in queue: nosuch/key" in out)
 
@@ -593,27 +589,19 @@ with open(os.path.join(TQ7, "tasks.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in r7)
 
 
-def tq7(*args, env=None, stdin=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQ7, TASKQ_DATA=DATA, **(env or {})),
-                       capture_output=True, text=True, input=stdin)
-    return r.returncode, (r.stdout + r.stderr).strip()
-
-
-def st7(d=TQ7):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=d, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
+ENV7 = dict(ENV, TASKQ_DIR=TQ7, TASKQ_DATA=DATA)
+tq7 = runner(ENV7)
 
 
 rc, out = tq7("take", "--worker", "slurm-login", "infer/x/frag_3")
-s7 = st7()
+s7 = status(ENV7, rows=True)
 check("take: assigned -> claimed, records assigned", rc == 0 and s7["infer/x/frag_3"]["assigned"] == "slurm-login"
       and s7["infer/x/frag_3"]["state"] == "claimed")
 rc, out = tq7("take", "--worker", "slurm-login", kt7)
 ci7 = json.load(open(os.path.join(TQ7, "claims", taskq.safe(kt7), "info")))
 ci7["beat"] = time.time() - 30 * 86400
 json.dump(ci7, open(os.path.join(TQ7, "claims", taskq.safe(kt7), "info"), "w"))
-s7 = st7()
+s7 = status(ENV7, rows=True)
 check("take: assigned tasks do not expire (heartbeat 30 days ago still claimed)", rc == 0 and s7[kt7]["state"] == "claimed" and "ttl" not in ci7
       and s7[kt7]["assigned"] == "slurm-login")
 rc, out = tq7("take", "--worker", "slurm-login", kt7)
@@ -637,23 +625,21 @@ with open(os.path.join(EQ, "tasks.jsonl"), "w") as f:
     f.write(json.dumps(r7[0]) + "\n")
 
 
-def tqe(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=EQ, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return r.returncode, (r.stdout + r.stderr).strip()
+ENVE = dict(ENV, TASKQ_DIR=EQ, TASKQ_DATA=DATA)
+tqe = runner(ENVE)
 
 
 rc, out = tqe("next", "--worker", "963", "--envs", ALL)
 rc1, _ = tqe("missing", "--worker", "999", "--why", "x", kt7)
 rc2, _ = tqe("missing", "--worker", "963", "--why", "job 963 checked before starting", kt7)
-sb = st7(EQ)
+sb = status(ENVE, rows=True)
 check("missing inputs: cannot record for a task it does not hold; its own -> input, released, not a failure", rc == 0 and out.startswith(kt7 + "\n") and rc1 == 1 and rc2 == 0
       and sb[kt7]["state"] == "input" and "missing inputs" in sb[kt7]["note"] and not sb[kt7]["worker"] and sb[kt7]["failures"] == 0
       and sb[kt7]["input_since"])
 rc, out = tqe("next", "--worker", "964", "--envs", ALL)
 check("missing inputs: not claimed again", rc == 10 or not out.startswith(kt7 + "\n"))
 rc, out = tqe("input-ok", kt7)
-check("missing inputs: input-ok clears the marker -> claimable as usual", rc == 0 and st7(EQ)[kt7]["state"] == "free")
+check("missing inputs: input-ok clears the marker -> claimable as usual", rc == 0 and status(ENVE, rows=True)[kt7]["state"] == "free")
 
 # ---------------- add --recipe command ----------------
 TQF = os.path.join(T, "taskqf")
@@ -661,10 +647,7 @@ os.makedirs(TQF)
 open(os.path.join(TQF, "tasks.jsonl"), "w").close()
 
 
-def tqf(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQF),
-                       capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+tqf = runner(dict(ENV, TASKQ_DIR=TQF), "split")
 
 
 def addc(t, nice="40"):
@@ -713,16 +696,8 @@ TQR = os.path.join(T, "taskqr")
 os.makedirs(TQR)
 
 
-def tqr(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return r.returncode, (r.stdout + r.stderr).strip()
-
-
-def strl():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return {t["key"]: (t["state"], t["note"]) for t in taskq.S.json_in(r.stdout)["tasks"]}
+ENVR = dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA)
+tqr = runner(ENVR)
 
 
 def try_lock(tries=4):
@@ -841,7 +816,7 @@ for _ in range(3):
     tqr("release", "--worker", "W", "--token", tok1, kr, "--skip", "old round did not fit")
 check("old token: release --failed / --skip record no failure or skip, the claim stays", os.path.exists(pr) and json.load(open(pr))["token"] == tok2
       and not os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))) and not os.path.exists(os.path.join(TQR, "skips", taskq.safe(kr)))
-      and not os.path.exists(os.path.join(TQR, "released", taskq.safe(kr))) and strl()[kr][0] == "claimed")
+      and not os.path.exists(os.path.join(TQR, "released", taskq.safe(kr))) and status(ENVR)[kr][0] == "claimed")
 rc, _ = tqr("release", "--worker", "W", "--token", tok2, kr, "--failed", "this round failed")
 check("this round's token: release --failed records once and releases", rc == 0 and not os.path.exists(pr)
       and os.path.exists(os.path.join(TQR, "failtail", taskq.safe(kr))))
@@ -948,9 +923,7 @@ os.makedirs(TQS)
 open(os.path.join(TQS, "tasks.jsonl"), "w").close()
 
 
-def tqs(*args, stdin=None, env=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=env or ENVS_, capture_output=True, text=True, input=stdin)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+tqs = runner(ENVS_, "split")
 
 
 sp_a = S.sendable(S.resolve("command", S.parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
@@ -1010,16 +983,8 @@ os.makedirs(TQX)
 open(os.path.join(TQX, "tasks.jsonl"), "w").close()
 
 
-def tqx(*args, stdin=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQX, TASKQ_DATA=DATA),
-                       capture_output=True, text=True, input=stdin)
-    return r.returncode, (r.stdout + r.stderr).strip()
-
-
-def sx():
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=dict(ENV, TASKQ_DIR=TQX, TASKQ_DATA=DATA),
-                       capture_output=True, text=True)
-    return {t["key"]: t for t in taskq.S.json_in(r.stdout)["tasks"]}
+ENVX = dict(ENV, TASKQ_DIR=TQX, TASKQ_DATA=DATA)
+tqx = runner(ENVX)
 
 
 def cspec(key, **kw):
@@ -1037,11 +1002,11 @@ tok = out.splitlines()[-1]
 tqx("stop", "x/a")
 rc2, out2 = tqx("remove", "x/a")
 check("remove: stopped but a worker still holds it -> not removed (exit code 3), claim stays", rc == 0 and out.startswith("x/a\n") and rc2 == taskq.REFUSED
-      and os.path.isdir(xp("claims", "x/a")) and sx()["x/a"]["state"] == "stopped")
+      and os.path.isdir(xp("claims", "x/a")) and status(ENVX, rows=True)["x/a"]["state"] == "stopped")
 os.makedirs(os.path.join(DATA, "x/x/a"), exist_ok=True)
 open(os.path.join(DATA, "x/x/a", "DONE"), "w").close()
 rc, out = tqx("remove", "x/a")
-check("remove: done files complete but a worker still holds it (still writing results) -> not removed", rc == taskq.REFUSED and sx()["x/a"]["state"] == "done")
+check("remove: done files complete but a worker still holds it (still writing results) -> not removed", rc == taskq.REFUSED and status(ENVX, rows=True)["x/a"]["state"] == "done")
 shutil.rmtree(xp("claims", "x/a"))  # claim expired, claimed elsewhere and released
 rc, out = tqx("release", "--worker", "w1", "--token", tok, "x/a", "--failed", "late failure")
 check("late release --failed (the claim is gone): records no failure, says so", rc == 0 and not os.path.exists(xp("failtail", "x/a")) and "not recording failure" in out)
@@ -1058,7 +1023,7 @@ rc, out = tqx("remove", "x/b")
 left = [sub for sub in ("failtail", "stopped", "inputs", "released", "skips", "claims") if os.path.exists(xp(sub, "x/b"))]
 tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(xb))
 check("remove: deletes the failure, stop, missing-input, release, skip records and the stale claim; adding it back is a new task (free)", rc == 0 and not left
-      and sx()["x/b"]["state"] == "free" and sx()["x/b"]["failures"] == 0)
+      and status(ENVX, rows=True)["x/b"]["state"] == "free" and status(ENVX, rows=True)["x/b"]["failures"] == 0)
 tqx("add", "--nice", "0", "--recipe", "command", "key=x/c", "cmd=true", "env=stats", "out=x/x/c", "done=DONE")
 os.makedirs(os.path.dirname(xp("failtail", "x/c")), exist_ok=True)
 open(xp("failtail", "x/c"), "w").write(json.dumps(dict(time=now_s, job="1", lines=[], why="x")))
@@ -1072,7 +1037,7 @@ rc2, out2 = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(dict(cspe
 rc3, out3 = tqx("add", "--nice", "0", "--spec-stdin", stdin="{oops")
 rc4, out4 = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(dict(cspec("x/e"), vars=["A=1"])))
 check("add --spec-stdin: wrong done, res, vars types or not JSON -> cannot add (exit code 2)", (rc, rc2, rc3, rc4) == (2, 2, 2, 2)
-      and "done" in out and "res" in out2 and "JSON" in out3 and "vars" in out4 and not {"x/d", "x/e"} & set(sx()))
+      and "done" in out and "res" in out2 and "JSON" in out3 and "vars" in out4 and not {"x/d", "x/e"} & set(status(ENVX, rows=True)))
 rc, out = tqx("add", "--nice", "0", "--recipe", "command", "key=..", "cmd=true", "env=stats", "out=x/x/g", "done=DONE")
 rc2, out2 = tqx("add", "--nice", "0", "--recipe", "command", "key=--help", "cmd=true", "env=stats", "out=x/x/g", "done=DONE")
 rc3, out3 = tqx("add", "--nice", "0", "--recipe", "command", "key=x/g", "cmd=true", "env=stats", "out=/etc/x", "done=DONE")
@@ -1080,7 +1045,7 @@ rc4, out4 = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(dict(cspe
 rc5, out5 = tqx("status")
 check("add: task names .., --help or with a newline, and an absolute out -> cannot add (exit code 2), the queue still reads",
       (rc, rc2, rc3, rc4) == (2, 2, 2, 2) and all("cannot add: bad" in o for o in (out, out2, out3, out4)) and rc5 == 0
-      and not [k for k in sx() if k.startswith(("x/g", "-", ".."))])
+      and not [k for k in status(ENVX, rows=True) if k.startswith(("x/g", "-", ".."))])
 with open(os.path.join(TQX, "tasks.jsonl"), "a") as f:
     f.write(json.dumps(dict(order=99, nice=-5, key="x/f", exp=None, recipe="command", params={}, spec=dict(cspec("x/f"), done=5))) + "\n")
 rc, out = tqx("status")
@@ -1106,10 +1071,7 @@ os.makedirs(TQL)
 open(os.path.join(TQL, "tasks.jsonl"), "w").close()
 
 
-def tql(*args, stdin=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(ENV, TASKQ_DIR=TQL, TASKQ_DATA=DATA),
-                       capture_output=True, text=True, input=stdin)
-    return r.returncode, (r.stdout + r.stderr).strip()
+tql = runner(dict(ENV, TASKQ_DIR=TQL, TASKQ_DATA=DATA))
 
 
 tql("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("l/a"), cspec("l/b")]))
@@ -1180,9 +1142,7 @@ open(os.path.join(TQP, "tasks.jsonl"), "w").close()
 EP = dict(ENV, TASKQ_DIR=TQP, TASKQ_DATA=DATA)
 
 
-def tqp(*args, stdin=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=EP, capture_output=True, text=True, input=stdin)
-    return r.returncode, r.stdout.strip()
+tqp = runner(EP, "stdout")
 
 
 def pspec(key):
@@ -1351,7 +1311,7 @@ check("a stall: the reason is the worker's own (no output for how long), not the
       taskq.tail_reason(_st) == _st["why"] and proto.fail_class(_st) == "stall")
 check("release --failed with no part log: failtail holds the failure reason, no lines", rc2 == 0
       and json.load(open(xp("failtail", "x/t2")))["why"] == "exit 2 before the log" and json.load(open(xp("failtail", "x/t2")))["lines"] == [])
-st = sx()
+st = status(ENVX, rows=True)
 rc, txt = tqx("status")
 rc2, shown = tqx("show", "x/t1")
 check("status --json carries fail_tail; status and show name the failure and print the tail",
@@ -1402,7 +1362,7 @@ for k in SK:
     tqx("release", "--worker", "w8", "--token", held[k], *(["--failed", why1] if k == "x/s3" else []), k)
 with open(xp("released", "x/s4"), "w") as f:
     f.write(f"{time.time() - proto.STALL_WINDOW - 60} w8 {proto.RELEASE_WHY['back']}\n")
-st = sx()
+st = status(ENVX, rows=True)
 check("status --json stall: a task released after one stall gives its time and reason; one released after a run with no stall, "
       "after a failure, or longer ago than STALL_WINDOW gives null, and so does one with a second stall (it would have failed)",
       st["x/s1"]["stall"] == dict(t=int(t_st), why=why1) and all("stall" in st[k] and st[k]["stall"] is None for k in ("x/s2", "x/s3", "x/s4", "x/s5"))
@@ -1423,9 +1383,7 @@ base = {k: v for k, v in ENV.items() if k not in ("TASKQ_DIR", "TASKQ_STATE", "T
 base.update(TASKQ_FORMAT_ANY="1", TASKQ_DATA=DATA)
 
 
-def tqe(env, *args, stdin=None):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), *args], env=dict(base, **env), capture_output=True, text=True, input=stdin)
-    return r.returncode, (r.stdout + r.stderr).strip()
+tqh = runner(base)
 
 
 def keys_in(q):
@@ -1434,18 +1392,18 @@ def keys_in(q):
 
 XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
-rc, out = tqe(in_task, "add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE")
-rcs = [tqe(in_task, *c)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
-                                       ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
+rc, out = tqh("add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE", env=in_task)
+rcs = [tqh(*c, env=in_task)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
+                                     ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
 check("inside a task's command on an executor: add and the other hub queue edits are refused (exit 2), the executor queue is unchanged",
       rc == X_NOQ and set(rcs) == {X_NOQ} and "edits the hub" in out and "j2/job" in out and "without TASKQ_ROOT" in out
       and not keys_in(XQ))
-rc2, out2 = tqe(in_task, "status")
-rc3, _ = tqe(dict(TASKQ_ROOT=XR, TASKQ_MACHINE="site-slurm2"), "add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h2")))
+rc2, out2 = tqh("status", env=in_task)
+rc3, _ = tqh("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h2")), env=dict(TASKQ_ROOT=XR, TASKQ_MACHINE="site-slurm2"))
 check("reads stay allowed there; the hub's own calls into an executor queue (TASKQ_ROOT, no TASKQ_TASK) still add", rc2 == 0 and rc3 == 0
       and keys_in(XQ) == {"x/h2"})
-rc4, out4 = tqe(dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, TASKQ_DB=""), "add", "--nice", "0", "--recipe", "command", "key=x/h3", "cmd=true", "env=stats",
-                "out=x/x/h3", "done=DONE")
+rc4, out4 = tqh("add", "--nice", "0", "--recipe", "command", "key=x/h3", "cmd=true", "env=stats", "out=x/x/h3", "done=DONE",
+                env=dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, TASKQ_DB=""))
 check("a task's command calling taskq without TASKQ_ROOT (the project's hub() helper): adds to the hub queue", rc4 == 0
       and {t["key"] for t in HDB.read_tasks()[0]} == {"x/h3"}
       and keys_in(XQ) == {"x/h2"})

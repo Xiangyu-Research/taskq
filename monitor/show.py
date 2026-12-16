@@ -191,7 +191,7 @@ def main(argv):
     if a.spec:
         return taskq.main(["show", a.key, *(["--json"] if a.json else [])])
     if taskq.off_hub("show"):
-        return 2
+        return P.EXIT["no_queue"]
     o = gather(a.key)
     if o is None:
         print(f"{a.key}: neither in the hub queue nor in the experiment table", file=sys.stderr)

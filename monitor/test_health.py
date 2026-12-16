@@ -721,7 +721,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import tunnel as _TU  # noqa: E402
 _lock0, _bind0 = _TU.LOCK, os.environ.get("TUNNEL_BIND")
 _TU.LOCK = os.path.join(fixture.tmpdir(), "lock")
-_fport = fixture.free_port(33000, 33500)
+_fport = fixture.free_port(11000, 12000)
 os.environ["TUNNEL_BIND"] = f"127.0.0.1:{_fport}"
 try:
     _why = H.server_down()

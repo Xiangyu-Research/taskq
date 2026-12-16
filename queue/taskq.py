@@ -838,7 +838,7 @@ def _retry_workers(targets):
     """taskq retry worker <machine>/<worker>: its failed worker is started again at the next pass that has work for it, with the
     automatic restarts counted from now."""
     if off_hub("retry"):
-        return 2
+        return X["no_queue"]
     if not targets:
         print("usage: taskq retry worker <machine>/<worker> ...", file=sys.stderr)
         return 2
@@ -936,7 +936,7 @@ def _insert(new, nice, update_only=False):
         bad = same_file([s["key"] for t, s in pairs if not (t.get("spec") and s["key"] in have)], have)
         if bad:
             print("cannot add: " + "; ".join(bad), file=sys.stderr)
-            return 2
+            return X["spec_refused"]
         clash = 0
         for t, s in pairs:
             if s["key"] in have:

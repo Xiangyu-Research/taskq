@@ -235,10 +235,12 @@ def cmd_version(argv, prog):
     return OK
 
 
+JSON_MARK = getattr(load("proto"), "JSON_MARK", "").strip()
+
 SPEC_DOC = {
     "shell": ("<recipe> k=v... | --spec <JSON> | --stdin", "shell line for run_task.sh (expanded for this machine)"),
     "resolve": ("<recipe> k=v...", "resolved spec (JSON, one line)"),
-    "collect": ("--json < input.json", "this machine's training state (for cross-version reads): prints one @@JSON line"),
+    "collect": ("--json < input.json", f"this machine's training state (for cross-version reads): prints one {JSON_MARK} line"),
 }
 
 RELAY_DOC = {"export": "what sending a task needs: files to transfer, views, dirs to fetch (JSON)", "import": "check fetched results (done markers, verify), place them in --dst (JSON)"}
@@ -261,7 +263,7 @@ TREE = {
                   "[--all] [--json] [words...]",
                   "on the hub: what needs you, what runs where, when results are due, progress per step (as of the last pass;\n"
                   "monitor/summary.py). --all: every task grouped by state; <words>: tasks whose key has every word.\n"
-                  "Not on the hub: this machine's queue (taskq.py status); --json: one @@JSON line; --all --json: overview.py --json.\n"
+                  f"Not on the hub: this machine's queue (taskq.py status); --json: one {JSON_MARK} line; --all --json: overview.py --json.\n"
                   "On another machine on the hub's host it runs in the hub's container (--here: this machine).\n"
                   + status_doc()),
     "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", py("taskq", "stop"), own_help=True),

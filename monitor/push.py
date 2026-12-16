@@ -124,7 +124,7 @@ def main(argv):
         return 2
     import db as D
     if cfg.refuse_in_task("notify", D.path()):
-        return 2
+        return proto.EXIT["no_queue"]
     try:
         push(text, title=a.title, priority=a.priority, tags=a.tags)
     except OSError as e:

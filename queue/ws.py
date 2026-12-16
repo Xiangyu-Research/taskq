@@ -611,7 +611,6 @@ def patch(argv):
     import sys
     import relay_remote as RM
     import relay_store as ST
-    import relay_transfer as RT
     import taskq
     import ws_merge as W
     ap = argparse.ArgumentParser(prog="taskq patch", description="send the files of a workspace changed since its current step went "
@@ -682,7 +681,7 @@ def patch(argv):
     if todo:
         try:
             bad = RM.store_op("push", dict(to=to, files=[[f"{out}/{P.WS_IN}/{f[0]}", os.path.join(path, f[0])] for f in todo],
-                                           into="data", copy=True), timeout=RT.MOVE_TIMEOUT)
+                                           into="data", copy=True), timeout=P.MOVE_TIMEOUT)
         except RuntimeError as e:
             return refuse(f"sending to {L} failed, nothing replaced: {e}", 1)
         if bad:

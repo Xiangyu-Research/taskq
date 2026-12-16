@@ -21,6 +21,20 @@ def read(p):
         return f.read()
 
 
+def shebang(p):
+    try:
+        with open(p, "rb") as f:
+            ln = f.readline(200)
+    except OSError:
+        return ""
+    m = re.match(rb"#!\S*?(?:/env\s+)?\S*?(python3?|bash|sh)\b", ln)
+    return m.group(1).decode() if m else ""
+
+
+def is_py(p):
+    return p.endswith(".py") or shebang(p).startswith("python")
+
+
 def core_files():
     for d, ds, fs in os.walk(CORE):
         ds[:] = [x for x in ds if x not in SKIP_DIRS and not x.startswith(".")]
@@ -28,14 +42,14 @@ def core_files():
             if f.startswith("test_") or f.endswith((".md", ".pyc")) or f == "proto.py":
                 continue
             p = os.path.join(d, f)
-            if f.endswith((".py", ".sh", ".sbatch")) or f in ("q", "qs"):
+            if f.endswith((".py", ".sh", ".sbatch")) or ("." not in f and os.access(p, os.X_OK) and shebang(p)):
                 yield p
 
 
 def code_lines(p):
     """Lines after removing comments and docstrings: (line number, text)."""
     src = read(p)
-    if not p.endswith(".py"):
+    if not is_py(p):
         for i, ln in enumerate(src.splitlines(), 1):
             s = ln.lstrip()
             if not s.startswith("#"):
@@ -66,6 +80,7 @@ LITERALS = {
     "code/current": r"code/current",
     ".relay_in": r"\.relay_in",
     "gpu_log.pid": r"gpu_log\.pid",
+    ".activate": r"""[/'"]\.activate\b""",
     # dir names written by hand when joining paths (lookups such as Q["claims"] and task state values such as "stopped" do not count)
     "stopped/": r"""stopped/|/stopped\b|join\([^)]*(?<!\[)['"]stopped['"]""",
     "claims/": r"""claims/|/claims\b|join\([^)]*(?<!\[)['"]claims['"]""",
@@ -84,6 +99,9 @@ LITERALS = {
     "3 hours": r"\b3 hours\b",
     "boot id": r"/proc/sys/kernel/random/boot_id",
 }
+ENV_READ_PY = re.compile(r"""(?:environ\.(?:get|pop|setdefault)|getenv)\(\s*['"](\w+)['"]|environ\[\s*['"](\w+)['"]\s*\]|['"](\w+)['"]\s+(?:not\s+)?in\s+os\.environ""")
+ENV_READ_SH = re.compile(r"\$\{([A-Z][A-Z0-9_]*):?[-=]")
+ENV_GENERIC = {"HOME", "PATH", "USER", "LANG", "TMPDIR", "COLUMNS", "CUDA_VISIBLE_DEVICES"}
 AGENT = "sync/agent.py"  # runs without the core: it keeps its own copies of these proto values (its name -> proto's), checked equal
 AGENT_COPIES = {"BOOT_ID": "BOOT_ID", "CATCHUP": "AGENT_CATCHUP"}
 AGENT_LITERALS = {"boot id"}
@@ -148,6 +166,20 @@ class NoCopies(unittest.TestCase):
                 seen.setdefault(v, os.path.relpath(p, CORE))
         missing = {v: f for v, f in seen.items() if v not in proto.ENV}
         self.assertEqual(missing, {}, "TASKQ_* must be registered in proto.ENV")
+
+    def test_env_reads_registered(self):
+        """Every env var name the core reads (os.environ / getenv in Python, ${X:-...} in bash) is in proto.ENV, RUN_ENV or
+        SHELL_VARS, is one of proto's shell names (TQ_*), or a generic one (ENV_GENERIC, SLURM_*)."""
+        known = set(proto.ENV) | set(proto.RUN_VARS.values()) | set(proto.SHELL_VARS.values()) | set(proto.sh_vars()) | ENV_GENERIC
+        seen = {}
+        for p in core_files():
+            pat = ENV_READ_PY if is_py(p) else ENV_READ_SH
+            for i, ln in code_lines(p):
+                for m in pat.finditer(ln):
+                    seen.setdefault(next(g for g in m.groups() if g), f"{os.path.relpath(p, CORE)}:{i}")
+        self.assertLessEqual({"STAGE_PAR", "TASKQ_DIR", "GPU_LOG_INTERVAL", "RUN_TASK_STOP_WAIT"}, set(seen), "the scan finds them")
+        missing = {v: w for v, w in seen.items() if v not in known and not v.startswith("SLURM_")}
+        self.assertEqual(missing, {}, "env vars the core reads must be registered in proto.ENV (or RUN_ENV, SHELL_VARS)")
 
     def test_alert_types_registered(self):
         """Every problem id written as alert_id("<type>", ...) has its type in proto.ALERTS."""
