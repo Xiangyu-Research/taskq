@@ -32,6 +32,7 @@ clone is made there too when missing (`HUB_PROJECT_ORIGIN`).
 | `HUB_PUSH_URL` | the push server (ntfy; default https://ntfy.sh); the channel name is in `HUB_CONFIG_DIR/ntfy_topic`, an access token in `HUB_CONFIG_DIR/ntfy_token` |
 | `HUB_PUSH_DETAIL` | `0`: pushes say only how many items need attention, never task names, paths or error text |
 | `HUB_HEARTBEAT` | URL `taskq hub run` fetches every so often while its passes succeed, so an outside service (a dead-man's switch) alerts when they stop |
+| `HUB_IDLE` | `1`: start the container without `taskq hub run`, for maintenance (below) |
 
 More host dirs go in `docker-compose.override.yml` beside these files (compose reads it with the main one), each mounted at its own
 path (`- /work:/work`): `taskq submit` takes a workspace anywhere the container sees at the same path as the host, and refuses any other.

@@ -186,7 +186,7 @@ def server_down():
     import tunnel
     try:
         d = tunnel.srv_dir()
-        bind = os.environ.get("TUNNEL_BIND") or tunnel.here()["transfer"][1]
+        bind = tunnel.bind()
         who = tunnel.probe(bind, d, tunnel.server_key(d))
     except Exception as e:  # noqa: BLE001
         return str(e)

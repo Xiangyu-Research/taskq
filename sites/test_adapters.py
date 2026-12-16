@@ -136,7 +136,7 @@ def setup():
     ok("gpu_log.sh from the clock's @reboot entry: records rows; started again while it runs (a second boot entry, a manual start) "
        "it exits at once and the first keeps the lock")
 
-    ag = os.path.join(home, ".local", "share", "taskq", "agent.py")  # an installed agent (ensure: already running)
+    ag = os.path.join(home, ".local", "share", "taskq-agent", "agent.py")  # an installed agent (ensure: already running)
     os.makedirs(os.path.dirname(ag))
     with open(ag, "w") as f:
         f.write("import sys\nsys.exit(0)\n")

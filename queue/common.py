@@ -233,6 +233,17 @@ def ssh_argv():
     return [os.environ.get("TASKQ_SSH") or XSSH, *SSH_OPTS]
 
 
+def real_ssh_argv():
+    """The real ssh's command line, past xssh (xssh's way out, an agent's bootstrap): TASKQ_REAL_SSH (tests only) or ssh."""
+    return [os.environ.get("TASKQ_REAL_SSH") or "ssh", *SSH_OPTS]
+
+
+def master_up(to):
+    """Whether the persistent ssh connection (ssh_master) to ssh name to is up: the real ssh's -O check, which never signs in."""
+    import subprocess
+    return subprocess.run(real_ssh_argv()[:1] + ["-O", "check", to], capture_output=True, timeout=30).returncode == 0
+
+
 def remote_timeout(cmd, timeout):
     """Wrap a command run over ssh in that side's timeout: after this side times out and disconnects, a process stuck in storage there also ends instead of lingering on the login node."""
     return f"timeout -k 10 {max(int(timeout) - 15, 10)} {cmd}"

@@ -224,6 +224,13 @@ def clock_tests():
             else:
                 ok("agent.py cron: crontab -l failing otherwise -> exit 1, the crontab is left as it was",
                    r.returncode == 1 and after == before and "left unchanged" in r.stderr, r.stderr)
+        inst = os.path.join(h, ".local", "share", "taskq-agent", "agent.py")
+        p = subprocess.run([sys.executable, CODE, "path"], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, CODE, "cron", "m", "/usr/bin/python3"], capture_output=True, text=True,
+                           env=dict(env, PATH=fb + os.pathsep + os.environ["PATH"]))
+        ok("agent.py path: the installed agent, outside the taskq clone; cron without <agent.py> points at it",
+           p.stdout == inst + "\n" and r.returncode == 0 and open(os.path.join(h, "crontab.txt")).read().splitlines() == [
+               f"* * * * * /usr/bin/python3 {inst} ensure m > /dev/null 2>&1 # taskq-agent m"], (p.stdout, r.stderr))
     finally:
         A.BOOT_ID = old_boot
         if old_home is None:
@@ -233,6 +240,9 @@ def clock_tests():
 
 
 def main():
+    import tunnel
+    ok("agent.py's copy of tunnel.py's User-Agent is the same (tunnel.py runs alone on the other side, it cannot import agent.py)",
+       A.UA == tunnel.UA["User-Agent"], (A.UA, tunnel.UA))
     clock_tests()
     # before install: no agent, so site-res (agent=True) has no mailbox -> 255 at once, without falling back to ssh
     r = box("status")
@@ -240,7 +250,7 @@ def main():
 
     r = box("install", "site-res", "--no-cron")
     ok("install starts the agent and sees it call", r.returncode == 0 and "calling the hub" in r.stdout, r.stdout + r.stderr)
-    ok("install puts the agent and its private config in HOME", os.path.isfile(os.path.join(HOME, ".local/share/taskq/agent.py")) and
+    ok("install puts the agent and its private config in HOME", os.path.isfile(os.path.join(HOME, ".local/share/taskq-agent/agent.py")) and
        os.stat(os.path.join(HOME, ".config/taskq/agent-site-res.json")).st_mode & 0o077 == 0)
     os.unlink(os.path.join(HOME, "used_ssh"))  # install itself uses ssh (the bootstrap); nothing after it may
 
@@ -351,7 +361,8 @@ def main():
         if info.get("sha") == want:
             break
         time.sleep(0.5)
-    ok("agent updates itself to the hub's agent.py", info.get("sha") == want, info)
+    ok("agent updates itself to the hub's agent.py, written where it is installed",
+       info.get("sha") == want and A.sha256(open(os.path.join(HOME, ".local/share/taskq-agent/agent.py"), "rb").read()) == want, info)
     ok("updated agent kept its lock (same pid after exec)", pid_of(os.path.join(HOME, ".local/state/taskq/agent-site-res.lock")) == pid0)
     r = x(HOST, "echo after-update")
     ok("commands still run after the update", r.stdout == "after-update\n", repr(r))
@@ -361,7 +372,7 @@ def main():
     ok("status --json: up, enabled, installed", rows and rows[0]["up"] and rows[0]["enabled"] and rows[0]["installed"], r.stdout)
 
     # agent stopped: once its heartbeat is stale, xssh fails at once with 255 (like ssh that cannot connect)
-    subprocess.run([sys.executable, os.path.join(HOME, ".local/share/taskq/agent.py"), "stop", "site-res"], env=ENV, timeout=30)
+    subprocess.run([sys.executable, os.path.join(HOME, ".local/share/taskq-agent/agent.py"), "stop", "site-res"], env=ENV, timeout=30)
     os.utime(os.path.join(MB, "seen"), (time.time() - 100, time.time() - 100))
     t0 = time.time()
     r = x(HOST, "echo should-not-run", timeout=120)

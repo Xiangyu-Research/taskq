@@ -553,8 +553,7 @@ class Session:
         self.token = secrets.token_urlsafe(24)
         self.files, self.src, self.dst = files, src, dst
         self.sent, self.done, self.moved, self.last, self.off = {}, {}, 0, time.time(), 0
-        url, bind = here()["transfer"]
-        self.url, self.bind = os.environ.get("TUNNEL_URL", url), os.environ.get("TUNNEL_BIND", bind)
+        self.url, self.bind = url(), bind()
         if not url_ok(self.url):
             raise RuntimeError(f"the file server address {self.url} is not https (session tokens and files cross the network; plain http only to this machine)")
         self.dir = srv_dir()
@@ -631,6 +630,16 @@ def here():
     if me is None or not M.machine(me).get("transfer"):
         raise RuntimeError(f"this machine ({me or 'not in the machine table'}) has no transfer (file server address), cannot use the tunnel")
     return M.machine(me)
+
+
+def url():
+    """The file server's public address: this machine's transfer, or TUNNEL_URL (tests)."""
+    return os.environ.get("TUNNEL_URL") or here()["transfer"][0]
+
+
+def bind():
+    """The address the file server listens on: this machine's transfer, or TUNNEL_BIND (tests)."""
+    return os.environ.get("TUNNEL_BIND") or here()["transfer"][1]
 
 
 def lock_path(name=None):
@@ -1207,7 +1216,7 @@ def copy_main(argv):
         ap.error("exactly one of SRC and DST is <machine or ssh name>:<path>")
     M = machines()
     host = (rs or rd).group(1)
-    name = host if host in M.MACHINES else next((n for n, m in M.MACHINES.items() if m.get("ssh") in (host, host.split("@", 1)[-1])), None)
+    name = host if host in M.MACHINES else M.by_ssh(host)
     if name is None:
         ap.error(f"{host} is neither a machine nor a machine's ssh name in the machine table")
     spath, dpath = (rs.group(2) if rs else os.path.expanduser(a.src)), (rd.group(2) if rd else os.path.expanduser(a.dst))
