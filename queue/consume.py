@@ -240,7 +240,7 @@ class Worker:
         self.gpucsv = os.path.join(self.logdir, f"worker_{self.W}_gpu.csv")
         self.clean_old()
         self.commit = os.path.basename(os.path.realpath(self.repo))
-        self.head0 = self.head_now()
+        self.head0 = self.head_now() if os.environ.get("TASKQ_HEAD_CMD") else os.path.realpath(self.repo)
         self.idle_since = 0
         if self.bundle_cur():
             self.touch_repo()
@@ -275,8 +275,8 @@ class Worker:
         c = os.path.join(os.path.dirname(self.repo), CURRENT)
         return os.path.realpath(c) if os.path.islink(c) else None
 
-    def new_core(self):
-        cur = self.bundle_cur()
+    def new_core(self, cur=None):
+        cur = cur or self.bundle_cur()
         if not cur:
             return None
         rel = os.path.relpath(CORE, self.repo) if CORE.startswith(self.repo.rstrip("/") + "/") else ""
@@ -769,21 +769,23 @@ class Worker:
         """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
         if any(r.sid_fd is not None for r in self.all_runs()):
             return False  # do not lose the launch handshake across exec
-        core = self.new_core()
+        target = self.bundle_cur()
+        core = self.new_core(target) if target else None
         if not core:
             return False
-        name = os.path.basename(self.bundle_cur())
+        name = os.path.basename(target)
         env = dict(os.environ)
         ok, why = self.selftest(core)
         if not ok:
             say(f"new bundle {name} failed its selftest ({why}); staying on {self.commit}")
             self.bad.add(head)
             return False
+        if self.bundle_cur() != target:
+            return False  # a different bundle was selected during selftest
         env["TASKQ_HANDOFF"] = json.dumps(self.handoff(), ensure_ascii=False)
         say("code updated")
         n = self.busy()
         say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
-        self.mon_stop.set()
         sys.stdout.flush()
         try:
             os.execvpe("bash", ["bash", os.path.join(core, "queue", "worker_start.sh")], env)

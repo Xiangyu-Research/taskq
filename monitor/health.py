@@ -141,7 +141,7 @@ def refresh_queue(s, remote=True):
 
 def gather(remote=True, observe=False):
     """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
-    (probe_script). s["jobs"]: the hub's jobs (read here) and each probed resident executor's worker jobs (None: unreadable)."""
+    (probe_script). Hub jobs and worker jobs are independent snapshots, including when their machine names coincide."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
     probes = {}
     for name in M.probed():
@@ -152,6 +152,7 @@ def gather(remote=True, observe=False):
             probes[name] = probe_script(M.machine(name), observe, jobs)
     hub = M.hub()
     s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
+    s["worker_jobs"] = {}
     # the hub queue is on the hub: collecting job status needs the queued tasks
     refresh_queue(s, remote)
     queue = list((s["taskq"][hub] or {}).get("tasks", []))
@@ -163,7 +164,9 @@ def gather(remote=True, observe=False):
         lines = out.splitlines() if s["ok"][name] else []
         probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
         if M.resident(name):
-            s["jobs"][name] = jobs_of(probe)
+            s["worker_jobs"][name] = jobs_of(probe)
+            if name != hub:
+                s["jobs"][name] = s["worker_jobs"][name]
         if s["ok"][name]:
             s["probe"][name] = probe
             s["gpus"][name] = gpus_of(lines)

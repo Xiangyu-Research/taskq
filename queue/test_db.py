@@ -26,6 +26,28 @@ import proto  # noqa: E402
 ok = fixture.ok
 
 
+odd = os.path.join(T, "queue #1?.sqlite")
+cx = D.connect(create=True, p=odd)
+cx.close()
+cx = D.connect(ro=True, p=odd)
+ok("SQLite read-only opens the literal path containing URI punctuation", D.user_version(cx) == D.VERSION)
+cx.close()
+
+cx = sqlite3.connect(":memory:", isolation_level=None)
+cx.executescript("PRAGMA foreign_keys=ON; CREATE TABLE parent(id PRIMARY KEY); "
+                 "CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);")
+failed = False
+try:
+    with D.tx(cx):
+        cx.execute("INSERT INTO child VALUES (1)")
+except sqlite3.IntegrityError:
+    failed = True
+ok("A failed commit rolls back and leaves the connection usable",
+   failed and not cx.in_transaction and not cx.execute("SELECT * FROM child").fetchall())
+with D.tx(cx):
+    cx.execute("INSERT INTO parent VALUES (1)")
+cx.close()
+
 P = D.path()
 ok("readers never create it: connect() and connect(ro=True) → None, no file", D.connect() is None and D.connect(ro=True) is None
    and not os.path.exists(os.path.dirname(P)))

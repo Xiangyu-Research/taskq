@@ -4,6 +4,8 @@ store, and the hub's bookkeeping (hubstate.py: what relay read from each executo
 Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate --apply`) create it; other calls open an existing file only and return None, so executor bundles never create it. Not used on network filesystems (SQLite locking is unreliable there). A database newer than this code opens read-only; an older one is refused (None, or RuntimeError when creating) until `taskq self migrate --apply` upgrades it (migrate.DB_STEPS). Under TASKQ_DRY (read-only commands, taskq plan) a missing or older one is made or upgraded in a private temp dir, never in place (dry_path).
 """
 import atexit
+from contextlib import suppress
+from pathlib import Path
 from functools import lru_cache
 import json
 import os
@@ -101,7 +103,7 @@ def _upgraded_copy(p, q, v):
     import migrate
     if v < migrate.MIN_SCHEMA:
         return False
-    src = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
+    src = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
     dst = sqlite3.connect(q, isolation_level=None)
     try:
         src.backup(dst)
@@ -128,10 +130,9 @@ def connect(create=False, ro=False, p=None):
     if on_netfs(d):
         return None
     if ro:
-        db = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30, isolation_level=None)
+        db = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
     else:
         db = sqlite3.connect(p, timeout=30, isolation_level=None)
-        db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=30000")
     v = user_version(db)
     if v > VERSION and not ro:
@@ -141,7 +142,17 @@ def connect(create=False, ro=False, p=None):
         if not create or ro:
             db.close()
             return None
-        migrate(db)
+        try:
+            migrate(db)
+        except BaseException:
+            db.close()
+            raise
+    if not ro:
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
+            db.close()
+            raise
     return db
 
 
@@ -160,7 +171,7 @@ def user_version(db):
 
 def schema_version(p):
     """The schema of the existing database file p, read through a read-only connection, whatever its version."""
-    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30, isolation_level=None)
+    c = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
     try:
         return user_version(c)
     finally:
@@ -210,7 +221,18 @@ class tx:
 
     def __exit__(self, et, e, tb):
         if self.outer:
-            self.db.execute("ROLLBACK" if et else "COMMIT")
+            if et:
+                if self.db.in_transaction:
+                    with suppress(sqlite3.Error):
+                        self.db.execute("ROLLBACK")
+            else:
+                try:
+                    self.db.execute("COMMIT")
+                except sqlite3.Error:
+                    if self.db.in_transaction:
+                        with suppress(sqlite3.Error):
+                            self.db.execute("ROLLBACK")
+                    raise
         return False
 
 

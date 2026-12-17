@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import re
+from pathlib import Path
 import tempfile
 import shutil
 import sqlite3
@@ -234,7 +235,7 @@ def check_schema(path):
     if not os.path.exists(path):
         print(f"hub database {path}: none yet, --apply brings it to schema {D.VERSION}")
         return True
-    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as c:
+    with contextlib.closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)) as c:
         v = D.user_version(c)
         if not v and c.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
             raise Stop(f"hub database {path}: tables with no schema version")
