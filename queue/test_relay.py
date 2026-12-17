@@ -1120,6 +1120,38 @@ def test_fresh_site():
     ok("status unreadable with an old remote bundle (it cannot run the new status script) → try one switch and read again; already new but unreachable → no deploy, treat as unreachable")
 
 
+def test_remote_edit_unconfirmed():
+    first, second = "fixture/first", "fixture/second"
+    acts = [dict(op="rstop", key=first), dict(op="rnice", key=second, nice=2), dict(op="take", key="new", nice=2)]
+    seen, unavailable = [], set()
+    with patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd)), patched(relay.taskq, run=lambda *_: [0, "", ""]):
+        msgs = relay.execute(NAME, acts, S0([]), unavailable=unavailable)
+    assert len(seen) == 1 and first in seen[0] and unavailable == {NAME} and "keeping leases" in " ".join(msgs), seen
+    with patched(relay.RM, rtq=lambda name, cmd: seen.append(cmd) or (1, "only this task was refused")):
+        relay.execute(NAME, acts[:2], S0([]), unavailable=set())
+    assert len(seen) == 3 and second in seen[-1], seen
+    ok("an unconfirmed remote edit defers the rest of this site; ordinary refusal does not")
+
+
+def test_status_after_cleanup():
+    key = "fixture/in-flight"
+    prior, fresh = RS(), RS()
+    prior["bundle"], fresh["bundle"] = "b1", "b1"
+    snapshot = S0([mtask(key)])
+    for after in (None, fresh):
+        seq, published = [prior, after], []
+        with (patched(relay, remote_status=lambda n, ws=(): seq.pop(0),
+                      bundle=lambda *args: None, cleanup=lambda *_: (["cleaned"], True),
+                      write_status=lambda n, rs, st: published.append(rs)),
+              patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {})):
+            context = relay.prepare(snapshot, NAME, False)
+        if after is None:
+            assert context["rs"] is None and not published and ops(context["acts"]) == [("beat", key)], context
+        else:
+            assert context["rs"] is fresh and published == [fresh], context
+    ok("cleanup: lost fresh status leaves historical status alone and allows only safe lease renewal")
+
+
 def test_log_site():
     import events
     key, other = "case/a", "case/ab"
@@ -2838,6 +2870,8 @@ if __name__ == "__main__":
     test_claim_round()
     test_refcount()
     test_fresh_site()
+    test_status_after_cleanup()
+    test_remote_edit_unconfirmed()
     test_paused()
     test_windows()
     test_stranded()

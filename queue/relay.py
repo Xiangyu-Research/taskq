@@ -711,7 +711,11 @@ def newer_tail(remote, hub):
     return not isinstance(hub, dict) or (remote.get("time"), remote.get("job")) != (hub.get("time"), hub.get("job"))
 
 
-def execute(name, acts, s, run_add=None, stuck=None):
+class _SiteUnconfirmed(RuntimeError):
+    """A remote queue edit has an unknown result; do not issue further edits this pass."""
+
+
+def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     """Run actions → [messages]. A failing step is reported in the messages and later ones still run. Failing to start a hub job
     (stage, fetch, archive) goes to stuck; the next pass retries and the alert disappears once it succeeds."""
     L, msgs = RM.conf(name)["label"], []
@@ -741,6 +745,13 @@ def execute(name, acts, s, run_add=None, stuck=None):
     def master(args):
         r = taskq.run(args)
         return r[0], r[1] + r[2]
+
+    def remote_edit(args):
+        r = RM.rtq(name, args)
+        if r is None:
+            raise _SiteUnconfirmed("executor did not confirm the queue edit")
+        return r
+
     busy = {a["key"] for a in acts if a["op"] != "beat"}
     beats = [a["key"] for a in acts if a["op"] == "beat" and a["key"] in busy and a["key"] not in tokens]  # legacy claims
     lost = set()  # no longer assigned to it in the hub queue (released or reassigned elsewhere): do not touch these this pass
@@ -820,7 +831,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 except jobs.Busy:
                     msgs.append(f"an env build for {L} is running; {k} waits for it")
             elif op == "forget":
-                r = RM.rtq(name, f"forget -- {shlex.quote(k)}")
+                r = remote_edit(f"forget -- {shlex.quote(k)}")
                 if r and r[0] == 0:
                     taskq.ST().drop("failtail", k)
                     msgs.append(f"cleared the failure record of {k} on {L} so it runs again there ({a['why']})")
@@ -835,8 +846,13 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 else:
                     cmd, what = ("stop --why stopped-from-hub-queue", "stopped") if op == "rstop" else ("resume", "resumed")
                     ok, bad = f"{what} {k} on {L}", f"failed to set {k} {what} on {L}"
-                r = RM.rtq(name, f"{cmd} -- {shlex.quote(k)}")
+                r = remote_edit(f"{cmd} -- {shlex.quote(k)}")
                 msgs.append(ok if r and r[0] == 0 else f"{bad}: {RM.queue_error(r)}")
+        except _SiteUnconfirmed as e:
+            if unavailable is not None:
+                unavailable.add(name)
+            msgs.append(f"{L}: {e}; keeping leases and stopping further actions this pass")
+            break
         except Exception as e:  # noqa: BLE001
             msgs.append(f"{op} {k} on {L} failed: {e}")
             if op in ("drop", "abandon"):
@@ -1012,7 +1028,9 @@ def prepare(s, name, dry, wanted=None):
         msg, freed = cleanup(name, rs)
         notes += msg
         if freed:
-            rs = remote_status(name, wse) or rs
+            rs = remote_status(name, wse)
+            if rs is None:
+                notes.append(f"{L}: status unavailable after cleanup; keeping claims and skipping new assignments")
     st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
     if rs is not None and not dry:
         write_status(name, rs, st)
@@ -1215,8 +1233,9 @@ def finish(s, name, c, more, why, dry):
     if dry:
         return [f"{L}: would {desc}" if desc else f"{L}: nothing to do ({why})",
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
-    msgs = notes + execute(name, acts + more, s, stuck=stuck)
-    m2, st2 = submit(name, subs)
+    unavailable = set()
+    msgs = notes + execute(name, acts + more, s, stuck=stuck, unavailable=unavailable)
+    m2, st2 = submit(name, subs) if name not in unavailable else ([], {})
     msgs += m2
     stuck.update(st2)
     log(msgs, name)
