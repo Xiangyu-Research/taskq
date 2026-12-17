@@ -420,7 +420,9 @@ def slurm_job_ends():
     for row, why, before, cut in (
             ("1|CANCELLED by 1000|0:0|x|x|00:00:00|None", "was cancelled by you before it started", False, None),
             ("1|CANCELLED by 1234|0:15|x|x|00:30:00|None", "was cancelled by user 1234 after running 30 min", False, "cancel"),
-            ("1|CANCELLED+|0:15|x|x|00:00:00", "was cancelled by someone before it started", True, None),
+            ("1|CANCELLED+|0:15|x|x|00:00:00", "was cancelled by someone before it started", False, None),
+            ("1|CANCELLED by 123+|0:15|x|x|00:30:00", "was cancelled by someone after running 30 min", False, None),
+            ("1|CANCELLED by 0|0:15|x|x|00:00:00", "was cancelled by the system (root) before it started", True, None),
             ("1|PREEMPTED|0:0|x|x|1-02:00:00|None", "was preempted after 26.0 h", False, "preempt"),
             ("1|NODE_FAIL|0:0|x|x|01:00:00|None", "ended: its node failed", False, None),
             ("1|OUT_OF_MEMORY|0:125|x|x|01:00:00|None", "ran out of memory (its memory limit)", False, None),
@@ -428,6 +430,9 @@ def slurm_job_ends():
             ("1|COMPLETED|0:0|x|x|10:00|None", "ended by itself", False, None)):
         w = words(row)
         assert (w["why"], w["before"], w["cut"]) == (why, before, cut), (row, w)
+    for uid in (None, "", "unknown"):
+        w = words("1|CANCELLED by 1000|0:15|x|x|00:30:00", uid=uid)
+        assert not w["before"] and w["cut"] is None, w
     assert words("1|CANCELLED by 1234|0:15|x|x|00:00:00|None", started=True)["cut"] == "cancel"
     ok("slurm.end_words: each end state in plain words; cancelled by someone else before start → before; after start → cut "
        "(cancel); time limit → cut (limit); preemption → cut (preempt); your own cancels, node failures and the rest cut nothing")

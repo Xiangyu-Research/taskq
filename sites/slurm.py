@@ -405,14 +405,18 @@ def end_words(f, uid, j):
     if f is None:
         return dict(state=None, why="left the queue; how it ended could not be read (sacct)", started=bool(j.get("started")),
                     before=False, cut=None)
-    st, _, by = f[1].rstrip("+").partition(" by ")
-    st = st.strip()
+    st, _, by = f[1].partition(" by ")
+    st = st.strip().rstrip("+")
+    by, uid = by.strip(), ("" if uid is None else str(uid)).strip()
+    actor_known = re.fullmatch(r"[0-9]+", by) is not None
+    owner_known = re.fullmatch(r"[0-9]+", uid) is not None
     ran = _secs(f[5])
     started = bool(j.get("started")) or ran > 0
     took = f"{ran / 3600:.1f} h" if ran >= 3600 else f"{ran // 60} min"
     reason = f[6].strip() if len(f) > 6 and f[6].strip() not in ("", "None") else ""
-    who = "you" if by and by == uid else "the system (root)" if by == "0" else f"user {by}" if by else "someone"
-    other = st == "CANCELLED" and not (by and by == uid)
+    own = actor_known and owner_known and int(by) == int(uid)
+    who = "you" if own else "the system (root)" if by == "0" else f"user {by}" if actor_known else "someone"
+    other = st == "CANCELLED" and actor_known and owner_known and not own
     if st == "CANCELLED" and not started:
         sub, end = _when(f[3]), _when(f[4])
         waited = f" after {round((end - sub) / 60)} min in the queue" if sub and end and end >= sub else ""
