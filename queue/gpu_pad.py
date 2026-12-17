@@ -126,7 +126,7 @@ class Pad:
         self.chunks = {d: [] for d in backend.device_ids()}
         self.devices = list(self.chunks)
         self.start = time.monotonic()
-        self.last_heartbeat = {d: 0.0 for d in self.devices}
+        self.last_heartbeat = {d: float("-inf") for d in self.devices}  # log the first reading even on a newly booted host
         self.next_try = {d: 0.0 for d in self.devices}
         self.skip_total = set()
         self.train_ref = {d: 0 for d in self.devices}

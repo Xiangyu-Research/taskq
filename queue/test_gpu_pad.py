@@ -106,7 +106,14 @@ ok("used > high releases down to high - hysteresis", b.used() <= 62000 - 2048 an
 b, p, _ = pad_of(FakeBackend(training=70000), step=True)
 ok("training alone above high leaves the pad untouched", b.live[0] == 0)
 
-b, p, logs = pad_of(FakeBackend(training=0), step=True)
+with patch.object(G.time, "monotonic", return_value=0.0) as clock:
+    b, p, logs = pad_of(FakeBackend(training=0), step=True)
+    clock.return_value = G.HEARTBEAT - 1
+    p.step()
+    ok("the first reading is logged immediately even on a new host", sum("heartbeat dev 0" in x for x in logs) == 1)
+    clock.return_value = G.HEARTBEAT
+    p.step()
+    ok("the next heartbeat waits for the full interval", sum("heartbeat dev 0" in x for x in logs) == 2)
 ok("job starts, no training yet: pad to floor first", at_floor(b.used()) and any("no training" in x for x in logs))
 b.training[0] = 9000
 p.step()
