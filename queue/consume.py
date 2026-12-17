@@ -590,6 +590,16 @@ class Worker:
             live = await_stop(forced_wait)
         return live
 
+    def settle_finished_before_shutdown(self):
+        """Keep genuine exit outcomes separate from the jobs we are about to stop."""
+        now = time.time()
+        for r in self.all_runs():
+            try:
+                if not self.alive(r):
+                    self.close_run(r, now)
+            except Exception as e:  # one unreadable task must not stop shutdown for the remaining sessions
+                say(f"{r.key}: could not settle its existing exit before shutdown: {type(e).__name__}")
+
     def shutdown(self, msg, rc):
         """Stop everything running, release what is confirmed stopped, run on_exit, then exit rc (whatever fails on the way)."""
         if self.stopping:
@@ -599,6 +609,7 @@ class Worker:
             for s in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(s, signal.SIG_IGN)
             say(msg)
+            self.settle_finished_before_shutdown()
             self.terminate(self.all_runs(), self.TERM_WAIT, 3, f"did not stop within {self.TERM_WAIT} seconds; forcing")
             self.let_go()
         except Exception as e:  # noqa: BLE001

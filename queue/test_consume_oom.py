@@ -237,6 +237,22 @@ with (patch.object(w, "hooks", return_value=[]),
        and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "failed-launch-token"
        and "--failed" in argv)
 
+exited = C.Run(421, "fixture/already-failed", token="failed")
+active = C.Run(422, "fixture/stop-in-shutdown", token="stop")
+old_lease = C.Run(423, "fixture/superseded", token="old")
+exited.rc, old_lease.rc, old_lease.why = C.X["run_not_done"], C.X["run_not_done"], "lost"
+w.runs = {r.pid: r for r in (exited, active, old_lease)}
+with patch.object(w, "alive", side_effect=lambda r: r is active), patch.object(w, "tq", return_value=0) as calls:
+    w.settle_finished_before_shutdown()
+    ok("shutdown first records a genuine preexisting failure once, does not touch an old lease and leaves live work to stop",
+       list(w.runs) == [active.pid] and calls.call_count == 1 and calls.call_args.args[:3] == ("release", exited.key, "--failed")
+       and calls.call_args.kwargs.get("token") == "failed")
+with patch.object(w, "alive", return_value=False), patch.object(w, "tq", return_value=0) as calls:
+    w.let_go()
+    ok("an execution stopped by shutdown releases normally after it is confirmed gone",
+       calls.call_count == 1 and calls.call_args.args[:3] == ("release", active.key, "--lock-wait")
+       and calls.call_args.kwargs.get("token") == "stop")
+
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:
     f.seek(1 << 28)
