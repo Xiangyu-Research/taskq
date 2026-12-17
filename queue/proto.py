@@ -1088,6 +1088,17 @@ UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a re
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
 # writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
 UI_FRONT = "serve.front"
+UI_POLICY_TTL = PASS_MAX + 2 * PASS_EVERY  # old permissions cannot stay active through unbounded publication failures
+
+
+def ui_addresses(values):
+    """Canonicalize the same approved addresses on both sides of the local handoff."""
+    if isinstance(values, str):
+        values = (values,)
+    if not isinstance(values, (tuple, list, set, frozenset)):
+        return []
+    return sorted({a.strip() for a in values if isinstance(a, str) and a.strip()})
+
 UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last scheduling or progress pass
 
 # ---------------- commands that run on the hub ----------------

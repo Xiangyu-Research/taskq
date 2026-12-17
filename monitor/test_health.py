@@ -1072,7 +1072,7 @@ try:
         _TU.srv_dir = _real_srv
     ok("web_front: a failure comes back as text", _err == "RuntimeError: not a private dir")
     _pw = H.check(snap(front_err=_err))
-    ok("web_front failed -> problem web:hub, saying the console keeps the proxies it had", "web:hub" in _pw and "still answer" in _pw["web:hub"]["msg"])
+    ok("web_front failed -> problem web:hub, saying unsynchronized policy is not served", "web:hub" in _pw and "unsynchronized" in _pw["web:hub"]["msg"])
     ok("web_front fine -> no web problem", not any(k.startswith("web:") for k in H.check(snap())))
 finally:
     _hubm.pop("ui_proxy", None)

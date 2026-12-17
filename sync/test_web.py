@@ -396,6 +396,20 @@ def err(r):
     return (r[0], o["error"]["kind"]) if tuple(o) == P.API_ERROR and o["version"] == P.API_VERSION else (r[0], None)
 
 
+def want_policy(live, repo, proxies, *, issued=None):
+    import secrets
+    nonce = secrets.token_hex(16)
+    web.C.atomic_write(live, json.dumps(dict(repo=repo, origin=None, t=int(time.time()) if issued is None else issued,
+                                       web_epoch=nonce, web_proxies=P.ui_addresses(proxies))))
+    return nonce
+
+
+def bind_policy(d, live, repo, proxies):
+    nonce = want_policy(live, repo, proxies)
+    web.record(d, proxies, epoch=nonce)
+    return nonce
+
+
 U, API = P.UI_PREFIX, P.UI_PREFIX + P.API_PATH
 USER = {P.UI_USER_HEADER: "alice"}
 glog = []
@@ -405,7 +419,7 @@ NONE = ask(port, "/nothing/here")
 ok("no record yet: nothing under the mount, signed-in header or not, and a browser at the root is not sent on",
    [ask(port, U + n, **USER) for n in ("", "app.js", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 4 and NONE[:2] == (404, b"")
    and ask(port, "/", Accept="text/html")[:2] == (200, b"ok"))
-web.record(D, ("127.0.0.1",))
+bind_policy(D, LIVEF, LP, ("127.0.0.1",))
 s, page, h = ask(port, U, **USER)
 ok("the record names this address: the page for a signed-in person, without a restart; never stored, and allowed to load only its own files",
    s == 200 and b"<title>taskq</title>" in page and h["Content-Type"].startswith("text/html") and h["Cache-Control"] == "no-store"
@@ -499,11 +513,38 @@ ok("a transfer's file whose name falls under the mount is still the transfer's: 
    ask(port, U + "app.js", **{tunnel.TOKEN_HEADER: tok})[:2] == (200, b"hello") and ask(port, U + "app.js", **USER)[1] != b"hello"
    and ask(port, U + "app.js", **USER, **{tunnel.TOKEN_HEADER: "x" * 24})[:2] == (404, b""))
 os.unlink(os.path.join(D, tok + ".json"))
-web.record(D, ("10.9.9.9",))
+bind_policy(D, LIVEF, LP, ("10.9.9.9",))
 ok("the record names another address: requests from here find nothing, header or not, and are not sent on from the root",
    [ask(port, U + n, **USER) for n in ("", P.API_PATH, P.API_PATH + "echo")] == [NONE] * 3 and ask(port, "/", Accept="text/html", **USER)[:2] == (200, b"ok"))
 web.record(D, ())
 ok("the record taken away: no web side", ask(port, U, **USER) == NONE)
+# No real identity/session is used; a fixture blocked document does not outlive
+# a local policy generation. Cached conditional responses are gated as well.
+bind_policy(D,LIVEF,LP,("127.0.0.1",))
+entered, allow_end = threading.Event(), threading.Event()
+attempts = []
+
+
+def delayed_policy_doc(*_):
+    entered.set()
+    assert allow_end.wait(10)
+    return web.answer(200,dict(version=P.API_VERSION, now=1, fixture="prior authorized reply")), 0
+
+
+with patch.object(gw.docs, "get", side_effect=delayed_policy_doc):
+    caller = threading.Thread(target=lambda: attempts.append(ask(port,API+"summary", **USER)))
+    caller.start()
+    assert entered.wait(10)
+    bind_policy(D,LIVEF,LP,("127.0.0.1",))
+    allow_end.set()
+    caller.join(10)
+ok("a document made under a revoked generation cannot be delivered after the change",
+   len(attempts)==1 and attempts[0][:2] == (404,b""))
+old_epoch = want_policy(LIVEF,LP,("127.0.0.1",), issued=int(time.time()-P.UI_POLICY_TTL)-1)
+web.record(D,("127.0.0.1",),epoch=old_epoch)
+ok("a fully matched but expired grant cannot serve conditional or ordinary Web reads",
+   ask(port,API+"summary",**{**USER,"If-None-Match":'W/"fixture"'})[:2] == (404,b""))
+
 
 # ---------------- the real thing: file service, taskq hub get, the hub's live project ----------------
 home, proj, E = os.path.join(T, "home"), os.path.join(T, "proj"), os.path.join(T, "real")
@@ -519,9 +560,7 @@ for _k in ("config", "plugins", "experiments", "bundle"):
 with open(os.path.join(proj, web.project.NAME), "w") as f:
     f.write(web.project.dump(_conf))
 live = os.path.join(home, ".taskq/config/live.json")
-with open(live, "w") as f:
-    json.dump(dict(repo=proj, origin=None, t=int(time.time())), f)
-web.record(E, ("127.0.0.1",))
+bind_policy(E, live, proj, ("127.0.0.1",))
 eport = fixture.free_port(29000, 32000)
 env = dict(os.environ, TASKQ_MACHINE="hub", TASKQ_QSTORE="db", HOME=home, TASKQ_STATE=os.path.join(T, "state"), TUNNEL_IDLE="1")
 with open(os.path.join(E, "serve.log"), "w") as lf:
@@ -580,10 +619,19 @@ ok("refusals from the command: a task that is not there, a missing parameter, on
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])
 shutil.copy(os.path.join(fixture.CONFIG, "machines.py"), os.path.dirname(live))
-with open(live, "w") as f:
-    json.dump(dict(repo=None, origin=None, t=int(time.time())), f)
+next_epoch = want_policy(live, None, ("127.0.0.1",))
+ok("Web waits for a matching documented activation before switching to standalone",
+   ask(eport, API + "summary", **USER)[:2] == (404,b""))
+with patch.object(web.C, "atomic_write", side_effect=OSError("fixture handoff publication denied")):
+    try:
+        web.record(E, ("127.0.0.1",), epoch=next_epoch)
+    except OSError:
+        pass
+ok("a failed front acknowledgement cannot expose a newly active mode",
+   ask(eport, API + "summary", **USER)[:2] == (404,b""))
+web.record(E, ("127.0.0.1",), epoch=next_epoch)
 s, o = doc("summary")
-ok("the same file service now builds documents without a project, despite the old live record",
+ok("the same file service recovers once the new standalone grant is acknowledged",
    s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
 time.sleep(2.5)
 ok("the file service stays up past its idle time while a front proxy is recorded, and its log says whom the web side is for",
@@ -596,7 +644,7 @@ for _ in range(80):
 ok("with the record taken away (and no session or agent) it exits when idle, as before", real.poll() == 0, open(os.path.join(E, "serve.log")).read())
 
 # ---------------- a copy without the web files (an executor's bundle) ----------------
-web.record(D, ("127.0.0.1",))
+bind_policy(D, LIVEF, LP, ("127.0.0.1",))
 bare = os.path.join(T, "bundle", "sync")
 os.makedirs(bare)
 for f in ("tunnel.py", "agent_box.py", "agent.py"):

@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -34,15 +35,29 @@ WHY = {"cmd": "taskq {}", "poke": "taskq hub poke", "job": "hub job {} ended"}
 
 
 def mark_live():
-    """Publish the active mode before the file server starts and after each pass. A null repo clears an old project."""
-    import common
+    """Publish the active project and desired Web grants together; mode transitions get a new grant epoch."""
     root = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
     origin = project.origin(root) if root and os.path.exists(os.path.join(root, ".git")) else None
     path = P.site_file(P.LIVE)
+    table = cfg.mtab()
+    proxies = P.ui_addresses(table.machine(table.hub()).get("ui_proxy"))
+    old = {}
     try:
-        common.atomic_write(path, json.dumps(dict(repo=root, origin=origin, t=int(time.time()))))
+        with open(path) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    same = (isinstance(old, dict) and "repo" in old and old["repo"] == root and old.get("web_proxies") == proxies
+            and isinstance(old.get("web_epoch"), str) and re.fullmatch(r"[0-9a-f]{32}",old["web_epoch"]))
+    stamp = old["web_epoch"] if same else secrets.token_hex(16)
+    record = dict(repo=root, origin=origin, t=int(time.time()), web_proxies=proxies, web_epoch=stamp)
+    try:
+        C.atomic_write(path, json.dumps(record), mode=0o600)
+        C.fsync_paths([path])
     except OSError as e:
         print(f"{path} not written: {e}", file=sys.stderr)
+        return None
+    return record
 
 
 def taskq(*args):

@@ -8,9 +8,10 @@ service also answers on temporary tunnel addresses and on its listen address, wh
 path under the mount behind its sign-in and set the header itself. Paths are taken as written: one that needs decoding or
 tidying to match is not found, so the proxy and this file cannot disagree about what is under the mount.
 
-The front proxies are the hub's ui_proxy in the machine table. The file service reads neither the table nor the hub database:
-each pass hands the proxy addresses over in <server dir>/proto.UI_FRONT (record), and the file service reads it again whenever
-it changes. So whichever checkout or bundle started the service, it takes people from the proxies the hub names.
+The front proxies are the Hub's ui_proxy. The file service reads neither the machine table nor the Hub database. Before a
+scheduling pass, the Hub publishes its operating mode, current grant epoch and desired addresses in proto.LIVE, then confirms
+that exact policy in <server dir>/proto.UI_FRONT. An unacknowledged, expired or changed grant serves no Web document. Transfers
+and agents do not use this Web authorization.
 
   GET <UI_PREFIX>                              the console page (sync/ui/, read from disk each time)
   GET <UI_PREFIX><API_PATH>                    proto.API_HELLO: the API version and who is signed in
@@ -139,13 +140,31 @@ class Slot:
         self.users = 0          # requests waiting
 
 
-def live_project(live=None):
-    """Current project directory, or None for an explicit standalone record. Missing or corrupt records cannot select a mode."""
+def read_live(live=None):
     try:
         with open(live or P.site_file(P.LIVE)) as f:
-            o = json.load(f)
+            return json.load(f)
     except (OSError, ValueError):
-        o = None
+        return None
+
+
+def desired_web_policy(live=None):
+    record = read_live(live)
+    if not isinstance(record, dict) or "repo" not in record:
+        return None
+    stamp, issued, proxies = record.get("web_epoch"), record.get("t"), record.get("web_proxies")
+    repo = record["repo"]
+    if (not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{32}",stamp)
+            or type(issued) not in (int,float) or not -30 <= time.time()-issued < P.UI_POLICY_TTL
+            or not isinstance(proxies,list) or P.ui_addresses(proxies) != proxies or not proxies
+            or repo is not None and (not isinstance(repo, str) or not os.path.isfile(os.path.join(repo,project.NAME)))):
+        return None
+    return repo, stamp, frozenset(proxies)
+
+
+def live_project(live=None):
+    """Current project directory, or None for an explicit standalone record. Missing or corrupt records cannot select a mode."""
+    o = read_live(live)
     if isinstance(o, dict) and "repo" in o and o["repo"] is None:
         return None
     repo = o.get("repo") if isinstance(o, dict) else None
@@ -356,27 +375,37 @@ def outcome(r, name, log):
     return build_failure(log, name, f"command exit {r.returncode} ({category})")
 
 
-def read_front(d):
-    """The front proxy addresses recorded for the file service in d, sorted ([]: no record, or one that cannot be read)."""
+def read_front_record(d):
     try:
         with open(os.path.join(d, P.UI_FRONT)) as f:
-            v = json.load(f)["proxies"]
-        return sorted({a for a in v if isinstance(a, str) and a})
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+            row = json.load(f)
+        if isinstance(row, dict):
+            proxies = row.get("proxies")
+            if isinstance(proxies, list) and P.ui_addresses(proxies) == proxies:
+                return proxies, row.get("epoch")
+    except (OSError, ValueError):
+        pass
+    return [], None
 
 
-def record(d, proxies):
+def read_front(d):
+    """Addresses as handed to the file service; authorization also requires a matching live policy."""
+    return read_front_record(d)[0]
+
+
+def record(d, proxies, *, epoch=None):
     """In each pass: hand the hub's front proxy addresses to the file service in d (none: take the record away) -> whether
     that changed the record."""
     p = os.path.join(d, P.UI_FRONT)
-    want = sorted(set(proxies))
-    if want == read_front(d) and (want or not os.path.lexists(p)):
+    want = P.ui_addresses(proxies)
+    if (want, epoch if want else None) == read_front_record(d) and (want or not os.path.lexists(p)):
         return False
     if not want:
         os.unlink(p)
         return True
-    C.atomic_write(p, json.dumps(dict(proxies=want)), mode=0o600)
+    data = dict(proxies=want, **({"epoch":epoch} if epoch is not None else {}))
+    C.atomic_write(p, json.dumps(data), mode=0o600)
+    C.fsync_paths([p])
     return True
 
 
@@ -385,6 +414,7 @@ class Front:
 
     def __init__(self, d, log=None):
         self.d, self.log, self.stamp, self.proxies = d, log or (lambda msg: None), (), frozenset()
+        self.epoch = None
 
     def __call__(self):
         try:
@@ -393,7 +423,9 @@ class Front:
         except OSError:
             stamp = None
         if stamp != self.stamp:
-            was, self.proxies, self.stamp = self.proxies, frozenset(read_front(self.d)), stamp
+            was = self.proxies
+            current, self.epoch = read_front_record(self.d)
+            self.proxies, self.stamp = frozenset(current), stamp
             if self.proxies != was or stamp is None:
                 self.log(f"hub API and web console under {P.UI_PREFIX}: " + (f"for the front proxy at {', '.join(sorted(self.proxies))}"
                                                                            if self.proxies else f"off (no front proxy in {P.UI_FRONT})"))
@@ -407,13 +439,20 @@ class Gateway:
         self.proxies = Front(d, log)
         self.docs = Documents(d, cmd, log, live)
 
-    def wanted(self):
-        """Someone may call at any time: a front proxy is recorded."""
-        return bool(self.proxies())
+    def policy(self):
+        desired = desired_web_policy(self.docs.live)
+        found = self.proxies()
+        if desired and desired[1:] == (self.proxies.epoch, found):
+            return desired
+        return None
 
-    def person(self, h):
-        """Who the front proxy signed in, or None."""
-        name = (h.headers.get(P.UI_USER_HEADER) or "").strip() if h.client_address[0] in self.proxies() else ""
+    def wanted(self):
+        """Keep the Web side alive only for the active acknowledged policy."""
+        return self.policy() is not None
+
+    def person(self, h, policy):
+        """Who the authorized front proxy signed in, or None."""
+        name = (h.headers.get(P.UI_USER_HEADER) or "").strip() if policy and h.client_address[0] in policy[2] else ""
         return name or None
 
     # ---- what the file service asks ----
@@ -425,7 +464,8 @@ class Gateway:
     def front(self, h):
         """GET / from a browser that came through the front proxy: sent on to the console, where the proxy asks who it is
         (True). Anything else: not ours (False)."""
-        if h.client_address[0] not in self.proxies() or "text/html" not in (h.headers.get("Accept") or ""):
+        policy = self.policy()
+        if not policy or h.client_address[0] not in policy[2] or "text/html" not in (h.headers.get("Accept") or ""):
             return False
         self.redirect(h, P.UI_PREFIX)
         return True
@@ -444,7 +484,8 @@ class Gateway:
         # name: a document (the command that makes it tells whether there is one)
         if method not in READS:
             h.close_connection = True  # its body is left unread
-        who = self.person(h)
+        policy = self.policy()
+        who = self.person(h, policy)
         if who is None or not known:  # the same answer to a stranger and for a path that is nothing here
             return h.reply(404)
         if method not in READS:
@@ -467,6 +508,8 @@ class Gateway:
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON)
         a, age = self.docs.get(name, params)
+        if self.policy() != policy:
+            return h.reply(404)  # includes cached and in-flight docs, before a body or validator can leave
         headers = {"Age": str(int(age))}
         if a.status == 200:
             headers["ETag"] = 'W/"' + hashlib.sha256(a.raw).hexdigest() + '"'

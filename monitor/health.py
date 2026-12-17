@@ -385,7 +385,7 @@ def check(s):
             f"{s['agents_err']} (taskq hub run starts it again; check taskq hub run --check on the hub)", after=5)
     if s.get("front_err"):
         add(alert_id("web", M.hub()), "The front proxy addresses in the machine table (ui_proxy) could not be handed to the hub's file "
-            f"server, so the hub API and web console still answer to the ones it had: {s['front_err']}")
+            f"server; the Web console will not serve an unsynchronized project or proxy policy: {s['front_err']}")
     # --- hub queue (on the hub) ---
     hub = M.hub()
     for name, why in (s.get("collect") or {}).items():
@@ -679,7 +679,10 @@ def web_front():
     try:
         import tunnel
         import web
-        web.record(tunnel.srv_dir(), M.machine(M.hub())["ui_proxy"])
+        scope = mark_live()
+        if scope is None:
+            return "could not publish the active Web policy"
+        web.record(tunnel.srv_dir(), scope["web_proxies"], epoch=scope["web_epoch"])
     except Exception as e:  # noqa: BLE001
         return f"{type(e).__name__}: {e}"[:300]
     return None
@@ -804,6 +807,7 @@ def one_pass(a):
     if a.progress:
         return progress(a, db, can_write)
     lap("open")
+    front_err = web_front() if not a.dry_run else None
     stuck = {}
     if not a.dry_run:  # the store's bundle before anything runs in it
         with pass_step(stuck, "relay", "code"):
@@ -812,8 +816,8 @@ def one_pass(a):
     lap("code")
     s = gather(observe=True, gpu=False, worker_jobs=False)
     s["loop_alerts"] = loop_alerts()
-    if not a.dry_run:
-        s["front_err"] = web_front()
+    if front_err:
+        s["front_err"] = front_err
     lap("gather")
     P = check(s)
     messages, after, intent_lines = [], [], []
