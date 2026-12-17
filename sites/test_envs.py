@@ -257,7 +257,8 @@ class FakeLocker:
         locked.append((env, v))
         y = open(M.spec_path(env), "rb").read()
         with open(M.lock_path(env, v), "w") as f:
-            json.dump(dict(name=env, variant=v, spec_sha256=hashlib.sha256(y).hexdigest()), f)
+            json.dump(dict(format=proto.LOCK_FORMAT, name=env, variant=v, spec_sha256=hashlib.sha256(y).hexdigest(),
+                           python=dict(fn="python-fixture.tar.gz", sha256="0" * 64, size=0)), f)
 
 
 SAVE_LK = envlock.Locker
@@ -279,6 +280,30 @@ try:
     e2 = E.ws_env(WSD, "environment.yml")
     ok("changed content: a new env, locked", e2 != e1 and locked[-1] == (e2, "default"))
     ok("lock=False: the name only, nothing locked", E.ws_env(WSD, "environment.yml", lock=False) == e2 and len(locked) == 2)
+    path = M.lock_path(e1, "default")
+    with open(path) as f:
+        good = json.load(f)
+    cases = ("{broken", "[]", json.dumps(dict(good, format="unsupported")),
+             json.dumps(dict(good, variant="different")), json.dumps(dict(good, python={"fn": "missing-digest"})))
+    for bad in cases:
+        with open(path, "w") as f:
+            f.write(bad)
+        before = len(locked)
+        ok("workspace env does not reuse an invalid lock: " + bad[:18], E.ws_env(W2, "environment.yml") == e1
+           and len(locked) == before + 1 and E.load_lock(e1, "default") == good)
+    with open(path, "w") as f:
+        f.write("{broken")
+    lock_fail.append("fixture could not regenerate the lock")
+    msg = env_error(E.ws_env, W2, "environment.yml")
+    ok("a workspace env is not published if rebuilding its invalid lock fails", "fixture could not regenerate" in msg, msg)
+    lock_fail.clear()
+    E.ws_env(W2, "environment.yml")
+    from concurrent.futures import ThreadPoolExecutor
+    open(f"{W2}/environment.yml", "a").write("# fresh parallel env\n")
+    before = len(locked)
+    with ThreadPoolExecutor(2) as pool:
+        out = list(pool.map(lambda _: E.ws_env(W2, "environment.yml"), range(2)))
+    ok("parallel submissions of the same workspace environment solve once", out[0] == out[1] and len(locked) == before + 1)
     msgs = {}
     for what, rel in (("missing", "nosuch.yml"), ("outside", "../x.yml"), ("bad spec", "bad.yml")):
         msgs[what] = env_error(E.ws_env, WSD, rel)

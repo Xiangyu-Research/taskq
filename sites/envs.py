@@ -478,11 +478,17 @@ def ws_env(ws, rel, lock=True, say=None):
     import envlock
     lk = None
     for v in ws_variants(env):
-        if os.path.isfile(M.lock_path(env, v)) and not M.lock_stale(env, v):
-            continue
         try:
-            lk = lk or envlock.Locker(log=say or (lambda m: None))
-            lk.lock(env, v)
+            with C.flock(M.lock_path(env, v) + ".solve"):
+                try:
+                    if load_lock(env, v) is not None:
+                        continue
+                except EnvError:
+                    pass  # Rebuild an invalid lock instead of considering it ready.
+                lk = lk or envlock.Locker(log=say or (lambda m: None))
+                lk.lock(env, v)
+                if load_lock(env, v) is None:
+                    raise EnvError("the lock was not published")
         except Exception as e:  # noqa: BLE001  any failure to lock refuses the step with its reason
             raise EnvError(f"env {rel}: locking it ({v}) failed: {e}") from None
     return env

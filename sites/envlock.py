@@ -536,9 +536,12 @@ class Locker:
             bp = M.lock_path(b, variant)
             if not os.path.isfile(bp):
                 raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
-            bl = M.read_lock(bp)
-            if not bl or M.lock_stale(b, variant, lock=bl):
-                raise LockError(f"{os.path.basename(bp)} is from an old spec, lock {b} again first")
+            try:
+                bl = EV.load_lock(b, variant)
+            except EV.EnvError as e:
+                raise LockError(f"{e}; lock {b} again first") from None
+            if bl is None:
+                raise LockError(f"{env} builds on {b}, lock {b} first: taskq env lock {b} --variant {variant}")
             out["base"] = dict(name=b, variant=variant, lock_sha256=lock_digest(bl))
             pye = self.base_python(b, variant, bl)
             have = list(bl.get("pip") or [])

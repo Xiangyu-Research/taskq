@@ -298,9 +298,13 @@ def check_locks(r, M, names):
         r.checked(g)
         f = os.path.basename(p)
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as src:
+                d = json.load(src)
         except (OSError, ValueError) as e:
             r.bad(g, f"lock {f} is unreadable: {e}")
+            continue
+        if not isinstance(d, dict):
+            r.bad(g, f"lock {f} is unreadable: expected a JSON object")
             continue
         n, v = d.get("name"), d.get("variant")
         if f != f"{n}.{v}{PR.LOCK_SUFFIX}" or n not in names:

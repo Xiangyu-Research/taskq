@@ -197,7 +197,9 @@ class FakeLocker:
         if "nosuch" in open(M.spec_path(env)).read():
             raise envlock.LockError("no such package: nosuch")
         with open(M.lock_path(env, v), "w") as f:
-            json.dump(dict(name=env, variant=v, spec_sha256=hashlib.sha256(open(M.spec_path(env), "rb").read()).hexdigest()), f)
+            json.dump(dict(format=P.LOCK_FORMAT, name=env, variant=v,
+                           spec_sha256=hashlib.sha256(open(M.spec_path(env), "rb").read()).hexdigest(),
+                           python=dict(fn="python-fixture.tar.gz", sha256="0" * 64, size=0)), f)
 
 
 SAVE_LK, envlock.Locker = envlock.Locker, FakeLocker
@@ -265,7 +267,7 @@ name = "train"
 WL = workspace("proj/wlong", LONG)
 rc, out = submit(WL, "-n")
 ok(f"submit: quiet_min and hours become the step's params; hours above every allowed executor's job time limit warns at once ({out.strip()})",
-   rc == 0 and "taskq submit: warning: step 1 (train) needs about 80 h, longer than one job may run on site-slurm (72 h), site-slurm2 (72 h)" in out
+   rc == 0 and "taskq submit: warning: step 1 (train) needs about 80 h plus worker startup time, longer than one job may run on site-slurm (72 h), site-slurm2 (72 h)" in out
    and "quiet_min 120, hours 80;" in out and ws.params_for(WL, 1, ws.load(WL, DATA)["steps"], DATA)["quiet_min"] == 120)
 rc, out = submit(workspace("proj/wlong2", LONG + "resumable = true\n"), "-n")
 ok(f"submit: resumable, no warning ({out.strip()})", rc == 0 and "warning" not in out and "resumable;" in out)
@@ -539,6 +541,19 @@ tasks = [t for t in taskq.read_tasks() if t["key"] == old1]
 did, stuck = advance.run(snap())
 ok("a missing plan cannot silently adopt new commands", not did and "self migrate" in str(stuck))
 ok("a migration preview is read-only", ws.freeze_existing(tasks, db, dry=True) == ([old], {}) and ws.saved(old) is None)
+from envs import ws_env
+write(os.path.join(old, "environment.yml"), 'python: "3.12"\n')
+migrating_env = ws_env(old, "environment.yml", lock=False)
+write(M.spec_path(migrating_env), 'python: "3.12"\n')
+bad_lock = M.lock_path(migrating_env, "default")
+write(bad_lock, "[]")
+with open(bad_lock, "rb") as f:
+    malformed = f.read()
+write(os.path.join(old, P.WS_FILE), ENVP + SMALL)
+_, refusals = ws.freeze_existing(tasks, db)
+with open(bad_lock, "rb") as f:
+    ok("migration leaves a malformed lock untouched and writes no plan", os.path.basename(bad_lock) in refusals.get(old, "")
+       and ws.saved(old) is None and f.read() == malformed, refusals)
 write(os.path.join(old, P.WS_FILE), SMALL)
 ok("migration refuses an incomplete definition", old in ws.freeze_existing(tasks, db)[1] and ws.saved(old) is None)
 write(os.path.join(old, P.WS_FILE), SMALL + SMALL)

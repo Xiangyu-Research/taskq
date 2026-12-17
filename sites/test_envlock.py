@@ -463,6 +463,16 @@ ok("venv: no python, micromamba or conda of its own; pip resolves on the base's 
    and all(c[1][0] == py for c in CALLS if c[0] == "install"))
 ok("venv: the lock is one the build accepts", raises(EV.load_lock, "layer", "default") is None)
 ok("no lock for that variant of base → error", "lock base first" in (raises(lk.lock, "layer", "nope") or ""))
+from pathlib import Path
+bp, cp = Path(M.lock_path("base")), Path(M.lock_path("layer"))
+good_base, good_child = bp.read_bytes(), cp.read_bytes()
+try:
+    bp.write_text(json.dumps(dict(json.loads(good_base), format=1)))
+    problem = raises(lk.lock, "layer") or ""
+    ok("a version-mismatching base with the same spec hash cannot replace a good child lock",
+       "lock base again first" in problem and cp.read_bytes() == good_child, problem)
+finally:
+    bp.write_bytes(good_base)
 spec("deep", "base: layer\npip:\n  - numpy==2.0.0\n")
 _, dp = lk.lock("deep")
 ok("venv on a venv: the Python comes from the end of the base chain", dp["base"]["name"] == "layer" and dp["platform"]["python_full"] == "3.11.18")
@@ -555,6 +565,12 @@ json.dump(dict(format=1, name="bad", variant="default"), open(M.lock_path("bad")
 r = R()
 CK.check_locks(r, M, L.spec_names())
 ok("check: a lock of the old format → lock it again", len(r.problems) == 1 and "bad.default.lock.json has format 1, not 2; lock it again" in r.problems[0], r.problems)
+with open(M.lock_path("bad"), "w") as f:
+    json.dump([], f)
+r = R()
+CK.check_locks(r, M, L.spec_names())
+ok("check: non-object JSON is reported without crashing the whole check", len(r.problems) == 1
+   and "expected a JSON object" in r.problems[0], r.problems)
 os.remove(M.lock_path("bad"))
 open(os.path.join(SPECS, "layer.yml"), "a").write("# changed\n")
 r = R()

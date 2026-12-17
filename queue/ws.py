@@ -661,9 +661,11 @@ def freeze_existing(tasks, db, dry=False):
             if len(w["steps"]) != n:
                 raise WsError(f"expected {n} steps, found {len(w['steps'])}")
             for e in {env for st in w["steps"] for env in st["env"] if P.is_ws_env(env)}:
-                if not os.path.isfile(M.spec_path(e)) or any(not os.path.isfile(M.lock_path(e, v)) or M.lock_stale(e, v)
-                                                            for v in envs.ws_variants(e)):
-                    raise WsError(f"missing or stale environment lock for {e}")
+                if not os.path.isfile(M.spec_path(e)):
+                    raise WsError(f"missing environment spec for {e}")
+                for v in envs.ws_variants(e):
+                    if envs.load_lock(e, v) is None:
+                        raise WsError(f"missing environment lock for {e} ({v})")
             plan = freeze(path, w, store_data(), db=db)
             if not dry:
                 D.set_meta(db, plan_key(path), plan)
