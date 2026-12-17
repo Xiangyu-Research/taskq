@@ -58,7 +58,8 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 LEGACY = {"agent": ".local/share/taskq-agent", "config": ".config/taskq", "state": ".local/state/taskq", "logs": ".local/state/taskq"}
 FILES = {"code": ("agent", "agent.py"), "config": ("config", "agent-{}.json"), "clock": ("config", "agent-{}.clock.json"),
-         "lock": ("state", "agent-{}.lock"), "tick": ("state", "agent-{}.clock"),
+         "lock": ("state", "agent-{}.lock"), "ready": ("state", "agent-{}.ready.json"),
+         "drain": ("state", "agent-{}.drain.json"), "tick": ("state", "agent-{}.clock"),
          "log": ("logs", "agent-{}.log"), "clock_log": ("logs", "agent-{}.clock.log")}
 
 
@@ -326,13 +327,15 @@ class Agent:
         self.running, self.seen, self.lock = {}, {}, threading.Lock()
         self.sha, self.host = code_sha(), socket.gethostname()
         self.env = clean_env()
+        self.instance = None
 
     def forget(self, cid):
         with self.lock:
             self.running.pop(cid, None)
 
     def info(self):
-        return json.dumps(dict(sha=self.sha, host=self.host, pid=os.getpid(), py=sys.version.split()[0], running=len(self.running)))
+        return json.dumps(dict(sha=self.sha, host=self.host, pid=os.getpid(), py=sys.version.split()[0],
+                               running=len(self.running), instance=(self.instance or {}).get("id")))
 
     def report_alive(self):
         with self.lock:
@@ -408,12 +411,31 @@ class Agent:
         sys.stdout.flush()
         os.execv(sys.executable, [sys.executable, me, "run", self.m])
 
+    def stop_requested(self):
+        if self.instance is None:
+            return False
+        try:
+            req = read_json(path("drain", self.m), {})
+        except ValueError:
+            return False
+        if not isinstance(req, dict) or req.get("id") != self.instance["id"]:
+            return False
+        until = req.get("until")
+        return type(until) in (int, float) and 0 < until - time.monotonic() <= 60
+
     def loop(self):
         threading.Thread(target=self.alive_loop, daemon=True).start()
         threading.Thread(target=clock_loop, args=(self.m,), daemon=True).start()
         pause, refused, update_after = 1, None, 0
         log("agent %s up (pid %d, sha %s, hub %s)" % (self.m, os.getpid(), self.sha[:12], self.url))
         while True:
+            if self.stop_requested():
+                with self.lock:
+                    active = bool(self.running)
+                if not active:
+                    return
+                time.sleep(0.2)
+                continue
             try:
                 st, h, b = self.http.call("GET", "/next?confirm=1&wait=%d" % WAIT, headers={H_INFO: self.info()})
             except (OSError, http.client.HTTPException) as e:
@@ -437,7 +459,7 @@ class Agent:
                 continue
             pause = 1
             want = h.get(H_CODE.lower())
-            if want and want != self.sha and want != refused and not self.running and time.monotonic() >= update_after:
+            if want and want != self.sha and want != refused and not self.running and not self.stop_requested() and time.monotonic() >= update_after:
                 try:
                     if self.update(want) is False:
                         refused = want
@@ -654,15 +676,18 @@ def running_pid(m):
 def lock_pid(path):
     try:
         fd = os.open(path, os.O_RDWR)
-    except OSError:
+    except FileNotFoundError:
         return None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return None
-    except OSError:
+    except OSError as e:
+        if e.errno not in (errno.EAGAIN, errno.EACCES):
+            raise
         try:
-            return int(os.read(fd, 32).decode().strip() or 0) or None
-        except ValueError:
+            pid = int(os.read(fd, 32).decode().strip())
+            return pid if pid > 0 else None
+        except (ValueError, UnicodeError):
             return None
     finally:
         os.close(fd)
@@ -674,11 +699,14 @@ def ensure(m):
     logfile = path("log", m)
     os.makedirs(os.path.dirname(logfile), exist_ok=True)
     with open(logfile, "ab") as lf:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", m], cwd=home(), env=clean_env(), stdin=subprocess.DEVNULL,
-                         stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", m], cwd=home(), env=clean_env(),
+                             stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(50):
-        if running_pid(m):
+        ready = local_instance(m)
+        if ready is not None and ready["pid"] == running_pid(m):
             return 0
+        if p.poll() is not None:
+            break
         time.sleep(0.1)
     sys.stderr.write("agent %s did not start; see %s\n" % (m, logfile))
     return 1
@@ -701,15 +729,70 @@ def cron(m, py, me=None):
     return p.returncode
 
 
+def process_start(pid):
+    """Local kernel process start ticks, usable only together with host and boot identity."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            start = f.read().rpartition(") ")[2].split()[19]
+        return start if start.isdigit() else None
+    except (OSError, IndexError):
+        return None
+
+
+def local_instance(m):
+    try:
+        d = read_json(path("ready", m), None)
+    except ValueError:
+        return None
+    boot = boot_id()
+    if (not isinstance(d, dict) or d.get("machine") != m or not boot or d.get("boot") != boot
+            or d.get("host") != socket.gethostname() or type(d.get("pid")) is not int
+            or d["pid"] < 1 or not isinstance(d.get("id"), str) or not d["id"]
+            or not d.get("start") or d["start"] != process_start(d["pid"])):
+        return None
+    return d
+
+
 def stop(m):
-    pid = running_pid(m)
-    if pid:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(100):
-            if not running_pid(m):
-                break
+    """Request the verified owner to drain; never signal a PID read from a shared lock file."""
+    try:
+        pid = running_pid(m)
+        if not pid:
+            # An acquiring process can own the lock before its integer PID is available.
+            for filename in lock_paths(m):
+                try:
+                    fd = os.open(filename, os.O_RDWR)
+                except FileNotFoundError:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EACCES):
+                        sys.stderr.write("agent %s has an unverified lock owner; no stop requested\n" % m)
+                        return 1
+                    raise
+                finally:
+                    os.close(fd)
+            return 0
+        owner = local_instance(m)
+        if owner is None or owner["pid"] != pid:
+            sys.stderr.write("agent %s has no verified local instance; no stop requested\n" % m)
+            return 1
+        until = time.monotonic() + 45
+        write_json(path("drain", m), dict(id=owner["id"], until=until))
+        while time.monotonic() < until:
+            now = running_pid(m)
+            if not now:
+                return 0
+            if now != pid or process_start(now) != owner["start"]:
+                sys.stderr.write("agent %s has another lock owner; no further stop requested\n" % m)
+                return 1
             time.sleep(0.1)
-    return 0
+    except (OSError, ValueError) as e:
+        sys.stderr.write("could not check agent %s: %s\n" % (m, e))
+        return 1
+    sys.stderr.write("agent %s did not drain before the deadline; left running\n" % m)
+    return 1
 
 
 def main(argv):
@@ -726,7 +809,18 @@ def main(argv):
         except ValueError as e:
             sys.stderr.write("agent.py run: %s\n" % e)
             return 2
+        m = argv[1]
+        agent.instance = dict(machine=m, pid=os.getpid(), boot=boot_id(), host=socket.gethostname(),
+                              start=process_start(os.getpid()), id=uuid.uuid4().hex, sha=agent.sha)
+        write_json(path("ready", m), agent.instance)
         agent.loop()
+        return 0
+    if len(argv) == 2 and argv[0] == "ready":
+        instance = local_instance(argv[1])
+        if instance is not None and running_pid(argv[1]) == instance["pid"]:
+            print("ready-agent %s %s" % (instance["id"], instance.get("sha") or "unknown"))
+            return 0
+        return 1
     if len(argv) == 2 and argv[0] == "ensure":
         return ensure(argv[1])
     if len(argv) == 2 and argv[0] == "stop":

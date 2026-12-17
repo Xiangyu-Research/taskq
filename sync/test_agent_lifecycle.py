@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A caller, mailbox and agent command using local fake transports. No service required."""
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,6 +86,103 @@ def transfer():
         c.feed()
     assert requests[1] == requests[2] and sent == b"startend" and not c.input_failed
     fixture.passed("transient errors resume from the same offset and short writes preserve all bytes")
+
+
+def cooperative_drain(tmp):
+    with patch.dict(os.environ, {"TASKQ_AGENT_HOME": tmp}):
+        m = "local-test"
+        pid = os.getpid()
+        instance = dict(machine=m, pid=pid, boot=A.boot_id(), host=A.socket.gethostname(),
+                        start=A.process_start(pid), id="exact-instance")
+        A.write_json(A.path("ready", m), dict(instance, host="another-machine"))
+        with patch.object(A, "running_pid", return_value=pid), patch.object(A.os, "kill") as kill:
+            assert A.stop(m) == 1 and not kill.called and not os.path.exists(A.path("drain", m))
+        A.write_json(A.path("ready", m), dict(instance, start="different"))
+        with patch.object(A, "running_pid", return_value=pid), patch.object(A.os, "kill") as kill:
+            assert A.stop(m) == 1 and not kill.called and not os.path.exists(A.path("drain", m))
+        fixture.passed("shared or reused agent PID does not authorize a stop request")
+        A.write_json(A.path("ready", m), instance)
+        with patch.object(A, "running_pid", side_effect=[pid, None]), patch.object(A.os, "kill") as kill:
+            assert A.stop(m) == 0 and not kill.called
+        request = A.read_json(A.path("drain", m), {})
+        assert request["id"] == instance["id"]
+        # No services are started: a draining resident keeps a synthetic active command for one iteration.
+        A.write_json(A.path("config", m), dict(machine=m, key="fixture", url="http://127.0.0.1"))
+        agent = A.Agent(m)
+        agent.instance, agent.http = instance, Mock()
+        agent.running["foreground"] = object()
+        with patch.object(A.threading, "Thread"), patch.object(A.time, "sleep", side_effect=lambda _: agent.running.clear()):
+            agent.loop()
+        assert not agent.http.call.called and not agent.running
+        agent.instance = dict(instance, id="next-instance")
+        assert not agent.stop_requested()
+        fixture.passed("a verified stop drains foreground work without polling new work or affecting the next instance")
+        with patch.object(A, "running_pid", return_value=pid), patch.object(A.time, "monotonic", side_effect=[0, 46]):
+            assert A.stop(m) == 1
+        fixture.passed("an unfinished drain returns busy rather than claiming the process stopped")
+
+
+def drain_entrypoint(tmp):
+    home = dict(os.environ, TASKQ_AGENT_HOME=tmp, PYTHONPATH=HERE)
+    m = "drain-process"
+    state, hold = os.path.join(tmp, "running"), os.path.join(tmp, "hold")
+    with patch.dict(os.environ, {"TASKQ_AGENT_HOME": tmp}):
+        A.write_json(A.path("config", m), dict(machine=m, key="fixture", url="http://127.0.0.1"))
+        ready, req = A.path("ready", m), A.path("drain", m)
+    open(hold, "w").close()
+    script = """
+import os, sys, time, agent as A
+state, hold, machine = sys.argv[1:]
+def fake_loop(self):
+    open(state, "w").close()
+    while os.path.exists(hold) or not self.stop_requested():
+        time.sleep(0.02)
+A.Agent.loop = fake_loop
+sys.exit(A.main(["run", machine]))
+"""
+    def created(p, timeout=5):
+        end = time.monotonic() + timeout
+        while not os.path.isfile(p) and time.monotonic() < end:
+            time.sleep(0.02)
+        assert os.path.isfile(p), p
+
+    daemon = subprocess.Popen([sys.executable, "-c", script, state, hold, m], env=home)
+    try:
+        created(ready)
+        created(state)
+        with subprocess.Popen([sys.executable, os.path.join(HERE, "agent.py"), "stop", m], env=home,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as stop:
+            try:
+                created(req)
+                assert daemon.poll() is None and stop.poll() is None
+            finally:
+                os.unlink(hold)
+            out, err = stop.communicate(timeout=5)
+            assert stop.returncode == 0 and daemon.wait(timeout=5) == 0, (out, err)
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=5)
+    fixture.passed("the real stop CLI waits for the verified fixture instance to drain without sending a signal")
+
+
+def initialized_install(tmp):
+    name, instance, blob = "fixture", "a" * 32, b"fixture code"
+    sha = A.sha256(blob)
+    machine = SimpleNamespace(MACHINES={name: {}}, whoami=lambda: "hub",
+                              machine=lambda _: dict(transfer=["https://localhost.test"]))
+    seen = Mock(side_effect=[dict(instance="b" * 32, sha=sha), dict(instance=instance, sha="different"),
+                             dict(instance=instance, sha=sha)])
+    response = SimpleNamespace(returncode=0, stdout="ready-agent %s %s\n" % (instance, sha), stderr="")
+    with (patch.object(B, "tunnel", return_value=SimpleNamespace(machines=lambda: machine)),
+          patch.object(B, "no_bootstrap", return_value=None), patch.object(B, "server", return_value=tmp),
+          patch.object(B, "make_key", return_value="fixture"), patch.object(B, "code_bytes", return_value=blob),
+          patch.object(B, "bootstrap", return_value=response), patch.object(B, "read_info", seen),
+          patch.object(B.time, "sleep")):
+        assert B.install(name, cron=False) == 0 and seen.call_count == 3
+        response.returncode = 1
+        assert B.install(name, cron=True) == 1 and seen.call_count == 3
+    fixture.passed("installation requires this initialized agent and exact code, not a recent older heartbeat")
 
 
 def bounded_output():
@@ -180,5 +278,8 @@ def recover_control_channel(tmp):
 with tempfile.TemporaryDirectory() as tmp:
     lifecycle(tmp)
     recover_control_channel(tmp)
+    cooperative_drain(tmp)
+    drain_entrypoint(tmp)
+    initialized_install(tmp)
     bounded_output()
 transfer()

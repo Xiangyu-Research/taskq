@@ -563,17 +563,24 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 os.makedirs(os.path.dirname(cf), mode=0o700, exist_ok=True)
 with open(p + ".tmp", "w") as f:
     f.write(d["code"])
-os.replace(p + ".tmp", p)
+try:
+    if subprocess.call([py, p + ".tmp", "selftest"]) or subprocess.call([py, p + ".tmp", "stop", d["machine"]]):
+        sys.exit("the previous agent could not be drained; the installed files were left unchanged")
+    os.replace(p + ".tmp", p)
+finally:
+    if os.path.exists(p + ".tmp"):
+        os.remove(p + ".tmp")
 fd = os.open(cf + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, json.dumps(d["conf"]).encode())
 os.close(fd)
 os.replace(cf + ".tmp", cf)
-subprocess.call([py, p, "stop", d["machine"]])
 r1 = subprocess.call([py, p, "cron", d["machine"], py]) if d["cron"] else 0
 r2 = subprocess.call([py, p, "ensure", d["machine"]])
-print("crontab %s, agent %s, python %s %s" % ("ok" if r1 == 0 else "FAILED", "started" if r2 == 0 else "FAILED", py, sys.version.split()[0]))
+r3 = subprocess.call([py, p, "ready", d["machine"]]) if not r2 else 1
+print("crontab %s, agent %s, python %s %s" % ("FAILED" if r1 else "ok" if d["cron"] else "skipped",
+      "FAILED" if r2 or r3 else "started", py, sys.version.split()[0]))
 print("agent log: %s" % path("log"))
-sys.exit(1 if r2 else 0)
+sys.exit(1 if r1 or r2 or r3 else 0)
 '''
 
 
@@ -635,22 +642,31 @@ def install(name, cron=True):
     d = server()
     key = make_key(d, name)
     url = os.environ.get("TASKQ_AGENT_URL", transfer[0])
-    t0 = time.time()
+    blob = code_bytes()
+    expected_sha = A.sha256(blob)
     try:
-        r = bootstrap(name, code=code_bytes().decode(), cron=cron, conf=dict(machine=name, url=url, key=key))
+        r = bootstrap(name, code=blob.decode(), cron=cron, conf=dict(machine=name, url=url, key=key))
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2
-    print(f"{name}: {(r.stdout + r.stderr).strip()}")
-    if r.returncode:
+    lines = r.stdout.splitlines()
+    reports = [line.split() for line in lines if line.startswith("ready-agent ")]
+    visible = "\n".join(line for line in lines if not line.startswith("ready-agent "))
+    print(f"{name}: {(visible + r.stderr).strip()}")
+    if r.returncode or len(reports) != 1:
         return 1
+    report = reports[0]
+    if len(report) != 3 or re.fullmatch(r"[0-9a-f]{32}", report[1]) is None or report[2] != expected_sha:
+        print(f"{name}: the newly installed agent was not confirmed", file=sys.stderr)
+        return 1
+    instance = report[1]
     for _ in range(120):
-        a = age(mailbox(d, name, "seen"))
-        if a is not None and time.time() - a >= t0 - 1:
+        info = read_info(d, name)
+        if info.get("instance") == instance and info.get("sha") == expected_sha:
             print(f"{name}: agent calling the hub ({url})")
             return 0
         time.sleep(0.5)
-    print(f"{name}: agent started but has not called the hub within 60s ({url}); see the agent log above", file=sys.stderr)
+    print(f"{name}: the installed agent has not called the hub within 60s ({url}); see the agent log above", file=sys.stderr)
     return 1
 
 
