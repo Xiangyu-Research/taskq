@@ -201,6 +201,29 @@ with patch.object(HL.os, "unlink", refused_wake_remove), patch.object(HL.subproc
 for name in (poke, git_wake, fresh):
     os.unlink(os.path.join(wake_dir, name))
 
+# No real process for the first-launch failure; process creation alone is injected.
+spawned, sb, spawn_logs = new_loop()
+nonce = HS.poke("poke")
+wakefile = os.path.join(HL.cfg.state(P.WAKE), nonce)
+fake_child = SimpleNamespace(poll=lambda: 0)
+with (patch.object(HL.subprocess, "Popen", side_effect=[OSError(24, "fixture descriptor limit"), fake_child]) as pop,
+      patch.object(spawned, "read_meta")):
+    spawned.read_wakes(t)
+    spawned.maybe_start(t)
+    ok("failed process creation leaves the original nonce and dirty reasons pending without a false pass receipt",
+       spawned.proc is None and os.path.isfile(wakefile) and nonce in spawned.wakes
+       and "fixture descriptor limit" in sb["loop"]["alerts"]["pass-start"] and sb["last_pass"] is None)
+    for seconds in (.2, .5, 1):
+        spawned.poll(t + seconds)
+    ok("the original poke cannot keep bypassing spawn backoff", pop.call_count == 1)
+    again = spawned.spawn_after
+    spawned.poll(again)
+    ok("nonce is consumed only once a process exists", spawned.proc is not None and not os.path.exists(wakefile))
+    spawned.poll(again + 1)
+    ok("successful retry produces one terminal receipt and clears the launch alert",
+       pop.call_count == 2 and sb["last_pass"]["names"] == [nonce] and sb["last_pass"]["rc"] == 0
+       and "pass-start" not in sb["loop"]["alerts"] and spawned.spawn_failures == 0)
+
 busy_loop = HL.Loop({}, lambda: None, logs.append, t, timers=())
 busy_loop.wakes[poke] = "poke"
 with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: P.EXIT["pass_busy"])):
@@ -239,6 +262,34 @@ with patch.object(fair, "start") as start:
     fair.maybe_start(t + P.PASS_EVERY + 1)
     ok("continuous commands eventually yield to both due maintenance passes",
        [a.args[0] for a in start.call_args_list] == ["schedule", "housekeep", "progress"])
+
+independent, ib, _ = new_loop(timers=("progress", "housekeep", "heartbeat"))
+child_rc = iter([1, 0, 0, 2, 0])
+independent.running = 1
+with (patch.object(HL.subprocess, "Popen") as spawn, patch.object(independent, "read_meta"),
+      patch.object(HL.threading.Thread, "start") as ping):
+    # Bind each fake exit code for its process; no actual child is launched.
+    spawn.side_effect = lambda *a, **k: SimpleNamespace(poll=(lambda outcome: lambda: outcome)(next(child_rc)))
+    independent.start("housekeep", t)
+    independent.check_pass(t + 1)
+    failed_maintenance = independent.maintenance_retry["housekeep"]
+    independent.maybe_start(t + 2)
+    assert independent.proc["mode"] == "schedule"
+    independent.check_pass(t + 3)
+    independent.maybe_start(t + 4)
+    assert independent.proc["mode"] == "progress"
+    independent.check_pass(t + 5)
+    ok("a failing upkeep pass backs off separately while scheduling and progress continue", independent.fails == 0
+       and independent.maintenance_retry["housekeep"] == failed_maintenance and ib["last_pass"]["mode"] == "progress")
+    independent.start("schedule", t + 6)
+    independent.check_pass(t + 7)
+    independent.timers["progress"] = 0
+    independent.maybe_start(t + 8)
+    assert independent.proc["mode"] == "progress"
+    independent.check_pass(t + 9)
+    independent.timers_due(t + 10)
+    ok("a successful maintenance pass never clears a scheduling failure or restores heartbeats",
+       independent.fails == 1 and independent.retry_at > t + 10 and not ping.called)
 
 healthy, _, _ = new_loop(timers=("heartbeat",))
 with patch.object(HL.threading.Thread, "start") as ping:
@@ -348,8 +399,9 @@ for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule
     ctl()
     loop.maybe_start(now + 1 + P.PASS_GAP + 0.1)
     if rc == 1:
-        ok("failed timer respects backoff", loop.proc is None and loop.retry_at > now)
-        loop.maybe_start(loop.retry_at)
+        after = loop.retry_at if mode == "schedule" else loop.maintenance_retry[mode][1]
+        ok("failed mode respects its own backoff", loop.proc is None and after > now)
+        loop.maybe_start(after)
     ok(f"{mode} is retried without a wake after {rc}", loop.proc and loop.proc["mode"] == mode)
     loop.proc["p"].wait(5)
     loop.check_pass(loop.proc["start"] + 1)

@@ -146,6 +146,11 @@ def heartbeat():
         urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "taskq"}), timeout=10).read()
 
 
+def pass_delay(fails):
+    low, high = P.CRASH_BACKOFF
+    return min(low * 2 ** min(fails - 1, 20), high)
+
+
 class Loop:
     """beat: hub-run.json's dict (loop, last_pass and timers are this loop's); save(): write it; prev: the file as the last hub
     run left it (its timers carry on)."""
@@ -160,6 +165,8 @@ class Loop:
         self.last_success = self.lock_since = None
         self.waiting = {}
         self.fails, self.running = 0, 0
+        self.spawn_failures, self.spawn_after = 0, 0.0
+        self.maintenance_retry = {}
         self.git_fail = self.git_result = None
         self.sync_pending = bool(((prev or {}).get("git") or {}).get("incomplete"))
         previous = (prev or {}).get("loop") or {}
@@ -181,7 +188,8 @@ class Loop:
     def publish(self, now):
         self.beat["loop"] = dict(state="pass" if self.proc else "idle", since=int(self.proc["start"]) if self.proc else int(self.last_end),
                                  dirty=sorted(self.dirty, key=self.dirty.get), next=int(self.last_start + P.PASS_EVERY),
-                                 fails=self.fails, retry_at=int(self.retry_at) or None,
+                                 fails=self.fails, retry_at=int(max(self.retry_at, self.spawn_after)) or None,
+                                 maintenance={mode: dict(fails=fails, retry_at=int(at)) for mode, (fails, at) in self.maintenance_retry.items()},
                                  last_success=self.last_success, lock_since=self.lock_since,
                                  pending_wakes=sorted(set(self.carried) | set((self.proc or {}).get("names", ()))),
                                  wake_cleanup=sorted(self.wake_cleanup),
@@ -242,22 +250,33 @@ class Loop:
     def start(self, mode, now):
         reasons, names, why = {}, [], {"progress": "progress timer", "housekeep": "daily upkeep"}.get(mode)
         if mode == "schedule":
-            reasons, names = self.dirty, sorted(set(self.wakes) | set(self.carried))
-            if names:
-                # Persist the obligations before clearing wake files; a restart cannot lose a manual waiter.
-                self.carried = names
-                self.publish(now)
-                for n in names:
-                    self.remove_wake(n, now)
-            self.wakes, self.dirty, self.last_start = {}, {}, now
+            reasons, names = dict(self.dirty), sorted(set(self.wakes) | set(self.carried))
             why = ", ".join(sorted(reasons, key=reasons.get))[:600] or f"{P.PASS_EVERY // 60} min since the last pass"
         args = self.pass_cmd + ["--why", why] + ([f"--{mode}"] if mode != "schedule" else [])
-        self.log(f"pass ({mode}): {why}")
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True, env=env())
+        try:
+            p = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True, env=env())
+        except OSError as e:
+            self.spawn_failures += 1
+            delay = pass_delay(self.spawn_failures)
+            self.spawn_after = now + delay
+            msg = f"could not start {mode} pass: {e.strerror or str(e)}; retrying"
+            self.alert("pass-start", msg, now)
+            self.log(msg)
+            self.publish(now)
+            return
+        recovering = self.spawn_failures
+        self.spawn_failures, self.spawn_after = 0, 0.0
         self.proc = dict(p=p, start=now, why=why, mode=mode, names=names, reasons=reasons)
+        self.log(f"pass ({mode}): {why}")
         if mode == "schedule":
-            self.carried = []
-        self.publish(now)
+            self.wakes, self.dirty, self.last_start, self.carried = {}, {}, now, []
+        if recovering:
+            self.alerts.pop("pass-start", None)
+        self.publish(now)  # Persist this process's wake obligations before removing the files.
+        for n in names:
+            self.remove_wake(n, now)
+        if self.wake_cleanup:
+            self.publish(now)
 
     def stop_pass(self):
         """Reap only this loop's scheduling session, never detached worker jobs."""
@@ -286,14 +305,16 @@ class Loop:
                 self.lock_since = pr["start"]
         else:
             self.lock_since = None
+        mode = pr["mode"]
         if rc == 0:
-            self.fails, self.retry_at = 0, 0.0
-            if pr["mode"] == "schedule":
+            if mode == "schedule":
+                self.fails, self.retry_at = 0, 0.0
                 self.last_success = now
                 self.read_meta()
             else:
-                self.waiting.pop(pr["mode"], None)
-                self.timers[pr["mode"]] = pr["start"]
+                self.maintenance_retry.pop(mode, None)
+                self.waiting.pop(mode, None)
+                self.timers[mode] = pr["start"]
         else:
             if pr["mode"] == "schedule":
                 self.last_start = 0  # also retry periodic passes with no wake files
@@ -303,10 +324,16 @@ class Loop:
                 self.carried += pr["names"]
                 self.log("another pass holds the lock (taskq self migrate?): trying again shortly")
             else:
-                self.fails += 1
-                wait = min(P.CRASH_BACKOFF[0] * 2 ** (self.fails - 1), P.CRASH_BACKOFF[1])
-                self.retry_at = now + wait
-                self.log(f"pass ({pr['mode']}) ended with {rc} after {took:.0f} s: again in {wait // 60} min")
+                if mode == "schedule":
+                    self.fails += 1
+                    wait = pass_delay(self.fails)
+                    self.retry_at = now + wait
+                else:
+                    failures = self.maintenance_retry.get(mode, (0, 0))[0] + 1
+                    wait = pass_delay(failures)
+                    self.maintenance_retry[mode] = (failures, now + wait)
+                    self.waiting[mode] = now  # A failed attempt yields the next equal-priority turn.
+                self.log(f"pass ({mode}) ended with {rc} after {took:.0f} s: again in {wait:.0f} s")
         self.beat["last_pass"] = dict(mode=pr["mode"], why=pr["why"], names=pr["names"], start=int(pr["start"]), took=round(took),
                                       rc=rc)
         self.log(f"pass ({pr['mode']}) done in {took:.0f} s" + ("" if rc == 0 else f", exit {rc}"))
@@ -328,8 +355,9 @@ class Loop:
 
     def maybe_start(self, now):
         poke = "poke" in self.wakes.values()
-        if self.git is not None or (now < self.retry_at and not poke):
+        if self.git is not None or now < self.spawn_after:
             return
+        can_schedule = now >= self.retry_at or poke
         # A user change can run on the next poll, even just after a successful pass.
         # A busy pass lock still needs the gap, including under a stream of new commands.
         busy = (self.beat["last_pass"] or {}).get("rc") == P.EXIT["pass_busy"]
@@ -339,18 +367,20 @@ class Loop:
         urgent = poke or "cmd" in self.wakes.values()
         if (busy or not urgent) and now - self.last_end < P.PASS_GAP:
             return
-        oldest = min(self.waiting, key=self.waiting.get, default=None)
+        eligible = (m for m in self.waiting if self.maintenance_retry.get(m, (0, 0))[1] <= now)
+        oldest = min(eligible, key=self.waiting.get, default=None)
         # Alternate overdue maintenance with scheduling under sustained load.
         if (oldest and now - self.waiting[oldest] >= P.PASS_EVERY
                 and (self.beat["last_pass"] or {}).get("mode") == "schedule"):
             self.start(oldest, now)
-        elif urgent or (self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE) or now - self.last_start >= P.PASS_EVERY:
+        elif can_schedule and (urgent or (self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE)
+                               or now - self.last_start >= P.PASS_EVERY):
             self.start("schedule", now)
         elif oldest:
             self.start(oldest, now)
 
     def timers_due(self, now):
-        healthy = (self.fails == 0 and self.last_success is not None and now - self.last_success <= P.PASS_EVERY + P.PASS_SLOW
+        healthy = (self.fails == 0 and self.spawn_failures == 0 and self.last_success is not None and now - self.last_success <= P.PASS_EVERY + P.PASS_SLOW
                    and (self.lock_since is None or now - self.lock_since < P.PASS_SLOW)
                    and not (self.proc and now - self.proc["start"] > P.PASS_SLOW))
         if healthy and not self.sync_pending and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now):
