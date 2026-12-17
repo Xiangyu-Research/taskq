@@ -73,6 +73,28 @@ def refusal(kind, text):
     return answer(P.API_ERRORS[kind], dict(zip(P.API_ERROR, (P.API_VERSION, dict(kind=kind, text=text)))))
 
 
+def accepts_gzip(header):
+    """A complete gzip token wins over a wildcard; an explicit refusal wins ties."""
+    offers = {}
+    for entry in (header or "").split(","):
+        encoding, *params = entry.split(";")
+        encoding = encoding.strip().lower()
+        if encoding not in ("gzip", "*"):
+            continue
+        weight = 1.0
+        for param in params:
+            key, _, value = param.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0
+                weight = q if 0 < q <= 1 else 0
+                break
+        offers[encoding] = min(offers.get(encoding, 1), weight)
+    return offers.get("gzip", offers.get("*", 0)) > 0
+
+
 def parameters(query):
     """A query string -> [(name, value)] in the order given; raises ValueError saying what is wrong with it."""
     most, longest = P.API_PARAMS
@@ -417,8 +439,13 @@ class Gateway:
             return self.redirect(h, P.UI_PREFIX)
         if name is None:
             f, ctype = STATIC[rest]
-            with open(os.path.join(PAGES, f), "rb") as fh:
-                return self.send(h, answer(200, fh.read()), ctype)
+            try:
+                with open(os.path.join(PAGES, f), "rb") as fh:
+                    contents = fh.read()
+            except OSError as e:
+                self.log(f"web asset {f} unavailable ({type(e).__name__})")
+                return self.send(h, refusal("failed", "web asset is temporarily unavailable"), JSON)
+            return self.send(h, answer(200, contents), ctype)
         if name == "":
             return self.send(h, answer(200, dict(zip(P.API_HELLO, (P.API_VERSION, who)))), JSON)
         try:
@@ -436,7 +463,7 @@ class Gateway:
     # ---- answering ----
     def send(self, h, a, ctype, more=None):
         """more: headers; Allow only goes out with a 405 (the methods the path does take)."""
-        zipped = a.gz is not None and "gzip" in (h.headers.get("Accept-Encoding") or "")
+        zipped = a.gz is not None and accepts_gzip(h.headers.get("Accept-Encoding"))
         body = a.gz if zipped else a.raw
         h.send_response(a.status)
         more = {k: v for k, v in (more or {}).items() if k != "Allow" or a.status == 405}

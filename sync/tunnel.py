@@ -341,6 +341,15 @@ def handler(reg, key, box=None, web=None):
         def log_message(self, *a):
             pass
 
+        def __getattr__(self, attr):
+            # The base handler discovers do_<method> dynamically. Only the
+            # console owns unsupported methods on its mount; transfer paths,
+            # including token-bearing paths, keep the base server's response.
+            if attr.startswith("do_") and web and attr[3:] == getattr(self, "command", None):
+                if TOKEN_HEADER not in self.headers and web.owns(self.path):
+                    return lambda: web.handle(self, self.command)
+            raise AttributeError(attr)
+
         def parse_request(self):
             if not super().parse_request():
                 return False

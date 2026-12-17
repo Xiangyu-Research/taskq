@@ -437,6 +437,32 @@ ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encodi
    and int(h["Content-Length"]) == len(z) < len(plain[1]))
 s, b_, h = ask(port, API + "big", "HEAD", **USER)
 ok("HEAD: what GET answers, without the body", (s, b_, h["Content-Length"]) == (200, b"", str(len(plain[1]))) and ask(port, U, "HEAD", **USER)[:2] == (200, b""))
+for hdr, accepted in (("GZIP;q=0.2", True), ("gzip;q=0, *;q=1", False), ("x-gzip-special", False),
+                      ("*;q=0.5", True), ("*;q=0", False), ("gzip;q=broken", False)):
+    headers = {**USER, "Accept-Encoding": hdr}
+    gz_get, gz_head = ask(port, API + "big", **headers), ask(port, API + "big", "HEAD", **headers)
+    ok("full quality-aware encoding negotiation and GET/HEAD length parity: " + hdr,
+       gz_get[0] == gz_head[0] == 200 and gz_head[1] == b""
+       and (gz_get[2].get("Content-Encoding") == "gzip") == accepted
+       and gz_get[2].get("Content-Encoding") == gz_head[2].get("Content-Encoding")
+       and gz_get[2]["Content-Length"] == gz_head[2]["Content-Length"] == str(len(gz_get[1]))
+       and (gzip.decompress(gz_get[1]) if accepted else gz_get[1]) == plain[1])
+
+for method in ("OPTIONS", "PATCH", "DELETE", "TRACE"):
+    rejected = ask(port, API + "echo", method, body=b"fixture", **USER)
+    unknown = ask(port, U + "unknown-fixture-asset", method, body=b"fixture", **USER)
+    ok("the console applies the same policy to unsupported standard methods: " + method,
+       err(rejected) == (405, "not_allowed") and rejected[2].get("Allow") == "GET, HEAD"
+       and unknown[0] == 404 and "Allow" not in unknown[2]
+       and ask(port, "/", method)[0] == 501)
+
+with patch.object(web, "PAGES", os.path.join(T, "unavailable-test-assets")):
+    absent_get, absent_head = ask(port, U, **USER), ask(port, U, "HEAD", **USER)
+ok("missing asset replies safely with matching GET and HEAD status and length, then recovers",
+   err(absent_get) == (500, "failed") and absent_head[:2] == (500, b"")
+   and absent_get[2]["Content-Length"] == absent_head[2]["Content-Length"] == str(len(absent_get[1]))
+   and absent_get[2]["Cache-Control"] == "no-store"
+   and b"unavailable-test-assets" not in absent_get[1] and ask(port, U, **USER)[0] == 200)
 r = [ask(port, p, m, **USER) for p in (API + "echo", API + "nice", API, U, U + "app.js") for m in ("POST", "PUT")]
 ok("another method on a route: not_allowed, naming the methods it takes",
    [err(x) for x in r] == [(405, "not_allowed")] * 10 and all(x[2]["Allow"] == "GET, HEAD" for x in r))
