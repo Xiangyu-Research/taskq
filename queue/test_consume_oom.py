@@ -94,7 +94,11 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
     with patch.dict(os.environ, {"TASKQ_HANDOFF": json.dumps(handoff)}):
         w.adopt()
     r = w.runs[r.pid]
-    ok("handoff does not renew an existing lease", r.lease_seen == 100)
+    with patch.dict(os.environ, {"TASKQ_HANDOFF":json.dumps(w.handoff())}):
+        w.adopt()
+    r = w.runs[r.pid]
+    ok("two successive handoffs preserve an existing lease's original deadline and unknown state",
+       r.lease_seen == 100 and r.lease_unknown and not w.can_add()[0])
     with patch.object(C.time, "monotonic", return_value=156):
         w.beat(156)
     ok("continued uncertainty stops the task before lease expiry, without releasing it",
@@ -103,6 +107,38 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
     w.tq = lambda *_a, **_kw: 0
     w.beat(112)
     ok("a confirmed renewal restores admission and advances the lease observation", w.can_add()[0] and r.lease_seen == 112)
+
+from unittest.mock import Mock
+from subprocess import TimeoutExpired
+timing = 200
+late_task = C.Run(4567, "next/fixture", token="known")
+late_task.lease_seen = timing - 52
+original = w.tq
+prev_seen, prev_unknown = r.lease_seen, r.lease_unknown
+w.runs[late_task.pid] = late_task
+w.runs[r.pid].lease_seen = timing - 20
+with patch.dict(os.environ, {"TASKQ_STALE_BEAT":"60"}), patch.object(C.time,"monotonic",return_value=timing), \
+        patch.object(w,"tq",return_value=C.X["timeout"]) as probe:
+    w.beat(timing)
+    first = probe.call_args_list[0]
+    ok("the oldest confirmed lease is checked first, with the short remaining safety margin",
+       first.args[1] == late_task.key and 0 < first.kwargs["timeout"] <= 1
+       and "known" == first.kwargs["token"] and not w.can_add()[0])
+del w.runs[late_task.pid]
+child = Mock()
+child.wait.side_effect = TimeoutExpired("isolated fixture", .2)
+child.poll.side_effect = [None,None,None,73]
+expected = C.X["timeout"]
+with patch.object(C.subprocess,"Popen",return_value=child) as start:
+    rc = C.Worker.tq(w,"beat","a/b",quiet=True,token="exact",timeout=.2)
+    again = C.Worker.tq(w,"beat","a/b",quiet=True,token="exact",timeout=.2)
+    blocked = not C.Worker.switch(w,"fixture-next-code")
+ok("a timed probe is killed once without waiting behind it or starting another while it cannot be reaped",
+   rc == again == expected and child.kill.call_count == 1 and child.wait.call_count == 1 and start.call_count == 1
+   and child.wait.call_args.kwargs["timeout"] == .2 and blocked)
+w._queue_children = []
+w.tq = original
+r.lease_seen, r.lease_unknown = prev_seen, prev_unknown
 
 w.device = "gpu"
 r.pid = 123
@@ -149,6 +185,7 @@ ok("a lingering training cannot free its worker slot", not w.can_add()[0])
 # not borrow a newer process's token, including after the worker updates.
 fresh = C.Run(456, orphan.key, sid=456, token="candidate")
 orphan.token, w.runs[456] = "prior", fresh
+orphan.lease_seen = fresh.lease_seen = C.time.monotonic()
 with (patch.object(w, "tq", side_effect=[0, C.X["lost"]]) as call, patch.object(w, "exclude") as exclude,
       patch.object(w, "bundle_cur", return_value=None)):
     w.beat(1000)

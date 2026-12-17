@@ -377,10 +377,32 @@ class Worker:
         return 999999 if not self.end else self.end - time.time()
 
     # ---------- queue ----------
-    def tq(self, c, key, *args, quiet=False, token=None):
+    def tq(self, c, key, *args, quiet=False, token=None, timeout=None):
         cmd = [PY, TASKQ, c, "--worker", self.W, *(["--token", token] if token else []), *args, "--", key]  # -- : a name is never an option
         sys.stdout.flush()
-        return subprocess.run(cmd, stdout=subprocess.DEVNULL if quiet else None).returncode
+        child_out = subprocess.DEVNULL if quiet else None
+        if timeout is None:
+            return subprocess.run(cmd, stdout=child_out).returncode
+        # A queue child stuck in storage may not exit immediately even when
+        # killed. The worker must resume its own lease/stop loop without wait().
+        pending = [p for p in getattr(self, "_queue_children", ()) if p.poll() is None]
+        self._queue_children = pending
+        if pending:
+            return X["timeout"]
+        try:
+            p = subprocess.Popen(cmd, stdout=child_out)
+            try:
+                return p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+                if p.poll() is None:
+                    pending.append(p)
+                return X["timeout"]
+        except OSError:
+            return X["refused"]
 
     def exclude(self, key):
         if key not in self.excl:
@@ -799,7 +821,9 @@ class Worker:
         tasks = [{k: r.detached if k == "zomb" else getattr(r, k) for k in proto.HANDOFF_TASK} for r in self.all_runs()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
-                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()}, pending_missing=self.pending_missing,
+                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()},
+                    lease_unknown={str(r.pid): r.token for r in self.all_runs() if r.lease_unknown},
+                    pending_missing=self.pending_missing,
                     pending_stopped=getattr(self, "pending_stopped", {}))
 
     def adopt(self):
@@ -835,6 +859,8 @@ class Worker:
                     r.lease_seen = seen
                 else:
                     r.lease_seen = None
+                pending = d.get("lease_unknown") or {}
+                r.lease_unknown = str(r.pid) in pending and pending[str(r.pid)] == r.token
                 self.runs[r.pid] = r
                 say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
 
@@ -849,8 +875,9 @@ class Worker:
 
     def switch(self, head):
         """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
-        if getattr(self, "pending_stopped", {}) or any(r.sid_fd is not None for r in self.all_runs()):
-            return False  # old code must not lose pending cleanup or the launch handshake
+        if (getattr(self, "pending_stopped", {}) or any(r.sid_fd is not None for r in self.all_runs())
+                or any(p.poll() is None for p in getattr(self,"_queue_children",()))):
+            return False  # preserve pending settlement, launch handshake and un-reaped queue probes
         target = self.bundle_cur()
         core = self.new_core(target) if target else None
         if not core:
@@ -977,20 +1004,27 @@ class Worker:
             self.check_activity(r, now)
 
     def beat(self, now):
-        for r in self.all_runs():
-            if r.why in ("lost", "lease-unconfirmed"):
-                continue
-            rc = self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True, token=r.token)
-            if rc == 0:
-                r.lease_seen, r.lease_unknown = time.monotonic(), False
+        ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
+        reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
+        runs = [r for r in self.all_runs() if r.why not in ("lost", "lease-unconfirmed")]
+        todo = sorted(runs, key=lambda r: r.lease_seen if r.lease_seen is not None else float("-inf"))
+        for r in todo:
+            # A bounded probe may not wait beyond a known lease's stop margin.
+            # Older handoffs with no observed renewal get one short initial probe.
+            now_mono = time.monotonic()
+            stop_at = r.lease_seen + ttl - reserve if r.lease_seen is not None else None
+            left = stop_at - now_mono if stop_at is not None else min(self.POLL, 2)
+            rc = (self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True,
+                          token=r.token, timeout=min(max(.01,self.POLL), left))
+                  if left > 0 else X["timeout"])
+            if rc == 0 and (stop_at is None or time.monotonic() <= stop_at):
+                # The child may have written the record well before it exited.
+                # Its start is the conservative lower bound on renewal time.
+                r.lease_seen, r.lease_unknown = now_mono, False
                 continue
             if rc != X["lost"]:
                 r.lease_unknown = True
-                ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
-                # Leave time to signal, reap, and retry before another worker
-                # can legitimately take over. Unknown preserves the old record.
-                reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
-                if r.lease_seen is not None and time.monotonic() - r.lease_seen < ttl - reserve:
+                if stop_at is not None and time.monotonic() < stop_at:
                     continue
                 r.why = "lease-unconfirmed"
                 say(f"{r.key}: lease renewal unconfirmed before expiry; stopping without releasing")
