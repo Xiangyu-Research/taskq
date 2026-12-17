@@ -100,7 +100,8 @@ _cpu = S.sendable(S.resolve("command", dict(key="c/1", cmd="true", env="base", o
 ok("move refuses if every worker has too few CPUs", "cpus needs 10 CPUs, only 8" in I._target(dict(key="c/1", spec=_cpu), "site-res", False))
 _long = S.sendable(S.resolve("command", dict(key="l/1", cmd="true", env="base", out="l/1", done="DONE", hours=80)))
 ok("move of a task whose hours exceed the target's job time limit: refused with the reason, fine where it fits or when resumable",
-   "needs about 80 h, longer than one job may run on site-slurm (72 h)" in (I._target(dict(key="l/1", spec=_long), "site-slurm", False) or "")
+   "needs about 80 h plus worker startup time, longer than one job may run on site-slurm (72 h)" in (I._target(dict(key="l/1", spec=_long), "site-slurm", False) or "")
+   and "startup time" in (I._target(dict(key="l/1", spec=dict(_long, hours=72)), "site-slurm", False) or "")
    and I._target(dict(key="l/1", spec=_long), "site-res", False) is None
    and I._target(dict(key="l/1", spec=dict(_long, resumable=True)), "site-slurm", False) is None)
 b = io.StringIO()
