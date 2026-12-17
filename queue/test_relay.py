@@ -640,22 +640,26 @@ def test_plan():
     ok("reassigned to another executor in the hub queue (stopped over there too) → drop the remote task and results; remote task dropped but paths left (dropped) → remove only the paths")
 
     sst = dict(keys={NAME: {K: dict(st["keys"][NAME][K], staged=1500.0)}})
+    placed_id = ST.placement_id(NAME, K, sst["keys"][NAME][K])
     for mt in ([mtask(K, "claimed", "other")], [mtask(K, "free", worker=None)], [mtask(K, "stopped", worker=None)], []):
         for jobs, expected in [
             ([], [("fetch", K)]),
-            ([fj("running", id=9)], []),
+            ([dict(fj("running", id=9), placement=placed_id)], []),
             ([fj("done", id=9, started=10.0)], [("fetch", K)]),  # a fetch from before this staging is not this run's
-            ([fj("done", id=9)], [] if mt else [("drop", K)]),
+            ([fj("done", id=9)], [("fetch", K)]),  # unbound history is not proof
+            ([dict(fj("done", id=9), placement="older")], [("fetch", K)]),
+            ([dict(fj("done", id=9), placement=placed_id, to=None)], [("fetch", K)]),
+            ([dict(fj("done", id=9), placement=placed_id)], [] if mt else [("drop", K)]),
         ]:
             acts, stuck = relay.plan(S0(mt, jobs), NAME, RS(rtask(A, "done")), sst)
             assert ops(acts) == expected and not stuck, (mt, jobs, acts, stuck)
-        acts, stuck = relay.plan(S0(mt, [fj("failed", id=i) for i in (7, 8, 9)]), NAME, RS(rtask(A, "done")), sst)
+        acts, stuck = relay.plan(S0(mt, [dict(fj("failed", id=i), placement=placed_id) for i in (7, 8, 9)]), NAME, RS(rtask(A, "done")), sst)
         assert ops(acts) == [] and list(stuck) == [f"relayfetch:{K}"] and "its results stay on" in stuck[f"relayfetch:{K}"]["msg"], (mt, acts, stuck)
         acts, stuck = relay.plan(S0(mt), NAME, RS(dict(rtask(A, "done", "123"), beat=time.time())), sst)
         assert ops(acts) == [] and not stuck, (mt, acts, stuck)
     acts, stuck = relay.plan(S0([mtask(K, "done", "other")]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("drop", K)] and not stuck, (acts, stuck)
-    acts, stuck = relay.plan(S0([mtask(K, "claimed", "other")], [fj("done", id=9, ended=time.time() - proto.FETCH_LATE - 60)]), NAME, RS(rtask(A, "done")), sst)
+    acts, stuck = relay.plan(S0([mtask(K, "claimed", "other")], [dict(fj("done", id=9, ended=time.time() - proto.FETCH_LATE - 60), placement=placed_id)]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [] and "still does not see it as done" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
     ok("finished over there but no longer assigned to it in the hub queue (released, reassigned or removed): fetch first, drop only once the "
        "store has the results (hub queue shows done; removed from the queue: its fetch succeeded); a failed fetch keeps them and alerts; "
@@ -934,6 +938,28 @@ def test_drop_after_lost_receipt():
         assert RT.drop_remote(NAME, key, gone=True) is None
     assert touch == ["drop"] and key not in stored["keys"][NAME]
     ok("drop intent survives an unconfirmed reply and cannot remove a new assignment's results")
+
+
+def test_pending_placement_not_resumed():
+    key = "fixture/stopped-awaiting-placement"
+    old = record(key, claim_token="old", staged=1000)
+    state = dict(keys={NAME: {key: old}})
+    snap = S0([mtask(key, claim_token="new")])
+    rs = RS(rtask(key, "stopped"))
+    acts, _ = relay.plan(snap, NAME, rs, state)
+    assert ops(acts) == [("beat", key), ("stage", key)], acts
+    old.update(claim_token="new", accepted=False)
+    acts, _ = relay.plan(snap, NAME, rs, state)
+    assert ops(acts) == [("beat", key), ("stage", key)], acts
+    old.update(accepted=True)
+    acts, _ = relay.plan(snap, NAME, rs, state)
+    assert ops(acts) == [("beat", key), ("rresume", key)], acts
+    old.update(staged=1001)
+    calls = []
+    with patched(ST, load_state=lambda *args: state), patched(RM, rtq=lambda *_: calls.append(True)):
+        assert "placement changed" in RT.drop_remote(NAME, key, expected=("new", 1000))
+    assert not calls
+    ok("a stopped predecessor stays stopped until the new staging is accepted, and a stale drop does not edit it")
 
 
 def test_plan_task_error():
@@ -2957,6 +2983,7 @@ def test_site_status_format():
 if __name__ == "__main__":
     test_drop_refused()
     test_drop_after_lost_receipt()
+    test_pending_placement_not_resumed()
     test_beat_lost()
     test_claim_round()
     test_refcount()

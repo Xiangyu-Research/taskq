@@ -31,6 +31,15 @@ def keys_of(st, name):
     return (st.get("keys") or {}).get(name) or {}
 
 
+def placement_id(site, key, row):
+    """Opaque identifier for exactly one placed generation, even after the Hub claim is gone."""
+    staged = (row or {}).get("staged")
+    if type(staged) not in (int, float) or not 0 < staged < float("inf"):
+        return None
+    body = json.dumps([site, key, row.get("claim_token"), staged], separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def cold_of(st, name):
     """Input paths on name no staged task uses → {path relative to R/data: when it went cold}."""
     return (st.get("cold") or {}).get(name) or {}

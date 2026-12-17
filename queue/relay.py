@@ -276,10 +276,15 @@ def plan(s, name, rs, st, now=None):
     def act(op, key, **data):
         return dict(op=op, key=key, **data)
 
-    def fetched(steps, key, since, kept):
-        phase, job = transfer(FETCH, key, since, kept)
+    def fetched(steps, key, since, kept, placement=None):
+        if placement:
+            phase, job = history.status(FETCH, key, since, now, placement)
+            if phase is Phase.STUCK:
+                complaint(FETCH, job, key, kept)
+        else:
+            phase, job = transfer(FETCH, key, since, kept)
         if phase is Phase.START:
-            steps.append(act(FETCH.op, key))
+            steps.append(act(FETCH.op, key, **({"placement_id": placement} if placement else {})))
         elif phase is Phase.DONE:
             return job
         return None
@@ -326,8 +331,17 @@ def plan(s, name, rs, st, now=None):
         asked = False
         if a:
             ast = a["state"]
-            if k.get("claim_token") and t.get("claim_token") != k["claim_token"] and ast != "stopped":
-                stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} belongs to a previous claim; keeping its results there", state=ast)
+            if t.get("claim_token") != k.get("claim_token") or k.get("accepted") is False:
+                if ((ast == "stopped" or t.get("claim_token") == k.get("claim_token")
+                     and ast in ("free", "stale", "input")) and tstate not in ("stopped", "done")):
+                    refusal = refused.get(key) or {}
+                    if refusal and refusal.get("bundle") == rs.get("bundle"):
+                        return [beat]
+                    if transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
+                        steps.append(act(STAGE.op, key, nice=t["nice"]))
+                    return [beat]
+                stuck[alert_id("site", name, "orphan", key)] = alert(
+                    f"{key} on {L} is not confirmed for this assignment; keeping its results there", state=ast)
                 return [beat]
             at = taskq.fail_time(a.get("fail_tail")) if ast == proto.S_FAILED else None
             asked = at is not None and events.retried(key, name, at)
@@ -408,7 +422,11 @@ def plan(s, name, rs, st, now=None):
                                                                  unknown=False, state=ast, assigned=(m or {}).get("worker"))
         elif ast == "done" and not (m and m["state"] == "done"):
             if not proto.worker_holds(a, now):
-                ft = fetched(steps, key, k.get("staged") or 0, f"its results stay on {L}")
+                placement = ST.placement_id(name, key, k)
+                if not placement:
+                    stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} has no verifiable placement; retaining its results")
+                    return
+                ft = fetched(steps, key, k["staged"], f"its results stay on {L}", placement)
                 if ft:
                     if m is None:
                         steps.append(act("drop", key))
@@ -527,7 +545,10 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
 
     def idle(t):  # staged over there, unclaimed and no progress: may yield to a higher-priority task (never one with progress)
         a = remote(t)
-        return a is not None and a["state"] == proto.S_FREE and not a.get("worker") and not refill.site_progress(view.get(t["key"]))
+        placement = keys.get(t["key"], {})
+        return (a is not None and placement.get("claim_token") == t.get("claim_token")
+                and placement.get("accepted") is not False and a["state"] == proto.S_FREE
+                and not a.get("worker") and not refill.site_progress(view.get(t["key"])))
     have, mine = {k: 0 for k in kinds}, []
     for t in mtq.get("tasks", []):
         if t.get("worker") == name and t["state"] not in ("done", "stopped") and waiting(t):
@@ -678,7 +699,8 @@ def stranded(s, ctxs, now=None):
         for t in mine:
             key = t["key"]
             a = rt.get(key) if key in keys else None
-            if a is None or key in busy or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now):
+            if (a is None or key in busy or a["state"] not in proto.UNCLAIMED or proto.worker_holds(a, now)
+                    or keys[key].get("claim_token") != t.get("claim_token") or keys[key].get("accepted") is False):
                 continue
             k = refill.kind_of(t["spec"])
             ws_, short = refill.eligible(n, t["spec"])
@@ -748,12 +770,15 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     rows = {t["key"]: t for t in (s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks", [])}
     tokens = {k: t["claim_token"] for k, t in rows.items() if t.get("worker") == name and t.get("claim_token")}
 
-    def add(op, k, args, lab):
+    def add(op, k, args, lab, placement=None):
         step = op.step
         meta = {}
         if token := tokens.get(k):
             meta["claim_token"] = token
             args += " --token " + shlex.quote(token)
+        if placement:
+            meta["placement"] = placement
+            args += " --placement " + shlex.quote(placement)
         cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'relay.py'))} {args}"
         try:
             return f"{M.hub()} job {raw_add(step, k, cmd, name, lab, **meta)}"
@@ -830,14 +855,18 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 op = STAGE.op
             if transfer := TRANSFERS.get(op):
                 doing = transfer.doing.format(key=k, label=L)
-                job = add(transfer, k, transfer.command(name, k, a), doing)
+                job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"))
                 msgs.append(transfer.started.format(key=k, label=L, doing=doing, job=job))
             elif op == "abandon":
                 RT.abandon(name, k, a["token"], a["staged"])
                 msgs.append(f"retired an unqueued stage of {k} on {L}")
             elif op == "drop":
                 try:
-                    err = RT.drop_remote(name, k, gone=a.get("gone"))
+                    expected = a.get("placement")
+                    if expected is not None and token and expected[0] != token:
+                        raise RelayError(f"{k}: planned result cleanup is for another assignment")
+                    guard = {"expected": expected} if expected is not None else {}
+                    err = RT.drop_remote(name, k, gone=a.get("gone"), **guard)
                 except RT.PathsLeft as e:  # task already dropped and cannot run again: release as usual, remove paths next pass
                     msgs.append(f"dropped the task for {k} on {L} but not its results ({e}); will retry next pass")
                     continue
@@ -862,8 +891,6 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 else:
                     msgs.append(f"could not clear the failure record of {k} on {L}: {RM.queue_error(r)}")
             elif op in ("rstop", "rresume", "rnice"):
-                if token and op == "rresume":
-                    ST.update_state(lambda st: ST.keys_of(st, name)[k].update(claim_token=token), "keys")
                 if op == "rnice":
                     cmd, ok, bad = f"set-nice --nice {int(a['nice'])}", f"{k} on {L} set to nice {a['nice']}", f"could not change nice for {k} on {L}"
                 else:
@@ -1257,7 +1284,10 @@ def finish(s, name, c, more, why, dry):
         return [f"{L}: would {desc}" if desc else f"{L}: nothing to do ({why})",
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
-    msgs = notes + execute(name, acts + more, s, stuck=stuck, unavailable=unavailable)
+    keys = ST.keys_of(c.get("st") or {}, name)
+    wanted = [dict(a, placement=(k.get("claim_token"), k.get("staged")))
+              if a["op"] == "drop" and (k := keys.get(a["key"])) is not None else a for a in acts + more]
+    msgs = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
     m2, st2 = submit(name, subs) if name not in unavailable else ([], {})
     msgs += m2
     stuck.update(st2)
@@ -1310,7 +1340,7 @@ def transfer_cmd(ap, op, a):
         if op is ARCHIVE:
             RT.archive(a.key, token=a.token)
         elif op is FETCH:
-            RT.fetch(a.name, a.key, token=a.token)
+            RT.fetch(a.name, a.key, token=a.token, placement=a.placement)
         else:
             RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
     except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:

@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -150,38 +151,51 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if cancelled():
                 return None
 
-            frozen = frozen_placement(real, remote_spec(real, ex))
+            submitted = remote_spec(real, ex)
+            frozen = frozen_placement(real, submitted)
+            staged_at = time.time()
 
             def rec(st):
                 unhold(st, name, key)
                 ST.warm(st, name, views + placed)
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
-                    recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
-                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token, frozen=frozen)
+                    recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=staged_at, views=views,
+                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token, frozen=frozen, accepted=False)
             ST.update_state(rec, "keys", "in_use", "cold")
             kept = True
+            if real.get("ws"):
+                RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
+                                         files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
+                                         links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
+            if cancelled():
+                return None
+            if add:
+                r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([submitted]))
+                if r is not None and r[0] == proto.EXIT["spec_refused"]:
+                    refuse(name, key, RM.err_tail(r[1]), say)
+                    return None
+            else:  # restage: clear the missing-input marker so the task can claim again
+                r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
+            if r is None or r[0]:
+                label = RM.conf(name)["label"]
+                edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
+                raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
+            if add and not any(line in (f"spec replaced: {key}", f"exists, skipped: {key}")
+                               or re.fullmatch(r"added:\s+-?\d+\s+" + re.escape(key) + r" \(.*\)", line)
+                               for line in r[1].splitlines()):
+                raise RelayError(f"{key}: executor did not acknowledge its staged definition")
+
+            def accepted(st):
+                row = ST.keys_of(st, name).get(key)
+                if row and (row.get("claim_token"), row.get("staged")) == (token, staged_at):
+                    row["accepted"] = True
+
+            ST.update_state(accepted, "keys")
+            say(r[1] if add else r[1] or "no missing-input marker over there")
+            return key
     finally:
         if not kept:
             ST.update_state(lambda st: ST.chill(st, name, views + placed), "keys", "cold")
-    if real.get("ws"):
-        RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                 files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
-                                 links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
-    if cancelled():
-        return None
-    if add:
-        r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([remote_spec(real, ex)]))
-        if r is not None and r[0] == proto.EXIT["spec_refused"]:
-            refuse(name, key, RM.err_tail(r[1]), say)
-            return None
-    else:  # restage: clear the missing-input marker so the task can claim again
-        r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
-    if r is None or r[0]:
-        label = RM.conf(name)["label"]
-        edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
-        raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
-    say(r[1] if add else r[1] or "no missing-input marker over there")
-    return key
 
 
 def meta_op(name, what, data, n):
@@ -364,6 +378,13 @@ def resend(name, say=print):
     the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views, placed
     paths, outputs or cleanup paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
     params follow what was sent."""
+    with target_lock(name, wait=False) as held:
+        if not held:
+            raise RelayError(f"{name}: staging is active; try resending after it finishes")
+        return _resend(name, say)
+
+
+def _resend(name, say):
     keys = ST.keys_of(ST.load_state("keys"), name)
     specs, sent = [], {}
     for key, k in keys.items():
@@ -391,7 +412,7 @@ def resend(name, say=print):
             say(f"{key} not updated: {e}")
             continue
         specs.append(spec)
-        sent[key] = (k.get("claim_token"), k.get("staged"), dict(recipe=rec, params=params, frozen=frozen_placement(real, spec)))
+        sent[key] = (k.get("claim_token"), k.get("staged"), dict(recipe=rec, params=params, frozen=frozen_placement(real, spec), accepted=True))
     if not specs:
         say("no staged tasks to update")
         return
@@ -412,11 +433,13 @@ def resend(name, say=print):
 
 
 # ---------------- fetch and archive (queued in the hub's IO group; data moves between the store and the executor) ----------------
-def fetch(name, key, say=print, token=None):
+def fetch(name, key, say=print, token=None, *, placement=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
     is fetched by the recipe and params it was sent with: finished results are brought back before they are dropped over there."""
     k = ST.keys_of(ST.load_state("keys"), name).get(key)
+    if placement and ST.placement_id(name, key, k) != placement:
+        raise RelayError(f"{key}: the orphan result's placement is no longer current")
     check_claim(name, key, token)
     if token and k and k.get("claim_token") not in (None, token):
         raise RelayError(f"{key}: the staging record belongs to a different claim")
@@ -446,7 +469,14 @@ def fetch(name, key, say=print, token=None):
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
     try:
-        r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token), timeout=proto.MOVE_TIMEOUT, say=say)
+        with contextlib.ExitStack() as guard:
+            if placement:
+                guard.enter_context(target_lock(name))
+                current = ST.keys_of(ST.load_state("keys"), name).get(key)
+                if ST.placement_id(name, key, current) != placement or taskq.claim_info(key) is not None:
+                    raise RelayError(f"{key}: the orphan placement changed while listing results")
+            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token or placement),
+                            timeout=proto.MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
         raise RelayError(f"could not fetch {key} to the store: {e}") from None
     if r.get("conflicts"):
@@ -503,19 +533,21 @@ def abandon(name, key, token, staged):
         ST.update_state(retire, "keys", "in_use", "cold")
 
 
-def drop_remote(name, key, gone=False):
+def drop_remote(name, key, gone=False, *, expected=None):
     """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
     paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
     low; staging reuses them). Finally its record goes → error text or None."""
     with target_lock(name, wait=False) as held:
         if not held:
             return "the executor's staging lock is busy"
-        return _drop_remote(name, key, gone)
+        return _drop_remote(name, key, gone, expected)
 
 
-def _drop_remote(name, key, gone):
+def _drop_remote(name, key, gone, expected):
     supported = ST.keys_of(ST.load_state("keys"), name).get(key) or {}
     token, staged = supported.get("claim_token"), supported.get("staged")
+    if expected is not None and (not supported or (token, staged) != expected):
+        return "the executor placement changed after planning"
 
     def update(st, pending):
         row = ST.keys_of(st, name).get(key)

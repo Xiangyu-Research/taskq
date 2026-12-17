@@ -36,6 +36,8 @@ class Transfer(NamedTuple):
             parser.add_argument("--nice", type=int)
             parser.add_argument("--no-add", action="store_true")
         parser.add_argument("--token")
+        if self.verb == "fetch":
+            parser.add_argument("--placement")
 
     def command(self, site, key, action):
         arg = shlex.quote(key)
@@ -65,7 +67,7 @@ class History:
     def __init__(self, rows, queue, site, code):
         self.io: dict[str, list[Row]] = {}
         self.staging = set()
-        self.code = code
+        self.code, self.site = code, site
         for job in rows:
             if job["state"] == "lost" or job.get("to", site) != site:
                 continue
@@ -74,20 +76,21 @@ class History:
             if job.get("claim_token") == (queue.get(job.get("key")) or {}).get("claim_token"):
                 self.io.setdefault(job["name"], []).append(job)
 
-    def recent(self, op: Transfer, key, since):
-        return (j for j in reversed(self.io.get(f"{op.step}:{key}", ())) if j["started"] >= since - 60)
+    def recent(self, op: Transfer, key, since, placement=None):
+        return (j for j in reversed(self.io.get(f"{op.step}:{key}", ())) if j["started"] >= since - 60
+                and (j.get("placement") == placement and j.get("to") == self.site if placement else not j.get("placement")))
 
-    def last(self, op: Transfer, key, since) -> Row | None:
-        return next(self.recent(op, key, since), None)
+    def last(self, op: Transfer, key, since, placement=None) -> Row | None:
+        return next(self.recent(op, key, since, placement), None)
 
-    def status(self, op: Transfer, key, since, now) -> tuple[Phase, Row | None]:
-        latest = self.last(op, key, since)
+    def status(self, op: Transfer, key, since, now, placement=None) -> tuple[Phase, Row | None]:
+        latest = self.last(op, key, since, placement)
         if latest is None:
             return Phase.START, None
         if not failed(latest):
             return (Phase.DONE if latest["state"] == "done" else Phase.WAIT), latest
         waits = proto.XFER_WAITS
-        count = sum(failed(j) for j in self.recent(op, key, max(since, self.code)))
+        count = sum(failed(j) for j in self.recent(op, key, max(since, self.code), placement))
         if latest["state"] == "stopped" or count > len(waits):
             return Phase.STUCK, latest
         due = latest["ended"] + waits[max(count, 1) - 1]
