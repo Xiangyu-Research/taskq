@@ -1319,6 +1319,22 @@ def test_log_site():
         assert not SO.live_logs(data, [dict(t, worker="124"), dict(t, state="pending")])
         with patch.object(proto, "LIVE_TAIL_LIMIT", 2):
             assert not SO.live_logs(data, [t])
+        others = [dict(t, key=f"fixture/tasks/{i}") for i in range(4)]
+        contents = [("长" * 120), "short one", ("中" * 60), "last short"]
+        lines_by = {proto.task_log(task["key"], "123-1"): ["old " * 30, x] for task, x in zip(others, contents)}
+        with patch.object(proto, "LIVE_TAIL_LIMIT", 96), patch.object(relay.taskq, "read_tail",
+             side_effect=lambda p, _: lines_by.get(os.path.relpath(p, data), ["pad optional"])):
+            first_cut, next_cut = set(), set()
+            first = SO.live_logs(data, others, first_cut)
+            second = SO.live_logs(data, others, next_cut)
+            n = sum(len(line.encode()) + 1 for logs in first.values() for lines in logs.values() for line in lines)
+            recent = [first[t["key"]][os.path.basename(proto.task_log(t["key"], "123-1"))][-1] for t in others]
+            assert n <= 96 and recent[0].startswith("长") and recent[2].startswith("中") and recent[1::2] == contents[1::2]
+            assert set(first) == {t["key"] for t in others} and first_cut and first == second and first_cut == next_cut, (n, first)
+            limited = set()
+            with patch.object(proto, "LIVE_TAIL_LIMIT", 2):
+                assert not SO.live_logs(data, others, limited) and limited == {t["key"] for t in others}, limited
+        ok("bounded site tails prioritize one recent line per task over pad output, report clipped tasks and conserve UTF-8 bytes")
     for suffix, make in ((".link", lambda p: os.symlink(pad, p)), (".pipe", os.mkfifo)):
         make(pad + suffix)
         assert relay.taskq.read_tail(pad + suffix) == []

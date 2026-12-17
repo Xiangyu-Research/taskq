@@ -145,6 +145,9 @@ stale = dict(active, time=captured - proto.SITE_FRESH - 2)
 ok("a matching older snapshot is marked stale", list(L.active_tails(KEY, {"site-res": stale}))[0][-1] == "stale snapshot")
 ok("the same executor's earlier token does not become the current tail", not list(L.active_tails(KEY, {"site-res": old})))
 ok("an empty replacement snapshot clears previous tails", not list(L.active_tails(KEY, {"site-res": dict(active, tails={})})))
+quota = dict(active, tails={}, tail_clipped=[KEY])
+ok("verified live ownership distinguishes a trimmed snapshot from a task with no captured output",
+   "snapshot budget" in repr(list(L.active_tails(KEY, {"site-res": quota}))))
 ok("a tokenless site observation is not trusted for a modern claim", not list(L.active_tails(KEY, {"site-res":
    dict(active, tasks={KEY: dict(state=proto.S_CLAIMED)})})))
 with patch.object(taskq, "claim_info", return_value={"assigned": "site-res", "since": captured}):

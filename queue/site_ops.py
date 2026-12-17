@@ -332,10 +332,13 @@ def outputs_used(data, specs):
     return used
 
 
-def live_logs(data, tasks):
-    """Only attached jobs, addressed by their claim. No directory walk or extra round trip."""
+def live_logs(data, tasks, clipped=None):
+    """Give each active claim a recent task line before spending the site's allowance on extras."""
     import taskq
-    out, left = {}, proto.LIVE_TAIL_LIMIT
+    clipped = set() if clipped is None else clipped
+    out, active, pads, old_lines = {}, [], [], []
+    limit = left = proto.LIVE_TAIL_LIMIT
+    buffered = 0
     for t in tasks:
         worker = t.get("worker")
         if not worker or t["state"] != proto.S_CLAIMED:
@@ -345,16 +348,49 @@ def live_logs(data, tasks):
         tag = claim.get("log") or worker
         if claim.get("worker") != worker or "/" in tag:
             continue
-        paths = [proto.task_log(key, tag)]
+        path = proto.task_log(key, tag)
+        lines = taskq.read_tail(os.path.join(data, path), proto.LIVE_TAIL_LINES)
+        if lines:
+            active.append((key, os.path.basename(path), lines[-1]))
+            for line in reversed(lines[:-1]):
+                n = len(line.encode()) + 1
+                if buffered + n <= limit:
+                    old_lines.append((key, os.path.basename(path), line, n))
+                    buffered += n
+                else:
+                    clipped.add(key)
         if worker.isdigit():
-            paths.append(f"{proto.WORKER_LOGS}/gpu_pad_{worker}.log")
-        for path in paths:
-            lines = taskq.read_tail(os.path.join(data, path), proto.LIVE_TAIL_LINES)
-            if lines:
-                left -= sum(len(line.encode()) + 1 for line in lines)
-                if left < 0:
-                    return out
-                out.setdefault(key, {})[os.path.basename(path)] = lines
+            pads.append((key, f"{proto.WORKER_LOGS}/gpu_pad_{worker}.log"))
+    for i, (key, name, line) in enumerate(active):
+        quota = left // (len(active) - i)
+        raw = line.encode()
+        if len(raw) + 1 > quota:
+            clipped.add(key)
+            line = raw[-(quota - 1):].decode(errors="ignore") if quota >= 4 else ""
+        if line:
+            out.setdefault(key, {})[name] = [line]
+            left -= len(line.encode()) + 1
+    for key, name, line, n in old_lines:
+        if n <= left and name in out.get(key, {}):
+            out[key][name].insert(0, line)
+            left -= n
+        else:
+            clipped.add(key)
+    for key, path in pads:
+        if left <= 1:
+            clipped.add(key)
+            continue
+        lines = taskq.read_tail(os.path.join(data, path), proto.LIVE_TAIL_LINES)
+        selected = []
+        for line in reversed(lines):
+            n = len(line.encode()) + 1
+            if n > left:
+                clipped.add(key)
+                break
+            selected.append(line)
+            left -= n
+        if selected:
+            out.setdefault(key, {})[os.path.basename(path)] = list(reversed(selected))
     return out
 
 
@@ -379,7 +415,9 @@ def op_status(A):
     envs_st = env_states(R, A)
     free = shutil.disk_usage(R).free
     out_used = outputs_used(data, sp)
-    return dict(taskq=st, tasks=col.get("tasks"), tails=live_logs(data, st["tasks"]),
+    clipped = set()
+    tails = live_logs(data, st["tasks"], clipped)
+    return dict(taskq=st, tasks=col.get("tasks"), tails=tails, tail_clipped=sorted(clipped),
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
                 overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,

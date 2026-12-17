@@ -954,7 +954,8 @@ def write_status(name, rs, st):
     mine = {proto.safe(k) for k in out}
     segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
     tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
-    HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails, squeue=rs.get("squeue"),
+    HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails,
+                           tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
                            resources=rs.get("resources"), free=rs.get("free"),
                            bundle=rs.get("bundle"), held={k: r for k, r in RT.refused(st, name).items() if r.get("bundle") == rs.get("bundle")}))
 
