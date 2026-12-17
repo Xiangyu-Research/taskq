@@ -128,10 +128,11 @@ def events(key):
 
 
 def hub_jobs(key):
-    """The hub's jobs for this key (queue/jobs.py dicts), oldest first."""
+    """Public transfer job history for this key, oldest first."""
     import jobs
     from relay_flow import task_transfer_job
-    return [j for j in jobs.jobs(cfg.state(proto.JOBS)) if task_transfer_job(j, key)]
+    return [{k: j.get(k) for k in proto.TASKLOG_JOB}
+            for j in jobs.jobs(cfg.state(proto.JOBS)) if task_transfer_job(j, key)]
 
 
 def collect(key, data, now=None):

@@ -71,7 +71,9 @@ EV.add("advance", f"queued fetch: {KEY}", key=KEY, t=_t(2026, 10, 31, 8, 0, 0))
 EV.add("note", "looked at it", key=KEY, kind="fix", t=_t(2026, 11, 2, 9, 0, 0))
 EV.add("note", "other task", key=KEY + "/x")
 JD = cfg.state(proto.JOBS)
-J1 = jobs.start(JD, f"relay_fetch:{KEY}", "exit 3", step="relay_fetch", key=KEY, to="site-res", label="fetch from site-res")
+private_fixture = "synthetic-internal-history-marker"
+J1 = jobs.start(JD, f"relay_fetch:{KEY}", f"exit 3 # {private_fixture}", step="relay_fetch", key=KEY, to="site-res",
+                label="fetch from site-res", claim_token=private_fixture)
 jobs.start(JD, "relay_fetch:demo/b/0", "true", step="relay_fetch", key="demo/b/0", to="site-res", label="fetch from site-res")
 JBackup = jobs.start(JD, "backup:fixture", "exit 1", step="backup", key=KEY)
 JEnv = jobs.start(JD, "env_build:fixture", "exit 1", step="env_build", key=KEY)
@@ -130,6 +132,23 @@ ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 
    p.stdout + p.stderr)
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)
+
+running = jobs.start(JD, f"relay_stage:{KEY}", f"sleep 15 # {private_fixture}", step="relay_stage", key=KEY,
+                     to="site-res", label="stage to site-res", claim_token=private_fixture)
+try:
+    for cmd in (["log", KEY, "--data", D, "--json"], ["show", KEY, "--log", "--json"]):
+        reply = subprocess.run([sys.executable, tq, *cmd], capture_output=True, text=True, env=env)
+        exported = json.loads(reply.stdout)["jobs"] if reply.returncode == 0 else []
+        ok("history CLI shows finished and running jobs without raw command or internal claim metadata",
+           private_fixture not in reply.stdout + reply.stderr and [j["id"] for j in exported] == [J1, running]
+           and [j["state"] for j in exported] == ["failed", "running"] and all(tuple(j) == proto.TASKLOG_JOB for j in exported),
+           [(j["id"], j["state"]) for j in exported])
+    rc, text, _ = fixture.capture(L.run, KEY, D)
+    ok("text log shows the public timeline only while the underlying job metadata stays unchanged",
+       rc == 0 and private_fixture not in text and all(jobs.get(JD, jid)["claim_token"] == private_fixture for jid in (J1, running))
+       and all(private_fixture in jobs.get(JD, jid)["cmd"] for jid in (J1, running)))
+finally:
+    jobs.stop(JD, running)
 
 p = subprocess.run([sys.executable, tq, "retry", KEY], capture_output=True, text=True, env=dict(env, TASKQ_MACHINE="hub"))
 remaining = {j["id"] for j in jobs.jobs(JD)}

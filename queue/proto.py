@@ -893,7 +893,9 @@ LOG_NOT_STARTED = r"^" + LOG_TS + r" " + LOG_NOT_STARTED_RE + r"$"
 LOG_STALLED = r"^" + STALL_LINE + r" " + LOG_TS + r":? ?(.*)$"
 TASKLOG_TOP = ("version", "key", "data", "attempts", "events", "jobs")
 TASKLOG_ATTEMPT = ("file", "path", "job", "machine", "host", "part", "env", "code", "start", "end", "last", "state", "exit", "note")
-TASKLOG_EVENT = ("log", "time", "text")  # jobs: this key's hub jobs (queue/jobs.py dicts)
+TASKLOG_EVENT = ("log", "time", "text")
+# Public history never contains the execution command, claim identity, PID or other internal job metadata.
+TASKLOG_JOB = ("id", "name", "step", "to", "label", "started", "ended", "state", "rc")
 TASKLOG_STATES = dict(
     done="done",
     not_done="command exited normally but training did not finish",
