@@ -3,6 +3,7 @@ submit GPU worker jobs. plan decides how many to submit (slurm_plan) and start_w
 queue/worker.sbatch starts worker_start.sh under the root's code/current when the job starts (so it uses that bundle), with partition, cards,
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
+import calendar
 import os
 import re
 import secrets
@@ -271,7 +272,14 @@ def topup_plan(tq, counts, qos, worker=None):
         return [], "task queue refuses claims (on-disk format)"
     if not refill.unclaimed(tq, "gpu", worker) and not training(tq):
         return [], "no GPU tasks in the queue (none prepared, none running)"
-    qos = {q: qos[q] for q in usable_limits(qos)}
+    from spec import kind_of, uninterrupted_seconds
+    need = min((uninterrupted_seconds(t.get("spec") or {}) for t in tq["tasks"]
+                if t["state"] in (*refill.UNCLAIMED, proto.S_CLAIMED) and kind_of(t.get("spec") or {}) == "gpu"
+                and (not worker or refill.worker_fit(worker, t.get("spec") or {})[0])), default=0)
+    limits = usable_limits(qos)
+    qos = {q: qos[q] for q, seconds in limits.items() if seconds is None or seconds >= need}
+    if not qos and limits:
+        return [], "no QOS long enough for these tasks"
     if not qos:
         return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim"
     if any(q not in counts for q in qos):
@@ -311,7 +319,7 @@ def job_ends(name, rs, known, run, now):
     when unknown). ends: [dict(job, state, why, started, before, keys, cut, late)] for each job whose end state sacct gave, or
     that left squeue more than proto.JOB_END_WAIT ago (state None); before: cancelled by someone else before it started; cut:
     "cancel" (cancelled by someone else while running), "limit" (time limit), "preempt", else None; late: the keys whose run
-    held the job for less than proto.JOB_LIMIT_FULL of its run time (taken to seen gone).
+    held the job for less than proto.JOB_LIMIT_FULL of its run time (taken to sacct End, not discovery).
     running: a worker job runs now. squeue unreadable: nothing changes."""
     known = {k: dict(v) for k, v in (known or {}).items()}
     rows = (rs or {}).get("squeue")
@@ -340,7 +348,7 @@ def job_ends(name, rs, known, run, now):
     got, uid = {}, None
     if gone:
         ids = ",".join(gone)
-        _, out = run(f'echo "UID|$(id -u)"; sacct -X -n -P -j {ids} -o {END_FIELDS} 2>/dev/null'
+        _, out = run(f'export TZ=UTC; echo "UID|$(id -u)"; sacct -X -n -P -j {ids} -o {END_FIELDS} 2>/dev/null'
                      f' || sacct -X -n -P -j {ids} -o {END_FIELDS.rsplit(",", 1)[0]}')
         for ln in out.splitlines():
             f = ln.strip().split("|")
@@ -355,15 +363,24 @@ def job_ends(name, rs, known, run, now):
         if st in OPEN or st is None and now - j["gone"] < proto.JOB_END_WAIT:
             continue
         known.pop(jid)
-        ends.append(dict(job=jid, keys=j.get("keys") or [], **end_words(f, uid, j), late=late_keys(f, j)))
+        end = dict(job=jid, keys=j.get("keys") or [], **end_words(f, uid, j), late=late_keys(f, j))
+        if end["cut"] == "limit":
+            # A shorter QOS cannot establish that this task will not fit a longer one.
+            maximum = job_hours(name)
+            uncertain = (not maximum or not _when(f[4]) or _secs(f[5]) < maximum * 3600)
+            unknown = [k for k in end["keys"] if uncertain or k not in (j.get("since") or {})]
+            if unknown:
+                end["inconclusive"] = unknown
+        ends.append(end)
     return dict(known=known, ends=ends, running=any(r[2] == "RUNNING" for r in rows if len(r) > 2 and worker_job(r[1])))
 
 
 def late_keys(f, j):
     """Keys of the ended job j (sacct row f) whose run held it for less than proto.JOB_LIMIT_FULL of its run time."""
     ran = _secs(f[5]) if f else 0
+    end = _when(f[4]) if f else None
     return sorted(k for k, s in (j.get("since") or {}).items()
-                  if ran and k in (j.get("keys") or []) and j["gone"] - s < proto.JOB_LIMIT_FULL * ran)
+                  if ran and end and k in (j.get("keys") or []) and end - s < proto.JOB_LIMIT_FULL * ran)
 
 
 def _secs(x):
@@ -378,7 +395,7 @@ def _secs(x):
 
 def _when(x):
     try:
-        return time.mktime(time.strptime(x, "%Y-%m-%dT%H:%M:%S"))
+        return calendar.timegm(time.strptime(x, "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return None
 

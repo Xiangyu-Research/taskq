@@ -158,6 +158,17 @@ class Command:
         self.a, self.id, self.cmd = agent, spec["id"], spec["cmd"]
         self.p = None
         self.cancelled = False
+        self.input_failed = False
+
+    def confirmed(self):
+        """Only the still-live caller for this exact command may authorize launch."""
+        attempt = uuid.uuid4().hex
+        try:
+            st, h, _ = self.a.http.call("POST", "/start/%s" % self.id, body=attempt.encode())
+        except (OSError, http.client.HTTPException):
+            return False
+        expected = sign(self.a.key, "start", self.a.m, self.id, attempt)
+        return st == 200 and hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), expected) and not self.cancelled
 
     def start(self):
         self.p = subprocess.Popen(["bash", "-c", "unset BASH_ENV; cd ~ && " + self.cmd], cwd=home(), env=ssh_env(self.a.env),
@@ -183,16 +194,20 @@ class Command:
 
     def feed(self):
         """stdin from the hub, as it arrives (the caller may still be writing)."""
-        off, fd = 0, self.p.stdin.fileno()
+        off, fd, failures = 0, self.p.stdin.fileno(), 0
         try:
             while self.p.poll() is None and not self.cancelled:
                 try:
                     st, h, b = self.a.http.call("GET", "/in/%s?off=%d" % (self.id, off))
                 except (OSError, http.client.HTTPException):
-                    time.sleep(2)
-                    continue
+                    st = 503
                 if st != 200:
-                    return
+                    failures += 1
+                    if failures < 3 and (st == 429 or st >= 500):
+                        time.sleep(2)
+                        continue  # request exactly the same uncommitted offset
+                    raise OSError("stdin request at %d failed (HTTP %d)" % (off, st))
+                failures = 0
                 eof = h.get(H_EOF.lower()) == "1"
                 if not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.a.key, "in", self.a.m, self.id, off, sha256(b), int(eof))):
                     log("%s: stdin chunk with a bad signature, stopping the command" % self.id)
@@ -201,14 +216,19 @@ class Command:
                 if h.get(H_CANCEL.lower()) == "1":
                     self.kill()
                     return
-                while b:
-                    n = os.write(fd, b)
-                    b, off = b[n:], off + n
+                buf = memoryview(b)
+                while buf:
+                    n = os.write(fd, buf)
+                    if not n:
+                        raise OSError("short write to command stdin")
+                    buf, off = buf[n:], off + n
                 if eof:
                     return
-        except OSError as e:  # the command closed its stdin or exited
-            if e.errno not in (errno.EPIPE, errno.EBADF):
-                raise
+        except OSError as e:
+            if e.errno not in (errno.EPIPE, errno.EBADF) or self.p.poll() is None:
+                self.input_failed = True
+                log("%s: incomplete stdin: %s" % (self.id, e))
+                self.kill()
         finally:
             try:
                 self.p.stdin.close()
@@ -218,14 +238,14 @@ class Command:
     def drain(self, f, stream):
         fd, off = f.fileno(), 0
         while True:
-            b = os.read(fd, 1 << 16)
+            b = bytearray(os.read(fd, 1 << 16))
             if not b:
                 return
             while len(b) < CHUNK and select.select([fd], [], [], 0.05)[0]:  # take what is already there: fewer, larger requests
                 more = os.read(fd, min(1 << 20, CHUNK - len(b)))
                 if not more:
                     break
-                b += more
+                b.extend(more)
             while True:
                 try:
                     st, _, _ = self.a.http.call("POST", "/out/%s?s=%s&off=%d" % (self.id, stream, off), body=b, timeout=120)
@@ -243,6 +263,8 @@ class Command:
         for t in drains:
             t.join()
         rc = self.p.wait()
+        if self.input_failed or self.cancelled:
+            rc = 255
         rc = 128 - rc if rc < 0 else rc  # killed by a signal: like a shell reports it
         for _ in range(100):
             try:
@@ -303,6 +325,10 @@ class Agent:
         c = Command(self, spec)
         with self.lock:
             self.running[cid] = c
+        if not c.confirmed():
+            self.forget(cid)
+            log("%s: launch not confirmed; not starting" % cid)
+            return
         try:
             c.start()
         except OSError as e:
@@ -336,7 +362,7 @@ class Agent:
         log("agent %s up (pid %d, sha %s, hub %s)" % (self.m, os.getpid(), self.sha[:12], self.url))
         while True:
             try:
-                st, h, b = self.http.call("GET", "/next?wait=%d" % WAIT, headers={H_INFO: self.info()})
+                st, h, b = self.http.call("GET", "/next?confirm=1&wait=%d" % WAIT, headers={H_INFO: self.info()})
             except (OSError, http.client.HTTPException) as e:
                 log("hub unreachable (%s), retrying in %ds" % (e, pause))
                 time.sleep(pause)

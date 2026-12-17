@@ -154,6 +154,8 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
         pids = read_json(path(d, jid, "pid"))
         if isinstance(pids, dict) and pids.get("main") and pids.get("wrapper"):
             break
+        if ended and read_json(path(d, jid, "stop")):
+            break  # stopped before launch; an intentional cancellation, not a startup failure
         if ended:
             raise RuntimeError(f"job {jid} ({name}) did not start: {tail(d, jid, 3).strip()}")
         if time.monotonic() >= deadline:
@@ -172,15 +174,33 @@ def run(d, jid):
     meta = read_json(path(d, jid, "meta"))
     with open(path(d, jid, "log"), "ab") as log:
         try:
-            p = subprocess.Popen(["bash", "-c", meta["cmd"]], cwd=meta.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+            # Serialize the stop check, creation and pid publication. A concurrent
+            # stop either prevents launch or sees the process it needs to signal.
+            with Lock(d):
+                stop = read_json(path(d, jid, "stop"))
+                if stop or not meta or time.time() - meta["started"] >= STARTING:
+                    rc = 128 + SIGS[stop["signal"]] if stop else 127
+                    write_json(path(d, jid, "rc"), dict(rc=rc, ended=time.time()))
+                    ended(meta or {}, jid)
+                    os._exit(0)
+                # Gate the command itself on publication. If the wrapper dies or cannot
+                # write the pid, EOF closes the gate without starting an untracked job.
+                gate = 'read -r ok && exec bash -c "$1" </dev/null'
+                p = subprocess.Popen(["/bin/sh", "-c", gate, "taskq-launch", meta["cmd"]], cwd=meta.get("cwd") or None,
+                                     stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    with p.stdin:
+                        write_json(path(d, jid, "pid"), dict(wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
+                        p.stdin.write(b"go\n")
+                except OSError:
+                    p.wait()
+                    raise
         except OSError as e:
             log.write(f"jobs: cannot start: {e}\n".encode())
             log.close()
             write_json(path(d, jid, "rc"), dict(rc=127, ended=time.time()))
             ended(meta, jid)
             os._exit(0)
-        write_json(path(d, jid, "pid"), dict(wrapper=[os.getpid(), ticks(os.getpid())], main=[p.pid, ticks(p.pid)]))
         rc = p.wait()
     write_json(path(d, jid, "rc"), dict(rc=128 - rc if rc < 0 else rc, ended=time.time()))
     ended(meta, jid)
@@ -207,11 +227,14 @@ def find(d, which):
 
 def stop(d, which, sig="TERM"):
     """Ask job which (id or name) to stop: sig to its command's main process → the job, or None when nothing of that runs."""
-    j = find(d, which)
-    if not j or j["state"] != "running":
+    if not os.path.isdir(d):
         return None
-    write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal=sig))
-    pids = read_json(path(d, j["id"], "pid")) or {}
+    with Lock(d):
+        j = find(d, which)
+        if not j or j["state"] != "running":
+            return None
+        write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal=sig))
+        pids = read_json(path(d, j["id"], "pid")) or {}
     if alive(pids.get("main")):
         try:
             os.kill(pids["main"][0], SIGS[sig])
@@ -230,10 +253,16 @@ def stop_all(d, which):
     leads; what starts a session of its own, as the file service does, is not in it), KILL to what is left after STOP_WAIT
     seconds. A job that ended with processes of its group still there has those stopped (its state stays). → (the job, the pids
     signalled, the pids killed), or None when nothing of it runs (or its pid is another process's now)."""
-    j = find(d, which)
-    if not j:
+    if not os.path.isdir(d):
         return None
-    main = (read_json(path(d, j["id"], "pid")) or {}).get("main")
+    with Lock(d):
+        j = find(d, which)
+        if not j:
+            return None
+        main = (read_json(path(d, j["id"], "pid")) or {}).get("main")
+        if not main and j["state"] == "running":
+            write_json(path(d, j["id"], "stop"), dict(t=time.time(), signal="TERM"))
+            return j, [], []
     if not main or not isinstance(main[0], int) or main[0] <= 1:
         return None
     if ticks(main[0]) is not None and not alive(main):

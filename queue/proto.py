@@ -266,7 +266,8 @@ JOB_CANCELS = 3              # this many worker jobs of an executor in a row can
                              # site:<machine>:jobs, until one of its worker jobs starts
 JOB_CUTS = 3                 # a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while
                              # it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit
-                             # while it has no checkpoint stops it at the first, when its run had the job (JOB_LIMIT_FULL), else counts
+                             # counts only with confirmed timing on the longest allocation; one full non-resumable run (JOB_LIMIT_FULL)
+                             # with no checkpoint can stop the task at once
 JOB_LIMIT_FULL = 0.9         # a run cut by its job's time limit had the job when it held it for at least this share of the job's run
                              # time; one taken later in the job says nothing about fitting into a whole job
 JOB_END_WAIT = 24 * 3600     # a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long
@@ -434,8 +435,8 @@ EXIT = dict(
     pass_busy=76,
     # relay_remote.op: the bundle in use on that machine has no such script or operation (older bundle)
     old_bundle=66,
-    # taskq hub get (monitor/hubapi.py): API_ERRORS bad_request, not_found
-    api_bad=2, api_none=4,
+    # taskq hub get (monitor/hubapi.py): API_ERRORS bad_request, not_found, failed
+    api_bad=2, api_none=4, api_read=5,
     # common.run: timeout, failed to start
     timeout=124,
     # queue/jobs.py: start could not start the command; start found a job of that name running; stop or rm found nothing to act on
@@ -536,7 +537,7 @@ OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "h
 WAIT_UNTIL = dict(running=("running", "overdue", "back", "done"), done=("done",), failed=("failed", "bad"),
                   settled=("done", "failed", "bad", "stopped"))
 WAIT_SETTLED = ("done", "failed", "bad", "stopped")
-WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, timeout=124)
+WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, unreadable=5, timeout=124)
 WAIT_POLL = (60, 600)  # first interval, cap (doubles each time)
 WAIT_TIMEOUT = 24 * 3600
 
@@ -705,6 +706,8 @@ HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "sta
 # job's OOM kill count when the run started (absent from an older worker: counted from the handoff); quiet: its stall limit in seconds
 # (absent: the worker's STALL_MAX)
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
+ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
+ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_STAGE_ROOT"] = ("run", "node-local staging root (set by the consumer's slurm plugin); run_task.sh copies inputs there only when set")
 ENV["TASKQ_DB"] = ("run", "hub database file (db.py); default <state dir>/taskq.db")
 ENV["TASKQ_BY"] = ("run", "who a command runs for, recorded as by in the switches and intents it makes; bin/taskq sets it to the caller when it runs a command in the hub's container (HUB_EXEC); default <user>@<host>")
@@ -987,7 +990,7 @@ API_PARAMS = (8, 512)         # most parameters in one request, longest value in
 API_NAME = r"[a-z][a-z0-9_]*"  # a document's or a parameter's name
 API_HELLO = ("api", "user")   # api: API_VERSION; user: who the front proxy signed in (UI_USER_HEADER)
 # A refused request: {version, error: {kind, text}}. kind -> HTTP status. taskq hub get prints the same object and exits with
-# EXIT api_bad (bad_request) or api_none (not_found); not_allowed, failed and timeout come from the file service only. Never
+# EXIT api_bad (bad_request), api_none (not_found), api_read (failed); not_allowed and timeout are file service only. Never
 # 502 or 504: Cloudflare in front of the hub puts its own page, unsigned, in place of those
 API_ERROR = ("version", "error")
 API_ERRORS = dict(bad_request=400,  # unknown, repeated or missing parameter, or a malformed request

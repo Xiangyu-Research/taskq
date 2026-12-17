@@ -230,8 +230,8 @@ def _check(s, progress=True):
         _rel_ok(s["out"], "out")
     if isinstance(s.get("done"), str):
         s["done"] = [s["done"]]
-    if "done" in s and not (isinstance(s["done"], list) and all(isinstance(x, str) and x for x in s["done"])):
-        raise SpecError(f"done must be a list of filenames: {s['done']!r}")
+    if "done" in s and not (isinstance(s["done"], list) and s["done"] and all(isinstance(x, str) and x for x in s["done"])):
+        raise SpecError(f"done must be a non-empty list of filenames: {s['done']!r}")
     for x in s.get("done") or []:
         for alt in x.split("|"):
             _rel_ok(alt, "done marker (relative to out)")
@@ -308,12 +308,26 @@ def _check_run(s):
         if n is None or not 0 < n < math.inf or (cast is int and isinstance(v, float) and v != n):
             raise SpecError(f"{k} must be {what} above 0: {v!r}")
         s[k] = n
-    v = s.get("resumable")
-    if v is not None:
-        b = {"true": True, "false": False, "1": True, "0": False}.get(str(v).lower()) if not isinstance(v, bool) else v
-        if b is None:
-            raise SpecError(f"resumable must be true or false: {v!r}")
-        s["resumable"] = b
+    if s.get("resumable") is not None:
+        s["resumable"] = _switch("resumable", s["resumable"])
+    if "archive" in s:
+        s["archive"] = archive_of(s)
+    if "env" in s:
+        names = envs_of(s)
+        s["env"] = names[0] if isinstance(s["env"], str) and len(names) == 1 else names
+
+
+def _switch(name, value):
+    result = {"true": True, "false": False, "1": True, "0": False}.get(str(value).strip().lower())
+    if result is None:
+        raise SpecError(f"{name} must be true or false: {value!r}")
+    return result
+
+
+def archive_of(s):
+    """Older stored specs may hold archive options rather than a switch."""
+    value = s.get("archive")
+    return bool(value) if value is None or isinstance(value, dict) else _switch("archive", value)
 
 
 def kind_of(s):
@@ -328,9 +342,16 @@ def places(s, available):
 
 
 def envs_of(s):
-    """The spec's env -> list of env names (env may be one name or a list of names; absent -> [])."""
+    """A comma-separated string or list; preserve order (the first env runs the command)."""
     v = (s or {}).get("env")
-    return [v] if isinstance(v, str) and v else [x for x in v if x] if isinstance(v, list) else []
+    if v is None or v == "":
+        return []
+    if not schema.is_strs(v):
+        raise SpecError(f"env must name environments: {v!r}")
+    names = [name.strip() for item in schema.strings(v) for name in item.split(",")]
+    if any(not name or _CTRL.search(name) for name in names):
+        raise SpecError(f"env must contain non-empty names: {v!r}")
+    return names
 
 
 def mem_mb(v):
@@ -339,6 +360,11 @@ def mem_mb(v):
     if not m:
         return None
     return int(m.group(1)) * {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 ** 2}[m.group(2)]
+
+
+def uninterrupted_seconds(s):
+    """A task without a restart mechanism must fit the remaining allocation."""
+    return 0 if s.get("resumable") or s.get("resume") else float(s.get("hours") or 0) * 3600
 
 
 def fits(res, cpus=None, mem_mb_=None, gpu_mem=None):
@@ -416,10 +442,19 @@ def outputs(s):
     f = s.get("fetch") or {}
     out = dict(outs=schema.output_dirs(s),
                done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
-               archive=bool(s.get("archive")), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
+               archive=archive_of(s), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
     if s.get("ws"):
         out["workspace"] = True
     return out
+
+
+def export_dirs(s):
+    """Only remote export needs a project and task level; old/local results remain readable."""
+    dirs = outputs(s)["outs"]
+    for path in dirs:
+        if _C.rel_under(path, 2) is None:
+            raise SpecError(f"{s['key']}: bad output dir {path} (must be inside the data dir, at least two levels)")
+    return dirs
 
 
 def owns(o, rel):
@@ -716,38 +751,71 @@ def task_specs(queue=()):
     return [{k: t["spec"].get(k) for k in COLLECT_FIELDS} for t in all_tasks(queue) if t["spec"]]
 
 
+COLLECT_READERS = 8  # cap simultaneous storage probes even for very large queues
+
+
 def collect(specs, root, wait=None):
     """Each task on this machine (passes, ledger): {"tasks": {key: ...}, "seglogs": [...]}, plus "stuck": [key...] when some
     reads did not finish, and "errors": {key: reason} when reading failed (not stuck; other tasks carry on).
     specs: [spec] (at least key, out, done, log, progress, info, metrics); root: this machine's data dir.
     Part logs are under logs/tasks/.
-    wait: with it, read every task in its own thread and after wait seconds record unfinished ones in stuck (files stuck in
-    storage) without waiting longer; the stuck threads stay and end with the process (collect --json exits with os._exit)."""
-    errors = {}
+    wait: one deadline for all filesystem operations. Stuck daemon readers cannot delay process exit."""
+    end = time.monotonic() + wait if wait is not None else None
+    jobs = [(s["key"], s) for s in specs] + [("@seglogs", None)]
+    observed = {}
 
-    def run(k, fn):
+    def probe(k, s):
+        points = {}
         try:
-            return fn()
+            value = one_task(s, root, seen, points) if s is not None else seg_logs(root, specs)
+            observed[k] = value, points, None
         except Exception as e:  # noqa: BLE001
-            errors[k] = f"{type(e).__name__}: {e}"[:300]
-            return None
+            observed[k] = None, {}, f"{type(e).__name__}: {e}"[:300]
 
-    seen, pts = progress_cache(root), {}
-    jobs = [(s["key"], lambda s=s: one_task(s, root, seen, pts)) for s in specs] + [("@seglogs", lambda: seg_logs(root, specs))]
-    if wait is None:
-        res = {k: run(k, fn) for k, fn in jobs}
+    if end is None:
+        seen = progress_cache(root)
+        for k, s in jobs:
+            probe(k, s)
     else:
         import threading
-        res, ths = {}, []
-        for k, fn in jobs:
-            th = threading.Thread(target=lambda k=k, fn=fn: res.__setitem__(k, run(k, fn)), daemon=True)
+        from collections import deque
+
+        def background(fn, *args, **kwargs):
+            th = threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True)
             th.start()
-            ths.append(th)
-        end = time.time() + wait
-        for th in ths:
-            th.join(max(0, end - time.time()))
-        res, errors = dict(res), dict(errors)
-    progress_cache(root, seen, dict(pts))
+            return th
+
+        # Cached rates are optional. A slow cache must not block all independent reads
+        # or be overwritten with incomplete history if we time out while opening it.
+        loaded = []
+        reader = background(lambda: loaded.append(progress_cache(root)))
+        reader.join(min(0.05, max(0, end - time.monotonic())))
+        seen = loaded[0] if loaded else None
+        pending = deque(jobs)
+        pending.rotate(1)  # don't starve the independent part log scan
+
+        def worker():
+            while time.monotonic() < end:
+                try:
+                    job = pending.popleft()
+                except IndexError:
+                    return
+                probe(*job)
+
+        workers = [background(worker) for _ in range(min(COLLECT_READERS, len(jobs)))]
+        for th in workers:
+            th.join(max(0, end - time.monotonic()))
+
+    # Late readers must never mutate the result or publish partial points.
+    done = observed.copy()
+    res = {k: v for k, (v, _, _) in done.items()}
+    errors = {k: e for k, (_, _, e) in done.items() if e}
+    pts = {ck: p for _, points, _ in done.values() for ck, p in points.items()}
+    if end is None:
+        progress_cache(root, seen, pts)
+    elif seen is not None and time.monotonic() < end:
+        writer = background(progress_cache, root, seen, pts, check_files=False)
+        writer.join(max(0, end - time.monotonic()))
     out = {"tasks": {s["key"]: res[s["key"]] for s in specs if res.get(s["key"]) is not None}, "seglogs": res.get("@seglogs") or []}
     stuck = [k for k, _ in jobs if k not in res and k not in errors]
     if stuck:
@@ -784,10 +852,11 @@ def one_task(s, root, seen=None, pts=None):
                 metrics=metrics(s, fd), debug=INFO.get(s.get("info"), INFO[None])(fd), resumable=resumable(s, fd))
 
 
-def progress_cache(root, seen=None, now=None):
+def progress_cache(root, seen=None, now=None, *, check_files=True):
     """PROGRESS_CACHE under the data dir root. Without now: read it -> {out dir relative to root: points} (absent or unreadable
     -> {}). With now (the same from this collect): save those, plus entries from seen not read this time whose progress file
-    is still there and whose last point is within PROGRESS_KEEP (another caller's tasks); nothing left -> remove the file."""
+    is still there and whose last point is within PROGRESS_KEEP (another caller's tasks). With a deadline we only use
+    age, never re-reading a potentially stuck file just to prune the cache. Nothing left -> remove the file."""
     path = os.path.join(root, P.PROGRESS_CACHE)
     if now is None:
         try:
@@ -799,7 +868,7 @@ def progress_cache(root, seen=None, now=None):
     cut = time.time() - P.PROGRESS_KEEP
     try:
         keep = dict({k: v for k, v in (seen or {}).items() if (good_points(v) or [[0]])[-1][0] >= cut
-                     and os.path.isfile(os.path.join(root, k, P.PROGRESS_FILE))}, **now)
+                     and (not check_files or os.path.isfile(os.path.join(root, k, P.PROGRESS_FILE)))}, **now)
         if keep == (seen or {}):
             return None
         if keep:

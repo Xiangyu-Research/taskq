@@ -30,11 +30,10 @@ class RelayError(Exception):
 
 def walk(p):
     """Files under dir p (relative to p, following symlinks), sorted."""
-    out = []
-    for dp, dns, fns in os.walk(p, followlinks=True):
-        dns.sort()
-        out += [os.path.relpath(os.path.join(dp, f), p) for f in sorted(fns)]
-    return out
+    try:
+        return sorted(os.path.relpath(path, p) for path, _ in C.source_files(p))
+    except OSError as e:
+        raise RelayError(f"cannot inventory {p}: {e}") from None
 
 
 def expand(root, rel):

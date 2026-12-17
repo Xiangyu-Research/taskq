@@ -31,6 +31,53 @@ def walk_files(top, skip=()):
                 yield e.path, st
 
 
+def source_files(top, ancestors=frozenset()):
+    """Yield every regular file, following links. Fail the entire inventory on a loop or a partial read."""
+    import stat
+    st = os.stat(top)
+    if stat.S_ISREG(st.st_mode):
+        if not os.access(top, os.R_OK):
+            raise PermissionError(f"unreadable file: {top}")
+        yield top, st
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"not a regular file or directory: {top}")
+    identity = st.st_dev, st.st_ino
+    if identity in ancestors:
+        raise OSError(f"directory link loop at {top}")
+    with os.scandir(top) as entries:
+        children = sorted(e.path for e in entries)
+    chain = ancestors | {identity}
+    for path in children:
+        yield from source_files(path, chain)
+
+
+def source_glob(root, pattern):
+    """Like a non-recursive glob under root, except scanning errors cannot hide a subset of matches."""
+    import fnmatch
+    import glob
+    import stat
+    paths = [root]
+    for part in pattern.split(os.sep):
+        found = []
+        for parent in paths:
+            if not stat.S_ISDIR(os.stat(parent).st_mode):
+                continue
+            if glob.has_magic(part):
+                with os.scandir(parent) as entries:
+                    found.extend(e.path for e in entries if (part.startswith(".") or not e.name.startswith("."))
+                                 and fnmatch.fnmatchcase(e.name, part))
+            else:
+                path = os.path.join(parent, part)
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                found.append(path)
+        paths = found
+    return sorted(paths)
+
+
 def open_log(path, flags):
     """Opener shared by log readers. Never follow a log link or block opening a pipe."""
     import stat
@@ -39,6 +86,19 @@ def open_log(path, flags):
         os.close(fd)
         raise OSError("not a regular log file")
     return fd
+
+
+def tail_lines(path):
+    """Bound all log probes, including on a growing file. Discard a truncated first line."""
+    size = _proto().FAIL_TAIL_READ
+    try:
+        with open(path, "rb", opener=open_log) as f:
+            start = max(0, f.seek(0, os.SEEK_END) - size)
+            f.seek(start)
+            lines = f.read(size).decode("utf-8", "replace").split("\n")
+            return lines[1:] if start else lines
+    except OSError:
+        return []
 
 
 def tmp_of(path):

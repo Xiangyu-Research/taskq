@@ -192,9 +192,11 @@ def server_down():
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import tunnel
     try:
-        d = tunnel.srv_dir()
+        d = tunnel.srv_dir(create=False)
         bind = tunnel.bind()
-        who = tunnel.probe(bind, d, tunnel.server_key(d))
+        who = tunnel.probe(bind, d, tunnel.server_key(d, create=False))
+    except FileNotFoundError:
+        return "file server not initialized"
     except Exception as e:  # noqa: BLE001
         return str(e)
     return {"ours": None, "none": f"nothing answers on {bind}", "older": f"an older version or a stuck server of ours is on {bind}",
@@ -348,7 +350,7 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
     old = PR.problems(db)[0] if db else {}
     for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
         if proto.alert_type(pid) == "posted" or pid not in P and unread_from(pid, o, unseen):
-            P.setdefault(pid, {k: o[k] for k in ("msg", "level", "kind", "after", "data", "posted") if k in o})
+            P.setdefault(pid, {k: o[k] for k in ("msg", "level", "kind", "after", "data", "posted", "generation") if k in o})
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
     gone = {k: v for k, v in (PR.D.get_meta(db, "gone_problems", {}) if db else {}).items() if v.get("gone", "") >= keep}
@@ -388,6 +390,8 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
             continue
         lvl = max(RANK.get(cur[k]["level"], 1) for k in ids)
         prev = causes.get(c)
+        if prev and proto.alert_type(c) == "posted" and prev.get("generation") != cur[ids[0]].get("generation"):
+            prev = None
         if prev is None or len(ids) >= 2 * prev.get("n", 1) or lvl > RANK.get(prev.get("level"), 1):
             msgs.append((c, ids, lvl))
         else:
@@ -407,6 +411,8 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
                     for k in ids:
                         cur[k]["notified"] = True
                     causes[c] = dict(n=len(ids), level=LEVEL[lvl])
+                    if proto.alert_type(c) == "posted":
+                        causes[c]["generation"] = cur[ids[0]].get("generation")
         except Exception as e:  # noqa: BLE001  push failed: try again next pass
             sent_ok = False
             log.append(f"push failed: {e}")
@@ -426,11 +432,12 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
 
 def progress_snapshot(s, db):
     """Each task's hub queue state, progress, machine and word (taskstate.py, as taskq status shows it) -> the progress table
-    (only what changed). Machine: where taskstate puts it, else where its best copy is; progress likewise. The hub queue not read ->
+    (only what changed). Active assignments require a matching generation; only unassigned tasks use their best copy. The hub queue not read ->
     nothing written (every task would look not queued)."""
     import events
     import overview
-    if (s.get("taskq") or {}).get(M.hub()) is None:
+    import taskstate
+    if not taskstate.queue_readable((s.get("taskq") or {}).get(M.hub())):
         return 0
     return events.snapshot(db, overview.build(s, progress_only=True))
 

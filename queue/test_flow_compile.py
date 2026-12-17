@@ -32,6 +32,14 @@ def ok(cond, what):
     fixture.ok(what, cond)
 
 
+index = FC.Outs()
+for n in range(1500):
+    index.add(f"many/{n}/x", str(n))
+index.add("many/*/x/*.json", "extra")
+ok(index.match("many/28/x/y.json") == {"28", "extra"} and index.match("many/28/x/y.txt") == {"28"}
+   and index.match("many/28?/x/y.txt") == {str(n) for n in range(280, 290)},
+   "literal lookups also consider wildcard outputs, glob lookups still include all matching siblings")
+
 F = FC.build()
 inst = F.instances
 G = Graph(F)

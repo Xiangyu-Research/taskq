@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -158,6 +159,23 @@ ok("a downstream is not done (lprob): not deleted", not [t for t in A.plan(snap(
 finish("lprob/t0_f0")
 todo, _ = A.plan(snap())
 tp = [t for t in todo if t["op"] == "temp" and t["id"] == "infer/t0_f0"]
+real_store = A.RM.store_op
+
+
+def unavailable(op, payload):
+    if op == "probe":
+        raise RuntimeError("store busy")
+    return real_store(op, payload)
+
+
+with patch.object(A.RM, "store_op", unavailable):
+    deferred, _ = A.plan(snap())
+    ok("unknown mtimes cannot authorize advancement, reruns or cleanup",
+       "compare_all" not in A.STORED and not [t for t in deferred if t["op"] in ("temp", "rerun") or t["id"] == "compare_all"])
+with patch.object(A.RM, "store_op", lambda op, payload: {} if op == "probe" else real_store(op, payload)):
+    deferred, _ = A.plan(snap())
+    ok("a partial store response also holds completion and cleanup", "compare_all" not in A.STORED
+       and not [t for t in deferred if t["op"] == "temp" or t["id"] == "compare_all"])
 ok("all downstream done: delete infer's temp files", tp and tp[0]["pats"] == [inf.outputs[0] + "/*/*.prob"])
 calls = []
 A.run(snap(), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
@@ -306,7 +324,6 @@ ok("20 adds share one transaction, retain nice, and one bad task does not block 
 
 # A registered experiment and a workspace advance through the same queue edit after a restart.
 import ws  # noqa: E402
-from unittest.mock import patch  # noqa: E402
 db.execute("DELETE FROM meta WHERE k=?", (E.PLAN,))
 table = touch("definitions/experiments.py", """
 def entry(name):
@@ -322,6 +339,15 @@ selected = next(i.id for i in compiled.instances.values() if i.exp == "one" and 
 finish(selected, inst=compiled.instances)
 plan = E.compile_plan([selected])
 E.register_plan(db, plan)
+for output in ("reports/one", "reports/one/sub", "reports"):
+    proposed = dict(plan["nodes"]["report/one"], id="new", outputs=[output])
+    try:
+        E.register_plan(db, dict(nodes={"new": proposed}, external=[]))
+    except S.SpecError:
+        pass
+    else:
+        raise AssertionError("shared outputs across submissions were accepted")
+    ok("registration rejects a shared output without mutating the frozen plan", E.saved_plan() == plan)
 fixture.read_tables("")
 root = os.path.join(DATA, "work", "chain")
 touch("work/chain/" + proto.WS_FILE, '[[step]]\ncmd = "a"\n[[step]]\ncmd = "b"\n')

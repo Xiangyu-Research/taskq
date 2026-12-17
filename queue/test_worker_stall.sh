@@ -20,7 +20,7 @@ waitfor 30 'grep -q "keeping the task running" $T/w.out'
 check "quiet task stays claimed after warning" 'grep -q "keeping the task running" $T/w.out && [[ -e $TASKQ_DIR/claims/t__a && ! -e $TASKQ_DIR/failtail/t__a ]] && ! grep -q "^term t/a" $T/train.log'
 kill -TERM "$wpid"; wait "$wpid"
 
-# unstoppable (run_task.sh exited, training still running): free the slot for other tasks, keep heartbeating, release only once it really stops; do not exit while it runs
+# unstoppable (run_task.sh exited, training still running): reserve the slot, keep heartbeating, release only once it really stops; do not exit while it runs
 reset
 rm -rf "$TASKQ_DATA/logs/tasks"   # the part log from t/b above would make it count as half-done and claim it first
 table << EOT
@@ -33,15 +33,14 @@ mkdir -p "$T/binz"; printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "
 wpid=$!
 waitfor 30 '[[ -s $FAKE_LOG.escape ]]'
 python3 "$HERE/taskq.py" stop t/z > /dev/null
-waitfor 30 'grep -q "^end .* t/b" $T/train.log'
-waitfor 10 'grep -q "unstoppable training" $T/wz.out'
+waitfor 15 'grep -q "unstoppable training" $T/wz.out'
 sleep 1.5
 beat=$(python3 -c 'import json, sys, time; print(int(time.time() - json.load(open(sys.argv[1]))["beat"]))' "$TASKQ_DIR/claims/t__z/info" 2> /dev/null)
-check "unstoppable: frees the slot to finish t/b, worker does not exit" 'kill -0 $wpid && grep -q "t/z has not stopped for 3 seconds" $T/wz.out && grep -q "unstoppable training" $T/wz.out'
+check "unstoppable: holds the slot, worker does not exit" 'kill -0 $wpid && ! grep -q "^start .* t/b" $T/train.log && grep -q "t/z has not stopped for 3 seconds" $T/wz.out && grep -q "unstoppable training" $T/wz.out'
 check "unstoppable: keeps heartbeating, no release (claim heartbeat $beat seconds ago)" '[[ -n $beat ]] && (( beat <= 3 ))'
 [[ -s $FAKE_LOG.escape ]] && kill -KILL "$(cat "$FAKE_LOG.escape")" 2> /dev/null
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
-check "unstoppable task stops: release, no failure, then the worker exits" '[[ $rc == 0 ]] && grep -q "unstoppable t/z finally stopped; releasing" $T/wz.out && [[ ! -e $TASKQ_DIR/claims/t__z && ! -e $TASKQ_DIR/failtail/t__z ]]'
+check "unstoppable task stops: release, no failure, then the worker exits" '[[ $rc == 0 ]] && grep -q "^end .* t/b" $T/train.log && grep -q "unstoppable t/z finally stopped; releasing" $T/wz.out && [[ ! -e $TASKQ_DIR/claims/t__z && ! -e $TASKQ_DIR/failtail/t__z ]]'
 
 # a task's own quiet_min (1 min) replaces the worker's limit (2 s)
 reset

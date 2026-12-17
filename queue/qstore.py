@@ -25,7 +25,32 @@ safe = proto.safe
 COLS = ("key", "ord", "nice", "exp", "recipe", "params", "spec", "added")
 
 
+def collisions(keys, have):
+    """Raw task identities must remain distinct in the legacy marker namespace."""
+    seen, bad = {}, {}
+    requested = set(keys)
+    for k in [*have, *keys]:
+        name = safe(k)
+        other = seen.setdefault(name, k)
+        if other != k:
+            for item in (k, other):
+                if item in requested:
+                    bad[item] = f"{k} and {other} both map to file name {name}"
+    return bad
+
+
 class Records:
+    def check_keys(self, keys):
+        """Under the queue lock, refuse ambiguous markers before any changes."""
+        if self.db:
+            have = [row[0] for row in self.select("key")]
+        else:
+            rows, bad = self.read_tasks()
+            if bad:
+                raise SystemExit("cannot verify task names: unreadable queue entries")
+            have = [t["key"] for t in rows]
+        return next(iter(collisions(keys, have).values()), None)
+
     def keep_lines(self, kind, key, keep):
         """Retain matching lines in one mark and report counts before and after."""
         with self.tx():
@@ -95,9 +120,23 @@ class FileStore(Records):
 
     def claim(self, key):
         try:
-            return json.load(open(os.path.join(self._cd(key), proto.CLAIM_INFO)))
-        except Exception:  # noqa: BLE001
+            with open(os.path.join(self._cd(key), proto.CLAIM_INFO)) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
             return None
+
+    def incomplete(self, key):
+        """Only a confirmed absent info file can be reclaimed as a half-created directory."""
+        d = self._cd(key)
+        try:
+            os.lstat(os.path.join(d, proto.CLAIM_INFO))
+        except FileNotFoundError:
+            try:
+                return os.stat(d).st_mtime
+            except FileNotFoundError:
+                return None
+        raise OSError(f"cannot read the claim for {key}")
 
     def claim_made(self, key):
         """When the claim was made (its dir), None when there is none."""
@@ -313,6 +352,13 @@ class DbStore(Records):
         if info.get("assigned") and "worker" not in info and "host" not in info:
             info["worker"] = info["host"] = info["assigned"]
         return info
+
+    def incomplete(self, key):
+        view = getattr(self._local, "status", None)
+        row = view.claims.get(safe(key)) if view else self.q("SELECT info, t FROM claim WHERE name=?", (safe(key),)).fetchone()
+        if row and row[0] is not None:
+            raise OSError(f"cannot read the claim for {key}")
+        return row[1] if row else None
 
     def claim_made(self, key):
         view = getattr(self._local, "status", None)

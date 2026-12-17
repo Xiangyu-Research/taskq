@@ -55,7 +55,8 @@ def env():
 def kill(p, grace=5):
     try:
         os.killpg(p.pid, signal.SIGTERM)
-    except OSError:
+    except ProcessLookupError:
+        p.wait()
         return
     try:
         p.wait(grace)
@@ -68,14 +69,23 @@ def kill(p, grace=5):
 
 
 def git_sync(repo=None):
-    """Update between passes. Only the optional project checkout requires an explicit restart here."""
-    before, after = project.fast_forward(CORE, tries=5)
-    if before != after:
-        subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
+    """Check the candidate core/project together before either is made visible to a pass."""
     moved = False
-    if repo and os.path.exists(os.path.join(repo, ".git")):
-        old, new = project.fast_forward(repo)
-        moved = old != new
+    if repo and os.path.exists(os.path.join(repo, ".git")) and not os.path.samefile(repo, CORE):
+        with project.prepare(CORE, tries=5) as core, project.prepare(repo) as app:
+            if core.changed or app.changed:
+                project.preflight(core.preview, app.preview, hub=True)
+                app.check()  # recheck the second checkout before publishing the first
+            before, after = core.publish()
+            app.publish()
+            moved = app.changed
+    else:
+        before, after = project.fast_forward(CORE, tries=5, hub=True, repo=repo)
+    if before != after:
+        try:
+            subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise project.PublicationError(f"taskq was updated but skill linking failed: {e}") from e
     return dict(core=before != after, project=moved)
 
 
@@ -134,8 +144,11 @@ class Loop:
         self.dirty, self.wakes = {"start of taskq hub run": now}, {}
         self.proc = self.git = None
         self.last_start = self.last_end = self.retry_at = 0.0
+        self.last_success = self.lock_since = None
+        self.waiting = {}
         self.fails, self.running = 0, 0
         self.git_fail = self.git_result = None
+        self.sync_pending = bool(((prev or {}).get("git") or {}).get("incomplete"))
         self.git_start, self.carried = 0.0, []
         self.alerts, self.restart = {}, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
@@ -152,6 +165,7 @@ class Loop:
         self.beat["loop"] = dict(state="pass" if self.proc else "idle", since=int(self.proc["start"]) if self.proc else int(self.last_end),
                                  dirty=sorted(self.dirty, key=self.dirty.get), next=int(self.last_start + P.PASS_EVERY),
                                  fails=self.fails, retry_at=int(self.retry_at) or None,
+                                 last_success=self.last_success, lock_since=self.lock_since,
                                  busy=round(self.busy / max(now - self.started, 1), 3), alerts=dict(self.alerts))
         self.save()
 
@@ -204,6 +218,12 @@ class Loop:
         self.proc = dict(p=p, start=now, why=why, mode=mode, names=names, reasons=reasons)
         self.publish(now)
 
+    def stop_pass(self):
+        """Reap only this loop's scheduling session, never detached worker jobs."""
+        if self.proc:
+            kill(self.proc["p"])
+            self.proc = None
+
     def check_pass(self, now):
         pr = self.proc
         rc = pr["p"].poll()
@@ -220,11 +240,18 @@ class Loop:
                 self.log(err)
         self.proc, self.last_end = None, now
         self.busy += took
+        if rc == P.EXIT["pass_busy"]:
+            if self.lock_since is None:
+                self.lock_since = pr["start"]
+        else:
+            self.lock_since = None
         if rc == 0:
             self.fails, self.retry_at = 0, 0.0
             if pr["mode"] == "schedule":
+                self.last_success = now
                 self.read_meta()
             else:
+                self.waiting.pop(pr["mode"], None)
                 self.timers[pr["mode"]] = pr["start"]
         else:
             if pr["mode"] == "schedule":
@@ -265,25 +292,34 @@ class Loop:
         # A user change can run on the next poll, even just after a successful pass.
         # A busy pass lock still needs the gap, including under a stream of new commands.
         busy = (self.beat["last_pass"] or {}).get("rc") == P.EXIT["pass_busy"]
-        if (poke or "cmd" in self.wakes.values()) and not busy:
-            self.start("schedule", now)
-        elif now - self.last_end < P.PASS_GAP:
+        due = [mode for mode, every in (("housekeep", P.HOUSEKEEP_EVERY), ("progress", P.PROGRESS_EVERY))
+               if (mode != "progress" or self.running) and self.due_timer(mode, every, now)]
+        self.waiting = {mode: self.waiting.get(mode, now) for mode in due}
+        urgent = poke or "cmd" in self.wakes.values()
+        if (busy or not urgent) and now - self.last_end < P.PASS_GAP:
             return
-        elif self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE or now - self.last_start >= P.PASS_EVERY:
+        oldest = min(self.waiting, key=self.waiting.get, default=None)
+        # Alternate overdue maintenance with scheduling under sustained load.
+        if (oldest and now - self.waiting[oldest] >= P.PASS_EVERY
+                and (self.beat["last_pass"] or {}).get("mode") == "schedule"):
+            self.start(oldest, now)
+        elif urgent or (self.dirty and now - min(self.dirty.values()) >= P.DEBOUNCE) or now - self.last_start >= P.PASS_EVERY:
             self.start("schedule", now)
-        elif self.due_timer("housekeep", P.HOUSEKEEP_EVERY, now):
-            self.start("housekeep", now)
-        elif self.running and self.due_timer("progress", P.PROGRESS_EVERY, now):
-            self.start("progress", now)
+        elif oldest:
+            self.start(oldest, now)
 
     def timers_due(self, now):
-        healthy = self.fails == 0 and not (self.proc and now - self.proc["start"] > P.PASS_SLOW)
-        if healthy and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now):
+        healthy = (self.fails == 0 and self.last_success is not None and now - self.last_success <= P.PASS_EVERY + P.PASS_SLOW
+                   and (self.lock_since is None or now - self.lock_since < P.PASS_SLOW)
+                   and not (self.proc and now - self.proc["start"] > P.PASS_SLOW))
+        if healthy and not self.sync_pending and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now):
             self.timers["heartbeat"] = now
             threading.Thread(target=self._heartbeat, daemon=True).start()
         if self.git is not None and not self.git.is_alive():
             self.git = None
             self.git_done(now)
+            # Always return a turn to scheduling before another explicit git wake.
+            return
         if self.git is None and self.proc is None and self.due_timer("git", P.GIT_EVERY, now):
             self.timers["git"] = self.git_start = now
             self.git_result = None
@@ -298,15 +334,24 @@ class Loop:
 
     def _git(self):
         try:
-            self.git_result = git_sync(None if cfg.standalone() else cfg.project_dir())
+            repo = None if cfg.standalone() else cfg.project_dir()
+            self.git_result = git_sync(repo)
+            if self.sync_pending:
+                # Even a no-op fetch must validate the actual pair after a partial publication.
+                project.preflight(CORE, repo, hub=True)
         except Exception as e:  # noqa: BLE001
             self.git_result = e
 
     def git_done(self, now):
+        if self.timers.get("git") != 0:  # preserve a git wake arriving mid-update
+            self.timers["git"] = now
         r, pid = self.git_result, P.alert_id("health", "git")
         failed = isinstance(r, Exception) or r is None
         self.beat["git"] = dict(start=round(self.git_start, 3), end=round(now, 3), error=str(r)[-300:] if failed else None)
         if failed:
+            if self.sync_pending or isinstance(r, project.PublicationError):
+                self.sync_pending = self.beat["git"]["incomplete"] = True
+                self.log("interrupted update; pausing passes until both checkouts have been verified")
             self.log(f"syncing the hub's clones failed: {r}")
             self.git_fail = self.git_fail or now
             if now - self.git_fail > P.GIT_ALERT:
@@ -314,9 +359,12 @@ class Loop:
             self.save()
             return
         self.git_fail = None
+        if self.sync_pending:
+            self.sync_pending, self.restart = False, True
         self.clear(pid, now)
         if r["core"]:
             self.log("taskq updated from its origin")
+            self.restart = True
         if r["project"]:
             self.log(f"{cfg.project_dir()} fast-forwarded to its origin: starting again in place")
             self.restart = True
@@ -327,7 +375,7 @@ class Loop:
         self.read_wakes(now)
         if self.proc is not None:
             self.check_pass(now)
-        elif not self.restart:  # leave the pass-completion tick to any due git update
+        elif not self.restart and not self.sync_pending:  # Git retries can still run while scheduling is paused
             self.maybe_start(now)
         self.timers_due(now)
 

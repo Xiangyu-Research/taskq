@@ -25,6 +25,8 @@ To keep running a project, keep its `HUB_PROJECT` or `HUB_PROJECT_ORIGIN` settin
 Git. To run independently after migrating the workflow and state into the home volume, unset both project settings.
 The hub leaves the old checkout in place and replaces its clock entries on startup.
 
+In the rebuilt image, `docker exec taskq-hub taskq path db` uses the same project selection as the service and health check, including the path inferred from `HUB_PROJECT_ORIGIN`. Use the `taskq` command on `PATH`, not an absolute path to a separate checkout.
+
 Before switching modes, compare `taskq --project <dir> path db` with `taskq --no-project path db` inside the container.
 The hub reuses an existing database and locks under `~/.local/state/taskq`. If the project set a custom state directory,
 keep that whole directory available to the container and set `TASKQ_STATE` to its absolute path in the service's

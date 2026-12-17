@@ -544,6 +544,29 @@ def test_plan():
     assert ops(acts) == [("beat", K), ("rstop", K)], acts
     ok("a stopped staging claim survives until staging ends and any remote copy is stopped")
 
+    stopped = S0([mtask(K, "stopped", claim_token="cancelled")])
+    pending = keymap(K)
+    rec = pending["keys"][NAME][K]
+    rec.update(claim_token="cancelled", staged=1002)
+    retired, _ = relay.plan(S0([]), NAME, RS(), pending)
+    assert ops(retired) == [("abandon", K)]
+    active, _ = relay.plan(S0([], [dict(sj("running"), claim_token="cancelled")]), NAME, RS(), pending)
+    assert not active
+    acts, _ = relay.plan(stopped, NAME, RS(), pending)
+    assert [a["op"] for a in acts] == ["beat", "abandon", "release"], acts
+    with patched(ST, update_state=lambda fn, *args: fn(pending), load_state=lambda *args: pending), patched(RM, op=lambda *a: {}):
+        # Even a done task must keep exclusive ownership of output paths until its store fetch retires the record.
+        with raises(RT.RelayError):
+            RT.check_overlap(NAME, "other", [rec["outs"][0] + "/child"])
+        with raises(RT.RelayError):
+            RT.abandon(NAME, K, "old", 1002)
+        with raises(RT.RelayError):
+            RT.abandon(NAME, K, "cancelled", 1001)
+        assert K in ST.keys_of(pending, NAME)
+        RT.abandon(NAME, K, "cancelled", 1002)
+        assert not ST.keys_of(pending, NAME) and rec["views"][0] in ST.cold_of(pending, NAME)
+    ok("only the cancelled unqueued generation is retired; tracked outputs stay protected until then")
+
     acts, _ = relay.plan(S0([mtask(K, "free", worker=None)]), NAME, RS(rtask(A, "stopped"), tasks={A: dict(final=False, resumable=True)}), st)
     assert ops(acts) == [], acts
     acts, stuck = relay.plan(S0([]), NAME, RS(rtask("D999_zz/tr/0", "free")), st)
@@ -2167,6 +2190,15 @@ def blocked_on_lock(pid):
         return any(ln.split()[1] == "->" and ln.split()[5] == str(pid) for ln in f if len(ln.split()) > 5)
 
 
+def test_copy_isolation():
+    p = Path(T) / "cache-hit"
+    p.write_bytes(b"workspace")
+    os.link(p, Path(T) / "cache-source")
+    files = [[p.name, p.stat().st_size, p.stat().st_mtime_ns]]
+    assert SO.absent(T, files) == [] and SO.absent(T, files, copy=True) == [p.name]
+    ok("an existing hard link matches a read-only input but cannot satisfy a writable workspace")
+
+
 def test_place_lock():
     """place waits for the data lock while another holds it (cleanup removing files), then writes the texts and checks the files."""
     import fcntl
@@ -2485,6 +2517,8 @@ def test_job_fate():
             assert one(RS(squeue=[job(504)]))[1] == {} and "cuts" not in ST.load_state()["jobfate"][NAME]
             ok("job_fate: taskq resume drops the count and the problem")
 
+            finished_at = SL._when("2026-12-04T10:00:00")
+
             def ends(i, row, resumable=False, since=None):
                 view.clear()
                 view[K] = dict(resumable=resumable)
@@ -2506,10 +2540,10 @@ def test_job_fate():
             ok("job_fate: your own cancels, node failures, and a time limit or preemption on a task with a checkpoint are not counted; a "
                "preemption without one counts towards JOB_CUTS")
             s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = True
-            assert ends(707, tl) == 2 and len(runs) == 1
+            assert ends(707, tl, since=finished_at - 3 * 86400) == 2 and len(runs) == 1
             s["taskq"][Q]["tasks"][0]["spec"]["resumable"] = False
             ok("job_fate: a time limit on a step that declares resumable (no checkpoint seen) counts towards JOB_CUTS instead of stopping it")
-            assert ends(706, tl) == 3 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            assert ends(706, tl, since=finished_at - 3 * 86400) == 3 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             lines, p = one(RS(squeue=[job(504)]))
             assert list(p) == [cid] and p[cid]["data"]["limit"] and "cannot finish within the worker job's time limit and has no checkpoint" in p[cid]["msg"] \
                 and f"taskq resume {K}" in p[cid]["msg"], p
@@ -2519,8 +2553,11 @@ def test_job_fate():
             ok("job_fate: a time limit on a task without a checkpoint stops it at the first cut (it would restart from zero), with the same "
                "problem saying so and taskq resume")
             n = len(runs)
-            assert ends(708, tl, since=time.time() - 7200) == 1 and len(runs) == n and one(RS(squeue=[job(504)]))[1] == {}
-            assert ends(709, tl, since=time.time() - 3 * 86400 + 600) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
+            assert ends(710, tl.replace("3-00:00:00", "06:00:00"), since=finished_at - 6 * 3600) == 0
+            assert ends(711, tl.replace("2026-12-04T10:00:00", "Unknown"), since=finished_at - 3 * 86400) == 0
+            assert ends(712, tl) == 0
+            assert ends(708, tl, since=finished_at - 7200) == 1 and len(runs) == n and one(RS(squeue=[job(504)]))[1] == {}
+            assert ends(709, tl, since=finished_at - 3 * 86400 + 600) == 2 and runs[-1] == ["stop", "--why", proto.JOB_LIMIT_WHY, "--", K], runs
             stopped.pop(K)
             one(RS(squeue=[job(504)]))
             ok("job_fate: a time limit on a run the worker took late in the job (under JOB_LIMIT_FULL of its run time) only counts "
@@ -2632,7 +2669,17 @@ def test_deploy_safety():
     cut = fake_ssh("cut_ssh", f'head -c {at} | {FAKE} "$@"')
     r = fixture.tmpdir(dir=T, prefix="ds_")
     with mpatch(NAME, root=r):
+        stamp = Path(r) / proto.ROOT["format"]
+        tq = Path(r) / proto.ROOT["queue"] / proto.QUEUE["tasks"]
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(str(proto.FORMAT))  # interrupted before publishing the queue
         relay.deploy(NAME, "good", src)
+        assert tq.read_bytes() == b"" and int(stamp.read_text()) == proto.FORMAT
+        stamp.write_text("0")
+        tq.write_text("old queue")
+        relay.deploy(NAME, "good", src)
+        assert stamp.read_text() == "0" and tq.read_text() == "old queue"
+        ok("deploy resumes interrupted initialization without relabelling an old queue")
         with patch.dict(os.environ, TASKQ_SSH=cut), raises(RuntimeError):
             relay.deploy(NAME, "half", src)
         assert os.readlink(os.path.join(r, "code", "current")) == "good" and not os.path.exists(os.path.join(r, "code", "half")), \
@@ -2713,6 +2760,7 @@ if __name__ == "__main__":
     test_outputs_used()
     test_env_remote()
     test_env_problem()
+    test_copy_isolation()
     test_place_lock()
     test_export_plugin_error()
     test_list()

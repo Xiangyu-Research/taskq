@@ -286,11 +286,29 @@ class Pad:
         now = time.time()
         st = self._start_mtime()
         if st > self.seen_start:
-            self.seen_start = st
+            ready = True
             for dev in self.devices:
-                self._release(dev, self.c.floor_mib, reason="new training starting; dropping to floor", keep_limit=True)
+                try:
+                    used = self.b.mem(dev)[0]
+                    floor = self.c.floor_mib
+                    self._release(dev, floor, reason="new training starting; dropping to floor", used=used, keep_limit=True)
+                    # A backend may have kept freed chunks in its allocator.
+                    # Confirm the actual usage, including leftovers from a
+                    # previous failed release, before acknowledging the start.
+                    if self.b.pad_mib(dev) > sum(mib for _, mib in self.chunks[dev]):
+                        self.b.empty_cache(dev)
+                    after = self.b.mem(dev)[0]
+                    if self.b.pad_mib(dev) and (not self.chunks[dev] or after - floor >= self.chunks[dev][-1][1]):
+                        ready = False
+                except Exception as e:
+                    self.log(f"dev {dev}: cannot confirm room for training ({e}); retrying")
+                    ready = False
                 self.changed[dev] = now
                 self.wait_new[dev] = (self.train_ref[dev], now)
+            if not ready:
+                self._write_mib()
+                return True  # do not consume the request or refill while waiting
+            self.seen_start = st
             self._write_ready()
         for dev in self.devices:
             self._step_dev(dev, now)

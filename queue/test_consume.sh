@@ -331,7 +331,9 @@ said, calls = [], {}
 consume.say = said.append
 class Proc:
     pid = 4242
-def popen(cmd, stdin=None, env=None):
+def popen(cmd, stdin=None, env=None, pass_fds=()):
+    assert pass_fds == (int(env["TASKQ_SESSION_FD"]),)
+    os.write(pass_fds[0], b"9001\n")
     st = os.fstat(stdin.fileno())
     calls["popen"] = (cmd, stdin.read(), stat.S_IMODE(st.st_mode), st.st_nlink, env.get("TASK_KEY"))
     return Proc()
@@ -343,6 +345,8 @@ w = consume.Worker.__new__(consume.Worker)
 w.plugins, w.hook_err, w.task_cpus, w.tok, w.runs, w.changed = [], {}, 1, {}, {}, 0
 args = ["--spec", json.dumps(dict(key="t/x", vars={"TOKEN": "s3cr3t"}))]
 w.start("t/x\n" + " ".join(shlex.quote(a) for a in args) + "\ntok1", "job-1")
+w.sid_of(w.runs[4242])
+assert w.runs[4242].sid == 9001 and w.runs[4242].sid_fd is None
 cmd, data, mode, nlink, key = calls["popen"]
 assert cmd == ["bash", consume.RUN_TASK, "--stdin"] and json.loads(data) == args and key == "t/x", calls["popen"]
 assert mode == 0o600 and nlink == 0, (oct(mode), nlink)  # readable only by this account, no name in any directory

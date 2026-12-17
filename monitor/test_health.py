@@ -292,6 +292,18 @@ ok("posted problems appear with IDs under Needs you and only --all lists inactiv
    and "Info and not reported yet" not in active and "Info and not reported yet (1)" in everything and "gone:hub" in everything and "gone:hub" not in active)
 tqp("clear", "board2")
 PR.save_problems(_wdb, {}, None)
+sent.clear()
+with patch.object(H, "quiet", return_value=False):
+    for n in (1, 2):
+        text = tqp("post", "again", "--push", f"reminder {n}")
+        assert "push requested" in text and not current()["posted:again"]["notified"]
+        H.update({}, datetime.now(), _wdb)
+        tqp("post", "again", "--push", f"repeated reminder {n}")
+        H.update({}, datetime.now(), _wdb)
+        assert len(sent) == n and current()["posted:again"]["notified"]
+        tqp("clear", "again")
+ok("clear and immediately repost: one push per generation, not per edit", len(sent) == 2)
+sent.clear()
 
 s = snap()
 s["probe"][PH]["DISK"] = str(int(10e9))
@@ -718,6 +730,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import tunnel as _TU  # noqa: E402
 _fport = fixture.free_port(11000, 12000)
 with patch.object(_TU, "LOCK", os.path.join(fixture.tmpdir(), "lock")), patch.dict(os.environ, TUNNEL_BIND=f"127.0.0.1:{_fport}"):
+    _dir = os.path.join(os.path.dirname(_TU.LOCK), "tunnel_srv")
+    with patch.dict(os.environ, TASKQ_DRY="1"):
+        ok("plan probe leaves an uninitialized server alone", "not initialized" in H.server_down() and not os.path.lexists(_dir))
+        os.mkdir(_dir, 0o700)
+        ok("plan probe never creates a service key", "not initialized" in H.server_down() and not os.listdir(_dir))
+        os.chmod(_dir, 0o750)
+        ok("plan probe does not adjust directory permissions", "private dir" in H.server_down() and os.stat(_dir).st_mode & 0o777 == 0o750)
+    _TU.server_key(_TU.srv_dir())
     _why = H.server_down()
     ok("file server not running: reported, nothing started", _why == f"nothing answers on 127.0.0.1:{_fport}"
        and not os.path.exists(os.path.join(_TU.srv_dir(), "serve.pid")))

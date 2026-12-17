@@ -38,10 +38,13 @@ def rows(db=None, everything=False, key=None, kind=None):
     return out
 
 
-def only(db=None):
+def only(db=None, *, resuming=False):
     """Active move intents -> {key: dict(to=executor, restart=bool)} (refill.choose sends those keys only there; restart: ignore
     progress elsewhere)."""
-    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart"))) for it in rows(db, kind="move")}
+    moves = rows(db, kind="move")
+    hub = _hub({it["key"] for it in moves}) if moves else {}
+    return {it["key"]: dict(to=it["args"]["to"], restart=bool(it["args"].get("restart"))) for it in moves
+            if _same_task(it, hub) and (not resuming or _owns_stop(it))}
 
 
 def _log(it, msg, db=None, level=None):
@@ -103,10 +106,15 @@ def _stop(keys, why):
     return [ln for ln in (out + err).splitlines() if ln.strip()]
 
 
-def _ours(key, why):
-    """Whether key's stop record is the one an intent made (why), so undoing it does not undo a stop someone else made."""
-    r = taskq.stopped_info(key)
-    return bool(r) and r.endswith(why)
+def _same_task(it, hub):
+    """A recycled key or an older, unbound intent cannot affect a new task."""
+    added = it["args"].get("added")
+    return added is not None and hub.get(it["key"], {}).get("added") == added
+
+
+def _owns_stop(it):
+    stop = it["args"].get("stop")
+    return stop is not None and taskq.ST().get("stopped", it["key"]) == stop
 
 
 def _target(t, to, restart):
@@ -221,9 +229,18 @@ def rm_exp(a):
         return (not t.get("exp") and t.get("recipe") == "command" and t["key"] in derived
                 and (t.get("params") or {}).get("step") == derived[t["key"]])
     keys = [k for k, t in hub.items() if mine(t)]
-    if not keys:
+    pending = derived.keys() - hub.keys() - flow.external
+    if not keys and not pending:
         return taskq._err(f"nothing of {a.exp} in the hub queue", taskq.GONE)
-    return remove(keys, a.dry_run)
+    rc = remove(keys, a.dry_run)
+    if not rc and pending:
+        if not a.dry_run:
+            db = _edit_db()
+            with D.tx(db):
+                E.deactivate(db, pending)
+        for k in sorted(pending):
+            print(f"{'would deactivate' if a.dry_run else 'deactivated'} pending step {k}")
+    return rc
 
 
 def cmd_move(a):
@@ -239,13 +256,20 @@ def cmd_move(a):
     bad = _target(t, a.to, a.restart)
     if bad:
         return taskq._err(f"not moved: {bad}", taskq.REFUSED)
-    for it in rows(key=a.key):
-        if it["kind"] in ("move", "rm"):
-            return taskq._err(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
-    _clear_skips(a.key, a.to)
-    lines = _stop([a.key], f"taskq move to {a.to}") if ci else []
-    note = (f"stopped on {_where(ci)}; sent only to {a.to} once released" if ci else f"sent only to {a.to}")
-    new("move", a.key, dict(to=a.to, restart=a.restart, stopped=bool(ci), site=ci.get("assigned")), note)
+    db = _edit_db()
+    with D.tx(db):
+        if taskq.find_task(a.key) != t or t.get("added") is None or _claim(a.key) != ci:
+            return taskq._err(f"not moved: {a.key} changed during validation", taskq.REFUSED)
+        for it in rows(db, key=a.key):
+            if it["kind"] in ("move", "rm") and _same_task(it, {a.key: t}):
+                return taskq._err(f"not moved: {a.key} already has a {it['kind']} under way (taskq intents --drop {it['id']} first)", taskq.REFUSED)
+        _clear_skips(a.key, a.to)
+        stopped = bool(ci and not taskq.stopped_info(a.key))
+        lines = _stop([a.key], f"taskq move to {a.to}") if stopped else []
+        note = (f"stopped on {_where(ci)}; sent only to {a.to} once released" if ci else f"sent only to {a.to}")
+        args = dict(to=a.to, restart=a.restart, stopped=stopped, site=ci.get("assigned"), added=t["added"],
+                    stop=taskq.ST().get("stopped", a.key) if stopped else None)
+        new("move", a.key, args, note, db=db)
     print(f"{a.key}: " + (f"{_stopping(ci)}; sent only to {a.to} once released" if ci else note) + (" (starting over)" if a.restart else ""))
     for ln in lines:
         if not ln.startswith("stopped: "):
@@ -308,7 +332,7 @@ def undo(it, rd=None):
     if it["kind"] == "rm":
         if not _owns_removal(it, _hub([k])):
             return
-    elif not a.get("stopped") or not _ours(k, f"taskq move to {a['to']}"):
+    elif not _same_task(it, _hub([k])) or not _owns_stop(it):
         return
     if rd is not None and rd.dry:
         rd.lines.append(f"would resume {k}")
@@ -345,10 +369,23 @@ def step_rm(it, rd):
 
 
 def step_move(it, rd):
+    if rd.dry:
+        return _move(it, rd, rd.hub)
+    db = _edit_db()
+    with D.tx(db):
+        if not db.execute("SELECT 1 FROM intent WHERE id=? AND state=?", (it["id"], ACTIVE)).fetchone():
+            return None, None
+        result = _move(it, rd, _hub([it["key"]]))
+        # Persist the exact stop in the same transaction as the marker.
+        save(db, it)
+        return result
+
+
+def _move(it, rd, hub):
     k, a = it["key"], it["args"]
     to = a["to"]
-    if k not in rd.hub:
-        return "failed", "no longer in the hub queue"
+    if not _same_task(it, hub):
+        return "dropped", "task removed or replaced; not moved"
     ci = _claim(k)
     if ci.get("assigned") == to:
         return "done", f"sent to {to}"
@@ -359,10 +396,12 @@ def step_move(it, rd):
             return "dropped", "resumed meanwhile, before it was released"
         rd.act(f"stop {k} on {_where(ci)}", lambda: _stop([k], f"taskq move to {to}"))
         a["stopped"] = True
+        a["stop"] = taskq.ST().get("stopped", k)
         return None, f"stopping it on {_where(ci)}; sent only to {to} once released"
-    if a.get("stopped") and _ours(k, f"taskq move to {to}"):
+    if a.get("stopped") and _owns_stop(it):
         rd.act(f"resume {k}", lambda: taskq.run(["resume", k]))
         a["stopped"] = False
+        a["stop"] = None
         return None, f"released; sent only to {to}"
     return None, None
 

@@ -3,7 +3,7 @@ sent as is and results come back at the same paths. Inputs are the spec's inputs
 dir becomes a view. A recipe's pick (recipes.py PICK) sends only the listed files of the input dirs they fall under; its verify
 (recipes.py VERIFY) checks fetched results on the store. An absolute input outside the store data dir goes under abs/<path> over
 there, and the param becomes {data}/abs/<path>."""
-import glob
+import stat
 import os
 import re
 import sys
@@ -77,7 +77,10 @@ def _inputs(spec, root):
         else:
             base, sub, pre = root, os.path.normpath(i.strip("/")), ""
         if any(ch in sub for ch in "*?["):
-            hits = sorted(p for p in glob.glob(os.path.join(base, sub)) if os.path.isfile(p))
+            try:
+                hits = [p for p in C.source_glob(base, sub) if stat.S_ISREG(os.stat(p).st_mode)]
+            except OSError as e:
+                raise RelayError(f"cannot expand {i}: {e}") from None
             if not hits:
                 raise RelayError(f"no file on the store matches {i}")
             files += [(pre + os.path.relpath(p, base), os.path.realpath(p)) for p in hits]
@@ -164,7 +167,10 @@ def export(spec, root):
         if len(files) < len(seen):
             files.append((a, p))
     views = list(dict.fromkeys(_rel(spec, "view", v, 2) for v in vs))
-    os_ = [_rel(spec, "output dir", o, 2) for o in outs(spec)]
+    try:
+        os_ = S.export_dirs(spec)
+    except S.SpecError as e:
+        raise RelayError(str(e)) from e
     bad = [(v, o) for v in views for o in os_ if C.under(v, o) or C.under(o, v)]
     if bad:
         raise RelayError(f"{spec['key']}: view {bad[0][0]} overlaps output {bad[0][1]} (syncing the view would delete results)")

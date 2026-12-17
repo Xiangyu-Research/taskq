@@ -21,7 +21,7 @@ def setup(w):
 
 
 def before_start(w):
-    make_room(w.pad_base, w.say)
+    return make_room(w.pad_base, w.say)
 
 
 def pad_base(job=None):
@@ -79,7 +79,8 @@ def pad_now(base):
 
 def make_room(base, say, wait=30):
     """Let the pad drop to floor, waiting at most wait seconds → True when room is made (or there is no pad), False on timeout."""
-    if not base or not _own(base + MIB):
+    st = _own(base + MIB) if base else None
+    if st is None or time.time() - st.st_mtime > 60:
         return True
     try:
         os.unlink(base + READY)  # removes a link itself, never its target
@@ -90,7 +91,7 @@ def make_room(base, say, wait=30):
         if _own(base + READY) or _read(base + MIB) == "0":
             return True
         time.sleep(1)
-    say(f"GPU pad did not respond within {int(wait)} seconds ({base}{MIB} = {_read(base + MIB)}); starting anyway")
+    say(f"GPU pad did not respond within {int(wait)} seconds ({base}{MIB} = {_read(base + MIB)}); room not confirmed")
     return False
 
 

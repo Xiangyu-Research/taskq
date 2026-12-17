@@ -19,6 +19,11 @@ cat > "$T/bin/git" <<'SH'
 set -eu
 [[ $1 == clone ]]
 if [[ ${@: -2:1} == "$TASKQ_ORIGIN" ]]; then
+    if [[ -n ${TQTEST_OTHER_INSTALL:-} ]]; then
+        cp -r "$TASKQ_ORIGIN" "$TASKQ_HOME"
+        echo other > "$TASKQ_HOME/marker"
+        [[ $TQTEST_OTHER_INSTALL != fail ]] || exit 1
+    fi
     cp -r "$TASKQ_ORIGIN/." "${!#}"
 else
     [[ ${@: -2:1} == "$HUB_PROJECT_ORIGIN" ]]
@@ -75,3 +80,23 @@ touch "$TASKQ_PROJECT/.taskq.toml"
 bash "$hub" run > "$T/out"
 [[ $(tail -1 "$T/out") == "$TASKQ_HOME/bin/taskq --project $TASKQ_PROJECT hub run" && ! -e "$TASKQ_PROJECT/.git" ]]
 echo "PASS: a project file can be used without a git checkout"
+
+for outcome in fail success; do
+    export TASKQ_HOME="$HOME/racing installer $outcome"
+    TQTEST_OTHER_INSTALL=$outcome bash "$CORE/install.sh" > "$T/out"
+    [[ $(cat "$TASKQ_HOME/marker") == other && -f $TASKQ_HOME/bin/taskq ]]
+    ! compgen -G "$HOME/.taskq-install.*" >/dev/null
+done
+echo "PASS: a competing installation survives either result of this clone, only private staging is discarded"
+
+# Run the container command through its real CLI, without booting the service.
+ln -s "$hub" "$T/bin/taskq"
+export TASKQ_HOME="$CORE" TASKQ_MACHINE=hub HUB_PROJECT_ORIGIN="local:group/demo.git"
+unset TASKQ_PROJECT
+project="$HOME/.taskq/projects/demo"
+printf 'config = "%s"\nstate = "%s"\n' "$CORE/queue/testdata/config" "$HOME/isolated state" > "$project/.taskq.toml"
+explicit=$(python3 "$CORE/bin/taskq" --project "$project" path db)
+manual=$(bash "$T/bin/taskq" path db)
+[[ $explicit == "$HOME/isolated state/"* && $manual == "$explicit" ]]
+[[ $(bash "$T/bin/taskq" --no-project path db) != "$manual" ]]
+echo "PASS: the container CLI and the hub agree on the project database, an explicit override still wins"

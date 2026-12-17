@@ -10,7 +10,7 @@ what the hub has on disk, so it is as of the last pass; making one connects to n
 
 A request that cannot be answered prints {version, error: {kind, text}} instead (proto.API_ERROR) and exits with 2
 (bad_request: unknown, repeated, missing or malformed parameter) or 4 (not_found: no such document, or nothing under that
-parameter).
+parameter), or 5 (failed: queue temporarily unreadable).
 """
 import json
 import os
@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
 
-CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"])
+CODES = dict(bad_request=P.EXIT["api_bad"], not_found=P.EXIT["api_none"], failed=P.EXIT["api_read"])
 
 
 class Refused(Exception):
@@ -114,7 +114,7 @@ def tasks(now, d=None, rows=None):
     row = rower(d)
     if rows is None:
         rows = SU.task_rows(d, now)
-    return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=d["queue"] is not None, tasks=[row(t) for t in rows.values()]))
+    return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
 
 
 def task(now, key, d=None):
@@ -125,9 +125,11 @@ def task(now, key, d=None):
     rows = SU.task_rows(d, now)
     o = show.gather(key, q, rows)
     if o is None:
+        if not SU.TS.queue_readable(d["queue"]):
+            raise Refused("failed", "hub queue unavailable; cannot confirm whether this task exists, please retry")
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
     t = rows.get(key)
-    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=d["queue"] is not None, key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
+    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=SU.TS.queue_readable(d["queue"]), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
@@ -234,7 +236,7 @@ def usage():
     import views
     return "\n".join(["usage: taskq hub get <document> [<parameter>=<value> ...]", "", __doc__.split("\n\n")[0].split(": ", 1)[1], "", "documents:"]
                      + views.doc_list() + ["", "Fields: queue/proto.py (API_*). A refused request prints {version, error: {kind, text}} and exits with "
-                               f"{CODES['bad_request']} (bad_request) or {CODES['not_found']} (not_found)."])
+                               f"{CODES['bad_request']} (bad_request), {CODES['not_found']} (not_found) or {CODES['failed']} (failed)."])
 
 
 def main(argv):

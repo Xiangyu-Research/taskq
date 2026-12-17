@@ -10,6 +10,7 @@ and progress snapshots in the hub database. Nothing connects to other machines, 
 pass (shown at the top). This file reads and builds; the hub API's summary and tasks documents are made from what it
 builds (monitor/hubapi.py), and the text is drawn from those documents (monitor/views.py). --json output stays with taskq status --json (the queue) and taskq status --all --json (overview).
 """
+import bisect
 import os
 import statistics
 import sys
@@ -44,6 +45,8 @@ def read_local(now, full=(), *, history=True, snapshot=None):
         queue = taskq.display_status(full) if snapshot is None else taskq.local_status(full, snapshot=snapshot)
     except taskq.DiskError:
         queue = None
+    if not TS.queue_readable(queue):
+        queue = None
     db = PR.open_db(write=False)
     data = dict(queue=queue, relay=HS.sites(), stored=events.stored(db))
     if not history:
@@ -69,6 +72,37 @@ def held_why(h, now):
     return f"its bundle {h.get('bundle')} cannot read the spec ({h.get('err')}); waits for its next bundle{since}"
 
 
+class TransferCalendar:
+    """One serial link. Look up a gap without reserving it until the worker is chosen."""
+
+    def __init__(self):
+        self.busy = []
+
+    def gap(self, start, seconds):
+        if seconds:
+            i = bisect.bisect_left(self.busy, (start,))
+            if i:
+                start = max(start, self.busy[i - 1][1])
+            while i < len(self.busy) and start + seconds > self.busy[i][0]:
+                start = self.busy[i][1]
+                i += 1
+        return start, start + seconds
+
+    def reserve(self, window):
+        """Commit a gap returned by gap(), merging touching intervals to keep dense schedules short."""
+        a, b = window
+        if a != b:
+            i = j = bisect.bisect_left(self.busy, (a,))
+            if i and self.busy[i - 1][1] == a:
+                i -= 1
+                a = self.busy[i][0]
+            if j < len(self.busy) and self.busy[j][0] == b:
+                b = self.busy[j][1]
+                j += 1
+            self.busy[i:j] = [(a, b)]
+        return window[1]
+
+
 def forecast(tasks, queue, plan, runs, moves, now, durations, typical_runs=None):
     """List scheduling over compatible worker slots, with one transfer calendar per machine."""
     import heapq
@@ -79,9 +113,12 @@ def forecast(tasks, queue, plan, runs, moves, now, durations, typical_runs=None)
     for k, node in nodes.items():
         specs.setdefault(k, node.get("spec") or {})
     pending = {k: t for k, t in tasks.items() if t["word"] != TS.DONE}
-    for k in nodes.keys() - rows.keys() - set(plan.get("external", [])):
+    external = set(plan.get("external", ()))
+    stored = set(plan.get("stored", ()))
+    options = {}
+    for k in nodes.keys() - rows.keys() - external:
         node = nodes[k]
-        if node["step"] and k not in tasks and k not in plan.get("stored", ()):
+        if node["step"] and k not in tasks and k not in stored:
             pending[k] = dict(word=TS.NOT_QUEUED, step=node["rule"])
     samples, timing = defaultdict(list), defaultdict(list)
     for r in runs:
@@ -94,30 +131,24 @@ def forecast(tasks, queue, plan, runs, moves, now, durations, typical_runs=None)
     typical = {key: statistics.median(v) for key, v in timing.items()}
     workers = {n: M.workers(n) for n in M.executors() if not M.paused(n)}
     slots = {(n, w["name"]): [0] * (1 if w["kind"] == "cpu" else w["slots"]) for n, ws in workers.items() for w in ws}
-    links = defaultdict(list)
-
-    def transfer(n, start, seconds, reserve=False):
-        if not seconds:
-            return start
-        for a, b in links[n]:
-            if start + seconds <= a:
-                break
-            start = max(start, b)
-        if reserve:
-            import bisect
-            bisect.insort(links[n], (start, start + seconds))
-        return start + seconds
+    links = defaultdict(TransferCalendar)
 
     ready, users, deps, ends = [], defaultdict(list), {}, {}
     def offer(k):
         word = pending[k]["word"]
-        if word in (TS.FAILED, TS.STOPPED, TS.BAD, TS.MISSING):
+        if word in (TS.FAILED, TS.STOPPED, TS.BAD, TS.MISSING) or (word == TS.NOT_QUEUED and k in external):
             return
         item = rows.get(k) or nodes.get(k, {}).get("step") or {}
         heapq.heappush(ready, (word not in (RUNNING, OVERDUE, TS.BACK), item.get("nice", 0), item.get("order", 0), k))
 
     for k, t in pending.items():
-        deps[k] = {d for d in nodes.get(k, {}).get("deps", []) if d in pending} if t["word"] == TS.NOT_QUEUED else set()
+        # An absent dependency is not a finished one: external nodes are observations
+        # only, never implicit work that this forecast may schedule on its own.
+        deps[k] = set()
+        if t["word"] == TS.NOT_QUEUED:
+            for d in nodes.get(k, {}).get("deps", []):
+                if d in pending or (d not in stored and (d in external or tasks.get(d, {}).get("word") != TS.DONE)):
+                    deps[k].add(d)
         for d in deps[k]:
             users[d].append(k)
         if not deps[k]:
@@ -132,33 +163,34 @@ def forecast(tasks, queue, plan, runs, moves, now, durations, typical_runs=None)
             duration = typical.get((step, where, TS.BACK))
             if not duration:
                 continue
-            ends[k] = transfer(where, 0, duration, True)
+            ends[k] = links[where].reserve(links[where].gap(0, duration))
         else:
             choices = []
-            for n in ([where] if where else refill.places(sp)):
-                if n not in workers:
+            live = w in (RUNNING, OVERDUE)
+            candidates = ({where: refill.eligible(where, sp)[0]} if live and where in workers
+                          else refill.static_options(sp, options))
+            for n, fits in candidates.items():
+                if n not in workers or (where and where != n):
                     continue
-                live = w in (RUNNING, OVERDUE)
                 seconds = durations.get(k)
                 if not live:
                     seconds = speeds.get((step, n), seconds or (typical_runs or {}).get(step))
                 if not seconds:
                     continue
                 sending = 0 if live or w == TS.READY else typical.get((step, n, TS.SENDING), 0)
-                arrival = transfer(n, start, sending)
-                fits = refill.eligible(n, sp)[0]
+                window = links[n].gap(start, sending)
                 if live and fits and all(min(slots[n, wid]) > 0 for wid in fits):
                     slots[n, fits[0]].append(0)  # more live jobs than the configured worker templates
                 for wid in fits:
-                    end = max(arrival, min(slots[n, wid])) + seconds
-                    choices.append((end, n, wid, sending))
+                    end = max(window[1], min(slots[n, wid])) + seconds
+                    choices.append((end, n, wid, window))
             if not choices:
                 continue
-            end, n, wid, sending = min(choices)
-            transfer(n, start, sending, True)
+            end, n, wid, window = min(choices)
+            links[n].reserve(window)
             pool = slots[n, wid]
             pool[pool.index(min(pool))] = end
-            ends[k] = transfer(n, end, typical.get((step, n, TS.BACK), 0), True)
+            ends[k] = links[n].reserve(links[n].gap(end, typical.get((step, n, TS.BACK), 0)))
         for user in users[k]:
             if all(d in ends for d in deps[user]):
                 offer(user)
@@ -275,7 +307,7 @@ def build(d, now):
                   key=lambda t: t["eta"])
     ch = d["changes"]
     failed = {c["key"] for c in d.get("failed") or []}
-    return dict(now=now, checked=d["checked"], queue_ok=q is not None, attention=attention, machines=machines,
+    return dict(now=now, checked=d["checked"], queue_ok=TS.queue_readable(q), attention=attention, machines=machines,
                 tasks=tasks, steps=steps, soon=soon, done=sum(c["state"] == P.S_DONE for c in ch), failed=len(failed),
                 finish=finish(tasks, d.get("runs") or [], now, d))
 

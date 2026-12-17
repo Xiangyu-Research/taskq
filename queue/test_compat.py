@@ -39,7 +39,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
-OLD = "f2abd7a"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
+OLD = "f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
 VERSION = 1
@@ -411,6 +411,8 @@ if have(OLD):
     t0 = time.time()
     old_core_tests(unpack(OLD))
     print(f"old core {OLD}: {int(time.time() - t0)} s")
+elif os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
+    raise SystemExit(f"required compatibility baseline {OLD} is missing; fetch full history")
 else:
     print(f"SKIP:commit {OLD} is not in the git history (shallow clone): old worker / old core checks not run")
 

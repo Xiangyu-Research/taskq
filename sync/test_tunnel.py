@@ -856,6 +856,22 @@ os.symlink(os.path.join(lsrc, "top.pth"), os.path.join(lsrc, "link.pth"))
 ok("local file lists follow file links, mirror reads their targets",
    tunnel.scan(Path(lsrc))[1]["link.pth"] == [FILES["top.pth"], MT]
    and tunnel.scan(lsrc, ["link.pth"], links=True)[1] == {"link.pth": os.path.join(lsrc, "top.pth")})
+real_scan = os.scandir
+
+
+def partial_scan(path):
+    if os.path.basename(path) == "b":
+        raise OSError("directory read failed")
+    return real_scan(path)
+
+
+with patch.object(os, "scandir", partial_scan):
+    try:
+        tunnel.scan(lsrc)
+    except OSError as e:
+        ok("copy source inventory does not accept a partial tree", "directory read failed" in str(e))
+    else:
+        raise AssertionError("unreadable directory was silently omitted")
 bad = tunnel.push("hub", lsrc, ldst, [*FILES, "link.pth"])
 ok("local push: all match, hard-linked on the same disk (a source symlink followed: its target linked), no .tunnelpart", not bad
    and same(lsrc, ldst, [*FILES, "link.pth"]) and os.stat(os.path.join(ldst, "a/b/y.bin")).st_mode & 0o777 == 0o600
@@ -871,6 +887,8 @@ ok("local push where a hard link fails (another disk): copied, MD5 of the copy c
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
    and os.path.join(lsrc, "a/x.bin") in md5s and os.path.join(lcp, "a/x.bin.tunnelpart") in md5s)
 lnl = os.path.join(T, "lnolink")
+assert not tunnel.push("hub", lsrc, lnl, list(FILES))
+assert os.path.samefile(os.path.join(lsrc, "a/x.bin"), os.path.join(lnl, "a/x.bin"))
 bad = tunnel.push("hub", lsrc, lnl, list(FILES), link=False)
 ok("local push with link=False (a workspace copy, which its step may change in place): copied even where a hard link would work",
    not bad and same(lsrc, lnl, FILES) and os.stat(os.path.join(lnl, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino)

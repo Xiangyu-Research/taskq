@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """When each Slurm executor gets its next GPU: one remote call reads the whole GPU partition (every user's jobs, priority
 components, partition and per-user QOS limits), a local simulation of Slurm's scheduling predicts when each queued job starts.
-Every run keeps the raw snapshot, the predictions and the starts and ends it saw in the state dir (proto.ETA/<partition>/), and
+Every run keeps the raw snapshot, the predictions and the starts and ends it saw in the state dir (proto.ETA/<partition>@<cluster>/), and
 first compares the last prediction with what happened; --backtest reruns the current method on every kept snapshot.
 Executors sharing a partition and a hostname pattern are one cluster: read once, through the first one reachable.
 
@@ -12,9 +12,11 @@ Executors sharing a partition and a hostname pattern are one cluster: read once,
 import argparse
 import datetime as dt
 import gzip
+import hashlib
 import json
 import os
 import re
+import shlex
 import statistics
 import sys
 
@@ -37,16 +39,20 @@ F = proto.ETA_FILES
 # ---------- machines ----------
 
 def clusters(only=()):
-    """{partition: dict(sites={name: label}, via=[names])} for Slurm executors with a GPU partition and ssh."""
+    """{partition@cluster: dict(partition, sites={name: label})} for Slurm executors with a GPU partition and ssh."""
     out = {}
     for name in M.names("slurm"):
         m = M.machine(name)
         part = ((m.get("jobs") or {}).get("gpu") or {}).get("partition")
         if not part or not m.get("ssh") or (only and name not in only):
             continue
-        c = out.setdefault((part, m.get("hostname")), dict(partition=part, sites={}))
+        # Never use the partition alone as the history key. Derive the cluster
+        # from the same stable identity used to group multiple accounts.
+        cluster = hashlib.sha256((m.get("hostname") or m["ssh"]).encode()).hexdigest()[:16]
+        key = f"{proto.safe(part)}@{cluster}"
+        c = out.setdefault(key, dict(partition=part, sites={}))
         c["sites"][name] = m.get("label") or name
-    return {c["partition"]: c for c in out.values()}
+    return out
 
 
 def home(part=None):
@@ -83,8 +89,13 @@ def site_users(sites):
 
 
 def fetch_cmd(partition):
-    p = partition
-    return (f"date '+%s %z'; echo @@JOBS; scontrol show job -o | grep -E 'Partition=\\S*{p}' || true; "
+    p = shlex.quote(partition)
+    # awk returns zero on a legitimate empty list. pipefail propagates an
+    # upstream scontrol error instead of recording every job as having ended.
+    return ("set -eo pipefail; date '+%s %z'; echo @@JOBS; "
+            f"scontrol show job -o | awk -v p={p} '"
+            "{for(i=1;i<=NF;i++) if($i ~ /^Partition=/) {n=split(substr($i,11),a,\",\"); "
+            "for(k=1;k<=n;k++) if(a[k]==p) {print; next}}}'; "
             f"echo @@SPRIO; sprio -h -p {p} -o '%i|%u|%Y|%A'; "
             f"echo @@PART; scontrol show partition {p} -o; "
             f"echo @@QOS; sacctmgr -nP show qos format=name,maxtrespu; "
@@ -541,7 +552,7 @@ def main(argv=None):
             rc = 1
             continue
         preds = predictions(d)
-        raw = fetch(via, part)
+        raw = fetch(via, c["partition"])
         snap = parse(raw)
         est_ends(snap, load_json(d, "ends", {}))
         pending, timeline = simulate(snap)

@@ -64,6 +64,7 @@ def plan(s):
     except RuntimeError as e:
         return [], {alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this pass"}
     done = {k for k, m in miss.items() if not m and k not in moving}
+    uncertain = inst.keys() - miss.keys()
     reruns = {}  # instance id -> done files to delete
     cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.external
             and (queued.get(i.id) or {}).get("state") in (None, proto.S_DONE)]
@@ -73,10 +74,22 @@ def plan(s):
             pr = RM.store_op("probe", dict(pats=sorted({p for i in cand for p in i.inputs + files[i.id]})))
         except RuntimeError as e:
             pr = {}
-            NOTES.append(f"cannot check modification times on the store ({e}), not checking for reruns this pass")
-        newest = lambda ps: max((pr[p]["newest"] or 0 for p in ps if p in pr), default=0)  # noqa: E731
+            NOTES.append(f"cannot check modification times on the store ({e}), holding affected steps this pass")
         for i in cand:
-            if pr and newest(i.inputs) > newest(files[i.id]) and g.ancestors(i.id) <= done:
+            if any("newest" not in pr.get(p, {}) for p in i.inputs + files[i.id]):
+                uncertain.add(i.id)
+    # A downstream marker cannot certify that an uncertain input is current.
+    # Do not resubmit that input either: the next probe may find it complete.
+    held, preserve = g.selection(uncertain) if uncertain else (set(), set())
+    if held:
+        done.difference_update(held)
+        NOTES.append(f"waiting for store checks: {', '.join(sorted(uncertain))}")
+    if cand:
+        def newest(paths):
+            return max((pr[p]["newest"] or 0 for p in paths), default=0)
+
+        for i in cand:
+            if i.id not in held and newest(i.inputs) > newest(files[i.id]) and g.ancestors(i.id) <= done:
                 done.discard(i.id)
                 reruns[i.id] = files[i.id]
     if inst:
@@ -101,7 +114,7 @@ def plan(s):
     todo = []
     for i in order:
         k = i.id
-        if k in done or k in moving or (k in queued and k not in reruns) or not done.issuperset(i.deps):
+        if k in held or k in done or k in moving or (k in queued and k not in reruns) or not done.issuperset(i.deps):
             continue
         if k in reruns:
             todo.append(dict(op="rerun", id=k, files=reruns[k]))
@@ -123,7 +136,7 @@ def plan(s):
             nice = queued.get(i.task, {}).get("nice", i.step["nice"])
         todo.append(dict(op="add", id=k, nice=nice, params=i.spec["params"], resolved=i.spec, queued=k in queued))
     for i in inst.values():
-        if i.id in flow.external or not (i.step and i.step.get("temp")) or i.id not in done:
+        if i.id in preserve or i.id in flow.external or not (i.step and i.step.get("temp")) or i.id not in done:
             continue
         users = g.users.get(i.id, [])
         if users and all(u in done for u in users) and (not reruns or reruns.keys().isdisjoint(g.descendants(i.id))):
@@ -133,9 +146,10 @@ def plan(s):
     if temp:  # temp files already deleted: nothing to do (neither listed by taskq plan nor sent to the store again)
         try:
             left = RM.store_op("probe", dict(pats=temp))
-            todo = [t for t in todo if t["op"] != "temp" or any((left.get(p) or {}).get("n", 1) for p in t["pats"])]
+            todo = [t for t in todo if t["op"] != "temp" or (all(p in left for p in t["pats"]) and any(left[p].get("n") for p in t["pats"]))]
         except RuntimeError as e:
-            NOTES.append(f"cannot count temp files on the store ({e}), trying to delete them all")
+            NOTES.append(f"cannot count temp files on the store ({e}), keeping them this pass")
+            todo = [t for t in todo if t["op"] != "temp"]
     return todo, stuck
 
 

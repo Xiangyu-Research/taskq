@@ -35,7 +35,18 @@
     const hr = Math.floor(m / 60);
     return hr < 48 ? hr + "h" + (m % 60 ? " " + m % 60 + "m" : "") : Math.floor(hr / 24) + "d" + (hr % 24 ? " " + hr % 24 + "h" : "");
   }
-  const time = (t, now) => h("time", {datetime: new Date(t * 1000).toISOString(), title: full(t)}, when(t, now));
+  // A validator hit still advances the hub clock. Bind just the changing fields,
+  // not the rows, filters or expanded panels that surround them.
+  const clocks = new WeakMap();
+  function clock(node, now, render) {
+    node.dataset.clock = "";
+    const update = at => node.replaceChildren(...[render(at)].flat());
+    clocks.set(node, update);
+    update(now);
+    return node;
+  }
+  const time = (t, now) => clock(h("time", {datetime: new Date(t * 1000).toISOString(), title: full(t)}), now, at => when(t, at));
+  const elapsed = (t, now, suffix = "") => clock(h("span"), now, at => span(at - t) + suffix);
   const pct = f => Math.floor(f * 1000 + 1e-8) / 10 + "%";
   const label = m => m == null ? "" : legend.labels[m] || m;
   const said = w => legend.words[w] || w;
@@ -138,14 +149,14 @@
 
   function progress(t, now) {
     if (t.word === "done") return h("span",null,"100%");
-    if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? span(now - t.since) + " elapsed" : "—");
+    if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? elapsed(t.since,now," elapsed") : "—");
     return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(t.frac), pct(t.frac));
   }
   function eta(t, now) {
     if (t.word === "overdue") return state(t.word);
     if (!t.eta || t.eta <= now) return h("span", {class:"muted"}, "—");
-    return h("span", {class:"estimate"}, time(t.eta, now), h("small", null,
-      "in " + span(t.eta - now)));
+    return clock(h("span", {class:"estimate"}), now, at => t.eta > at
+      ? [time(t.eta, at), h("small", null, "in " + span(t.eta - at))] : "—");
   }
 
   function choice(title, options, value, change) {
@@ -457,6 +468,7 @@
 
     return {
       root, need: () => ["tasks"], focus: () => search.focus(),
+      advance(now) { doc.now = now; },
       paint(d) {
         doc = d;
         document.title = "taskq · Tasks";
@@ -520,9 +532,9 @@
           rows.push(["Stage", t.phase || t.title || t.step]);
           if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
           if (t.total) rows.push(["Completed", `${t.epochs} / ${t.total}`]);
-          if (t.eta > d.now) rows.push(["Stage finish",full(t.eta)]);
-          if (t.since) rows.push(["Running since", [time(t.since,d.now)," · " + span(d.now-t.since)]]);
-          if (t.last) rows.push(["Latest progress", [time(t.last,d.now)," · " + span(d.now-t.last) + " ago"]]);
+          if (t.eta > d.now) rows.push(["Stage finish",clock(h("span"),d.now,at => t.eta > at ? full(t.eta) : "—")]);
+          if (t.since) rows.push(["Running since", [time(t.since,d.now)," · ",elapsed(t.since,d.now)]]);
+          if (t.last) rows.push(["Latest progress", [time(t.last,d.now)," · ",elapsed(t.last,d.now," ago")]]);
           if (t.rank) rows.push(["Queue position","#" + fmt(t.rank)]);
           if (t.nice != null) rows.push(["Priority", t.nice]);
           if (t.note) rows.push(["Note",t.note]);
@@ -552,7 +564,7 @@
     return (d?.backups || []).map(b => h("p", {class:"backup-status"},
       h("strong", null, (d.labels[b.machine] || b.machine) + " backup · " + b.state),
       h("small", null, b.success ? "Last success " + full(b.success) : "No recent success recorded",
-        b.state !== "running" && b.next > d.now ? [" · Next ", time(b.next,d.now)] : null)));
+        b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · Next ",time(b.next,at)] : "") : null)));
   }
 
   function transfer(x, d, mini) {
@@ -567,7 +579,11 @@
     const wait = why && holder ? why + " · #" + holder.id + " " + (holder.step || holder.name).replace(/^relay_/,"") : why;
     const rate = x.speed ?? x.average;
     const finish = !wait && batch && rate > 0 && x.total > x.moved ? (x.last || d.now - d.age) + (x.total-x.moved)/rate : null;
-    const left = finish - d.now;
+    const batchEta = at => {
+      const left = finish - at;
+      if (left <= 0) return x.moved >= x.total ? "Finalizing batch" : "Batch ETA unavailable";
+      return ["Est. batch finish ", time(finish,at), " · " + (left < 60 ? Math.ceil(left) + "s" : span(left)) + " left"];
+    };
     const details = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
       ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
       ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
@@ -577,9 +593,7 @@
       !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
       wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
         h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
-      !wait && batch ? h("small",{class:"batch-eta"},left > 0 ?
-        ["Est. batch finish ", time(finish,d.now), " · " + (left < 60 ? Math.ceil(left) + "s" : span(left)) + " left"] :
-        x.moved >= x.total ? "Finalizing batch" : "Batch ETA unavailable", queued ? " · " + queued + " waiting" : "") : null,
+      !wait && batch ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " waiting" : "") : null,
       mini ? h("small",null,size(x.sent) + " transferred in total") :
         [facts(details),
           h("div",{class:"command"},h("code",null,"taskq jobs log " + x.id),copyButton("taskq jobs log " + x.id,"Copy command"))]);
@@ -661,7 +675,15 @@
       S.docs[id] = d;
       S.error = null;
       view.root.querySelector(":scope > .loading")?.remove();
-      if (changed || (view.name === "overview" && view.minute !== Math.floor((d.now + d.age)/60))) paint(view,d);
+      const now = d.now + d.age;
+      if (changed || (view.name === "overview" && view.minute !== Math.floor(now/60))) paint(view,d);
+      else {
+        view.advance?.(now);
+        for (const el of view.root.querySelectorAll("[data-clock]")) {
+          if (el.isConnected) clocks.get(el)?.(now);
+        }
+        stamp(d);
+      }
     } catch (e) {
       if (seq !== S.seq) return;
       view.root.querySelector(":scope > .loading")?.remove();

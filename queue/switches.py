@@ -173,7 +173,7 @@ def put(name, target, value, until=None, why_="", who=None, now=None):
     return r
 
 
-def drop(name, target="", reason="cleared", who=None, now=None):
+def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None):
     """Remove a switch and log it → the removed row, or None when there was none."""
     c = D.connect(create=True)
     if c is None:
@@ -184,13 +184,18 @@ def drop(name, target="", reason="cleared", who=None, now=None):
             if got is None:
                 return None
             r = dict(zip(COLS, got))
-            c.execute("DELETE FROM switch WHERE name=? AND target=?", (name, target))
+            # The cached snapshot used by prune may predate a renewal in another process.
+            # BEGIN IMMEDIATE protects this comparison and delete as one operation.
+            if expected is not None and (r != expected or live(r, now)):
+                return None
+            if not c.execute("DELETE FROM switch WHERE name=? AND target=?", (name, target)).rowcount:
+                return None
             events.add_many([events._row("switch", f"{name} {target} {reason}".replace("  ", " ") + f" (was {r['value']}; by {who or by()})",
                                          kind=reason, site=target.partition("/")[0] or None, data=r,
                                          t=time.time() if now is None else now)], db=c)
     finally:
         c.close()
-    _cache[1] = None
+        _cache[1] = None
     return r
 
 
@@ -199,7 +204,7 @@ def prune(now=None):
     now = time.time() if now is None else now
     out = []
     for r in all_rows():
-        if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now):
+        if not live(r, now) and drop(r["name"], r["target"], reason="expired", who="scheduling pass", now=now, expected=r):
             out.append(f"switch {r['name']} {r['target']} {r['value']} ended (set until {when(r['until'])})".replace("  ", " "))
     return out
 

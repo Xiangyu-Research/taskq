@@ -137,4 +137,36 @@ try:
 finally:
     os.environ["PATH"] = path0
 
+# Two aliases of a directory are both legitimate views; an ancestor loop or a failed subtree is not.
+from unittest.mock import patch  # noqa: E402
+src = Path(T) / "inventory"
+(src / "sub").mkdir(parents=True)
+(src / "sub" / "item.txt").write_text("input")
+(src / "alias").symlink_to(src / "sub")
+ok("strict inventories preserve independent aliases",
+   sorted(os.path.relpath(p, src) for p, _ in C.source_files(src)) == ["alias/item.txt", "sub/item.txt"])
+scan = os.scandir
+
+
+def failed_scan(path):
+    if os.path.basename(path) == "sub":
+        raise PermissionError("sub not readable")
+    return scan(path)
+
+
+with patch.object(os, "scandir", failed_scan):
+    for read in (lambda: list(C.source_files(src)), lambda: C.source_glob(src, "*/*.txt")):
+        try:
+            read()
+        except PermissionError:
+            ok("a readable sibling cannot mask a partial inventory", True)
+        else:
+            raise AssertionError("partial inventory accepted")
+(src / "sub" / "loop").symlink_to(src)
+try:
+    list(C.source_files(src))
+except OSError as e:
+    ok("loops are detected by directory identity", "loop" in str(e))
+else:
+    raise AssertionError("directory cycle ignored")
 fixture.finish()

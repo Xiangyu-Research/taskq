@@ -82,7 +82,7 @@ from unittest.mock import patch  # noqa: E402
 w.device = "gpu"
 r.pid = 123
 r.quiet = 2
-with patch.object(C, "tree", return_value=[123]), patch.object(C.C, "proc_stat", return_value=["0"] * 20), patch.object(C, "out_of") as gpu:
+with patch.object(C, "procs", return_value=[(123, ("S", 0, 2, 2))]), patch.object(C.C, "proc_stat", return_value=["0"] * 20), patch.object(C, "out_of") as gpu:
     gpu.return_value = "0 999 C 100"
     w.check_activity(r, 10)
     w.check_activity(r, 13)
@@ -97,4 +97,39 @@ with patch.object(C, "tree", return_value=[123]), patch.object(C.C, "proc_stat",
     w.check_activity(r, 24)
     ok("progress also clears an inactivity warning", r.idle_since is None)
 
+r.quiet = 120
+r.activity = None
+r.sampled = 0
+with patch.object(C, "procs") as ps, patch.object(C.C, "proc_stat", return_value=["0"] * 20), patch.object(C, "out_of", return_value=""):
+    for n in (100, 160, 220):
+        ps.return_value = [(123, ("S", 0, 2, 2)), (1000 + n, ("S", r.pid, 99, 99))]
+        w.check_activity(r, n)
+    ok("changing watchdog children are not activity in the training session", r.idle_since == 100)
+
+# The actual command may have started before the worker sees the wrapper once.
+rd, wr = os.pipe()
+os.set_blocking(rd, False)
+orphan = C.Run(123, "late")
+orphan.ended, orphan.sid_fd = True, rd
+ok("pending handshake keeps the slot after wrapper exit", w.alive(orphan))
+os.write(wr, b"12345\n")
+os.close(wr)
+with patch.object(C, "session_alive", return_value=True):
+    ok("a late training session is still tracked", w.alive(orphan) and orphan.sid == 12345)
+w.slots, w.runs, w.zomb = 1, {}, {123: orphan}
+ok("a lingering training cannot free its worker slot", not w.can_add()[0])
+
+w.tok, w.later, w.POLL = {}, {}, 10
+with patch.object(w, "hooks", return_value=[("gpu_pad", lambda _: False)]), \
+        patch.object(w, "guard", return_value=(True, False)), patch.object(w, "tq") as release, \
+        patch.object(C.subprocess, "Popen") as launch:
+    w.start("defer\n[]\nworker-token", "one")
+    ok("a pad veto returns the claim and delays the next attempt without launching",
+       not launch.called and release.call_args.args == ("release", "defer") and "defer" in w.later)
+
+huge = os.path.join(T, "long.log")
+with open(huge, "wb") as f:
+    f.seek(1 << 28)
+    f.write(b"\nlast line\n")
+ok("a sparse quarter-gigabyte log needs only a bounded tail", C.C.tail_lines(huge) == ["last line", ""])
 fixture.finish()

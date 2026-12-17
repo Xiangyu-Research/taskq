@@ -89,13 +89,14 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
     ST.update_state(lambda st: ST.warm(st, name, views + placed), "cold")
     kept = False
     try:
-        check_overlap(name, key, views + placed)
         want = [[rel, size, mtime] for rel, size, mtime, _ in ex["files"]]
         src = {rel: p for rel, _, _, p in ex["files"]}
         with target_lock(name, say, who=key, give_up=cancelled) as held:
             if not held:
                 return None
-            miss = meta_op(name, "have", dict(files=want), len(want))
+            check_overlap(name, key, views + placed + outs)
+            request = dict(files=want, copy=bool(real.get("ws")))
+            miss = meta_op(name, "have", request, len(want))
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
             users = in_use(name, key, miss, bool(real.get("ws"))) if miss else []
             if users:
@@ -108,7 +109,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if cancelled():  # stopped or released while its data was moving (which can take hours)
                 return None
-            left = meta_op(name, "place", dict(texts=ex["texts"], files=want), len(want) + len(ex["texts"]))["missing"]
+            left = meta_op(name, "place", dict(texts=ex["texts"], **request), len(want) + len(ex["texts"]))["missing"]
             if left:
                 raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
             if ex.get("links"):
@@ -117,7 +118,8 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                     raise RelayError(f"{len(left)} link targets of {key} are not over there (will retry): {left[:3]}")
             say(f"inputs placed over there ({len(want)} files, views {', '.join(views) or 'none'})")
 
-            check_claim(name, key, token)
+            if cancelled():
+                return None
 
             def rec(st):
                 unhold(st, name, key)
@@ -302,8 +304,8 @@ def unhold(st, name, key):
 
 
 def check_overlap(name, key, paths):
-    """The paths this task will place overlap (same, parent or child) with outputs of another unfinished task on the same
-    machine → RelayError, do not stage."""
+    """Under target_lock: protect the previous owner's outputs until its transfer record is retired.
+    A done marker on the executor does not imply the store has received its results."""
     keys = ST.keys_of(ST.load_state("keys"), name)
     hit = []
     for r, k in keys.items():
@@ -313,12 +315,8 @@ def check_overlap(name, key, paths):
         anc = ST.ancestors(outs)
         if any(ST.overlaps(p, outs, anc) for p in paths):
             hit.append(r)
-    if not hit:
-        return
-    states = RM.op(name, "states", None)
-    busy = [r for r in hit if states.get(r) not in (None, "done")]
-    if busy:
-        raise RelayError(f"inputs for {key} overlap outputs of unfinished {', '.join(busy)} on {RM.conf(name)['label']}, not staging")
+    if hit:
+        raise RelayError(f"paths for {key} overlap outputs of {', '.join(hit)} on {RM.conf(name)['label']}, not staging")
 
 
 def layout(ex):
@@ -433,6 +431,25 @@ def archive(key, say=print):
 # ---------------- drop the remote task ----------------
 class PathsLeft(Exception):
     """The remote task was dropped but its paths were not: mark it dropped in the record and relay.plan retries next pass."""
+
+
+def abandon(name, key, token, staged):
+    """A cancelled stage ended without queueing its task. Never touch a successor or delete results."""
+    with target_lock(name, wait=False) as held:
+        if not held or key in RM.op(name, "states", None):
+            raise RelayError(f"{key}: staging may have queued it on {name}; retry next pass")
+
+        def retire(st):
+            keys = ST.keys_of(st, name)
+            rec = keys.get(key)
+            if not rec:
+                return
+            if (rec.get("claim_token"), rec.get("staged")) != (token, staged):
+                raise RelayError(f"{key}: placement on {name} changed; retry next pass")
+            del keys[key]
+            unhold(st, name, key)
+            ST.chill(st, name, ST.inputs_of(rec))
+        ST.update_state(retire, "keys", "in_use", "cold")
 
 
 def drop_remote(name, key, gone=False):

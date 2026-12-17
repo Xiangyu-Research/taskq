@@ -160,6 +160,42 @@ with patch.object(gate, "start") as start:
     gate.maybe_start(t)
     ok("the command and job wake together when git finishes", start.call_count == 1 and start.call_args.args == ("schedule", t))
 
+# Timeout longer than GIT_EVERY: finishing an update always leaves a scheduling turn.
+slow, _, _ = new_loop(timers=("git",))
+slow.timers["git"] = slow.git_start = t
+slow.git_result = RuntimeError("network timeout")
+slow.git = type("Finished", (), {"is_alive": lambda self: False})()
+slow.wakes["poke.test"] = "poke"
+end = t + P.GIT_EVERY + 50
+with patch.object(HL.threading.Thread, "start") as sync, patch.object(slow, "start") as start:
+    slow.timers_due(end)
+    slow.maybe_start(end + 1)
+    ok("a slow Git retry cannot jump ahead of scheduling", not sync.called and slow.timers["git"] == end
+       and start.call_args.args == ("schedule", end + 1))
+
+fair, fb, _ = new_loop(timers=("progress", "housekeep"))
+fair.running, fair.last_start = 1, t
+fair.wakes["cmd.test"] = "cmd"
+fb["last_pass"] = dict(mode="schedule", rc=0)
+with patch.object(fair, "start") as start:
+    fair.maybe_start(t)
+    fair.maybe_start(t + P.PASS_EVERY)
+    fair.timers["housekeep"] = t + P.PASS_EVERY
+    fair.maybe_start(t + P.PASS_EVERY + 1)
+    ok("continuous commands eventually yield to both due maintenance passes",
+       [a.args[0] for a in start.call_args_list] == ["schedule", "housekeep", "progress"])
+
+healthy, _, _ = new_loop(timers=("heartbeat",))
+with patch.object(HL.threading.Thread, "start") as ping:
+    healthy.timers_due(t)
+    healthy.last_success, healthy.lock_since = t, t
+    healthy.timers_due(t + P.PASS_SLOW)
+    healthy.lock_since = None
+    healthy.timers_due(t + P.PASS_EVERY + P.PASS_SLOW + 1)
+    ok("no heartbeat before a successful schedule, on prolonged lock wait or after scheduling goes stale", not ping.called)
+    healthy.timers_due(t + 1)
+    ok("only a recent successful schedule resumes heartbeats", ping.call_count == 1)
+
 # ---- 2 ----
 n0 = len(passes())
 db = D.connect(create=True)
@@ -263,6 +299,14 @@ for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule
     loop.proc["p"].wait(5)
     loop.check_pass(loop.proc["start"] + 1)
 
+ctl(sleep=60)
+stop_loop, _, _ = new_loop()
+stop_loop.start("schedule", time.time())
+child = stop_loop.proc["p"]
+stop_loop.stop_pass()
+ok("loop shutdown reaps the current scheduling session", child.poll() is not None and stop_loop.proc is None)
+ctl()
+
 # ---- 5 ----
 import subprocess  # noqa: E402
 import threading  # noqa: E402
@@ -283,6 +327,10 @@ def git(*a):
 os.makedirs(CLONE)
 git("init", "-q")
 git("remote", "add", "origin", "git@example.com:Lab/Demo.git")
+os.makedirs(os.path.join(CLONE, "bin"))
+with open(os.path.join(CLONE, "bin", "taskq"), "w") as f:
+    f.write("import os, sys\nif '--project' in sys.argv and os.path.exists(os.path.join(sys.argv[sys.argv.index('--project')+1], 'INVALID')): sys.exit(1)\n")
+git("add", "bin/taskq")
 git("commit", "-q", "--allow-empty", "-m", "a")
 A = git("rev-parse", "HEAD")
 git("commit", "-q", "--allow-empty", "-m", "b")
@@ -355,6 +403,16 @@ with patch.dict(os.environ, TASKQ_STANDALONE="1"), patch.object(HL.project, "fas
        and heads.call_count == 1 and heads.call_args.args == (HL.CORE,), (solo.pass_cmd, solo.git_result))
     ok("a project without a git checkout is left alone", HL.git_sync(HOME) == dict(core=False, project=False))
 HL.CORE = OTHER  # core and project both use a local origin
+with HL.project.prepare(CLONE) as change:
+    tracking = git("rev-parse", "refs/remotes/origin/main")
+    git("update-ref", "refs/remotes/origin/main", B)
+    try:
+        change.publish()
+        raise AssertionError("expected a concurrent fetch to cancel publication")
+    except RuntimeError as e:
+        ok("an independent fetch cannot be overwritten by an older candidate",
+           "changed during update" in str(e) and git("rev-parse", "HEAD") == A and git("rev-parse", "origin/main") == B)
+    git("update-ref", "refs/remotes/origin/main", tracking)
 moved = HL.git_sync(CLONE)
 ok("git step: the project clone fetched and fast-forwarded to its origin's main when behind, left alone when not",
    moved == dict(core=False, project=True) and git("rev-parse", "HEAD") == C and HL.git_sync(CLONE)["project"] is False, moved)
@@ -378,6 +436,52 @@ with open(os.path.join(CLONE, "pending"), "w") as f:
 git("add", "pending")
 refuses_sync("local changes")
 ok("git step leaves pending edits intact", git("show", ":pending") == "unsaved")
+new_app, publisher = os.path.join(HOME, "app"), os.path.join(HOME, "publisher")
+for d in (new_app, publisher):
+    subprocess.run(["git", "clone", "-q", ORIGIN, d], check=True)
+with open(os.path.join(publisher, "INVALID"), "w") as f:
+    f.write("bad configuration")
+for args in (["add", "INVALID"], ["commit", "-qm", "invalid project"], ["push", "-q", "origin", "HEAD:main"]):
+    subprocess.run(["git", "-C", publisher, *args], env=G, check=True)
+try:
+    HL.git_sync(new_app)
+    raise AssertionError("expected failed project preflight")
+except RuntimeError as e:
+    ok("invalid project fails the joint hub preflight", "preflight" in str(e), e)
+for d in (new_app, OTHER):
+    heads = subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD", "refs/remotes/origin/main"], text=True)
+    ok("failed preflight leaves each live checkout and its bundle source at the last working pair", heads.splitlines() == [C, C])
+# Simulate a disk error between the two fast-forwards. No pass may see a half-published pair.
+for args in (["rm", "-q", "INVALID"], ["commit", "-qm", "valid project"], ["push", "-q", "origin", "HEAD:main"]):
+    subprocess.run(["git", "-C", publisher, *args], env=G, check=True)
+normal_publish = HL.project.Update.publish
+
+
+def interrupted(change):
+    if change.root == new_app:
+        raise OSError("interrupted publication")
+    return normal_publish(change)
+
+
+pending, pending_beat, _ = new_loop(timers=())
+with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.cfg, "standalone", return_value=False):
+    with patch.object(HL.project.Update, "publish", interrupted):
+        pending._git()
+    pending.git_done(t0)
+    ok("a partial update is distinguished from a network or preflight error",
+       isinstance(pending.git_result, HL.project.PublicationError) and pending.sync_pending and pending_beat["git"]["incomplete"], pending.git_result)
+    again = HL.Loop({}, lambda: None, lambda _: None, t0, prev=pending_beat, timers=())
+    again.git_result = RuntimeError("offline")
+    again.git_done(t0 + 1)
+    with patch.object(again, "read_wakes"), patch.object(again, "maybe_start") as start:
+        again.poll(t0 + 2)
+        ok("an interrupted update pauses scheduling through a restart and an ordinary fetch failure",
+           again.sync_pending and not start.called)
+    with patch.object(HL.project, "preflight", wraps=HL.project.preflight) as checks:
+        again._git()
+        again.git_done(t0 + 3)
+        ok("recovery verifies both live checkouts before allowing restart",
+           not again.sync_pending and again.restart and checks.call_args.args == (OTHER, new_app), again.git_result)
 HL.CORE = real_core
 
 # ---- 6 ----

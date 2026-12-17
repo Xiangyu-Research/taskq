@@ -7,9 +7,12 @@ Each task's word is the one taskq status shows (queue/taskstate.py, as of the la
 settled): running = running, overdue, coming back or done; done; failed = failed or spec unreadable; settled = done, failed, spec
 unreadable or stopped (a task stopped by a `taskq move` under way has not settled: the move resumes it). A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
 --every seconds (default 60), doubling up to 10 minutes. --timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):
-0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 124 timed out.
+0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 5 cannot read, 124 timed out.
 """
 import argparse
+import json
+import signal
+import subprocess
 import os
 import sys
 import time
@@ -28,16 +31,55 @@ def words():
     import hubstate as HS
     import problems as PR
     import events
-    q = taskq.local_status().get("tasks") or []
+    status = taskq.local_status(full=set())
+    if not TS.queue_readable(status):
+        raise OSError("cannot read hub queue")
+    q = status["tasks"]
     db = PR.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
     return {k: TS.WORD_NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
 
 
-def moving():
+def moving(db=None):
     """-> keys an active `taskq move` will resume once released."""
     import intents as I
-    return set(I.only())
+    return set(I.only(db, resuming=True))
+
+
+def snapshot():
+    """Read queue, stop ownership and move generation in the same SQLite snapshot."""
+    import taskq
+    store = taskq.ST()
+    db = store.conn() if store.db and store.exists() else None
+    if db is not None:
+        db.execute("BEGIN")
+    try:
+        cur, queued = words()
+        return cur, list(queued), list(moving(db))
+    finally:
+        if db is not None:
+            db.rollback()
+
+
+def poll(end):
+    """Bound the whole read, including a blocked filesystem or a subprocess on the store."""
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot"], start_new_session=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        output, err = p.communicate(timeout=max(0, end - time.monotonic()))
+    except BaseException:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            p.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    if p.returncode:
+        raise OSError(err.strip().splitlines()[-1] if err.strip() else "cannot read queue")
+    return json.loads(output)
 
 
 def verdict(want, w, seen, moved=False):
@@ -66,11 +108,19 @@ def main(argv):
     import taskq
     if taskq.off_hub("wait"):
         return P.WAIT_EXIT["usage"]
-    end, step, last, seen, out = time.time() + a.timeout, a.every, {}, set(), {}
-    while True:
-        cur, queued = words()
-        mv = moving()
-        seen |= queued & set(a.keys)
+    # Zero means one immediate check, not an unlimited wait.
+    end, step, last, seen, out = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, set(), {}
+    while time.monotonic() < end:
+        try:
+            cur, queued, mv = poll(end)
+        except subprocess.TimeoutExpired:
+            break
+        except (OSError, ValueError) as e:
+            print(f"taskq wait: {e}", file=sys.stderr)
+            return P.WAIT_EXIT["unreadable"]
+        if time.monotonic() >= end:
+            break
+        seen |= set(queued) & set(a.keys)
         for k in a.keys:
             if k in out:
                 continue
@@ -83,11 +133,13 @@ def main(argv):
                 out[k] = v
         if len(out) == len(a.keys):
             break
-        if time.time() >= end:
-            print(f"taskq wait: timed out; still waiting on {', '.join(k for k in a.keys if k not in out)}", file=sys.stderr)
-            return P.WAIT_EXIT["timeout"]
-        time.sleep(max(0.0, min(step, end - time.time())))
+        if not a.timeout:
+            break
+        time.sleep(max(0.0, min(step, end - time.monotonic())))
         step = min(step * 2, max(P.WAIT_POLL[1], a.every))
+    if len(out) < len(a.keys):
+        print(f"taskq wait: timed out; still waiting on {', '.join(k for k in a.keys if k not in out)}", file=sys.stderr)
+        return P.WAIT_EXIT["timeout"]
     for r in ("gone", "other"):
         if r in out.values():
             return P.WAIT_EXIT[r]
@@ -95,4 +147,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    if sys.argv[1:] == ["--snapshot"]:
+        print(json.dumps(snapshot()))
+    else:
+        sys.exit(main(sys.argv[1:]))

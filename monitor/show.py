@@ -57,11 +57,12 @@ def gather(key, q=None, rows=None):
     word = TS.WORD_NAME.get(w["word"], w["word"]) if w else "not_queued"
     out = dict(key=key, word=word, text=P.TASK_WORDS.get(word, word), where=(w or {}).get("where"), frac=(w or {}).get("frac"),
                eta=(w or {}).get("eta").strftime("%m-%d %H:%M") if (w or {}).get("eta") else None, queued=x is not None)
-    places = []
+    places, pool = [], []
     if x is not None:
         sp = x.get("spec")
         try:
-            places = refill.places(sp) if sp else []
+            pool = refill.destinations(sp)[0] if sp else []  # before the last pass inspected resources and envs
+            places = list(refill.static_options(sp)) if sp else []
         except Exception:  # noqa: BLE001
             places = []
         ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
@@ -77,7 +78,7 @@ def gather(key, q=None, rows=None):
         if pl:
             out["placement"] = dict(time=hm(pl.get("t")), kind=(pl.get("blocked") or {}).get(key), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
                                     by_site=(pl.get("by_site") or {}).get(key) or [],
-                                    sites={n: r for n, r in (pl.get("sites") or {}).items() if n in places and r})
+                                    sites={n: r for n, r in (pl.get("sites") or {}).items() if n in pool and r})
         out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay("in_use").get("in_use") or {}).items() if key in r}
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()

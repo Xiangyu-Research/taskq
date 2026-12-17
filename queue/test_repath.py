@@ -23,10 +23,11 @@ import fixture  # noqa: E402
 fixture.use()
 os.environ["HOME"] = fixture.tmpdir()
 DATA = os.path.realpath(fixture.tmpdir())
-os.environ["TASKQ_DATA"] = DATA
+os.environ["TASKQ_DATA"] = os.environ["DEMO_DATA_DIR"] = DATA
 os.environ["TASKQ_MACHINE"] = "hub"
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import frozen  # noqa: E402
 import db as D  # noqa: E402
 import events  # noqa: E402
 import migrate as MG  # noqa: E402
@@ -150,6 +151,37 @@ r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)
 ok(f"taskq show: the moved step ({(r.stdout + r.stderr).strip()[-300:]})", r.returncode == 0 and f"workspace {W2}" in r.stdout)
 rc, out = run(OLD, NEW, "--apply")
 ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to change" in out)
+
+# Derived input/output paths are not absolute strings: cross the data-root boundary,
+# move inside it, then leave it again, checking every persisted variant of the spec.
+tree = NEW
+for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.join(TOP, "outside")):
+    root = os.path.join(dest, "proj", "w1")
+    expected = ws.exec_rel(root, DATA)
+    os.rename(tree, dest)
+    if dest.endswith("second"):
+        other = os.path.join(TOP, "unrelated")
+        occupied = dict(key=ws.key_of(other, 1), ws=other, out=expected + "/nested")
+        d = db()
+        with D.tx(d):
+            D.set_meta(d, ws.plan_key(other), dict(steps=[occupied]))
+        original = keys("task")
+        rc, out = run(tree, dest, "--apply")
+        ok("new path collides with another frozen output: refused before writing",
+           rc == P.EXIT["refused"] and "output conflict" in out and keys("task") == original, out)
+        with D.tx(d):
+            d.execute("DELETE FROM meta WHERE k=?", (ws.plan_key(other),))
+    rc, out = run(tree, dest, "--apply")
+    disk = [(json.loads(p), frozen.unpack_task(dict(key=k, params=json.loads(p), recipe=P.WS_RECIPE), json.loads(s)))
+            for k, p, s in db().execute("SELECT key, params, spec FROM task")]
+    plan = ws.saved(root)
+    ok(f"repath to {expected}: task, nested params and every frozen step agree",
+       rc == 0 and len(disk) == 2 and all(p["out"] == sp["out"] == sp["params"]["out"] == expected for p, sp in disk)
+       and all(step["out"] == step["params"]["out"] == expected and step["ws"] == root for step in plan["steps"]), out)
+    tree = dest
+
+rc, out = run(root, os.path.join(DATA, "shallow"))
+ok("repath to a direct child of the data root is refused in preview", rc == P.EXIT["refused"] and "two levels" in out, out)
 
 # ---- 4. every table is covered ----
 import re  # noqa: E402

@@ -156,12 +156,35 @@ _rn = [run("a1", -10 * DAY, -10 * DAY + 10 * H), run("a2", -9 * DAY, -9 * DAY + 
        run("b1", -2 * DAY, -2 * DAY + 4 * H), run("f", -2 * DAY, -2 * DAY + 50 * H, done=False), run("a1", -40 * DAY, -DAY, cut=True),
        run("r", -6 * H, None), run("gone", -DAY, None), run("o", -8 * DAY, None, cut=True)]
 F = SU.finish(_tk, _rn, NOW)
+from random import Random  # noqa: E402
+rng = Random(101)
+calendar, intervals = SU.TransferCalendar(), []
+for _ in range(400):
+    start, seconds = rng.randrange(2000), rng.randrange(16)
+    planned = calendar.gap(start, seconds)
+    if seconds:
+        for a, b in sorted(intervals):
+            if start + seconds <= a:
+                break
+            start = max(start, b)
+        intervals.append((start, start + seconds))
+    assert planned == (start, start + seconds) and calendar.reserve(planned) == start + seconds
+ok("transfer calendar: random gaps, touching windows and zero-duration transfers match a full scan", bool(intervals))
 # Two independent slots can overlap. Downstream work waits for the final result, including the fetch.
 sim = {"a": task("a", TS.PENDING), "b": task("a", TS.PENDING), "end": task("b", TS.NOT_QUEUED)}
 rows = [dict(key=k, spec=dict(device="gpu", place=["site-res"])) for k in sim]
 plan = dict(nodes={"end":dict(step=dict(nice=1), deps=["a","b"])})
 delay, known, total = SU.forecast(sim, rows, plan, [], [("a","site-res",TS.BACK,60)], NOW, {"a":100,"b":100,"end":40})
 ok("forecast: concurrent slots, serialized returns, dependent stage last", (delay, known, total) == (260, 3, 3), (delay, known, total))
+external = dict(nodes={"end": dict(step={}, deps=["input"])}, external=["input"])
+child = {"end": sim["end"]}
+for present, expected in [(False, (0, 0, 1)), (True, (40, 1, 1))]:
+    ext = dict(external, stored={"input"} if present else set())
+    ok(f"forecast: external input present={present}", SU.forecast(child, rows, ext, [], [], NOW, {"end":40}) == expected)
+limited = dict(device="gpu", place=["site-slurm2"], hours=96)
+for resume, expected in [(False, (0, 0, 1)), (True, (40, 1, 1))]:
+    row = dict(key="end", spec=dict(limited, resumable=resume))
+    ok(f"forecast: actual job limit, resumable={resume}", SU.forecast(child, [row], {}, [], [], NOW, {"end":40}) == expected)
 sim["b"]["word"] = TS.FAILED
 ok("a blocked dependency keeps its child out of the estimate", SU.forecast(sim, rows, plan, [], [], NOW, {"a":100,"end":40}) == (100,1,3))
 _work = 5 * H + 12 * H * 0.25 + 12 * H * 3 + 4 * H

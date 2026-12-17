@@ -9,7 +9,7 @@ Mailbox: <tunnel server dir>/agent/<machine>/ (private to this account, next to 
                         one entry per run of calls from one process (turns)
     inbox/<id>.json     a command waiting for the agent {id, cmd, ts, sig}; the agent's next poll moves it to run/
     run/<id>.json       claimed; run/<id>.in (+ .eof once the caller's stdin closed), .out, .err, .rc, .alive (touched by the
-                        caller while it waits), .cancel
+                        caller while it waits), .cancel, .started (one launch attempt and its latest heartbeat)
 xssh takes ssh's arguments, the host being a machine name, --machine <name>, or an ssh name: for a machine with agent=True in
 the machine table it runs the command through that machine's agent, streaming stdin, stdout and stderr both ways like ssh;
 a machine named otherwise goes to the real ssh with its ssh entry; anything else runs the real ssh as given.
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
 import subprocess
@@ -160,22 +161,34 @@ class Box:
         op, cid = seg[3], (seg[4] if len(seg) > 4 else "")
         code, sha = self.agent_code()
         if op == "next" and method == "GET":
+            # An older agent must update before it can take work: without
+            # start confirmation, a queued cancellation could run anyway.
+            if q.get("confirm") != "1":
+                time.sleep(min(A.WAIT, 1))
+                return send(h, 204, b"", {A.H_CODE: sha})
             end = now + min(float(q.get("wait", 0)), A.WAIT)
             while True:
                 for f in sorted(os.listdir(mb("inbox")), key=lambda f: age(mb("inbox", f)) or 0, reverse=True):
-                    if not f.endswith(".json"):
+                    if not f.endswith(".json") or not ID_RE.fullmatch(f[:-5]):
                         continue
+                    cid = f[:-5]
+                    if self.cancelled(m, cid, queued=True):
+                        continue
+                    # A stopped agent may have an outstanding long poll. Do not
+                    # give it the first command intended for its replacement.
+                    if select.select([h.connection], [], [], 0)[0]:
+                        return
                     try:
                         os.rename(mb("inbox", f), mb("run", f))
                     except OSError:
                         continue
+                    if self.cancelled(m, cid):
+                        continue
                     with open(mb("run", f), "rb") as fh:
                         spec = fh.read()
-                    try:
-                        return send(h, 200, spec, {A.H_CODE: sha})
-                    except OSError:  # the agent went away while it waited: leave the command for the next poll
-                        os.rename(mb("run", f), mb("inbox", f))
-                        return
+                    # A lost reply does not prove the agent did not receive it.
+                    # Never put an ambiguous command back into the inbox.
+                    return send(h, 200, spec, {A.H_CODE: sha})
                 if time.time() >= end:
                     return send(h, 204, b"", {A.H_CODE: sha})
                 time.sleep(0.05)
@@ -186,9 +199,22 @@ class Box:
                 ids = [i for i in json.loads(body.decode()) if isinstance(i, str) and ID_RE.fullmatch(i)]
             except ValueError:
                 return send(h, 400)
-            return send(h, 200, json.dumps(dict(cancel=[i for i in ids if self.cancelled(m, i)])).encode())
+            cancel = []
+            for i in ids:
+                if self.cancelled(m, i):
+                    cancel.append(i)
+                    continue
+                try:
+                    os.utime(mb("run", i + ".started"))
+                except FileNotFoundError:
+                    pass  # still waiting for confirmation or already cleaned
+            return send(h, 200, json.dumps(dict(cancel=cancel)).encode())
         if not ID_RE.fullmatch(cid) or not os.path.exists(mb("run", cid + ".json")):
             return send(h, 410)
+        if op == "start" and method == "POST":
+            if not re.fullmatch(rb"[0-9a-f]{32}", body) or not self.confirm_start(m, cid, body):
+                return send(h, 410)
+            return send(h, 200, b"", {A.H_DATA_SIG: A.sign(key, "start", m, cid, body.decode())})
         if op == "in" and method == "GET":
             off = int(q.get("off", "0"))
             end = now + A.WAIT
@@ -234,10 +260,24 @@ class Box:
                 pairs = (pairs + [me + [now]])[-PAIRS:]
             write_atomic(mailbox(self.d, m, "info.json"), json.dumps(dict(info, pairs=pairs)).encode())
 
-    def cancelled(self, m, cid):
+    def cancelled(self, m, cid, queued=False):
         run = mailbox(self.d, m, "run", cid)
         a = age(run + ".alive")
-        return not os.path.exists(run + ".json") or os.path.exists(run + ".cancel") or a is None or a > GONE
+        return (not queued and not os.path.exists(run + ".json")) or os.path.exists(run + ".cancel") or a is None or a > GONE
+
+    def confirm_start(self, m, cid, attempt):
+        """Commit launch to one attempt. Only its idempotent HTTP retry can be acknowledged again."""
+        run = mailbox(self.d, m, "run", cid)
+        with self.lock:
+            if self.cancelled(m, cid) or os.path.exists(run + ".rc"):
+                return False
+            try:
+                with open(run + ".started", "rb") as f:
+                    if f.read() != attempt:
+                        return False
+            except FileNotFoundError:
+                write_atomic(run + ".started", attempt)
+            return not self.cancelled(m, cid)
 
     def prune(self):
         """Drop finished or abandoned commands' files (their caller is gone for an hour), and inbox entries nobody claimed."""
@@ -382,6 +422,7 @@ class Call:
         self.d, self.m, self.cmd, self.stdin = d, m, cmd, stdin
         self.id = secrets.token_hex(12)
         self.run_ = mailbox(d, m, "run", self.id)
+        self.input_error = None
 
     def fail(self, msg):
         sys.stderr.write(f"xssh: {self.m}: {msg}\n")
@@ -405,20 +446,20 @@ class Call:
         return False
 
     def pump_stdin(self):
-        fd = os.open(self.run_ + ".in", os.O_WRONLY | os.O_APPEND)
         try:
-            if self.stdin and sys.stdin is not None and not os.isatty(0):
-                while True:
-                    try:
-                        b = os.read(0, 1 << 20)
-                    except OSError:
-                        break
-                    if not b:
-                        break
-                    os.write(fd, b)
-        finally:
-            os.close(fd)
-            touch(self.run_ + ".eof")
+            with open(self.run_ + ".in", "ab", buffering=0) as f:
+                if self.stdin and sys.stdin is not None and not os.isatty(0):
+                    while b := os.read(0, 1 << 20):
+                        buf = memoryview(b)
+                        while buf:
+                            n = f.write(buf)
+                            if not n:
+                                raise OSError("short stdin spool write")
+                            buf = buf[n:]
+            touch(self.run_ + ".eof")  # only a confirmed EOF completes stdin
+        except OSError as e:
+            self.input_error = str(e)
+            touch(self.run_ + ".cancel")
 
     def cleanup(self):
         for f in os.listdir(os.path.dirname(self.run_)):
@@ -434,6 +475,11 @@ class Call:
 
     def give_up(self, *_):
         touch(self.run_ + ".cancel")
+        try:
+            os.unlink(mailbox(self.d, self.m, "inbox", self.id + ".json"))
+        except FileNotFoundError:
+            if os.path.exists(self.run_ + ".started"):
+                os.write(2, b"xssh: cancellation requested after launch confirmation; outcome unknown\n")
         os._exit(255)
 
     def run(self):
@@ -461,10 +507,11 @@ class Call:
 
     def stream(self):
         start, offs, beat, pause = time.time(), {"out": 0, "err": 0}, 0, 0.02
-        inbox = mailbox(self.d, self.m, "inbox", self.id + ".json")
         while True:
             now = time.time()
-            if now - beat > 5:
+            if self.input_error is not None:
+                return self.fail(f"stdin transfer failed: {self.input_error}")
+            if now - beat > min(5, GONE / 3):
                 touch(self.run_ + ".alive")
                 beat = now
             rc = None
@@ -486,13 +533,13 @@ class Call:
                         b = b[os.write(fd, b):]
             if rc is not None:
                 return rc
-            if os.path.exists(inbox):
-                if now - start > CLAIM:
-                    os.unlink(inbox)
-                    return self.fail(f"agent did not pick up the command within {int(CLAIM)}s")
-            elif (self.seen_age() or STALE) >= STALE:
+            lease = age(self.run_ + ".started")
+            if lease is None and now - start > CLAIM:
                 touch(self.run_ + ".cancel")
-                return self.fail("agent stopped calling while the command ran")
+                return self.fail(f"no launch confirmation within {int(CLAIM)}s; not replaying")
+            if lease is not None and lease >= STALE:
+                touch(self.run_ + ".cancel")
+                return self.fail("command heartbeat stopped; outcome unknown, not replaying")
             pause = 0.02 if got else min(pause * 1.5, 0.2)
             time.sleep(pause)
 
@@ -616,8 +663,11 @@ def start(name):
 def ages():
     """Machines with agent=True → seconds since their agent last called (None: never). For the pass and hub run."""
     try:
-        M, ag = agent_machines()
-        d = tunnel().srv_dir()
+        _, ag = agent_machines()
+        try:
+            d = tunnel().srv_dir(create=False)
+        except FileNotFoundError:
+            return dict.fromkeys(ag)
     except Exception:  # noqa: BLE001
         return {}
     return {n: age(mailbox(d, n, "seen")) for n in ag}
@@ -630,7 +680,7 @@ def turns(now=None):
     now = time.time() if now is None else now
     try:
         _, ag = agent_machines()
-        d = tunnel().srv_dir()
+        d = tunnel().srv_dir(create=False)
     except Exception:  # noqa: BLE001
         return {}
     out = {}

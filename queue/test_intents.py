@@ -135,6 +135,22 @@ cli("intents", "--drop", str(it_of(k3, "move")["id"]))
 ok("drop of a move that stopped it: the stop is undone", not taskq.stopped_info(k3))
 tq("release", "--worker", "site-res", k3)
 
+# An unclaimed pin is not a promise to undo a later manual stop.
+kpin = "later/pin"
+pin_add = ("add", "--nice", "2", "--recipe", "command", f"key={kpin}", "cmd=true", "env=base", f"out={kpin}", "done=DONE")
+tq(*pin_add)
+assert not cli("move", kpin, "--to", "site-slurm")
+tq("stop", "--why", "manual", kpin)
+ok("wait: a manual stop with an active move pin still settles", kpin in I.only() and kpin not in W.moving())
+tq("rm", kpin)
+tq(*pin_add)
+ok("a re-created key never inherits its predecessor's pin", kpin not in I.only())
+tq("take", "--worker", "site-res", kpin)
+I.run()
+ok("a stale move cannot stop the new task", it_of(kpin, "move")["state"] == "dropped" and not taskq.stopped_info(kpin))
+tq("release", "--worker", "site-res", kpin)
+tq("rm", kpin)
+
 # ---- 3. dry passes, deadline, rm --exp ----
 kd = K[4]
 tq("take", "--worker", "site-res", kd)
@@ -239,7 +255,7 @@ for mode in ("resume", "restop", "replace", "drop", "expiry", "concurrent-drop")
 fixture.read_tables(fixture.exp_tables(dict(numeric="""
 EXPERIMENTS = [dict(id="numbers", recipe="toy", params=dict(ds="X77"), each=dict(frag=[0, 1]),
     after=[dict(name="part", env="base", cmd="true", out="parts/{frag}", done="OK", place="site-res")],
-    group_after=[dict(name="gather", env="base", cmd="echo {frag_list}", out="parts-all", done="OK", inputs=["parts/{frag}"])])]
+    group_after=[dict(name="gather", env="base", cmd="echo {frag_list}", out="results/parts-all", done="OK", inputs=["parts/{frag}"])])]
 """)))
 import advance  # noqa: E402
 import experiments as E  # noqa: E402
@@ -251,7 +267,8 @@ tq("add", "--exp", "numbers")
 derived = [i for i in FC.build().instances.values() if i.step and i.exp == "numbers"]
 ok("group_after expands numeric each; one place is one machine",
    E.place_of("part") == ["site-res"] and derived[-1].step["cmd"] == "echo 0 1" and derived[-1].inputs == ["parts/0", "parts/1"])
-ok("queue the derived steps", not advance.add_steps([dict(nice=1, params=E.queue_params(i)) for i in derived]))
+errors = advance.add_steps([dict(nice=1, params=E.queue_params(i)) for i in derived])
+ok("queue the derived steps", not errors, errors)
 for k in ("adhoc/numbers", "adhoc/numbers_f0"):
     tq("add", "--nice", "0", "--recipe", "command", f"key={k}", "cmd=true", "env=base", f"out={k}", "done=OK")
 for flags, expected in [(("--only", "frag=0"), {"X77/V_save/0", "part/numbers_f0"}),
@@ -265,4 +282,17 @@ for flags, expected in [(("--only", "frag=0"), {"X77/V_save/0", "part/numbers_f0
     ok("rm --exp preview and removal include only owned tasks and derived steps", preview == before - set(keys()) == expected,
        (preview, before - set(keys())))
 
+ok("rm --exp persists even for derived tasks, without dropping frozen definitions",
+   {i.id for i in derived} <= set(E.saved_plan()["external"]))
+tq("add", "--exp", "numbers", "--only", "frag=0")
+step = next(i for i in derived if i.id == "part/numbers_f0")
+p = dict(nice=1, params=E.queue_params(step))
+ok("explicit submission reactivates only the selected branch",
+   step.id not in E.saved_plan()["external"] and "part/numbers_f1" in E.saved_plan()["external"]
+   and not advance.add_steps([p]))
+ok("removing one derived step also blocks stale scheduling-pass inserts",
+   not cli("rm", step.id) and step.id in advance.add_steps([p]) and step.id not in keys())
+tq("add", "--exp", "numbers", "--only", "frag=0")
+ok("rm --exp deactivates a step that has not been queued yet",
+   not cli("rm", "--exp", "numbers") and step.id in E.saved_plan()["external"])
 fixture.finish()

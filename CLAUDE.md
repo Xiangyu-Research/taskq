@@ -94,7 +94,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain), `test_switches.py` (resident plans) |
 | `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
-| `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py` |
+| `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py`, `test_agent_lifecycle.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py` |
 | `monitor/health.py`, `monitor/problems.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |

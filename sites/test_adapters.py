@@ -95,7 +95,7 @@ def setup():
     base = dict(os.environ, HOME=home, PATH=fb + os.pathsep + os.environ["PATH"], TASKQ_REPO=CORE,
                 SETUP_CODE=M.code("site-res") + "/" + proto.BUNDLE_CORE, SETUP_CORE=CORE, TASKQ_TEST_SETUP_BUNDLE=os.path.join(fb, "fake-bundle"))
 
-    def run(me, *args, crontab=None, config=None, project=None, **env):
+    def run(me, *args, crontab=None, config=None, project=None, core=CORE, **env):
         for x in ("crontab.txt", "ssh.argv", "bundle.argv"):
             if os.path.exists(os.path.join(home, x)):
                 os.remove(os.path.join(home, x))
@@ -103,13 +103,28 @@ def setup():
             with open(os.path.join(home, "crontab.txt"), "w") as f:
                 f.write(crontab)
         e = dict(base, TASKQ_MACHINE=me, **({"TASKQ_CONFIG": config} if config else {}), **({"TASKQ_PROJECT": project} if project else {}), **env)
-        r = subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh"), *args], env=e, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["bash", os.path.join(core, "queue", "setup.sh"), *args], env=e, capture_output=True, text=True, timeout=120)
         cron = open(os.path.join(home, "crontab.txt")).read() if os.path.exists(os.path.join(home, "crontab.txt")) else ""
         return r, cron
 
     def clock(me):
         with open(os.path.join(home, ".taskq", "config", f"agent-{me}.clock.json")) as f:
             return json.load(f)
+
+    spaced = os.path.join(home, "scheduler files")
+    os.makedirs(os.path.join(spaced, "queue"))
+    for d in ("sites", "monitor", "sync"):
+        os.symlink(os.path.join(CORE, d), os.path.join(spaced, d))
+    for name in os.listdir(os.path.join(CORE, "queue")):
+        src, dest = (os.path.join(root, "queue", name) for root in (CORE, spaced))
+        if name == "setup.sh":
+            shutil.copy2(src, dest)
+        else:
+            os.symlink(src, dest)
+    r, _ = run("site-res", core=spaced)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert shlex.split(clock("site-res")[0][1])[-1] == os.path.join(spaced, "monitor", "gpu_log.sh")
+    ok("site setup: the real entry point and its saved clock keep the path with spaces intact")
 
     r, cron = run("site-res")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -376,7 +391,7 @@ def slurm_job_ends():
     a, b = r["ends"]
     assert a == dict(job="11", keys=[], state="CANCELLED", why="was cancelled by the system (root) before it started after 45 min in the queue (Priority)",
                      started=False, before=True, cut=None, late=[]), a
-    assert b == dict(job="12", keys=["e/a"], state="TIMEOUT", why="hit its time limit after 72.0 h", started=True, before=False, cut="limit", late=[]), b
+    assert b == dict(job="12", keys=["e/a"], state="TIMEOUT", why="hit its time limit after 72.0 h", started=True, before=False, cut="limit", late=[], inconclusive=["e/a"]), b
     ok("slurm.job_ends: worker jobs followed from squeue (keys: the tasks held while running); those gone are read with one sacct call "
        "(own uid first, Reason when this sacct has it) and told in plain words")
 
@@ -385,7 +400,7 @@ def slurm_job_ends():
                                                                  dict(key="e/late", worker="31", state="claimed", since=t0 - 7200)]),
                     {}, Fake([]), t0)["known"]
     assert k["31"]["since"] == {"e/early": t0 - 3 * day + 600, "e/late": t0 - 7200}, k
-    r = SL.job_ends("site-slurm2", rs([]), k, Fake([("sacct", (0, "UID|1000\n31|TIMEOUT|0:0|x|x|3-00:00:00|None\n"))]), t0 + 60)
+    r = SL.job_ends("site-slurm2", rs([]), k, Fake([("sacct", (0, "UID|1000\n31|TIMEOUT|0:0|x|2001-09-09T01:46:40|3-00:00:00|None\n"))]), t0 + 4 * day)
     assert [(e["cut"], e["keys"], e["late"]) for e in r["ends"]] == [("limit", ["e/early", "e/late"], ["e/late"])], r
     ok("slurm.job_ends: since (when the worker took each task) is kept; at the end, late names the tasks that held the job for under "
        "JOB_LIMIT_FULL of its run time")
@@ -445,6 +460,12 @@ def slurm_topup():
         job["qos"] = old
     ok("QOS at or below the worker claim threshold: flagged at check and excluded from placement and submissions")
     qos = {"long": "1-12:00:00", "normal": "08:00:00"}
+    work = q([tq("a", spec=dict(hours=30))])
+    capacity = {"long": (1, 0, 0), "normal": (1, 0, 0)}
+    assert [x[0] for x in SL.topup_plan(work, capacity, qos)[0]] == ["long"]
+    work["tasks"][0]["spec"]["resumable"] = True
+    assert {x[0] for x in SL.topup_plan(work, capacity, qos)[0]} == {"long", "normal"}
+    ok("only usable allocations are submitted; resumable work still accepts a short allocation")
     p, why = SL.topup_plan(q(), {"long": (10, 216, 0), "normal": (10, 138, 0)}, qos)
     assert p == [] and "full" in why, (p, why)
     ok("topup_plan: old jobs far over the cap, add none")

@@ -126,12 +126,52 @@ c = sqlite3.connect(HD[1])
 c.execute("INSERT INTO claim(name, info, t) VALUES(?, NULL, ?)", (proto.safe(key), old))
 c.commit()
 c.close()
+for bad_info in ("not json", "[]", "{}", '{"worker":"job","beat":"invalid"}'):
+    info = os.path.join(H[1], proto.QUEUE["claims"], proto.safe(key), proto.CLAIM_INFO)
+    with open(info, "w") as f:
+        f.write(bad_info)
+    os.utime(os.path.dirname(info), (old, old))
+    with sqlite3.connect(HD[1]) as conn:
+        conn.execute("UPDATE claim SET info=?", (bad_info,))
+    ok("neither queue reassigns a malformed old claim as an empty directory",
+       all(tq(w, "take", "--worker", "siteZ", key)[0] == 10 for w in (H, HD)))
+os.unlink(info)
+os.utime(os.path.dirname(info), (old, old))
+with sqlite3.connect(HD[1]) as conn:
+    conn.execute("UPDATE claim SET info=NULL")
 a, b = norm(status(H)), norm(status(HD))
 ok("a claim made but never written, an hour old: the same state in both", a == b and a["tasks"][key]["state"] == b["tasks"][key]["state"], (a, b))
 ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", key)[0] == 0
    and status(HD)["tasks"][0]["worker"] == "siteZ")
 
 import qstore  # noqa: E402
+
+# A stopped lock holder may resume with a stale generation in memory. Exercise the
+# commit boundary with the same worker name to make the token the only difference.
+store = qstore.FileStore(H[1])
+worker = dict(token="current", worker="w", since=time.time(), beat=time.time())
+store.claim_put(key, worker)
+with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", H[1]):
+    with patch.object(qstore, "open", side_effect=PermissionError("retry"), create=True):
+        ok("a transient info read failure does not permit reclamation", taskq.claim_state(key, None)[0] == "claimed")
+    for op in ("beat", "release", "missing"):
+        stale = dict(worker, token="old")
+        with patch.object(taskq, "claim_info", return_value=stale):
+            try:
+                taskq.main([op, "--worker", "w", "--token", "old", key])
+            except SystemExit as e:
+                assert "claim changed" in str(e), e
+            else:
+                raise AssertionError("stale generation accepted")
+        ok(f"stale {op} cannot modify a successor or its markers",
+           store.claim(key) == worker and not store.get("released", key) and not store.get("inputs", key))
+    with taskq.Lock() as writer:
+        with writer.fence():
+            try:
+                with taskq.Lock().fence():
+                    raise AssertionError("simultaneous claim publication and takeover")
+            except BlockingIOError:
+                ok("publication and stale-lock takeover exclude each other", True)
 
 claims = qstore.DbStore(HD[1])
 

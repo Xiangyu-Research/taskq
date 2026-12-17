@@ -87,6 +87,14 @@ msgs = SW.prune(now + 120)
 ok("prune: removes what ended, with an event", len(msgs) == 1 and evs()[-1]["kind"] == "expired" and SW.all_rows() == [],
    (msgs, SW.all_rows()))
 
+stale = SW.put("pause", "site-slurm", "on", until=now + 20, now=now)
+replacement = SW.put("pause", "site-slurm", "on", until=now + 600, now=now + 10)
+n = len(evs())
+with patch.object(SW, "all_rows", return_value=[stale]):
+    ok("prune: the same switch renewed after the snapshot survives", SW.prune(now + 25) == [])
+ok("no expiry event for a renewed switch", len(evs()) == n and SW.get("pause", "site-slurm", now + 25) == replacement)
+SW.drop("pause", "site-slurm")
+
 # 2. other readers
 import qstore  # noqa: E402
 st = qstore.DbStore()

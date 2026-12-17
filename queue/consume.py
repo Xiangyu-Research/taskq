@@ -164,6 +164,7 @@ class Run:
         self.outdir, self.safe, self.jtag = outdir or "", safe or proto.safe(key), jtag or ""
         self.stalled, self.why, self.sid = stalled, why or "", sid
         self.ended, self.rc = False, None
+        self.sid_fd = None  # pending launch, never handed to new code
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
 
@@ -414,7 +415,8 @@ class Worker:
         if now - r.sampled < min(limit, 60):
             return
         r.sampled = now
-        pids = set(tree(r.pid))
+        # The wrapper's watchdog and background input copy are not training.
+        pids = {pid for pid, st in procs() if st[3] == r.sid and st[0] != "Z"} if r.sid else set()
         signature = []
         for pid in sorted(pids):
             st = C.proc_stat(pid)
@@ -433,7 +435,7 @@ class Worker:
                     signature.append(os.stat(path).st_mtime_ns)
                 except OSError:
                     pass
-        if not signature or r.activity is None or signature != r.activity:
+        if signature != r.activity:
             r.active_at = now
         r.activity = signature
         if now - r.active_at >= limit and self.device == "gpu":
@@ -476,18 +478,32 @@ class Worker:
     def sid_of(self, r):
         if r.sid:
             return
+        if r.sid_fd is not None:
+            try:
+                raw = os.read(r.sid_fd, 64)
+            except BlockingIOError:
+                return  # startup pending; the worker must retain this slot and claim
+            os.close(r.sid_fd)
+            r.sid_fd = None
+            if raw.strip().isdigit() and int(raw) > 1:
+                r.sid = int(raw)
+                return
+        if r.ended:
+            return
+        # Older bundles handed over without a session id.
         for p, st in procs():
             if st[1] == r.pid and st[3] == p:
                 r.sid = p
                 return
 
     def alive(self, r):
-        return not self.ended(r) or session_alive(r.sid)
+        ended = self.ended(r)
+        self.sid_of(r)
+        return not ended or r.sid_fd is not None or session_alive(r.sid)
 
     def stop_tree(self, r, sig=signal.SIGTERM):
         """Signal the training's process group and session first, then run_task.sh and anything outside the session along the process tree."""
-        if not r.ended:
-            self.sid_of(r)
+        self.sid_of(r)
         if isinstance(r.sid, int) and r.sid > 1:  # killpg(1) is kill(-1): every process of the account
             try:
                 os.killpg(r.sid, sig)
@@ -609,7 +625,7 @@ class Worker:
     # ---------- starting training ----------
     def can_add(self):
         """→ (whether another task can be claimed, what blocks it); with training running the reason goes to why_not."""
-        n = len(self.runs)
+        n = len(self.runs) + len(self.zomb)
         self.why_not = ""
         if n >= self.slots:
             self.why_not = f"already {n} running"
@@ -629,7 +645,12 @@ class Worker:
         key, args, tok = lines
         self.tok[key] = tok
         for pname, f in self.hooks("before_start"):
-            self.guard(pname, "before_start", f, self)
+            _, ready = self.guard(pname, "before_start", f, self)
+            if ready is False:  # an explicit veto, not an optional hook's absent return
+                say(f"{pname} is not ready; releasing {key} without starting it")
+                self.tq("release", key)
+                self.later[key] = time.time() + self.POLL
+                return
         V = proto.RUN_VARS
         env = dict(os.environ, **{V["key"]: key, V["jobtag"]: jt, V["part"]: "1", V["cpus"]: str(self.task_cpus)})
         for pname, f in self.hooks("env"):
@@ -645,12 +666,22 @@ class Worker:
                 f.write(arg)
                 f.flush()
                 f.seek(0)
-                proc = subprocess.Popen(["bash", RUN_TASK, "--stdin"], stdin=f, env=env)
+                rd, wr = os.pipe()
+                try:
+                    os.set_blocking(rd, False)
+                    env["TASKQ_SESSION_FD"] = str(wr)
+                    proc = subprocess.Popen(["bash", RUN_TASK, "--stdin"], stdin=f, env=env, pass_fds=(wr,))
+                except BaseException:
+                    os.close(rd)
+                    raise
+                finally:
+                    os.close(wr)
         except (OSError, ValueError, TypeError) as e:  # TypeError: an env hook put in a value that is not a string
             say(f"!! {key}: cannot start run_task.sh ({type(e).__name__}: {e}); releasing and recording a failure")
             self.fail(key, f"cannot start run_task.sh: {type(e).__name__}: {e}", 0)
             return
         r = Run(proc.pid, key, proc=proc, jtag=jt)  # registered before anything else can fail: the run is always followed
+        r.sid_fd = rd
         self.runs[proc.pid] = r
         self.changed = int(time.time())
         say(f"started {key} (pid {proc.pid})")  # the task name only: the spec does not go into logs either
@@ -674,6 +705,9 @@ class Worker:
         now = time.time()
         self.later = {k: t for k, t in self.later.items() if t > now}
         res = ["--cpus", str(self.task_cpus)]
+        # Pass the deadline privately, leaving worker-next arguments compatible
+        # with an older queue. Zero permits only resumable or untimed work.
+        env = dict(os.environ, TASKQ_ALLOC_END=str(int(self.end))) if getattr(self, "get_end", None) else None
         if self.mem_mb > 0:
             res += ["--mem-mb", str(self.mem_mb // self.slots)]
         if self.gpu_gb:
@@ -682,7 +716,7 @@ class Worker:
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),
                "--exclude", *self.excl, *self.later]
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         except OSError as e:
             return 127, "", str(e)
         return p.returncode, p.stdout, p.stderr
@@ -739,6 +773,8 @@ class Worker:
 
     def switch(self, head):
         """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
+        if any(r.sid_fd is not None for r in self.all_runs()):
+            return False  # do not lose the launch handshake across exec
         core = self.new_core()
         if not core:
             return False
@@ -765,8 +801,9 @@ class Worker:
     # ---------- main loop ----------
     def reap(self, now):
         for pid, r in list(self.runs.items()):
-            if not self.ended(r):
-                self.sid_of(r)
+            ended = self.ended(r)
+            self.sid_of(r)
+            if not ended or r.sid_fd is not None:
                 continue
             if r.stalled and session_alive(r.sid):
                 continue
@@ -781,7 +818,7 @@ class Worker:
             # every stop this worker sends is marked on the run above (why stall / lost, stalled) or released where it is sent (shutdown,
             # taskq stop); a signal death from here on came from elsewhere (an out-of-memory killer, an admin, ...) and counts as a
             # failure, so a task killed every time reaches the failure limit instead of being retried forever
-            elif session_alive(r.sid) and (rc is None or rc > 128):
+            elif session_alive(r.sid):
                 subprocess.run(["pkill", "-TERM", "-s", str(r.sid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if rc is None:
                     say(f"{key} ended during the code switch (exit code not received) but training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
@@ -789,6 +826,7 @@ class Worker:
                 else:
                     say(f"{key}'s run_task.sh was killed ({signame(rc) or f'exit code {rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
                     r.why = "signal"
+                r.stalled = now
                 self.zomb[pid] = r
                 self.exclude(key)
             elif rc is None:
@@ -816,15 +854,13 @@ class Worker:
                 say(f"{key} training failed (run_task.sh exit code {rc}); releasing and recording a failure")
                 extra = ""
                 if rc == X["run_bad"]:
-                    try:
-                        with open(self.task_log(r), errors="replace") as f:
-                            last = (f.read().rstrip("\n").split("\n") or [""])[-1]
-                        extra = (": " + re.sub(r"^[-0-9: ]*", "", last))[:300] if last else ""
-                    except OSError:
-                        pass
+                    last = next((line for line in reversed(C.tail_lines(self.task_log(r))) if line), "")
+                    extra = (": " + re.sub(r"^[-0-9: ]*", "", last))[:300] if last else ""
                 self.fail(key, f"exit code {rc}{extra}", ran, r)
         for pid, r in list(self.zomb.items()):
             if self.alive(r):
+                if r.stalled and now - r.stalled >= self.STOP_WAIT:
+                    self.stop_tree(r, signal.SIGKILL)
                 continue
             del self.zomb[pid]
             if r.why == "lost":
@@ -841,7 +877,7 @@ class Worker:
         for pid, r in list(self.runs.items()):
             if r.stalled:
                 if now - r.stalled >= self.GIVEUP:
-                    say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); claiming other tasks for now, still heartbeating, releasing once it stops")
+                    say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops")
                     self.exclude(r.key)
                     self.zomb[pid] = self.runs.pop(pid)
                 elif now - r.stalled >= self.GIVEUP // 3:
@@ -951,6 +987,8 @@ class Worker:
                     self.switch(head)
                     changed = self.code_changed(head)
                 d = self.idle_wait(why, now, err_since)
+                if d is None and self.zomb:
+                    d = self.POLL  # a plugin cannot give a live session's slot back
                 if d is None:
                     break
                 self.nap(d)

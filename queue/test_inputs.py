@@ -61,7 +61,7 @@ def real_of(root, k, r):
 
 
 def loc(root, r):
-    return os.path.join(root, "data", "in", "ds1", r)
+    return I.local(root, "in/ds1/" + r, I.look(os.path.join(V, r))[2])
 
 
 for paths, code, detail in (
@@ -85,6 +85,12 @@ rc, out, err = run("prepare", DATA, "k1", "", V)
 os.remove(os.path.join(V, "sub", "dangling"))
 ok("input check: a link in the data dir whose target is gone → exit 4 and names it", rc == 4 and "dangling" in err)
 
+loop = os.path.join(V, "sub", "loop")
+os.symlink(V, loop)
+rc, out, err = run("prepare", DATA, "k1", "", V)
+os.unlink(loop)
+ok("input check: a directory cycle refuses the whole input", rc == 4 and "loop" in err)
+
 # local private view (fake squeue: job 5 has ended)
 BIN = os.path.join(T, "bin")
 os.makedirs(BIN)
@@ -99,15 +105,17 @@ env = dict(NOENV, PATH=BIN + ":" + os.environ["PATH"])
 # local copy (other size, the original's mtime) and a stale one (right size, other mtime)
 os.makedirs(os.path.dirname(loc(L7, "sub/c0.b2nd")))
 os.chmod(L7, 0o700)
-stale = loc(L7, f"sub/c0.b2nd.{fixture.dead_pid()}.tmp")
-running = loc(L7, f"sub/c0.b2nd.{os.getpid()}.tmp")
+stale = loc(L7, "sub/c0.b2nd") + f".{fixture.dead_pid()}.tmp"
+running = loc(L7, "sub/c0.b2nd") + f".{os.getpid()}.tmp"
 for p in (stale, running):
     open(p, "w").write("half")
 part, wrong = loc(L7, "sub/c1.b2nd"), loc(L7, "sub/c2.b2nd")
+for p in (part, wrong):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
 open(part, "wb").write(files["sub/c1.b2nd"][:100])
 open(wrong, "wb").write(bytes(len(files["sub/c2.b2nd"])))
 for p, r in ((part, "sub/c1.b2nd"), (wrong, "sub/c2.b2nd")):
-    os.chmod(p, 0o600)
+    os.chmod(p, 0o400)
 os.utime(part, ns=(mt(os.path.join(V, "sub/c1.b2nd")),) * 2)
 os.utime(wrong, ns=(mt(os.path.join(V, "sub/c2.b2nd")) + 10 ** 9,) * 2)
 
@@ -171,6 +179,33 @@ ok("other job: a copy with another mtime or writable by others is not hard-linke
    all(ino(loc(L8, r)) != ino(loc(L7, r)) and open(loc(L8, r), "rb").read() == files[r] and mt(loc(L8, r)) == mt(os.path.join(V, r))
        and mode(loc(L8, r)) & 0o022 == 0 for r in ("sub/c4.b2nd", "sub/c5.b2nd"))
    and all(os.readlink(at(L8, "k8", r)) == loc(L8, r) for r in files))
+
+# Same path, size and exact mtime are not content identity. A new version must not change existing views.
+alt_data = os.path.join(T, "alternate")
+alt = os.path.join(alt_data, "in", "ds1", "dataset.json")
+os.makedirs(os.path.dirname(alt))
+open(alt, "wb").write(b'{"a": 9}')
+os.utime(alt, ns=(mt(dj),) * 2)
+for root, key in ((L7, "alt7"), (L8, "alt8")):
+    run("prepare", alt_data, key, root, alt, env=env)
+    ok("different sources with identical metadata: the previous cache entry is not used",
+       open(at(root, key, "dataset.json"), "rb").read() == b'{"a": 9}')
+    run("copy", root, key, env=env)
+    ok("copying the second source keeps existing views isolated",
+       open(at(root, key, "dataset.json"), "rb").read() == b'{"a": 9}'
+       and open(at(L7, "k3", "dataset.json"), "rb").read() == b'{"a": 2}')
+# A matching, read-only candidate with wrong bytes must not be shared with another job.
+damaged = real_of(L7, "alt7", "dataset.json")
+os.chmod(damaged, 0o600)
+open(damaged, "wb").write(b'{"a": 0}')
+os.utime(damaged, ns=(mt(alt),) * 2)
+os.chmod(damaged, 0o400)
+L99 = os.path.join(TMP, "taskq_stage_99")
+squeue(7, 8, 99)
+run("prepare", alt_data, "alt99", L99, alt, env=env)
+rc, out, err = run("copy", L99, "alt99", env=env)
+ok("another job: verify bytes, not just source identity, size and mtime",
+   "new 1" in out and open(at(L99, "alt99", "dataset.json"), "rb").read() == b'{"a": 9}')
 
 # the written copy does not match the bytes read (MD5): not used, the view keeps reading the original
 TMP2 = os.path.join(T, "tmp2")

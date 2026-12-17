@@ -222,7 +222,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | `taskq hub poke` | ask taskq hub run for a scheduling pass now (`--wait`: until it has run, also while another pass holds the lock, then print how it ended) |
 | `taskq path` | show account paths, or print one (`[NAME] [--machine MACHINE]`) |
 | `taskq machines` | machine table (get, names, activate, show, ...) |
-| `taskq self update` | fast-forward a clean checkout to origin/main (up to 5 fetch attempts) |
+| `taskq self update` | preflight the pinned revision, then fast-forward a clean checkout to origin/main (up to 5 fetch attempts) |
 | `taskq self version` | version |
 | `taskq self test` | run every core test (own temp HOME, several at once, result table) |
 | `taskq self export` | snapshot a trusted project into a new directory for review and migration |
@@ -295,7 +295,7 @@ Exit codes (`proto.EXIT`):
 | `queue/run_task.sh` | 0 done; 1 training failed; 2 bad spec or env; 3 command exited normally but training did not finish; 4 missing inputs (did not start); 5 disk unreadable, cannot tell whether training finished (its worker releases it and leaves it for `UNREADABLE_WAIT`); 143 got SIGTERM |
 | `queue/spec.py done` | 0 done; 1 not done; 2 bad spec; 5 data dir unreadable |
 | `taskq internal pass` | 76 another pass holds the pass lock (`taskq hub run` tries again shortly) |
-| `taskq hub get` | 0 the document; 2 bad request (unknown, repeated or missing parameter); 4 not found (no such document, or nothing under that parameter) |
+| `taskq hub get` | 0 the document; 2 bad request (unknown, repeated or missing parameter); 4 not found (no such document, or nothing under that parameter); 5 cannot confirm because the queue is unreadable |
 | `taskq hub poke --wait` | 0 the pass ran and succeeded; 1 it failed, `taskq hub run` is not up or stopped, or no pass ran in time |
 | external commands the scheduler runs | 124 timeout or failed to start |
 | `taskq check` | 0 no problems; 1 problems |

@@ -18,11 +18,11 @@ RUN set -eu; for u in $(getent passwd "$TASKQ_UID" | cut -d: -f1); do userdel -r
     useradd -u "$TASKQ_UID" -g "$TASKQ_GID" -d "$TASKQ_HOME_DIR" -m -s /bin/bash "$TASKQ_USER"
 
 COPY entry.sh /usr/local/bin/taskq-hub
-RUN chmod 755 /usr/local/bin/taskq-hub
+RUN chmod 755 /usr/local/bin/taskq-hub && ln -s taskq-hub /usr/local/bin/taskq
 
 USER $TASKQ_UID:$TASKQ_GID
 WORKDIR $TASKQ_HOME_DIR
-ENV PATH=$TASKQ_HOME_DIR/.local/bin:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/usr/local/bin:$TASKQ_HOME_DIR/.local/bin:/usr/bin:/bin
 
 HEALTHCHECK --interval=60s --timeout=30s --start-period=15m --retries=3 CMD ["taskq-hub", "check"]
 ENTRYPOINT ["taskq-hub"]

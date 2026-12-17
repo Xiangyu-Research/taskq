@@ -393,6 +393,12 @@ rc2, _, out2 = tq3("add", "--nice", "5", "--recipe", "command", "key=toy/a", "cm
 check("add --recipe with the same name: same spec -> skipped; different spec -> reported, exit code 2, original unchanged",
       rc == 0 and "exists, skipped" in out and rc2 == 2 and "different spec" in out2
       and next(x for x in records(TQ3) if x["key"] == "toy/a")["params"]["cmd"] == "python3 -c 1")
+assert tq3("stop", "toy/a")[0] == 0
+for command in ("resume", "retry", "forget", "input-ok"):
+    rc, _, err = tq3(command, "toy__a")
+    check(f"{command}: a different key with the same encoded name cannot clear markers",
+          rc == taskq.REFUSED and "file name" in err and os.path.isfile(os.path.join(TQ3, "stopped", "toy__a")))
+assert tq3("resume", "toy/a")[0] == 0
 check("same_file: two keys in one batch mapping to the same file name are caught", taskq.same_file(["x/y", "x__y"], set()) and not taskq.same_file(["x/y"], {"x/y"}))
 rc, out, _ = tq3("next", "--worker", "700", "--envs", "base,alt")
 lines = out.splitlines()
@@ -467,6 +473,16 @@ rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/ne", "
 rc, out, _ = tq3("next", "--worker", "716", "--envs", "", "--device", "cpu")
 check("next: a task without env is claimed by a worker with no env ready", rc == 0 and out.startswith("toy/ne\n"))
 
+for done in ("[]", '["DONE"]'):
+    rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/csv", "cmd=true",
+                     "env=base,stats", "out=toy/csv", "done=" + done, "archive=false", "device=cpu")
+    check("add: a runnable command must declare at least one done marker", (rc == 0) == (done != "[]"))
+rc, out, _ = tq3("show", "--json", "toy/csv")
+check("show: archive=false is false, comma-separated envs are separate requirements",
+      rc == 0 and json.loads(out.split("@@JSON ")[1])["archive"] is False)
+rc, out, _ = tq3("next", "--worker", "717", "--envs", "base,stats", "--device", "cpu")
+check("next: a worker with both envs claims the command", rc == 0 and out.startswith("toy/csv\n"))
+
 # do not claim when the main data dir cannot be read
 # add without --nice: --exp uses the table's nice, anything else is an error (a separate queue, does not affect the above)
 TQ3B = os.path.join(T, "taskq3b")
@@ -536,6 +552,8 @@ check("half claim: one just made (within 5 minutes) counts as being claimed, not
 rc, out = tq5("take", "--worker", "res-host", k5)
 check("half claim: take does not take a fresh one either", rc == 10)
 os.utime(half, (time.time() - 600,) * 2)
+with patch.object(taskq, "TQ", TQ5):
+    check("a recent log protects even a half claim", taskq.claim_state(k5, 1)[0] == "claimed")
 rc, out = tq5("status")
 check("half claim: one made 10 minutes ago counts as expired", "stale" in out or "expired" in out or "incomplete" in out)
 rc, out = tq5("next", "--worker", "901", "--envs", ALL)
@@ -919,6 +937,7 @@ tqs = runner(ENVS_, "split")
 
 
 sp_a = S.sendable(S.resolve("command", S.parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
+sp_a["hours"] = 8
 sp_b = S.sendable(S.resolve("toy", dict(ds="D101_alpha", frag="2")))
 rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", stdin=json.dumps([sp_a, sp_b]))
 ts = {t["key"]: t for t in records(TQS)}
@@ -928,7 +947,9 @@ check("add --spec-stdin: records the spec, keeps recipe and params too (workers 
 check("sendable: drops fields that only mean something on the hub", not set(S.SENT_DROP) & set(sp_a))
 nop = dict(ENVS_, TASKQ_PLUGINS=os.path.join(T, "no_plugins"))  # no recipe or experiment table plugins there
 os.makedirs(nop["TASKQ_PLUGINS"], exist_ok=True)
-rc, out, err = tqs("next", "--worker", "s1", "--envs", "stats", env=nop)
+rc, out, err = tqs("next", "--worker", "short", "--envs", "stats", env=dict(nop, TASKQ_ALLOC_END=str(int(time.time() + 7200))))
+check("next: a short allocation skips an eight-hour task that cannot resume", rc == taskq.NOTHING and not out)
+rc, out, err = tqs("next", "--worker", "s1", "--envs", "stats", env=dict(nop, TASKQ_ALLOC_END=str(int(time.time() + 30000))))
 lines = out.splitlines()
 check("next: a task with a spec gives run_task.sh --spec <JSON>, without looking up the recipe", rc == 0 and lines[0] == "sp/a" and lines[1].startswith("--spec ")
       and json.loads(__import__("shlex").split(lines[1])[1])["key"] == "sp/a")

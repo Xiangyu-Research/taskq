@@ -651,6 +651,16 @@ class Self(unittest.TestCase):
         self.assertEqual(os.path.realpath(os.path.join(HOME, ".claude", "skills", "taskq-check")), os.path.join(dest, "skills", "taskq-check"),
                          "install links the installed copy's skills")
         shutil.rmtree(os.path.join(HOME, ".claude"))
+        # A bad release must never become the source of a subsequent scheduling pass.
+        Path(origin, "bin/taskq").write_text("raise SystemExit(1)\n")
+        g("commit", "-qam", "unloadable release")
+        bad = taskq("self", "update", exe=link, env=env)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("preflight", bad.stderr)
+        self.assertEqual(taskq("self", "version", exe=link).stdout.strip(), v2)
+        for ref in ("HEAD", "refs/remotes/origin/main"):
+            self.assertEqual(g("-C", dest, "rev-parse", "--short", ref).stdout.strip(), v2)
+        self.assertFalse(g("-C", dest, "for-each-ref", "refs/taskq-check").stdout.strip())
 
     def test_skills_are_well_formed(self):
         root = os.path.join(CORE, "skills")

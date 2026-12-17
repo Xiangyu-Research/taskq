@@ -130,7 +130,19 @@ with patch.object(O, "part_index", side_effect=AssertionError("progress does not
     rows = O.build(s, progress_only=True)
 ok("progress rows match the full overview", rows == [
     dict(key=k, state=(t["queue"] or {}).get("state"), progress=t["progress"], site=t["where"] or (t["copy"] or {}).get("source"),
-         data=dict(epochs=(t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for k, t in T.items()])
+         data=dict(epochs=None if k == A else (t["copy"] or {}).get("epochs"), total=t["total"], word=t["word"])) for k, t in T.items()])
+ok("a sending task retains its historical copy, not its progress", T[A]["copy"]["epochs"] == 200 and T[A]["progress"] is None)
+claim = s["taskq"]["hub"]["tasks"][1]
+claim["claim_token"] = "new"
+record = relay["relay-site-res"]["tasks"][A]
+for token, expected in [("old", None), (None, None), ("new", 0.1)]:
+    record.update(prog(epochs=100), claim_token=token, state="claimed")
+    full = next(t for t in O.build(s, relay=relay)["tasks"] if t["key"] == A)
+    row = next(t for t in O.build(s, relay=relay, progress_only=True) if t["key"] == A)
+    ok(f"claim generation {token}: use current progress only, retain best copy separately",
+       full["copy"]["epochs"] == 200 and full["progress"] == expected and row["progress"] == expected
+       and row["site"] == "site-res" and row["data"]["epochs"] == (100 if expected else None)
+       and full["word"] == (O.TS.RUNNING if expected else O.TS.SENDING), (full, row))
 logs = [dict(name=n) for n in ("t__1_part1.log", "t__v__2_part1.log", "t__old__job_part3.log", "other__2_part1.log")]
 duplicate = dict(name=logs[0]["name"], trained=False)
 parts = O.part_index([dict(seglogs=logs), dict(seglogs=[duplicate])], {"t", "t__v"})

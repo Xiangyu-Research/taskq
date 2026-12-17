@@ -164,7 +164,14 @@ with patch.object(G.time, "time", lambda: now):
         ok("<base>.mib holds the pad size", open(base + ".mib").read().strip() == str(45 * 1024))
         ok("no new-training signal yet: no <base>.ready", not os.path.exists(base + ".ready"))
         open(base + ".start", "w").close()
-        tick(10, start=True)
+        with patch.object(b, "mem", side_effect=RuntimeError("no reading")):
+            tick(10, start=True)
+        ok("a failed memory query does not publish ready or consume the request",
+           filled(b.used()) and not os.path.exists(base + ".ready"))
+        with patch.object(b, "empty_cache", side_effect=RuntimeError("cache busy")):
+            p.step()
+        ok("a failed release does not publish ready either", not os.path.exists(base + ".ready"))
+        p.step()
         ok("new-training signal: drop to floor (42GB) only, not below", at_floor(b.used()) and any("new training starting" in x for x in logs))
         ok("writes <base>.ready after making room", open(base + ".ready").read().strip() == str(now - 5))
         ok("leaves about 39GB for the new training", 81920 - b.used() >= 38000)

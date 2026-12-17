@@ -122,6 +122,10 @@ def main(argv):
     except ValueError as e:
         print(f"taskq notify: --data: {e}", file=sys.stderr)
         return 2
+    if not isinstance(extra, dict):
+        print("taskq notify: --data must be a JSON object", file=sys.stderr)
+        return 2
+    data = dict(extra, title=a.title or f"{name()} job", priority=a.priority)
     import db as D
     if cfg.refuse_in_task("notify", D.path()):
         return proto.EXIT["no_queue"]
@@ -131,7 +135,7 @@ def main(argv):
         print(f"taskq notify: push failed: {e}", file=sys.stderr)
         return 1
     import events
-    events.add("notify", text, kind=a.kind, data=dict(extra, title=a.title or f"{name()} job", priority=a.priority))
+    events.add("notify", text, kind=a.kind, data=data)
     return 0
 
 

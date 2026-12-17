@@ -126,7 +126,8 @@ if (( ${#TASK_INPUTS[@]} )); then
     elif (( rc == 0 )) && [[ -n $V ]]; then
         TASK_INPUTS_ROOT=$V
         if [[ $V != "$DATA" ]]; then
-            python3 "$HERE/inputs.py" copy "$LROOT" "$TASK_SAFE" >> "$LOG" 2>&1 &
+            ( [[ -z ${TASKQ_SESSION_FD:-} ]] || exec {TASKQ_SESSION_FD}>&-
+              exec python3 "$HERE/inputs.py" copy "$LROOT" "$TASK_SAFE" ) >> "$LOG" 2>&1 &
             CPID=$!
             echo "$(ts) inputs read from $V (copying to local disk in the background)" | tee -a "$LOG"
         fi
@@ -137,8 +138,24 @@ fi
 export TASK_INPUTS_ROOT
 trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
 # own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
-( task_env; eval "$ACT" && cd "$RUN_DIR" && export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH" && exec setsid -w bash -c "$TASK_CMD" ) >> "$LOG" 2>&1 < /dev/null &
+( task_env; eval "$ACT" && cd "$RUN_DIR" || exit 1
+  export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH"
+  # Publish the actual session id before running user code. A dead wrapper can no
+  # longer hide its already orphaned training between worker polls.
+  exec setsid -w bash -c '
+    if [[ -n ${TASKQ_SESSION_FD:-} ]]; then
+        printf "%s\n" "$$" >&"$TASKQ_SESSION_FD" || exit 1
+        exec {TASKQ_SESSION_FD}>&-
+        unset TASKQ_SESSION_FD
+    fi
+    exec bash -c "$1"
+  ' bash "$TASK_CMD"
+) >> "$LOG" 2>&1 < /dev/null &
 train_pid=$! train_up=1
+if [[ -n ${TASKQ_SESSION_FD:-} ]]; then
+    exec {TASKQ_SESSION_FD}>&-
+    unset TASKQ_SESSION_FD
+fi
 watch_boss "$train_pid" > /dev/null 2>&1 < /dev/null & WPID=$!
 wait "$train_pid"; rc=$?; train_up=
 kill "$WPID" 2> /dev/null; WPID=

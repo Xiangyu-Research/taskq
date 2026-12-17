@@ -77,11 +77,46 @@ def destinations(sp):
     """Return the candidates in preference order and the job limits that disqualified other machines.
     A checkpoint pattern allows scheduling across jobs. Actual progress still needs a checkpoint on disk."""
     names = places(sp)
-    h = sp.get("hours")
-    if not h or sp.get("resumable") or sp.get("resume"):
+    seconds = S.uninterrupted_seconds(sp)
+    if not seconds:
         return names, {}
-    limits = {n: limit for n in names if (limit := job_hours(n)) is not None and float(h) > limit}
+    limits = {n: limit for n in names if (limit := job_hours(n)) is not None and seconds > limit * 3600}
     return [n for n in names if n not in limits], limits
+
+
+def environment(name, sp, available):
+    """Missing workspace builds, and any environment that this machine cannot supply."""
+    miss = set(S.envs_of(sp)) - set(available)
+    ws = {e for e in miss if proto.is_ws_env(e)}
+    if miss - ws:
+        return ws, f"env {', '.join(sorted(miss - ws))} not ready"
+    have = (M.MACHINES.get(name) or {}).get("envs") or {}
+    for e in sorted(ws):
+        base = M.spec_base(e)
+        if base and base not in have:
+            return ws, f"env {e} builds on {base}, which is not among its envs"
+    return ws, ""
+
+
+def routing_key(sp):
+    """Static constraints that affect destinations. No per-pass state belongs in this key."""
+    return (kind_of(sp), *(tuple(sp[f]) if sp.get(f) is not None else None for f in ("step_place", "place")),
+            S.uninterrupted_seconds(sp))
+
+
+def static_options(sp, memo=None):
+    """Sites -> matching workers under configuration alone. Never infer live capacity from this."""
+    key = (routing_key(sp), tuple(S.envs_of(sp)), tuple(sorted((sp.get("res") or {}).items())))
+    if memo is not None and key in memo:
+        return memo[key]
+    result = {}
+    for n in destinations(sp)[0]:
+        fits, _ = eligible(n, sp)
+        if fits and not environment(n, sp, M.machine(n).get("envs") or {})[1]:
+            result[n] = fits
+    if memo is not None:
+        memo[key] = result
+    return result
 
 
 def long_why(sp, lims):
@@ -172,15 +207,9 @@ class Site:
                 return Why("worker", why or f"no {k} worker")
             if all(w in self.drained for w in names):
                 return Why("drained", f"matching {k} workers drained ({self.drained[names[0]]})")
-        envs = S.envs_of(sp)
-        miss = set(envs) - self.envs
-        ws = {e for e in miss if proto.is_ws_env(e)}
-        if miss - ws:
-            return Why("env", f"env {', '.join(sorted(miss - ws))} not ready")
-        have = (M.MACHINES.get(self.name) or {}).get("envs") or {}
-        nob = sorted(e for e in ws if M.spec_base(e) and M.spec_base(e) not in have)
-        if nob:
-            return Why("env", f"env {nob[0]} builds on {M.spec_base(nob[0])}, which is not among its envs")
+        ws, issue = environment(self.name, sp, self.envs)
+        if issue:
+            return Why("env", issue)
         swap = None
         if self.room[k] <= 0:
             swap = next((x for x in self.idle.get(k, []) if x["nice"] > t["nice"]), None)
@@ -245,8 +274,7 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
     def one(t):
         key, sp = t["key"], t["spec"]
         k = kind_of(sp)
-        route = (k, *(tuple(sp[f]) if sp.get(f) is not None else None for f in ("step_place", "place")),
-                 sp.get("hours"), bool(sp.get("resume") or sp.get("resumable")))
+        route = routing_key(sp)
         if route not in routes:
             routes[route] = destinations(sp)
         opts, limits = routes[route]

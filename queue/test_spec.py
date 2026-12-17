@@ -88,6 +88,13 @@ g0 = S.resolve("command", G)
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
    g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
    and g0["place"] is None and g0["inputs"] == [])
+for flag, want in (("false", False), ("TRUE", True), ("0", False), ("1", True)):
+    p = S.parse_kv([f"archive={flag}", "env=base, alt"])
+    sent = S.sendable(S.resolve("command", {**G, **p}))
+    ok(f"archive={flag} is a boolean on submission and reading older specs",
+       sent["archive"] is want and S.outputs({**sent, **p})["archive"] is want)
+    ok("comma-separated env names reach the worker in order",
+       sent["env"] == ["base", "alt"] and S.envs_of(S.from_sent({**sent, **p})) == ["base", "alt"])
 invalid = {
     "key": ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"),
     "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus="many"), dict(mem="lots"),
@@ -95,7 +102,9 @@ invalid = {
     "device": ["gup"],
     "inputs": [["../etc"], [f"guest/in/{i:06d}.dat" for i in range(8000)]],
     "out": ("/abs/x", "../x", "a/../../x", "a/./b", "a\nb", "/etc"),
-    "done": (["../DONE"], ["/DONE"], ["ok|../x"]),
+    "done": ([], ["../DONE"], ["/DONE"], ["ok|../x"]),
+    "env": (["base", 7], [" "], "base,,alt"),
+    "archive": ("maybe", 2),
     "fetch": (dict(extra=["sub/*.json"]), dict(also=["../x"]), dict(exclude="x")),
     "out_gb": ("big", -1, "inf"),
     "hours": ("nan", "inf", "0", -1, "long"),
@@ -231,6 +240,35 @@ ok("collect: one task cannot be read -> stuck, not waited for, other tasks fine"
 ok("collect: all readable -> no stuck", "stuck" not in S.collect([gs], gr, wait=5))
 hang.set()
 del S.PROGRESS["hang"]
+
+from unittest.mock import patch  # noqa: E402
+blocked = threading.Event()
+started = []
+def blocked_probe(*args):
+    started.append(threading.get_ident())
+    blocked.wait(5)
+
+with patch.object(S, "one_task", blocked_probe), patch.object(S, "seg_logs", return_value=[]):
+    batch = [dict(gs, key=f"task/{n}") for n in range(500)]
+    t0 = time.monotonic()
+    bounded = S.collect(batch, gr, wait=0.2)
+    ok("collect: fixed concurrency, one deadline, unscheduled jobs also stuck",
+       0 < len(started) <= S.COLLECT_READERS and len(bounded["stuck"]) == 500 and time.monotonic() - t0 < 2)
+blocked.set()
+for mode in ("read", "write"):
+    gate = threading.Event()
+    reached = threading.Event()
+    def slow_cache(root, seen=None, now=None, **kwargs):
+        if (now is None) == (mode == "read"):
+            reached.set()
+            gate.wait(5)
+        return {}
+    with patch.object(S, "progress_cache", slow_cache):
+        t0 = time.monotonic()
+        reading = S.collect([gs], gr, wait=0.3)
+        ok(f"collect: cache {mode} fits the same time budget without losing readable tasks",
+           reached.is_set() and time.monotonic() - t0 < 2 and "guest/x" in reading["tasks"])
+    gate.set()
 # Read error: recorded in errors (with reason), not stuck; without wait the whole collect does not fail either
 S.INFO["boom"] = lambda fd: 1 / 0
 bs = dict(gs, key="guest/boom", out="guest/x", info="boom")

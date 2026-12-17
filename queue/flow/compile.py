@@ -62,11 +62,15 @@ class Outs:
 
     def __init__(self):
         self.root = {}
+        self.patterns = {}  # parent identity -> wildcard children (extra files, unresolved names)
 
     def add(self, path, iid):
         n = self.root
         for c in path.split("/"):
-            n = n.setdefault(c, {})
+            child = n.setdefault(c, {})
+            if G.has_magic(c):
+                self.patterns.setdefault(id(n), {})[c] = child
+            n = child
         n.setdefault(self.END, []).append(iid)
 
     def match(self, pat):
@@ -86,13 +90,17 @@ class Outs:
                 everything(n)
                 return
             c = parts[i]
-            for k, v in n.items():  # a wildcard input component matches tree components; a wildcard tree component (fetch.extra's *.json) matches the other way round
+            magic = G.has_magic(c)
+            if not magic and c in n:
+                walk(n[c], i + 1)
+            # Literal components need only a dictionary lookup plus any wildcard outputs.
+            for k, v in (n if magic else self.patterns.get(id(n), {})).items():
                 if k == "**":  # an unknown name in a step's out (_Wild): one or more components
                     for j in range(i + 1, len(parts)):
                         walk(v, j)
                     if self.END in v:  # the input ends where that output does
                         out.update(v[self.END])
-                elif k != self.END and (fnmatch.fnmatchcase(k, c) if G.has_magic(c) else k == c or G.has_magic(k) and fnmatch.fnmatchcase(c, k)):
+                elif k != self.END and (fnmatch.fnmatchcase(k, c) if magic else fnmatch.fnmatchcase(c, k)):
                     walk(v, i + 1)
         walk(self.root, 0)
         return out
@@ -218,6 +226,7 @@ def build(exps=None, final=None, queue_tasks=()):
         problem(msg, ids)
     rank = {k: n for n, k in enumerate(dict.fromkeys([*inst, *ghosts]))}
     for i in inst.values():
+        known = set(i.deps)
         for p in i.inputs:
             src = outs.match(p)
             if i.id in src:
@@ -227,7 +236,8 @@ def build(exps=None, final=None, queue_tasks=()):
             if invalid:
                 bad.setdefault(i.id, []).append(f"input {p} belongs to an invalid step: {min(invalid)}")
             if src:
-                i.deps.extend(sorted(src.difference(i.deps), key=rank.__getitem__))
+                i.deps.extend(sorted(src - known, key=rank.__getitem__))
+                known.update(src)
             elif not invalid and not shared.match(p):
                 i.raw.append(p)
     for ring in dependency_order(inst)[1]:

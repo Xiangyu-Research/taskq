@@ -16,13 +16,16 @@ current dir. Standard library only, no core modules imported.
                                             are not printed; with --project all are, and those it does not state are unset); no
                                             project found, or a dir without .taskq.toml, prints nothing and exits 1
 """
+import fcntl
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from tomllib import loads
 
 NAME = ".taskq.toml"
@@ -105,34 +108,115 @@ def origin(root):
     return f"{m.group(1)}/{m.group(2)}".lower() if m else (url.lower() or None)
 
 
-def fast_forward(root, tries=1):
-    """Fetch only main. A second fetch in this checkout must not change our merge via FETCH_HEAD."""
-    def git(*args):
-        try:
-            r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
-        except subprocess.TimeoutExpired as e:
-            raise RuntimeError(f"git {args[0]} in {root} timed out") from e
-        if r.returncode:
-            raise RuntimeError(f"git {args[0]} in {root}: {(r.stderr or r.stdout).strip()[-200:]}")
-        return r.stdout.strip()
+def _git(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git {args[0]} in {root} timed out") from e
+    if r.returncode:
+        raise RuntimeError(f"git {args[0]} in {root}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return r.stdout.strip()
 
-    remote = "refs/remotes/origin/main"
-    for attempt in range(1, tries + 1):
+
+class PublicationError(RuntimeError):
+    """A checkout may have moved. The Hub must check both live revisions again before running any passes."""
+
+
+_TRACKING = "refs/remotes/origin/main"
+
+
+def _tracking(root):
+    return _git(root, "for-each-ref", "--format=%(objectname)", _TRACKING)
+
+
+class Update:
+    """A pinned revision. Never merge FETCH_HEAD or a mutable remote branch."""
+
+    def __init__(self, root, target, tracking):
+        self.root = self.preview = root
+        self.tracking, self.publishing = tracking, False
+        self.before = _git(root, "rev-parse", "HEAD")
+        self.target = target
+        self.changed = target != self.before
+
+    def check(self):
+        if _git(self.root, "rev-parse", "HEAD") != self.before or _tracking(self.root) != self.tracking:
+            raise RuntimeError(f"{self.root} changed during update")
+        if self.changed:
+            if _git(self.root, "status", "--porcelain"):
+                raise RuntimeError(f"{self.root} has local changes, refusing to update")
+            if _git(self.root, "merge-base", self.before, self.target) != self.before:
+                raise RuntimeError(f"{self.root} has local commits, refusing to update")
+
+    def publish(self):
+        self.check()
+        if self.changed:
+            self.publishing = True
+            _git(self.root, "merge", "-q", "--ff-only", "--no-overwrite-ignore", self.target)
+        if self.tracking != self.target:
+            _git(self.root, "update-ref", _TRACKING, self.target, self.tracking)
+        return self.before, self.target
+
+
+@contextmanager
+def prepare(root, tries=1):
+    """Serialize updates; keep the candidate out of both live files and origin/main until it passes."""
+    gitdir = _git(root, "rev-parse", "--absolute-git-dir")
+    with open(os.path.join(gitdir, "taskq-update.lock"), "a") as lock, tempfile.TemporaryDirectory(prefix="taskq-check-") as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ref = "refs/taskq-check/" + os.path.basename(tmp)
+        tracking = _tracking(root)
+        for attempt in range(1, tries + 1):
+            try:
+                _git(root, "fetch", "-q", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin", f"refs/heads/main:{ref}")
+                break
+            except RuntimeError:
+                if attempt == tries:
+                    raise
+                time.sleep(attempt * 5)
+        change = None
         try:
-            git("fetch", "-q", "--no-write-fetch-head", "origin", f"refs/heads/main:{remote}")
-            break
-        except RuntimeError:
-            if attempt == tries:
-                raise
-            time.sleep(attempt * 5)
-    head, target = git("rev-parse", "HEAD", remote).splitlines()
-    if target != head:
-        if git("status", "--porcelain"):
-            raise RuntimeError(f"{root} has local changes, refusing to update")
-        if git("merge-base", "HEAD", target) != head:
-            raise RuntimeError(f"{root} has local commits, refusing to update")
-        git("merge", "-q", "--ff-only", target)
-    return head, target
+            with ExitStack() as cleanup:
+                cleanup.callback(_git, root, "update-ref", "-d", ref)
+                change = Update(root, _git(root, "rev-parse", ref), tracking)
+                change.check()
+                if change.changed:
+                    change.preview = os.path.join(tmp, "candidate")
+                    _git(root, "worktree", "add", "--quiet", "--detach", change.preview, change.target)
+                    cleanup.callback(_git, root, "worktree", "remove", "--force", change.preview)
+                yield change
+        except Exception as e:
+            if change and change.publishing and not isinstance(e, PublicationError):
+                raise PublicationError(f"could not finish publishing {root}: {e}") from e
+            raise
+
+
+def preflight(core, repo=None, *, hub=False):
+    """Check the installed CLI and, on the hub, both processes that have to load the new pair."""
+    cmd = [sys.executable, "-B", os.path.join(core, "bin", "taskq")]
+    checks = [["--version"]]
+    if hub:
+        mode = ["--project", repo] if repo else ["--no-project"]
+        checks.extend([["--here", *mode, *words, "--help"] for words in (("hub", "run"), ("internal", "pass"))])
+    try:
+        for rel in ("queue/taskq.py", "queue/project.py", "monitor/health.py", "monitor/hubrun.py", "monitor/hubloop.py"):
+            path = os.path.join(core, rel)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    compile(f.read(), path, "exec")
+        for args in checks:
+            r = subprocess.run(cmd + args, cwd=core, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            if r.returncode:
+                raise RuntimeError(f"preflight {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[-300:]}")
+    except (OSError, SyntaxError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"preflight failed: {e}") from e
+
+
+def fast_forward(root, tries=1, *, hub=False, repo=None):
+    with prepare(root, tries) as change:
+        if change.changed:
+            preflight(change.preview, repo, hub=hub)
+        return change.publish()
 
 
 def export(root, force=False):

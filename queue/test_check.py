@@ -372,6 +372,21 @@ restore()
 for e in exps:
     for st in e["after"]:
         if st["name"] == "eval":
+            st.update(place=["site-res"], env=["x3"])
+msgs = problems("steps")
+ok("a worker on the requested site and the right env only elsewhere do not qualify",
+   "site-res" in msgs and "x3" in msgs and "no executor satisfies" in msgs, msgs)
+restore()
+expanded = [i for i in K.flow().instances.values() if i.step and i.rule == "eval"]
+late = next(i for i in expanded[1:] if i.exp == expanded[0].exp)
+late.step = dict(late.step, env=["missing_late_env"])
+ok("a later instance of the same step with a different constraint is also checked",
+   late.id in "\n".join(m for _, m in K.run(only=["steps"]).problems))
+restore()
+
+for e in exps:
+    for st in e["after"]:
+        if st["name"] == "eval":
             st["place"] = ["nosuch", "site-slurm2"]
 msgs = problems("flow")
 ok("step place: a name that is not an executor, executors none of which has a worker of the step's device",
@@ -416,6 +431,11 @@ ok(f"preflight: an unfilled {{name}}, a file the bundle leaves out (with why) an
 ok("preflight: a spec using only shipped files passes", C.preflight([dict(key="k2", cmd="python3 scripts/run.py", inputs_cmd="ls {data}")]) == [])
 B.rules = lambda ref: (_ for _ in ()).throw(RuntimeError("no git"))
 ok("preflight: its own error refuses nothing", C.preflight([dict(key="k3", cmd="python3 notshipped.py {nope}")]) == [])
+shallow = [dict(key="short", out="one"), dict(key="secondary", out="two/main", fetch=dict(also=["one"])),
+           dict(key="ok", out="two/main")]
+got = C.preflight_by_key(shallow)
+ok("preflight: shallow main and extra remote output rejected even if no Git bundle",
+   set(got) == {"short", "secondary"} and all("at least two levels" in msg[0] for msg in got.values()), got)
 B.rules, B.project_entries, B._wanted, B.left_out, B.REPO = saved
 
 fixture.finish()

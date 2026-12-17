@@ -165,6 +165,27 @@ for items in (["site-res:/a", "site-res:/a/b"], ["hub:/x", "/srv/hub"], ["site-r
 
 # Simulate source and destination nodes under the fixture directory without network or a home-directory fallback.
 tunnel = site_ops.mods()[3]
+# The task archive uses the same explicit routing for data, markers and verification.
+source, target, manifest = Path(T, "source"), Path(T, "target"), Path(T, "files")
+source.mkdir()
+(source / "result").write_text("ok")
+manifest.write_text("result\n")
+args = ["--archive", BK, str(source), str(target), str(manifest)]
+with patch.dict(M.MACHINES[BK], ssh=None, root=None, agent=True):
+    with patch.object(tunnel, "transfer", return_value=[]) as move:
+        rc = tunnel.main(["push", *args])
+        ok("archive: agent-only backup uses remote transfer, not a local link",
+           rc == 0 and move.call_args.kwargs["force_remote"] and not move.call_args.kwargs["link"])
+    with patch.object(tunnel, "remote", return_value=tunnel.scan(str(source), ["result"])) as read:
+        rc = tunnel.main(["check", *args])
+        ok("archive: verify reads the remote backup, never falling back to this filesystem",
+           rc == 0 and read.call_args.kwargs["force_remote"] and not target.exists())
+with patch.dict(M.MACHINES[BK], ssh=None, root=str(target), agent=False):
+    target.mkdir()
+    os.link(source / "result", target / "result")
+    rc = tunnel.main(["push", *args])
+    ok("archive with shared storage: even a preexisting hard link becomes an independent copy",
+       rc == 0 and not os.path.samefile(source / "result", target / "result") and (target / "result").read_text() == "ok")
 dest = Path(T, "archive")
 left, right = (Path(T, n, "runs") for n in ("a", "b"))
 for d in (left, right):

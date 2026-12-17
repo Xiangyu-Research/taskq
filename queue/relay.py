@@ -117,8 +117,12 @@ def deploy(name, bid, path, claims=None):
     tq = f"$R/{ROOT['queue']}/{proto.QUEUE['tasks']}"
     mf, fm = f"$R/{ROOT['machine']}", f"$R/{ROOT['format']}"
     cmd = (f"set -e; R={r}; mkdir -p {' '.join('$R/' + d for d in proto.MKDIRS)}; "
-           f"[ -e {tq} ] || {{ : > {tq}; echo {proto.FORMAT} > {fm}.tmp.$$; mv -f {fm}.tmp.$$ {fm}; }}; echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd $R/{ROOT['code']}; "
            f"exec 9> $R/{ROOT['deploy_lock']}; flock -w 300 9; "
+           # The empty queue is the commit point. Never relabel a pre-existing (possibly older) queue or stamp.
+           f"if [ ! -e {tq} ]; then "
+           f"[ -e {fm} ] || {{ echo {proto.FORMAT} > {fm}.tmp.$$; mv -f {fm}.tmp.$$ {fm}; }}; "
+           f": > {tq}.tmp.$$; mv -f {tq}.tmp.$$ {tq}; fi; "
+           f"echo {shlex.quote(name)} > {mf}.tmp.$$; mv -f {mf}.tmp.$$ {mf}; cd $R/{ROOT['code']}; "
            "find . -maxdepth 1 -name '*.tmp.*' -mtime +0 -exec rm -rf {} + || true; "  # left by earlier interrupted deploys (nobody else pushes under the lock)
            f"t={b}.tmp.$$; rm -rf $t $t.tar; cat > $t.tar; "
            f"if [ \"$(sha256sum < $t.tar | cut -d' ' -f1)\" != {sha} ]; then rm -f $t.tar; echo 'bundle transfer incomplete' >&2; exit 3; fi; "
@@ -280,10 +284,12 @@ def plan(s, name, rs, st, now=None):
     view = site_view(name, rs, st)  # half-done is judged on these entries (they carry ran), never on raw rs["tasks"]
     owned, refused = set(), RT.refused(st, name)
     mt = {t["key"]: t for t in mtq["tasks"]}
-    history = {}
+    history, staging = {}, set()
     for j in (s.get("jobs") or {}).get(M.hub()) or ():
         if j["state"] == "lost" or j.get("to", name) != name:
             continue
+        if running(j) and j.get("step") == "relay_stage":
+            staging.add(j.get("key"))
         if j.get("claim_token") == (mt.get(j.get("key")) or {}).get("claim_token"):
             history.setdefault(j["name"], []).append(j)
 
@@ -338,7 +344,7 @@ def plan(s, name, rs, st, now=None):
                     continue
                 if k:  # once the store has it, drop the remote task and results without waiting for archive (executor disks are only staging)
                     acts.append(dict(op="drop", key=key))
-                want = ft is not None and (t.get("spec") or {}).get("archive")
+                want = ft is not None and S.archive_of(t.get("spec") or {})
                 archived = at is not None and at["state"] == "done"
                 if want and not archived:
                     if failed(at):
@@ -361,7 +367,11 @@ def plan(s, name, rs, st, now=None):
                 elif running(sg):
                     pass  # its staging has not ended (one waiting for the staging lock gives up within STAGE_POLL): keep the claim, so a task it still adds over there is stopped from here next pass
                 elif not (a and a.get("worker")):  # no longer claimed over there (or not staged yet)
-                    acts[-1] = dict(op="release", key=key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))
+                    if not a and k and k.get("claim_token") == t.get("claim_token"):
+                        acts.append(dict(op="abandon", key=key, token=k.get("claim_token"), staged=k.get("staged")))
+                        acts.append(dict(op="release", key=key, why="stopped before queueing"))
+                    else:
+                        acts[-1] = dict(op="release", key=key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))
                 continue
             if a and a["state"] not in ("done", "failed", "bad") and a.get("nice") is not None and a["nice"] != t["nice"]:
                 acts.append(dict(op="rnice", key=key, nice=t["nice"]))  # nice changed in the hub queue (set-nice): follow over there
@@ -455,8 +465,13 @@ def plan(s, name, rs, st, now=None):
             stuck[alert_id("site", name, "error", a.get("key"))] = alert(f"{a.get('key')} in the {L} queue: planning it failed ({type(e).__name__}: {e}"[:300] + "); the other tasks go on",
                                                                        key=a.get("key"), error=f"{type(e).__name__}: {e}"[:300])
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
-        if real not in mk and real not in rt and k.get("dropped"):
+        if real in mk or real in rt:
+            continue
+        if k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
+        elif k.get("claim_token") and k.get("staged") and real not in staging:
+            # A claim may have gone away after placement but before remote add.
+            acts.append(dict(op="abandon", key=real, token=k["claim_token"], staged=k["staged"]))
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group")) for x in acts if x["op"] == "failtail"})
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
@@ -818,6 +833,9 @@ def execute(name, acts, s, run_add=None, stuck=None):
             elif a["op"] == "archive":
                 job = add("relay_archive", k, f"archive {shlex.quote(k)}", f"archive of {k} from {L}")
                 msgs.append(f"started the archive of {k} from {L} ({job})")
+            elif a["op"] == "abandon":
+                RT.abandon(name, k, a["token"], a["staged"])
+                msgs.append(f"retired an unqueued stage of {k} on {L}")
             elif a["op"] == "drop":
                 try:
                     err = RT.drop_remote(name, k, gone=a.get("gone"))
@@ -855,7 +873,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 msgs.append(f"{what} {k} on {L}" if r and r[0] == 0 else f"failed to set {k} {what} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
         except Exception as e:  # noqa: BLE001
             msgs.append(f"{a['op']} {k} on {L} failed: {e}")
-            if a["op"] == "drop":
+            if a["op"] in ("drop", "abandon"):
                 kept.add(k)
     return msgs
 
@@ -1137,6 +1155,8 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
             elif e["started"]:
                 streak = {}
             for k in e["keys"] if e["cut"] else []:
+                if k in e.get("inconclusive", ()):
+                    continue  # no evidence it used a full, longest allocation
                 if e["cut"] != "cancel" and (view.get(k) or {}).get("resumable"):
                     continue
                 c = cuts.setdefault(k, dict(n=0))

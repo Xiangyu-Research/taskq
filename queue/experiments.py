@@ -333,8 +333,27 @@ def register_plan(db, plan, dry=False):
             return
         old["external"] = external
         plan = old
+    # The compiled table may not contain previously frozen steps. Check the merged
+    # ownership map inside the same transaction that publishes the plan and queue.
+    from flow.compile import overlaps
+    from flow.model import Instance
+    conflicts = overlaps({k: Instance(**node) for k, node in plan["nodes"].items()})
+    if conflicts:
+        raise spec.SpecError(conflicts[0][0])
     if not dry:
         D.set_meta(db, PLAN, plan)
+
+
+def deactivate(db, keys):
+    """Keep frozen definitions and their evidence, but do not auto-queue removed steps.
+    Only explicit resubmission may promote these observer nodes back to active ones."""
+    import db as D
+    plan = D.get_meta(db, PLAN)
+    if plan:
+        inactive = plan["nodes"].keys() & set(keys) - set(plan["external"])
+        if inactive:
+            plan["external"] = sorted(inactive | set(plan["external"]))
+            D.set_meta(db, PLAN, plan)
 
 
 def saved_plan():

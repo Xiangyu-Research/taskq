@@ -161,6 +161,8 @@ def failed(name, what, data, timeout=None):
 now = 2_000_000_000
 st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, active=True), alt={})))
 ok("states: ok, not built, a venv one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
+st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, failed=f"{h} {now} 3", active=True))))
+ok("a failed recheck beats a stale success for the same hash", st["base"] == "check failed" and "base" not in M.ready_envs("tsite", st))
 uh = M.spec_hash("alt")
 st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt=dict(failed=uh))))
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
@@ -437,7 +439,7 @@ ok("Python env: pip offline (no index, no config, no cache), from local files on
 ok("the GPUs are not visible; built as <name>-<hash> under the root; the check gets the code dir",
    "export CUDA_VISIBLE_DEVICES=" in s_ and 'P="$ROOT/$N-${H:0:12}"' in s_ and "ROOT=/r/l/envs" in s_ and "python3 - /r/l/code/current" in s_)
 ok("write .built, switch the symlink and write .ok only after the check; the temp dir is removed in the trap",
-   s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T") < s_.index('.ok"') and 'rm -rf "$T"' in s_)
+   s_.index("CHECK_EOF") < s_.index('> "$P/.built"') < s_.index("mv -T") < s_.index('.ok.tmp.$$') < s_.rindex('.ok"') and 'rm -rf "$T"' in s_)
 M.MACHINES["lsite"]["envs"]["pbase"] = ("spec", "cu128")
 s_ = E.build_script("lsite", "pbase", store="/r/l/pkgs")
 ok("the entry's variant picks the lock", f"basepkg==2.0 --hash=sha256:{bpk2['sha256']}" in s_ and bpk["sha256"] not in s_)
@@ -697,14 +699,14 @@ r = subprocess.run(["bash", "-c", M.activate("toff", "tiny") + "\npython -c 'imp
 ok("offline build on this machine: the wheelhouse package imports after activation", r.returncode == 0 and f"{LD}/root/envs/tiny-" in r.stdout, r.stdout + r.stderr)
 SAVE_CHECK = open(f"{LD}/specs/tiny.check.py").read()
 open(f"{LD}/specs/tiny.check.py", "w").write("raise SystemExit(3)\n")
-open(f"{LD}/specs/tiny.yml", "a").write("# check fails\n")
+assert open(okf).read().strip() == E.vhash("tiny", "default")
 write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
 rc, out = E.build("toff", "tiny")
 fl = open(f"{LD}/root/state/envs/tiny{proto.ENV_MARK['failed']}").read() if os.path.isfile(f"{LD}/root/state/envs/tiny.failed") else ""
 ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (hash, time, rc), .building removed, state check failed, "
    "the old env stays in use", rc == 3 and len(fl.split()) > 1 and fl.split()[1].isdigit()
    and fl == proto.ENV_FAILED_FMT % (E.vhash("tiny", "default"), int(fl.split()[1]), 3) + "\n"
-   and not os.path.exists(f"{LD}/root/state/envs/tiny.building")
+   and not os.path.exists(okf) and not os.path.exists(f"{LD}/root/state/envs/tiny.building")
    and E.states("toff")["tiny"] == proto.ENV_STATE["failed"] and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, fl, out))
 ok("failed build: the packages stay in this machine's pkgs, hard links of the wheelhouse's (same machine)",
    os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))

@@ -239,8 +239,10 @@ The loop's own timers (last runs in `<state>/hub-run.json`, carried across resta
 
 - **progress**, every `PROGRESS_EVERY` while tasks run: a read-only `--progress` pass reads the executors that run them and records
   progress, expected finish times, GPU use and GPU usage logs. It acts on nothing and pushes nothing.
-- **git**, every `GIT_EVERY`, between passes: use the same fast-forward as `taskq self update` and run `skills/link.sh` if the core changed. Then
-  fetch the hub's project clone and fast-forward a clean checkout to `origin/main`, then restart `taskq hub run` in place.
+- **git**, every `GIT_EVERY`, between passes: fetch pinned revisions and check the candidate core and project together in temporary
+  worktrees before fast-forwarding either live checkout. Failed preflight leaves the old pair in use. If publication itself is
+  interrupted, pause scheduling and heartbeats until a retry verifies both live checkouts. A changed core also runs `skills/link.sh`;
+  changing either checkout restarts `taskq hub run` in place.
   Local changes, divergent history or commits ahead of the remote block the update and are reported. Each step's start, end and error go into `hub-run.json` (`git`). Checks that keep failing are reported after `GIT_ALERT`
   (`health:git`).
 - **housekeep**, every `HOUSEKEEP_EVERY`: a `--housekeep` pass drops input file lists no record names, compacts the hub database and prunes old bundles on the hub.
@@ -312,7 +314,7 @@ table). This file and `../README.md` refer to them by name.
 | `STAGE_HOLD` | 1 h | a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go |
 | `STAGE_POLL` | 30 s | a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up) |
 | `JOB_CANCELS` | 3 | this many worker jobs of an executor in a row cancelled by someone else before they started raise site:<machine>:jobs, until one of its worker jobs starts |
-| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit while it has no checkpoint stops it at the first, when its run had the job (JOB_LIMIT_FULL), else counts |
+| `JOB_CUTS` | 3 | a task whose run was ended this many times by its worker job's end (cancelled by someone else; preemption while it has no checkpoint) is stopped in the hub queue (site:<machine>:cut:<key>; taskq resume <key>); a time limit counts only with confirmed timing on the longest allocation; one full non-resumable run (JOB_LIMIT_FULL) with no checkpoint can stop the task at once |
 | `JOB_END_WAIT` | 24 h | a worker job gone from the scheduler's list whose end state cannot be read yet is asked again each pass for this long |
 <!-- /timings -->
 
@@ -374,16 +376,19 @@ the pin to its target is lifted, and the task goes wherever it can like any othe
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
   Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
   selects the experiment's queue entries and the matching step instances from the flow (a shared key suffix alone never matches); `-n`
-  only shows what would be done.
+  only shows what would be done. Removal also deactivates matching registered steps, including those not queued yet. Frozen
+  definitions remain available; submit the branch explicitly with `taskq add --exp` to reactivate it.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
   must be one the step's `place`, the spec's `place` and its worker kind allow; that executor's skip record for it is cleared.
+  Replacing the task under the same key does not transfer a move or its stop to the replacement.
 
 ### Jobs
 
 A job is a command a machine runs detached, with its own record in a jobs dir (`queue/jobs.py`): the hub runs its transfers,
 fetches, archives, backups and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
-worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. A job ends done, failed or
+worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. The command waits until its
+pid record is published; an earlier stop request cancels startup. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
 work for it) without counting a failure. Ended jobs are pruned `JOB_KEEP` after they end, except a name's newest failed one, which
 stays until that name runs again or `taskq retry <key>` removes it. `taskq jobs [<machine>] [--all]` lists them, `taskq jobs log <id> [<machine>]` prints one's output. `taskq jobs stop <id>`
@@ -505,9 +510,9 @@ file, not `--wrap`: one cluster cancels every job without a script after an hour
 when the job starts, so it uses the bundle of that moment; a worker switches to a new `current` only when claiming a new task.
 When inputs must be copied to node-local disk (`res.local_inputs`), the copy runs in the background after training starts
 (`queue/inputs.py`). The node-local dir must be a private dir of this account (created 0700; one made by another account, or a link,
-means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up. A local copy sits at
-the input's path relative to `R/data` and is used only while it is a regular file of this account, closed to others, with the original's
-size and mtime; a fresh copy is checked by MD5 before it is renamed into place.
+means inputs are read in place), only this account's other job dirs on the node are hard-linked from or cleaned up. Local copies use
+a versioned path per source (canonical path, file identity, change time, size and exact mtime). Views keep the original relative
+paths. Copies are read-only, checked by MD5 before publication and compared by SHA-256 with the source before reuse across jobs.
 
 How worker jobs end (`relay.job_fate`, the executor type's `job_ends`): each pass follows the account's worker jobs in `squeue` (the
 names `slurm.jobname` makes) and the tasks each held while running. For those gone from it since the last pass, one `sacct` call per
@@ -518,9 +523,9 @@ code. A job `sacct` cannot tell about (not installed, accounting off) is asked a
 with its end unknown. When the last `JOB_CANCELS` worker jobs of an executor were all cancelled by someone else before they started,
 the problem `site:<machine>:jobs` gives the last one's reason, until one of its worker jobs starts. A task whose run is cut by its
 job's end (cancelled by someone else; preemption while it has no checkpoint) counts it; at `JOB_CUTS` it is stopped in the hub queue
-(with the reason `proto.JOB_CUT_WHY`). A time limit while it has no checkpoint stops it at once (`proto.JOB_LIMIT_WHY`) when its run had the
-job (held it for at least `JOB_LIMIT_FULL` of the job's run time, from when the worker took it, the `since` in the executor's
-status): each new run would start from zero and hit the same limit. A run the worker took later in the job only counts towards
+(with the reason `proto.JOB_CUT_WHY`). A time limit on a shorter allocation, or without confirmed timing, is inconclusive.
+On the longest allocation it can stop a non-resumable task without a checkpoint at once (`proto.JOB_LIMIT_WHY`) if the run held
+at least `JOB_LIMIT_FULL` of the job's run time. This interval ends at the `sacct` end time, not when the hub noticed it. A run the worker took later in the job only counts towards
 `JOB_CUTS`, since a whole job may still fit it. Either way the problem `site:<machine>:cut:<key>` stands until `taskq resume <key>`,
 which starts the count again. "No checkpoint" is the task's `resumable` in the executor's status as read in that pass: none of its
 spec's `resume` globs matches a file under its output dir. Your own cancels and node failures are not counted. Relay state `jobfate` keeps, per executor, the
@@ -618,6 +623,8 @@ name that is not an executor are reported by `relay.py`.
 `taskq add` on the hub already refuses a spec that could only fail on an executor (`check.preflight`): a `{name}` left unfilled in
 `cmd` or `inputs_cmd` (`{data}` and `{repo}` are filled there), or a repo file named there that the bundle built from `origin/main`
 leaves out (its suffix, size or `bundle_skip`, with the reason) or does not have (not committed and pushed, or outside the bundle's dirs).
+Remote output directories (`out` and `fetch.also`) must be at least two levels below the data directory. `taskq check` also
+verifies that at least one executor satisfies each expanded task's placement, worker, environment, resource and time requirements together.
 
 ### After training: advance and flow
 
@@ -795,7 +802,9 @@ ssh exits 255.
 The agent only connects out, to the same file server and public address as transfers (a VPN or inbound ssh is not needed once it
 runs): it long-polls `/agent/<machine>/next` for commands, runs each in bash in the home dir as an ssh login would (`~/.bashrc`
 first, a clean environment however the agent was started), streams stdin in and stdout / stderr back while the command runs, and
-reports the exit code. A caller that is killed stops refreshing its `.alive` file and the agent stops the command. An agent not
+reports the exit code. The agent confirms each launch with the hub first. A caller that is killed stops refreshing its `.alive`
+file and the agent stops the command. Failed stdin transfers fail the call. If launch confirmation or the command heartbeat is
+lost, xssh reports failure rather than silently replaying a command of uncertain outcome. An agent not
 seen for `AGENT_STALE` is unreachable: xssh exits 255 at once, as ssh does when it cannot connect, and `-O check` answers for an
 ssh master the same way.
 The hub contacts a machine only when `relay_remote.unreachable` finds no reason against it: the machine is not paused, its agent
@@ -834,7 +843,7 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
   a part that fails is logged and tried again at the next step. When `taskq self update`
   brings new code it starts itself again in place, once the new code loads and no pass or git step runs (it starts no new pass
   meanwhile); the file server and the hub's jobs keep running. SIGTERM
-  (or SIGINT) stops the file server and exits 0; the hub's jobs keep running (a container stop ends them, and the next passes start
+  (or SIGINT) stops the running pass and the file server and exits 0; independent hub jobs keep running (a container stop ends them, and the next passes start
   the lost ones again). One runs per account (`hub-run.lock`), and it refuses to start where this machine is not the hub or the
   project is not the hub's repo in the machine table. While it is up, only it starts or replaces the file server on the hub: transfers and dry runs do not start
   it, and it does not exit when idle. A pass only reports it (`agent:<hub>`, after a few minutes) and does not start it. `taskq check` reports a
@@ -878,7 +887,7 @@ its own:
   prints, each as data; `transfers` lists the data transfers the hub runs now (its jobs other than env builds), with how far and
   how fast each is, read from the progress lines the transfer writes to its job's log. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
-  exits 2 (`bad_request`) or 4 (`not_found`).
+  exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
 - **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v6/` reports the API
   version and who is signed in. `GET /ui/api/v6/<document>?<parameter>=<value>` returns a document. When the console is enabled,
   each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same

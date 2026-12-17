@@ -5,6 +5,7 @@ Worker calls: next / beat / release / missing. Queue edits: add / set / show / r
 Each task is a recipe plus params; the spec decides env, command, outputs and done.
 """
 import argparse
+import fcntl
 from contextlib import contextmanager, ExitStack, nullcontext
 from functools import lru_cache
 import json
@@ -28,7 +29,7 @@ cfg.use_config()
 import spec as S  # noqa: E402
 import proto  # noqa: E402
 import qstore  # noqa: E402
-from common import format_problem, open_log  # noqa: E402
+from common import format_problem, tail_lines  # noqa: E402
 
 TQ = os.path.expanduser(os.environ.get("TASKQ_DIR", cfg.state("taskq", expand=False)))  # TASKQ_DIR: tests and relay sites (relay.py)
 Q = proto.QUEUE  # names inside the queue dir
@@ -119,14 +120,17 @@ class Lock:
                     old = self._ident(self.d)
                     age = time.time() - old[1] / 1e9
                     if age > {"alive": LOCK_MAX, "remote": LOCK_REMOTE}.get(self._holder(), LOCK_DEAD):
-                        stale = f"{self.d}.stale{os.getpid()}"
-                        os.rename(self.d, stale)
-                        if self._ident(stale) != old:  # someone took the lock after we checked: give it back
-                            if not os.path.lexists(self.d):
-                                os.rename(stale, self.d)
-                        else:
-                            shutil.rmtree(stale, ignore_errors=True)
-                            continue
+                        with self.fence():
+                            if self._ident(self.d) != old:
+                                continue
+                            stale = f"{self.d}.stale{os.getpid()}"
+                            os.rename(self.d, stale)
+                            if self._ident(stale) != old:  # an older client took over after our check
+                                if not os.path.lexists(self.d):
+                                    os.rename(stale, self.d)
+                            else:
+                                shutil.rmtree(stale, ignore_errors=True)
+                                continue
                 except OSError:
                     pass
                 time.sleep(LOCK_WAIT)
@@ -146,6 +150,20 @@ class Lock:
             Lock.held = self
             return self
         raise SystemExit("cannot acquire the queue lock")
+
+    @contextmanager
+    def fence(self):
+        """Pin the current lock generation through a short commit or takeover.
+        The owner inode is unique to the generation. Never block behind a frozen writer."""
+        try:
+            fd = os.open(os.path.join(self.d, proto.LOCK_OWNER), os.O_RDWR)
+        except FileNotFoundError:
+            fd = os.open(self.d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
 
     def _keep(self):
         while not self.done.wait(LOCK_KEEP):
@@ -198,13 +216,27 @@ class Lock:
         Lock.held = None
         self.done.set()
         try:
-            if self.mine():
+            with self.fence():
+                if not self.mine():
+                    return
                 p = os.path.join(self.d, proto.LOCK_OWNER)
                 if os.path.lexists(p):
                     os.remove(p)
                 os.rmdir(self.d)
         except OSError:
             pass
+
+
+@contextmanager
+def _commit(key, expected):
+    """Publish only to the observed claim generation, without a check-to-takeover window."""
+    lock = Lock.held
+    with (lock.fence() if lock else nullcontext()):
+        if lock:
+            lock.check()
+        if ST().claim(key) != expected:
+            raise SystemExit(f"{key}: claim changed while holding the queue lock; retry")
+        yield
 
 
 @contextmanager
@@ -290,18 +322,6 @@ def failed(key):
     return ST().get("failtail", key) is not None
 
 
-def tail_lines(path):
-    """Bound all log probes, including on a growing file. Discard a truncated first line."""
-    try:
-        with open(path, "rb", opener=open_log) as f:
-            start = max(0, f.seek(0, os.SEEK_END) - proto.FAIL_TAIL_READ)
-            f.seek(start)
-            lines = f.read(proto.FAIL_TAIL_READ).decode("utf-8", "replace").split("\n")
-            return lines[1:] if start else lines
-    except OSError:
-        return []
-
-
 def read_tail(path, limit=proto.FAIL_TAIL_LINES):
     """Redacted lines for failure records and Hub snapshots."""
     out, left = [], proto.FAIL_TAIL_BYTES
@@ -373,14 +393,14 @@ def retry_due(tail, done):
     return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
 
 
-def retry_at(key, tail):
+def retry_at(key, tail, history=None):
     """{executor: when the hub runs key again there} for a failure record the relay copied from that executor, when it is retried
     automatically; otherwise {}."""
     m = (tail or {}).get("machine")
     if not m:
         return {}
     import events
-    due = retry_due(tail, events.retries(key, m))
+    due = retry_due(tail, events.retries(key, m) if history is None else history.get(key, ()))
     return {m: due} if due else {}
 
 
@@ -528,12 +548,19 @@ def claim_state(key, age):
     now = time.time()
     if ci is None:
         # only the dir was made, info was never written (the claiming process was killed): stale after a few minutes, the next claim takes it
-        made = ST().claim_made(key)
+        try:
+            made = ST().incomplete(key)
+        except OSError:
+            return "claimed", "claim unreadable; retrying next pass"
         if made is None:
             return None
+        if age is not None and age < FRESH_LOG:
+            return "claimed", "incomplete claim with a recent log"
         return ("claimed", "being claimed") if proto.claim_alive(None, made, now, half=HALF_CLAIM) else ("stale", "incomplete claim (dir only, no info)")
     if ci.get("assigned"):
         return "claimed", f"assigned to {ci['assigned']}"
+    if not ci.get("worker") or not isinstance(ci.get("beat"), (int, float)) or not 0 < ci["beat"] < float("inf"):
+        return "claimed", "invalid claim; repair the record before reassigning"
     if proto.claim_alive(ci, None, now, age, stale=STALE_BEAT, fresh=FRESH_LOG):
         return "claimed", f"job {ci.get('worker')} @ {ci.get('host')}"
     return "stale", f"claim by job {ci.get('worker')} expired"
@@ -572,18 +599,19 @@ def _claim(a, pick):
                 continue
             if busy_ahead >= a.free_slots and time.time() < a.patience_until:
                 return WAIT, None  # keep the slot for an earlier task; wait until its log is older than 15 minutes
-            if not _DB:
-                Lock.held.check()  # looking at every task can take long
-            if st == "stale" and not ST().claim_clear(t["key"]):
-                continue
-            now = time.time()
-            a.claim_key, a.token = t["key"], os.urandom(6).hex()  # set first: a kill while claiming drops the claim (_unclaim)
-            info = dict(worker=a.worker, host=socket.gethostname().split(".")[0], since=now, beat=now, token=a.token)
-            if getattr(a, "log_tag", None):
-                info["log"] = a.log_tag  # job name in the part log differs from the worker name (outside Slurm)
-            if not ST().claim_new(t["key"], info):
-                a.claim_key = None
-                continue
+            with _commit(t["key"], claim_info(t["key"])):
+                if st == "stale" and (claim_state(t["key"], F[t["key"]]["log_age"]) or ("",))[0] != "stale":
+                    continue
+                if st == "stale" and not ST().claim_clear(t["key"]):
+                    continue
+                now = time.time()
+                a.claim_key, a.token = t["key"], os.urandom(6).hex()  # set first: a kill while claiming drops the claim (_unclaim)
+                info = dict(worker=a.worker, host=socket.gethostname().split(".")[0], since=now, beat=now, token=a.token)
+                if getattr(a, "log_tag", None):
+                    info["log"] = a.log_tag  # job name in the part log differs from the worker name (outside Slurm)
+                if not ST().claim_new(t["key"], info):
+                    a.claim_key = None
+                    continue
             return 0, out
     return NOTHING, None
 
@@ -610,6 +638,9 @@ def run_args(t):
 
 
 def cmd_next(a):
+    deadline = os.environ.get("TASKQ_ALLOC_END")
+    if deadline is not None:
+        deadline = int(deadline) if deadline.isdigit() else 0
     envs = set(e for e in a.envs.split(",") if e)
     me = here()
 
@@ -618,6 +649,8 @@ def cmd_next(a):
         if S.kind_of(s) != a.device or not S.places(s, [me]):
             return None
         if not {e for e in S.envs_of(s) if not proto.is_ws_env(e)} <= envs:
+            return None
+        if deadline is not None and S.uninterrupted_seconds(s) > max(0, deadline - time.time()):
             return None
         if not S.fits(s.get("res"), a.cpus, a.mem_mb, a.gpu_mem)[0]:
             return None
@@ -657,8 +690,9 @@ def _unclaim(a):
     try:
         with Lock(tries=40):
             ci = claim_info(a.claim_key)
-            if ci is None or ci.get("token") == getattr(a, "token", None):
-                ST().claim_drop(a.claim_key)
+            if ci and ci.get("token") == getattr(a, "token", None):
+                with _commit(a.claim_key, ci):
+                    ST().claim_drop(a.claim_key)
     except (SystemExit, OSError):
         pass
 
@@ -672,16 +706,20 @@ def owns(ci, a):
 
 def cmd_beat(a):
     lost = []
-    with Lock():  # same lock as claiming: nobody can take over between reading our record and writing it back
+    with Lock():
+        if why := ST().check_keys(a.keys):
+            return _err(why, REFUSED)
         for key in a.keys:
             ci = claim_info(key)
             if owns(ci, a):
-                ci["beat"] = time.time()
+                previous = ci
+                ci = dict(ci, beat=time.time())
                 if getattr(a, "idle_since", None):
                     ci["idle_since"] = a.idle_since
                 else:
                     ci.pop("idle_since", None)
-                ST().claim_put(key, ci)
+                with _commit(key, previous):
+                    ST().claim_put(key, ci)
             elif ci is not None or _no_claim(key):  # unreadable records do not count as lost
                 lost.append(key)
     if a.strict and lost:
@@ -709,6 +747,8 @@ def unwanted(key, worker):
 
 def cmd_release(a):
     with Lock(**({"tries": max(1, int(a.lock_wait / LOCK_WAIT))} if a.lock_wait else {})):
+        if why := ST().check_keys(a.keys):
+            return _err(why, REFUSED)
         for key in a.keys:
             if _release(a, key) == REFUSED:
                 return REFUSED
@@ -726,15 +766,17 @@ def _release(a, key):
         if any(j.get("key") == key and j.get("step") == "relay_fetch" and j["state"] in ("starting", "running")
                for j in jobs.jobs(cfg.state(proto.JOBS))):
             return _err(f"{key}: fetch still running, retry release after it finishes", REFUSED)
-    if a.skip:
-        ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
-    if owns(ci, a):
-        if a.failed:
-            _record_tail(key, ci, a)
-        else:
-            ST().drop("failtail", key)
-        _mark_released(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
-        ST().claim_drop(key)
+    tail = _record_tail(key, ci, a) if owns(ci, a) and a.failed else None
+    with _commit(key, ci):
+        if a.skip:
+            ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
+        if owns(ci, a):
+            if tail:
+                write_fail_tail(key, tail)
+            else:
+                ST().drop("failtail", key)
+            _mark_released(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
+            ST().claim_drop(key)
 
 
 def _record_tail(key, ci, a):
@@ -745,11 +787,13 @@ def _record_tail(key, ci, a):
     except Exception:  # noqa: BLE001  no data dir here: the failure is still recorded
         data = ""
     lines = read_tail(os.path.join(data, proto.TASK_LOGS, log)) if data else []
-    write_fail_tail(key, dict(time=time.strftime('%F %T'), job=str(a.worker), log=log, lines=lines, why=' '.join(a.failed.split())))
+    return dict(time=time.strftime('%F %T'), job=str(a.worker), log=log, lines=lines, why=' '.join(a.failed.split()))
 
 
 def cmd_missing(a):
     with Lock():
+        if why := ST().check_keys([a.key]):
+            return _err(why, REFUSED)
         return _missing(a)
 
 
@@ -759,16 +803,20 @@ def _missing(a):
     if not owns(ci, a):
         print(f"{a.key} is not claimed by {a.worker}", file=sys.stderr)
         return 1
-    ST().put("inputs", a.key, f"{time.time()}\t{a.worker}\t{(a.why or '').replace(chr(9), ' ').replace(chr(10), ' ')}\n")
-    _mark_released(a.key, a.worker, "missing")
-    ST().claim_drop(a.key)
+    with _commit(a.key, ci):
+        ST().put("inputs", a.key, f"{time.time()}\t{a.worker}\t{(a.why or '').replace(chr(9), ' ').replace(chr(10), ' ')}\n")
+        _mark_released(a.key, a.worker, "missing")
+        ST().claim_drop(a.key)
     return 0
 
 
 def cmd_input_ok(a):
-    for k in a.keys:
-        if ST().drop("inputs", k):
-            print(f"inputs complete: {k}")
+    with Lock():
+        if why := ST().check_keys(a.keys):
+            return _err(why, REFUSED)
+        for k in a.keys:
+            if ST().drop("inputs", k):
+                print(f"inputs complete: {k}")
     return 0
 
 
@@ -781,6 +829,8 @@ def cmd_forget(a):
     """Clear the failure record of keys in this queue, so a task that failed here is claimed again and resumes from its progress
     (the hub's taskq retry and automatic retries call it on the executor)."""
     with Lock():
+        if why := ST().check_keys(a.keys):
+            return _err(why, REFUSED)
         for k in a.keys:
             got = _clear_failures(k)
             print(f"{k}: removed {', '.join(got)}" if got else f"{k}: no failure recorded")
@@ -796,9 +846,11 @@ def cmd_retry(a):
     keys = list(dict.fromkeys(a.keys))
     if not keys:
         return _err("nothing to retry (give keys)", GONE)
-    have = {t["key"] for t in read_tasks(keys=keys)}
     sites = {}
     with Lock():
+        if why := ST().check_keys(keys):
+            return _err(why, REFUSED)
+        have = {t["key"] for t in read_tasks(keys=keys)}
         for k in keys:
             n = ST().keep_lines("skips", k, lambda ln: False)
             got = ([f"{n[0] - n[1]} skip(s)"] if n and n[0] > n[1] else []) + _clear_failures(k)
@@ -869,31 +921,25 @@ def cmd_take(a):
         if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
             print(f"{a.key}: {st} {note}")
             return NOTHING
-        if mine:
-            ST().claim_put(a.key, dict(ci, beat=time.time()))
+        with _commit(a.key, ci):
+            if mine:
+                ST().claim_put(a.key, dict(ci, beat=time.time()))
+                print(t["key"])
+                return 0
+            if ci or st == "stale":
+                ST().claim_clear(a.key)
+            now = time.time()
+            info = dict(worker=a.worker, host=a.worker, since=now, beat=now, assigned=a.worker,
+                        token=getattr(a, "token", None) or os.urandom(12).hex())
+            if not ST().claim_new(a.key, info):
+                print(f"{a.key}: just claimed by someone else")
+                return NOTHING
             print(t["key"])
             return 0
-        if ci or st == "stale":
-            ST().claim_clear(a.key)
-        now = time.time()
-        info = dict(worker=a.worker, host=a.worker, since=now, beat=now, assigned=a.worker,
-                    token=getattr(a, "token", None) or os.urandom(12).hex())
-        if not ST().claim_new(a.key, info):
-            print(f"{a.key}: just claimed by someone else")
-            return NOTHING
-        print(t["key"])
-        return 0
 
 
 # ---------------- add, edit ----------------
-def same_file(keys, have):
-    """New keys whose file name (safe) equals another key already in the queue or in this batch -> notes by key (claims, failures and logs all use the file name)."""
-    seen, bad = {safe(k): k for k in have}, {}
-    for k in keys:
-        o = seen.setdefault(safe(k), k)
-        if o != k:
-            bad[k] = f"{k} and {o} both map to file name {safe(k)}"
-    return bad
+same_file = qstore.collisions
 
 
 def _resolve_new(t):
@@ -955,7 +1001,15 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
             errors.update({k: "cannot add: " + msg for k, msg in bad.items()})
             if not partial:
                 return X["spec_refused"], messages, errors
+        inactive = set()
+        if partial and _DB and any(s.get("step") and not s.get("ws") for _, s in pairs):
+            # A scheduling pass may have planned this insert before a concurrent rm.
+            import experiments as E
+            inactive = set((E.saved_plan() or {}).get("external", ()))
         for t, s in pairs:
+            if s["key"] in inactive:
+                errors[s["key"]] = "not queued: step was removed or is observation-only"
+                continue
             if s["key"] in bad:
                 continue
             if s["key"] in have:
@@ -1182,6 +1236,8 @@ def cmd_remove(a, guard=None):
         if not keys:
             return GONE
         if _DB:
+            import experiments as E
+            E.deactivate(_DB.conn(), keys)
             _DB.conn().executemany("DELETE FROM task WHERE key=?", [(k,) for k in keys])
         else:
             write_tasks([t for t in tasks if t["key"] not in keys])
@@ -1217,11 +1273,14 @@ def cmd_stop(a):
 
 
 def cmd_resume(a):
-    for k in a.keys:
-        if ST().drop("stopped", k):
-            print(f"stop undone: {k}")
-        else:
-            print(f"not stopped: {k}")
+    with Lock():
+        if why := ST().check_keys(a.keys):
+            return _err(why, REFUSED)
+        for k in a.keys:
+            if ST().drop("stopped", k):
+                print(f"stop undone: {k}")
+            else:
+                print(f"not stopped: {k}")
     return 0
 
 
@@ -1327,6 +1386,11 @@ def _status(tasks, full, snapshot):
         F = _saved_facts((t for t in tasks if specs[t["key"]] is not None), snapshot)
     out = []
     tails = ST().names("failtail")
+    failures = {k: fail_tail(k) for k in specs if safe(k) in tails and (full is None or k in full)}
+    history = {}
+    if failures:
+        import events
+        history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")})
     stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])
@@ -1342,12 +1406,12 @@ def _status(tasks, full, snapshot):
         out.append(row)
         if full is not None and t["key"] not in full:
             continue
-        ft = fail_tail(t["key"]) if safe(t["key"]) in tails else None
+        ft = failures.get(t["key"])
         row.update(input_since=(input_info(t["key"]) or (None,))[0], log_age=f["log_age"] if f else None,
                    task_log_age=(f["tag_age"].get(str(ci.get("log") or ci.get("worker"))) if f and ci else None),
                    out_age=f["out_age"] if f and st == "claimed" else None, failures=int(ft is not None),
                    skipped_by=sorted(skipped(t["key"])), progress=has_progress(t, f),
-                   fail_tail=ft, retry_at=retry_at(t["key"], ft), stall=stalls.get(t["key"]))
+                   fail_tail=ft, retry_at=retry_at(t["key"], ft, history), stall=stalls.get(t["key"]))
     cut = time.time() - 86400
     day = Counter(w for ts, w, _ in skips() if ts >= cut)
     return dict(enabled=ST().enabled(), tasks=out, recent_failures=recent_failures(), paused=bool(format_problem()),

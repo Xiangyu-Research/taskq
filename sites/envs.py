@@ -212,7 +212,8 @@ def _prepare(name, env, v, store, drop):
          f"N={shlex.quote(env)}", f"H={h}", 'P="$ROOT/$N-${H:0:12}"', "T=", 'mkdir -p "$ROOT" "$SD"',
          f'exec > >(tee -a "$SD/$N{MK["log"]}") 2>&1', f'echo "== $(date "+%F %T") building $N ({v}, $H) on $(hostname -s)"',
          f"MB={mb} MF={mf}",
-         f'printf "$MB" "$H" "$(date +%s)" > "$SD/$N{MK["building"]}"', f'rm -f "$SD/$N{MK["failed"]}"',
+         f'printf "$MB" "$H" "$(date +%s)" > "$SD/$N{MK["building"]}"',
+         f'rm -f "$SD/$N{MK["ok"]}" "$SD/$N{MK["failed"]}"',
          f"trap 'rc=$?; if [[ $rc != 0 ]]; then printf \"$MF\" \"$H\" \"$(date +%s)\" \"$rc\" > \"$SD/$N{MK['failed']}\"; fi; "
          f"rm -f \"$SD/$N{MK['building']}\"; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
          f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
@@ -253,8 +254,9 @@ def _prepare(name, env, v, store, drop):
     code = M.code(name)
     L += [f"python3 - {sh_path(code) if code else ''} {heredoc('CHECK_EOF', chk)}",
           'echo "$H" > "$P/.built"',
-          'ln -sfn "$(basename "$P")" "$ROOT/.$N.new" && mv -T "$ROOT/.$N.new" "$ROOT/$N"',
-          f'echo "$H" > "$SD/$N{MK["ok"]}"', 'echo "== $(date "+%F %T") $N built and checked"']
+          'ln -sfn "$(basename "$P")" "$ROOT/.$N.new"', 'mv -T "$ROOT/.$N.new" "$ROOT/$N"',
+          f'echo "$H" > "$SD/$N{MK["ok"]}.tmp.$$"', f'mv -f "$SD/$N{MK["ok"]}.tmp.$$" "$SD/$N{MK["ok"]}"',
+          'echo "== $(date "+%F %T") $N built and checked"']
     if drop:
         L += ['xargs -r -d "\\n" rm -f < "$T/used"']
     return "\n".join(L) + "\n", lk, h
@@ -352,10 +354,10 @@ def classify(rows, want, now):
         if bd:
             age = now - int(bd[1]) if len(bd) > 1 and bd[1].isdigit() else 0
             out[k] = ES["building"] if age < STALE_S else ES["stopped"]
-        elif (r.get("ok") or "").strip() == h and r.get("active"):
-            out[k] = ES["ok"]
         elif fl and fl[0] == h:
             out[k] = ES["nospace"] if len(fl) > 2 and fl[2] == proto.ENV_NOSPACE else ES["failed"]
+        elif (r.get("ok") or "").strip() == h and r.get("active"):
+            out[k] = ES["ok"]
         elif r.get("ok"):
             out[k] = ES["changed"]
         else:

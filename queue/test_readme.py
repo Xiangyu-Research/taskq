@@ -108,7 +108,7 @@ EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq add`": ["spec_refused"], "`
              "`taskq rm`": ["refused", "gone"], "`taskq worker next`": ["next_ok", "nothing", "wait", "paused"],
              "`taskq worker beat --strict`": ["lost"], "`queue/run_task.sh`": [k for k in proto.EXIT if k.startswith("run_")],
              "`queue/spec.py done`": [k for k in proto.EXIT if k.startswith("done_")], "`taskq internal pass`": ["pass_busy"],
-             "`taskq hub get`": ["api_bad", "api_none"], "external commands the scheduler runs": ["timeout"]}
+             "`taskq hub get`": ["api_bad", "api_none", "api_read"], "external commands the scheduler runs": ["timeout"]}
 EXIT_INSIDE = {"old_bundle", "job_failed", "job_busy", "job_none"}
 EXIT_EXACT = ("`taskq worker next`", "`queue/run_task.sh`", "`queue/spec.py done`")
 rows = {}

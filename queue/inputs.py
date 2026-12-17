@@ -5,14 +5,14 @@ node's local disk and copy the input files there in the background.
     inputs.py prepare <data dir> <task name> <local root or empty> <input>...
         Check every input (file, dir walked, or glob; unreadable counts as missing) and print the data dir, or build a links-only
         private view under <root>/views/<task name>/ plus <root>/views/<task name>.todo.json and print the view root. Each view
-        link points at the local copy <root>/data/<rel> when it is usable, else at the original. Missing inputs → exit 4 with a
+        link points at the local copy <root>/data/<source version>/<rel> when it is usable, else at the original. Missing inputs → exit 4 with a
         count and examples on stderr.
     inputs.py copy <local root> <task name>
-        Copy each listed file to <root>/data/<rel> and repoint the view at it, keeping at least STAGE_KEEP_GB (default 300) GB
+        Copy each listed file to <root>/data/<source version>/<rel> and repoint the view at it, keeping at least STAGE_KEEP_GB (default 300) GB
         free. Copies on one node are serialized by a lock; a failure keeps reading the original.
-A local copy is usable when it is a regular file of this account, writable by nobody else, with the original's size and mtime
-(stat only). A missing one is hard-linked from another job of this account on this node whose copy is usable, else copied from
-the original: MD5 of the bytes read and of the written temp file compared, fsync, rename, mtime set to the original's.
+A local copy is keyed by the source path and file version. Copies are read-only, with the original's size and precise mtime.
+Other jobs' matching copies are checked against the original before hard-linking. New copies are verified (MD5), fsynced and
+renamed without repointing any existing view at a new source version.
 Exit codes: 0 ok; 4 missing inputs; anything else = error (run_task.sh reads in place in that case).
 The local root and other jobs' dirs sit in a shared temp dir with predictable names: the root must be a private dir of this
 account (created 0700; one made by another account or a planted link means reading in place), and only this account's dirs are
@@ -44,50 +44,38 @@ def entries(data, inp):
     """One input → ([(path relative to the data dir, absolute path)], [missing descriptions]). A glob expands to matching files;
     no matches counts as missing."""
     rel = os.path.relpath(inp, data)
-    if rel.startswith(".."):
+    if rel == ".." or rel.startswith("../"):
         return [], [f"{inp} is not inside the data dir"]
-    if glob.has_magic(rel):
-        hits = sorted(glob.glob(inp))
+    try:
+        hits = C.source_glob(data, rel) if glob.has_magic(rel) else [inp]
         if not hits:
             return [], [f"{rel} (no matches)"]
-        out, miss = [], []
-        for h in hits:
-            e, m = entries(data, h)
-            out += e
-            miss += m
-        return out, miss
-    if os.path.isdir(inp):
-        out, bad = [], []
-        for d, _, fs in os.walk(inp, onerror=lambda e: bad.append(f"{os.path.relpath(e.filename, data)} (unreadable)"), followlinks=True):
-            for f in fs:
-                p = os.path.join(d, f)
-                out.append((os.path.relpath(p, data), p))
-        return ([], bad) if bad else (out, [])
-    if os.path.lexists(inp):
-        return [(rel, inp)], []
-    return [], [f"{rel} (missing)"]
+        return [(os.path.relpath(p, data), p) for h in hits for p, _ in C.source_files(h)], []
+    except OSError as e:
+        return [], [f"{rel} (unreadable: {e})"]
 
 
 def look(p):
-    """→ (size, mtime_ns) of the readable regular file p resolves to, else None."""
+    """Readable file -> size, exact mtime and an identity specific to its source and version."""
     try:
         st = os.stat(p)
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode) or not os.access(p, os.R_OK):
         return None
-    return st.st_size, st.st_mtime_ns
+    identity = (os.path.realpath(p), st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns)
+    return st.st_size, st.st_mtime_ns, hashlib.sha256(os.fsencode(repr(identity))).hexdigest()
 
 
 def usable(p, size, mtime_ns):
-    """p is a regular file of this account (not a link), writable by nobody else, of size bytes and mtime mtime_ns → its stat,
+    """p is a regular file of this account (not a link), read-only, of size bytes and mtime mtime_ns → its stat,
     else None."""
     try:
         st = os.lstat(p)
     except OSError:
         return None
-    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
-            or st.st_size != size or st.st_mtime_ns // proto.MTIME_RES != mtime_ns // proto.MTIME_RES):
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o222
+            or st.st_size != size or st.st_mtime_ns != mtime_ns):
         return None
     return st
 
@@ -140,8 +128,8 @@ def private_root(root):
     return False
 
 
-def local(root, rel):
-    return os.path.join(root, proto.ROOT["data"], rel)
+def local(root, rel, version):
+    return os.path.join(root, proto.ROOT["data"], version, rel)
 
 
 def prepare(data, key, root, inputs):
@@ -167,14 +155,15 @@ def prepare(data, key, root, inputs):
     shutil.rmtree(view, ignore_errors=True)
     todo = []
     for rel, src in found.items():
-        size, mtime_ns = info[rel]
+        size, mtime_ns, version = info[rel]
         p = os.path.join(view, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        if usable(local(root, rel), size, mtime_ns):
-            os.symlink(local(root, rel), p)
+        dst = local(root, rel, version)
+        if usable(dst, size, mtime_ns):
+            os.symlink(dst, p)
         else:
             os.symlink(src, p)
-            todo.append([rel, src, size, mtime_ns])
+            todo.append([rel, src, size, mtime_ns, version])
     C.atomic_write(view + ".todo.json", json.dumps(todo))
     print(view)
     return 0
@@ -223,13 +212,28 @@ def copy(root, key):
             print(f"the copy lock {lock} belongs to another account; not copying, reading in place")
             return 0
         fcntl.flock(lk, fcntl.LOCK_EX)  # one copy at a time on this node: no other copy between the space check and the copy
-        need = sum(size for rel, _, size, mt in todo
-                   if not usable(local(root, rel), size, mt) and not any(usable(local(o, rel), size, mt) for o in others))
+        matches = {}
+        need = 0
+        for rel, src, size, mt, version in todo:
+            if usable(local(root, rel, version), size, mt):
+                continue
+            for other in others:
+                q = local(other, rel, version)
+                st = usable(q, size, mt)
+                if st:
+                    try:
+                        if C.sha256(q) == C.sha256(src):
+                            matches[rel] = (q, st)
+                            break
+                    except OSError:
+                        continue
+            else:
+                need += size
         free = shutil.disk_usage(root).free
         if free - need < KEEP_GB * 1024 ** 3:
             print(f"local disk has {free / 1024 ** 3:.0f} GB; copying {need / 1024 ** 3:.0f} GB would leave less than {KEEP_GB:.0f} GB, not copying, reading in place")
             return 0
-        return _copy(root, view, todo, others, t0)
+        return _copy(root, view, todo, matches, t0)
     finally:
         os.close(lk)
 
@@ -258,7 +262,7 @@ def put_copy(src, dst, size, mtime_ns):
             got = os.fstat(fo.fileno()).st_size
             if got != size:
                 raise OSError(f"{src}: size {got}, expected {size}")
-            os.fchmod(fo.fileno(), stat.S_IMODE(os.fstat(fi.fileno()).st_mode) & ~0o022)
+            os.fchmod(fo.fileno(), stat.S_IMODE(os.fstat(fi.fileno()).st_mode) & ~0o222)
             os.utime(fo.fileno(), ns=(mtime_ns, mtime_ns))
             os.fsync(fo.fileno())
     C.atomic_put(dst, make)
@@ -278,22 +282,26 @@ def put_link(q, st, dst, size, mtime_ns):
         return False
 
 
-def _copy(root, view, todo, others, t0):
+def _copy(root, view, todo, matches, t0):
     """Each file: its local copy is usable, else hard-linked from another job's usable copy, else copied from the original; then the
     view link is repointed at it. The original must still have the size and mtime from the check."""
     def one(item):
-        rel, src, size, mtime_ns = item
-        dst = local(root, rel)
+        rel, src, size, mtime_ns, version = item
+        dst = local(root, rel, version)
         try:
-            if look(src) != (size, mtime_ns):
+            if look(src) != (size, mtime_ns, version):
                 raise OSError("changed since the check")
             if usable(dst, size, mtime_ns):
                 how = "had"
-            elif any((st := usable(local(o, rel), size, mtime_ns)) and put_link(local(o, rel), st, dst, size, mtime_ns) for o in others):
+            elif rel in matches:
+                if not put_link(*matches[rel], dst, size, mtime_ns):
+                    raise OSError("verified copy changed while linking")
                 how = "linked"
             else:
                 put_copy(src, dst, size, mtime_ns)
                 how = "copied"
+            if look(src) != (size, mtime_ns, version):
+                raise OSError("changed during the copy")
             C.atomic_link(dst, os.path.join(view, rel))
         except OSError as e:
             return "bad", f"{os.path.basename(rel)}: {e}"

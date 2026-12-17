@@ -316,6 +316,26 @@ def test_fetch_edits(tmp):
     ok("save, rename and edit a deletion during transfer: retry uses the cached files, keeps local edits and protects a prior conflict")
 
 
+def test_shape(tmp):
+    g = Rig(tmp, "reshape", True)
+    g.send({"oldfile": "old", "dir/sub/a": "1", "dir/b": "2", "unchanged": "saved"})
+    os.remove(os.path.join(g.copy, "oldfile"))
+    g.put(g.copy, "oldfile/sub/new", "new nested")
+    shutil.rmtree(os.path.join(g.copy, "dir"))
+    g.put(g.copy, "dir", "new flat")
+    g.put(g.copy, WS.done_rel(1), "")
+    g.put(g.ws, "dir/local", "keep")
+    rc, _, err = g.pull()
+    assert rc and "would be lost" in err and WS.done_rel(1) not in g.files(), err
+    assert g.text("oldfile") == "old" and g.text("dir/sub/a") == "1" and g.text("dir/local") == "keep"
+    os.remove(os.path.join(g.ws, "dir/local"))
+    rc, res, err = g.pull()
+    assert not rc and not res["conflicts"] and WS.done_rel(1) in g.files(), (res, err)
+    assert g.text("dir") == "new flat" and g.text("oldfile/sub/new") == "new nested"
+    assert g.text("unchanged") == "saved"
+    ok("file ↔ directory changes apply in dependency order, preserving local-only children and withholding done on conflict")
+
+
 def test_changed_instance(tmp):
     from types import SimpleNamespace
     g = Rig(tmp, "instance", True)
@@ -324,7 +344,10 @@ def test_changed_instance(tmp):
     g.put(g.copy, WS.done_rel(1), "")
     items, links = g.listing()
 
-    def replace_sent(*args):
+    def replace_sent(frm, src, dest, todo):
+        for r, *_ in todo:
+            os.makedirs(os.path.dirname(os.path.join(dest, r)), exist_ok=True)
+            shutil.copy2(os.path.join(g.copy, r), os.path.join(dest, r))
         W.write_sent(g.ws, 2, g.M.hub(), [])
         return []
 
@@ -363,7 +386,11 @@ def test_fetch(tmp):
     os.symlink(g.X, os.path.join(inbox, "sub"))
     remote = Mock()
     remote.pull.return_value = []
-    SO.fetch(remote, "site", "data", inbox, {"ok": [n, mt + 1], "sub/file": F})
+    try:
+        SO.fetch(remote, "site", "data", inbox, {"ok": [n, mt + 1], "sub/file": F})
+        raise AssertionError("an incomplete transfer was accepted")
+    except SO.Bad as e:
+        assert "sub/file" in str(e), e
     remote.pull.assert_called_once_with("site", "data", inbox, [("sub/file", *F)])
     assert os.listdir(inbox) == ["ok"]
     shutil.rmtree(inbox)
@@ -435,6 +462,7 @@ def main():
         test_pull_links(tmp)
         test_workspace_files(tmp)
         test_fetch_edits(tmp)
+        test_shape(tmp)
         test_changed_instance(tmp)
         test_fetch(tmp)
         test_halfway(tmp)

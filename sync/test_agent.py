@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -316,7 +317,9 @@ def main():
     os.makedirs(os.path.join(src, "a"))
     open(os.path.join(src, "a", "f1"), "wb").write(os.urandom(3 << 20))
     open(os.path.join(src, "f2"), "w").write("x\n")
-    r = subprocess.run(["rsync", "-a", "-e", XSSH, src + "/", f"{HOST}:{dst}/"], capture_output=True, text=True, env=ENV, timeout=60)
+    # Both endpoints are local fixtures; the agent starts with a clean login PATH.
+    rsync = shutil.which("rsync") or "rsync"
+    r = subprocess.run([rsync, "--rsync-path=" + shlex.quote(rsync), "-a", "-e", XSSH, src + "/", f"{HOST}:{dst}/"], capture_output=True, text=True, env=ENV, timeout=60)
     same = r.returncode == 0 and subprocess.run(["diff", "-r", src, dst]).returncode == 0
     ok("rsync -e xssh works through the agent (both directions at once)", same, r.stderr)
 
@@ -432,7 +435,8 @@ def main():
         os.makedirs(os.path.dirname(previous), exist_ok=True)
         os.replace(p, previous)
     r = box("start", "site-res")
-    ok("start finds the old code, config and lock", r.returncode == 0 and x(HOST, "echo old").stdout == "old\n", repr(r))
+    old = x(HOST, "echo old")
+    ok("start finds the old code, config and lock", r.returncode == 0 and old.stdout == "old\n", (r, old))
     r = box("install", "site-res", "--no-cron")
     ok("reinstall keeps each existing file in place", r.returncode == 0 and old_log in r.stdout and not any(
         os.path.exists(p) for p in (INST, LOCK, CONF, LOG)) and os.stat(old_conf).st_mode & 0o077 == 0, repr(r))

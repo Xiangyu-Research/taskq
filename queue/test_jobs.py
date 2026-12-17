@@ -57,6 +57,23 @@ class Jobs(unittest.TestCase):
         self.assertEqual(J.tail(self.d, a), "out\nerr\n")
         self.assertEqual(sorted(os.listdir(self.d)), sorted([P.JOB_LOCK, P.JOB_NEXT] + [f"{i}{F}" for i in (1, 2) for F in (".json", ".pid", ".log", ".rc")]))
 
+    def test_stop_before_pid_publication(self):
+        for jid, stop in enumerate((J.stop, J.stop_all), start=1):
+            flag = os.path.join(self.d, "unexpected")
+            J.write_json(J.path(self.d, jid, "meta"), dict(id=jid, name="pending", started=time.time(), cmd=f"touch {flag}"))
+            self.assertIsNotNone(stop(self.d, jid))
+            subprocess.run([*CLI, "_run", self.d, str(jid)], check=True)
+            self.assertIsNone(wait_state(self.d, jid, "stopped")["pid"])
+            self.assertFalse(os.path.exists(flag))
+
+    def test_no_untracked_job_if_pid_publication_fails(self):
+        flag = os.path.join(self.d, "unexpected")
+        J.write_json(J.path(self.d, 1, "meta"), dict(id=1, name="pending", started=time.time(), cmd=f"touch {flag}"))
+        os.mkdir(J.path(self.d, 1, "pid"))  # publication fails after process creation
+        subprocess.run([*CLI, "_run", self.d, "1"], check=True)
+        self.assertEqual(wait_state(self.d, 1, "failed")["rc"], 127)
+        self.assertFalse(os.path.exists(flag))
+
     def test_one_running_per_name_and_stop(self):
         a = J.start(self.d, "w1", "trap 'echo term; exit 0' TERM; sleep 30 & wait")
         self.assertEqual(J.get(self.d, a)["state"], "running")

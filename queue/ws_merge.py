@@ -133,11 +133,15 @@ def plan(sent, dev, local):
     Unchanged over there, or already the same here: nothing. Changed or new over there: taken when local is as sent (or absent and
     never sent), else both. Sent and gone over there: deleted when local is as sent, else kept. Local-only files: untouched."""
     take, both, gone = [], [], []
+    sent_dirs = {parent for r in sent for parent in parents(r)}
     for rel, d in sorted(dev.items()):
         s, lo = sent.get(rel), local.get(rel)
         if same(d, s) or same(d, lo):
             continue
-        (take if lo == s else both).append(rel)  # both measured on the store, so use full mtime precision
+        # A directory is implicit in a flat file list. It can make way for a
+        # file when its children were sent; apply verifies every child first.
+        replacing = lo == ["dir", 0] and rel in sent_dirs
+        (take if lo == s or replacing else both).append(rel)  # both measured on the store; full precision
     for rel, s in sorted(sent.items()):
         if rel not in dev and local.get(rel) == s:
             gone.append(rel)
@@ -159,13 +163,17 @@ def write_sent(ws, step, to, files, links=()):
     C.atomic_write(os.path.join(ws, P.WS_SENT), json.dumps(dict(step=step, to=to, files=sorted(files), links=sorted(links))))
 
 
+def parents(rel):
+    d = os.path.dirname(rel)
+    while d:
+        yield d
+        d = os.path.dirname(d)
+
+
 def dirs_up(ws, rels):
     out = {ws}
     for r in rels:
-        d = os.path.dirname(r)
-        while d:
-            out.add(os.path.join(ws, d))
-            d = os.path.dirname(d)
+        out.update(os.path.join(ws, d) for d in parents(r))
     return sorted(out)
 
 
@@ -175,6 +183,7 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
     inbox's sibling log dir, copied into each of log_dirs); flush all that; then the done markers (rels to ws, in order, the first
     last), flushed with their dirs; finally the sent list and the inbox go."""
     moved = []
+    local = local.copy()
 
     def check(dst):
         q = os.path.join(ws, dst)
@@ -195,14 +204,7 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
         os.makedirs(os.path.dirname(q), exist_ok=True)
         os.replace(src, q)
         moved.append(q)
-    # Preflight before moving anything, then check each destination again right before changing it.
-    for r in p["take"] + [beside(r, frm) for r in p["both"]] + p["gone"]:
-        check(r)
-    for rel in p["take"]:
-        put(rel, rel)
-    for rel in p["both"]:
-        put(rel, beside(rel, frm))
-    for rel in p["gone"]:
+    def remove(rel):
         q = check(rel)
         os.remove(q)
         d = os.path.dirname(q)
@@ -212,6 +214,49 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
             except OSError:
                 break
             d = os.path.dirname(d)
+
+    # Remove only structural blockers ahead of the writes. A partial merge
+    # remains retryable; unrelated deletions still happen after the writes.
+    writes = [(r, r) for r in p["take"]] + [(r, beside(r, frm)) for r in p["both"]]
+    gone = set(p["gone"])
+    dirs = {d for r in gone for d in parents(r)}
+    early = set()
+
+    def retiring(d):
+        with os.scandir(os.path.join(ws, d)) as entries:
+            for child in entries:
+                r = os.path.join(d, child.name)
+                if r in gone:
+                    early.add(r)
+                elif r in dirs and child.is_dir(follow_symlinks=False):
+                    retiring(r)
+                else:
+                    raise Unsent(f"{d} cannot become a file: local entry {r} would be lost")
+
+    for rel in gone:
+        check(rel)
+    for rel, dst in writes:
+        check(dst)
+        if rel != dst and local.get(dst) is not None and not same(local[dst], dev[rel]):
+            raise Unsent(f"{dst} already exists in {ws}; move it aside before retrying")
+        if local.get(dst) == ["dir", 0]:
+            retiring(dst)
+        for d in parents(dst):
+            if d in gone:
+                early.add(d)
+            elif entry(os.path.join(ws, d), ws) not in (None, ["dir", 0]):
+                raise Unsent(f"{dst} cannot be placed: {d} is not a directory")
+    for rel in sorted(early):
+        remove(rel)
+    for rel, dst in writes:
+        if local.get(dst) == ["dir", 0]:
+            if entry(os.path.join(ws, dst), ws) == ["dir", 0]:
+                os.rmdir(os.path.join(ws, dst))  # no children remain after an interrupted or already-applied delete
+            local[dst] = None
+        put(rel, dst)
+    for rel in p["gone"]:
+        if rel not in early:
+            remove(rel)
     for lp in logs:
         for ld in log_dirs:
             q = os.path.join(ld, os.path.basename(lp))

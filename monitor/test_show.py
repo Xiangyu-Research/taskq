@@ -65,6 +65,9 @@ d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
 ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
    and d["next"].startswith("taskq nice"), d)
 
+ok("current candidates exclude a site missing the env but keep its historical diagnostics",
+   "site-slurm2" not in d["places"] and "site-slurm2" in d["placement"]["sites"], d)
+
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])
 rc, out = why(k1)

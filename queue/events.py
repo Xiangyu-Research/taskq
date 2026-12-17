@@ -5,6 +5,7 @@ add() never raises: when the database is busy or broken, events go to a spool fi
 Times (--since/--until/--at): "YYYY-MM-DD[ HH:MM[:SS]]" or relative "30m", "2h", "3d".
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
+import common as C  # noqa: E402
 import proto  # noqa: E402
 import db as D  # noqa: E402
 
@@ -48,8 +50,16 @@ def add_many(rows, db=None):
         _insert(db, rows)
     except Exception:  # noqa: BLE001
         try:
-            with open(spool_path(), "a") as f:
-                f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+            p = spool_path()
+            with C.flock(p + ".lock"), open(p, "a+b") as f:
+                # A process may have died mid-line. Never join a good event to its partial JSON.
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        f.write(b"\n")
+                f.writelines((json.dumps(r, ensure_ascii=False) + "\n").encode() for r in rows)
+                f.flush()
+                os.fsync(f.fileno())
         except OSError:
             pass
     finally:
@@ -68,27 +78,34 @@ def lines(source, msgs, db=None, **kw):
 
 
 def flush(db):
-    """Import the spool (in a hub pass, after connect(create=True))."""
+    """Import complete batches, including an older process's interrupted rotations.
+    Writers share the short rotation lock, never the lock held for database I/O."""
     p = spool_path()
-    if not os.path.exists(p):
-        return 0
-    tmp = f"{p}.{os.getpid()}"
-    os.replace(p, tmp)
-    rows = []
-    for ln in open(tmp, errors="replace"):
-        try:
-            rows.append(json.loads(ln))
-        except ValueError:
-            continue
-    try:
-        _insert(db, rows)
-    except Exception:  # noqa: BLE001
-        with open(p, "a") as f:
-            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        raise
-    finally:
-        os.remove(tmp)
-    return len(rows)
+    directory, name = os.path.split(p)
+    with C.flock(p + ".flush"):
+        with C.flock(p + ".lock"):
+            if os.path.exists(p):
+                os.replace(p, f"{p}.{time.time_ns()}{os.getpid()}")
+            batches = sorted(n for n in os.listdir(directory) if n.startswith(name + ".") and n[len(name) + 1:].isdigit())
+        total = 0
+        for batch in batches:
+            path = os.path.join(directory, batch)
+            rows = []
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f):
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue  # partial trailing line from an interrupted writer
+                    if not row.get("uid"):
+                        # Stable across retries even if a crash follows COMMIT.
+                        raw = f"{batch}:{i}:{line}".encode()
+                        row["uid"] = "spool:" + hashlib.sha256(raw).hexdigest()
+                    rows.append(row)
+            _insert(db, rows)
+            os.remove(path)  # any failure leaves this exact batch to replay
+            total += len(rows)
+        return total
 
 
 # ---------------- read ----------------
@@ -114,19 +131,29 @@ def ahead(s, now=None):
 def retries(key, site, now=None):
     """Times of the automatic retries (proto.EV_RETRY) of key on site within proto.RETRY_KEEP since the last taskq retry
     (EV_RETRY_CLEAR) of it, oldest first; no database -> []."""
-    now = time.time() if now is None else now
+    return retry_times({key: site}, now)[key]
+
+
+def retry_times(sites, now=None):
+    """{task key: executor} → automatic retry times; one connection, exact indexed keys only."""
+    out = {k: [] for k in sites}
+    if not sites:
+        return out
     db = D.connect(ro=True)
     if db is None:
-        return []
-    out = []
+        return out
     try:
-        for r in query(db, since=now - proto.RETRY_KEEP, key=key):
-            if r.get("key") != key:
-                continue
-            if r.get("kind") == proto.EV_RETRY_CLEAR and r.get("site") in (None, "", site):
-                out = []
-            elif r.get("kind") == proto.EV_RETRY and r.get("site") == site:
-                out.append(r["t"])
+        since = (time.time() if now is None else now) - proto.RETRY_KEEP
+        keys = list(sites)
+        for offset in range(0, len(keys), 500):
+            batch = keys[offset:offset + 500]
+            sql = (f"SELECT key, site, kind, t FROM log WHERE key IN ({','.join('?' * len(batch))}) "
+                   "AND t>=? AND kind IN (?, ?) ORDER BY key, t, id")
+            for key, site, kind, at in db.execute(sql, [*batch, since, proto.EV_RETRY, proto.EV_RETRY_CLEAR]):
+                if kind == proto.EV_RETRY_CLEAR and site in (None, "", sites[key]):
+                    out[key].clear()
+                elif kind == proto.EV_RETRY and site == sites[key]:
+                    out[key].append(at)
         return out
     finally:
         db.close()

@@ -8,7 +8,9 @@ import datetime as dt
 import io
 import os
 import shutil
+import subprocess
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -60,10 +62,23 @@ RAW = snapshot(NOW, RUNNING, PENDING, SPRIO)
 
 # clusters
 cs = E.clusters()
+key = next(iter(cs))
 ok("Slurm executors sharing partition and hostname pattern are one cluster",
-   list(cs) == ["gpu-a"] and set(cs["gpu-a"]["sites"]) == {"site-slurm", "site-slurm2"})
-ok("naming machines limits the clusters", set(E.clusters(["site-slurm2"])["gpu-a"]["sites"]) == {"site-slurm2"})
+   len(cs) == 1 and key.startswith("gpu-a@") and set(cs[key]["sites"]) == {"site-slurm", "site-slurm2"})
+ok("naming machines limits the clusters", set(E.clusters(["site-slurm2"])[key]["sites"]) == {"site-slurm2"})
 ok("the remote command reads that partition", "scontrol show partition gpu-a" in E.fetch_cmd("gpu-a"))
+
+with patch.dict(E.M.MACHINES["site-slurm2"], hostname="another-cluster"):
+    distinct = E.clusters()
+    ok("same partition on two clusters keeps separate history even with a machine filter",
+       len(distinct) == 2 and key not in E.clusters(["site-slurm2"]) and len({E.home(k) for k in distinct}) == 2)
+
+for status in (0, 1):
+    fake = ("scontrol() { if [ \"$2\" = job ]; then return " + str(status) + "; fi; echo 'PriorityMaxAge = 7'; }; "
+            "sprio() { :; }; sacctmgr() { :; }; ")
+    result = subprocess.run(["bash", "-c", fake + E.fetch_cmd("gpu-a")], text=True, capture_output=True)
+    assert result.returncode == status, result
+ok("an empty job list succeeds but an unreadable job list fails even if the other commands work", True)
 
 # parse
 snap = E.parse(RAW)
@@ -85,7 +100,7 @@ ok("the per-user limit holds the user's second 2-GPU job until the first ends",
 ok("the timeline lists starts in time order", [e["t"] for e in timeline] == sorted(e["t"] for e in timeline))
 
 # history and comparison
-d = E.home("gpu-a")
+d = E.home(key)
 gone = E.record(d, RAW, E.parse(RAW), pending)
 ok("first record: the snapshot is kept, no ended jobs yet", gone == [] and os.listdir(os.path.join(d, proto.ETA_FILES["raw"])))
 later = NOW + 2 * H + 600
@@ -127,7 +142,7 @@ text = out.getvalue()
 ok("main reads once through the reachable machine and caches user names", rc == 0 and calls.count("site-slurm2") == 2
    and "site-slurm" not in calls and E.load_json(E.home(), "users", {}) == {"site-slurm2": "me"})
 ok("main reports our next GPU and keeps the snapshot", "Slurm2 (me)" in text and "next GPU:" in text
-   and len(E.predictions(E.home("gpu-a"))) == 1)
+   and len(E.predictions(E.home(key))) == 1)
 with contextlib.redirect_stdout(io.StringIO()) as out:
     rc = E.main(["--backtest"])
 ok("--backtest reruns the kept snapshots", rc == 0 and "1 snapshots" in out.getvalue())

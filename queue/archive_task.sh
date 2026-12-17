@@ -11,13 +11,13 @@ USAGE="usage: archive_task.sh --spec <spec JSON>|- [--dry-run]"
 SPEC=$2 DRY=${3:-}
 if [[ $SPEC == - ]]; then SPEC=$(cat); exec < /dev/null; fi
 CORE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-M="python3 $CORE/sites/mtab.py"
+M=(python3 "$CORE/sites/mtab.py")
 T=(python3 "$CORE/sync/tunnel.py")
-HOST=$($M names store | head -1)
+HOST=$("${M[@]}" names store | head -1)
 LD=${TASKQ_DATA:?run on the store: TASKQ_DATA is the data dir of the store}
-BK=$($M backups | grep -vx "$HOST" | head -1)
+BK=$("${M[@]}" backups | grep -vx "$HOST" | head -1)
 [[ -n $BK ]] || { echo "the machine table (machines.py) has no backup machine (role backup) other than $HOST" >&2; exit 2; }
-BKD=$($M get "$BK" archive)
+BKD=$("${M[@]}" get "$BK" archive)
 SH=$(python3 "$CORE/queue/spec.py" outputs --stdin --sh <<< "$SPEC") || { echo "bad spec (spec.py outputs failed, above)" >&2; exit 2; }
 eval "$SH"
 (( ARCHIVE )) || { echo "the recipe for $KEY does not archive (no archive in the spec)" >&2; exit 2; }
@@ -62,7 +62,7 @@ for name, rels in (("data", got - marks), ("markers", got & marks), ("all", got)
 N=$(wc -l < "$W/all")
 
 if [[ $DRY == --dry-run ]]; then
-    rc=0; diff=$("${T[@]}" check "$BK" "$LD" "$BKD" "$W/all") || rc=$?
+    rc=0; diff=$("${T[@]}" check --archive "$BK" "$LD" "$BKD" "$W/all") || rc=$?
     (( rc == 0 || ${#diff} )) || { log "cannot list the copy on $BK"; exit 1; }
     log "(dry-run) $HOST -> $BK: would copy $(grep -c . <<< "$diff" || true) of $N files"
     [[ -z $diff ]] || head -20 <<< "$diff"
@@ -71,10 +71,10 @@ fi
 log "1. backup: $N files of ${OUTS[*]} ($HOST -> $BK:$BKD)"
 for part in data markers; do
     [[ -s $W/$part ]] || continue
-    "${T[@]}" push "$BK" "$LD" "$BKD" "$W/$part" || { log "backup to $BK failed (tunnel.py push exit $?, above)"; exit 1; }
+    "${T[@]}" push --archive "$BK" "$LD" "$BKD" "$W/$part" || { log "backup to $BK failed (tunnel.py push exit $?, above)"; exit 1; }
 done
 log "2. verify (size and mtime of every file on $BK)"
-rc=0; diff=$("${T[@]}" check "$BK" "$LD" "$BKD" "$W/all") || rc=$?
+rc=0; diff=$("${T[@]}" check --archive "$BK" "$LD" "$BKD" "$W/all") || rc=$?
 (( rc == 0 || ${#diff} )) || { log "cannot list the copy on $BK"; exit 1; }
 [[ -z $diff ]] || { log "the copy on $BK differs from $HOST:"; head -20 <<< "$diff"; exit 1; }
 log "the copy on $HOST is backed up to $BK and verified"

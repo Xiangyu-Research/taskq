@@ -235,10 +235,8 @@ def main(argv=None):
 
 
 def run_tests(tests, a, out):
-    have = {log_name(t, f) for t in discover() for f in (False, True)}
-    for f in os.listdir(out):  # logs left by tests that no longer exist
-        if f.startswith("log_") and f.endswith(".txt") and f not in have:
-            os.remove(os.path.join(out, f))
+    # --out can point at a shared directory. A log-like name is not ownership;
+    # only overwrite this run's outputs and leave cleanup to explicit requests.
     rep = os.path.join(out, "report.tsv")
     last = last_seconds(rep)
     base = short_base()

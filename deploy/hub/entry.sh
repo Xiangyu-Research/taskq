@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-case ${1:-run} in run|check) ;; *) exec "$@" ;; esac
+# docker exec starts a fresh process without PID 1's exported variables. The
+# taskq command in this image also enters here so it resolves exactly the same project.
+if [[ ${0##*/} != taskq ]]; then
+    case ${1:-run} in run|check) ;; *) exec "$@" ;; esac
+fi
 T=${TASKQ_HOME:-$HOME/.taskq/core}
 if [[ -z ${TASKQ_HOME:-} && ! -L $T && ! -f $T/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
     T=$HOME/.local/share/taskq
@@ -16,6 +20,7 @@ if [[ -z ${TASKQ_PROJECT:-} && -n ${HUB_PROJECT_ORIGIN:-} ]]; then
 fi
 mode=(--no-project)
 if [[ -n ${TASKQ_PROJECT:-} ]]; then mode=(--project "$TASKQ_PROJECT"); fi
+if [[ ${0##*/} == taskq ]]; then exec python3 "$T/bin/taskq" "${mode[@]}" "$@"; fi
 [[ -w $HOME ]] || { echo "$HOME is not writable by uid $(id -u): chown the home dir next to docker-compose.yml to HUB_UID:HUB_GID" >&2; exit 1; }
 if [[ ${1:-run} == check ]]; then
     exec python3 "$T/bin/taskq" "${mode[@]}" hub run --check

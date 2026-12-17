@@ -61,15 +61,21 @@ def lock(R):
 
 
 # ---------------- inputs ----------------
-def absent(D, files):
-    """files [[relative path, bytes, mtime ns]] → the relative paths not present under data dir D as a regular file (not a
-    link) with that size and mtime (stat only)."""
-    return [r for r, n, m in files if not W.same(W.entry(os.path.join(D, rel_ok(r)), D), [n, m])]
+def absent(D, files, copy=False):
+    """A writable workspace copy must not share an inode, even on a cache hit."""
+    def present(r, n, m):
+        try:
+            st = os.lstat(os.path.join(D, rel_ok(r)))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return (stat.S_ISREG(st.st_mode) and (not copy or st.st_nlink == 1)
+                and W.same([st.st_size, st.st_mtime_ns], [n, m]))
+    return [r for r, n, m in files if not present(r, n, m)]
 
 
 def op_have(A):
     """files [[relative path, bytes, mtime ns]] → the ones not there yet (absent)."""
-    return absent(sub(root(), "data"), A["files"])
+    return absent(sub(root(), "data"), A["files"], A.get("copy"))
 
 
 def op_place(A):
@@ -80,7 +86,7 @@ def op_place(A):
     with lock(R):
         for rel, b in A["texts"].items():
             C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
-        return dict(missing=absent(D, A["files"]))
+        return dict(missing=absent(D, A["files"], A.get("copy")))
 
 
 def op_ws_links(A):
@@ -326,7 +332,8 @@ def op_status(A):
     return dict(taskq=st, tasks=col.get("tasks"), tails=live_logs(data, st["tasks"]),
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
-                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]},
+                envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]
+                         and d["failed"].split()[:1] != [d["ok"]]},
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))
 
 
@@ -374,8 +381,14 @@ def op_env_mark(A):
     free = shutil.disk_usage(p).free
     now = int(time.time())
     ok = free >= A["need"]
-    with open(os.path.join(SD, n + proto.ENV_MARK["building" if ok else "failed"]), "w") as f:
-        f.write((proto.ENV_BUILDING_FMT % (A["hash"], now) if ok else proto.ENV_NOSPACE_FMT % (A["hash"], now, A["need"], free)) + "\n")
+    C.atomic_write(os.path.join(SD, n + proto.ENV_MARK["building" if ok else "failed"]),
+                   (proto.ENV_BUILDING_FMT % (A["hash"], now) if ok else proto.ENV_NOSPACE_FMT % (A["hash"], now, A["need"], free)) + "\n")
+    # A forced rebuild may target the very same digest. Invalidate the old
+    # verdict even if transferring the packages or running the check fails.
+    try:
+        os.remove(os.path.join(SD, n + proto.ENV_MARK["ok"]))
+    except FileNotFoundError:
+        pass
     return dict(ok=ok, free=free, need=A["need"])
 
 
@@ -397,16 +410,7 @@ def matches(D, pat):
 
 
 def newest(paths):
-    t = None
-    for top in paths:
-        for dp, _, fs in (os.walk(top) if os.path.isdir(top) else [(os.path.dirname(top), [], [os.path.basename(top)])]):
-            for f in fs:
-                try:
-                    m = os.stat(os.path.join(dp, f)).st_mtime
-                except OSError:
-                    continue
-                t = m if t is None or m > t else t
-    return t
+    return max((st.st_mtime for top in paths for _, st in C.source_files(top)), default=None)
 
 
 def op_probe(A):
@@ -588,6 +592,8 @@ def op_pull(A):
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(inbox, exist_ok=True)
     written = task_call(N.import_, sp, inbox, out, D, links=[r for r, _ in links])
+    if set(written) != set(want):
+        raise Bad(f"{sp['key']}: fetched inventory differs from the executor listing, not publishing")
     place(out, D, written, sp, links)
     for d in (inbox, out):
         shutil.rmtree(d, ignore_errors=True)
@@ -614,6 +620,9 @@ def fetch(T, frm, src, inbox, want):
         bad = T.pull(frm, src, inbox, [(r, *v) for r, v in want.items()])
         if bad:
             raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+        missing = absent(inbox, [(r, *v) for r, v in want.items()])
+        if missing:
+            raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
 
 
 def pull_ws(A, D, sp, S, T):

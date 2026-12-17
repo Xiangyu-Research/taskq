@@ -186,7 +186,7 @@ reset
 FAKE_IGNORE=t/a SLURM_JOB_ID=900212 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_MAX=60 timeout 60 bash "$HERE/worker_start.sh" > "$T/w6b.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q ^start $T/train.log 2> /dev/null'
-sleep 1
+# Do not give the worker an extra poll to discover the session.
 kill -KILL "$(pgrep -P "$(pgrep -P $wpid)" -f run_task.sh)"
 waitfor 20 'grep -q "training is still running" $T/w6b.out'
 waitfor 10 'grep -q "^term t/a" $T/train.log'

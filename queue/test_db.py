@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "testdata"))
@@ -70,6 +71,60 @@ ok("locked: the row goes to the spool, nothing raised", os.path.exists(EV.spool_
 n = EV.flush(db)
 ok("flush: spool imported and removed", n == 1 and not os.path.exists(EV.spool_path()) and EV.query(db, grep="while locked"))
 
+# The last writer stopped partway through a row. A later successful append must still be a separate row.
+with open(EV.spool_path(), "wb") as f:
+    f.write(json.dumps(EV._row("feed", "before break")).encode() + b'\n{"t":')
+EV.add("feed", "after break", db=object())
+ok("a partial trailing line cannot swallow the next fallback event", EV.flush(db) == 2 and len(EV.query(db, grep=" break$")) == 2)
+
+# A previous Hub died after rotating, and this one is interrupted immediately after COMMIT.
+batch = EV.spool_path() + ".100"
+with open(batch, "w") as f:
+    f.write(json.dumps(EV._row("relay", "replay", kind=proto.EV_RETRY_CLEAR, key="ev/test")) + "\n")
+insert = EV._insert
+
+
+def interrupted(db, rows):
+    insert(db, rows)
+    raise OSError("interrupted after commit")
+
+
+with patch.object(EV, "_insert", side_effect=interrupted):
+    try:
+        EV.flush(db)
+        raise AssertionError("expected a simulated interruption")
+    except OSError:
+        pass
+assert os.path.exists(batch)
+EV.flush(db)
+ok("rotated batches replay exactly once across interruption", not os.path.exists(batch) and len(EV.query(db, key="ev/test")) == 1)
+
+fallback = ("import sys; sys.path.insert(0, %r); import events as EV\n"
+            "for i in range(18): EV.add('relay', 'fallback-%%s-%%d' %% (sys.argv[1], i), db=object())") % HERE
+writers = [subprocess.Popen([sys.executable, "-c", fallback, str(i)]) for i in range(2)]
+while any(p.poll() is None for p in writers):
+    EV.flush(db)
+    time.sleep(0.005)
+EV.flush(db)
+ok("concurrent fallback writers and rotation lose no events", all(p.wait() == 0 for p in writers)
+   and len({r["msg"] for r in EV.query(db, grep="^fallback-")}) == 36)
+
+# A backlog needs one connection and at most one indexed query per 500 exact keys.
+now = time.time()
+pairs = {f"bulk/{i}": "here" for i in range(1001)}
+EV.add_many([EV._row("relay", "bulk", kind=proto.EV_RETRY, key=k, site="here", t=now) for k in pairs], db)
+EV.add("relay", "bulk/1", db=db, kind=proto.EV_RETRY_CLEAR, site="here", t=now)
+EV.add("relay", "irrelevant", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/1", site="elsewhere", t=now)
+EV.add("relay", "clear", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/2", t=now)
+queries = []
+reader = D.connect(ro=True)
+reader.set_trace_callback(queries.append)
+with patch.object(D, "connect", return_value=reader) as connect:
+    retries = EV.retry_times(pairs, now)
+ok("batched retry times use exact keys, the chosen site and one connection for 1001 failures",
+   connect.call_count == 1 and len(queries) == 3 and retries["bulk/1"] == [now] and retries["bulk/2"] == []
+   and sum(map(len, retries.values())) == 1000)
+
 # concurrent writers
 code = ("import sys; sys.path.insert(0, %r); import events as EV\n"
         "for i in range(50): EV.add('relay', 'w%%s-%%d' %% (sys.argv[1], i))") % HERE
@@ -103,6 +158,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "monitor"))
 import push as PU  # noqa: E402
 sent = []
 PU.push = lambda msg, **kw: sent.append((msg, kw))
+for invalid in ("null", "[]", "12", '"text"'):
+    assert PU.main(["--data", invalid, "hello"]) == 2
+ok("notify: non-object data rejected before sending or logging", sent == [] and not EV.query(db, source="notify"))
 rc = PU.main(["--title", "T", "--kind", "report", "--data", '{"n": 5}', "hello"])
 ev = EV.query(db, source="notify")
 ok("taskq notify: pushed with the title, logged as a notify event with --data", rc == 0

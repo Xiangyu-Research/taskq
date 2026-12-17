@@ -11,6 +11,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import common as C  # noqa: E402
+import frozen as F  # noqa: E402
 import proto as P  # noqa: E402
 import ws  # noqa: E402
 
@@ -70,23 +71,74 @@ def jload(s):
     return json.loads(s) if s else None
 
 
+class OutputPaths:
+    """Recompute derived paths, never try to infer them by string replacement."""
+
+    def __init__(self, mv, blockers):
+        self.mv, self.blockers = mv, blockers
+        self.owners, self.changed = {}, {}
+        self.data = None
+
+    def add(self, owner, path):
+        if path and not os.path.isabs(path):
+            self.owners.setdefault(os.path.normpath(path), set()).add(owner)
+
+    def record(self, key, old, spec, params=None):
+        """A queued or frozen spec. All steps of the same workspace intentionally share one copy."""
+        import schema
+        root = old.get("ws") or (old.get("params") or {}).get("ws")
+        target = self.mv.path(root)
+        if target:
+            if self.data is None:
+                self.data = ws.store_data()
+            out = ws.exec_rel(target, self.data)
+            if C.rel_under(out, 2) is None:
+                self.blockers.append(f"{target}: the output {out} must be at least two levels below the data dir")
+            self.changed[root] = out
+            for item in (params, spec, (spec or {}).get("params")):
+                if item is not None:
+                    item["out"] = out
+        current = spec or params or {}
+        if current.get("out"):
+            for path in schema.output_dirs(current):
+                self.add(root or key, path)
+
+    def check(self):
+        # For each registered output, visit only its ancestors. Existing unrelated
+        # overlaps do not block a move; a collision involving a new location does.
+        for path, owners in self.owners.items():
+            p = path
+            while p:
+                for owner in owners:
+                    for other in self.owners.get(p, set()) - {owner}:
+                        if owner in self.changed or other in self.changed:
+                            self.blockers.append(f"output conflict: {owner} ({path}) overlaps {other} ({p})")
+                            return
+                p = os.path.dirname(p)
+
+
 def plan(db, mv, jobs_dir):
     """What --apply changes in the hub database -> dict(rows={table: [(old row id, new values)]}, blockers=[lines], wss=[(workspace
     dir of a hub queue's task, its name after the change)])."""
     rows, blockers, wss, hit = {}, [], set(), set()
+    outputs = OutputPaths(mv, blockers)
     keys = {}
-    for key, params, spec in db.execute("SELECT key, params, spec FROM task"):
+    for key, params, spec, recipe, exp in db.execute("SELECT key, params, spec, recipe, exp FROM task"):
         k2 = mv.key(key)
-        p2, a = walk(jload(params), mv.any)
-        s2, b = walk(jload(spec), mv.any)
-        w = (jload(params) or {}).get("ws")
+        old = jload(params) or {}
+        task = dict(key=key, recipe=recipe, exp=exp, params=old)
+        submitted = F.unpack_task(task, jload(spec))
+        p2, a = walk(old, mv.any)
+        s2, b = walk(submitted, mv.any)
+        outputs.record(key, old if old.get("ws") else submitted or old, s2, p2)
+        w = old.get("ws")
         if isinstance(w, str):
             wss.add((w, mv.path(w) or w))
         if k2 or a or b:
             hit.add(key)
             keys[key] = k2 or key
             rows.setdefault("task", []).append((key, dict(key=k2 or key, params=json.dumps(p2, ensure_ascii=False, sort_keys=True),
-                                                         spec=None if spec is None else json.dumps(s2, ensure_ascii=False, sort_keys=True, separators=(",", ":")))))
+                                                         spec=None if spec is None else F.task_json(dict(task, key=k2 or key, params=p2, spec=s2)))))
     taken = {r[0] for r in db.execute("SELECT key FROM task")} - set(keys)
     clash = sorted(k for k in keys.values() if k in taken)
     if clash:
@@ -126,11 +178,15 @@ def plan(db, mv, jobs_dir):
     prefix = ws.plan_key("")
     for rid, k, v in db.execute("SELECT rowid, k, v FROM meta WHERE k GLOB ?", (prefix + "/*",)):
         path = mv.path(k[len(prefix):])
-        plan, n = walk(jload(v), mv.any)
+        original = F.unpack_plan(jload(v))
+        plan, n = walk(original, mv.any)
+        for old, step in zip(original.get("steps", []), plan.get("steps", [])):
+            outputs.record(old["key"], old, step)
         if path and db.execute("SELECT 1 FROM meta WHERE k=?", (ws.plan_key(path),)).fetchone():
             blockers.append(f"a submitted plan for {path} already exists")
         if path or n:
-            rows.setdefault("meta", []).append((rid, dict(k=ws.plan_key(path) if path else k, v=json.dumps(plan, ensure_ascii=False))))
+            rows.setdefault("meta", []).append((rid, dict(k=ws.plan_key(path) if path else k, v=json.dumps(F.pack_plan(plan), ensure_ascii=False))))
+    outputs.check()
     for name, body in db.execute("SELECT name, body FROM relay"):
         b2, n = walk(jload(body), mv.key)
         if n:
@@ -232,8 +288,8 @@ def main(argv):
         with D.tx(db) if a.apply else contextlib.nullcontext():
             p = plan(db, mv, cfg.state(P.JOBS))
             if p["blockers"]:
-                print(f"taskq self repath: refused, nothing changed: tasks under {old} are on an executor or being transferred; run it "
-                      "once they are back (taskq status):\n  " + "\n  ".join(p["blockers"]), file=sys.stderr)
+                print(f"taskq self repath: refused, nothing changed: resolve blockers under {old} before retrying:\n  "
+                      + "\n  ".join(p["blockers"]), file=sys.stderr)
                 return P.EXIT["refused"]
             if a.apply:
                 write(db, p["rows"])

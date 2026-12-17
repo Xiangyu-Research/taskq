@@ -67,8 +67,31 @@ def ranks(queue):
     return {t["key"]: i + 1 for i, t in enumerate(t for t in queue if t.get("state") != P.S_DONE)}
 
 
+def queue_readable(queue):
+    """A complete queue can be empty; missing observations are not an empty queue."""
+    return isinstance(queue, dict) and isinstance(queue.get("tasks"), list)
+
+
+def claim_site(task):
+    """Executor owning the current hub claim, if any."""
+    name = (task or {}).get("assigned")
+    if name and task.get("state") == P.S_CLAIMED and cfg.mtab().is_exec(name):
+        return name
+    return None
+
+
+def claim_snapshot(task, sites):
+    """Read only the assigned executor's matching generation. Two legacy rows may both lack tokens."""
+    site = sites.get(claim_site(task))
+    if not isinstance(site, dict):
+        return None
+    snapshot = (site.get("tasks") or {}).get(task["key"])
+    if snapshot and snapshot.get("claim_token") == task.get("claim_token"):
+        return snapshot
+    return None
+
+
 def compute(queue, sites, stored, now, definitions=None):
-    M = cfg.mtab()
     qt = {t["key"]: t for t in queue or []}
     tasks, dirs = {}, {}
     if definitions is None:
@@ -85,13 +108,9 @@ def compute(queue, sites, stored, now, definitions=None):
                         step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                         where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
                         last=None, epochs=None, total=None)
-        n = x.get("assigned")
-        if x.get("state") != P.S_CLAIMED or not M.is_exec(n):
+        if not claim_site(x):
             continue
-        r = sites.get(n) if isinstance(sites.get(n), dict) else {}
-        f = (r.get("tasks") or {}).get(k)
-        if f and f.get("claim_token") and x.get("claim_token") and f["claim_token"] != x["claim_token"]:
-            f = None
+        f = claim_snapshot(x, sites)
         row = tasks[k]
         row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
         if row["word"] == RUNNING:

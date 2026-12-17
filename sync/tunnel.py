@@ -8,9 +8,10 @@ A file already at the target with the source's size and mtime is skipped without
 machine run one at a time; different machines share one file server process.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
-  tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
+  tunnel.py push [--archive] <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
   tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
-  tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
+  tunnel.py check [--archive] <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
+--archive: use an independent copy and always contact an agent-backed destination, even when it has no ssh name.
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
 import fcntl
@@ -153,11 +154,11 @@ def url_ok(url):
     return bool(u.hostname) and (u.scheme == "https" or u.scheme == "http" and u.hostname in LOCAL_HOSTS)
 
 
-def server_key(d):
+def server_key(d, *, create=True):
     """The secret this account's transfer processes and file server share (<server dir>/serve.key, 0600): a server proves it is
     ours with it. Made on first use (written to a temp name, then linked into place: readers never see it half-written)."""
     p = os.path.join(d, KEY_FILE)
-    if not os.path.lexists(p):
+    if create and not os.path.lexists(p):
         tmp = f"{p}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -473,9 +474,14 @@ def serve_main(bind, d):
     return 0
 
 
-def srv_dir():
+def srv_dir(*, create=True):
     d = os.path.join(os.path.dirname(os.path.expanduser(LOCK)), "tunnel_srv") if LOCK is not None else account_state("tunnel_srv")
-    if not core().private_dir(d):
+    if create:
+        private = core().private_dir(d)
+    else:
+        st = os.lstat(d)
+        private = stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+    if not private:
         raise RuntimeError(f"{d} is not a private dir of this account; not using the file server")
     return d
 
@@ -721,7 +727,7 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
             st = os.stat(a)
             if (st.st_size, st.st_mtime_ns) != (size, mtime):
                 raise IOError("changed since it was listed")
-            if same(b, size, mtime, resolution):
+            if same(b, size, mtime, resolution) and (link or os.lstat(b).st_nlink == 1):
                 continue
             os.makedirs(os.path.dirname(b), exist_ok=True)
             if os.path.lexists(part):
@@ -857,13 +863,17 @@ def copy_aliases(top, aliases, resolution):
     return bad
 
 
-def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, inputs=False):
+def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, inputs=False, *, force_remote=False):
     """This machine's src/<rel> (a symlink is followed) → dst/<rel> on machine name (dst relative to its home, or absolute).
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
     match a few times (ROUNDS); return the ones still bad. A missing receipt never deletes a destination file.
     link: on the same machine, hard links where possible. backup: a source file gone meanwhile is left out."""
     files, sources, aliases = {}, {}, []
-    dedup = inputs and not local(name)
+    # The caller already filtered writable workspace inputs; an existing file
+    # with matching timestamps may still be a link to another task's input.
+    if inputs and not link:
+        resolution = None
+    dedup = inputs and link and (force_remote or not local(name))
     for r in rels:
         try:
             st = os.stat(os.path.join(src, r))
@@ -877,10 +887,10 @@ def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, in
             if original != r:
                 aliases.append([r, original, st.st_size, st.st_mtime_ns])
                 del files[r]
-    bad = transfer(name, src, dst, files, sending=True, resolution=resolution, link=link)
+    bad = transfer(name, src, dst, files, sending=True, resolution=resolution, link=link, force_remote=force_remote)
     if aliases and not bad:
         log(f"reusing {len(aliases)} input aliases on {name}, {sum(a[2] for a in aliases) / 1e9:.2f} GB saved")
-        bad = remote(name, copy_aliases, dst, aliases, resolution or 1, timeout=3600)
+        bad = remote(name, copy_aliases, dst, aliases, resolution or 1, timeout=3600, force_remote=force_remote)
     return bad
 
 
@@ -899,7 +909,7 @@ def scan(top, rels=None, links=False):
     import os
     import stat
 
-    def entry(p):
+    def entry(p, required=False):
         try:
             st = os.stat(p, follow_symlinks=not links)
             if stat.S_ISREG(st.st_mode):
@@ -907,9 +917,7 @@ def scan(top, rels=None, links=False):
             if links and stat.S_ISLNK(st.st_mode):
                 return os.readlink(p)
         except FileNotFoundError:
-            pass
-        except OSError:
-            if links:
+            if required:
                 raise
         return None
 
@@ -929,12 +937,15 @@ def scan(top, rels=None, links=False):
         v = entry(top)
         return ("file", {"": v}) if v else ("none", {})
     out = {}
-    for d, _, names in os.walk(top):
+    def failed(error):
+        raise error
+
+    for d, _, names in os.walk(top, onerror=failed):
         rel = os.path.relpath(d, top)
         prefix = "" if rel == "." else rel + os.sep
         for name in names:
             if not name.endswith(".tunnelpart"):
-                v = entry(os.path.join(d, name))
+                v = entry(os.path.join(d, name), required=True)
                 if v is not None:
                     out[prefix + name] = v
     return "dir", out
@@ -948,18 +959,18 @@ def remote(name, fn, top, *args, timeout=300, force_remote=False):
     return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
-def listing(name, path, rels=None):
+def listing(name, path, rels=None, *, force_remote=False):
     """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
     mtime_ns)})."""
-    kind, got = remote(name, scan, path or ".", rels)
+    kind, got = remote(name, scan, path or ".", rels, force_remote=force_remote)
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
-def check(name, here_dir, there, rels):
+def check(name, here_dir, there, rels, *, force_remote=False):
     """The rels whose file at there/<rel> on machine name is missing or differs in size or mtime (to the whole second) from
     here_dir/<rel>."""
     _, mine = scan(here_dir, rels)
-    _, theirs = listing(name, there, rels)
+    _, theirs = listing(name, there, rels, force_remote=force_remote)
 
     def key(v):
         return v and (v[0], v[1] // MTIME_RES)
@@ -1480,6 +1491,9 @@ def main(argv):
         plan = json.load(open(a[0]))
         (remote_fetch if cmd == "_fetch" else remote_send)(plan)
         return 0
+    archive = cmd in ("push", "check") and a[:1] == ["--archive"]
+    if archive:
+        a = a[1:]
     if cmd in ("push", "pull", "check") and len(a) == 4:
         M = machines()
         from proto import EXIT
@@ -1489,7 +1503,8 @@ def main(argv):
         except KeyError:
             print(f"{prog}: no {a[0]} in the machine table", file=sys.stderr)
             return EXIT["gone"]
-        if not m.get("ssh") and not m.get("root"):
+        force_remote = archive and bool(m.get("agent"))
+        if not m.get("ssh") and not m.get("root") and not force_remote:
             print(f"{prog}: {a[0]} has no ssh, cannot transfer", file=sys.stderr)
             return 2
         try:
@@ -1499,10 +1514,10 @@ def main(argv):
             return 2
         try:
             if cmd == "push":
-                return 1 if push(a[0], a[1], a[2], lines) else 0
+                return 1 if push(a[0], a[1], a[2], lines, link=not archive, force_remote=force_remote) else 0
             if cmd == "pull":
                 return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
-            diff = check(a[0], a[1], a[2], lines)
+            diff = check(a[0], a[1], a[2], lines, force_remote=force_remote)
         except RuntimeError as e:
             print(f"{prog}: {e}", file=sys.stderr)
             return 1

@@ -78,6 +78,9 @@ def post(db, name, text, at=None, push=False):
         old = json.loads(old[0]) if old else {}
         pid, body = posted_problem(name, text, old.get("first") or time.strftime("%Y-%m-%d %H:%M"), at, push,
                                    notified=bool(old.get("notified")))
+        # Edits keep their notification generation. A clear followed by a new
+        # post, even in the very same minute, starts an independent reminder.
+        body["generation"] = old.get("generation") or old.get("posted") or body["posted"]
         db.execute("INSERT OR REPLACE INTO problem(id, body) VALUES(?, ?)", (pid, json.dumps(body, ensure_ascii=False)))
     return pid
 
@@ -182,7 +185,7 @@ def main(argv):
     if a.cmd == "post":
         pid = post(db, a.name, text, at, a.push)
         print(f"Posted {pid}{', reported from ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(at)) if at else ''}"
-              f"{', pushed' if a.push else ''}: {text}")
+              f"{', push requested' if a.push else ''}: {text}")
         return 0
     for n in a.names:
         print(f"Cleared {n}" if clear(db, n) else f"No posted problem {n}")

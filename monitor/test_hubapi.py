@@ -58,7 +58,7 @@ ok("index: the fields of API_INDEX, one API_DOC per document with the parameters
    tuple(ix) == P.API_INDEX and [tuple(d) for d in ix["documents"]] == [P.API_DOC] * len(P.API_DOCS)
    and {d["name"]: d["needs"] for d in ix["documents"]}["task"] == ["key"], ix)
 ok("every error kind taskq hub get can print has an exit code and an HTTP status", set(HA.CODES) <= set(P.API_ERRORS)
-   and HA.CODES == dict(bad_request=2, not_found=4))
+   and HA.CODES == dict(bad_request=2, not_found=4, failed=5))
 ok("epoch: datetime, seconds and the core's time text become whole seconds; nothing readable becomes null",
    HA.epoch(NOW) == int(NOW.timestamp()) and HA.epoch(12.7) == 12 and HA.epoch(ts(NOW)) == int(NOW.timestamp())
    and HA.epoch("2026-10-16 12:00") == int(NOW.timestamp()) and HA.epoch(None) is None and HA.epoch("soon") is None)
@@ -129,6 +129,12 @@ _ls = taskq.local_status
 taskq.local_status = lambda *a, **k: (_ for _ in ()).throw(taskq.DiskError("unreadable"))
 try:
     _tp = HA.task(NOW, RUN, dict(d, queue=None))
+    for status, kind in [(None, "failed"), ({}, "failed"), ({"tasks": []}, "not_found")]:
+        try:
+            HA.task(NOW, "workspace/not-in-table", dict(d, queue=status))
+            raise AssertionError("expected queue observation refusal")
+        except HA.Refused as e:
+            ok(f"missing standalone task: {status} gives {kind}", e.kind == kind)
 finally:
     taskq.local_status = _ls
 ok("an unreadable hub queue: the task document is still made (queue_ok false), the queue is not read again",

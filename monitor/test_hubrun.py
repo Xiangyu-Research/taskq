@@ -177,13 +177,17 @@ HR.stop_server = lambda bind: shut.append(("server", bind))
 
 
 class FakeLoop:
-    restart_at, busy = None, 0
+    restart_at, busy, sync_pending = None, 0, False
 
     def __init__(self, beat, save, log, now, prev=None):
         self.restart, self.n, self.proc, self.git = False, 0, None, None
 
     def children(self):
         return set()
+
+    def stop_pass(self):
+        shut.append(("pass", self.proc))
+        self.proc = None
 
     def poll(self, now):
         polls.append(now)
@@ -235,6 +239,13 @@ ok("the hub loop polled every second, a step once a minute (two in 130 s)", len(
 ok("code that changed but does not load: stays on the old one, logged; SIGTERM: the file server stopped, nothing else run, "
    "the hub's jobs still running, exit 0", rc == 0 and "does not load" in out and shut == [("server", "172.18.0.1:18090")]
    and JB.get(jd, jid)["state"] == "running", (rc, out, shut, JB.get(jd, jid)))
+FakeLoop.busy, HR.time = 2, Clock(1)
+try:
+    rc, _, _ = quiet(HR.main, [])
+finally:
+    FakeLoop.busy, HR.time = 0, real_time
+ok("a signal while a scheduling pass is active stops that pass, not an independent hub job",
+   rc == 0 and ("pass", "pass") in shut and JB.get(jd, jid)["state"] == "running")
 JB.stop(jd, jid)
 end = time.time() + 10
 while JB.get(jd, jid)["state"] == "running" and time.time() < end:
@@ -260,7 +271,10 @@ try:
     rc, out, _ = quiet(HR.main, [])
     ok("the project clone changed while a pass runs: in place once it has ended", rc == 0 and at_exec == [5]
        and "the project clone changed" in out, (rc, at_exec, out))
-    FakeLoop.restart_at, FakeLoop.busy = None, 0
+    execs[:], codes[:], FakeLoop.sync_pending, FakeLoop.busy, HR.time = [], ["a", "b"], True, 0, Clock(5)
+    rc, out, _ = quiet(HR.main, [])
+    ok("a changed core cannot trigger a restart into an incomplete project update", rc == 0 and not execs, (rc, execs, out))
+    FakeLoop.restart_at, FakeLoop.busy, FakeLoop.sync_pending = None, 0, False
 finally:
     sys.argv = was_argv
     HR.os.execv, HR.time, HR.subprocess.run = real_execv, real_time, real_run

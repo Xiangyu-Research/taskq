@@ -107,11 +107,13 @@ def build(s, relay=None, *, progress_only=False):
         key = t["key"]
         x = qt.get(key)
         src, f = best_copy(sources, key)
-        pg = S.progress_of(f)
+        # The best historical copy need not be the worker running this claim.
+        current = TS.claim_snapshot(x, sites) if TS.claim_site(x) else f
+        pg = S.progress_of(current)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         if progress_only:
             tasks.append(dict(key=key, state=(x or {}).get("state"), progress=pg["frac"], site=words[key]["where"] or src.get("name"),
-                              data=dict(epochs=epochs if f else None, total=total, word=words[key]["word"])))
+                              data=dict(epochs=epochs if current else None, total=total, word=words[key]["word"])))
             continue
         sp = (x or {}).get("spec") or t["spec"]
         fields = sp or x or {}
@@ -123,7 +125,7 @@ def build(s, relay=None, *, progress_only=False):
             names=fields.get("names") or {}, out=out,
             queue=dict(rank=rank.get(key), **{k: x.get(k) for k in proto.OVERVIEW_TASK_QUEUE if k != "rank"}) if x else None,
             copy=dict(where=src.get("label"), source=src.get("name"), final=bool(f.get("final")),
-                      epochs=epochs,
+                      epochs=epochs if current is f else S.progress_of(f)["epochs"],
                       start=min([r["start"] for r in runs if r.get("start")] or [None], key=lambda v: v or ""),
                       last=max((r.get("end") or "" for r in runs), default="") or None, runs=runs, metrics=f.get("metrics") or {}, debug=f.get("debug") or {},
                       resumable=f.get("resumable")) if f else None,
@@ -139,7 +141,7 @@ def build(s, relay=None, *, progress_only=False):
     health = dict(checked=checked, problems=H.PR.problem_rows(probs, everything=True))
     return dict(version=proto.OVERVIEW_VERSION, now=now.strftime("%Y-%m-%d %H:%M:%S"), hub=hub,
                 data=dict(machine=M.store(), path=M.data()),
-                queue=dict(enabled=bool(q and q.get("enabled")), readable=q is not None), sources=src_info, machines=machines,
+                queue=dict(enabled=bool(q and q.get("enabled")), readable=TS.queue_readable(q)), sources=src_info, machines=machines,
                 tasks=tasks, health=health, code=s.get("code") or {})
 
 

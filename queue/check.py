@@ -503,10 +503,19 @@ def check_flow(r):
 
 
 # ---------------- each task ----------------
+def check_destination(r, g, spec, memo):
+    """Intersect constraints on each machine, memoizing repeated routes across expanded instances."""
+    import refill
+    import spec as S
+    if not refill.static_options(spec, memo):
+        r.bad(g, f"{spec['key']}: no executor satisfies place {spec.get('step_place')}, allowed sites {spec.get('place')}, "
+              f"{S.kind_of(spec)} worker, resources {spec.get('res')}, envs {S.envs_of(spec)} and job time together")
+
+
 def check_tasks(r):
     import experiments as E
     import spec as S
-    g = "tasks"
+    g, memo = "tasks", {}
     for k, t in E.tasks().items():
         r.checked(g)
         sp = t["spec"]
@@ -517,9 +526,10 @@ def check_tasks(r):
             except Exception as e:  # noqa: BLE001
                 r.bad(g, f"{k}: cannot turn {name} into shell variables: {type(e).__name__}: {e}")
         try:
-            S.outputs(sp)
+            S.export_dirs(sp)
+            check_destination(r, g, sp, memo)
         except Exception as e:  # noqa: BLE001
-            r.bad(g, f"{k}: outputs failed: {e}")
+            r.bad(g, f"{k}: cannot export: {e}")
 
 
 # ---------------- each step ----------------
@@ -533,24 +543,21 @@ def one_per_step():
 
 
 def check_steps(r):
-    """Every step instance turns into a hub queue task (recipe command params -> spec -> shell variables) and its env exists on an
-    executor with such a worker."""
+    """Check every expanded step, including its actual frozen placement preferences."""
     import experiments as E
     import spec as S
-    M = cfg.mtab()
-    g = "steps"
-    for i in one_per_step():
+    g, memo = "steps", {}
+    for i in flow().instances.values():
+        if not i.step or i.errors:
+            continue
         r.checked(g)
         try:
-            p = E.queue_params(i)
-            s = S.resolve("command", p)
+            s = E.resolve_task("command", E.queue_params(i))
             S.shell_lines(s, "/d")
+            S.export_dirs(s)
+            check_destination(r, g, s, memo)
         except Exception as e:  # noqa: BLE001
             r.bad(g, f"{i.id} cannot become a hub queue task: {type(e).__name__}: {e}")
-            continue
-        envs = set(S.envs_of(s))
-        if not any(envs <= set(M.machine(n)["envs"]) for n in M.executors() if M.workers(n, i.step["device"])):
-            r.bad(g, f"{i.id} needs envs {sorted(envs)} and no executor with a {i.step['device']} worker has all of them")
 
 
 def check_inputs(r):
@@ -630,17 +637,24 @@ def preflight(specs, ref="origin/main"):
 def preflight_by_key(specs, ref="origin/main"):
     """Specs about to be added to the hub queue -> [problems that would only show on the executor]: a {name} left unfilled in cmd or
     inputs_cmd ({data} and {repo} are filled there), a repo file named there that the bundle (built from ref) leaves out or does not
-    have. Grouped by key so a pass can skip just those tasks. Its own errors (no git, no bundle rules) -> {}."""
+    have. Grouped by key. Missing Git/bundle rules skip bundle checks but never the remote path checks."""
     import relay_bundle as B
+    import spec as S
+    problems = {}
+    for sp in specs:
+        if "out" in sp and not sp.get("ws"):
+            try:
+                S.export_dirs(sp)
+            except S.SpecError as e:
+                problems[sp["key"]] = [str(e)]
     try:
         tops, skip = B.rules(ref)
         shipped = {e[0] for e in B.project_entries(ref, tops=tops) if e[1].startswith("100") and B._wanted(e[0], e[3], skip)}
         gone = B.left_out(ref)
     except Exception:  # noqa: BLE001
-        return {}
-    problems = {}
+        return problems
     for sp in specs:
-        out = []
+        out = problems.get(sp["key"], [])
         for field in ("cmd", "inputs_cmd"):
             cmd = sp.get(field) or ""
             for name in sorted(set(re.findall(r"(?<!\$)\{([A-Za-z_]\w*)\}", cmd)) - {"data", "repo"}):

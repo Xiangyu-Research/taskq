@@ -124,8 +124,11 @@ def argv():
 
 def loads():
     """The scheduler code on disk now loads this command → True."""
-    r = subprocess.run([*argv(), "--help"], capture_output=True, timeout=120)
-    return r.returncode == 0
+    try:
+        r = subprocess.run([*argv(), "--help"], capture_output=True, timeout=120)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def step(me, beat, bind, now, keep=()):
@@ -210,8 +213,14 @@ def locked(me, fd):
     os.write(fd, f"{os.getpid()}\n".encode())
     HL.mark_live()
 
+    loop, polling, requested = None, False, False
+
     def stop(*_):
-        raise Stop
+        nonlocal requested
+        if polling:  # allow Popen to return and the loop to register its child
+            requested = True
+        else:
+            raise Stop
     bind, fp = transfer(me), code()
     beat = dict.fromkeys(HEARTBEAT)
     beat.update(pid=os.getpid(), started=int(time.time()), code=fp)
@@ -221,33 +230,42 @@ def locked(me, fd):
         signal.signal(signal.SIGINT, stop)
         log(f"up on {me} (pid {os.getpid()}, code {fp and fp[:12]})")
         loop = Loop(beat, save, log, time.time(), prev=cfg.hub_run_state())
-        next_step, moved = 0, None
+        next_step, retry_load, moved = 0, 0, None
         while True:
             now = time.time()
             if now >= next_step:
                 step(me, beat, bind, now, loop.children())
                 next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
                 new = code()
-                if new and fp and new != fp and not moved:
+                if new and fp and new != fp and not moved and loop.git is None and not loop.sync_pending:
                     if loads():
                         moved = f"scheduler code changed ({fp[:12]} -> {new[:12]})"
                         loop.restart = True
                     else:
-                        log(f"scheduler code changed to {new[:12]} but does not load; staying on {fp[:12]}")
-                        fp = new
+                        log(f"scheduler code changed to {new[:12]} but does not load; pausing new passes")
+                        loop.restart = True
+                        retry_load = next_step
+            polling = True
             loop.poll(now)
-            if (moved or loop.restart) and loop.proc is None and loop.git is None:
+            polling = False
+            if requested:
+                raise Stop
+            if (moved or loop.restart) and loop.proc is None and loop.git is None and not loop.sync_pending and now >= retry_load:
                 if moved:
                     restart(moved)
                 if loads():
                     restart("the project clone changed")
-                loop.restart = False
+                log("updated checkout does not load; pausing new passes until the next check")
+                retry_load = next_step
             time.sleep(1 - time.time() % 1)
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         stopping(me, bind)
         return 0
+    finally:
+        if loop is not None and loop.proc:
+            loop.stop_pass()
 
 
 Loop = HL.Loop
