@@ -34,25 +34,30 @@ def _off():
     return bool((os.environ.get("TASKQ_DIR") or os.environ.get("TASKQ_ROOT")) and not os.environ.get("TASKQ_DB"))
 
 
+def fresh_rows():
+    """Return the current controls; a failed read is not an empty table."""
+    if _off():
+        return []
+    conn = D.connect(ro=True)
+    if conn is None:
+        return []
+    try:
+        return [dict(zip(COLS, r)) for r in conn.execute(f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target")]
+    finally:
+        conn.close()
+
+
 def all_rows():
-    """Every stored switch, expired ones too; no hub database → []."""
+    """Stored switches for display; do not cache failed reads."""
     if _off():
         return []
     now = time.time()
     if _cache[1] is not None and now - _cache[0] < TTL:
         return _cache[1]
     try:
-        c = D.connect(ro=True)
+        rs = fresh_rows()
     except Exception:  # noqa: BLE001
-        return []
-    try:
-        rs = [dict(zip(COLS, r)) for r in c.execute(f"SELECT {','.join(COLS)} FROM switch ORDER BY name, target")] \
-            if c is not None else []
-    except Exception:  # noqa: BLE001
-        rs = []
-    finally:
-        if c is not None:
-            c.close()
+        return _cache[1] or []
     _cache[:] = [now, rs]
     return rs
 
@@ -137,11 +142,13 @@ def assignment_block(db, machine, now=None):
     return None
 
 
-def site_doc(machine, worker_ids, now=None):
+def site_doc(machine, worker_ids, now=None, *, current=False):
     """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why, by}}}.
     worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
-    for r in rows(now):
+    for r in (fresh_rows() if current else all_rows()):
+        if not live(r, now):
+            continue
         m, sep, w = r["target"].partition("/")
         if sep and not w:  # an old malformed target must never widen to all workers
             continue

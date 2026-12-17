@@ -1135,11 +1135,16 @@ def push_switches(name, rs, dry, now=False, run=None):
     m = RM.conf(name)
     L = m["label"]
     ws = M.workers(name)
-    doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws})
+    aid = alert_id("site", name, "switches")
+    try:
+        doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws}, current=True)
+    except Exception:  # noqa: BLE001
+        return [], {aid: alert(f"cannot read Hub switches for {L}; existing executor restrictions were not changed", after=60)}
     was = (switches.pushed(name) or {}).get("doc", {})
     live = (rs or {}).get("jobs")
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
-    kill = [w for w in ws if (switches.drained(name, w["name"]) or {}).get("value") == "on" and EX.of(name).RESIDENT
+    drains = doc.get("drain", {})
+    kill = [w for w in ws if (drains.get(w["id"]) or drains.get("*") or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
     write = (rs["overrides_digest"] != C.controls_digest(doc)) if rs is not None and "overrides_digest" in rs else doc != was
     if not write and not kill:
@@ -1151,7 +1156,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     if why:
         return [f"{L}: not contacted now ({why}); the next pass pushes it"], {}
     run = run or (lambda c, i=None: RM.rsh(name, c, input=i))
-    msgs, stuck, aid = [], {}, alert_id("site", name, "switches")
+    msgs, stuck = [], {}
     if write:
         r, f = R.q(RM.root(name)), proto.ROOT["overrides"]
         res = run(f"mkdir -p {r}/{os.path.dirname(f)} && cat > {r}/{f}.tmp && mv {r}/{f}.tmp {r}/{f}", json.dumps(doc, ensure_ascii=False))

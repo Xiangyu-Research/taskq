@@ -168,6 +168,24 @@ with patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "d
     RM.store_op("facts", {"items": []})
     ok("once remote store maintenance ends, the same operation can proceed", store_calls.call_count == 1)
 
+import taskq as TQ  # noqa: E402
+
+with (patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"),
+      patch.object(RM, "op", return_value={"pending": {}}) as store_calls, patch.object(TQ.cfg, "data_dir", return_value=None)):
+    task, specs = {"key": "pending"}, {"pending": {"key": "pending"}}
+    SW.put("pause", "site-res", "on")
+    try:
+        TQ.facts([task], full=set(), specs=specs)
+    except TQ.DiskError:
+        ok("pending split-Store queue receives no facts while in maintenance", not store_calls.called)
+    else:
+        ok("pending split-Store queue receives no facts while in maintenance", False)
+    SW.drop("pause", "site-res")
+    result = TQ.facts([task], full=set(), specs=specs)
+    ok("pending split-Store queue can resume with refreshed facts",
+       "at" in result["pending"] and store_calls.call_count == 1 and len(store_calls.call_args.args[2]["items"]) == 1)
+
+
 SW.put("drain", "site-res", "soft")
 subs, why, _ = relay.topup("site-res", rs)
 ok("topup: a drained machine starts nothing", subs == [] and why.startswith("drained"), why)
@@ -197,6 +215,11 @@ ok("push again, nothing changed and the worker stopped: nothing sent", sent == [
 
 
 # A new status reading wins over an old successful acknowledgment, including when the expected state is empty.
+with patch.object(SW, "fresh_rows", side_effect=OSError("fixture unavailable")):
+    ok("unreadable Hub switches do not report the Hub queue enabled", not st.enabled())
+    fixture_rs = dict(jobs=[wj], overrides_digest=relay.C.controls_digest(doc))
+    msgs, stuck = relay.push_switches("site-res", fixture_rs, dry=False, run=run)
+    ok("unreadable Hub switches preserve the currently applied controls and send nothing", not msgs and stuck and not sent)
 rs = dict(jobs=[], overrides_digest=relay.C.controls_digest({}))
 msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
 ok("lost remote controls are resent even if the previous write was acknowledged", bool(sent and msgs and not stuck), (sent, msgs, stuck))
