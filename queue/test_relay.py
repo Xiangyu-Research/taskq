@@ -1863,6 +1863,23 @@ def test_e2e():
     RT.lookup = lambda k: sp3 if k == sp3["key"] else sp
     real_sendable = S.sendable
     try:
+        normal_meta = RT.meta_op
+
+        def after_inputs(name, what, data, n):
+            result = normal_meta(name, what, data, n)
+            if what == "place":
+                relay.switches.put("queue", "", "off", why_="fixture final placement")
+            return result
+
+        try:
+            with patched(RT, meta_op=after_inputs):
+                assert RT.stage(NAME, sp3["key"], nice=5, say=said.append) is None
+            assert [r["key"] for r in records()] == [sp["key"]]
+            assert any("fixture final placement" in line for line in said), said
+        finally:
+            relay.switches.drop("queue")
+        ok("staging observes a pause after input placement without adding a remote queue record")
+
         with patched(S, sendable=lambda x: {k: v for k, v in real_sendable(x).items() if k != "res"}):
             assert RT.stage(NAME, sp3["key"], nice=5, say=said.append) is None
         rf = RT.refused(ST.load_state(), NAME)

@@ -836,9 +836,14 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                            data=dict(why=why or None, cls=cls, group=a.get("group"), occurred=taskq.failure_epoch(a["tail"])))
             elif op == "drain":
                 try:
-                    switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)
+                    committed = switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY, automatic=True)
                 except (OSError, ValueError) as e:
                     msgs.append(f"could not drain {L}: {e}")
+                    continue
+                if committed is None:
+                    current = switches.get("drain", name)
+                    if not current or current.get("by") != proto.DRAIN_BY:
+                        stuck.pop(alert_id("site", name, "drained"), None)
                     continue
                 msgs.append(f"drained {L} (soft): {a['why']}")
                 sw, sst = push_switches(name, None, False, now=True)

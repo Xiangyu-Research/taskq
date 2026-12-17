@@ -106,6 +106,9 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
     sent (→ None). A workspace copy's links are made (site_ops ws_links) once their targets are placed."""
     def cancelled():
         check_claim(name, key, token)
+        if add and (why := taskq.assignment_block(name)):
+            say(f"{key}: staging paused before queueing: {why}")
+            return True
         return add and unwanted(name, key, say)
 
     if cancelled():

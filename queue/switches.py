@@ -109,6 +109,19 @@ def queue_off():
     return get("queue", "")
 
 
+def assignment_block(db, machine, now=None):
+    """Current placement controls without the monitor cache; usable in the assigning transaction."""
+    t = time.time() if now is None else now
+    result = db.execute(f"""SELECT {','.join(COLS)} FROM switch
+        WHERE ((name='queue' AND target='' AND value='off') OR (name='pause' AND target=?))
+            AND (until IS NULL OR until=0 OR until>?) ORDER BY name DESC LIMIT 1""", (machine, t)).fetchone()
+    if result:
+        row = dict(zip(COLS, result))
+        label = "hub queue is off" if row["name"] == "queue" else f"{machine} is paused"
+        return f"{label} ({why(row)})"
+    return None
+
+
 def site_doc(machine, worker_ids, now=None):
     """What machine's workers read in <root>/ROOT["overrides"]: {"drain": {worker id or "*": {value, until, why, by}}}.
     worker_ids: {worker name: worker id} (mtab.workers)."""
@@ -151,8 +164,8 @@ def by():
     return os.environ.get("TASKQ_BY") or f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}"
 
 
-def put(name, target, value, until=None, why_="", who=None, now=None):
-    """Set a switch (replacing the same name and target) and log it in the same transaction → the stored row."""
+def put(name, target, value, until=None, why_="", who=None, now=None, *, automatic=False):
+    """Set and record a switch; automatic drains never replace a currently effective override."""
     value = check(name, target, value)
     now = time.time() if now is None else now
     if until is not None and until <= now:
@@ -163,13 +176,18 @@ def put(name, target, value, until=None, why_="", who=None, now=None):
         raise OSError(f"cannot open the hub database {D.path()}")
     try:
         with D.tx(c):
+            if automatic:
+                rows = c.execute("SELECT until FROM switch WHERE name=? AND target IN (?,?)",
+                                 (name, target, target.partition("/")[0])).fetchall()
+                if any(not end or end > now for (end,) in rows):
+                    return None
             c.execute(f"INSERT INTO switch({','.join(COLS)}) VALUES({','.join('?' * len(COLS))}) ON CONFLICT(name, target) DO UPDATE SET "
                       + ", ".join(f"{k}=excluded.{k}" for k in COLS[2:]), tuple(r[k] for k in COLS))
             events.record(c, [events._row("switch", f"{name} {target} {value}".replace("  ", " ") + f" ({why(r)}; by {r['by']})",
                                          kind="set", site=target.partition("/")[0] or None, data=r, t=now)])
     finally:
         c.close()
-    _cache[1] = None
+        _cache[1] = None
     return r
 
 
@@ -255,8 +273,10 @@ def window_drains(dry=False, now=None, planned=None):
             if in_window(v, now) or target in drains or name in drains:
                 continue
             until, why_ = next_at(v[0], now), f"outside its window {v[0]}-{v[1]}"
-            if not dry:
-                put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now)
+            if not dry and not put("drain", target, "on", until, why_, who=proto.WINDOW_BY, now=now, automatic=True):
+                if current := get("drain", name, now) or get("drain", target, now):
+                    drains[current["target"]] = current
+                continue
             drains[target] = dict(why=why_, until=until)
             out.append(f"{'would drain' if dry else 'drained'} {target} ({why_}) until {when(until)}")
     return out

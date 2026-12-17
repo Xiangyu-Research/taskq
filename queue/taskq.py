@@ -1018,6 +1018,16 @@ def _retry_workers(targets):
     return bad
 
 
+def assignment_block(name):
+    if _DB is None:
+        return None
+    import switches
+    try:
+        return switches.assignment_block(_DB.conn(), name)
+    except (OSError, sqlite3.Error):
+        return "current placement controls could not be read"
+
+
 def cmd_take(a):
     """Assign one key to executor a.worker (called by relay.py): no expiry; only free / stale tasks; assigning one that is already its own succeeds again (since unchanged).
     The task's files are read before the lock (they may be on the store); its claim and records are checked again under it."""
@@ -1036,6 +1046,8 @@ def cmd_take(a):
             return NOTHING
         ci = claim_info(a.key)
         mine = bool(ci and ci.get("assigned")) and owns(ci, a)
+        if not mine and (why := assignment_block(a.worker)):
+            return _err(f"{a.key}: not assigning: {why}", PAUSED)
         if ci and ci.get("assigned") and not mine:
             print(f"{a.key}: already assigned to {ci['assigned']}")
             return NOTHING

@@ -293,6 +293,32 @@ claims.claim_put(key, job)
 ok("distinct worker and host are preserved", saved_claim() == (job, made) and claims.claim(key) == job)
 claims.conn().close()
 
+# An off/pause command committed after a scheduler observed enabled cannot admit a new claim.
+blocked = ("db", os.path.join(T, "admission-switch.db"))
+tq(blocked, *toy(0))
+key = status(blocked)["tasks"][0]["key"]
+import switches  # noqa: E402
+with patch.dict(os.environ, {"TASKQ_DB": blocked[1]}):
+    assert switches.queue_off() is None
+    switches.put("queue", "", "off", why_="fixture pause")
+    rc, why = tq(blocked, "take", "--worker", "site-res", key)
+    ok("assignment checks committed queue shutdown inside its write transaction",
+       rc == proto.EXIT["paused"] and "fixture pause" in why and not status(blocked)["tasks"][0]["worker"])
+    switches.drop("queue")
+    switches.put("pause", "site-res", "on", why_="fixture unavailable")
+    rc, why = tq(blocked, "take", "--worker", "site-res", key)
+    ok("an executor pause rejects new assignments and clearing it restores normal admission",
+       rc == proto.EXIT["paused"] and "site-res is paused" in why)
+    switches.drop("pause", "site-res")
+    with patch.object(switches, "assignment_block", side_effect=sqlite3.OperationalError("fixture read unavailable")):
+        rc, why = tq(blocked, "take", "--worker", "site-res", key)
+        ok("unreadable current switches hold new assignments rather than assuming they are allowed",
+           rc == proto.EXIT["paused"] and "controls could not be read" in why)
+    assert tq(blocked, "take", "--worker", "site-res", key)[0] == 0
+    switches.put("queue", "", "off")
+    ok("queue off does not change an already active assignment", tq(blocked, "beat", "--worker", "site-res", key)[0] == 0)
+    switches.drop("queue")
+
 # ---- 3. hub_db() ----
 probe = "import qstore; print(type(qstore.hub_db()).__name__)"
 

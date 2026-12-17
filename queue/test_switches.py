@@ -306,6 +306,28 @@ ok("window_drains again: its own drain stands, nothing new", SW.window_drains(no
    and SW.drained("site-res", "gpu0", at(12))["until"] == at(23))
 ok("the drain ends at the window's start on the hub", SW.drained("site-res", "gpu0", at(23)) is None
    and SW.drained("site-res", "gpu0", at(22, 59))["value"] == "on")
+manual = SW.put("drain", "site-res", "on", why_="operator chose to hold it", who="fixture operator", now=at(9))
+events_before = len(evs())
+winning = {}
+original_rows = SW.rows
+try:
+    SW.rows = lambda now=None: []  # the planner may have seen an earlier snapshot
+    ok("automatic failure drain cannot replace a manual whole-site drain committed first",
+       SW.put("drain", "site-res", "soft", why_="automatic", who=proto.DRAIN_BY, now=at(12), automatic=True) is None)
+finally:
+    SW.rows = original_rows
+original_rows = SW.rows
+try:
+    calls = [0]
+    def stale_view(now=None):
+        calls[0] += 1
+        return [] if calls[0] == 1 else original_rows(now)
+    SW.rows = stale_view
+    ok("a manual site drain wins over a stale automatic window plan, with no additional switch event",
+       SW.window_drains(now=at(12), planned=winning) == [] and winning.get("site-res") == manual and len(evs()) == events_before)
+finally:
+    SW.rows = original_rows
+    SW.drop("drain", "site-res")
 doc = SW.site_doc("site-res", {n: w["id"] for n, w in ws.items()}, now=at(12))
 os.environ["TASKQ_ROOT"] = root
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
