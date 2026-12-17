@@ -238,17 +238,24 @@ class tx:
 
 def writable(db):
     """Read-only connection (mode=ro, or a database newer than this code) -> False."""
-    db.execute("SAVEPOINT taskq_writable")
+    nested = db.in_transaction
+    started = False
     try:
+        # Start as a writer rather than race to upgrade a read snapshot when
+        # concurrent writers are active. Inside a transaction, only unwind ours.
+        db.execute("SAVEPOINT taskq_writable" if nested else "BEGIN IMMEDIATE")
+        started = True
         db.execute(f"PRAGMA user_version={user_version(db)}")
         return True
     except sqlite3.OperationalError:
         return False
     finally:
-        # Only undo the probe; a caller may already be in a transaction.
-        if db.in_transaction:
-            db.execute("ROLLBACK TO taskq_writable")
-            db.execute("RELEASE taskq_writable")
+        if started and db.in_transaction:
+            if nested:
+                db.execute("ROLLBACK TO taskq_writable")
+                db.execute("RELEASE taskq_writable")
+            else:
+                db.execute("ROLLBACK")
 
 
 @lru_cache(maxsize=1)
