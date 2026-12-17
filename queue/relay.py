@@ -1302,6 +1302,39 @@ def cut_words(c, L):
     return f"its runs on {L} were cut {c['n']} times by the end of their worker job (last: job {c['job']} {c['why']})"
 
 
+def unsafe_worker_targets(s, name, rs, st, *, live=False):
+    """If the executor can still claim an unauthorized queue row, do not add workers there."""
+    hub = {t["key"]: t for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks") or ()}
+    placements = ST.keys_of(st, name)
+    out = []
+    for remote in (rs.get("taskq") or {}).get("tasks") or ():
+        if remote["state"] not in proto.UNCLAIMED:
+            continue
+        key = remote["key"]
+        local, placement = hub.get(key) or {}, placements.get(key)
+        claim = (taskq.claim_info(key) or {}) if live and local.get("claim_token") else None
+        if (not placement or placement.get("accepted") is False or local.get("state") in (proto.S_STOPPED, proto.S_DONE, proto.S_BAD)
+                or (local.get("assigned") or local.get("worker")) != name
+                or placement.get("claim_token") != local.get("claim_token")
+                or claim is not None and (claim.get("assigned") != name or claim.get("token") != local.get("claim_token"))
+                or live and taskq.stopped_info(key) is not None):
+            out.append(key)
+    return out
+
+
+def plan_worker_start(s, name, rs, state, *, live=False):
+    if rs is None:
+        return [], "unreachable", {}
+    if (rs.get("taskq") or {}).get("unreadable_rows"):
+        return [], "executor queue observation is incomplete", {}
+    unsafe = unsafe_worker_targets(s, name, rs, state, live=live)
+    if unsafe:
+        why = f"could still claim {', '.join(unsafe[:5])} without matching Hub authorization"
+        label = RM.conf(name)["label"]
+        return [], why, {alert_id("site", name, "worker-authorization"): alert(f"{label}: no new workers; {why}", after=60)}
+    return topup(name, rs)
+
+
 def finish(s, name, c, more, why, dry):
     """Carry out prepare's actions and assign's tasks, push switches, then top up workers → (messages, stuck)."""
     L, rs, acts, stuck, notes = RM.conf(name)["label"], c["rs"], c["acts"], c["stuck"], c["notes"]
@@ -1311,12 +1344,13 @@ def finish(s, name, c, more, why, dry):
     stuck.update(jst)
     stall_events(name, rs, c.get("st") or {}, dry)
     notes = notes + sw + jl
-    subs, swhy, failed = (topup(name, rs) if rs is not None else ([], "unreachable", {}))
-    stuck.update(failed)
+    state = c.get("st") or {}
     todo = [a for a in acts if a["op"] != "beat"]
     desc = ", ".join(f"{a['op']} {a['key']}" for a in todo + more)
-    sdesc = ", ".join(EX.of(name).describe(x) for x in subs)
     if dry:
+        subs, swhy, failed = plan_worker_start(s, name, rs, state)
+        stuck.update(failed)
+        sdesc = ", ".join(EX.of(name).describe(x) for x in subs)
         return [f"{L}: would {desc}" if desc else f"{L}: nothing to do ({why})",
                 f"{L}: would {sdesc}" if sdesc else f"{L}: submitting no jobs ({swhy})"] + notes, stuck
     unavailable = set()
@@ -1324,7 +1358,20 @@ def finish(s, name, c, more, why, dry):
     wanted = [dict(a, placement=(k.get("claim_token"), k.get("staged")))
               if a["op"] == "drop" and (k := keys.get(a["key"])) is not None else a for a in acts + more]
     msgs = notes + execute(name, wanted, s, stuck=stuck, unavailable=unavailable)
-    m2, st2 = submit(name, subs) if name not in unavailable else ([], {})
+    changed = {"rstop", "rresume", "forget", "drop"}
+    reread = rs is not None and name not in unavailable and any(a["op"] in changed for a in wanted)
+    if reread:
+        rs = remote_status(name)
+        state = ST.load_state("keys", "refused")
+        if rs is None:
+            stuck[alert_id("site", name, "worker-authorization")] = alert(
+                f"{L}: no new workers; could not confirm the executor queue after edits", after=60)
+    if name not in unavailable and rs is not None:
+        subs, _, failures = plan_worker_start(s, name, rs, state, live=True)
+        stuck.update(failures)
+        m2, st2 = submit(name, subs) if not failures or subs else ([], {})
+    else:
+        m2, st2 = [], {}
     msgs += m2
     stuck.update(st2)
     log(msgs, name)

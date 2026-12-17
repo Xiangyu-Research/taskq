@@ -2922,6 +2922,44 @@ def test_job_fate():
         ST.update_state(lambda x: x.pop("jobfate", None))
 
 
+def test_worker_start_authorization():
+    key, orphan = "fixture/healthy", "fixture/orphan"
+    mt = mtask(key, assigned=NAME, claim_token="good")
+    status = RS(rtask(key, "free"))
+    mixed = RS(rtask(key, "free"), rtask(orphan, "free"))
+    stopped = RS(rtask(key, "stopped"))
+    current = {"keys": {NAME: {key: record(key, claim_token="good", accepted=True)}}}
+    old = {"keys": {NAME: {key: record(key, claim_token="old", accepted=True)}}}
+    calls, starts = [], []
+
+    def run(rs, actions=(), refreshed=None, state=current, master=None):
+        calls.clear()
+        starts.clear()
+        state_read = lambda *a: state
+        with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a: ([], {}), stall_events=lambda *a: None,
+                     execute=lambda *a, **kwargs: [], remote_status=lambda n: (calls.append(n), refreshed)[1],
+                     topup=lambda n, body: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
+                     submit=lambda n, workers: (starts.extend(workers) or [], {}), log=lambda *a: None), \
+                patched(ST, load_state=state_read), \
+                patched(relay.taskq, stopped_info=lambda k: None,
+                        claim_info=lambda k: dict(assigned=NAME, token="good")):
+            return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state), [], "", False)
+
+    for rs, state in ((mixed, current), (status, old), (RS(rtask(orphan, "free")), current)):
+        _, problems = run(rs, state=state)
+        assert not starts and next(iter(problems.values()))["msg"].find("authorization") >= 0
+    ok("worker start is withheld for orphaned or replaced placements, even beside normal work")
+    _, problems = run(status, [dict(op="rstop", key=key)], refreshed=status, master=dict(mt, state="stopped"))
+    assert not starts and calls == [NAME] and problems
+    _, problems = run(status, [dict(op="rstop", key=key)], refreshed=stopped, master=dict(mt, state="stopped"))
+    assert not starts and calls == [NAME] and not problems
+    _, problems = run(stopped, [dict(op="rresume", key=key)], refreshed=status)
+    assert starts and calls == [NAME] and not problems
+    _, problems = run(status, [dict(op="forget", key=key)], refreshed=None)
+    assert not starts and calls == [NAME] and problems
+    ok("once-per-site queue refresh after a synchronous change prevents stale dispatch and starts a restored authorized task")
+
+
 def test_stall_events():
     """A stall an executor's worker released to run again (its status's stall field): one event per stall, not repeated in
     later passes; none from an older bundle without the field, none on a dry pass; keys that left that queue are forgotten."""
@@ -3114,6 +3152,7 @@ if __name__ == "__main__":
     test_parallel_same_target(psp)
     test_stage_limits(psp)
     test_job_fate()
+    test_worker_start_authorization()
     test_stall_events()
     test_bundle_since()
     test_deploy_cleanup()
