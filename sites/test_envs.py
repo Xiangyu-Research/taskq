@@ -364,6 +364,7 @@ M.MACHINES.update(SAVE_M)
 
 # ---------- lock files: offline builds ----------
 import base64  # noqa: E402
+import tempfile
 import zipfile  # noqa: E402
 import relay_remote as RM  # noqa: E402
 
@@ -561,7 +562,7 @@ def run_op(name, what, data, timeout=None, say=None):
             raise pushed[0]
         return pushed[0]
     calls.append(("mark", data["mode"], data["need"], what))
-    return dict(ok=free[0] >= data["need"], free=free[0], need=data["need"])
+    return dict(ok=free[0] >= data["need"], free=free[0], need=data["need"], owner=data["owner"])
 
 
 def run_cmd(name, cmd, timeout, input=None):
@@ -577,7 +578,7 @@ with patch.object(M, "read_lock", wraps=M.read_lock) as reads:
     rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
     ok("a build reads each lock once for the reservation, packages and generated script",
        [call.args[0] for call in reads.call_args_list] == [M.lock_path("tiny"), M.lock_path("pbase")], reads.call_args_list)
-ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "push", "run"]
+ok("executor: check space (site_ops env_mark) → push the packages → run", rc == 0 and [c[0] for c in calls] == ["mark", "push", "run", "mark"]
    and calls[0][3] == "env_mark", calls)
 ok("executor: the hub pushes each package from its wheelhouse into the executor's pkgs as <first two>/<sha256>",
    calls[1][1] == M.hub() and calls[1][2] == dict(to="lsite", files=[[rel, f"{WH}/{rel}"]], into="pkgs"), calls)
@@ -590,16 +591,18 @@ calls.clear()
 rc, out = E.build("lsite", "tiny", dry=True)
 ok("dry run: says how many packages go where, from the hub's wheelhouse", rc == 0
    and out.startswith(f"first put 1 packages into {PK} from {M.hub()}'s wheelhouse\n") and f"BL={PK}" in out, out[:300])
-for what, ret in (("rels still bad", [rel]), ("an error", RuntimeError("push failed on hub: tunnel down"))):
+for rejected, ret in ((True, [rel]), (False, RuntimeError("push failed on hub: tunnel down"))):
     calls.clear()
     pushed[0] = ret
+    expected = [("mark", "reserve"), ("push", M.hub())] + ([("mark", "clear")] if rejected else [])
+    wanted = wpk["fn"] if rejected else "reservation stays in place"
     try:
-        rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+        E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
+        msg = ""
     except E.EnvError as e:
-        rc, out = None, str(e)
-    ok(f"executor: push gives {what} → EnvError (naming the packages left), .building cleared, no run", rc is None
-       and "packages were not put on lsite" in out and (wpk["fn"] in out or what == "an error")
-       and [c[:2] for c in calls] == [("mark", "reserve"), ("push", M.hub()), ("mark", "clear")], (calls, out))
+        msg = str(e)
+    ok("executor: only a confirmed transfer failure releases its reservation", wanted in msg
+       and [c[:2] for c in calls] == expected, (calls, msg))
 pushed[0] = []
 calls.clear()
 free[0] = 10
@@ -607,9 +610,18 @@ rc, out = E.build("lsite", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: No
 ok("executor: no space → no transfer, no run, exit 1", rc == 1 and [c[0] for c in calls] == ["mark"] and "no space" in out, (calls, out))
 calls.clear()
 free[0] = 10 ** 12
+def run_unknown(name, cmd, timeout, input=None):
+    calls.append(("run", name, input))
+    return proto.EXIT["timeout"], "", ""
+
+rc, out = E.build("lsite", "tiny", run=run_unknown, run_op=run_op, say=lambda *_: None)
+ok("an unconfirmed build exit does not release the executor's reservation",
+   rc == proto.EXIT["timeout"] and [c[0] for c in calls] == ["mark", "push", "run"]
+   and "reservation stays in place" in out, (calls, out))
+calls.clear()
 M.MACHINES["lhubx"] = dict(label="like the hub", hostname=r"lh-host", ssh=None, root="/h/x", envs={"tiny": "spec"})
 rc, out = E.build("lhubx", "tiny", run=run_cmd, run_op=run_op, say=lambda *_: None)
-ok("not an executor (the hub): builds straight from its wheelhouse, no push", rc == 0 and [c[0] for c in calls] == ["mark", "run"]
+ok("not an executor (the hub): builds straight from its wheelhouse, no push", rc == 0 and [c[0] for c in calls] == ["mark", "run", "mark"]
    and f"BL={WH}\n" in calls[1][2], calls)
 del M.MACHINES["lhubx"]
 calls.clear()
@@ -667,6 +679,31 @@ del M.MACHINES["lsite"]
 # this process, with TASKQ_ROOT / TASKQ_MACHINE as relay_remote.op prefixes (the local entry exists only in this process's
 # machine table, not in the config the child reads)
 import site_ops as SO  # noqa: E402
+with tempfile.TemporaryDirectory(prefix="env-machine-gate-") as gate_root:
+    owner_a, owner_b = "a" * 32, "b" * 32
+    args = dict(env_root=gate_root, sd=gate_root, env="tiny", hash="a" * 64, need=1, mode="reserve", owner=owner_a)
+    mark_path = os.path.join(gate_root, "tiny.building")
+    a = SO.op_env_mark(args)
+    first = open(mark_path).read()
+    ok("environment admission returns the exact reservation owner", a.get("owner") == owner_a)
+    for change in ({}, {"hash": "b" * 64}, {"env": "other", "hash": "b" * 64}):
+        b = SO.op_env_mark(dict(args, **(change | {"owner": owner_b})))
+        ok("the shared package reservation rejects overlap across variants and environments", b.get("busy") is True
+           and open(mark_path).read() == first and not os.path.exists(os.path.join(gate_root, "other.building")), b)
+    ok("a non-owner cannot clear the first build", SO.op_env_mark(dict(args, mode="clear", owner=owner_b)).get("released") is False
+       and open(mark_path).read() == first)
+    with SO.C.flock(os.path.join(gate_root, proto.ENV_BUILD_GATE)):
+        ok("the running builder gate blocks even owner cleanup until it stops",
+           SO.op_env_mark(dict(args, mode="clear")).get("busy") is True and open(mark_path).read() == first)
+    ok("exact owner clears its own reservation", SO.op_env_mark(dict(args, mode="clear")).get("released") is True
+       and not os.path.exists(mark_path))
+    b = SO.op_env_mark(dict(args, owner=owner_b))
+    ok("late cleanup from a previous generation cannot remove the current reservation",
+       b.get("owner") == owner_b and SO.op_env_mark(dict(args, mode="clear")).get("released") is False
+       and os.path.exists(mark_path))
+    ok("no reservation from a peer that cannot confirm ownership",
+       SO.op_env_mark(dict(args, owner=None)).get("owner_required") is True)
+
 ops_run = []
 
 
@@ -733,7 +770,7 @@ for drop in (False, True):
     ok(f"base env with no extra packages builds and cleans up (drop={drop})", proc.returncode == 0, proc.stdout + proc.stderr)
 rc, out = E.build("toff", "tiny")
 ok("offline build on this machine: exit 0", rc == 0, out)
-ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push")], ops_run)
+ok("a local executor takes the executor path: env_mark here, then push on the hub", ops_run == [("toff", "env_mark"), (M.hub(), "push"), ("toff", "env_mark")], ops_run)
 ok("local executor: once built, the packages it used are gone from this machine's pkgs, the wheelhouse keeps them",
    not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}") and os.path.isfile(f"{WH}/{rel}"))
 okf = f"{LD}/root/state/envs/tiny.ok"

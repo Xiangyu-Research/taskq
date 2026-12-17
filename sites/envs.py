@@ -9,6 +9,7 @@ a conda env is created by the micromamba in its lock. The env goes into <root>/<
 import hashlib
 import os
 import re
+import secrets
 import shlex
 import sys
 import time
@@ -203,7 +204,7 @@ def build_script(name, env, v=None, store=None, drop=False):
     return _prepare(name, env, v, store, drop)[0]
 
 
-def _prepare(name, env, v, store, drop):
+def _prepare(name, env, v, store, drop, owner=None):
     """Keep package selection, the script and the reservation on one validated spec and lock."""
     m = M.machine(name)
     v = v or M.spec_variant(name, env)
@@ -238,12 +239,18 @@ def _prepare(name, env, v, store, drop):
     req = [f"{x['name']}=={x['version']} --hash=sha256:{x['sha256']}" for x in lk.get("pip") or []]
     L = ["#!/bin/bash", "set -euo pipefail", "export CUDA_VISIBLE_DEVICES=", f"ROOT={root}", f"SD={sd}",
          f"N={shlex.quote(env)}", f"H={h}", 'P="$ROOT/$N-${H:0:12}"', "T=", 'mkdir -p "$ROOT" "$SD"',
-         f'exec > >(tee -a "$SD/$N{MK["log"]}") 2>&1', f'echo "== $(date "+%F %T") building $N ({v}, $H) on $(hostname -s)"',
+         f'O="$SD/{proto.ENV_BUILD_OWNER}"', f'OWNER={shlex.quote(owner or "")}',
+         f'exec 8>> "$SD/{proto.ENV_BUILD_GATE}"',
+         f'flock -n 8 || {{ echo "another environment build holds this machine" >&2; exit {proto.EXIT["job_busy"]}; }}',
+         f'owns() {{ if [[ -n "$OWNER" ]]; then [[ "$(cat "$O" 2>/dev/null || true)" == "$OWNER" ]]; '
+         f'else [[ ! -e "$O" ]]; fi; }}',
+         f'owns || {{ echo "the environment build reservation changed" >&2; exit {proto.EXIT["job_busy"]}; }}',
+         f'exec > >(tee -a "$SD/$N{MK["log"]}" 8>&-) 2>&1', f'echo "== $(date "+%F %T") building $N ({v}, $H) on $(hostname -s)"',
          f"MB={mb} MF={mf}",
          f'printf "$MB" "$H" "$(date +%s)" > "$SD/$N{MK["building"]}"',
          f'rm -f "$SD/$N{MK["ok"]}" "$SD/$N{MK["failed"]}"',
-         f"trap 'rc=$?; if [[ $rc != 0 ]]; then printf \"$MF\" \"$H\" \"$(date +%s)\" \"$rc\" > \"$SD/$N{MK['failed']}\"; fi; "
-         f"rm -f \"$SD/$N{MK['building']}\"; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
+         f"trap 'rc=$?; if owns; then if [[ $rc != 0 ]]; then printf \"$MF\" \"$H\" \"$(date +%s)\" \"$rc\" > \"$SD/$N{MK['failed']}\"; fi; "
+         f"rm -f \"$SD/$N{MK['building']}\"; fi; if [[ -n $T ]]; then rm -rf \"$T\"; fi; exit $rc' EXIT",
          f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
          f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
          'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
@@ -312,14 +319,13 @@ def runner(name):
     return cmd, name
 
 
-def mark(name, env, h, mode, need=0, run_op=None):
-    """Before a build run site_ops' env_mark on that machine → dict(ok, free, need): check the free space
-    against what is needed; enough writes
-    .building, not enough writes .failed; clear removes the .building written this time. run_op replaces
-    relay_remote.op (tests)."""
+def mark(name, env, h, mode, need=0, run_op=None, *, owner=None):
+    """Use the machine's shared build reservation to check space and publish build state.
+    A reserve must echo the owner before package transfer; clear affects only that owner.
+    run_op replaces relay_remote.op in tests."""
     import relay_remote as RM
     m = M.machine(name)
-    data = dict(env_root=M.env_root(name), sd=state_dir(m), env=env, hash=h, mode=mode, need=int(need))
+    data = dict(env_root=M.env_root(name), sd=state_dir(m), env=env, hash=h, mode=mode, need=int(need), owner=owner)
     try:
         return (run_op or RM.op)(name, "env_mark", data)
     except RuntimeError as e:
@@ -339,7 +345,8 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     if m.get("ssh") and not relay:
         raise EnvError(f"envs build only on the hub and on executors; {name} is neither")
     store = RM.root(name) + "/" + ROOT["pkgs"] if relay else wheelhouse()
-    script, lk, h = _prepare(name, env, v, store, drop=relay)
+    owner = None if dry else secrets.token_hex(16)
+    script, lk, h = _prepare(name, env, v, store, drop=relay, owner=owner)
     files = lock_files(lk)
     cmd, where = runner(name)
     if dry:
@@ -357,21 +364,32 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
     def go():
         rc, out, err = run(where, cmd, timeout, input=script)
         return rc, "\n".join((out + err).strip().splitlines()[-15:])
-    r = mark(name, env, h, "reserve", lock_need(lk), run_op)
+    r = mark(name, env, h, "reserve", lock_need(lk), run_op, owner=owner)
+    if r.get("busy"):
+        return proto.EXIT["job_busy"], f"another environment build holds {name}"
+    if r.get("owner_required") or r.get("ok") and r.get("owner") != owner:
+        raise EnvError(f"{name} did not acknowledge this build reservation; update its TaskQ bundle")
     if not r.get("ok"):
         return 1, f"{name} has no space, did not build {env}: needs {r['need'] / 1e9:.1f} GB, {r['free'] / 1e9:.1f} GB free"
-    if not relay:
-        return go()
-    try:
-        bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
-                                timeout=proto.MOVE_TIMEOUT, say=say)
+    if relay:
+        try:
+            bad = (run_op or RM.op)(M.hub(), "push", dict(to=name, files=[[pkg_rel(k), p] for k, p in sorted(files.items())], into="pkgs"),
+                                    timeout=proto.MOVE_TIMEOUT, say=say)
+        except (RuntimeError, OSError) as e:
+            raise EnvError(f"packages were not confirmed on {name}; the build reservation stays in place: {e}") from None
         if bad:
             fns = {pkg_rel(x["sha256"]): x["fn"] for x in lock_items(lk)}
-            raise RuntimeError(f"{len(bad)} of {len(files)} not transferred: {', '.join(sorted(fns.get(r, r) for r in bad)[:5])}")
-    except (RuntimeError, OSError) as e:
-        mark(name, env, h, "clear", run_op=run_op)
-        raise EnvError(f"packages were not put on {name}: {e}") from None
-    return go()
+            mark(name, env, h, "clear", run_op=run_op, owner=owner)
+            msg = ", ".join(sorted(fns.get(r, r) for r in bad)[:5])
+            raise EnvError(f"packages were not put on {name}: {len(bad)} of {len(files)} not transferred: {msg}")
+    rc, out = go()
+    if 0 <= rc < 128 and rc != proto.EXIT["timeout"]:
+        released = mark(name, env, h, "clear", run_op=run_op, owner=owner)
+        if released.get("busy"):
+            out += "\nThe environment worker has not released its build gate; the reservation stays in place."
+    else:
+        out += "\nThe build termination is unconfirmed; the reservation stays in place."
+    return rc, out
 
 
 # ---------------- states ----------------

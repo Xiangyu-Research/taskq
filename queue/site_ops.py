@@ -14,6 +14,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -452,33 +453,56 @@ def op_gc(A):
 
 # ---------------- env ----------------
 def op_env_mark(A):
-    """Before building an env: mode=reserve checks free space on env_root's disk against need (bytes); enough → write <env>.building, not enough → .failed. mode=clear removes the .building written this
-    time. sd: marker dir."""
+    """Reserve this executor's shared build resources; only that owner can clear them."""
     E, SD, n = os.path.expanduser(A["env_root"]), os.path.expanduser(A["sd"]), A["env"]
+    owner = A.get("owner")
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
+        return dict(ok=False, owner_required=True)
     os.makedirs(SD, exist_ok=True)
-    if A["mode"] == "clear":
-        p = os.path.join(SD, n + proto.ENV_MARK["building"])
+    path = os.path.join(SD, proto.ENV_BUILD_OWNER)
+    gate = C.flock(os.path.join(SD, proto.ENV_BUILD_GATE), wait=False)
+    if gate is None:
+        return dict(ok=False, busy=True)
+    with gate:
         try:
-            if open(p).read().split()[0] == A["hash"]:
-                os.remove(p)
-        except (OSError, IndexError):
+            with open(path) as f:
+                existing = f.read().strip()
+        except FileNotFoundError:
+            existing = None
+        mark = os.path.join(SD, n + proto.ENV_MARK["building"])
+        if A["mode"] == "clear":
+            if existing != owner:
+                return dict(ok=True, released=False)
+            try:
+                os.remove(mark)
+            except FileNotFoundError:
+                pass
+            os.remove(path)
+            return dict(ok=True, released=True, owner=owner)
+        if A["mode"] != "reserve":
+            raise Bad("incorrect environment reservation operation")
+        if existing not in (None, owner):
+            return dict(ok=False, busy=True)
+        p = E
+        while not os.path.isdir(p):
+            parent = os.path.dirname(p)
+            if parent == p:
+                raise Bad("cannot identify the environment filesystem")
+            p = parent
+        free = shutil.disk_usage(p).free
+        now = int(time.time())
+        ok = free >= A["need"]
+        if ok and existing is None:
+            C.atomic_write(path, owner + "\n", mode=0o600)
+        target = mark if ok else os.path.join(SD, n + proto.ENV_MARK["failed"])
+        C.atomic_write(target, (proto.ENV_BUILDING_FMT % (A["hash"], now) if ok else
+                               proto.ENV_NOSPACE_FMT % (A["hash"], now, A["need"], free)) + "\n")
+        # A forced rebuild cannot continue to advertise the older verdict.
+        try:
+            os.remove(os.path.join(SD, n + proto.ENV_MARK["ok"]))
+        except FileNotFoundError:
             pass
-        return dict(ok=True)
-    p = E
-    while not os.path.isdir(p):
-        p = os.path.dirname(p)
-    free = shutil.disk_usage(p).free
-    now = int(time.time())
-    ok = free >= A["need"]
-    C.atomic_write(os.path.join(SD, n + proto.ENV_MARK["building" if ok else "failed"]),
-                   (proto.ENV_BUILDING_FMT % (A["hash"], now) if ok else proto.ENV_NOSPACE_FMT % (A["hash"], now, A["need"], free)) + "\n")
-    # A forced rebuild may target the very same digest. Invalidate the old
-    # verdict even if transferring the packages or running the check fails.
-    try:
-        os.remove(os.path.join(SD, n + proto.ENV_MARK["ok"]))
-    except FileNotFoundError:
-        pass
-    return dict(ok=ok, free=free, need=A["need"])
+        return dict(ok=ok, free=free, need=A["need"], **({"owner":owner} if ok else {}))
 
 
 # ---------------- store data dir ----------------

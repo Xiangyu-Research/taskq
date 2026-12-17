@@ -845,6 +845,8 @@ ENV_STATE = dict(
 # <env><suffix> in the marker dir (an executor's ROOT["envs_ok"]): ok holds the hash built; building and failed one line in the formats below
 ENV_MARK = dict(ok=".ok", failed=".failed", building=".building", log=".log")
 ENV_ACTIVATE = ".activate"          # in a spec-built env's dir (<root>/envs/<env>/): the shell lines that activate it (sites/envs.py writes, mtab.activate sources)
+ENV_BUILD_GATE = ".build-machine.lock"        # builders serialize install and cleanup on one executor root
+ENV_BUILD_OWNER = ".build-machine.owner"     # exact reservation spans preflight, shared packages and the build
 ENV_BUILDING_FMT = "%s %d"            # .building: hash, start time (epoch seconds)
 ENV_FAILED_FMT = "%s %d rc %d"        # .failed after a build failed: hash, time, exit code
 ENV_NOSPACE = "nospace"               # third word of .failed when the build was skipped for lack of space
