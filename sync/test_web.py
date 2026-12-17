@@ -191,6 +191,30 @@ runs()
 ok("a failure is not kept: asked again, it is made again", docs.get("crash", [])[0] is not c and runs() == "se")
 ok("failed too: exit 2 without an object (a usage message is not a bad request), an object with exit 0, a kind that is not one, "
    "output that is not JSON", [kind(docs.get(n, [])[0]) for n in ("usage", "liar", "odd", "text")] == [(500, "failed")] * 4)
+def log_unavailable(_):
+    raise OSError("fixture log unavailable")
+
+
+recover = web.Documents(D, CMD, log_unavailable, LIVEF)
+with patch.object(web.threading.Thread, "start", side_effect=RuntimeError("fixture thread unavailable")):
+    ok("a thread start failure finishes the slot without relying on logging", kind(recover.get("echo", [])[0]) == (500, "failed"))
+with patch.object(recover, "make", side_effect=ValueError("fixture unexpected build failure")):
+    ok("a build exception also finishes the slot and notifies its requester", kind(recover.get("echo", [])[0]) == (500, "failed"))
+ok("the same document can build successfully after either failure", recover.get("echo", [])[0].status == 200)
+runs()
+
+for kept in (0, 1):
+    with patch.object(web.P, "API_KEPT", kept), patch.object(web.P, "API_BUILDS", 1), patch.object(web.P, "API_TIMEOUT", 0.05):
+        busy = web.Documents(D, CMD, live=LIVEF)
+        busy.room.acquire()
+        start = time.monotonic()
+        try:
+            a, _ = busy.get("echo", [("busy", str(kept))])
+        finally:
+            busy.room.release()
+        ok("a document expires while waiting for build capacity without starting its subprocess",
+           kind(a) == (503, "timeout") and time.monotonic() - start < 1 and runs() == "")
+
 web.P.API_TIMEOUT = 0.4
 t = docs.get("slow", [("t", "5")])[0]
 web.P.API_TIMEOUT = 60

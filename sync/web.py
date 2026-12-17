@@ -192,7 +192,7 @@ class Documents:
             s = self.slots.get(key) or self.place(key, now)
             if s is not None:
                 return self.wait(s, name, params, now)
-        a, made = self.make(repo, name, params)  # every place is in use or fresh: made for this request alone
+        a, made = self.safe_make(repo, name, params, now + P.API_TIMEOUT)  # no cache slot: same deadline
         return a, time.monotonic() - made
 
     def place(self, key, now):
@@ -216,7 +216,10 @@ class Documents:
         done, alt = s.done, self.stand_in(s, now)
         if not s.building:
             s.building = True
-            threading.Thread(target=self.build, args=(s, self.repo, name, params), daemon=True).start()
+            try:
+                threading.Thread(target=self.build, args=(s, self.repo, name, params, now + P.API_TIMEOUT), daemon=True).start()
+            except RuntimeError as e:
+                self.finish(s, self.build_error(name, e), now)
         end = now + (P.API_WAIT if alt else P.API_TIMEOUT + WAIT_SLACK)
         s.users += 1
         try:
@@ -233,9 +236,24 @@ class Documents:
             return alt[0], time.monotonic() - alt[1]
         return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), time.monotonic() - now
 
-    def build(self, s, repo, name, params):
+    def build_error(self, name, error):
+        try:
+            self.log(f"hub API: {name}: unexpected build error ({type(error).__name__}): {error}")
+        except Exception:  # an unavailable log must not leave a slot permanently building
+            pass
+        return refusal("failed", f"{name} could not be made")
+
+    def safe_make(self, repo, name, params, deadline):
+        try:
+            return self.make(repo, name, params, deadline)
+        except Exception as e:  # finish and notify waiters even on unexpected filesystem or decoding failures
+            return self.build_error(name, e), time.monotonic()
+
+    def build(self, s, repo, name, params, deadline):
         """Make the slot's answer in a thread of its own."""
-        a, made = self.make(repo, name, params)
+        self.finish(s, *self.safe_make(repo, name, params, deadline))
+
+    def finish(self, s, a, made):
         with self.cond:
             kept = a.status < 500
             if kept:
@@ -243,23 +261,33 @@ class Documents:
             s.last, s.done, s.building = (a, kept), s.done + 1, False
             self.cond.notify_all()
 
-    def make(self, repo, name, params):
+    def make(self, repo, name, params, deadline):
         """-> (the Answer, when the command started (monotonic))."""
         env = {k: v for k, v in os.environ.items() if k not in project.ENV_VARS}
         if repo is None and env.get("TASKQ_STANDALONE") == "1" and os.environ.get("TASKQ_CONFIG"):
             env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
         mode = ["--no-project"] if repo is None else ["--project", repo]
-        with self.room:
+        def timeout():
+            return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s")
+
+        now = time.monotonic()
+        if now >= deadline or not self.room.acquire(timeout=deadline - now):
+            return timeout(), now
+        try:
             made = time.monotonic()
+            if made >= deadline:
+                return timeout(), made
             argv = [*self.cmd, *mode, "hub", "get", name, *[f"{k}={v}" for k, v in params]]
             try:
-                r = subprocess.run(argv, cwd=self.d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=P.API_TIMEOUT)
+                r = subprocess.run(argv, cwd=self.d, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=deadline - made)
             except subprocess.TimeoutExpired:
                 self.log(f"hub API: {name} not made within {P.API_TIMEOUT} s")
-                return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), made
+                return timeout(), made
             except OSError as e:
                 self.log(f"hub API: {name}: {e}")
                 return refusal("failed", f"{name} could not be made: {e}"), made
+        finally:
+            self.room.release()
         return outcome(r, name, self.log), made
 
 
