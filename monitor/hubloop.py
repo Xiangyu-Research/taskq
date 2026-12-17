@@ -162,7 +162,11 @@ class Loop:
         self.fails, self.running = 0, 0
         self.git_fail = self.git_result = None
         self.sync_pending = bool(((prev or {}).get("git") or {}).get("incomplete"))
-        self.git_start, self.carried = 0.0, []
+        previous = (prev or {}).get("loop") or {}
+        self.git_start = 0.0
+        self.carried = list(previous.get("pending_wakes") or ())
+        self.wake_cleanup = set(previous.get("wake_cleanup") or ())
+        self.cleanup_after = 0.0
         self.alerts, self.restart = {}, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
         beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"), git=(prev or {}).get("git"))
@@ -179,6 +183,8 @@ class Loop:
                                  dirty=sorted(self.dirty, key=self.dirty.get), next=int(self.last_start + P.PASS_EVERY),
                                  fails=self.fails, retry_at=int(self.retry_at) or None,
                                  last_success=self.last_success, lock_since=self.lock_since,
+                                 pending_wakes=sorted(set(self.carried) | set((self.proc or {}).get("names", ()))),
+                                 wake_cleanup=sorted(self.wake_cleanup),
                                  busy=round(self.busy / max(now - self.started, 1), 3), alerts=dict(self.alerts))
         self.save()
 
@@ -191,25 +197,44 @@ class Loop:
         if self.alerts.pop(pid, None) is not None:
             self.dirty.setdefault(f"loop alert {pid} cleared", now)
 
+    def remove_wake(self, name, now):
+        try:
+            os.unlink(os.path.join(cfg.state(P.WAKE), name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.wake_cleanup.add(name)
+            if now >= self.cleanup_after:
+                self.log(f"could not remove a consumed wake file ({e}); it will not queue work again")
+                self.cleanup_after = now + 60
+            return
+        self.wake_cleanup.discard(name)
+
     def read_wakes(self, now):
         try:
-            names = os.listdir(cfg.state(P.WAKE))
+            names = set(os.listdir(cfg.state(P.WAKE)))
         except OSError:
             return
-        for n in names:
+        previous = self.wake_cleanup.copy()
+        self.wake_cleanup.intersection_update(names)
+        consumed = self.wake_cleanup | set(self.carried) | set((self.proc or {}).get("names", ()))
+        for n in sorted(names):
+            if n in consumed:
+                if now >= self.cleanup_after:
+                    self.remove_wake(n, now)
+                continue
             if n in self.wakes:
                 continue
             kind, _, rest = n.partition(".")
             words = rest.rpartition(".")[0]
             if kind == "git":
                 self.timers["git"] = 0
-                try:
-                    os.unlink(os.path.join(cfg.state(P.WAKE), n))
-                except OSError:
-                    pass
+                self.remove_wake(n, now)
                 continue
             self.wakes[n] = kind
             self.dirty.setdefault(WHY[kind].format(words.replace("-", " ")) if kind in WHY else n, now)
+        if previous != self.wake_cleanup:
+            self.publish(now)
 
     def due_timer(self, name, every, now):
         return name in self.enabled and now - self.timers.get(name, 0) >= every
@@ -217,18 +242,21 @@ class Loop:
     def start(self, mode, now):
         reasons, names, why = {}, [], {"progress": "progress timer", "housekeep": "daily upkeep"}.get(mode)
         if mode == "schedule":
-            reasons, names, self.carried = self.dirty, sorted(self.wakes) + self.carried, []
-            for n in names:
-                try:
-                    os.unlink(os.path.join(cfg.state(P.WAKE), n))
-                except OSError:
-                    pass
+            reasons, names = self.dirty, sorted(set(self.wakes) | set(self.carried))
+            if names:
+                # Persist the obligations before clearing wake files; a restart cannot lose a manual waiter.
+                self.carried = names
+                self.publish(now)
+                for n in names:
+                    self.remove_wake(n, now)
             self.wakes, self.dirty, self.last_start = {}, {}, now
             why = ", ".join(sorted(reasons, key=reasons.get))[:600] or f"{P.PASS_EVERY // 60} min since the last pass"
         args = self.pass_cmd + ["--why", why] + ([f"--{mode}"] if mode != "schedule" else [])
         self.log(f"pass ({mode}): {why}")
         p = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True, env=env())
         self.proc = dict(p=p, start=now, why=why, mode=mode, names=names, reasons=reasons)
+        if mode == "schedule":
+            self.carried = []
         self.publish(now)
 
     def stop_pass(self):

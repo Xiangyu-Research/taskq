@@ -169,6 +169,52 @@ with patch.object(gate, "start") as start:
     gate.maybe_start(t)
     ok("the command and job wake together when git finishes", start.call_count == 1 and start.call_args.args == ("schedule", t))
 
+
+# A filesystem cleanup issue does not create a second manual intent or lose the first one.
+from types import SimpleNamespace  # noqa: E402
+wake_dir = HL.cfg.state(P.WAKE)
+os.makedirs(wake_dir, exist_ok=True)
+poke, git_wake, fresh = "poke.after-cleanup", "git.after-cleanup", "poke.next-nonce"
+for name in (poke, git_wake):
+    open(os.path.join(wake_dir, name), "w").close()
+logs = []
+failed_loop = HL.Loop({}, lambda: None, logs.append, t, timers=("git",))
+remove = os.unlink
+def refused_wake_remove(path):
+    if os.path.basename(path) in (poke, git_wake):
+        raise PermissionError("fixture wake directory remove denied")
+    return remove(path)
+
+with patch.object(HL.os, "unlink", refused_wake_remove), patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 1)):
+    failed_loop.read_wakes(t)
+    failed_loop.start("schedule", t)
+    failed_loop.check_pass(t + 1)
+    failed_loop.timers["git"] = t + 1
+    failed_loop.read_wakes(t + 2)
+    failed_loop.read_wakes(t + 3)
+    ok("unable to remove a consumed poke or git file does not create new work",
+       not failed_loop.wakes and failed_loop.timers["git"] == t + 1 and failed_loop.retry_at > t + 3 and
+       failed_loop.wake_cleanup == {poke, git_wake})
+    open(os.path.join(wake_dir, fresh), "w").close()
+    failed_loop.read_wakes(t + 4)
+    ok("a genuinely new manual nonce can still wake a Hub during a saved crash delay", failed_loop.wakes == {fresh: "poke"})
+for name in (poke, git_wake, fresh):
+    os.unlink(os.path.join(wake_dir, name))
+
+busy_loop = HL.Loop({}, lambda: None, logs.append, t, timers=())
+busy_loop.wakes[poke] = "poke"
+with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: P.EXIT["pass_busy"])):
+    busy_loop.start("schedule", t)
+    busy_loop.check_pass(t + 1)
+    saved = json.loads(json.dumps(busy_loop.beat))
+restored = HL.Loop({}, lambda: None, logs.append, t + 2, prev=saved, timers=())
+with patch.object(HL.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 0)), patch.object(restored, "read_meta"):
+    restored.start("schedule", t + 3)
+    restored.check_pass(t + 4)
+ok("busy then restart preserves the original manual waiter and publishes its satisfactory terminal pass once",
+   saved["loop"]["pending_wakes"] == [poke] and restored.beat["last_pass"]["names"] == [poke] and
+   restored.beat["last_pass"]["rc"] == 0 and not restored.beat["loop"]["pending_wakes"])
+
 # Timeout longer than GIT_EVERY: finishing an update always leaves a scheduling turn.
 slow, _, _ = new_loop(timers=("git",))
 slow.timers["git"] = slow.git_start = t
