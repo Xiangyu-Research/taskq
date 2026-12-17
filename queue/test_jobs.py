@@ -188,11 +188,12 @@ class Jobs(unittest.TestCase):
         self.assertEqual(J.get(self.d, 2, now=time.time() + J.STARTING + 1)["state"], "lost")
 
     def test_prune(self):
-        ids = [J.start(self.d, n, c) for n, c in (("a", "true"), ("a", "exit 1"), ("b", "exit 1"), ("c", "exit 1"), ("c", "true"))]
-        for i in ids:
-            t0 = time.time()
-            while J.get(self.d, i)["state"] == "running" and time.time() - t0 < 10:
-                time.sleep(0.05)
+        ids = []
+        # A job must finish before the next one of the same name can start.
+        for name, rc in (("a", 0), ("a", 1), ("b", 1), ("c", 1), ("c", 0)):
+            jid = J.start(self.d, name, f"exit {rc}")
+            wait_state(self.d, jid, "failed" if rc else "done")
+            ids.append(jid)
         J.prune(self.d, now=time.time() + P.JOB_KEEP + 10)
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[1], ids[2]])
         self.assertTrue(J.remove(self.d, ids[1]))
