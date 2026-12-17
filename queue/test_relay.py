@@ -1725,9 +1725,26 @@ def test_e2e():
 
     def gone(k):
         raise RT.Gone(k)
-    with patched(RT, lookup=gone):
+    with patched(RT, lookup=gone), patch.object(S, "resolve", side_effect=AssertionError("must not re-read today's recipe")):
         RT.resend(NAME, say=lambda m: None)
         assert records()[0]["spec"] == recs[0]["spec"]
+    recorded = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
+    spawned = []
+
+    def replaced_late(_n, *_args, **_kwargs):
+        ST.update_state(lambda st: ST.keys_of(st, NAME)[sp["key"]].update(staged=recorded["staged"] + 1), "keys")
+        spawned.append(True)
+        return 0, f"spec replaced: {sp['key']}"
+
+    with (patched(RT, lookup=lambda _: sp),
+          patched(RM, rtq=lambda *_a, **_k: (0, f"not in queue, not replaced: {sp['key']}"))):
+        RT.resend(NAME, say=lambda _: None)
+    assert ST.keys_of(ST.load_state(), NAME)[sp["key"]]["params"] == sp2["params"]
+    with patched(RT, lookup=lambda _: sp), patched(RM, rtq=replaced_late):
+        RT.resend(NAME, say=lambda _: None)
+    assert spawned and ST.keys_of(ST.load_state(), NAME)[sp["key"]]["params"] == sp2["params"]
+    ok("resend: missing task or a replacement placed during the remote call does not overwrite its saved definition")
+
     RT.lookup = lambda k: sp
     real_op = RM.store_op
     for field, change, warning in [
@@ -1744,7 +1761,7 @@ def test_e2e():
         assert records()[0]["spec"] == recs[0]["spec"] and any(warning in m for m in said), said
     RT.resend(NAME, say=lambda m: None)
     assert records()[0]["spec"] == want
-    ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → the recorded params; inputs or outputs changed since staging → not replaced")
+    ok("resend: takes the hub's current params (taskq set after staging) and records them; key gone from the hub → its frozen executor definition even after recipe change; inputs or outputs changed since staging → not replaced")
 
     said.clear()
     assert RT.stage(NAME, sp["key"], nice=5, say=said.append) == sp["key"]

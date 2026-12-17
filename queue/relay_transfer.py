@@ -35,9 +35,14 @@ class Gone(RelayError):
 
 # ---------------- staging (runs in the hub's wait group) ----------------
 def lookup(key):
-    s = S.lookup(key, catalog=False)
-    if s is None:
+    task = taskq.find_task(key) if taskq.have_queue() else None
+    if task is None:
+        if taskq.bad_lines():
+            raise RelayError(f"{key}: cannot confirm its absence from an incomplete hub queue")
         raise Gone(f"no {key} in the hub queue")
+    s = taskq.spec_of(task)
+    if s is None:
+        raise RelayError(f"{key}: the queued definition cannot be read")
     return s
 
 
@@ -46,6 +51,30 @@ def remote_spec(real, ex):
     if ex.get("spec"):
         return ex["spec"]
     return S.sendable(real if real["params"] == ex["params"] else S.resolve(real["recipe"], ex["params"]))
+
+
+def frozen_placement(store, worker):
+    """Private placement data, not display metadata: preserve exact submitted definitions."""
+    plain = S.sendable(store)
+    return dict(version=1, store=store, **({"worker": worker} if worker != plain else {}))
+
+
+def saved_definition(key, k, *, worker):
+    raw = k.get("frozen")
+    if raw:
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            raise RelayError(f"{key}: unknown frozen placement version")
+        try:
+            spec = S.from_sent(raw.get("worker", S.sendable(raw["store"])) if worker else raw["store"])
+        except (KeyError, S.SpecError):
+            raise RelayError(f"{key}: unusable frozen placement") from None
+    else:
+        spec = S.resolve(k["recipe"], k["params"])
+        if list(S.outputs(spec)["outs"]) != list(k.get("outs") or []):
+            raise RelayError(f"{key}: cannot reconcile the legacy output layout")
+    if spec["key"] != key:
+        raise RelayError(f"{key}: recorded placement resolves to a different task")
+    return spec
 
 
 def check_claim(name, key, token):
@@ -121,12 +150,14 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if cancelled():
                 return None
 
+            frozen = frozen_placement(real, remote_spec(real, ex))
+
             def rec(st):
                 unhold(st, name, key)
                 ST.warm(st, name, views + placed)
                 st.setdefault("keys", {}).setdefault(name, {})[key] = dict(
                     recipe=real["recipe"], params=ex["params"], inputs=real.get("inputs") or [], staged=time.time(), views=views,
-                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token)
+                    placed=placed, outs=outs, cleanup=cleanup, files=ST.put_files(src), claim_token=token, frozen=frozen)
             ST.update_state(rec, "keys", "in_use", "cold")
             kept = True
     finally:
@@ -337,39 +368,45 @@ def resend(name, say=print):
     specs, sent = [], {}
     for key, k in keys.items():
         try:
-            real = lookup(key)
-            ex = RM.store_op("export", dict(spec=real))
-        except Gone:
-            rec, params = k["recipe"], k["params"]
-            spec = S.sendable(S.resolve(rec, params))
-        except (RelayError, RuntimeError, S.SpecError) as e:
+            try:
+                real = lookup(key)
+            except Gone:
+                real = saved_definition(key, k, worker=False)
+                spec = S.sendable(saved_definition(key, k, worker=True))
+                rec, params = k["recipe"], k["params"]
+                if not k.get("frozen"):
+                    ex = RM.store_op("export", dict(spec=real))
+                    if layout(ex) != {f: k.get(f) for f in ("views", "placed", "outs", "cleanup")}:
+                        raise RelayError(f"{key}: cannot reconcile the legacy placement")
+            else:
+                ex = RM.store_op("export", dict(spec=real))
+                lay = layout(ex)
+                moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [
+                    f for f in ("views", "placed", "outs", "cleanup") if lay[f] != k.get(f)]
+                if moved:
+                    raise RelayError(f"its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
+                rec, params = real["recipe"], ex["params"]
+                spec = remote_spec(real, ex)
+        except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
             say(f"{key} not updated: {e}")
             continue
-        else:
-            lay = layout(ex)
-            moved = (["files"] if sorted({f[0] for f in ex["files"]}) != ST.files_of(k) else []) + [f for f in ("views", "placed", "outs", "cleanup") if lay[f] != k.get(f)]
-            if moved:
-                say(f"{key} not updated: its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
-                continue
-            rec, params = real["recipe"], ex["params"]
-            spec = remote_spec(real, ex)
         specs.append(spec)
-        sent[key] = dict(recipe=rec, params=params)
+        sent[key] = (k.get("claim_token"), k.get("staged"), dict(recipe=rec, params=params, frozen=frozen_placement(real, spec)))
     if not specs:
         say("no staged tasks to update")
         return
     r = RM.rtq(name, "add --nice 0 --spec-stdin --update-only", input=json.dumps(specs))
     if r is None or r[0] not in (0, proto.EXIT["spec_refused"]):
         raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
-    for ln in r[1].splitlines():
-        if ln.startswith(proto.REPLACE_REFUSED):
-            sent.pop(ln[len(proto.REPLACE_REFUSED):].partition(": ")[0], None)
+    acknowledged = {ln[len(prefix):] for ln in r[1].splitlines()
+                    for prefix in ("spec replaced: ", "exists, skipped: ") if ln.startswith(prefix)}
 
     def rec_sent(st):
         have = ST.keys_of(st, name)
-        for key, v in sent.items():
-            if key in have:
-                have[key].update(v)
+        for key in acknowledged & sent.keys():
+            token, staged, updated = sent[key]
+            if key in have and (have[key].get("claim_token"), have[key].get("staged")) == (token, staged):
+                have[key].update(updated)
     ST.update_state(rec_sent, "keys")
     say(r[1] or "nothing to replace")
 
@@ -388,7 +425,7 @@ def fetch(name, key, say=print, token=None):
     except Gone:
         if not k:
             raise
-        real = S.resolve(k["recipe"], k["params"])
+        real = saved_definition(key, k, worker=False)
     if not k:
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)
