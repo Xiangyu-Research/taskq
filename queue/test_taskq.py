@@ -1107,6 +1107,21 @@ check("seg_age: finds the part log by the job name in the claim record (log or w
       and taskq.S.seg_age(DATA, "l/a", "site-res") is None
       and 3900 < taskq.S.seg_age(DATA, "l/b", "site-res") < 4100
       and taskq.S.seg_age(DATA, "l/b", None) is None)
+# The current part log alone keeps the lease live; activity from the
+# previous run (even with the same worker label) does not keep the next one.
+for key, info in (("l/a", ia), ("l/b", ib)):
+    ipath = os.path.join(TQL, "claims", taskq.safe(key), "info")
+    with open(ipath, "w") as file:
+        json.dump(dict(info, beat=old_t), file)
+check("removal respects an active part log even after the heartbeat expires", tql("remove", "l/a")[0] != 0)
+blocked, _ = tql("next", "--worker", "fixture", "--envs", "stats", "--exclude", "l/b")
+check("a fresh current part log prevents a new claim", blocked == 10)
+conf = qstore.FileStore(TQL)
+with patch.object(taskq, "TQ", TQL), patch.object(taskq, "_DB", None), patch.object(taskq, "write_fail_tail", return_value=False):
+    rc, out, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", ia["token"],
+                                             "--failed", "fixture failure", "l/a"])
+check("a failed settlement write does not silently release a task",
+      rc != 0 and "could not save failed run" in err and conf.claim("l/a")["token"] == ia["token"])
 rc, out = tql("status", "--json")
 lines = out.splitlines()
 js = taskq.S.json_in(out)

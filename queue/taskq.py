@@ -542,11 +542,11 @@ def state(t, f, ci=_OBSERVE_CLAIM):
     if stop is not None:
         return "stopped", f"stopped ({stop})" + (f", job {ci.get('worker')} still holds it and is stopping" if ci else "")
     inp = input_info(key)
-    if inp is not None and ci is None:
+    cs = claim_state(key, f["log_age"], ci)
+    if inp is not None and (ci is None or cs and cs[0] == "stale"):
         return "input", f"missing inputs ({time.strftime('%m-%d %H:%M', time.localtime(inp[0]))} {inp[1]})"
     age = f["log_age"]
-    cs = claim_state(key, age, ci)
-    if cs:
+    if cs and cs[0] != "stale":
         return cs
     if age is not None and age < FRESH_LOG:
         rel = released_at(key)
@@ -556,7 +556,7 @@ def state(t, f, ci=_OBSERVE_CLAIM):
     if failed(key):
         ft = fail_tail(key) or {}
         return "failed", f"failed {ft.get('time') or ''}".rstrip() + (f" on {ft['machine']}" if ft.get("machine") else f", job {ft.get('job')}" if ft.get("job") else "")
-    return "free", ""
+    return cs or ("free", "")
 
 
 def claim_state(key, age, ci=_OBSERVE_CLAIM):
@@ -580,6 +580,16 @@ def claim_state(key, age, ci=_OBSERVE_CLAIM):
         return "claimed", "invalid claim; repair the record before reassigning"
     if proto.claim_alive(ci, None, now, age, stale=STALE_BEAT, fresh=FRESH_LOG):
         return "claimed", f"job {ci.get('worker')} @ {ci.get('host')}"
+    since = ci.get("since")
+    if isinstance(since, (int, float)):
+        root = cfg.data_dir()
+        if root:
+            # Check the live part log after an expired heartbeat, including just
+            # before a destructive decision. An older attempt's log does not count.
+            checked = time.time()
+            part = S.seg_age(root, key, ci.get("log") or ci["worker"])
+            if part is not None and part < FRESH_LOG and checked - part >= since:
+                return "claimed", f"current part log of job {ci['worker']} is active"
     return "stale", f"claim by job {ci.get('worker')} expired"
 
 
@@ -744,6 +754,8 @@ def _edit_leases(keys, effect, *, tries=None, timeout=None):
                     return rc
     except _RefusedLeaseEdit as e:
         return e.args[0]
+    except (OSError, sqlite3.Error) as e:
+        return _err(f"could not save lease updates: {e}", REFUSED)
     return 0
 
 
@@ -818,7 +830,8 @@ def _release(a, key, lease):
             ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
         if owned:
             if tail:
-                write_fail_tail(key, tail)
+                if not write_fail_tail(key, tail):
+                    return _err(f"{key}: could not save failed run; the lease was not released", REFUSED)
             else:
                 ST().drop("failtail", key)
             _finish_lease(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")

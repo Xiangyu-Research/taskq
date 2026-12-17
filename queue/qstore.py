@@ -189,7 +189,14 @@ class FileStore(Records):
         write_json(os.path.join(self._cd(key), proto.CLAIM_INFO), info, indent=None)
 
     def claim_drop(self, key):
-        shutil.rmtree(self._cd(key), ignore_errors=True)
+        d = self._cd(key)
+        retired = f"{d}.released-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            os.rename(d, retired)
+        except FileNotFoundError:
+            return
+        # The lease is gone once renamed; cleaning its old files is best effort.
+        shutil.rmtree(retired, ignore_errors=True)
 
     # ---- records ----
     def get(self, kind, key):
