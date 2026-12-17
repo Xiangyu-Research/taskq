@@ -100,6 +100,12 @@ async function test(browser) {
   await p.click(".machine:nth-of-type(2) > a");
   await p.waitForSelector(".machine-detail table");
   assert.match(await text(".machine-detail"),/myuser[\s\S]*Priority[\s\S]*node1[\s\S]*MIXED/);
+  overview = {...summary, machines:[summary.machines[0],{...summary.machines[1],resources:{
+    user:"myuser",nodes:null,nodes_restricted:true,allocations:[["gpu06","11","32","128G","gres/gpu:a100:1"]]}}]};
+  await p.click(".refresh");
+  await ready();
+  assert.match(await text(".machine-detail"),/Slurm restricts[\s\S]*gpu06[\s\S]*128G[\s\S]*gres\/gpu:a100:1/);
+  overview = summary;
   await fits(390);
   await p.click(".machine-detail .detail .jump");
   await p.waitForSelector(".task-row .identity");

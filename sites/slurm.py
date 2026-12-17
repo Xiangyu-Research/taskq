@@ -163,7 +163,18 @@ def nodes(text):
 def resources():
     result = dict(user=os.environ.get("USER"), nodes=None)
     try:
-        result["nodes"] = nodes(subprocess.check_output(["scontrol", "show", "nodes", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=4))
+        result["nodes"] = nodes(subprocess.check_output(["scontrol", "show", "nodes", "-o"], text=True, stderr=subprocess.PIPE, timeout=4))
+    except subprocess.CalledProcessError as e:
+        if "permission denied" in (e.stderr or "").lower():
+            result["nodes_restricted"] = True
+            if result["user"]:
+                # Private node records. Report only the account's running allocations, keeping multi-node jobs together.
+                cmd = ["squeue", "-h", "-u", result["user"], "-t", "RUNNING", "-o", "%N|%i|%C|%m|%b"]
+                try:
+                    raw = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=4)
+                    result["allocations"] = sorted(row for row in squeue(raw) if len(row) == 5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
     except (OSError, subprocess.SubprocessError):
         pass
     return result

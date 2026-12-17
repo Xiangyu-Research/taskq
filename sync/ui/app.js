@@ -273,7 +273,13 @@
           panels.push(section("My jobs", m.squeue?.length ?
             resourceTable(["Job","Name","State","Elapsed","QoS","Node or reason"],m.squeue) :
             empty(m.squeue ? "No jobs for this account" : "Job report unavailable")));
-          panels.push(section("Node allocations",r.nodes?.length ?
+          if (r.nodes_restricted) {
+            panels.push(section("My running jobs by node", [
+              empty("Slurm restricts access to cluster-wide node details."),
+              r.allocations?.length ? resourceTable(["Nodes","Job","CPUs","Min. memory","Requested resources"],r.allocations) :
+                empty(r.allocations ? "No running jobs" : "Allocation report unavailable"),
+            ]));
+          } else panels.push(section("Node allocations",r.nodes?.length ?
             resourceTable(["Node","State","GPUs","CPUs","Memory (GiB)","CPU load","Partitions","GPU configuration"],
               r.nodes.map(n => [n.name,n.state,ratio(n.gpu_alloc,n.gpus),ratio(n.cpu_alloc,n.cpus),
                 ratio(gib(n.mem_alloc),gib(n.memory)),n.load,n.partitions,n.gres])) : empty("No node report available"),

@@ -99,6 +99,14 @@ def resources():
         assert second["state"] == "DOWN" and second["cpus"] is None
     idle = SL.nodes("NodeName=node3 State=IDLE Gres=gpu:card:4(S:0-1) CfgTRES=cpu=48")[0]
     assert idle["gpus"] == 4 and idle["gpu_alloc"] == 0
+    import subprocess
+    denied = subprocess.CalledProcessError(1, "scontrol", stderr="Access/permission denied")
+    with patch.dict(os.environ, USER="alice"), patch("subprocess.check_output", side_effect=[
+            denied, "gpu07|12|30|128G|gres/gpu:a100:1\ngpu06|11|32|128G|gres/gpu:a100:1\n"]) as probe:
+        report = SL.resources()
+        assert report["nodes_restricted"] and report["nodes"] is None
+        assert report["allocations"][0] == ["gpu06", "11", "32", "128G", "gres/gpu:a100:1"]
+        assert probe.call_args.args[0][2:6] == ["-u", "alice", "-t", "RUNNING"]
     with patch("subprocess.check_output", side_effect=OSError()):
         assert SL.resources()["nodes"] is None and RS.resources()["gpus"] is None
     ok("resource reports include all cards and nodes and tolerate missing utilities")
