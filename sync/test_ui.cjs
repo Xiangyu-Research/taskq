@@ -29,6 +29,7 @@ async function test(browser) {
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
   let overview = summary, offline = false, unavailable = false, transfers = [transfer], cachedPage = null;
+  let deny = null, bare = false, hang = false, held = null;
   const history = [{id:6, step:"relay_fetch", name:"fetch:two", label:"fetch of train/small", to:"two", state:"done", started:now-120, ended:now-30}];
   await p.route("**/*", async r => {
     const url = new URL(r.request().url());
@@ -41,6 +42,9 @@ async function test(browser) {
       }});
     }
     requests.push(filename);
+    if (filename === deny) return bare ? r.fulfill({status:404, body:""}) : r.fulfill({status:401, body:""});
+    if (hang && filename === "task") { held = r; return; }
+
     if (filename === cachedPage) {
       assert.ok(r.request().headers()["if-none-match"]);
       return r.fulfill({status:304,headers:{Age:"75"}});
@@ -253,6 +257,40 @@ async function test(browser) {
   await p.goto("https://test.invalid/ui/#task?key=unknown");
   await p.waitForSelector(".task .empty");
   assert.match(await text(".task"),/No such task/);
+  await p.goto("https://test.invalid/ui/#task?key=" + encodeURIComponent(running[0].key));
+  await ready();
+  assert.match(await text(".task"), /train\/small/);
+  await p.clock.install();
+  hang = true;
+  await p.click(".refresh");
+  await p.waitForFunction(() => document.querySelector("#refresh").disabled);
+  await p.clock.fastForward(24000);
+  await p.waitForSelector("#banner");
+  assert.match(await text("#banner"), /timed out.*Showing/);
+  assert.equal(await p.locator("#refresh").isEnabled(), true);
+  assert.match(await text(".task"), /train\/small/);
+  await held?.abort().catch(() => {});
+  hang = false;
+  deny = "task";
+  await p.click(".refresh");
+  await p.waitForSelector("#banner", {state:"visible"});
+  assert.match(await text("#banner"), /Sign in again/);
+  assert.equal(await p.title(), "taskq · Signed out");
+  assert.doesNotMatch(await text("#view"), /train\/small|diagnostics|Latest progress/);
+  assert.equal(await p.locator("#updated").textContent(), "");
+  await p.evaluate(() => { location.hash = "#transfers"; });
+  assert.doesNotMatch(await text("#view"), /Transfer history|train\/small/);
+
+  // A secondary page reading is subject to the same boundary. The naked
+  // gateway 404 is distinct from the structured no-such-task response above.
+  bare = true;
+  deny = "transfers";
+  await p.goto("https://test.invalid/ui/#");
+  await p.reload();
+  await p.waitForSelector("#banner");
+  assert.match(await text("#banner"), /Sign in again/);
+  assert.equal(await p.title(), "taskq · Signed out");
+  assert.doesNotMatch(await text("#view"), /train\/small|Transfer history/);
   assert.deepEqual(errors,[]);
   console.log("PASS: overview, filters, navigation, details, transfers, refresh failures, empty queue and responsive layout");
 }

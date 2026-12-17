@@ -1,9 +1,11 @@
 "use strict";
 (() => {
-  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
-  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {}};
+  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
+    signedOut: false, requests: new Set()};
+  const VALIDATED = Symbol("unchanged reading");
 
   function h(tag, props, ...kids) {
     const e = document.createElement(tag);
@@ -69,30 +71,62 @@
     }
   }
 
-  async function get(name, params) {
+  function endSession(text) {
+    const error = new Refused("signed_out", text || "the sign-in has ended");
+    if (S.signedOut) return error;
+    S.signedOut = true;
+    S.seq++;
+    clearTimeout(S.timer);
+    S.timer = S.pending = S.detail = S.previous = null;
+    S.docs = {};
+    S.scroll = {};
+    S.noRetry = true;
+    for (const {controller} of S.requests) controller.abort();
+    S.requests.clear();
+    Object.assign(legend, {words:{}, order:[], labels:{}});
+    S.view?.root.replaceChildren();
+    S.view = null;
+    $("view").replaceChildren(h("p", {class:"muted"}, "Sign in to view TaskQ."));
+    $("view").setAttribute("aria-busy", "false");
+    $("updated").replaceChildren();
+    $("refresh").disabled = true;
+    $("find").disabled = true;
+    $("banner-act").disabled = false;
+    history.replaceState(null, "", location.pathname + location.search);
+    document.title = "taskq · Signed out";
+    S.error = error;
+    banner();
+    return error;
+  }
+
+  async function read(name, params, signal) {
     const q = params ? new URLSearchParams(params).toString() : "";
     const previous = S.docs[docId([name,params])], headers = {Accept:"application/json"};
     if (previous?.etag) headers["If-None-Match"] = previous.etag;
     let r, o = null;
     try {
-      r = await fetch(API + name + (q ? "?" + q : ""), {headers, cache: "no-store", credentials: "same-origin", redirect: "manual"});
+      r = await fetch(API + name + (q ? "?" + q : ""), {headers, cache:"no-store", credentials:"same-origin",
+        redirect:"manual", signal});
     } catch (e) {
-      throw new Refused("offline", "the hub cannot be reached");
+      throw S.signedOut ? new Refused("signed_out", "the sign-in has ended") : new Refused("offline", "the hub cannot be reached");
     }
-    if (r.type === "opaqueredirect" || r.status === 401 || r.status === 403) throw new Refused("signed_out", "the sign-in has ended");
-    const age = Number(r.headers.get("Age") || 0);
+    if (signal.aborted) throw new Refused("aborted", "the Hub reading was cancelled");
+    if (r.type === "opaqueredirect" || r.status === 401 || r.status === 403) throw endSession();
+    const rawAge = Number(r.headers.get("Age") || 0);
+    const age = Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : 0;
     if (r.status === 304 && previous) {
-      previous.age = age;
-      return previous;
+      // A stale request must never modify the previously accepted object.
+      return {...previous, age, [VALIDATED]:true};
     }
     if ((r.headers.get("Content-Type") || "").startsWith("application/json")) {
-      try {
-        o = await r.json();
-      } catch (e) {
-        o = null;
-      }
+      try { o = await r.json(); } catch {}
     }
+    if (signal.aborted) throw new Refused("aborted", "the Hub reading was cancelled");
+    if (o?.error?.kind === "signed_out") throw endSession(o.error.text);
     if (o && o.error) throw new Refused(o.error.kind, o.error.text);
+    // The protected gateway answers with an empty 404, while document-level
+    // not_found is a typed refusal. Hide cached content if identity cannot be verified.
+    if (r.status === 404 && !o) throw endSession("the Hub could not verify this session");
     if (!r.ok) throw new Refused("failed", `the hub answered ${r.status}${r.statusText ? " " + r.statusText : ""}`);
     if (!o || typeof o !== "object") throw new Refused("document", "the hub response could not be read");
     const v = name ? o.version : o.api;
@@ -100,6 +134,28 @@
     o.age = age;
     o.etag = r.headers.get("ETag");
     return o;
+  }
+
+  async function get(name, params) {
+    if (S.signedOut) throw new Refused("signed_out", "the sign-in has ended");
+    const controller = new AbortController();
+    const request = {controller, view:S.view};
+    S.requests.add(request);
+    let timer;
+    try {
+      return await Promise.race([read(name, params, controller.signal), new Promise((resolve, reject) => {
+        controller.signal.addEventListener("abort", () => reject(S.signedOut
+          ? new Refused("signed_out", "the sign-in has ended")
+          : new Refused("aborted", "the Hub reading was cancelled")), {once:true});
+        timer = setTimeout(() => {
+          reject(new Refused("timeout", "the Hub request timed out"));
+          controller.abort();
+        }, REQUEST_MAX);
+      })]);
+    } finally {
+      clearTimeout(timer);
+      S.requests.delete(request);
+    }
   }
 
   function learn(d) {
@@ -134,9 +190,9 @@
   const jump = (href, text) => h("a", {class:"jump", href}, text);
   const active = ["running", "overdue"], waiting = ["ready", "pending", "not_queued"];
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
-  function stamp(d) {
+  function stamp(d, now = d.now + (d.age || 0)) {
     const checked = "checked" in d ? d.checked : d.now;
-    $("updated").replaceChildren(...(checked ? [d.checked ? "Last pass " : "Updated ", time(checked, d.now)] : ["No pass yet"]));
+    $("updated").replaceChildren(...(checked ? [d.checked ? "Last pass " : "Updated ", time(checked, now)] : ["No pass yet"]));
   }
 
   function notice(text, action) {
@@ -148,10 +204,12 @@
       h("strong", null, keyText(t.key)), h("small", null, sub.join(" · ")));
   }
 
+  const progressValue = t => t.word === "done" ? 1 : Number.isFinite(t.frac) ? t.frac : null;
   function progress(t, now) {
+    const frac = progressValue(t);
     if (t.word === "done") return h("span",null,"100%");
-    if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? elapsed(t.since,now," elapsed") : "—");
-    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(t.frac), pct(t.frac));
+    if (frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? elapsed(t.since,now," elapsed") : "—");
+    return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(frac), pct(frac));
   }
   function eta(t, now) {
     if (t.word === "overdue") return state(t.word);
@@ -232,16 +290,16 @@
     return h("section", {class:"panel machines"},
       h("div", {class:"section-title"}, h("h2", null, "Machines"), count(d.machines.length)),
       d.machines.length ? d.machines.map(m => {
-        const run = m.running.length, warn = m.stale || m.paused;
-        const status = m.stale ? "Stale" : m.paused ? "Paused" : run ? "Running" : "Idle";
-        const detail = m.stale ? "Slot availability unknown" :
-          m.jobs ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
-          m.scheduler === "slurm" ? "Job report unavailable" : m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
-        const extras = ["ready","sending","back","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`);
+        const run = m.running.length, known = d.queue_ok && !m.stale;
+        const status = m.paused ? "Paused" : m.stale ? "Stale" : !known ? "Activity unknown" : run ? run + " running" : "Idle";
+        const detail = m.jobs && !m.stale ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
+          m.scheduler === "slurm" ? "Job report unavailable" : !known ? "Slot availability unknown" :
+          m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
+        const extras = known ? ["ready","sending","back","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`) : [];
         return h("article", {class:"machine"},
           h("a", {href:link("machine",{name:m.name}), title:m.read ? "Last read " + full(m.read) : "No report yet"},
             h("div", null, h("strong", null, m.label), h("small", null, detail)),
-            h("span", {class:"activity"}, h("span", {class:"signal"}, warn ? status : run ? run + " running" : "Idle"),
+            h("span", {class:"activity"}, h("span", {class:"signal"}, status),
               h("small", null, extras.join(" · ")))),
           m.paused ? h("p", {class:"caution"}, m.paused) : null,
           m.stale ? h("p", {class:"caution"}, m.read ? ["Last seen ", time(m.read, d.now)] : "No report yet") : null,
@@ -374,10 +432,23 @@
     return typeof a === "number" && typeof b === "number" ? a - b : collator.compare(a,b);
   }
 
+  function compareOrder(x, y, dir) {
+    const nulls = x == null || x === "" || y == null || y === "";
+    return compare(x,y) * (!nulls && dir === "desc" ? -1 : 1);
+  }
+
+  function cleanTaskWords(words, valid) {
+    const prior = words.size;
+    for (const word of words) if (!valid.includes(word)) words.delete(word);
+    return words.size !== prior;
+  }
+
   function Tasks(params) {
     const f = Object.fromEntries(["q","machine","sort","dir"].map(k => [k,params.get(k) || ""]));
     f.q ||= params.get("step") || "";
     if (!COLS.some(([k]) => k === f.sort)) f.sort = "";
+    let normalize = (f.sort && f.dir === "desc" ? "desc" : "") !== f.dir;
+    if (normalize) f.dir = "";
     const w = params.get("word");
     const words = new Set(w && w !== "all" ? w.split(",").filter(Boolean) : []);
     let doc, limit = history.state?.limit || PAGE;
@@ -414,11 +485,10 @@
     }
 
     function order(a,b) {
-      const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(t.where) : t[f.sort];
+      const read = t => f.sort === "word" ? legend.order.indexOf(t.word) : f.sort === "where" ? label(t.where) :
+        f.sort === "frac" ? progressValue(t) : t[f.sort];
       if (f.sort) {
-        const x = read(a), y = read(b);
-        const nulls = x == null || x === "" || y == null || y === "";
-        const diff = compare(x,y) * (!nulls && f.dir === "desc" ? -1 : 1);
+        const diff = compareOrder(read(a),read(b),f.dir);
         if (diff) return diff;
       }
       return legend.order.indexOf(a.word) - legend.order.indexOf(b.word) || compare(a.nice,b.nice) || compare(a.rank,b.rank) || compare(a.key,b.key);
@@ -452,10 +522,11 @@
           else if (words.has(w)) words.delete(w);
           else words.add(w);
           change();
-        }}, w ? state(w) : "All", h("b",null,fmt(n)));
+        }}, w ? state(w) : "All", h("b",null,doc.queue_ok || n ? fmt(n) : "—"));
       chips.replaceChildren(chip("",base.length), ...legend.order.filter(w => counts[w] || words.has(w)).map(w => chip(w,counts[w] || 0)));
       const rows = base.filter(t => !words.size || words.has(t.word)).sort(order);
-      total.textContent = fmt(rows.length) + " of " + fmt(doc.tasks.length) + " tasks";
+      total.textContent = doc.queue_ok ? fmt(rows.length) + " of " + fmt(doc.tasks.length) + " tasks" :
+        rows.length ? plural(rows.length, "known task") : "Queue totals unavailable";
       reset.hidden = !(words.size || f.q || f.machine);
       const heading = (k,text) => h("button", {type:"button", "aria-label":"Sort by " + text, onclick:() => sort(k)},
         text, k === f.sort ? f.dir ? " ↓" : " ↑" : null);
@@ -466,7 +537,8 @@
         state(t.word), h("span", {class:"where"}, label(t.where) || "—"),
         progress(t,doc.now), active.includes(t.word) ? eta(t,doc.now) : h("span",{class:"muted"},"—"),
         h("span", {class:"rank"}, t.rank ? "#" + fmt(t.rank) : "—"), h("span", {class:"nice"}, t.nice ?? "—"))));
-      if (!rows.length) body.replaceChildren(empty(doc.tasks.length ? "No matching tasks. Try clearing a filter." : "The queue is empty."));
+      if (!rows.length) body.replaceChildren(empty(!doc.queue_ok ? "Cannot confirm tasks while the Hub queue is unavailable." :
+        doc.tasks.length ? "No matching tasks. Try clearing a filter." : "The queue is empty."));
       more.hidden = rows.length <= limit;
       more.textContent = "Show " + Math.min(PAGE,rows.length-limit) + " more";
       if (refocus) Array.from(root.querySelectorAll("[aria-label]")).find(el => el.getAttribute("aria-label") === refocus)?.focus({preventScroll:true});
@@ -477,6 +549,10 @@
       advance(now) { doc.now = now; },
       paint(d) {
         doc = d;
+        if (cleanTaskWords(words, legend.order) || normalize) {
+          history.replaceState(history.state, "", link("tasks", {...f, word:[...words].join(",") || "all"}));
+          normalize = false;
+        }
         document.title = "taskq · Tasks";
         warning.replaceChildren(...(d.queue_ok ? [] : [notice("Hub queue unavailable. Task counts may be incomplete.")]));
         draw();
@@ -632,11 +708,12 @@
       output.replaceChildren(h("small",null,"Reading log…"));
       try {
         const doc = await get("transfer_log", {job:x.id});
+        if (S.signedOut || !row.isConnected) return;
         output.replaceChildren(jobLog(x.id, doc.log, false));
         const log = output.querySelector("pre");
         if (log) log.scrollTop = log.scrollHeight;
       } catch (e) {
-        output.replaceChildren(notice(e.message,btn("secondary","Retry",load)));
+        if (!S.signedOut && row.isConnected) output.replaceChildren(notice(e.message,btn("secondary","Retry",load)));
       }
     }
     row.ontoggle = () => { if (row.open && !output.hasChildNodes()) load(); };
@@ -715,6 +792,8 @@
   }
 
   function go() {
+    if (S.signedOut) return;
+    for (const {controller,view} of S.requests) if (view === S.view) controller.abort();
     const [name, params] = where();
     S.view = VIEWS[name](params);
     S.view.name = name;
@@ -747,6 +826,7 @@
   }
 
   async function reload() {
+    if (S.signedOut || !S.view) return;
     const view = S.view, need = view.need(), id = docId(need);
     if (S.pending?.view === view && S.pending.id === id) return;
     clearTimeout(S.timer);
@@ -761,7 +841,8 @@
       view.secondary?.();
       const d = await get(...need);
       if (seq !== S.seq) return;
-      const changed = d !== S.docs[id];
+      const changed = !d[VALIDATED];
+      delete d[VALIDATED];
       const now = d.now + d.age;
       if (changed || (view.name === "overview" && view.minute !== Math.floor(now / 60))) paint(view, d);
       else {
@@ -825,7 +906,7 @@
       act.textContent = "Open task list";
       act.onclick = () => { location.hash = "#tasks"; };
     } else {
-      $("banner-text").textContent = had ? `Could not refresh: ${e.message}. Showing what the hub said at ${when(had.now, had.now)}.` : `Could not read the hub: ${e.message}.`;
+      $("banner-text").textContent = had ? `Could not refresh: ${e.message}. Showing what the hub said at ${full(had.now)}.` : `Could not read the hub: ${e.message}.`;
       act.textContent = "Try again";
       act.onclick = reload;
     }
@@ -851,7 +932,7 @@
   };
   $("find").prepend(icon("search"));
   $("find").onclick = () => {
-    if (S.view.focus) S.view.focus();
+    if (S.view?.focus) S.view.focus();
     else {
       S.find = true;
       location.hash = "tasks";
@@ -867,11 +948,12 @@
 
   history.scrollRestoration = "manual";
   window.addEventListener("hashchange", e => {
+    if (S.signedOut) return;
     const old = new URL(e.oldURL).hash;
     S.scroll[old] = window.scrollY;
     if (where()[0] === "task") S.previous = old.startsWith("#tasks") || old.startsWith("#machine") ? old : "#";
     go();
-    if (S.find) S.view.focus?.();
+    if (S.find) S.view?.focus?.();
     S.find = false;
   });
   go();
