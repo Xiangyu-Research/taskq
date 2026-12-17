@@ -77,6 +77,7 @@ w.t0 = w.changed = int(C.time.time())
 w.W, w.device, w.envs = os.environ["COMPAT_WORKER"], "cpu", "base,alt"
 w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8.0, True, 0
 w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()
+w.pending_missing, w.missing_retry_at = {}, 0
 w.idle_since, w.own, w.FAIL_RETRY, w.EARLY_FAIL, w.FAIL_WINDOW, w.MAX_OWN_FAIL = 0, 0, 1800, 600, 3600, 2
 explicit = "token" in inspect.signature(w.tq).parameters
 
