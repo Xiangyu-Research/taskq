@@ -689,16 +689,35 @@ _editdb = PR.open_db()
 with PR.D.tx(_editdb):
     PR.D.set_meta(_editdb, "pass_running", 7)
 _queue_alert = "taskq:" + H.M.hub()
-with patch.object(adv, "run", queue_edit), patch.object(H.taskq, "local_status", side_effect=OSError("temporary read failure")):
-    got.clear()
-    H.main([])
-ok("pass reports the late queue failure and preserves the previous running count",
-   _queue_alert in got and PR.D.get_meta(_db, "pass_running") == 7)
-with patch.object(adv, "run", queue_edit), patch.object(H.taskq, "local_status", return_value=dict(enabled=True, tasks=[])):
-    got.clear()
-    H.main([])
-ok("a passing late queue refresh clears the alert and records a genuinely empty queue",
-   _queue_alert not in got and PR.D.get_meta(_db, "pass_running") == 0)
+seen_after_invalidation = []
+
+
+def capture_queue_for_relay(s, dry=False, times=None):
+    seen_after_invalidation.append(s["taskq"][H.M.hub()])
+    return [], {}
+
+
+def stale_queue_fixture(**kw):
+    return snap(taskq={H.M.hub(): dict(enabled=True, tasks=[], observed="before Store mutation")})
+
+
+with (patch.dict(sys.modules, {"relay": rl}), patch.object(rl, "run_all", capture_queue_for_relay),
+      patch.object(adv, "run", queue_edit), patch.object(H, "gather", stale_queue_fixture)):
+    with patch.object(H.taskq, "local_status", side_effect=OSError("temporary read failure")):
+        got.clear()
+        H.main([])
+    ok("pass reports the late queue failure and preserves the previous running count",
+       _queue_alert in got and PR.D.get_meta(_db, "pass_running") == 7)
+    ok("relay after store invalidation receives unknown, never the old completed view",
+       seen_after_invalidation == [None])
+    fresh_queue = dict(enabled=True, tasks=[])
+    with patch.object(H.taskq, "local_status", return_value=fresh_queue):
+        got.clear()
+        H.main([])
+    ok("a passing late queue refresh clears the alert and records a genuinely empty queue",
+       _queue_alert not in got and PR.D.get_meta(_db, "pass_running") == 0)
+    ok("relay after store invalidation receives only the new authoritative queue",
+       seen_after_invalidation == [None, fresh_queue])
 _wdb = PR.open_db()
 with PR.D.tx(_wdb):
     PR.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
