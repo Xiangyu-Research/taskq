@@ -116,6 +116,7 @@ refill.add = broken
 msgs, stuck = B.run_due(snap())
 sid = P.alert_id("backup", "start", BK)
 ok("a start that fails → a problem", msgs == [] and list(stuck) == [sid] and "disk full" in str(stuck[sid]), (msgs, stuck))
+ok("native backup job starts unbuffered like a relay job", bool(started) and all("python3 -u" in row[2] for row in started))
 B.plan, refill.add = real_plan, real_add
 
 for argv, what in (([], "no args"), (["run"], "no machine"), (["go", BK], "unknown word"), (["run", "hub"], "the store"),

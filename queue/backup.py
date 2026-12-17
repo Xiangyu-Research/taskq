@@ -70,7 +70,7 @@ def run_due(s, dry=False):
         if dry:
             msgs.append(f"would start the {doing}")
             continue
-        cmd = f"python3 {shlex.quote(cfg.local('queue', 'backup.py'))} run {shlex.quote(n)}"
+        cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'backup.py'))} run {shlex.quote(n)}"
         try:
             jid = refill.add(P.BACKUP, n, cmd, n, doing)
         except jobs.Busy:

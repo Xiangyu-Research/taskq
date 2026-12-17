@@ -19,7 +19,7 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30,
+const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
@@ -101,7 +101,7 @@ async function test(browser) {
   assert.match(await text(".metrics"), /Est. remaining\s+3 min[\s\S]*1 of 2 estimated/);
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.match(await text(".mini"), /Est. batch finish .*2 min left/);
-  assert.match(await text(".backup-status"), /Next [0-9]/);
+  assert.match(await text(".backup-status"), /Earliest next run [0-9]/);
   assert.equal(await p.locator("header .refresh").count(),1);
   assert.equal(await p.locator(".running .identity").first().getAttribute("aria-label"), running[1].key);
   const cached = p.waitForResponse(r => r.url().endsWith("/summary") && r.request().headers()["if-none-match"] === 'W/"initial"');
@@ -202,7 +202,7 @@ async function test(browser) {
   await ready();
   assert.match(await log.innerText(),/more output/);
   assert.equal(await log.evaluate(el => el.scrollTop),17);
-  assert.match(await text(".transfers"),/Waiting for transfer channel · #7 backup/);
+  assert.match(await text(".transfers"),/Waiting for transfer channel · First/);
   assert.match(await text(".transfers"),/Est. batch finish .*2 min left/);
   await agePage("transfers",".transfer.panel", /45s left/);
   assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);

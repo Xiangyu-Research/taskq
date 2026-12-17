@@ -84,6 +84,19 @@ def log(msg):
     print(f"{time.strftime('%F %T')} {msg}", flush=True)
 
 
+def transfer_line(msg, at=None):
+    """An absolute-clock annotation plus the byte-compatible human line."""
+    import proto
+    at = time.time() if at is None else at
+    readable = f"{time.strftime('%F %T', time.localtime(at))} {msg}"
+    digest = hashlib.sha256(readable.encode("utf-8", "replace")).hexdigest()[:20]
+    return f"{proto.XFER_CLOCK}{at:.6f} {digest}\n{readable}"
+
+
+def transfer_event(msg):
+    print(transfer_line(msg), flush=True)
+
+
 def core():
     """queue/common.py, imported on first use: the other side runs this file alone."""
     import common
@@ -715,7 +728,7 @@ def run_remote(name, mode, plan, serve, total):
     serve.ensure()
     round_start, t0 = serve.moved, time.monotonic()
     if plan.get("round"):
-        log(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
+        transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
     ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
     seen, where, wait = time.time(), "", 2
     try:
@@ -742,7 +755,7 @@ def run_remote(name, mode, plan, serve, total):
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
             if wait < POLL:
                 continue
-            log(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
+            transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
         out = ssh(name, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
         res, fails = out.split("===\n", 1)
         for ln in fails.splitlines():
@@ -845,7 +858,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
         serve = Session(files, src=src) if sending else Session(files, dst=dst)
         try:
             plan = dict(base=serve.open(), token=serve.token, root=root, npar=NPAR, resolution=resolution, chunk=CHUNK, background=background)
-            log(proto.XFER_START.format(files=len(files), gb=total / 1e9, where=f"{direction} {name}:{root}"))
+            transfer_event(proto.XFER_START.format(files=len(files), gb=total / 1e9, where=f"{direction} {name}:{root}"))
             t0 = time.monotonic()
             bad = rounds(name, serve, plan)
         finally:
@@ -853,7 +866,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
             if not sending:
                 for r in files:
                     clear_part(os.path.join(dst, r) + PART_SUFFIX)
-    log(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
+    transfer_event(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
     return bad
 
 

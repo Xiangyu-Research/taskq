@@ -55,7 +55,7 @@ function init(handler) {
     clearTimeout(id) { pending.delete(id); },
     localStorage:{getItem:() => null,setItem() {}},
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, stamp, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, stamp, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, route, transfer, generation, jobDisplay, historyResult, retainedHistory, scrollAnchor, locateAnchor};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -201,5 +201,24 @@ function seed(f) {
   f.stamp({now:midnight, checked:midnight, age:120});
   assert.match(f.el("updated").textContent,/11-08 23:59/);
 
-  console.log("PASS: session clearing, request and body deadlines, cache isolation, displayed sorting and unknown queue state");
+  const siteLabels = {hub:"H", labels:{one:"First"},now:10,transfers:[]};
+  const stageJob = {id:8, record:"generation-a", step:"relay_stage",name:"deliver-fixture",state:"done",started:5,to:"one"};
+  const nextJob = {...stageJob,record:"generation-b"};
+  assert.match(f.historyResult(stageJob),/delivery unconfirmed/);
+  assert.match(f.historyResult({...stageJob,step:"relay_fetch"}),/Completed/);
+  assert.notEqual(f.generation(stageJob,siteLabels),f.generation(nextJob,siteLabels));
+  assert.notEqual(f.jobDisplay(stageJob,siteLabels),f.jobDisplay({...stageJob,state:"lost"},siteLabels));
+  const jobs = [{...nextJob,id:9},stageJob];
+  assert.equal(f.retainedHistory(jobs,1,new Set([stageJob.record]),siteLabels).length,2);
+  assert.equal(f.retainedHistory(jobs,1,new Set(["trimmed"]),siteLabels).length,1);
+  const fetchJob = {...stageJob,step:"relay_fetch"}, archiveJob = {...stageJob,step:"relay_archive"};
+  assert.match(f.route(fetchJob,siteLabels,"job").textContent,/from First/);
+  assert.match(f.route(archiveJob,siteLabels,"job").textContent,/associated with First/);
+  const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
+  const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
+  assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);
+  const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
+  assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
+  assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);
+  console.log("PASS: console session, timeouts, stale cache, unknown statuses and generation-specific transfer history");
 })().catch(e => { console.error(e); process.exitCode = 1; });

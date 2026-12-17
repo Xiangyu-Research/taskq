@@ -11,6 +11,7 @@ import json
 import os
 import sys
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Q = os.path.join(os.path.dirname(HERE), "queue")
@@ -229,6 +230,8 @@ import jobs as J  # noqa: E402
 
 JD = fixture.tmpdir(prefix="tqjobs")
 me = [os.getpid(), J.ticks(os.getpid())]
+_backup_fixture = patch.dict(_machines.MACHINES["site-slurm"], backup_paths=("hub:/fixture-data",))
+_backup_fixture.start()
 
 
 def fake_job(jid, step, key, log=None, pid=me, rc=None):
@@ -261,6 +264,37 @@ ok("transfer monitoring separates current-round average from cumulative sent byt
 done = HA.moving(NEW_LOG + "\n" + at(41, P.XFER_DONE + "fixture complete" + P.XFER_DONE_BYTES.format(moved=5_001_000_000)))
 ok("new completed-transfer logs report exact measured bytes, not planned capacity",
    done["sent"] == 5_001_000_000 and done["batches"] == 1)
+import tunnel
+import time
+from datetime import timezone
+old_zone = os.environ.get("TZ")
+fold = datetime(2026,11,1,5,45,tzinfo=timezone.utc).timestamp()
+samples = [
+    (fold-600,P.XFER_START.format(files=10,gb=2.0,where="fixture")),
+    (fold-400,P.XFER_ROUND.format(round=1,moved=8)),
+    (fold,P.XFER_MOVED.format(moved=.2,total=2,rate=1)),
+    (fold+1800,P.XFER_MOVED.format(moved=.5,total=2,rate=1)),
+]
+try:
+    os.environ["TZ"] = "EST5EDT,M3.2.0/2,M11.1.0/2"
+    time.tzset()
+    emitted = "\n".join(tunnel.transfer_line(msg,t) for t,msg in samples)
+    different = []
+    for tz in ("UTC0","Etc/GMT-8","EST5EDT,M3.2.0/2,M11.1.0/2"):
+        os.environ["TZ"] = tz
+        time.tzset()
+        q = HA.moving(emitted)
+        different.append((q["clocked"],q["last"],q["speed"],q["average"],q["sent"]))
+    ok("absolute transfer samples survive UTC+8 switches and DST fold without changing rates or totals",
+       different == [(True, int(fold+1800), 166666, 227272, 500000008)] * 3, different)
+    old = "\n".join(ln for ln in emitted.splitlines() if not ln.startswith(P.XFER_CLOCK))
+    ok("old transfer logs remain readable but do not claim a proven timing basis",
+       not HA.moving(old)["clocked"] and P.XFER_CLOCK not in HA.recent_log(emitted.encode()))
+finally:
+    if old_zone is None: os.environ.pop("TZ",None)
+    else: os.environ["TZ"] = old_zone
+    time.tzset()
+
 fake_job(1, P.BACKUP, "site-slurm", LOG)
 fake_job(2, P.ENV_BUILD, "site-res", "building\n")
 fake_job(3, "relay_fetch", "e1/train/0", at(5, P.XFER_START.format(files=3, gb=1.5, where="from site-res:/q/e1")) + "\n")
@@ -303,6 +337,89 @@ ok("log previews are bounded in bytes and lines", HA.recent_log(b"abc\n" * 100) 
    and HA.recent_log(b"x" * 100000) == "x" * HA.LOG_PREVIEW)
 empty = HA.transfers(NOW, os.path.join(JD, "nope"))
 ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"] == [])
+
+from unittest.mock import patch
+valid_id = next(r["record"] for r in history if r["id"] == 7)
+ok("history and log carry the same opaque generation and an actually empty log succeeds",
+   log["record"] == valid_id and len(valid_id) == 24 and HA.transfer_log(NOW, "4", JD)["log"] == "")
+
+
+def refused(call, kind, clue):
+    try:
+        call()
+    except HA.Refused as error:
+        return error.kind == kind and clue in error.text and "/fixture" not in error.text
+    return False
+
+
+with patch.object(J, "ids", side_effect=PermissionError("/fixture/hidden-directory")):
+    ok("a temporarily unreadable job directory is not an empty successful history",
+       refused(lambda:HA.transfers(NOW,JD), "failed", "could not list"))
+with open(J.path(JD, 17, "meta"), "w") as f:
+    f.write("{incomplete fixture")
+ok("an unreadable single job record cannot become a successful shorter list",
+   refused(lambda:HA.transfers(NOW,JD), "failed", "could not read"))
+os.unlink(J.path(JD, 17, "meta"))
+real_open = open
+def blocked_log(p,*a,**kw):
+    if p == J.path(JD,7,"log"):
+        raise OSError("fixture log read error /fixture/private")
+    return real_open(p,*a,**kw)
+with patch("builtins.open", blocked_log):
+    ok("a temporary log read error is retryable and does not become a fake empty log",
+       refused(lambda:HA.transfer_log(NOW,"7",JD,record=valid_id), "failed", "could not read"))
+ok("the same retained record can read the log successfully after storage recovers",
+   HA.transfer_log(NOW,"7",JD,record=valid_id)["log"] == "failed <file>")
+fake_job(7, "relay_stage", "replacement-fixture", "other log", rc=1)
+ok("reused numeric IDs cannot return another generation's log",
+   refused(lambda:HA.transfer_log(NOW,"7",JD,record=valid_id), "not_found", "no current transfer")
+   and HA.transfer_log(NOW,"7",JD)["record"] != valid_id)
+os.unlink(J.path(JD,7,"log"))
+ok("a pruned log differs from both missing history and an empty captured log",
+   refused(lambda:HA.transfer_log(NOW,"7",JD), "not_found", "no longer available"))
+
+old_backup = next(row for row in HA.transfers(NOW,JD)["backups"] if row["machine"] == "site-slurm")
+fake_job(11, P.BACKUP, "site-slurm", "former incomplete run", pid=[me[0],me[1]+1])
+new = J.read_json(J.path(JD,11,"meta"))
+new["started"] += 30000
+J.write_json(J.path(JD,11,"meta"),new)
+ok("a lost backup remains visible in history but does not establish the next backup due date",
+   next(row for row in HA.transfers(NOW,JD)["backups"] if row["machine"] == "site-slurm") == old_backup
+   and any(r["id"] == 11 and r["state"] == "lost" for r in HA.transfers(NOW,JD)["history"]))
+import backup
+with patch.object(backup, "targets", return_value=[]):
+    now_archived = HA.transfers(NOW, JD)
+    ok("a removed backup target may appear in retained history but has no scheduled card",
+       not now_archived["backups"] and any(row["step"] == P.BACKUP for row in now_archived["history"]))
+
+# Actual Hub launcher + unbuffered interpreter: the first line must be visible
+# while a separate local gate still keeps the process running.
+import shlex
+import time
+stream_dir = fixture.tmpdir()
+stream_script, gate = [os.path.join(stream_dir, n) for n in ("fixture.py","release")]
+with open(stream_script,"w") as f:
+    f.write("import os,sys,time\nprint('first live fixture line')\n"
+            "end=time.monotonic()+20\n"
+            "while not os.path.isfile(sys.argv[1]) and time.monotonic()<end: time.sleep(.05)\n")
+cmd = " ".join(map(shlex.quote,(sys.executable,"-u",stream_script,gate)))
+try:
+    with patch.dict(os.environ, PYTHONUNBUFFERED=""):
+        live = J.start(stream_dir,"fixture-display",cmd,step=P.BACKUP,to="site-slurm")
+    end = time.monotonic()+12
+    seen = False
+    while time.monotonic() < end:
+        running = HA.transfers(NOW,stream_dir)["transfers"]
+        if any(x["id"] == live and x["log"].count("first live fixture line") == 1 for x in running):
+            seen = True
+            break
+        time.sleep(.04)
+    ok("a normal unbuffered local Hub job exposes one live line before process exit", seen)
+finally:
+    open(gate,"w").close()
+    _backup_fixture.stop()
+
+
 
 import sqlite3
 from unittest.mock import patch

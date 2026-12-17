@@ -646,13 +646,14 @@
     return (d?.backups || []).map(b => h("p", {class:"backup-status"},
       h("strong", null, (d.labels[b.machine] || b.machine) + " backup · " + b.state),
       h("small", null, b.success ? "Last success " + full(b.success) : "No recent success recorded",
-        b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · Next ",time(b.next,at)] : "") : null)));
+        b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · Earliest next run ",time(b.next,at)] : "") : null)));
   }
 
   function route(x, d, right) {
     const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
-    const machine = x.channel || x.to;
-    return h("span", {class:"route"}, h("strong",null,name), machine ? ["→ ",d.labels[machine] || machine] : null,
+    const site = x.to || x.channel;
+    const direction = x.step === "relay_fetch" ? "from " : x.step === "relay_archive" ? "associated with " : "→ ";
+    return h("span", {class:"route"}, h("strong",null,name), site ? [" ",direction,d.labels[site] || site] : null,
       h("small",null,right));
   }
 
@@ -664,15 +665,15 @@
   }
 
   function transfer(x, d, mini) {
-    const speed = x.speed == null ? "Measuring…" : size(x.speed) + "/s";
+    const speed = x.speed == null || !x.clocked ? "Measuring…" : size(x.speed) + "/s";
     const batch = x.total > 0 && x.moved != null;
-    const same = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel);
-    const holder = same.find(y => !y.waiting && y.total != null);
-    const queued = same.filter(y => y.waiting).length;
-    const why = x.waiting === "staging" ? "Waiting for input staging" :
-      x.waiting === "foreground" ? "Paused for task transfers" : x.waiting ? "Waiting for transfer channel" : "";
-    const wait = why && holder ? why + " · #" + holder.id + " " + (holder.step || holder.name).replace(/^relay_/,"") : why;
-    const rate = x.speed ?? x.average;
+    const queued = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel && y.waiting === "transfer").length;
+    // The channel is known for a tunnel wait, but parallel jobs on the same
+    // machine do not identify a holder of a different staging/priority lock.
+    const wait = x.waiting === "staging" ? "Waiting for input staging" :
+      x.waiting === "foreground" ? "Paused for task transfers" : x.waiting === "transfer" ?
+      "Waiting for transfer channel" + (x.channel ? " · " + (d.labels[x.channel] || x.channel) : "") : "";
+    const rate = x.clocked ? x.speed ?? x.average : null;
     const finish = !wait && batch && rate > 0 && x.total > x.moved ? (x.last || d.now - d.age) + (x.total-x.moved)/rate : null;
     const batchEta = at => {
       const left = finish - at;
@@ -680,9 +681,9 @@
       return ["Est. batch finish ", time(finish,at), " · " + (left < 60 ? Math.ceil(left) + "s" : span(left)) + " left"];
     };
     const details = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
-      ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
-      ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
-    return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null, "data-job":x.id},
+      ["Batch average",x.clocked && x.average != null ? size(x.average) + "/s" : "—"],
+      ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? x.clocked ? time(x.last,d.now) : "Source time unverified" : "—"]];
+    return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null, "data-job":x.id,"data-generation":generation(x,d)},
       route(x,d,mini ? speed : "Job #" + x.id),
       !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
       wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
@@ -692,10 +693,16 @@
         [facts(details), jobLog(x.id, x.log, true)]);
   }
 
-  function historyRow(x, d) {
+  const generation = (x,d) => x.record || JSON.stringify([d.hub || "",x.id,x.started,x.name]);
+  const jobDisplay = (x,d) => JSON.stringify([x.state,x.rc,x.ended,x.step,x.to,x.label,x.name,d.labels[x.to]]);
+  const historyResult = x => x.state === "done" && x.step === "relay_stage" ? "Process ended; delivery unconfirmed" :
+    x.state === "done" ? "Completed" : x.state + (x.rc ? " (exit " + x.rc + ")" : "");
+  const retainedHistory = (jobs, limit, open, d) => jobs.filter((x,i) => i < limit || open.has(generation(x,d)));
+
+  function historyRow(x, d, expanded = false) {
     const duration = x.ended && x.started ? x.ended - x.started : null;
-    const result = x.state === "done" ? "Completed" : x.state + (x.rc ? " (exit " + x.rc + ")" : "");
-    const row = h("details", {"data-job":x.id},
+    const result = historyResult(x);
+    const row = h("details", {open:expanded, "data-job":x.id,"data-generation":generation(x,d),"data-display":jobDisplay(x,d)},
       h("summary",null,
         h("span", {class:"info"}, route(x,d,"Job #" + x.id), h("small",null,x.label || x.name)),
         h("span", {class:"result"}, h("strong",null,result),
@@ -707,8 +714,11 @@
     async function load() {
       output.replaceChildren(h("small",null,"Reading log…"));
       try {
-        const doc = await get("transfer_log", {job:x.id});
+        const doc = await get("transfer_log", {job:x.id, ...(x.record ? {record:x.record} : {})});
         if (S.signedOut || !row.isConnected) return;
+        if (doc.id !== x.id || x.record && doc.record !== x.record) {
+          throw new Refused("not_found", "The job record changed. Refresh transfer history before reading its log.");
+        }
         output.replaceChildren(jobLog(x.id, doc.log, false));
         const log = output.querySelector("pre");
         if (log) log.scrollTop = log.scrollHeight;
@@ -717,7 +727,30 @@
       }
     }
     row.ontoggle = () => { if (row.open && !output.hasChildNodes()) load(); };
+    if (expanded) queueMicrotask(row.ontoggle);
     return row;
+  }
+
+  function lineTop(node, lines, index) {
+    const unit = parseFloat(getComputedStyle(node).lineHeight) || 18;
+    const text = node.firstChild;
+    if (!text || text.nodeType !== 3 || !document.createRange) return index * unit;
+    let offset = 0;
+    for (let i = 0; i < index; i++) offset += lines[i].length + 1;
+    if (offset >= text.length) return index * unit;
+    const r = document.createRange();
+    r.setStart(text,offset);
+    r.setEnd(text,offset+1);
+    return r.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop;
+  }
+
+  function scrollAnchor(lines, index) {
+    return lines.slice(index, index + 3);
+  }
+
+  function locateAnchor(lines, anchor) {
+    if (!anchor.length) return -1;
+    return lines.findIndex((_,i) => anchor.every((line,j) => lines[i+j] === line));
   }
 
   function Transfers() {
@@ -725,13 +758,17 @@
     const root = h("div", {class:"transfers"}, live, history);
     let limit = 50, previous;
     function showHistory(d) {
-      const jobs = d.history || [], visible = jobs.slice(0,limit);
-      const key = JSON.stringify([d.labels,jobs.length,visible]);
+      const jobs = d.history || [];
+      const open = new Map(Array.from(history.querySelectorAll("details[open]"), el => [el.dataset.generation,el]));
+      const visible = retainedHistory(jobs, limit, open, d);
+      const key = JSON.stringify([d.hub,d.labels,jobs.length,visible]);
       if (key === previous) return;
       previous = key;
-      const open = new Map(Array.from(history.querySelectorAll("details[open]"), el => [el.dataset.job,el]));
       history.replaceChildren(h("div", {class:"section-title"}, h("h2",null,"Transfer history"), count(jobs.length)),
-        ...(jobs.length ? visible.map(x => open.get(String(x.id)) || historyRow(x,d)) : [empty("No past transfers")]));
+        ...(jobs.length ? visible.map(x => {
+          const was = open.get(generation(x,d));
+          return was?.dataset.display === jobDisplay(x,d) ? was : historyRow(x,d,Boolean(was));
+        }) : [empty("No past transfers")]));
       if (visible.length < jobs.length) history.append(btn("more","Show more",() => { limit += 50; showHistory(d); }));
     }
     return {
@@ -741,11 +778,25 @@
         // Follow new output unless the reader scrolled back to an earlier line.
         const positions = new Map();
         for (const log of live.querySelectorAll("pre")) {
-          if (log.scrollTop + log.clientHeight < log.scrollHeight - 1) positions.set(log.closest("article").dataset.job, log.scrollTop);
+          if (log.scrollTop + log.clientHeight >= log.scrollHeight - 1) continue;
+          const lines = log.textContent.split("\n");
+          let i = 0;
+          while (i + 1 < lines.length && lineTop(log,lines,i+1) <= log.scrollTop) i++;
+          positions.set(log.closest("article").dataset.generation,
+            {anchor:scrollAnchor(lines,i),offset:Math.max(0,log.scrollTop-lineTop(log,lines,i))});
         }
         live.replaceChildren(d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
           h("section", {class:"panel"}, empty("No active transfers")), ...backupStatus(d));
-        for (const log of live.querySelectorAll("pre")) log.scrollTop = positions.get(log.closest("article").dataset.job) ?? log.scrollHeight;
+        for (const log of live.querySelectorAll("pre")) {
+          const position = positions.get(log.closest("article").dataset.generation);
+          if (!position) {
+            log.scrollTop = log.scrollHeight;
+            continue;
+          }
+          const lines = log.textContent.split("\n"), index = locateAnchor(lines,position.anchor);
+          log.scrollTop = index < 0 ? 0 : lineTop(log,lines,index) + position.offset;
+          if (index < 0) log.closest(".job-log").prepend(h("small",{class:"muted"},"Earlier log lines left the preview."));
+        }
         showHistory(d);
       },
     };

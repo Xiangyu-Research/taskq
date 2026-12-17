@@ -824,6 +824,7 @@ XFER_START = "tunnel transfer of {files} files, {gb:.2f} GB {where}"  # where: "
 XFER_MOVED = "transferred {moved:.2f} / {total:.2f} GB, average {rate:.1f} MB/s"
 XFER_DONE = "done: "  # the start of a batch's last line
 XFER_ROUND = "transfer round {round} from {moved} bytes"
+XFER_CLOCK = "@@taskq-transfer-clock "  # optional absolute sample time and a digest of the next human-readable line
 XFER_DONE_BYTES = " (bytes sent: {moved})"  # exact completed traffic, in addition to human-readable metrics
 XFER_READ = (r"tunnel transfer of \d+ files, (?P<gb>[\d.]+) GB ", r"transferred (?P<moved>[\d.]+) / (?P<total>[\d.]+) GB, ")
 
@@ -1029,7 +1030,7 @@ API_DOCS = dict(
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
     transfers=((), (), "running data transfers with progress and recent output, and the hub's transfer history (API_TRANSFERS)"),
-    transfer_log=(("job",), (), "recent output of one transfer by hub job number (API_TRANSFER_LOG)"),
+    transfer_log=(("job",), ("record",), "recent output of one transfer by job number and optional record identifier (API_TRANSFER_LOG)"),
 )
 API_INDEX = ("version", "documents")  # documents: [API_DOC]
 API_DOC = ("name", "needs", "takes", "text")
@@ -1078,10 +1079,10 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups", "his
 # moved / total: bytes of the batch under way (null: none, or no progress line yet); speed: bytes per second between its last
 # two progress lines (null: fewer than two); average: bytes per second over the batch so far; last: its latest progress line;
 # sent: bytes of the batches this job finished, plus moved; batches: how many it finished; log: up to 50 recent lines
-API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started")
-API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "log")
+API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
+API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked", "log")
 API_TRANSFER_HISTORY = API_TRANSFER_JOB + ("state", "ended", "rc")
-API_TRANSFER_LOG = ("version", "now", "id", "log")
+API_TRANSFER_LOG = ("version", "now", "id", "record", "log")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
 UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a request without it is refused
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
