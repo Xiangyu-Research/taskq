@@ -454,7 +454,9 @@ def plan(s, name, rs, st, now=None):
         elif k.get("claim_token") and k.get("staged") and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
             acts.append(dict(op="abandon", key=real, token=k["claim_token"], staged=k["staged"]))
-    bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group")) for x in acts if x["op"] == "failtail"})
+    bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group"),
+                                               occurred=taskq.failure_epoch(x["tail"]))
+                                 for x in acts if x["op"] == "failtail"})
     if bad:
         acts.append(dict(op="drain", key=name, why=f"{len(bad)} different tasks failed here within {proto.hours(proto.DRAIN_WINDOW)}: "
                                                    + ", ".join(bad[:5]) + (", ..." if len(bad) > 5 else "")))
@@ -487,7 +489,11 @@ def auto_drain(name, now, new=None):
     if switches.get("drain", name, now):
         return []
     groups = {}
-    for k, d in sorted({**events.failures(name, now - proto.DRAIN_WINDOW), **(new or {})}.items()):
+    since = now - proto.DRAIN_WINDOW
+    boundary = events.drain_reset(name, since) if new else since
+    current = {k: d for k, d in (new or {}).items() if d.get("occurred") is not None
+               and boundary <= d["occurred"] <= now + 60}
+    for k, d in sorted({**events.failures(name, since), **current}.items()):
         if d.get("cls") not in proto.DRAIN_SKIP:
             groups.setdefault(d.get("group") or k, k)
     return sorted(groups.values()) if len(groups) >= proto.DRAIN_FAILS else []
@@ -720,7 +726,12 @@ def newer_tail(remote, hub):
     """Is the executor's failure tail one the hub queue does not have yet (another time or job)?"""
     if not isinstance(remote, dict) or not isinstance(remote.get("lines"), list):
         return False
-    return not isinstance(hub, dict) or (remote.get("time"), remote.get("job")) != (hub.get("time"), hub.get("job"))
+    if not isinstance(hub, dict):
+        return True
+    rt, ht = (taskq.failure_epoch(r) for r in (remote, hub))
+    if rt is not None and ht is not None:
+        return (rt, remote.get("job")) != (ht, hub.get("job"))
+    return (remote.get("time"), remote.get("job")) != (hub.get("time"), hub.get("job"))
 
 
 class _SiteUnconfirmed(RuntimeError):
@@ -795,7 +806,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                     continue
                 why, cls = taskq.tail_reason(a["tail"]), proto.fail_class(a["tail"])
                 events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
-                           data=dict(why=why or None, cls=cls, group=a.get("group")))
+                           data=dict(why=why or None, cls=cls, group=a.get("group"), occurred=taskq.failure_epoch(a["tail"])))
             elif op == "drain":
                 try:
                     switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)

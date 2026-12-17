@@ -191,6 +191,22 @@ def retried(key, site, since):
         return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR))
 
 
+def _drain_reset(db, site, since):
+    for row in query(db, since=since, site=site, source="switch"):
+        data = json.loads(row.get("data") or "{}")
+        if isinstance(data, dict) and data.get("name") == "drain" and data.get("target") == site:
+            since = max(since, row["t"])
+    return since
+
+
+def drain_reset(site, since):
+    db = D.connect(ro=True)
+    if db is None:
+        return since
+    with closing(db):
+        return _drain_reset(db, site, since)
+
+
 def failures(site, since):
     """Tasks that failed on site (proto.EV_FAILED) since then and since its drain switch last changed -> {key: the data of its latest
     failure event (why, cls, group)}; no database -> {}."""
@@ -198,15 +214,17 @@ def failures(site, since):
     if db is None:
         return {}
     with closing(db):
-        for r in query(db, since=since, site=site, source="switch"):
-            d = json.loads(r.get("data") or "{}")
-            if d.get("name") == "drain" and d.get("target") == site:
-                since = max(since, r["t"])
+        since = _drain_reset(db, site, since)
         out = {}
+        by_time = {}
         for r in query(db, since=since, site=site, kind=proto.EV_FAILED):
-            if r.get("key") and r["t"] >= since:
+            if r.get("key"):
                 d = json.loads(r.get("data") or "{}")
-                out[r["key"]] = d if isinstance(d, dict) else {}
+                d = d if isinstance(d, dict) else {}
+                occurred = d.get("occurred", r["t"])  # legacy persisted observations had receive time only
+                if type(occurred) in (int, float) and since <= occurred <= r["t"] + 60 and occurred >= by_time.get(r["key"], since):
+                    by_time[r["key"]] = occurred
+                    out[r["key"]] = d
         return out
 
 

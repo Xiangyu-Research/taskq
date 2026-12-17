@@ -392,9 +392,15 @@ def stamp_time(s):
         return None
 
 
+def failure_epoch(tail):
+    """An absolute executor timestamp; old local-only tails leave this unknown."""
+    t = (tail or {}).get("occurred")
+    return float(t) if type(t) in (int, float) and 0 < t < float("inf") else None
+
+
 def fail_time(tail):
     """When a failure record was written -> epoch seconds; None when it has no readable time."""
-    return stamp_time((tail or {}).get("time") or "")
+    return failure_epoch(tail) or stamp_time((tail or {}).get("time") or "")
 
 
 def retry_due(tail, done):
@@ -853,7 +859,9 @@ def _record_tail(key, ci, a):
     except Exception:  # noqa: BLE001  no data dir here: the failure is still recorded
         data = ""
     lines = read_tail(os.path.join(data, proto.TASK_LOGS, log)) if data else []
-    return dict(time=time.strftime('%F %T'), job=str(a.worker), log=log, lines=lines, why=' '.join(a.failed.split()))
+    now = time.time()
+    return dict(time=time.strftime("%F %T", time.localtime(now)), occurred=now, job=str(a.worker), log=log,
+                lines=lines, why=" ".join(a.failed.split()))
 
 
 def cmd_missing(a):

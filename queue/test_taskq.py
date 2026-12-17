@@ -1302,6 +1302,9 @@ with (patch.multiple(taskq, TQ=TQN, here=lambda: "hub", queue_host=lambda: "hub"
     rc, out = hub_main("nice", "--nice", "4", "D1_a/V_s/0")
     check("set-nice in an executor queue (not the hub): only the local queue", rc == 0 and nices()["D1_a/V_s/0"] == 4 and "assigned to" not in out)
 
+now = time.time()
+check("failure epoch wins over the receiving machine's local timestamp interpretation",
+      taskq.fail_time(dict(time="1980-01-01 00:00:00", occurred=now)) == now)
 # a failure keeps the end of its part log (failtail/<key>): release --failed reads the claim's part log (its log tag), the hub copies it
 proto, X_NOQ = taskq.proto, taskq.X["no_queue"]
 tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("x/t1"), cspec("x/t2")]))

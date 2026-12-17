@@ -490,7 +490,7 @@ def test_plan():
     wrote, logged = [], []
     with patched(relay.taskq, write_fail_tail=lambda k, r: wrote.append((k, r)) or True), patched(events, add=lambda *a, **kw: logged.append((a, kw))):
         relay.execute(NAME, ft, S0([]))
-    assert wrote == [(K, ft[0]["tail"])] and [kw["kind"] for _, kw in logged] == [proto.EV_FAILED] and logged[0][1]["data"] == dict(why=why, cls="oom", group=K) \
+    assert wrote == [(K, ft[0]["tail"])] and [kw["kind"] for _, kw in logged] == [proto.EV_FAILED] and logged[0][1]["data"] == dict(why=why, cls="oom", group=K, occurred=None) \
         and logged[0][0][1].endswith(why), (wrote, logged)
     logged = []
     with patched(relay.taskq, write_fail_tail=lambda k, r: False), patched(events, add=lambda *a, **kw: logged.append((a, kw))):
@@ -502,9 +502,9 @@ def test_plan():
        " the copy is written; named in the alert and site status")
 
     put, pushed = [], []
-    err = dict(rf, fail_tail=dict(tail, lines=["step 1", "ValueError: bad input"]))
+    err = dict(rf, fail_tail=dict(tail, occurred=time.time() - 60, lines=["step 1", "ValueError: bad input"]))
     e2 = {"x/1": dict(cls="error", group="x/1"), "x/2": dict(cls="error")}
-    many = dict(retries=lambda k, site, now=None: [], failures=lambda site, since: e2)
+    many = dict(retries=lambda k, site, now=None: [], failures=lambda site, since: e2, drain_reset=lambda site, since: since)
     with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: None):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(err), st)
     dr = [a for a in acts if a["op"] == "drain"]
@@ -528,6 +528,18 @@ def test_plan():
     assert events.failures(sx, t0 - 3600) == {"a": dict(cls="oom", group="g1")}, events.failures(sx, t0 - 3600)
     events.add("switch", f"drain {sx}", site=sx, data=dict(name="drain", target=sx), t=t0 - 100)
     assert events.failures(sx, t0 - 3600) == {}, events.failures(sx, t0 - 3600)
+    events.add("relay", "old event discovered now", kind=proto.EV_FAILED, key="old", site=sx,
+               data=dict(cls="error", occurred=t0 - 500), t=t0)
+    events.add("relay", "new actual event", kind=proto.EV_FAILED, key="fresh", site=sx,
+               data=dict(cls="error", occurred=t0 - 10), t=t0)
+    events.add("relay", "legacy event without verified occurrence", kind=proto.EV_FAILED, key="unknown", site=sx,
+               data=dict(cls="error", occurred=None), t=t0)
+    assert set(events.failures(sx, t0 - 3600)) == {"fresh"}, events.failures(sx, t0 - 3600)
+    with patched(relay.events, failures=lambda site, since: e2, drain_reset=lambda site, since: t0 - 100), \
+            patched(relay.switches, get=lambda *a, **kw: None):
+        assert not relay.auto_drain(sx, t0, {"late": dict(cls="error", occurred=t0 - 500)})
+        assert relay.auto_drain(sx, t0, {"fresh": dict(cls="error", occurred=t0 - 10)})
+    ok("late-discovered failures cannot drain a site after their actual window or after a reset")
     for by, shown in ((proto.DRAIN_BY, True), ("someone", False)):
         with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: dict(by=by, why="w")):
             acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)

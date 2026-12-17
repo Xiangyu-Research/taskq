@@ -938,7 +938,7 @@ def log_line(line):
 # failtail/<key> (QUEUE["failtail"]): a task's failure record, the one sign that it failed. release --failed writes it on the executor
 # (why: release's reason; lines: the end of the run's part log); while it is there nobody claims the task. The relay copies it into
 # the hub queue (machine: the executor) and drops the copy once it retries the task or the task leaves that executor
-FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why")
+FAIL_TAIL_FIELDS = ("time", "job", "log", "machine", "lines", "why", "occurred")
 LIVE_TAIL_LINES = 8      # per active task or pad, refreshed on each executor probe
 LIVE_TAIL_LIMIT = 64 * 1024  # maximum UTF-8 text bytes per executor snapshot
 FAIL_TAIL_LINES = 50     # at most this many lines
