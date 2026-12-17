@@ -186,6 +186,17 @@ def commit_markers(root, moved, touched, markers, place, extra=()):
     C.fsync_paths(dirs_up(root, markers))
 
 
+def same_content(a, b):
+    """Equal bytes, without trusting the partially received copy's metadata alone."""
+    with open(a, "rb") as left, open(b, "rb") as right:
+        while True:
+            data = left.read(1024 * 1024)
+            if data != right.read(1024 * 1024):
+                return False
+            if not data:
+                return True
+
+
 def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=None, receipt=None):
     """Put plan p in place in the workspace dir ws: taken files from inbox/<rel> (same filesystem: renamed), links as relative links,
     changed-on-both-sides files and links beside their local version; deletions (and the dirs they empty); part logs (paths under
@@ -228,6 +239,14 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=Non
     # remains retryable; unrelated deletions still happen after the writes.
     writes = [(r, r) for r in p["take"]] + [(r, beside(r, frm)) for r in p["both"]]
     gone = set(p["gone"])
+    destinations = {dst for _, dst in writes}
+    if (len(destinations) != len(writes) or destinations & gone
+            or any(destinations.intersection(parents(dst)) for dst in destinations)):
+        raise Unsent("result paths overlap a conflict copy or removal; nothing was merged")
+    if sent is not None:
+        for rel, remote in dev.items():
+            if not same(sent.get(rel), remote) and same(local.get(rel), remote):
+                check(rel)  # an already-applied changed result is part of this commit
     dirs = {d for r in gone for d in parents(r)}
     early = set()
 
@@ -245,9 +264,11 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=Non
     for rel in gone:
         check(rel)
     for rel, dst in writes:
-        check(dst)
-        if rel != dst and local.get(dst) is not None and not same(local[dst], dev[rel]):
-            raise Unsent(f"{dst} already exists in {ws}; move it aside before retrying")
+        q = check(dst)
+        if rel != dst and local.get(dst) is not None:
+            remote = dev[rel]
+            if not same(local[dst], remote) or not isinstance(remote, str) and not same_content(q, os.path.join(inbox, rel)):
+                raise Unsent(f"{dst} already exists in {ws}; move it aside before retrying")
         if local.get(dst) == ["dir", 0]:
             retiring(dst)
         for d in parents(dst):

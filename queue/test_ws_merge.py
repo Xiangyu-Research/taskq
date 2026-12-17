@@ -314,6 +314,44 @@ def test_fetch_edits(tmp):
     ok("save, rename and edit a deletion during transfer: retry uses the cached files, keeps local edits and protects a prior conflict")
 
 
+def test_conflict_destination_checks(tmp):
+    g = Rig(tmp, "collision", True)
+    side = W.beside("result", g.M.hub())
+    g.send({"result": "old", side: "remote"})
+    os.rename(os.path.join(g.copy, side), os.path.join(g.copy, "result"))
+    g.put(g.ws, "result", "my edit")
+    g.put(g.copy, WS.done_rel(1), "")
+    rc, _, err = g.pull()
+    assert rc and "overlap" in err and g.text(side) == "remote" and WS.done_rel(1) not in g.files(), err
+    ok("a conflict landing path cannot also be a planned removal")
+
+    h = Rig(tmp, "edit-recovered", True)
+    h.send({"replayed": "old", "another": "old"})
+    h.put(h.copy, "replayed", "remote change", 1_000_010)
+    h.put(h.ws, "replayed", "remote change", 1_000_010)
+    h.put(h.copy, "another", "new", 1_000_010)
+    h.put(h.copy, WS.done_rel(1), "")
+    with raises(SO.Bad, "changed"):
+        h.pull_during(lambda: os.unlink(os.path.join(h.ws, "replayed")))
+    assert h.text("another") == "old" and WS.done_rel(1) not in h.files()
+    ok("a previously applied result changed during another transfer cannot certify completion")
+
+    k = Rig(tmp, "collision-bytes", True)
+    k.send({"result": "start"})
+    k.put(k.ws, "result", "local")
+    k.put(k.copy, "result", "right", 1_000_050)
+    side = W.beside("result", k.M.hub())
+    k.put(k.ws, side, "wrong", 1_000_050)  # same size and mtime, different bytes
+    os.symlink("result", os.path.join(k.copy, "latest"))
+    k.put(k.copy, WS.done_rel(1), "")
+    rc, _, err = k.pull()
+    assert rc and "already exists" in err and k.text(side) == "wrong" and WS.done_rel(1) not in k.files(), err
+    k.put(k.ws, side, "right", 1_000_050)
+    rc, result, err = k.pull()
+    assert rc == 0 and result["conflicts"] and k.text("latest") == "right" and k.text("result") == "local", err
+    ok("conflict replay verifies actual bytes and new result links follow the preserved executor version")
+
+
 def test_shape(tmp):
     g = Rig(tmp, "reshape", True)
     g.send({"oldfile": "old", "dir/sub/a": "1", "dir/b": "2", "unchanged": "saved"})
@@ -488,6 +526,7 @@ def main():
         test_pull_links(tmp)
         test_workspace_files(tmp)
         test_fetch_edits(tmp)
+        test_conflict_destination_checks(tmp)
         test_shape(tmp)
         test_changed_instance(tmp)
         test_fetch(tmp)

@@ -777,6 +777,10 @@ def pull_ws(A, D, sp, S, T):
     rels = set(dev) | set(have)
     local = {r: W.entry(os.path.join(ws, r), ws) for r in rels}
     p = W.plan(have, dev, local)
+    conflicts = {r: W.beside(r, frm) for r in p["both"] if not isinstance(dev[r], str)}
+    if conflicts:
+        dev = {r: conflicts.get(target, target) if isinstance(target, str) else target for r, target in dev.items()}
+        p = W.plan(have, dev, local)
     via = next(((r, v) for r in p["take"] + p["both"] + p["gone"] for v in [W.via_link(ws, r)] if v), None)
     if via:
         raise Bad(f"{sp['key']}: {via[0]} would be written or deleted through the link {via[1]} in {ws}; replace that link by a dir, then retry")
@@ -784,7 +788,7 @@ def pull_ws(A, D, sp, S, T):
     for r in p["both"]:
         side = W.beside(r, frm)
         local[side] = W.entry(os.path.join(ws, side), ws)
-        if local[side] is None and not isinstance(dev[r], str):
+        if not isinstance(dev[r], str) and (local[side] is None or W.same(local[side], dev[r])):
             need[r] = dev[r]
     inbox = os.path.join(ws, proto.WS_IN)
     logd = os.path.join(ws, proto.WS_LOGS)
