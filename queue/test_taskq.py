@@ -366,7 +366,7 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "add", "--ni
                     "ds=D113_delta", "variant=V_save", "frag=0"],
                    env=dict(os.environ, TASKQ_DIR=NOWHERE, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
 check("not on the hub and no local queue: add exits 2, says (on stderr) that it runs on the hub, creates no dir", r.returncode == 2 and "taskq add: runs on the hub (hub)" in r.stderr
-      and "hub's container" in r.stderr and r.stdout == "" and not os.path.exists(NOWHERE))
+      and "hub's container" in r.stderr and r.stdout == "" and not os.path.exists(NOWHERE), (r.returncode, r.stdout, r.stderr))
 J = '{"tasks": [], "enabled": true}'
 check("other output around the @@JSON line: only that line is read", taskq.S.json_in(f"warning: x {{1}}\n@@JSON {J}\n{{other}}\n") == json.loads(J))
 check("no @@JSON line: not read (does not look for the first {)", taskq.S.json_in(f"x\n{J}\n") is None)
@@ -1122,6 +1122,21 @@ with patch.object(taskq, "TQ", TQL), patch.object(taskq, "_DB", None), patch.obj
                                              "--failed", "fixture failure", "l/a"])
 check("a failed settlement write does not silently release a task",
       rc != 0 and "could not save failed run" in err and conf.claim("l/a")["token"] == ia["token"])
+tql("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("l/blocked")]))
+for kind in ("stopped", "inputs", "failtail"):
+    directory = os.path.join(TQL, proto.QUEUE[kind])
+    os.makedirs(directory, exist_ok=True)
+    mark = os.path.join(directory, taskq.safe("l/blocked"))
+    with open(mark, "wb") as m:
+        m.write(b"\xff")
+    rc, _ = tql("next", "--worker", "fixture", "--envs", "stats", "--exclude", "l/a", "l/b")
+    check(f"cannot claim a task when the {kind} control record cannot be decoded",
+          rc == proto.EXIT["paused"] and conf.claim("l/blocked") is None)
+    os.remove(mark)
+rc, _ = tql("next", "--worker", "fixture", "--envs", "stats", "--exclude", "l/a", "l/b")
+check("an absent control record does not block an otherwise eligible task", rc == 0)
+tql("release", "--worker", "fixture", "l/blocked")
+tql("remove", "l/blocked")
 rc, out = tql("status", "--json")
 lines = out.splitlines()
 js = taskq.S.json_in(out)

@@ -628,6 +628,14 @@ def _claim(a, pick):
             out = pick(t)
             if out is None:
                 continue
+            if _DB is None:
+                try:
+                    # Display can cope with unavailable marks. A new claim
+                    # must not treat an unreadable stop, input, or failure as absent.
+                    for mark in ("stopped", "inputs", "failtail"):
+                        ST().get(mark, t["key"], strict=True)
+                except (OSError, ValueError):
+                    return _err(f"{t['key']}: could not read queue control records", PAUSED), None
             if busy_ahead >= a.free_slots and time.time() < a.patience_until:
                 return WAIT, None  # keep the slot for an earlier task; wait until its log is older than 15 minutes
             with _commit(t["key"], claim_info(t["key"])):

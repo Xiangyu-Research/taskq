@@ -199,10 +199,15 @@ class FileStore(Records):
         shutil.rmtree(retired, ignore_errors=True)
 
     # ---- records ----
-    def get(self, kind, key):
+    def get(self, kind, key, *, strict=False):
         try:
-            return open(self.path(Q[kind], safe(key)), encoding="utf-8").read()
+            with open(self.path(Q[kind], safe(key)), encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
+            if strict:
+                raise
             return None
 
     def put(self, kind, key, text):
