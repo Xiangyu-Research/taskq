@@ -87,8 +87,13 @@ def write_tasks(tasks):
         Lock.held.check()
     if reason := bad_lines():
         raise SystemExit(reason)
-    ST().write_tasks([{k: t.get(k) for k in proto.TASK_FIELDS if k != "spec" or t.get("spec")}
-                      for t in sorted(tasks, key=lambda t: (t["nice"], t["order"], t["key"]))])
+    rows = [{k: t.get(k) for k in proto.TASK_FIELDS if k != "spec" or t.get("spec")}
+            for t in sorted(tasks, key=lambda t: (t["nice"], t["order"], t["key"]))]
+    store = ST()
+    if store.db:
+        store.write_tasks(rows)
+    else:
+        store.write_tasks(rows, guard=queue_publish_fence)
 
 
 class Lock:
@@ -168,9 +173,13 @@ class Lock:
     def _keep(self):
         while not self.done.wait(LOCK_KEEP):
             try:
-                if not self.mine():
-                    return
-                os.utime(self.d)
+                fd = os.open(self.d, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    if not self.mine():
+                        return
+                    os.utime(fd)  # pin the generation, even if the directory is renamed after the check
+                finally:
+                    os.close(fd)
             except OSError:
                 return
 
@@ -228,12 +237,19 @@ class Lock:
 
 
 @contextmanager
-def _commit(key, expected):
-    """Publish only to the observed claim generation, without a check-to-takeover window."""
+def queue_publish_fence():
+    """Serialize a short filesystem publication with takeover, after payload preparation."""
     lock = Lock.held
     with (lock.fence() if lock else nullcontext()):
         if lock:
             lock.check()
+        yield
+
+
+@contextmanager
+def _commit(key, expected):
+    """Publish only to the observed claim generation, without a check-to-takeover window."""
+    with queue_publish_fence():
         if ST().claim(key) != expected:
             raise SystemExit(f"{key}: claim changed while holding the queue lock; retry")
         yield
@@ -921,7 +937,9 @@ def cmd_clear_mark(a):
         if why := ST().check_keys(a.keys):
             return _err(why, REFUSED)
         for key in a.keys:
-            if text := cleared if ST().drop(kind, key) else absent:
+            with queue_publish_fence():
+                text = cleared if ST().drop(kind, key) else absent
+            if text:
                 print(text.format(key=key))
     return 0
 
@@ -1369,7 +1387,8 @@ def cmd_remove(a, guard=None):
         else:
             write_tasks([t for t in tasks if t["key"] not in keys])
         for k in keys:
-            ST().forget(k, RECORDS + (("skips",) if not _DB and by[k].get("spec") else ()))  # only stale claims are left
+            with queue_publish_fence():
+                ST().forget(k, RECORDS + (("skips",) if not _DB and by[k].get("spec") else ()))  # only stale claims are left
     if guard is None:
         for k in keys:
             print(f"removed: {k}")
@@ -1385,8 +1404,9 @@ def cmd_stop(a):
         if missing:
             return GONE
         for k in a.keys:
-            ci = claim_info(k)
-            ST().put("stopped", k, f"{time.strftime('%F %T')}\t{a.why or ''}\n")
+            with queue_publish_fence():
+                ci = claim_info(k)
+                ST().put("stopped", k, f"{time.strftime('%F %T')}\t{a.why or ''}\n")
             w = str((ci or {}).get("worker", ""))
             if (ci or {}).get("assigned"):
                 print(f"stopped: {k} (assigned to {ci['assigned']}; the hub stops and releases it at its next pass)")

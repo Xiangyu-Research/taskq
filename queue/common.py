@@ -1,6 +1,7 @@
 """Small helpers shared by scheduler scripts, standard library only (executors use the system python3)."""
 import json
 import os
+from contextlib import nullcontext
 
 
 def _proto():
@@ -106,7 +107,7 @@ def tmp_of(path):
     return f"{path}.{os.getpid()}{_proto().TMP}"
 
 
-def atomic_put(path, make):
+def atomic_put(path, make, *, guard=nullcontext):
     """make(tmp) builds a file or link at a temp name in the same dir, then moves it to path: path is either the old or the new one. If make raises, the exception propagates and path is untouched."""
     d = os.path.dirname(path)
     if d:
@@ -116,20 +117,21 @@ def atomic_put(path, make):
         if os.path.lexists(tmp):
             os.remove(tmp)
         make(tmp)
-        os.replace(tmp, path)
+        with guard():
+            os.replace(tmp, path)
     finally:
         if os.path.lexists(tmp):
             os.remove(tmp)
 
 
-def atomic_write(path, data, mode=0o666):
+def atomic_write(path, data, mode=0o666, *, guard=nullcontext):
     """Write the whole payload to a temp name, fsync, then move it over: after a power cut or kill the file is either old or new, never half-written. data: str or bytes; mode: as os.open's (umask applies; 0o600 for keys and records only this account may read)."""
     def make(tmp):
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
             f.write(data.encode() if isinstance(data, str) else data)
             f.flush()
             os.fsync(f.fileno())
-    atomic_put(path, make)
+    atomic_put(path, make, guard=guard)
 
 
 def fsync_paths(paths, *, missing_ok=False):

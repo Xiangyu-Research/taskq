@@ -119,8 +119,8 @@ class FileStore(Records):
                     bad.append((n, ln.strip()))
         return out, bad
 
-    def write_tasks(self, recs):
-        atomic_write(self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
+    def write_tasks(self, recs, *, guard=nullcontext):
+        atomic_write(self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), guard=guard)
 
     # ---- claims ----
     def _cd(self, key):

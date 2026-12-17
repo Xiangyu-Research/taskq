@@ -55,6 +55,21 @@ ok("private_dir: another account's dir -> False, left as it is", other and stat.
 # atomic_write with a mode; flock: held -> None at once (wait=False), or waiting() said before waiting
 kp = os.path.join(T, "keys", "k")
 C.atomic_write(kp, "secret", mode=0o600)
+from contextlib import contextmanager  # noqa: E402
+@contextmanager
+def refuse_write():
+    with open(C.tmp_of(kp)) as f:
+        assert f.read() == "new candidate"
+    if os.path.lexists(kp):
+        raise RuntimeError("fixture guard refused publication")
+    yield
+try:
+    C.atomic_write(kp, "new candidate", guard=refuse_write)
+except RuntimeError as e:
+    ok("the publication guard is checked after staging, and refusal keeps the previous file",
+       str(e) == "fixture guard refused publication" and open(kp).read() == "secret" and not os.path.lexists(C.tmp_of(kp)))
+else:
+    ok("the publication guard must refuse", False)
 ok("atomic_write: mode given -> the file has it, no temp file left", stat.S_IMODE(os.stat(kp).st_mode) == 0o600
    and open(kp).read() == "secret" and os.listdir(os.path.dirname(kp)) == ["k"])
 lp = os.path.join(T, "locks", "x.lock")
