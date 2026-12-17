@@ -606,21 +606,24 @@ finally:
 SAVE = {k: dict(v) for k, v in M.MACHINES.items()}
 M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="resident", root="/r",
                         envs={"base": ("spec", "cu128"), "layer": "spec", "ext": "spec", "stats": "spec"}, workers=[dict(gpu="0")])
-ok("a venv follows the base env's variant when that variant has a lock, else default",
-   M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "default" and M.spec_variant("tl", "base") == "cu128")
+ok("a venv follows the base variant even if the child still needs a lock",
+   M.spec_variant("tl", "ext") == "cu128" and M.spec_variant("tl", "layer") == "cu128" and M.spec_variant("tl", "base") == "cu128")
 def ready(h):
     return M.ready_envs("tl", L.EV.site_states("tl", dict(envs_st={"base": dict(ok=h, active=True)})))
 
 
 ok("readiness hashes by the variant used here", "base" in ready(M.spec_hash("base", "cu128")) and "base" not in ready(M.spec_hash("base")))
 t = L.targets()
-ok("--all: base envs first; base uses default and the variants written on machines; a venv with placeholders locks both variants; the rest default",
+ok("--all: base envs first; base uses default and the variants written on machines; a venv locks variants selected on its machines",
    t.index(("base", "default")) + 1 == t.index(("base", "cu128")) < min(t.index(("ext", "cu128")), t.index(("layer", "default")))
    and ("bad", "default") in t and ("stats", "default") in t and ("exact", "default") in t
-   and ("layer", "cu128") not in t, t)
+   and ("layer", "cu128") in t, t)
+SAVE_TABLE = M.MACHINES["tl"]["envs"].pop("layer")
+t = L.targets()
 open(M.lock_path("layer", "cu128"), "w").write("{}")
 t2 = L.targets()
 os.remove(M.lock_path("layer", "cu128"))
+M.MACHINES["tl"]["envs"]["layer"] = SAVE_TABLE
 ok("--all: a variant that already has a lock is locked again (a venv follows its base's variant wherever that lock exists)",
    ("layer", "cu128") in t2 and set(t2) - set(t) == {("layer", "cu128")}, t2)
 spec("cycle1", "base: cycle2\n")
@@ -634,8 +637,8 @@ spec("orphan", "base: absent\n")
 ok("--all reports a missing base even without pip placeholders", "absent is missing" in (raises(L.targets) or ""))
 unspec("orphan")
 ok("taskq env lock names the next step: the machines using what was locked, with taskq site env per machine",
-   L.next_step([("base", "cu128"), ("layer", "default")]) == "next: build it where it is used: taskq site env tl base layer"
-   and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "default")]))
+   L.next_step([("base", "cu128"), ("layer", "cu128")]) == "next: build it where it is used: taskq site env tl base layer"
+   and L.next_step([("base", "zz")]) == "next: no machine uses base (zz), nothing to build", L.next_step([("base", "cu128"), ("layer", "cu128")]))
 del M.MACHINES["tl"]
 
 # ---------- taskq check: old locks ----------
@@ -683,7 +686,7 @@ load_err = lambda env, v="default": raises(EV.load_lock, env, v)  # noqa: E731
 ok("the spec changed after locking: the lock is stale and building from it is refused (it would build the old env under the new hash)",
    "older layer.yml" in (M.lock_stale("layer") or "") and "taskq env lock layer" in (load_err("layer") or ""))
 ok("a venv with a current lock: its hash is the spec plus its lock, as before (envs built from current locks keep their hash)",
-   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == sha(eyml + M.lock_bytes(M.lock_path("ext"))))
+   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == M.locked_hash(eyml, M.read_lock(M.lock_path("ext"))))
 _bad = os.path.join(os.path.dirname(M.lock_path("ext")), "broken.json")
 with open(_bad, "w") as f:
     f.write("{not json")
@@ -706,7 +709,7 @@ lk.lock("base", "cu128")
 ok("a venv without a lock: its hash changes whenever its base changes (spec or any variant's lock)", hp2 != hp and M.spec_hash("plain") != hp2)
 lk.lock("ext")
 ok("the venv locked again on the new base lock: current again, and its hash is the spec plus the new lock",
-   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == sha(eyml + M.lock_bytes(M.lock_path("ext"))) != he)
+   M.lock_stale("ext") is None and load_err("ext") is None and M.spec_hash("ext") == M.locked_hash(eyml, M.read_lock(M.lock_path("ext"))) != he)
 r = R()
 CK.check_locks(r, M, L.spec_names())
 ok("check: stale locks of venvs whose base was locked again are reported too",
@@ -732,7 +735,7 @@ leaf = chain[-1]
 old_hash = M.spec_hash(leaf)
 ok("inline YAML base and a chain longer than five are usable without changing a valid lock hash",
    M.spec_base(leaf) == chain[-2] and EV.load_lock(leaf, "default") == lock
-   and old_hash == sha(Path(M.spec_path(leaf)).read_bytes() + M.lock_bytes(lock)))
+   and old_hash == M.locked_hash(Path(M.spec_path(leaf)).read_bytes(), lock))
 with open(M.spec_path(chain[0]), "a") as f:
     f.write("# root changed\n")
 ok("a deep ancestor becoming stale changes the leaf's readiness hash",

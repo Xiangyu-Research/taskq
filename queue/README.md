@@ -946,6 +946,11 @@ The thresholds come only from the machine table's `gpu_pad` (`gpu_pad_start.sh` 
 
 ### Envs
 
+A child spec using `base:` uses the base variant selected on that machine. If a matching child lock is missing,
+make it with `taskq env lock CHILD --variant VARIANT` before building; TaskQ does not use the default child lock
+against another base variant. New child environments bind to the base's verified version directory, not its moving name.
+An existing child built before that change is rebuilt into a new directory; running jobs keep their original files.
+
 Each machine's `envs` in the machine table says how to activate an env name: `'spec'` / `('spec', variant)` = built from a description,
 or `('venv', dir)` = a venv made by hand there (`<dir>/bin/activate`; always counts as ready). The core's own scripts on executors run with
 `python3` from PATH.

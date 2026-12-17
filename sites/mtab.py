@@ -321,7 +321,7 @@ def base_label(x):
     return isinstance(x, str) and x not in (".", "..") and bool(ENV_LABEL.fullmatch(x))
 
 
-def lock_stale(env, variant="default", *, lock=None, yml=None, _seen=()):
+def lock_stale(env, variant="default", *, lock=None, yml=None, _seen=(), snapshots=None):
     """Why this variant's lock no longer describes what it was made from → str; None when it does (or there is no lock): the
     spec changed after locking (spec_sha256), or for a venv the base's lock is not the one it was locked on (its base entry's
     lock_sha256) or is itself stale. Building from a stale lock would build the old env under the new hash."""
@@ -332,6 +332,8 @@ def lock_stale(env, variant="default", *, lock=None, yml=None, _seen=()):
     yml = _spec_bytes(env) if yml is None else yml
     if yml is None or d.get("spec_sha256") != hashlib.sha256(yml).hexdigest():
         return f"{fn} is from an older {env}.yml ({env}.yml changed after locking); {again}"
+    if snapshots is not None:
+        snapshots[env, variant] = (yml, d)
     b = d.get("base")
     if b is None:
         return None
@@ -347,13 +349,15 @@ def lock_stale(env, variant="default", *, lock=None, yml=None, _seen=()):
     bl = read_lock(lock_path(bn, bv))
     if bl is None or hashlib.sha256(lock_bytes(bl)).hexdigest() != b.get("lock_sha256"):
         return f"{fn} was locked on another lock of its base {bn} ({bn} was locked again since); {again}"
-    why = lock_stale(bn, bv, lock=bl, _seen=chain)
+    why = lock_stale(bn, bv, lock=bl, _seen=chain, snapshots=snapshots)
     return f"{fn}: its base's lock is stale ({why})" if why else None
 
 
 def locked_hash(yml, lock):
     """A validated lock pins the spec and all its bases."""
-    return hashlib.sha256(yml + lock_bytes(lock)).hexdigest()
+    # The child activation recipe changed: never overwrite the (older, unpinned) live prefix.
+    recipe = b"\0pinned-base-v1" if lock.get("base") else b""
+    return hashlib.sha256(yml + lock_bytes(lock) + recipe).hexdigest()
 
 
 def spec_hash(env, variant="default", _seen=()):
@@ -414,7 +418,7 @@ def spec_base(env):
 
 def spec_variant(name, env, _seen=()):
     """Which variant of env this machine uses: ("spec", variant) in the entry is it; a venv (has base) follows the
-    base env's variant here when a lock for that variant exists; otherwise default."""
+    base env's variant here, even if the matching child lock still needs to be made."""
     envs = machine(name)["envs"] or {}
     e = envs.get(env)
     if env in _seen or not (is_spec(e) or proto.is_ws_env(env)):
@@ -423,9 +427,7 @@ def spec_variant(name, env, _seen=()):
         return e[1]
     b = spec_base(env)
     if b and is_spec(envs.get(b)):
-        v = spec_variant(name, b, (*_seen, env))
-        if v != "default" and os.path.isfile(lock_path(env, v)):
-            return v
+        return spec_variant(name, b, (*_seen, env))
     return "default"
 
 

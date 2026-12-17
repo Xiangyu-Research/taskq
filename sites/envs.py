@@ -101,7 +101,7 @@ def heredoc(tag, text):
 
 
 # ---------------- lock files and wheelhouse ----------------
-def load_lock(env, v, *, yml=None):
+def load_lock(env, v, *, yml=None, snapshots=None):
     """<name>.<variant>.lock.json → dict; none → None; wrong format, or stale (mtab.lock_stale: the spec changed after
     locking, or a venv's base was locked again) → EnvError: building from it would build the old env under the new hash."""
     p = M.lock_path(env, v)
@@ -112,7 +112,7 @@ def load_lock(env, v, *, yml=None):
     if lk is None:
         raise EnvError(f"cannot read {fn}")
     validate_lock(env, v, lk, fn)
-    why = M.lock_stale(env, v, lock=lk, yml=yml)
+    why = M.lock_stale(env, v, lock=lk, yml=yml, snapshots=snapshots)
     if why:
         raise EnvError(why)
     return lk
@@ -203,10 +203,23 @@ def _prepare(name, env, v, store, drop):
     m = M.machine(name)
     v = v or M.spec_variant(name, env)
     sp, yml = read_spec(env)
-    lk = load_lock(env, v, yml=yml)
+    snapshots = {}
+    lk = load_lock(env, v, yml=yml, snapshots=snapshots)
     if lk is None:
         raise EnvError(f"{env} has no lock {os.path.basename(M.lock_path(env, v))}: taskq env lock {env} --variant {v}")
     h = M.locked_hash(yml, lk)
+    base = lk.get("base")
+    if sp.get("base") != (base or {}).get("name"):
+        raise EnvError(f"{env}: its lock and spec name different base environments")
+    if base:
+        bn, bv = base["name"], base.get("variant") or v
+        expected_v = M.spec_variant(name, bn)
+        if bv != expected_v:
+            raise EnvError(f"{env} ({v}) requires base {bn} ({bv}), but {name} uses {expected_v}; "
+                           f"make a matching lock: taskq env lock {env} --variant {expected_v}")
+        byml, bl = snapshots[bn, bv]
+        bh = M.locked_hash(byml, bl)
+        bp = sh_path(os.path.join(M.env_root(name), f"{bn}-{bh[:12]}"))
     if store is None:
         raise EnvError(f"{env}: the package dir is needed")
     cf = check_file(env)
@@ -245,7 +258,9 @@ def _prepare(name, env, v, store, drop):
          'if [[ ! -e $P/.built && $(readlink "$ROOT/$N" || true) != "$(basename "$P")" ]]; then rm -rf "$P"; fi']
     own = f'printf \'%s\\n\' {shlex.quote(DEACT)} "export PATH=\\"$P/bin:\\$PATH\\"" > "$P/{proto.ENV_ACTIVATE}"'
     if sp.get("base"):
-        act = M.spec_activation(name, sp["base"])
+        act = (f"[[ $(cat {bp}/.built 2>/dev/null) == {bh} ]] || {{ "
+               f"echo 'required base {bn} ({bv}) is not built at its locked version' >&2; return 1 2>/dev/null || exit 1; }}\n"
+               f"{DEACT}\nsource {bp}/{proto.ENV_ACTIVATE}")
         L += [act, 'if [[ ! -x $P/bin/python ]]; then python3 -m venv --system-site-packages "$P"; fi',
               f'printf \'%s\\n\' {shlex.quote(act)} "source \'$P/bin/activate\'" > "$P/{proto.ENV_ACTIVATE}"']
     elif lk.get("python"):
@@ -355,7 +370,7 @@ def build(name, env, dry=False, run=None, timeout=BUILD_TIMEOUT, v=None, say=pri
 
 
 # ---------------- states ----------------
-def classify(rows, want, now):
+def classify(rows, want, now, *, machine=None):
     """{env: the remote marker files} + {env: variant} → {env: state} (values in proto.ENV_STATE)."""
     out = {}
     for k, v in want.items():
@@ -366,8 +381,13 @@ def classify(rows, want, now):
             out[k] = ES["building"] if age < STALE_S else ES["stopped"]
         elif fl and fl[0] == h:
             out[k] = ES["nospace"] if len(fl) > 2 and fl[2] == proto.ENV_NOSPACE else ES["failed"]
-        elif (r.get("ok") or "").strip() == h and r.get("active"):
-            out[k] = ES["ok"]
+        elif ((r.get("ok") or "").strip() == h and r.get("active")
+              and ("built" not in r or r["built"] == h)):
+            lock = M.read_lock(M.lock_path(k, v)) if machine is not None else None
+            base = (lock or {}).get("base")
+            matches_base = (not base or (M.base_label(base.get("name"))
+                                          and (base.get("variant") or v) == M.spec_variant(machine, base["name"])))
+            out[k] = ES["ok"] if matches_base else ES["changed"]
         elif r.get("ok"):
             out[k] = ES["changed"]
         else:
@@ -403,7 +423,7 @@ def states(name, run_op=None):
     got = read_rows(name, list(want), run_op)
     if got is None:
         return None
-    out.update(classify(got[0], want, got[1]))
+    out.update(classify(got[0], want, got[1], machine=name))
     return out
 
 
@@ -421,12 +441,12 @@ def wanted(name):
     out = {}
     todo = [(k, M.spec_variant(name, k)) for k, e in (M.machine(name).get("envs") or {}).items() if M.is_spec(e)]
 
-    def add(k, v, depth=0):
-        if k in out or depth > 5 or not os.path.isfile(M.spec_path(k)):
+    def add(k, v, seen=()):
+        if k in out or k in seen or len(seen) >= M.MAX_BASE_CHAIN or not os.path.isfile(M.spec_path(k)):
             return
         b = base_of(k)
         if b:
-            add(b, M.spec_variant(name, b), depth + 1)
+            add(b, M.spec_variant(name, b), (*seen, k))
         out[k] = v
     for k, v in todo:
         add(k, v)
@@ -435,7 +455,7 @@ def wanted(name):
 
 def site_states(name, rs):
     """Classify this status snapshot once for both alerts and placement. A hash alone cannot confirm activation."""
-    return classify(rs.get("envs_st") or {}, wanted(name), rs.get("now") or time.time())
+    return classify(rs.get("envs_st") or {}, wanted(name), rs.get("now") or time.time(), machine=name)
 
 
 def todo(name, st, envs=None):
@@ -518,7 +538,7 @@ def ws_view(name, rs, envs, jobs_=()):
     rs = rs or {}
     want = {k: M.spec_variant(name, k) for k in envs if proto.is_ws_env(k) and os.path.isfile(M.spec_path(k))}
     out = {}
-    for k, s in classify(rs.get("envs_st") or {}, want, rs.get("now") or time.time()).items():
+    for k, s in classify(rs.get("envs_st") or {}, want, rs.get("now") or time.time(), machine=name).items():
         js = [j for j in jobs_ or () if j.get("name") == f"{proto.ENV_BUILD}:{name}" and k in (j.get("envs") or [])]
         j, why = (js or [None])[-1], None
         try:

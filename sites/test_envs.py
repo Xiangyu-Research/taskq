@@ -161,7 +161,7 @@ st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, active=True), alt={})))
 ok("states: ok, not built, a venv one is not spec-built", st == {"old": "not spec-built", "base": "ok", "alt": "not built"})
 st = E.states("tsite", run_op=fake(dict(base=dict(ok=h, failed=f"{h} {now} 3", active=True))))
 ok("a failed recheck beats a stale success for the same hash", st["base"] == "check failed" and "base" not in M.ready_envs("tsite", st))
-uh = M.spec_hash("alt")
+uh = M.spec_hash("alt", M.spec_variant("tsite", "alt"))
 st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt=dict(failed=uh))))
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
 st = E.states("tsite", run_op=fake(dict(base=dict(building=f"{h} {now - 60}"), alt=dict(building=f"{uh} {now - 7 * 3600}"))))
@@ -214,10 +214,10 @@ def fake_build(name, env, v=None, say=print, **kw):
 
 fail = set()
 rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "not built", "alt": "spec changed"}, build=fake_build)
-ok("--wait, no env named: every spec env not ready, base env first, each with its variant", rc == 0 and built == [("base", "cu128"), ("alt", "default")], (built, out))
+ok("--wait, no env named: every spec env not ready, base env first, each with its variant", rc == 0 and built == [("base", "cu128"), ("alt", "cu128")], (built, out))
 built.clear()
 rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "check failed"}, build=fake_build)
-ok("--wait: envs already ok are left alone", rc == 0 and built == [("alt", "default")], built)
+ok("--wait: envs already ok are left alone", rc == 0 and built == [("alt", "cu128")], built)
 built.clear()
 rc, out = cli("env", "tsite", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
 ok("--wait: nothing to build → exit 0, says so", rc == 0 and built == [] and "ready" in out, out)
@@ -228,7 +228,7 @@ ok("--wait: a failed build fails the run; an env on that base is not built", rc 
 built.clear()
 fail = set()
 rc, out = cli("env", "tsite", "alt", "base", "--wait", states={"old": "not spec-built", "base": "ok", "alt": "ok"}, build=fake_build)
-ok("--wait with named envs: built even when ok, base env first", rc == 0 and built == [("base", "cu128"), ("alt", "default")], built)
+ok("--wait with named envs: built even when ok, base env first", rc == 0 and built == [("base", "cu128"), ("alt", "cu128")], built)
 built.clear()
 rc, out = cli("env", "tsite", "--wait", states=None, build=fake_build)
 ok("--wait: machine not reachable → exit 1, nothing built", rc == 1 and built == [] and "cannot reach" in out, out)
@@ -452,10 +452,26 @@ ok("write .built, switch the symlink and write .ok only after the check; the tem
 M.MACHINES["lsite"]["envs"]["pbase"] = ("spec", "cu128")
 s_ = E.build_script("lsite", "pbase", store="/r/l/pkgs")
 ok("the entry's variant picks the lock", f"basepkg==2.0 --hash=sha256:{bpk2['sha256']}" in s_ and bpk["sha256"] not in s_)
+msgs = {
+    "implicit": env_error(E.build, "lsite", "tiny", dry=True),
+    "explicit": env_error(E.build, "lsite", "tiny", v="default", dry=True),
+}
+ok("a child missing the chosen base variant cannot fall back to default",
+   "tiny.cu128.lock.json" in msgs["implicit"] and "uses cu128" in msgs["explicit"], msgs)
+write_lock(M.SPECS, "tiny", "cu128", pip=[wpk], base="pbase")
+s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
+hash_gpu = E.vhash("pbase", "cu128")
+ok("a child with the chosen variant binds that immutable base", f"source /r/l/envs/pbase-{hash_gpu[:12]}/.activate" in s_)
+M.MACHINES["lsite"]["envs"]["tiny"] = ("spec", "default")
+h_old = E.vhash("tiny", "default")
+ok("an explicitly mismatched child is not ready even if its previous build hash matches",
+   E.site_states("lsite", dict(envs_st={"tiny": dict(active=True, ok=h_old, built=h_old)}))["tiny"] != "ok")
+M.MACHINES["lsite"]["envs"]["tiny"] = "spec"
 M.MACHINES["lsite"]["envs"]["pbase"] = "spec"
 s_ = E.build_script("lsite", "tiny", store="/r/l/pkgs")
+hash_cpu = E.vhash("pbase", "default")
 ok("venv: the spec-built base is activated, then a venv on it with --system-site-packages; .activate does both",
-   "source /r/l/envs/pbase/.activate" in s_ and 'python3 -m venv --system-site-packages "$P"' in s_
+   f"source /r/l/envs/pbase-{hash_cpu[:12]}/.activate" in s_ and hash_cpu in s_ and 'python3 -m venv --system-site-packages "$P"' in s_
    and "source '$P/bin/activate'" in s_ and "tar -x" not in s_ and f"tinypkg==0.1 --hash=sha256:{wpk['sha256']}" in s_)
 s_ = E.build_script("lsite", "cbase", store="/r/l/pkgs")
 ok("conda env: micromamba comes out of its package from the lock and creates the env offline from the explicit file, packages in the temp dir",
@@ -677,8 +693,17 @@ if pyd is None:  # the local builds below need a Python that can make venvs with
     RM.op, M.MACHINES[M.hub()]["root"] = SAVE_OP, SAVE_HUBROOT
     print("SKIP: no Python with venv and ensurepip: local env builds not checked")
     sys.exit(1 if fixture.fails else 77)
-os.makedirs(f"{LD}/root/envs/pbase")
-open(f"{LD}/root/envs/pbase/.activate", "w").write(f'export PATH={pyd}:"$PATH"\n')
+base_prefix = f"{LD}/root/envs/pbase-{hash_cpu[:12]}"
+base_alt = f"{LD}/root/envs/pbase-{hash_gpu[:12]}"
+base_alias = f"{LD}/root/envs/pbase"
+for prefix, digest in ((base_prefix, hash_cpu), (base_alt, hash_gpu)):
+    os.makedirs(f"{prefix}/bin")
+    fixture.write(f"{prefix}/.built", digest + "\n")
+    fixture.write(f"{prefix}/.activate", f'export PATH={prefix}/bin:{pyd}:"$PATH"\n')
+    probe = f"{prefix}/bin/taskq-fixture-base"
+    fixture.write(probe, '#!/bin/sh\nexit 0\n')
+    os.chmod(probe, 0o755)
+os.symlink(os.path.basename(base_prefix), base_alias)
 open(f"{LD}/specs/tiny.check.py", "w").write("import tinypkg, sys\nprint('tinypkg', tinypkg.VERSION, sys.prefix)\n")
 M.MACHINES["toff"] = dict(label="local", hostname=r"toff-host", ssh=None, scheduler="resident", root=f"{LD}/root",
                           envs={"tiny": "spec"}, workers=[dict(cpus=2)])
@@ -706,6 +731,17 @@ ok("offline build on this machine: .ok holds the hash, state ok, no temp dir lef
 r = subprocess.run(["bash", "-c", M.activate("toff", "tiny") + "\npython -c 'import tinypkg; print(tinypkg.__file__)'"],
                    capture_output=True, text=True)
 ok("offline build on this machine: the wheelhouse package imports after activation", r.returncode == 0 and f"{LD}/root/envs/tiny-" in r.stdout, r.stdout + r.stderr)
+os.unlink(base_alias)
+os.symlink(os.path.basename(base_alt), base_alias)
+pinned = subprocess.run(["bash", "-c", M.activate("toff", "tiny") + "\ncommand -v taskq-fixture-base"],
+                        capture_output=True, text=True)
+ok("switching the base alias leaves an already-built child bound to its original base",
+   pinned.returncode == 0 and pinned.stdout.strip() == f"{base_prefix}/bin/taskq-fixture-base", pinned)
+child_built = f"{LD}/root/envs/tiny/.built"
+child_hash = E.vhash("tiny", "default")
+fixture.write(child_built, "0" * 64 + "\n")
+ok("matching state .ok but different active .built cannot mark the child ready", E.states("toff")["tiny"] != "ok")
+fixture.write(child_built, child_hash + "\n")
 SAVE_CHECK = open(f"{LD}/specs/tiny.check.py").read()
 open(f"{LD}/specs/tiny.check.py", "w").write("raise SystemExit(3)\n")
 assert open(okf).read().strip() == E.vhash("tiny", "default")

@@ -2419,13 +2419,13 @@ def test_env_problem():
         assert f"taskq site env {NAME}" in plain.problem(pid, p) and "base: not built" in plain.problem(pid, p), plain.problem(pid, p)
         assert pass_({}, dry=True)["stuck"] == c["stuck"]
         ok("not built: one problem site:<machine>:env listing each env (base first) with its state and the command; no hub job; a dry pass says the same")
-        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(failed=f"{EV.vhash('alt', 'default')} {now - 60} rc 1")})
+        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(failed=f"{EV.vhash('alt', M.spec_variant(NAME, 'alt'))} {now - 60} rc 1")})
         assert c["stuck"][pid]["data"]["envs"] == {"alt": "check failed"}, c["stuck"]
         c = pass_({"base": dict(failed=f"{hb} {now - 60} nospace 5000000000 1000000000"), "alt": dict(ok="0" * 64, active=True)})
         assert c["stuck"][pid]["data"]["envs"] == {"base": "no space", "alt": "spec changed"}, c["stuck"]
         c = pass_({"base": dict(building=f"{hb} {now - 60}"), "alt": dict(building=f"x {now - 60}")})
         assert c["stuck"][pid]["level"] == "info" and "building" in c["stuck"][pid]["msg"], c["stuck"]
-        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(ok=EV.vhash("alt", "default"), active=True)})
+        c = pass_({"base": dict(ok=hb, active=True), "alt": dict(ok=EV.vhash("alt", M.spec_variant(NAME, "alt")), active=True)})
         assert c["stuck"] == {}, c["stuck"]
         ok("check failed, no space, spec changed are listed; only building: recorded, not pushed (level info); all ready: no problem")
         for row, ready in ((dict(ok=hb, active=True), True), (dict(ok=hb, active=False), False),

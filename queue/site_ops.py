@@ -274,7 +274,13 @@ def env_states(R, A):
     st = {}
     er = os.path.expanduser(A.get("env_root") or sub(R, "envs"))
     for n in A.get("envs") or []:
-        d = st[n] = dict(active=os.path.exists(os.path.join(er, n, proto.ENV_ACTIVATE)))
+        active = os.path.realpath(os.path.join(er, n))
+        d = st[n] = dict(active=os.path.exists(os.path.join(active, proto.ENV_ACTIVATE)), built="")
+        try:
+            with open(os.path.join(active, ".built"), encoding="utf-8") as f:
+                d["built"] = f.readline(128).strip()
+        except (OSError, ValueError):
+            pass
         for x in ("ok", "failed", "building"):
             try:
                 d[x] = open(os.path.join(ed, n + proto.ENV_MARK[x])).readline().strip()
