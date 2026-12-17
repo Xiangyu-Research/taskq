@@ -38,19 +38,6 @@ class Mover:
         p = x and self.path(x[0])
         return ws.key_of(p, x[1]) if p else None
 
-    def name(self, n):
-        """A record name (proto.safe of a key)."""
-        o = P.safe(self.old.lstrip("/"))
-        if isinstance(n, str) and n.startswith((o + P.SAFE, o + P.WS_SEP)) and ws.parse_key(n):
-            return P.safe(self.new.lstrip("/")) + n[len(o):]
-        return None
-
-    def any(self, s):
-        if isinstance(s, str) and s.startswith(P.ABS + "/"):
-            p = self.path(s[len(P.ABS):])
-            if p:
-                return f"{P.ABS}/{p.lstrip('/')}"
-        return self.path(s) or self.key(s)
 
 
 def walk(v, fn):
@@ -66,9 +53,45 @@ def walk(v, fn):
         for k, x in v.items():
             k2, a = walk(k, fn)
             x2, b = walk(x, fn)
+            if k2 in out:
+                raise ValueError(f"two entries would merge at {k2!r}")
             out[k2], n = x2, n + a + b
         return out, n
     return v, 0
+
+
+def rewrite_definition(value, paths, identities):
+    """Rewrite declared path/identity fields, never arbitrary labels, commands, recipe names or environment values."""
+    if not isinstance(value, dict):
+        return value, 0
+    out, changed = dict(value), 0
+    for name in ("ws", "out", "inputs", "extra", "also", "archive", "repo", "state"):
+        if name in value:
+            out[name], count = walk(value[name], paths)
+            changed += count
+    if isinstance(value.get("key"), str) and (key := identities(value["key"])):
+        out["key"], changed = key, changed + 1
+    for name in ("params", "fetch"):
+        if name in value:
+            out[name], count = rewrite_definition(value[name], paths, identities)
+            changed += count
+    return out, changed
+
+
+def rewrite_ws_plan(plan, paths, identities):
+    out = dict(plan)
+    out["steps"], changed = [], 0
+    for step in plan["steps"]:
+        new, n = rewrite_definition(step, paths, identities)
+        out["steps"].append(new)
+        changed += n
+    if "needs" in plan:
+        try:
+            out["needs"], n = walk(plan["needs"], paths)
+        except ValueError as e:
+            raise ValueError(f"workspace dependencies: {e}") from None
+        changed += n
+    return out, changed
 
 
 def jload(s):
@@ -95,9 +118,13 @@ class OutputPaths:
         if target:
             if self.data is None:
                 self.data = ws.store_data()
-            out = ws.exec_rel(target, self.data)
-            if C.rel_under(out, 2) is None:
-                self.blockers.append(f"{target}: the output {out} must be at least two levels below the data dir")
+            try:
+                if os.path.realpath(target) != target:
+                    raise ws.WsError(f"{target} resolves to {os.path.realpath(target)}; use the real workspace path")
+                out = ws.validate_identity(target, self.data)
+            except ws.WsError as e:
+                self.blockers.append(str(e))
+                return
             self.changed[root] = out
             for item in (params, spec, (spec or {}).get("params")):
                 if item is not None:
@@ -126,17 +153,37 @@ def plan(db, mv, jobs_dir):
     dir of a hub queue's task, its name after the change)])."""
     rows, blockers, wss, hit = {}, [], set(), set()
     outputs = OutputPaths(mv, blockers)
-    keys = {}
-    for key, params, spec, recipe, exp in db.execute("SELECT key, params, spec, recipe, exp FROM task"):
-        k2 = mv.key(key)
+    keys, identities = {}, {}
+    task_rows = list(db.execute("SELECT key, params, spec, recipe, exp FROM task"))
+    prefix = ws.plan_key("")
+    plans = [(rid, k, F.unpack_plan(jload(raw))) for rid, k, raw in
+             db.execute("SELECT rowid, k, v FROM meta WHERE k GLOB ?", (prefix + "/*",))]
+    recipes = {key: recipe for key, _, _, recipe, _ in task_rows}
+    for key in [k for k, recipe in recipes.items() if recipe == P.WS_RECIPE] + [
+            step["key"] for _, _, plan in plans for step in plan.get("steps", ())]:
+        if moved := mv.key(key):
+            if key in recipes and recipes[key] != P.WS_RECIPE:
+                blockers.append(f"{key}: queued owner does not match its frozen workspace identity")
+            else:
+                identities[key] = moved
+
+    def paths(value):
+        if value.startswith(P.ABS + "/"):
+            if dest := mv.path(value[len(P.ABS):]):
+                return f"{P.ABS}/{dest.lstrip('/')}"
+        return mv.path(value)
+
+    for key, params, spec, recipe, exp in task_rows:
+        k2 = identities.get(key) if recipe == P.WS_RECIPE else None
         old = jload(params) or {}
         task = dict(key=key, recipe=recipe, exp=exp, params=old)
         submitted = F.unpack_task(task, jload(spec))
-        p2, a = walk(old, mv.any)
-        s2, b = walk(submitted, mv.any)
+        identify = identities.get if recipe == P.WS_RECIPE else lambda value: None
+        p2, a = rewrite_definition(old, paths, identify)
+        s2, b = rewrite_definition(submitted, paths, identify)
         outputs.record(key, old if old.get("ws") else submitted or old, s2, p2)
         w = old.get("ws")
-        if isinstance(w, str):
+        if recipe == P.WS_RECIPE and isinstance(w, str):
             wss.add((w, mv.path(w) or w))
         if k2 or a or b:
             hit.add(key)
@@ -151,16 +198,16 @@ def plan(db, mv, jobs_dir):
         blockers.append(f"the hub queue has these keys already: {', '.join(raw_collisions[:EXAMPLES])}")
     for message in sorted(set(qstore.collisions(final_keys, ()).values())):
         blockers.append(f"task name collision: {message}")
-    names = {P.safe(k): P.safe(v) for k, v in keys.items()}
+    names = {P.safe(k): P.safe(v) for k, v in {**identities, **keys}.items()}
     import_names = {v for k, v in names.items() if k != v}
     orig = {P.safe(k): k for k in keys}
     for name, info in db.execute("SELECT name, info FROM claim"):
-        if name in names or name in import_names or mv.name(name):
+        if name in names or name in import_names:
             a = (jload(info) or {}) if info else {}
             blockers.append(f"{orig.get(name) or name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
     final_marks = set()
     for rid, kind, name in db.execute("SELECT rowid, kind, name FROM mark"):
-        n2 = names.get(name) or mv.name(name)
+        n2 = names.get(name)
         if not n2 and name in import_names:
             blockers.append(f"destination task mark {kind} for {name!r} is already occupied")
         final = (kind, n2 or name)
@@ -170,32 +217,34 @@ def plan(db, mv, jobs_dir):
         if n2 and n2 != name:
             rows.setdefault("mark", []).append((rid, dict(name=n2)))
     for site, key, body in db.execute("SELECT site, key, body FROM placed"):
-        if key in hit or mv.key(key) or walk(jload(body), mv.any)[1]:
+        if key in hit or key in identities or walk(jload(body), paths)[1]:
             blockers.append(f"{key}: its copy or inputs are on {site} (relay record)")
     for site, body in db.execute("SELECT name, body FROM site"):
         for key, t in ((jload(body) or {}).get("tasks") or {}).items():
-            if key in hit or mv.key(key):
+            if key in hit or key in identities:
                 blockers.append(f"{key}: in the queue of {site} ({(t or {}).get('state')})")
     if jobs_dir and os.path.isdir(jobs_dir):
         import jobs
         for j in jobs.jobs(jobs_dir):
-            if j.get("state") == "running" and (j.get("key") in hit or mv.key(j.get("key"))):
+            if j.get("state") == "running" and (j.get("key") in hit or j.get("key") in identities):
                 blockers.append(f"{j['key']}: hub job {j['id']} ({j.get('name')}) is running")
     for t in ("progress", "stored"):
         for rid, key in db.execute(f"SELECT rowid, key FROM {t}"):
-            k2 = keys.get(key) or mv.key(key)
-            if k2:
+            k2 = keys.get(key) or identities.get(key)
+            if k2 and k2 != key:
                 rows.setdefault(t, []).append((rid, dict(key=k2)))
     for rid, key, args in db.execute("SELECT id, key, args FROM intent"):
-        k2 = keys.get(key) or mv.key(key)
-        a2, n = walk(jload(args), mv.any)
+        k2 = keys.get(key) or identities.get(key)
+        a2, n = jload(args) or {}, 0
+        for field in ("from", "to", "path", "ws"):
+            if field in a2:
+                a2[field], count = walk(a2[field], paths)
+                n += count
         if k2 or n:
             rows.setdefault("intent", []).append((rid, dict(key=k2 or key, args=json.dumps(a2, ensure_ascii=False))))
-    prefix = ws.plan_key("")
-    for rid, k, v in db.execute("SELECT rowid, k, v FROM meta WHERE k GLOB ?", (prefix + "/*",)):
+    for rid, k, original in plans:
         path = mv.path(k[len(prefix):])
-        original = F.unpack_plan(jload(v))
-        plan, n = walk(original, mv.any)
+        plan, n = rewrite_ws_plan(original, paths, identities.get)
         for old, step in zip(original.get("steps", []), plan.get("steps", [])):
             outputs.record(old["key"], old, step)
         if path and db.execute("SELECT 1 FROM meta WHERE k=?", (ws.plan_key(path),)).fetchone():
@@ -210,11 +259,11 @@ def plan(db, mv, jobs_dir):
         if spec := node.get("spec"):
             # Use the task key as owner, so a queued copy and its frozen declaration are one owner.
             outputs.record(key, spec, spec)
-        if mv.key(key) or walk(node, mv.any)[1]:
+        if rewrite_definition(node.get("spec"), paths, identities.get)[1] or any(walk(node.get(field), paths)[1] for field in ("inputs", "outputs")):
             blockers.append(f"{key}: its frozen experiment definition would change; update that plan explicitly before moving")
     outputs.check()
     for name, body in db.execute("SELECT name, body FROM relay"):
-        b2, n = walk(jload(body), mv.key)
+        b2, n = walk(jload(body), identities.get)
         if n:
             rows.setdefault("relay", []).append((name, dict(body=json.dumps(b2, ensure_ascii=False, separators=(",", ":")))))
     return dict(rows=rows, blockers=blockers, wss=sorted(wss))
@@ -322,6 +371,8 @@ def main(argv):
     old, new = (os.path.normpath(x) for x in (a.old, a.new))
     if not (os.path.isabs(old) and os.path.isabs(new)) or "/" in (old, new) or old == new or new.startswith(old + "/"):
         ap.error("OLD and NEW: two different absolute dirs, not /, NEW not inside OLD")
+    if os.path.realpath(new) != new:
+        ap.error(f"NEW resolves to {os.path.realpath(new)}: use the real destination path")
     if a.apply and not os.path.isdir(new):
         ap.error(f"{new} is not a dir: move the tree first")
     import cfg

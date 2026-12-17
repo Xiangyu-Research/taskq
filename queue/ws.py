@@ -182,13 +182,11 @@ def expand(doc, filename):
     return out
 
 
-def load(path, data=None, doc=None, lock=True):
-    """Pipeline identity -> label, expanded steps, size and dependencies. lock=False leaves env files unlocked."""
+def validate_identity(path, data=None):
+    """Validate workspace identity without reading definitions or writing environment locks."""
     import spec as S
     path = source(path)
     root, f = directory(path), pipeline(path)
-    if not os.path.isdir(root):
-        raise WsError(f"{root} is not an existing dir")
     if _BAD_PATH.search(path) or "|" in os.path.basename(f):
         raise WsError(f"{path!r}: no whitespace, control characters, *, ?, [ or braces in a workspace's path or | in its pipeline name")
     why = S.bad_key(key_of(path, 1))
@@ -198,6 +196,17 @@ def load(path, data=None, doc=None, lock=True):
     rel = exec_rel(root, data)
     if rel == "." or len(rel.split("/")) < 2:
         raise WsError(f"{root} is the store's data dir or directly in it: put the workspace at least one dir further down")
+    return rel
+
+
+def load(path, data=None, doc=None, lock=True):
+    """Pipeline identity -> label, expanded steps, size and dependencies. lock=False leaves env files unlocked."""
+    path = source(path)
+    root, f = directory(path), pipeline(path)
+    if not os.path.isdir(root):
+        raise WsError(f"{root} is not an existing dir")
+    data = store_data() if data is None else data
+    validate_identity(path, data)
     if doc is None and not os.path.isfile(f):
         raise WsError(f"no {os.path.basename(f)} in {root} (taskq submit {root} --cmd <command> writes {P.WS_FILE})")
     if doc is None:

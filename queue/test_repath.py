@@ -148,11 +148,21 @@ ok("an occupied destination marker refuses changes even when there is no queued 
 with D.tx(d):
     d.execute("DELETE FROM mark WHERE kind='stopped' AND name=?", (alias,))
 
+ordinary = OLD.lstrip("/") + "/same-shape@9"
+with D.tx(d):
+    d.execute("INSERT INTO task(key, ord, nice, exp, recipe, params, spec, added) VALUES(?, 99, 5, NULL, 'toy', ?, NULL, 1)",
+              (ordinary, json.dumps({"label": OLD + "/same-shape", "cmd": [OLD], "vars": {"LITERAL": OLD}})))
+    D.set_meta(d, ws.plan_key(W), dict(ws.saved(W), needs={OLD + "/dependency": 1, NEW + "/dependency": 2}))
+rc, out = run(OLD, NEW, "--apply")
+ok("two dependency paths cannot silently merge during migration", rc == P.EXIT["refused"]
+   and "workspace dependencies" in out and "would merge" in out and K2 in keys("task"))
+with D.tx(d):
+    D.set_meta(d, ws.plan_key(W), dict(ws.saved(W), needs={OLD + "/dependency": 2}))
 saved_subdir = W2 + ".not-moved"
 os.rename(W2, saved_subdir)
 rc, out = run(OLD, NEW, "--apply")
 ok("a partially moved queued workspace is rejected before any database edit",
-   rc == P.EXIT["refused"] and "has not moved" in out and keys("task") == before[0])
+   rc == P.EXIT["refused"] and "has not moved" in out and keys("task") == sorted(before[0] + [ordinary]))
 os.rename(saved_subdir, W2)
 linked = os.path.join(W2, P.WS_LINKED)
 original_linked = open(linked, encoding="utf-8").read()
@@ -160,7 +170,7 @@ with open(linked, "w") as f:
     f.write("{")
 rc, out = run(OLD, NEW, "--apply")
 ok("invalid linked-workspace metadata is not reported as an empty scan",
-   rc == P.EXIT["refused"] and "nothing changed" in out and keys("task") == before[0])
+   rc == P.EXIT["refused"] and "nothing changed" in out and keys("task") == sorted(before[0] + [ordinary]))
 with open(linked, "w") as f:
     f.write(original_linked)
 interrupt = """
@@ -173,7 +183,7 @@ with patch.object(repath.C, "atomic_link", side_effect=OSError("isolated write h
 """
 r = subprocess.run([sys.executable, "-c", interrupt, HERE, OLD, NEW, "--apply"], capture_output=True, text=True, env=CLI)
 ok("a partial write leaves a restartable journal, never reports migration success",
-   r.returncode == P.EXIT["refused"] and "pending" in r.stderr and keys("task") == sorted([N1, N2]) and D.get_meta(db(), P.REPATH_PENDING))
+   r.returncode == P.EXIT["refused"] and "pending" in r.stderr and keys("task") == sorted([N1, N2, ordinary]) and D.get_meta(db(), P.REPATH_PENDING))
 r = subprocess.run([TQ, "internal", "pass"], capture_output=True, text=True, env=CLI)
 ok("a normal scheduling pass refuses to start while workspaces await journal replay",
    r.returncode == P.EXIT["refused"] and "workspace migration is incomplete" in r.stderr, r.stdout + r.stderr)
@@ -188,6 +198,14 @@ os.unlink(abs_link)
 os.symlink(saved_target, abs_link)
 rc, out = run(OLD, NEW, "--apply")
 ok("the same migration replays pending file edits and clears its journal", rc == 0 and D.get_meta(db(), P.REPATH_PENDING) is None, out)
+ordinary_params = json.loads(db().execute("SELECT params FROM task WHERE key=?", (ordinary,)).fetchone()[0])
+ok("a non-workspace key and arbitrary parameter strings do not move with similarly shaped workspace paths",
+   ordinary_params == {"label": OLD + "/same-shape", "cmd": [OLD], "vars": {"LITERAL": OLD}})
+ok("the real dependency follows its workspace path without changing its step requirement",
+   ws.saved(W2)["needs"] == {NEW + "/dependency": 2})
+with D.tx(d):
+    d.execute("DELETE FROM task WHERE key=?", (ordinary,))
+    D.set_meta(d, ws.plan_key(W2), dict(ws.saved(W2), needs={}))
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
    rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == f"{P.ABS}/{W2.lstrip('/')}")
@@ -252,7 +270,18 @@ for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.
     tree = dest
 
 rc, out = run(root, os.path.join(DATA, "shallow"))
-ok("repath to a direct child of the data root is refused in preview", rc == P.EXIT["refused"] and "two levels" in out, out)
+ok("repath to a direct child of the data root is refused in preview", rc == P.EXIT["refused"] and "at least one dir further down" in out, out)
+
+bad_name = os.path.join(TOP, "space in a workspace")
+os.mkdir(bad_name)
+symlink = os.path.join(TOP, "alias")
+os.symlink(os.path.dirname(root), symlink)
+for opts in ((), ("--apply",)):
+    rc, out = run(root, bad_name, *opts)
+    ok("preview and apply reject names the normal workspace submission cannot use", rc == P.EXIT["refused"] and "no whitespace" in out)
+    rc, out = run(root, symlink, *opts)
+    ok("preview and apply refuse a destination alias instead of recording a second workspace identity",
+       rc == 2 and "real destination path" in out)
 
 # ---- 4. every table is covered ----
 import re  # noqa: E402

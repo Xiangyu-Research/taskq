@@ -115,8 +115,10 @@ def aliases(entry):
         yield name, Path(path).expanduser()
     data = machine_data(entry)
     if data:
-        for sub in (P.TASK_LOGS, P.WORKER_LOGS):
-            yield sub, data.expanduser() / sub
+        yield P.TASK_LOGS, data.expanduser() / P.TASK_LOGS
+        colocated = entry.get("root") and entry.get("scheduler") and "store" in (entry.get("roles") or ())
+        worker_data = Path(entry["root"]) / P.ROOT["data"] if colocated else data
+        yield P.WORKER_LOGS, worker_data.expanduser() / P.WORKER_LOGS
     if entry.get("repo"):
         repo = Path(entry["repo"]).expanduser()
         if (repo / ".taskq.toml").is_file():

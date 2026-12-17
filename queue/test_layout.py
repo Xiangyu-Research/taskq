@@ -35,6 +35,21 @@ class Layout(unittest.TestCase):
         self.assertEqual(r.returncode, rc, (args, r.stdout, r.stderr))
         return r.stdout.strip()
 
+    def test_colocated_worker_log_source(self):
+        (self.config / "machines.py").write_text(
+            'MACHINES = {"demo": dict(roles=("hub","store"), scheduler="resident", root="~/exec", data="~/store")}\n')
+        store = self.home / "store"
+        executor = self.home / "exec" / P.ROOT["data"]
+        for folder in (store / P.TASK_LOGS, store / P.WORKER_LOGS, executor / P.WORKER_LOGS):
+            folder.mkdir(parents=True)
+        self.cli("self", "layout", "--apply")
+        link = self.base / P.WORKER_LOGS
+        self.assertTrue(link.samefile(executor / P.WORKER_LOGS))
+        self.assertTrue((self.base / P.TASK_LOGS).samefile(store / P.TASK_LOGS))
+        inode = link.lstat().st_ino
+        self.assertEqual(self.cli("self", "layout", "--apply"), "no links needed")
+        self.assertEqual(link.lstat().st_ino, inode)
+
     def test_open_files(self):
         for d in ("my store", "auto/demo", ".local/share/taskq-agent", ".local/share/taskq"):
             (self.home / d).mkdir(parents=True)
