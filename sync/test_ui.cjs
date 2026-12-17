@@ -10,10 +10,22 @@ const running = [
   { key: "train/<b>& ?#%例", step: "train", phase: "Verification", exp: "moon", where: "two", word: "running", frac: 0.998, eta: now + 180, since: now - 120, last: now - 60 },
 ];
 const tasks = [...running, ...Array.from({length:205}, (_,i) => ({key:"run/" + i, step:"score", word:"done"}))];
+Object.assign(tasks[2],{finished:now-90000,added:now-92000,last_site:"one"});
+Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
+Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
+const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
+const workflow = {...flow,nodes:[
+  {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester"},
+  {key:"eval/small",word:"planned",step:"evaluation",own:true,known:true,scope:"each",root:flow.key,deps:[flow.key],requires:[flow.key]},
+]};
+const buildJob = {id:41,step:"env_build",name:"build",state:"done",started:now-100,ended:now-10,
+  to:"one",envs:["analysis"],record:"123456789012345678901234"};
 const summary = { ...base, attention: [], machines: running.map(t => ({
   name:t.where, label:base.labels[t.where], count:{running:1}, slots:1, running:[t], held:[]
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:205}}],
+  recent:[tasks[3],tasks[4]],completions:[0,0,0,0,0,0,0,0,0,1,0,2],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
+summary.machines[0].environments=[{name:"analysis",state:"ok"}];
 summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
   gpus:[0,1].map(index => ({index,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
@@ -61,12 +73,22 @@ async function test(browser) {
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
       return r.fulfill({json:{...base,id,log:"job " + id + "\n<em>finished</em>"}});
     }
+    if (filename === "workflows") return r.fulfill({json:{...base,workflows:[flow]}});
+    if (filename === "jobs") return r.fulfill({json:{...base,jobs:[buildJob],executors:[{name:"two",scheduler:"slurm",slurm:summary.machines[1].squeue}]}});
+    if (filename === "job") {
+      assert.equal(url.searchParams.get("record"),buildJob.record);
+      return r.fulfill({json:{...base,job:buildJob,log:"build succeeded"}});
+    }
+    if (filename === "activity") return r.fulfill({json:{...base,problems:[],switches:[],intents:[],automatic:true,
+      sources:["relay"],events:[{at:now,site:"one",source:"relay",key:flow.key,message:"<test>"}]}});
     if (filename === "tasks") return r.fulfill({json:{...base,tasks}, headers:{ETag:'W/"tasks"'}});
     assert.equal(filename, "task");
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
+    if (url.searchParams.get("key")==="eval/small")
+      return r.fulfill({json:{...base,task:null,workflow,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
-    return r.fulfill({json:{...base,task,why:{next:"Look at progress",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
+    return r.fulfill({json:{...base,task,workflow:task.key===flow.key ? workflow : null,why:{next:"Look at progress",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
       timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"},headers:{ETag:'W/"task"'}});
   });
 
@@ -95,10 +117,13 @@ async function test(browser) {
   assert.match(await text(".mini"), /First/);
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
+  assert.equal(await p.locator(".trend i").count(),12);
+  assert.equal(await p.locator(".overview h1").count(),0);
+  assert.match(await text(".overview"),/run\/1/);
   assert.match(await text(".mini"), /Batch 4[\s\S]*25%[\s\S]*650 B/);
   assert.equal(await p.locator(".history,.job-log").count(),0);
   assert.match(await text(".metrics"), /Unfinished\s+2/);
-  assert.match(await text(".metrics"), /Est. remaining\s+3 min[\s\S]*1 of 2 estimated/);
+  assert.match(await text(".metrics"), /Est. remaining\s+3 min[\s\S]*1 of 2 stages estimated/);
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
   assert.match(await text(".mini"), /Est. batch finish .*2 min left/);
   assert.match(await text(".backup-status"), /Earliest next run [0-9]/);
@@ -114,6 +139,7 @@ async function test(browser) {
   overview = summary;
   for (const w of [320,390,768,1024,1440]) await fits(w);
   await p.click(".running .identity >> nth=0");
+  await p.waitForSelector(".task .detail");
   assert.equal(await text(".detail:first-of-type h2"), running[1].key);
   assert.match(await text(".hint"),/Look at progress/);
   assert.match(await text(".task"),/Scheduling details[\s\S]*Eligible machines[\s\S]*First, Second/);
@@ -148,11 +174,12 @@ async function test(browser) {
   await fits(390);
   await p.click(".machine-detail .detail .jump");
   await p.waitForSelector(".task-row .identity");
-  assert.equal(await p.locator(".task-row .identity").count(),1);
+  assert.deepEqual(await p.locator(".task-row .identity").evaluateAll(els=>els.map(e=>e.getAttribute("aria-label"))),[running[1].key,"run/1"]);
   await agePage("tasks",".task-row:not(.headings)", /in 2 min/);
-  await p.click(".matches button");
+  await p.click(".matches > button");
   await p.keyboard.press("/");
   assert.equal(await p.evaluate(() => document.activeElement.id),"search");
+  await p.click(".state-filter summary");
   await p.click('.chips [aria-label="running"]');
   assert.equal(await p.locator(".task-row .identity").count(),2);
   await p.selectOption('[aria-label="Sort by"]',"frac");
@@ -160,7 +187,7 @@ async function test(browser) {
   await fits(1280);
   await p.click('[aria-label="Sort by Progress"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),running[1].key);
-  await p.click(".matches button");
+  await p.click(".matches > button");
   await p.fill("#search","moon train");
   assert.equal(await p.locator(".task-row .identity").count(),1);
   await p.click(".task-row .identity");
@@ -170,7 +197,7 @@ async function test(browser) {
   assert.equal(await p.inputValue("#search"),"moon train");
   await p.fill("#search","missing");
   assert.match(await text(".results"),/No matching/);
-  await p.click(".matches button");
+  await p.click(".matches > button");
   assert.equal(await p.locator('[aria-label="All steps"]').count(),0);
   await p.fill("#search","score");
   await p.click(".more");
@@ -181,6 +208,48 @@ async function test(browser) {
   await p.waitForSelector("#search");
   assert.equal(await p.locator(".task-row .identity").count(),205);
   assert.ok(await p.evaluate(() => window.scrollY > 1000));
+  await fits(390);
+  await p.fill("#search","");
+  await p.click('[aria-label="Recently finished"]');
+  await p.waitForSelector(".dated .task-time");
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
+  await fits(1280);
+  await p.click('[aria-label="Sort by Finished"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/0");
+  await p.click('[aria-label="Sort by Finished"]');
+  await p.selectOption('[aria-label="Time range"]',"24");
+  assert.equal(await p.locator(".task-row .identity").count(),2);
+  await p.selectOption('[aria-label="All machines"]',"one");
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/2");
+  await fits(320);
+  await p.click(".matches > button");
+  await p.click('[aria-label="Recently added"]');
+  assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
+  await p.click('[data-view="workflows"]');
+  await p.click(".flow-row");
+  await p.click('.lane [data-state="planned"]');
+  await p.waitForSelector(".context-grid");
+  assert.match(await text(".context-grid"),/training[\s\S]*evaluation[\s\S]*branch ends/);
+  await p.click('.context-grid a[data-state="running"]');
+  await p.waitForSelector(".context-grid .selected[data-state=running]");
+  assert.match(await text(".context-grid"),/tester[\s\S]*Next stages[\s\S]*evaluation/);
+  await fits(390);
+  await p.click('[data-view="machines"]');
+  await p.click(".env");
+  await p.waitForSelector(".job-row");
+  assert.match(await text(".job-row"),/Environment build/);
+  await p.click('a[href="#jobs?scope=executors"]');
+  await p.waitForSelector(".executor table");
+  assert.match(await text(".executor"),/101[\s\S]*PENDING/);
+  await fits(320);
+  await p.click('nav.presets a[href="#jobs?type=env_build"]');
+  await p.click(".job-row");
+  await p.waitForSelector(".job-log pre");
+  assert.match(await text(".job-log"),/build succeeded/);
+  await fits(320);
+  await p.click('[data-view="activity"]');
+  await p.waitForSelector(".timeline");
+  assert.match(await text(".timeline"),/<test>/);
   await fits(390);
   transfers = [transfer, {id:8, name:"stage:one", step:"relay_stage", to:"one", channel:"one", waiting:"transfer",sent:0}];
   await p.click('[data-view="transfers"]');

@@ -133,6 +133,19 @@ An explicit plugin list replaces the account plugins, including when the list is
 A resident worker given `window=("23:00", "09:00")` runs tasks only in those hours (hub time): outside them each pass drains it
 until the window opens again (`taskq switches` shows it), unless it or its machine is drained already.
 
+## Web console
+
+Open `/ui/` on the hub file service. The console is read-only.
+
+- **Overview** shows the last 24 hours of completions, upcoming finishes and machine capacity.
+- **Workflows** groups planned and queued stages. Open a stage for its inputs, dependencies, next stages and queue history.
+- **Tasks → Recently finished** orders tasks by the last observed transition to done. If the first reading already showed done, the finish time is unknown.
+- **Jobs** lists Hub operations, environment builds and executor jobs. **Machines** links each environment to its machine’s build history.
+- **Transfers** shows live output and history. **Activity** shows switches, pending operations, problems and events.
+
+New submissions record `TASKQ_BY` (defaults to `user@host`). Set it to a distinct name for each agent that shares an account.
+Automatic stages are attributed to TaskQ. Historical submissions without a recorded caller have no submitter label.
+
 ## Commands
 
 `taskq --help` lists everything; `taskq <command> --help` shows one command.

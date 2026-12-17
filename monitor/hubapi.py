@@ -60,16 +60,62 @@ def head(now):
                 words=[list(x) for x in P.TASK_WORDS.items()])
 
 
-def rower(d):
+def task_times(keys):
+    """Indexed lookups only for finished keys. A first observation of done has no known finish time."""
+    import cfg
+    import problems
+    db = problems.open_db(write=False)
+    if db is None:
+        return {}, {}
+    try:
+        done, sites = {}, {}
+        # Find the beginning of the last stretch of done observations, not the time
+        # that a later progress sample changed. Both lookups use progress(key,t).
+        sql = """
+            SELECT k.value, (
+                SELECT MIN(p.t) FROM progress p WHERE p.key=k.value AND p.state=? AND p.t>(
+                    SELECT MAX(b.t) FROM progress b WHERE b.key=k.value AND b.state IS NOT ?)
+            ), x.t, x.site
+            FROM json_each(?) k LEFT JOIN progress x ON x.rowid=(
+                SELECT rowid FROM progress WHERE key=k.value AND site!=? AND state=? ORDER BY t DESC LIMIT 1
+            )"""
+        for k, t, at, site in db.execute(sql, (P.S_DONE, P.S_DONE, json.dumps(keys), cfg.mtab().hub(), P.S_CLAIMED)):
+            if t:
+                done[k] = t
+            if at:
+                sites[k] = at, site
+        return done, sites
+    finally:
+        db.close()
+
+
+def rower(d, times=None):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
+    import experiments
     import taskstate as TS
+    from workflows import labels
     queue = list((d["queue"] or {}).get("tasks") or [])
+    titles, steps = labels()
+    nodes = (d.get("plan") or experiments.saved_plan() or {}).get("nodes", {})
     qt = {t["key"]: t for t in queue}
     rank = TS.ranks(queue)
+    done, sites = times if times is not None else ({c["key"]: c["t"] for c in d.get("changes", ()) if c["state"] == P.S_DONE}, {})
 
     def row(t):
         x = qt.get(t["key"]) or {}
-        return cut(P.API_TASK, dict(key=t["key"], exp=t["exp"], step=t["step"], phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
+        exp = t["exp"] or nodes.get(t["key"], {}).get("exp")
+        finished, last_site = None, None
+        added = x.get("added")
+        if t["word"] == TS.DONE:
+            end = done.get(t["key"])
+            if end and end >= (added or 0):
+                finished = epoch(end)
+            at, site = sites.get(t["key"], (0, None))
+            if added and at >= added:
+                last_site = site
+        return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
+                                    finished=finished, added=epoch(added), last_site=last_site,
+                                    experiment_title=titles.get(exp), stage_title=steps.get((exp, t["step"])), phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=TS.WORD_NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
@@ -88,6 +134,23 @@ def index(now):
     return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
 
 
+def machine_info(name, snapshot):
+    import cfg
+    M = cfg.mtab()
+    env = (M.machine(name).get("envs") or {})
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    states = snapshot.get("environments")
+    states = states if isinstance(states, dict) else {}
+    environments = []
+    for k in sorted(env.keys() | states.keys()):
+        external = k in env and not M.is_spec(env[k])
+        state = P.ENV_STATE["not_spec"] if external else states.get(k)
+        variant = env[k][1] if not external and isinstance(env.get(k), (list, tuple)) and len(env[k]) > 1 else None
+        environments.append(dict(name=k, state=state, variant=variant))
+    workers = [{k: w.get(k) for k in ("id", "kind", "slots", "cpus", "gpu")} for w in M.workers(name)]
+    return dict(workers=workers, environments=environments, worker_jobs=snapshot.get("worker_jobs"), bundle=snapshot.get("bundle"))
+
+
 def summary(now, d=None, built=None):
     """d: what summary.read_local read (tests pass their own)."""
     import summary as SU
@@ -95,43 +158,99 @@ def summary(now, d=None, built=None):
     o = built if built is not None else SU.build(d, now)
     row = rower(d)
     machines = [cut(P.API_MACHINE, dict(
-        m, read=epoch(m["read"]), count=count(m["count"]),
+        m, **machine_info(m["name"], d["relay"].get(m["name"]) or {}), read=epoch(m["read"]), count=count(m["count"]),
         jobs=dict(running=m["jobs"][0], queued=m["jobs"][1]) if m["jobs"] is not None else None,
         held=[cut(P.API_HELD, dict(h, since=epoch(h["since"]))) for h in m["held"]],
         running=[row(t) for t in sorted(m["running"], key=lambda t: t["key"])])) for m in o["machines"]]
     steps = [dict(step=s, total=c["total"], count=count(c)) for s, c in sorted(o["steps"].items(), key=lambda x: (-x[1]["total"], x[0]))]
+    completions = [c for c in d.get("changes", ()) if c["state"] == P.S_DONE]
+    bins = [0] * 12
+    for c in completions:
+        age = (now.timestamp() - c["t"]) / P.SUMMARY_WINDOW
+        bins[max(0, min(11, int((1-age)*12)))] += 1
+    recent = []
+    for k in dict.fromkeys(c["key"] for c in reversed(completions)):
+        if k in o["tasks"] and (item := row(o["tasks"][k]))["finished"]:
+            recent.append(item)
+            if len(recent) == 5:
+                break
     return cut(P.API_SUMMARY, dict(
         head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
         running=[row(t) for t in o["tasks"].values() if t["word"] in (SU.RUNNING, SU.OVERDUE)],
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"],
-        finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
+        recent=recent, completions=bins, finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
 
 def tasks(now, d=None, rows=None):
     import summary as SU
     d = SU.read_local(now, history=False) if d is None else d
-    row = rower(d)
     if rows is None:
         rows = SU.task_rows(d, now)
+    row = rower(d, task_times([k for k, t in rows.items() if t["word"] == SU.TS.DONE]))
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
 
 
+def catalog(d, rows):
+    import experiments
+    import problems
+    import workflows
+    db = problems.open_db(write=False)
+    try:
+        return workflows.Catalog(d.get("plan") or experiments.saved_plan() or {}, db,
+                                 (d["queue"] or {}).get("tasks") or [], rows, d.get("stored", ()))
+    finally:
+        if db is not None:
+            db.close()
+
+
+def workflows(now, d=None):
+    import summary as SU
+    d = SU.read_local(now, history=False) if d is None else d
+    row = rower(d)
+    c = catalog(d, {k: row(t) for k, t in SU.task_rows(d, now).items()})
+    return cut(P.API_WORKFLOWS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]),
+                                     workflows=[c.summary(group) for group in c.groups]))
+
+
 def task(now, key, d=None):
+    import cfg
+    import problems
     import summary as SU
     import show
+    import workflows as WF
+    from relay_flow import task_transfer_job
     d = SU.read_local(now, (key,), history=False) if d is None else d
     queue_ok = SU.TS.queue_readable(d["queue"])
     q = (d["queue"] or {}).get("tasks") or []
     rows = SU.task_rows(d, now)
+    row = rower(d, task_times([key]))
+    c = catalog(d, {k: row(t) for k, t in rows.items()})
+    db = problems.open_db(write=False)
+    try:
+        workflow = c.detail(key, db)
+        changes = WF.progress(db, key, c.queue.get(key, {}).get("added"))
+    finally:
+        if db is not None:
+            db.close()
     o = show.gather(key, q, rows, queue_ok=queue_ok)
+    if not o and workflow:
+        o = dict(key=key, word=c.word(key), text="No queue record", queued=False)
     if o is None:
         if not queue_ok:
             raise Refused("failed", "hub queue unavailable; cannot confirm whether this task exists, please retry")
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
     t = rows.get(key)
-    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=queue_ok, key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
+    try:
+        since = c.queue.get(key, {}).get("added") or 0
+        related = [job_row(j, ref) for j, ref in displayed_jobs(cfg.state(P.JOBS))
+                   if task_transfer_job(j, key) and j["started"] >= since] if t else []
+    except Refused:
+        related = None
+    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=queue_ok, key=key, task=row(t) if t else None, why=o,
+                                     page=show.show(o) if t else o["text"], workflow=workflow, jobs=related,
+                                     execution=dict(WF.execution(c.queue.get(key, {}), c.nodes.get(key, {}), d, now), changes=changes)))
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
@@ -197,7 +316,7 @@ def displayed_jobs(d):
 
 def recent_log(data):
     lines = data[-LOG_PREVIEW:].decode("utf-8", "replace").splitlines()
-    return "\n".join([ln for ln in lines if not ln.startswith(P.XFER_CLOCK)][-50:])
+    return "\n".join([P.log_line(ln) for ln in lines if not ln.startswith(P.XFER_CLOCK)][-50:])
 
 
 def transfer_log(now, job, d=None, *, record=None):
@@ -296,7 +415,76 @@ def transfers(now, d=None):
     return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values()), history=history))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, transfer_log=transfer_log)
+def job_row(j, ref):
+    return dict(id=j["id"], record=ref, name=j["name"], step=j.get("step"), to=j.get("to"),
+                key=j.get("key") if j.get("step") in P.TASK_TRANSFER_STEPS else None,
+                envs=j.get("envs") or [], label=j.get("label"), state=j["state"],
+                started=epoch(j.get("started")), ended=epoch(j.get("ended")), rc=j.get("rc"))
+
+
+def jobs_page(now, d=None):
+    import cfg
+    import hubstate
+    sites, errors = hubstate.view_sites()
+    executors = []
+    for name in cfg.mtab().executors():
+        s = sites.get(name) or {}
+        t = epoch(s.get("time"))
+        executors.append(dict(name=name, scheduler=cfg.mtab().machine(name).get("scheduler"), read=t, stale=not t or epoch(now) - t >= P.SITE_FRESH or name in errors,
+                              workers=s.get("worker_jobs"), slurm=s.get("squeue")))
+    rows = [job_row(j, ref) for j, ref in displayed_jobs(d or cfg.state(P.JOBS))]
+    rows.sort(key=lambda x: (x["state"] != "running", -x["started"], -x["id"]))
+    return cut(P.API_JOBS, dict(head(now), jobs=rows, executors=executors))
+
+
+def job_page(now, job, record, d=None):
+    import cfg
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", job) or not re.fullmatch(r"[0-9a-f]{24}", record):
+        raise Refused("bad_request", "invalid job number or record identifier")
+    d, jid = d or cfg.state(P.JOBS), int(job)
+    j, ref = displayed_job(d, jid)
+    if not j or record != ref:
+        raise Refused("not_found", "This job is no longer retained. Refresh the jobs list.")
+    try:
+        data = read_log(d, jid, LOG_PREVIEW + 1, starting=j["state"] == "running")
+        if len(data) > LOG_PREVIEW:
+            data = data.partition(b"\n")[2]
+        log = recent_log(data)
+    except Refused as exc:
+        if exc.kind != "not_found":
+            raise
+        log = None
+    if displayed_job(d, jid)[1] != ref:
+        raise Refused("not_found", "Job record changed. Refresh the jobs list.")
+    return cut(P.API_JOB_PAGE, dict(head(now), job=job_row(j, ref), log=log))
+
+
+def activity(now, source=None, site=None, key=None):
+    import cfg
+    import events
+    import intents
+    import problems
+    import switches
+    db = problems.open_db(write=False)
+    if db is None:
+        raise Refused("failed", "Scheduler history is unavailable")
+    try:
+        probs, checked = problems.problems(db)
+        issues = [dict(id=r["id"], level=r["level"], text=r["plain"] or r["msg"], since=epoch(r["first"]),
+                       active=r["active"]) for r in problems.problem_rows(probs, everything=True)]
+        recent = events.query(db, source=source, site=site, key=key, limit=150)
+        log = [dict(at=epoch(r["t"]), source=r["source"], site=r["site"], key=r["key"], kind=r["kind"],
+                    level=r["level"], message="\n".join(map(P.log_line, r["msg"].splitlines()))[:1500]) for r in reversed(recent)]
+        sources = [r[0] for r in db.execute("SELECT DISTINCT source FROM log ORDER BY source")]
+        ops = [cut(("id","key","kind","t","note","by","deadline"), r) for r in intents.rows(db)]
+        return cut(P.API_ACTIVITY, dict(head(now), checked=epoch(checked), switches=switches.rows(), intents=ops,
+                                        problems=issues, events=log, sources=sources, automatic=cfg.auto("advance")))
+    finally:
+        db.close()
+
+
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, transfer_log=transfer_log,
+            workflows=workflows, jobs=jobs_page, job=job_page, activity=activity)
 
 
 def get(name, params=None, now=None):

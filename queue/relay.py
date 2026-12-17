@@ -953,9 +953,14 @@ def write_status(name, rs, st):
     mine = {proto.safe(k) for k in out}
     segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
     tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
+    # Publish only the worker's display fields. Its command and launch environment are private.
+    workers = None if rs.get("jobs") is None else [
+        {k: j.get(k) for k in ("id", "name", "state", "started", "ended", "rc")}
+        for j in rs["jobs"] if isinstance(j, dict)]
     HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails,
                            tail_clipped=sorted(k for k in (rs.get("tail_clipped") or ()) if k in out), squeue=rs.get("squeue"),
-                           resources=rs.get("resources"), free=rs.get("free"),
+                           resources=rs.get("resources"), free=rs.get("free"), worker_jobs=workers,
+                           environments=rs.get("environments"),
                            bundle=rs.get("bundle"), held={k: r for k, r in RT.refused(st, name).items() if r.get("bundle") == rs.get("bundle")}))
 
 
@@ -1055,15 +1060,25 @@ def observe(s):
     mtq = s.get("taskq", {}).get(taskq.queue_host()) or {}
     busy = {t.get("worker") for t in mtq.get("tasks", []) if t.get("state") == proto.S_CLAIMED}
     read = []
+    wse = EV.ws_of(mtq.get("tasks"))
     for name in M.executors():
         if name not in busy or M.paused(name):
             continue
-        rs = remote_status(name)
+        rs = remote_status(name, wse) if wse else remote_status(name)
         if rs is None:
             continue
+        observe_envs(name, rs, wse, s)
         write_status(name, rs, ST.load_state("keys", "refused"))
         read.append(RM.conf(name)["label"])
     return read
+
+
+def observe_envs(name, rs, wse, s):
+    states = EV.site_states(name, rs)
+    workspaces = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub()))
+    if rs.get("envs_st") is not None:
+        rs["environments"] = dict(states, **{k: v["state"] for k, v in workspaces.items()})
+    return states, workspaces
 
 
 def prepare(s, name, dry, wanted=None):
@@ -1094,11 +1109,10 @@ def prepare(s, name, dry, wanted=None):
             if rs is None:
                 notes.append(f"{L}: status unavailable after cleanup; keeping claims and skipping new assignments")
     st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
+    states, ws_ = observe_envs(name, rs, wse, s) if rs is not None else ({}, {})
     if rs is not None and not dry:
         write_status(name, rs, st)
     acts, stuck = plan(s, name, rs, st)
-    ws_ = EV.ws_view(name, rs, wse, (s.get("jobs") or {}).get(M.hub())) if rs is not None else {}
-    states = EV.site_states(name, rs) if rs is not None else {}
     stuck.update(env_problem(name, states, ws_))
     stuck.update(RT.lock_problem(name))
     return dict(rs=rs, st=st, acts=acts, stuck=stuck, notes=notes, ws=ws_, envs=states)

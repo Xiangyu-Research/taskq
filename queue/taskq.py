@@ -1223,6 +1223,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
             if errors:
                 return X["spec_refused"], messages, errors
         changed = {}
+        inserted = []
         if update_only:
             for _, s in pairs:
                 if s["key"] not in have:
@@ -1276,6 +1277,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
             if _DB:
                 row["spec"] = s
             tasks.append(row)
+            inserted.append(row)
             have[s["key"]] = changed[s["key"]] = row
             verb = "would add" if dry_run else "added"
             messages.append(f"{verb}: {t['nice']:>5} {s['key']} ({t['recipe']}, env {','.join(S.envs_of(s))})")
@@ -1284,6 +1286,14 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
         if not dry_run:
             if _DB:
                 _DB.put_tasks(changed.values())
+                if inserted:
+                    import events
+                    import switches
+                    actor = "advance" if partial else proto.log_line(switches.by())[:160]
+                    events.record(_DB.conn(), [
+                        events._row("taskq", f"{row['key']} queued by {actor}", key=row["key"],
+                                    t=row["added"], kind="advanced" if partial else "submitted",
+                                    data={"by": actor}) for row in inserted])
             else:
                 write_tasks(tasks)
     return (X["spec_refused"] if errors else REFUSED if delayed else 0), messages, {**delayed, **errors}

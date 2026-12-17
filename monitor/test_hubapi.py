@@ -460,4 +460,69 @@ with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "sto
     ok("split hub wait does not reach completion from an earlier generation", W.snapshot()[0][K[0]] == "pending")
 c.close()
 
+# Console documents. These use the same fixture and queue transaction as the CLI.
+import workflows as WF  # noqa: E402
+
+page = HA.task(NOW, K[0])
+group = page["workflow"]
+origin = next(n for n in group["nodes"] if n["key"] == K[0])
+ok("the task recovers its submitter from this queue generation", origin["origin"] == "submitted" and origin["actor"])
+ok("workflow counts include future stages", any(g["name"] == group["name"] and g["total"] == group["total"]
+                                                for g in HA.workflows(NOW)["workflows"]))
+ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind"] == "submitted"
+                                                  for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
+c = D.connect(create=True)
+with D.tx(c):
+    c.executemany("INSERT INTO progress(key,t,state,site) VALUES(?,?,?,?)", [
+        ("recent", 10, "claimed", "site-res"), ("recent", 15, "done", "hub"), ("recent", 20, "done", "hub"),
+        ("unknown", 40, "done", "hub"), ("repeat", 1, "claimed", "site-res"), ("repeat", 3, "done", "hub"),
+        ("repeat", 10, "free", "hub"), ("repeat", 21, "done", "hub")])
+    D.set_meta(c, "ws:/work/demo", dict(steps=[dict(key="work/demo@1", params={"name":"Run"}),
+                                               dict(key="work/demo@2", params={"name":"Report"})],
+                                        needs={"/work/parent": 3}))
+done_at, sites = HA.task_times(["recent","unknown","repeat"])
+ok("completion time ignores repeated done, first observation and superseded results",
+   done_at == {"recent":15,"repeat":21} and sites["recent"] == (10,"site-res"), done_at)
+nodes = dict(WF.workspace_nodes(c))
+ok("workspace dependencies include the required final step and the previous step",
+   nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])
+c.close()
+
+def stage(k, deps=(), scope="each", exp="trial"):
+    return dict(id=k, rule=k, deps=list(deps), scope=scope, exp=exp, spec={"device":"cpu"})
+
+plan = dict(nodes={x["id"]: x for x in [
+    stage("a", scope="source"), stage("b", scope="source"), stage("predict", ["a"]),
+    stage("score", ["a","predict"]), stage("merge", ["predict","b"], "gather"),
+    stage("report", ["merge"], "global", "")]}, external=["b"])
+view = WF.Catalog(plan, None, [], {}, {"a","predict"}).detail("score")
+by_key = {n["key"]:n for n in view["nodes"]}
+ok("a terminal branch is separate from a parallel aggregate and an external dependency",
+   by_key["score"]["deps"] == ["predict"] and by_key["merge"]["deps"] == ["predict","b"]
+   and by_key["b"]["external"] and not by_key["report"]["own"] and view["total"] == 4
+   and view["counts"] == {"done":2,"planned":2})
+preview = HA.task(NOW, "merge", dict(d, plan=plan))
+ok("a future stage has a detail page without a queue record", preview["task"] is None and preview["why"]["word"] == "planned")
+with patch.object(SU.TS, "claim_site", return_value="site-res"):
+    sample = dict(relay={"site-res":dict(tasks={"a":dict(claim_token="old", worker="w")},
+                                        tails={"a":{"run.log":["old"]}})})
+    ok("a replaced claim cannot display another worker's log",
+       not WF.execution(dict(key="a", claim_token="new"), {}, sample, NOW)["logs"])
+    sample["relay"]["site-res"]["tails"]["a"]["run.log"] = ["token=hidden"]
+    ok("live console logs redact credentials", WF.execution(dict(key="a", claim_token="old"), {}, sample, NOW)["logs"]
+       == {"run.log":["[redacted]"]})
+
+fake_job(80, P.ENV_BUILD, "site-res", "password=hidden\nready\n", rc=0)
+build = next(j for j in HA.jobs_page(NOW, JD)["jobs"] if j["id"] == 80)
+ok("environment jobs omit commands and are not misidentified as tasks",
+   build["step"] == P.ENV_BUILD and "cmd" not in build and build["key"] is None)
+ok("job logs honor record identity and redact credentials",
+   HA.job_page(NOW, "80", build["record"], JD)["log"] == "[redacted]\nready")
+try:
+    HA.job_page(NOW, "80", "a"*24, JD)
+except HA.Refused as exc:
+    ok("replaced job records are refused", exc.kind == "not_found")
+else:
+    ok("replaced job records are refused", False)
+
 fixture.finish()

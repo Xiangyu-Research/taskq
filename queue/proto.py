@@ -1047,6 +1047,10 @@ API_DOCS = dict(
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
+    workflows=((), (), "submitted experiments, workspaces and single tasks including future stages (API_WORKFLOWS)"),
+    jobs=((), (), "retained Hub jobs and executor job observations (API_JOBS)"),
+    job=(("job", "record"), (), "one retained Hub job and its bounded log preview (API_JOB_PAGE)"),
+    activity=((), ("source", "site", "key"), "scheduler controls, open operations, problems and recent events (API_ACTIVITY)"),
     transfers=((), (), "running data transfers with progress and recent output, and the hub's transfer history (API_TRANSFERS)"),
     transfer_log=(("job",), ("record",), "recent output of one transfer by job number and optional record identifier (API_TRANSFER_LOG)"),
 )
@@ -1057,7 +1061,7 @@ API_DOC = ("name", "needs", "takes", "text")
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
 # finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
-               "window", "done", "failed", "finish", "running")
+               "window", "done", "failed", "finish", "running", "recent", "completions")
 # when every task left is expected done (monitor/summary.py finish). tasks: those counted (running, being sent, ready, pending,
 # not queued yet); work: seconds of running they need (a running one until its estimated finish, any other its step's typical
 # run time, SUMMARY_RUNS); pace: running seconds per day within SUMMARY_PACE; eta: now + work / pace (null: nothing counted,
@@ -1074,7 +1078,7 @@ API_ATTENTION = ("id", "text", "since", "more")
 # resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
 # squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
 API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running",
-               "scheduler", "resources", "free", "squeue")
+               "scheduler", "resources", "free", "squeue", "workers", "environments", "worker_jobs", "bundle")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
@@ -1082,14 +1086,24 @@ API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} witho
 # since: running since; last: latest progress seen; epochs / total: rounds done / in all; nice, rank (1 = first among the
 # unfinished) and note are the hub queue's, null for a task not in it; note is null too for a claimed task (it would only say where)
 API_TASK = ("key", "exp", "step", "phase", "word", "where", "frac", "eta", "since", "last", "epochs", "total", "nice", "rank", "note",
-            "title", "group")  # title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
+            "title", "group", "experiment_title", "stage_title", "added", "finished", "last_site")
+# added: queue entry time. finished: observed change into done, never inferred from first sight or an older entry.
+# last_site: last claimed executor for a finished task in the task list, distinct from a current assignment.
+# title: a workspace step's "<label>, step i/n" (queue/ws.py), else null; group: the dir holding
 # its workspace (queue/taskstate.py dir_rows), else null
 # hub, labels, queue_ok, words: as in API_SUMMARY; tasks: [API_TASK]: experiment table order, then tasks only in the queue
 API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "tasks")
 # hub, labels, queue_ok, words: as in API_SUMMARY (queue_ok false: why and page say only what the experiment table and executors
 # show); task: API_TASK (null for a task the listings leave out); why: the object of taskq show --json (its own times are text);
 # page: the text taskq show prints
-API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page")
+API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page", "workflow", "execution", "jobs")
+# workflow: one submitted group with ordered nodes and adjacent dependencies. execution: bounded live log and
+# declared inputs/outputs/resources. jobs: related retained transfers (null when job records are unavailable).
+API_BASE = ("version", "now", "hub", "labels", "words")
+API_WORKFLOWS = API_BASE + ("checked", "queue_ok", "workflows")
+API_JOBS = API_BASE + ("jobs", "executors")
+API_JOB_PAGE = API_BASE + ("job", "log")
+API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events", "sources", "automatic")
 # hub, labels: as in API_SUMMARY; transfers: [API_TRANSFER] the hub jobs running that move data (all but env builds), oldest first
 # history: [API_TRANSFER_HISTORY] retained jobs, newest finish first (start time for lost jobs). Fetch their logs on demand.
 API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups", "history")
