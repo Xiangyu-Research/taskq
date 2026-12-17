@@ -90,10 +90,22 @@ except spec.SpecError:
 else:
     raise AssertionError("a changed command was accepted")
 summary = dict(scope="global", rule="sum", id="sum", exp="", inputs=["n"], outputs=["s"], deps=["next"], step=dict(nice=1),
-               spec=dict(step, key="sum", out="s"))
+               spec=dict(step, key="sum", out="s", inputs=["n"], params=dict(params, inputs=["n"])))
 E.register_plan(db, dict(nodes={"sum": summary}, external=[]))
-E.register_plan(db, dict(nodes={"sum": dict(summary, inputs=["n", "m"], deps=["next", "later"])}, external=[]))
-ok("a cross-experiment step follows the experiments submitted after it", D.get_meta(db, E.PLAN)["nodes"]["sum"]["deps"] == ["next", "later"])
+inputs = ["n", "m"]
+expanded = dict(summary, inputs=inputs, deps=["next", "later"],
+                spec=dict(summary["spec"], inputs=inputs, params=dict(params, inputs=inputs)))
+E.register_plan(db, dict(nodes={"sum": expanded}, external=[]), dry=True)
+ok("a preview leaves summary inputs unchanged", D.get_meta(db, E.PLAN)["nodes"]["sum"] == summary)
+E.register_plan(db, dict(nodes={"sum": expanded}, external=[]))
+ok("a cross-experiment step follows the experiments submitted after it", D.get_meta(db, E.PLAN)["nodes"]["sum"] == expanded)
+for change in (dict(spec=dict(expanded["spec"], cmd="another command")), dict(outputs=["elsewhere"]), dict(deps=["later"])):
+    try:
+        E.register_plan(db, dict(nodes={"sum": dict(expanded, **change)}, external=[]))
+    except spec.SpecError:
+        ok("a summary cannot change its work or drop a required dependency", D.get_meta(db, E.PLAN)["nodes"]["sum"] == expanded)
+    else:
+        raise AssertionError(f"accepted a conflicting summary: {change}")
 legacy = D.get_meta(db, E.PLAN)
 legacy["nodes"].update({k: dict(node, id=k, outputs=[o], deps=[]) for k, o in (("wide", "w"), ("narrow", "w/sub"))})
 D.set_meta(db, E.PLAN, legacy)

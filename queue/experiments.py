@@ -326,18 +326,34 @@ def compile_plan(selected=None, queue_tasks=()):
 
 
 def _same_work(a, b):
+    from flow.model import GLOBAL
+
     def work(node):
-        st = node.get("step")
-        return dict(node, step={k: v for k, v in st.items() if k != "nice"}) if isinstance(st, dict) else node
+        node = node.copy()
+        if isinstance(node.get("step"), dict):
+            node["step"] = node["step"].copy()
+            node["step"].pop("nice", None)
+        if node.get("scope") == GLOBAL:
+            # queue_params and resolve_task mirror the aggregate's inputs. Keep
+            # the command, inputs_cmd and all other execution fields frozen.
+            node.pop("deps", None)
+            node.pop("inputs", None)
+            if isinstance(node.get("spec"), dict):
+                s = node["spec"] = node["spec"].copy()
+                s.pop("inputs", None)
+                if isinstance(s.get("params"), dict):
+                    s["params"] = s["params"].copy()
+                    s["params"].pop("inputs", None)
+        return node
+
     return work(a) == work(b)
 
 
 def register_plan(db, plan, dry=False):
     """Merge under the queue transaction. A repeated submission cannot change what an existing step does; its priority
-    (the table's nice) and a cross-experiment step, whose inputs grow with every experiment submitted, take the new
-    definition. Only conflicts involving a step this submission adds or changes are refused."""
+    (the table's nice) and the inputs and dependencies of cross-experiment summaries can change.
+    Only conflicts involving a step this submission adds or changes are refused."""
     import db as D
-    from flow.model import GLOBAL
     old = D.get_meta(db, PLAN)
     touched = set(plan["nodes"])
     if old is not None:
@@ -350,7 +366,9 @@ def register_plan(db, plan, dry=False):
                 prior_outputs.add(norm(output), producer)
         newly_active = set(old["external"]) - set(plan["external"])
         for consumer, node in plan["nodes"].items():
-            if consumer in old["nodes"] and consumer not in newly_active:
+            prior = old["nodes"].get(consumer)
+            if (prior is not None and consumer not in newly_active and prior.get("inputs") == node.get("inputs")
+                    and prior.get("deps") == node.get("deps")):
                 continue
             deps = set(node.get("deps", ())) | {consumer}
             for path in node.get("inputs", ()):
@@ -361,12 +379,13 @@ def register_plan(db, plan, dry=False):
         active = (old["nodes"].keys() - set(old["external"])) | (plan["nodes"].keys() - set(plan["external"]))
         touched = set()
         for k, node in plan["nodes"].items():
-            was = old["nodes"].setdefault(k, node)
-            if was is node or was != node:
-                if was is not node and node.get("scope") != GLOBAL and not _same_work(was, node):
-                    raise spec.SpecError(f"{k}: already registered with another definition, use a new task name")
-                old["nodes"][k] = node
-                touched.add(k)
+            was = old["nodes"].get(k)
+            if was == node:
+                continue
+            if was is not None and not _same_work(was, node):
+                raise spec.SpecError(f"{k}: already registered with another definition, use a new task name")
+            old["nodes"][k] = node
+            touched.add(k)
         external = sorted(old["nodes"].keys() - active)
         if not touched and old["external"] == external:
             return
