@@ -166,6 +166,10 @@ st = E.states("tsite", run_op=fake(dict(base=dict(ok="0" * 64, active=True), alt
 ok("states: spec changed, check failed", st["base"] == "spec changed" and st["alt"] == "check failed")
 st = E.states("tsite", run_op=fake(dict(base=dict(building=f"{h} {now - 60}"), alt=dict(building=f"{uh} {now - 7 * 3600}"))))
 ok("states: building, building for a long time", st["base"] == "building" and st["alt"] == "building (may have stopped)")
+for bad_building in ("digest", "digest never", "digest 1234567890123", "digest 999999999999"):
+    bad_state = E.classify({"base": dict(building=bad_building)}, {"base": "default"}, now)
+    ok("an invalid or far-future build marker never looks active forever",
+       bad_state["base"] == proto.ENV_STATE["stopped"], bad_building)
 ok("unreachable or the read failed → None", E.states("tsite", run_op=failed) is None)
 
 # ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
@@ -454,7 +458,8 @@ ok("Python env: its standalone Python is checked like any package, then unpacked
 ok("Python env: .activate leaves any venv and puts the env's bin first on PATH; no venv, no micromamba",
    '"export PATH=\\"$P/bin:\\$PATH\\"" > "$P/.activate"' in s_ and "-m venv" not in s_ and "micromamba" not in s_)
 ok("Python env: pip offline (no index, no config, no cache), from local files only, by hash, without deps",
-   "export PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1" in s_
+   "PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1" in s_
+   and "export PYTHONNOUSERSITE=1" in s_
    and 'python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation --find-links "$T/wheels" -r "$T/req.txt"' in s_
    and f"basepkg==1.0 --hash=sha256:{bpk['sha256']}" in s_ and f"wheels {bpk['sha256']} {bpk['fn']} -" in s_)
 ok("the GPUs are not visible; built as <name>-<hash> under the root; the check gets the code dir",
@@ -804,6 +809,22 @@ ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (h
 ok("failed build: the packages stay in this machine's pkgs, hard links of the wheelhouse's (same machine)",
    os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
 open(f"{LD}/specs/tiny.check.py", "w").write(SAVE_CHECK)
+host = f"{LD}/host-python-settings"
+os.makedirs(host)
+fixture.write(f"{host}/host_only_taskq_fixture.py", "value = 1\n")
+with patch.dict(os.environ, PYTHONPATH=host, PIP_TARGET=f"{host}/target", PIP_USER="1"):
+    fixture.write(f"{LD}/specs/tiny.check.py", "import host_only_taskq_fixture\n")
+    write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
+    rc, out = E.build("toff", "tiny")
+    ok("host-only Python modules cannot satisfy environment validation",
+       rc != 0 and "ModuleNotFoundError" in out and E.states("toff")["tiny"] == proto.ENV_STATE["failed"], (rc, out))
+    fixture.write(f"{LD}/specs/tiny.check.py", SAVE_CHECK)
+    write_lock(M.SPECS, "tiny", "default", pip=[wpk], base="pbase")
+    rc, out = E.build("toff", "tiny")
+    ok("host pip target and user modes are ignored while the locked base still works", rc == 0
+       and not os.path.exists(f"{host}/target") and E.states("toff")["tiny"] == "ok", (rc, out))
+    # The succeeding build cleans used packages. Admit a new source cache, independent of the wheelhouse bytes.
+    os.makedirs(os.path.dirname(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}"), exist_ok=True)
 # A cache entry with valid size and modification time but different content must not be reused forever.
 cached = f"{LD}/root/{proto.ROOT['pkgs']}/{rel}"
 source = f"{WH}/{rel}"

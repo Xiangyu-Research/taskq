@@ -254,7 +254,9 @@ def _prepare(name, env, v, store, drop, owner=None):
          f"BL={sh_path(store)}", 'T="$ROOT/.tmp-$N-${H:0:12}-$$"',
          f'find "$ROOT" -maxdepth 1 -name ".tmp-$N-*" -mmin +{BUILD_MIN + 60} -exec rm -rf {{}} + 2>/dev/null || true',
          'mkdir -p "$T/python" "$T/tools" "$T/pkgs" "$T/wheels"', 'echo "@EXPLICIT" > "$T/explicit.txt"',
-         'export PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1',
+         'for v in ${!PIP_@} ${!PYTHON@}; do unset "$v"; done',
+         'unset __PYVENV_LAUNCHER__',
+         'export PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1',
          ': > "$T/used"',
          "while read -r k h fn md5; do\n"
          "  [[ -n $k ]] || continue\n"
@@ -287,7 +289,10 @@ def _prepare(name, env, v, store, drop, owner=None):
               'export MAMBA_ROOT_PREFIX="$T/mamba" CONDA_PKGS_DIRS="$T/pkgs"',
               'if [[ ! -d $P/conda-meta ]]; then "$T/tools/bin/micromamba" create --offline -y -q -p "$P" -f "$T/explicit.txt" < /dev/null; fi',
               own]
-    L += [f'source "$P/{proto.ENV_ACTIVATE}"']
+    L += [f'source "$P/{proto.ENV_ACTIVATE}"',
+          'for v in ${!PIP_@} ${!PYTHON@}; do unset "$v"; done',
+          'unset __PYVENV_LAUNCHER__',
+          'export PYTHONNOUSERSITE=1 PIP_NO_INDEX=1 PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1']
     if lk.get("pip"):
         L += ['python3 -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-build-isolation '
               '--find-links "$T/wheels" -r "$T/req.txt"']
@@ -403,8 +408,8 @@ def classify(rows, want, now, *, machine=None):
         r = rows.get(k) or {}
         h, bd, fl = vhash(k, v), (r.get("building") or "").split(), (r.get("failed") or "").split()
         if bd:
-            age = now - int(bd[1]) if len(bd) > 1 and bd[1].isdigit() else 0
-            out[k] = ES["building"] if age < STALE_S else ES["stopped"]
+            stamp = int(bd[1]) if len(bd) == 2 and bd[1].isascii() and bd[1].isdigit() and len(bd[1]) <= 12 else None
+            out[k] = ES["building"] if stamp is not None and -60 <= now - stamp < STALE_S else ES["stopped"]
         elif fl and fl[0] == h:
             out[k] = ES["nospace"] if len(fl) > 2 and fl[2] == proto.ENV_NOSPACE else ES["failed"]
         elif ((r.get("ok") or "").strip() == h and r.get("active")
