@@ -137,6 +137,13 @@ try:
     # --done: count done files under the first output; every entry must be there (only real files)
     dd = js("exp", "steps", "--key", k0, "--data", DATA, "--done")["steps"]
     ok("exp steps --done: nothing is done in an empty data dir", dd and all(s["done"] is False for s in dd))
+    nondir = os.path.join(T, "not-a-data-dir")
+    with open(nondir, "w") as f:
+        f.write("file, not a directory")
+    for badroot in (nondir, nondir + "-missing"):
+        r = taskq("exp", "steps", "--key", k0, "--data", badroot, "--done")
+        ok("exp steps --done: unavailable data root is unreadable, not all unfinished",
+           r.returncode == proto.EXIT["done_unreadable"] and not r.stdout and "cannot read data dir" in r.stderr)
     s0 = dd[0]
     mark = os.path.join(DATA, s0["out"][0], flow.instances[s0["id"]].step["done"][0].split("|")[0])
     os.makedirs(os.path.dirname(mark), exist_ok=True)
@@ -229,6 +236,16 @@ try:
     ok("spec export with a spec that is not resolved -> 2", r.returncode == 2 and "resolve" in r.stderr)
     r = taskq("spec", "export", "--spec", "/no/such.json", "--root", ROOT)
     ok("spec export --spec that is not JSON -> 2, one-line reason, no traceback", r.returncode == 2 and "--spec" in r.stderr and "Traceback" not in r.stderr)
+    dest = os.path.join(T, "untouched")
+    mistakes = [{k: v for k, v in sp.items() if k != "done"}, dict(sp, done=[]),
+                dict(sp, params=[]), dict(sp, verify=[])]
+    for i, bad in enumerate(mistakes):
+        for arg in ("-", json.dumps(bad)):
+            r = taskq("spec", "import", "--spec", arg, "--src", src, "--dst", dest, "--root", ROOT,
+                      stdin=json.dumps(bad) if arg == "-" else None)
+            ok("spec import rejects an incomplete or invalid spec before touching the destination",
+               r.returncode == 2 and not r.stdout and "--spec" in r.stderr and "Traceback" not in r.stderr and not os.path.exists(dest),
+               (i, r.stdout, r.stderr))
     r = taskq("spec", "import", "--spec", "-", "--root", ROOT, stdin=spj)
     ok("spec import without --src and --dst -> 2", r.returncode == 2)
     ok("machines show --help exits 0", taskq("machines", "show", "--help").returncode == 0)

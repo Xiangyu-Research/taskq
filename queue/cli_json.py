@@ -93,6 +93,12 @@ def exp_steps(argv):
     if (a.done or a.needs) and not data:
         return _fail("--done and --needs need the data dir: pass --data, or set TASKQ_DATA")
     data = os.path.abspath(os.path.expanduser(data)) if data else "{data}"
+    if a.done:
+        try:
+            with os.scandir(data) as entries:
+                next(entries, None)
+        except (OSError, ValueError) as e:
+            return _fail(f"cannot read data dir {data}: {e}", proto.EXIT["done_unreadable"])
     levels = set(a.level or LEVELS)
     if a.key:
         levels &= {"task"}
@@ -110,7 +116,10 @@ def exp_steps(argv):
         lv = level.get(i.scope)
         if lv not in levels or (a.exp and i.exp not in a.exp) or (a.key and i.task not in a.key):
             continue
-        out.append(step_row(i, lv, a.done, data))
+        try:
+            out.append(step_row(i, lv, a.done, data))
+        except OSError as e:
+            return _fail(f"cannot read completion markers for {i.id}: {e}", proto.EXIT["done_unreadable"])
     if a.needs:
         need_rows(out, [flow.instances[r["id"]] for r in out], data)
     _line(dict(version=proto.VERSION, data=data, steps=out, errors=flow.errors))
@@ -133,7 +142,7 @@ def step_row(i, lv, done, data):
         row["cmd"] = _fill_data(st["cmd"], data)
     except Exception as e:  # noqa: BLE001
         row["error"] = row["error"] or f"cannot fill cmd: {e}"
-    if done:
+    if done and i.outputs and not i.errors:
         row["done"] = not SO.done_missing(data, i.outputs[0], proto.done_items(st["done"]))
     return row
 
@@ -154,9 +163,16 @@ def need_rows(rows, insts, data):
 
 # ---------------- taskq spec export / import ----------------
 def _spec_arg(text):
-    s = json.loads(sys.stdin.read() if text == "-" else text)
-    if not isinstance(s, dict) or "key" not in s:
-        raise ValueError("--spec must be a resolved spec (the output of taskq spec resolve)")
+    import spec as S
+    raw = json.loads(sys.stdin.read() if text == "-" else text)
+    if not isinstance(raw, dict) or "key" not in raw:
+        raise ValueError("expected a resolved spec (the output of taskq spec resolve)")
+    s = S.from_sent(raw)
+    if not isinstance(s.get("params"), dict):
+        raise ValueError("params must be an object")
+    for name in ("pick", "verify", "inputs_cmd"):
+        if s.get(name) is not None and not isinstance(s[name], str):
+            raise ValueError(f"{name} must be a string")
     return s
 
 
