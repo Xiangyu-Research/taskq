@@ -712,14 +712,23 @@ def owns(ci, a):
     return not getattr(a, "token", None) or ci.get("token") == a.token
 
 
+class _RefusedLeaseEdit(Exception):
+    """Carry an exit code out of a SQLite transaction so a rejected batch rolls back."""
+
+
 def _edit_leases(keys, effect, *, tries=None):
-    """One transaction for all requested keys; every effect sees the lease observed under this lock."""
-    with Lock() if tries is None else Lock(tries=tries):
-        if why := ST().check_keys(keys):
-            return _err(why, REFUSED)
-        for key in keys:
-            if rc := effect(key, claim_info(key)):
-                return rc
+    """Every effect sees its lease under the lock; SQLite batches commit only if all effects accept."""
+    try:
+        with Lock() if tries is None else Lock(tries=tries):
+            if why := ST().check_keys(keys):
+                return _err(why, REFUSED)
+            for key in keys:
+                if rc := effect(key, claim_info(key)):
+                    if _DB is not None:
+                        raise _RefusedLeaseEdit(rc)
+                    return rc
+    except _RefusedLeaseEdit as e:
+        return e.args[0]
     return 0
 
 

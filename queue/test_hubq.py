@@ -192,6 +192,19 @@ with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return
     ok("retry failure rolls back both the control request and its local records",
        rc != 0 and not out and "could not save retry" in err and retry_store.lines("skips", "retry/check") == ["fixture"]
        and not events.query(retry_store.conn(), key="retry/check"))
+with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return_value=taskq.queue_host()):
+    import jobs
+    stamp = time.time()
+    for k in ("release/first", "release/busy"):
+        retry_store.claim_put(k, dict(worker="site-res", assigned="site-res", token="fixture", since=stamp, beat=stamp))
+    running = [dict(key="release/busy", step="relay_fetch", state="running")]
+    with patch.object(jobs, "jobs", return_value=running):
+        rc, out, err = fixture.capture(taskq.main, ["release", "--worker", "site-res", "--token", "fixture",
+                                                 "release/first", "release/busy"])
+    ok("bulk Hub release with a busy fetch leaves every lease intact",
+       rc != 0 and "fetch still running" in err
+       and retry_store.claim("release/first") and retry_store.claim("release/busy")
+       and not retry_store.get("released", "release/first"))
 retry_store.conn().close()
 
 
