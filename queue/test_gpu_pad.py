@@ -170,6 +170,19 @@ with patch.object(G.time, "monotonic", lambda: now):
         with patch.object(b, "empty_cache", side_effect=RuntimeError("cache busy")):
             p.step()
         ok("a failed release does not publish ready either", not os.path.exists(base + ".ready"))
+        old_token = p.seen_start
+        ready_write = G.C.atomic_write
+
+        def unavailable(path, *a, **kw):
+            if path.endswith(".ready"):
+                raise OSError("fixture: receipt temporarily unwritable")
+            return ready_write(path, *a, **kw)
+
+        before_retry = b.live[0]
+        with patch.object(G.C, "atomic_write", side_effect=unavailable):
+            p.step()
+        ok("a failed ready publication retains the request for the next poll without refilling",
+           p.seen_start == old_token and not os.path.exists(base + ".ready") and b.live[0] <= before_retry)
         p.step()
         ok("new-training signal: drop to floor (42GB) only, not below", at_floor(b.used()) and any("new training starting" in x for x in logs))
         ok("writes <base>.ready after making room", open(base + ".ready").read().strip() == str(now - 5))

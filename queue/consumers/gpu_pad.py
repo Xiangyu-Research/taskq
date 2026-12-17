@@ -1,6 +1,7 @@
 """GPU pad (queue/gpu_pad.py): make room before starting; its share is subtracted when computing free GPU memory.
 The handshake files sit in this account's private dir (proto.gpu_pad_base); they are read and touched only as regular files of this
 account, never through a link."""
+import fcntl
 import os
 import stat
 import sys
@@ -55,19 +56,6 @@ def _read(p):
         os.close(fd)
 
 
-def _touch(p):
-    """Create p or set its mtime to now, without following a link; another account's file is left alone."""
-    try:
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError:
-        return
-    try:
-        if os.fstat(fd).st_uid == os.getuid():
-            os.utime(fd)
-    finally:
-        os.close(fd)
-
-
 def pad_now(base):
     """MiB the pad currently holds; 0 when <base>.mib has not been updated for 60 seconds (the pad is gone) or is not this account's file."""
     st = _own(base + MIB) if base else None
@@ -78,19 +66,56 @@ def pad_now(base):
 
 
 def make_room(base, say, wait=30):
-    """Let the pad drop to floor, waiting at most wait seconds → True when room is made (or there is no pad), False on timeout."""
+    """Serialize requests per job and acknowledge only the exact timestamp we sent."""
     st = _own(base + MIB) if base else None
     if st is None or time.time() - st.st_mtime > 60:
         return True
+    until = time.monotonic() + max(float(wait), 0)
+    request = base + START
+
+    def pause():
+        left = until - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.25))
+        return True
+
     try:
-        os.unlink(base + READY)  # removes a link itself, never its target
+        fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError:
-        pass
-    _touch(base + START)
-    for _ in range(max(int(wait), 1)):
-        if _own(base + READY) or _read(base + MIB) == "0":
-            return True
-        time.sleep(1)
+        fd = None
+    if fd is not None:
+        try:
+            m = os.fstat(fd)
+            if stat.S_ISREG(m.st_mode) and m.st_uid == os.getuid():
+                held = False
+                while not held:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = True
+                    except BlockingIOError:
+                        if not pause():
+                            break
+                if held:
+                    try:
+                        os.unlink(base + READY)
+                    except OSError:
+                        pass
+                    # Keep the original timestamp handshake compatible with existing pads.
+                    t = max(time.time_ns(), os.fstat(fd).st_mtime_ns + 1_000_000)
+                    os.utime(fd, ns=(t, t))
+                    token = str(os.fstat(fd).st_mtime)
+                    while True:
+                        if _read(base + READY) == token or _read(base + MIB) == "0":
+                            return True
+                        if not pause():
+                            break
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    if _read(base + MIB) == "0":
+        return True
     say(f"GPU pad did not respond within {int(wait)} seconds ({base}{MIB} = {_read(base + MIB)}); room not confirmed")
     return False
 

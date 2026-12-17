@@ -63,7 +63,7 @@ def pad():
         if os.path.exists(B + START) and not os.path.exists(B + READY):
             seen["start"] = True
             time.sleep(1.2)
-            put(READY, "1")
+            put(READY, str(os.stat(B + START).st_mtime))
             return
         time.sleep(0.05)
 
@@ -75,6 +75,56 @@ p = room("--wait", "10", TASKQ_GPU_PAD_BASE=B)
 th.join()
 ok("pad running: removes the old .ready, touches .start, waits for a new .ready → exit 0", p.returncode == 0 and seen.get("start") and 1 <= time.time() - t0 < 10,
    (p.returncode, seen, p.stderr))
+clean()
+
+put(MIB, "30000")
+put(START, "", age=20)
+old = str(os.stat(B + START).st_mtime)
+
+
+def late():
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if str(os.stat(B + START).st_mtime) != old:
+            put(READY, old)
+            return
+        time.sleep(0.05)
+
+
+th = threading.Thread(target=late)
+th.start()
+p = room("--wait", "2", TASKQ_GPU_PAD_BASE=B)
+th.join()
+ok("a late ready from an earlier request cannot confirm room for the current one", p.returncode == 1, p.stderr)
+clean()
+
+# Two ordinary requests should serialize on the same start file and receive distinct acknowledgments.
+put(MIB, "30000")
+requests = []
+
+
+def paired_pad():
+    until = time.monotonic() + 15
+    while time.monotonic() < until and len(requests) < 2:
+        try:
+            token = str(os.stat(B + START).st_mtime)
+        except FileNotFoundError:
+            token = None
+        if token is not None and token not in requests:
+            requests.append(token)
+            time.sleep(0.15)
+            put(READY, token)
+        time.sleep(0.05)
+
+
+from concurrent.futures import ThreadPoolExecutor
+th = threading.Thread(target=paired_pad)
+th.start()
+with ThreadPoolExecutor(2) as pool:
+    results = list(pool.map(lambda _: room("--wait", "10", TASKQ_GPU_PAD_BASE=B), range(2)))
+th.join()
+ok("two overlapping requests serialize and each receives its own receipt",
+   len(set(requests)) == 2 and all(r.returncode == 0 for r in results), (requests, [r.stderr for r in results]))
 clean()
 
 put(MIB, "0")

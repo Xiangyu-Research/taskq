@@ -152,17 +152,18 @@ class Pad:
     def _put(self, name, text):
         """Write <base><name> through a temp name of this process, never following a link (O_NOFOLLOW)."""
         if not self.c.base:
-            return
+            return False
         try:
             C.atomic_write(self.c.base + name, text, mode=0o600)
+            return True
         except OSError:
-            pass
+            return False
 
     def _write_mib(self):
         self._put(MIB_F, f"{sum(self.b.pad_mib(d) for d in self.devices)}\n")
 
-    def _write_ready(self):
-        self._put(READY_F, f"{self.seen_start}\n")
+    def _write_ready(self, request=None):
+        return self._put(READY_F, f"{self.seen_start if request is None else request}\n")
 
     def stop_now(self, *_):
         self.stopped = True
@@ -315,12 +316,14 @@ class Pad:
             if not ready:
                 self._write_mib()
                 return True  # do not consume the request or refill while waiting
+            if not self._write_ready(st):
+                self._write_mib()
+                return True  # The worker has no receipt yet; retry this request without refilling.
             now = time.monotonic()
             for dev, train in baseline.items():
                 self.wait_new[dev] = (train, now)
                 self.changed[dev] = now
             self.seen_start = st
-            self._write_ready()
         for dev in self.devices:
             if self.stopped:
                 return False
