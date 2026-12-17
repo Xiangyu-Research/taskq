@@ -898,9 +898,8 @@ bad = tunnel.pull("hub", lsrc, lpull, [("top.pth", FILES["top.pth"], MT + 1)])
 ok("local pull: a source file no longer as listed (another mtime) is not copied", bad == ["top.pth"])
 
 
-def half_copy(a, b):  # interrupted halfway: half written, then an error
-    with open(a, "rb") as f, open(b, "wb") as g:
-        g.write(f.read(os.path.getsize(a) // 2))
+def half_copy(src, dst, length):  # interrupted halfway: half written, then an error
+    dst.write(src.read(os.fstat(src.fileno()).st_size // 2))
     raise OSError("test: copied halfway")
 
 
@@ -908,7 +907,7 @@ shutil.rmtree(lpull)
 os.makedirs(os.path.join(lpull, "a"))
 open(os.path.join(lpull, "a/x.bin.tunnelpart"), "wb").write(b"old")  # partial left by a previous kill
 two = [("a/x.bin", FILES["a/x.bin"], MT), ("top.pth", FILES["top.pth"], MT)]
-with patch.object(tunnel.shutil, "copyfile", half_copy):
+with patch.object(tunnel.shutil, "copyfileobj", half_copy):
     bad = tunnel.pull("hub", lsrc, lpull, two)
 ok("interrupted local copy removes only its own incomplete staging files", sorted(bad) == ["a/x.bin", "top.pth"]
    and not os.path.exists(os.path.join(lpull, "a/x.bin")) and not os.path.exists(os.path.join(lpull, "top.pth"))

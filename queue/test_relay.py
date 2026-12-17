@@ -408,7 +408,7 @@ def test_plan():
     receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10)}})
     consume = iter(({}, {"files": 1, "links": 0}, {"files": 1, "links": 0,
                     "receipt": proto.result_receipt("current", NAME, local, [], {})}))
-    with (patched(RT.ST, load_state=lambda *fields: receipt, update_state=lambda fn, *fields: fn(receipt)),
+    with (patched(RT.ST, load_state=lambda *fields: receipt, update_state=lambda fn, *fields, **kw: fn(receipt)),
           patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME), Lock=nullcontext),
           patched(RT, lookup=lambda _: local),
           patched(RT.S, outputs=lambda _: dict(outs=["fixture-data"])),

@@ -40,14 +40,14 @@ def placement_id(site, key, row):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def fetch_receipt(name, key, token, staged, *, confirmed=False):
+def fetch_receipt(name, key, token, staged, *, confirmed=False, connection=None):
     """Record the exact placement before touching the Store, or its committed reply."""
     def set_receipt(st):
         row = keys_of(st, name).get(key)
         if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
             raise RelayError(f"{key}: placement changed while verifying results")
         row["fetch_status"] = "confirmed" if confirmed else "pending"
-    update_state(set_receipt, "keys")
+    update_state(set_receipt, "keys", connection=connection)
 
 
 def orphan_receipt(name, key, placement, proof=None):

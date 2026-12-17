@@ -10,7 +10,7 @@ and poke, the hub loop's one input outside the database (a wake file for taskq h
 Only on the hub. Writers create or migrate the database (connect(create=True)) and raise when it cannot be used (network
 file system, newer schema); readers return empty values when it is absent.
 """
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 import sys
@@ -181,10 +181,13 @@ def relay(*fields):
         return _relay(db, fields) if db else {}
 
 
-def update_relay(fn, *fields):
+def update_relay(fn, *fields, connection=None):
     """fn(state) edits relay() in place, in one transaction (other writers wait); only rows that changed are written -> what fn
     returned. File lists no record names stay until sweep_files (the daily upkeep pass)."""
-    with _db(write=True) as db:
+    # A lease check can already hold the Hub's SQLite writer. Do not open a second writer.
+    if connection is not None and not connection.in_transaction:
+        raise RuntimeError("relay update requires an active queue transaction")
+    with (nullcontext(connection) if connection is not None else _db(write=True)) as db:
         before = {}
         st = _relay(db, fields, before)
         out = fn(st)

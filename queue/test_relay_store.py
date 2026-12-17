@@ -152,7 +152,21 @@ def hub_side():
     k = G.keys_of(G.load_state("keys"), "m")["t/1"]
     assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
     G.update_state(lambda st: st["keys"]["m"]["t/1"].update(claim_token="current", staged=10), "keys")
-    G.fetch_receipt("m", "t/1", "current", 10)
+    import json
+    import qstore
+    store = qstore.DbStore()
+    try:
+        with store.tx():
+            G.fetch_receipt("m", "t/1", "current", 10, connection=store.conn())
+            body = store.q("SELECT body FROM placed WHERE site='m' AND key='t/1'").fetchone()[0]
+            assert json.loads(body)["fetch_status"] == "pending"
+            raise RuntimeError("abandon lease edit")
+    except RuntimeError as exc:
+        assert str(exc) == "abandon lease edit"
+    assert "fetch_status" not in G.keys_of(G.load_state("keys"), "m")["t/1"]
+    with store.tx():
+        G.fetch_receipt("m", "t/1", "current", 10, connection=store.conn())
+    ok("a pending fetch commits or rolls back with the Hub lease check")
     assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
     for token, staged in (("obsolete", 10), ("current", 9)):
         try:

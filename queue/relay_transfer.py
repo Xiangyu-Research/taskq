@@ -523,7 +523,8 @@ def fetch(name, key, say=print, token=None, *, placement=None):
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
         if record:
-            ST.fetch_receipt(name, key, *record)
+            store = taskq.ST()
+            ST.fetch_receipt(name, key, *record, connection=store.conn() if store.db else None)
     with contextlib.ExitStack() as guard:
         if placement:
             guard.enter_context(target_lock(name))
