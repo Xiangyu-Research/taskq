@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -157,7 +158,7 @@ class Locker:
         self.home = home or cfg.state()
         self.wh = os.path.join(self.home, P.WHEELHOUSE)
         self.log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
-        self._ver, self._text, self._mm = {}, {}, None
+        self._ver, self._text, self._mm, self._checked = {}, {}, None, {}
 
     # ---------- wheelhouse ----------
     def path(self, sha):
@@ -177,10 +178,35 @@ class Locker:
             if os.path.exists(path):
                 os.remove(path)
 
+    def cached_size(self, sha):
+        """The size of a verified cache entry, or None. A changed identity requires a fresh read."""
+        def fingerprint(st):
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        p = self.path(sha)
+        try:
+            st = os.stat(p, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            ident = fingerprint(st)
+            if self._checked.get(sha) != ident:
+                if C.sha256(p) != sha or fingerprint(os.stat(p, follow_symlinks=False)) != ident:
+                    return None
+                self._checked[sha] = ident
+            return st.st_size
+        except OSError:
+            return None
+
+    def local_wheel(self, e):
+        if self.cached_size(e["sha256"]) is None:
+            raise LockError(f"{e['fn']} ({e['sha256']}) is missing or corrupt in the local wheelhouse")
+        return self.path(e["sha256"])
+
     def fetch(self, url, sha256=None, md5=None):
         """Fetch into the wheelhouse (skip when present), check sha256 (md5 when there is no sha256) → (sha256, bytes)."""
-        if sha256 and os.path.isfile(self.path(sha256)):
-            return sha256, os.path.getsize(self.path(sha256))
+        size = self.cached_size(sha256) if sha256 else None
+        if size is not None:
+            return sha256, size
         with self.download_file(adjacent=True) as tmp:
             for i in range(3):
                 try:
@@ -194,19 +220,27 @@ class Locker:
                 raise LockError(f"{url}: sha256 mismatch: expected {sha256}, got {got}")
             if md5 and not sha256 and file_md5(tmp) != md5:
                 raise LockError(f"{url}: md5 mismatch")
-            dest = self.path(got)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            os.replace(tmp, dest)
-            return got, os.path.getsize(dest)
+            return got, self.publish_package(tmp, got)
+
+    def publish_package(self, src, sha):
+        """Publish a private, already-verified temporary file on the same filesystem."""
+        dest = self.path(sha)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        size = os.path.getsize(src)
+        os.replace(src, dest)
+        return size
 
     def store(self, src):
         """Put a local file into the wheelhouse → (sha256, bytes)."""
         h = C.sha256(src)
-        dest = self.path(h)
-        if not os.path.isfile(dest):
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            C.atomic_copy(src, dest)
-        return h, os.path.getsize(dest)
+        size = self.cached_size(h)
+        if size is not None:
+            return h, size
+        with self.download_file(adjacent=True) as tmp:
+            shutil.copyfile(src, tmp)
+            if C.sha256(tmp) != h:
+                raise LockError(f"{os.path.basename(src)} changed while copying it into the wheelhouse")
+            return h, self.publish_package(tmp, h)
 
     def fetch_all(self, items):
         """Fetch every item in the lock that has a url into the wheelhouse and fill in sha256 and size."""
@@ -218,8 +252,8 @@ class Locker:
         with ThreadPoolExecutor(JOBS) as ex:
             list(ex.map(one, todo))
         for e in items:
-            if not e.get("url") and not os.path.isfile(self.path(e["sha256"])):
-                raise LockError(f"{e['fn']} ({e['sha256']}) is not in the wheelhouse")
+            if not e.get("url"):
+                self.local_wheel(e)
 
     def text(self, url):
         """The text at url (kept for this run); not there (HTTP 404) → None."""
@@ -349,7 +383,7 @@ class Locker:
         os.makedirs(fl, exist_ok=True)
         for fn, b in self.built_index().items():
             dst = os.path.join(fl, fn)
-            if not os.path.exists(dst) and os.path.isfile(self.path(b["sha256"])):
+            if not os.path.exists(dst) and self.cached_size(b["sha256"]) is not None:
                 shutil.copyfile(self.path(b["sha256"]), dst)
 
     def build_pure(self, py, rv, req, index, fl, floor, tmp):
@@ -393,7 +427,7 @@ class Locker:
             b = dict(fn=fn, sha256=h, size=n, built_from=url, built_from_sha256=sh)
             os.makedirs(os.path.dirname(rec), exist_ok=True)
             C.atomic_write(rec, lock_text(b))
-        shutil.copyfile(self.path(b["sha256"]), os.path.join(fl, b["fn"]))
+        shutil.copyfile(self.local_wheel(b), os.path.join(fl, b["fn"]))
         return b
 
     def resolve(self, py, rv, reqs, index, no_deps, fl, floor, full, tmp):
@@ -462,7 +496,7 @@ class Locker:
     def torch_abi(self, e):
         if e.get("url"):
             e["sha256"], e["size"] = self.fetch(e["url"], e.get("sha256"))
-        with zipfile.ZipFile(self.path(e["sha256"])) as z:
+        with zipfile.ZipFile(self.local_wheel(e)) as z:
             for n in z.namelist():
                 if n.endswith("TorchConfig.cmake"):
                     m = re.search(r"_GLIBCXX_USE_CXX11_ABI=([01])", z.read(n).decode("utf-8", "replace"))

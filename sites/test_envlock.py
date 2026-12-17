@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -295,6 +296,33 @@ LOG = []
 lk = L.Locker(run=fake_run, get=fake_get, home=HOME, log=LOG.append, build_sdist=True)
 lk0 = L.Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None)  # no --build-sdist
 
+# Cache checks use only synthetic bytes and an injected offline downloader.
+cache_src = Path(d) / "cache-fixture"
+cache_src.write_bytes(b"wheel bytes!")
+cache_digest, cache_size = lk.store(cache_src)
+cache_file = Path(lk.path(cache_digest))
+tree_gets = []
+
+
+def restore_fixture(url, path):
+    tree_gets.append(url)
+    Path(path).write_bytes(cache_src.read_bytes())
+
+
+repair_locker = L.Locker(get=restore_fixture, home=HOME)
+url = "fixture://wheel"
+ok("a verified cache hit needs no download", repair_locker.fetch(url, cache_digest) == (cache_digest, cache_size)
+   and not tree_gets)
+cache_file.write_bytes(b"x" * cache_size)
+ok("same-size cache corruption is repaired from verified downloaded bytes", repair_locker.fetch(url, cache_digest) == (cache_digest, cache_size)
+   and tree_gets == [url] and cache_file.read_bytes() == cache_src.read_bytes())
+cache_file.write_bytes(b"x")
+local_record = dict(fn="fixture.whl", sha256=cache_digest, size=cache_size)
+ok("corrupt locally built wheel fails before a lock can reference it", "missing or corrupt" in
+   (raises(repair_locker.fetch_all, [local_record]) or "") and cache_file.read_bytes() == b"x")
+ok("a verified original local copy repairs a truncated cache entry", repair_locker.store(cache_src) == (cache_digest, cache_size)
+   and cache_file.read_bytes() == cache_src.read_bytes())
+
 # ---------- platforms ----------
 pl = L.pip_platforms("2.34")
 ok("manylinux ladder: from 2_34 down to 2_17 one by one, then manylinux2014, the old names and linux_x86_64",
@@ -463,7 +491,6 @@ ok("venv: no python, micromamba or conda of its own; pip resolves on the base's 
    and all(c[1][0] == py for c in CALLS if c[0] == "install"))
 ok("venv: the lock is one the build accepts", raises(EV.load_lock, "layer", "default") is None)
 ok("no lock for that variant of base → error", "lock base first" in (raises(lk.lock, "layer", "nope") or ""))
-from pathlib import Path
 bp, cp = Path(M.lock_path("base")), Path(M.lock_path("layer"))
 good_base, good_child = bp.read_bytes(), cp.read_bytes()
 try:
