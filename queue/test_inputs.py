@@ -337,10 +337,20 @@ RT = os.path.join(HERE, "run_task.sh")
 OUT = os.path.join(DATA, "jobs", "t")
 
 
-def rtask(inputs, local, **e):
+def rtask(inputs, local, *, manifest=None, read_dynamic=False, **e):
     args = ["command", "key=t/one", "env=stats", "out=jobs/t", "done=DONE", f"inputs={json.dumps(inputs)}",
             f"res={json.dumps(dict(local_inputs=local))}",
             'cmd=cat "$TASK_INPUTS_ROOT/in/ds1/dataset.json" > "$TASKQ_DATA/jobs/t/seen"; echo "$TASK_INPUTS_ROOT" > "$TASKQ_DATA/jobs/t/root"; touch "$TASKQ_DATA/jobs/t/DONE"']
+    if manifest:
+        import spec as S
+        values = S.parse_kv(args[1:])
+        if read_dynamic:
+            values["cmd"] = 'cat "$TASK_INPUTS_ROOT/in/dynamic.txt" > "$TASKQ_DATA/jobs/t/seen"; touch "$TASKQ_DATA/jobs/t/DONE"'
+        resolved = S.sendable(S.resolve(args[0], values))
+        resolved["input_manifest"] = manifest
+        # The worker must not re-evaluate this producer-side command.
+        resolved["inputs_cmd"] = "exit 2"
+        args = ["--spec", json.dumps(resolved)]
     envx = dict(os.environ, TASKQ_DATA=DATA, TASK_JOBTAG="t-1", TMPDIR=TMP, PATH=BIN + ":" + os.environ["PATH"], STAGE_KEEP_GB="0", **e)
     envx.pop("SLURM_JOB_ID", None)
     envx.update(e)
@@ -362,6 +372,26 @@ if envs_ok:
        and open(os.path.join(OUT, "seen")).read() == '{"a": 2}')
     r = rtask(["in/ds1"], 0, SLURM_JOB_ID="7", TASKQ_STAGE_ROOT=L7)
     ok("run_task.sh: task did not ask for local_inputs → read the data dir", r.returncode == 0 and open(os.path.join(OUT, "root")).read().strip() == DATA)
+
+    from hashlib import sha256
+    import proto
+    dynamic = os.path.join(DATA, "in", "dynamic.txt")
+    with open(dynamic, "w") as f:
+        f.write("pinned dynamic input")
+    body = json.dumps(["in/ds1/dataset.json", "in/dynamic.txt"]).encode()
+    manifest = f"{proto.INPUT_MANIFEST_DIR}/{sha256(body).hexdigest()}.json"
+    os.makedirs(os.path.dirname(os.path.join(DATA, manifest)), exist_ok=True)
+    with open(os.path.join(DATA, manifest), "wb") as f:
+        f.write(body)
+    for static in ([], ["in/ds1"]):
+        for local in (0, 1):
+            r = rtask(static, local, manifest=manifest, read_dynamic=True, SLURM_JOB_ID="7", TASKQ_STAGE_ROOT=L7)
+            ok("pinned dynamic inputs are available with or without static imports and local staging", r.returncode == 0
+               and open(os.path.join(OUT, "seen")).read() == "pinned dynamic input", (r.returncode, r.stderr))
+    os.unlink(dynamic)
+    r = rtask(["in/ds1"], 1, manifest=manifest, read_dynamic=True, SLURM_JOB_ID="7", TASKQ_STAGE_ROOT=L7)
+    ok("a missing pinned dynamic member prevents task launch even when the static input exists",
+       r.returncode == 4 and not os.path.exists(os.path.join(OUT, "DONE")), (r.returncode, r.stderr))
 
     blocked = os.path.join(T, "stage-blocked")
     os.mkdir(blocked, 0o700)

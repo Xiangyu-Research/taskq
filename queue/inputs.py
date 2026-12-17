@@ -7,13 +7,15 @@ node's local disk and copy the input files there in the background.
         private view under <root>/views/<task name>/ plus <root>/views/<task name>.todo.json and print the view root. Each view
         link points at the local copy <root>/data/<source version>/<rel> when it is usable, else at the original. Missing inputs → exit 4 with a
         count and examples on stderr.
+    inputs.py prepare-manifest <data dir> <task name> <local root or empty> <pinned list>
+        Use exact Store-resolved members instead of rerunning a dynamic input command.
     inputs.py copy <local root> <task name>
         Copy each listed file to <root>/data/<source version>/<rel> and repoint the view at it, keeping at least STAGE_KEEP_GB (default 300) GB
         free. Copies on one node are serialized by a lock; a failure keeps reading the original.
 A local copy is keyed by the source path and file version. Copies are read-only, with the original's size and precise mtime.
 Other jobs' matching copies are checked against the original before hard-linking. New copies are verified (MD5), fsynced and
 renamed without repointing any existing view at a new source version.
-Exit codes: 0 ok; 4 missing inputs; anything else = error (run_task.sh reads in place in that case).
+Exit codes: 0 ok; 4 missing inputs; anything else = the worker cannot confirm inputs and must not start.
 The local root and other jobs' dirs sit in a shared temp dir with predictable names: the root must be a private dir of this
 account (created 0700; one made by another account or a planted link means reading in place), and only this account's dirs are
 reused or removed.
@@ -325,7 +327,34 @@ def _copy(root, view, todo, matches, t0):
     return 0
 
 
+
+def manifest_inputs(data, manifest):
+    """Read a pinned Store-side inventory, reject corrupted or nonrelative members."""
+    import re
+    if not re.fullmatch(re.escape(proto.INPUT_MANIFEST_DIR) + r"/[0-9a-f]{64}\.json", manifest):
+        raise ValueError("invalid input list reference")
+    with open(os.path.join(data, manifest), "rb") as f:
+        raw = f.read()
+    if hashlib.sha256(raw).hexdigest() != os.path.basename(manifest).removesuffix(".json"):
+        raise ValueError("the pinned input list has changed")
+    paths = json.loads(raw)
+    if not isinstance(paths, list) or any(not isinstance(p, str) or any(x in ("", ".", "..") for x in p.split("/"))
+                                          or glob.has_magic(p) for p in paths):
+        raise ValueError("invalid entry in pinned input list")
+    return [os.path.join(data, p) for p in dict.fromkeys(paths)]
+
+
 def main(argv):
+    if argv[:1] == ["prepare-manifest"] and len(argv) == 5:
+        try:
+            paths = manifest_inputs(argv[1], argv[4])
+        except (OSError, ValueError) as e:
+            print(f"cannot read pinned task inputs: {e}", file=sys.stderr)
+            return proto.EXIT["run_unreadable"]
+        if not paths:
+            print(os.path.abspath(argv[1]))
+            return 0
+        return prepare(argv[1], argv[2], argv[3], paths)
     if argv[:1] == ["prepare"] and len(argv) >= 4:
         return prepare(argv[1], argv[2], argv[3], argv[4:])
     if argv[:1] == ["copy"] and len(argv) == 3:

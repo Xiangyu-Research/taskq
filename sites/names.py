@@ -4,6 +4,8 @@ dir becomes a view. A recipe's pick (recipes.py PICK) sends only the listed file
 (recipes.py VERIFY) checks fetched results on the store. An absolute input outside the store data dir goes under abs/<path> over
 there, and the param becomes {data}/abs/<path>."""
 import stat
+import hashlib
+import json
 import os
 import re
 import sys
@@ -174,7 +176,14 @@ def export(spec, root):
     bad = [(v, o) for v in views for o in os_ if C.under(v, o) or C.under(o, v)]
     if bad:
         raise RelayError(f"{spec['key']}: view {bad[0][0]} overlaps output {bad[0][1]} (syncing the view would delete results)")
-    return dict(params=remote["params"], files=files, texts={}, views=views, outs=os_, cleanup=os_,
+    texts = {}
+    if spec.get("inputs_cmd"):
+        body = json.dumps(sorted(seen), ensure_ascii=False, separators=(",", ":")).encode()
+        manifest = f"{P.INPUT_MANIFEST_DIR}/{hashlib.sha256(body).hexdigest()}.json"
+        # Send what the Store expanded, not a command that would be rerun near the worker.
+        remote = dict(S.sendable(remote), input_manifest=manifest)
+        texts[manifest] = body
+    return dict(params=remote["params"], files=files, texts=texts, views=views, outs=os_, cleanup=os_,
                 **({"spec": remote} if remote is not spec else {}))
 
 

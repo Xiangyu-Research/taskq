@@ -16,6 +16,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "sites"))
 import names as N  # noqa: E402
+import proto as P  # noqa: E402
 import recipes as R  # noqa: E402
 from taskq_api import RelayError, listed_inputs  # noqa: E402
 import spec as S  # noqa: E402
@@ -228,6 +229,10 @@ def test_infer():
     both = N.export(dict(sp, inputs=[f"{model}/plans.json", "raw/ext/B/inputs"]), ROOT)
     assert sorted(both["files"]) == sorted(ex["files"]) and sorted(both["views"]) == sorted(ex["views"]), both
     ok("inference export: inputs that its inputs_cmd lists too are sent once")
+    path = both["spec"]["input_manifest"]
+    assert set(json.loads(both["texts"][path])) == set(fm) and path == f"{P.INPUT_MANIFEST_DIR}/{hashlib.sha256(both['texts'][path]).hexdigest()}.json"
+    ok("the Store pins the exact deduplicated static and dynamic inputs for worker preflight")
+
 
     src = os.path.join(TMP, "infer_src")
     out = fake_pred(src, sp)

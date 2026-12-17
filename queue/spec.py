@@ -228,6 +228,9 @@ def _check(s, progress=True):
         raise SpecError(f"bad task name {s['key']!r}: {bad_key(s['key'])}")
     if "out" in s:
         _rel_ok(s["out"], "out")
+    if (manifest := s.get("input_manifest")) is not None and not (
+            isinstance(manifest, str) and re.fullmatch(re.escape(P.INPUT_MANIFEST_DIR) + r"/[0-9a-f]{64}\.json", manifest)):
+        raise SpecError("input_manifest must be a pinned TaskQ input list")
     if isinstance(s.get("done"), str):
         s["done"] = [s["done"]]
     if "done" in s and not (isinstance(s["done"], list) and s["done"] and all(isinstance(x, str) and x for x in s["done"])):
@@ -1019,6 +1022,8 @@ def shell_lines(s, data, repo=REPO):
     lines = [f"{V['key']}={shlex.quote(e['key'])}", f"{V['env']}={shlex.quote((envs_of(e) or [''])[0])}", f"{V['cmd']}={shlex.quote(e['cmd'])}",
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
+             f"TASK_INPUT_MANIFEST={shlex.quote(s.get('input_manifest') or '')}",
+             f"TASK_DYNAMIC_INPUTS={int(bool(s.get('inputs_cmd')))}",
              f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}",
              f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]
     return "\n".join(lines)

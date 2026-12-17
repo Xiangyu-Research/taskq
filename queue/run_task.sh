@@ -123,10 +123,16 @@ echo "$(ts) start: $TASK_KEY (env $TASK_ENV, log $LOG)"
 # from the consumer's slurm plugin) and the task's res.local_inputs, build a private view there and copy in the background
 # (queue/inputs.py). The command reads inputs from TASK_INPUTS_ROOT (same relative paths as the data dir)
 TASK_INPUTS_ROOT=$DATA CPID=
-if (( ${#TASK_INPUTS[@]} )); then
+if [[ -n ${TASK_INPUT_MANIFEST:-} ]] || (( ${#TASK_INPUTS[@]} )); then
     LROOT=
     [[ ${TASK_LOCAL:-0} == 1 && -n ${TASKQ_STAGE_ROOT:-} ]] && LROOT=$TASKQ_STAGE_ROOT
-    V=$(python3 "$HERE/inputs.py" prepare "$DATA" "$TASK_SAFE" "$LROOT" "${TASK_INPUTS[@]}" 2>> "$LOG"); rc=$?
+    if [[ -n ${TASK_INPUT_MANIFEST:-} ]]; then
+        V=$(python3 "$HERE/inputs.py" prepare-manifest "$DATA" "$TASK_SAFE" "$LROOT" "$TASK_INPUT_MANIFEST" 2>> "$LOG"); rc=$?
+    else
+        # Older placements may lack dynamic members. A partial private view would hide files already staged.
+        [[ ${TASK_DYNAMIC_INPUTS:-0} == 1 ]] && LROOT=
+        V=$(python3 "$HERE/inputs.py" prepare "$DATA" "$TASK_SAFE" "$LROOT" "${TASK_INPUTS[@]}" 2>> "$LOG"); rc=$?
+    fi
     if (( rc == TQ_EXIT_RUN_MISSING )); then
         echo "$(ts) not starting: $(tail -n 1 "$LOG")"
         exit "$TQ_EXIT_RUN_MISSING"

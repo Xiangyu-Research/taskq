@@ -145,6 +145,7 @@ STATE_IN_ROOT = {"taskq": ROOT["queue"]}  # everything else -> state/
 MANIFEST = "MANIFEST.json"     # fetched result: written last, only present when the fetch is complete (relay_transfer.py)
 RELAY_INBOX = ".relay_in"      # half-fetched results in the store data dir .relay_in/<safe key> (site_ops.py pull)
 MTIME_RES = 10 ** 9  # ns: a file counts as already there when its size matches and its mtime agrees to the whole second (cluster scratch filesystems keep whole seconds); sync/tunnel.py keeps a copy
+INPUT_MANIFEST_DIR = ".taskq-inputs"  # pinned dynamic input lists staged with their executor specs
 STAGE_DIR_PREFIX = "taskq_stage_"  # input copy on node-local disk $TMPDIR/taskq_stage_<job> (inputs.py, run_task.sh, consumers/slurm.py)
 GPU_PAD_FILES = (".mib", ".ready", ".start")
 # GPU pad and worker handshake in this account's private dir (0700): <GPU_PAD_DIR><uid>/<job>{.mib,.ready,.start} (gpu_pad_base)
