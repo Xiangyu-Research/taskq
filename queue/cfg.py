@@ -230,14 +230,30 @@ def use_config():
     return d
 
 
+def _state_from_project(path):
+    """Anchor a project declaration, but never silently split an existing legacy Hub database."""
+    if not path or path.startswith("~") or os.path.isabs(path):
+        return path
+    fixed = os.path.abspath(os.path.join(project_dir(), path))
+    old = os.path.abspath(path)
+    if (not os.environ.get("TASKQ_DB") and os.path.realpath(old) != os.path.realpath(fixed)
+            and os.path.lexists(os.path.join(old, P.DB))):
+        raise SystemExit(f"project state {path!r} resolves to {fixed}, but a legacy database exists in {old}. "
+                         "Use an absolute TASKQ_STATE for that database or migrate it before switching.")
+    return fixed
+
+
 def state_home():
     """The configured hub state dir (without expanding ~, ending in /)."""
-    return setting("state").rstrip("/") + "/"
+    base = setting("state")
+    if (project_conf() or {}).get("state"):
+        base = _state_from_project(base)
+    return base.rstrip("/") + "/"
 
 
 def local_state(*parts, expand=True):
     """Account state shared by local processes, independent of the executor root and the hub database."""
-    base = os.environ.get("TASKQ_STATE") or (project_conf() or {}).get("state") or P.path("state", expand=False)
+    base = os.environ.get("TASKQ_STATE") or _state_from_project((project_conf() or {}).get("state")) or P.path("state", expand=False)
     p = base.rstrip("/") + "/" + "/".join(parts)
     return os.path.expanduser(p) if expand else p
 

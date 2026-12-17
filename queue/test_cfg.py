@@ -242,6 +242,29 @@ ok("cfg.py state: TASKQ_STATE beats the state setting", r.stdout == os.path.join
 r = cfg_get(c1, "state", "taskq")
 ok("cfg.py state: no state setting -> the core default", r.stdout == os.path.join(HOME, ".taskq/hub/state/taskq") + "\n")
 
+rel_a = project("relative_state_a", 'state = "task-state"\n')
+rel_b = project("relative_state_b", 'state = "task-state"\n')
+nested = os.path.join(rel_a, "nested")
+os.makedirs(nested)
+def relative_state(cwd, project):
+    return query(cwd, HERE, "(cfg.db_path(),cfg.state('relay.lock'),cfg.local_state('serve'))",
+                 TASKQ_PROJECT=project, TASKQ_REPO=fixture.REPO, TASKQ_CONFIG=fixture.CONFIG)
+
+def under_project(project):
+    return repr(tuple(os.path.join(project, "task-state", k) for k in (proto.DB, "relay.lock", "serve")))
+
+ok("a project-relative state opens the same database, locks and local service paths from its root and a child",
+   relative_state(rel_a, rel_a) == relative_state(nested, rel_a) == under_project(rel_a))
+ok("two projects declaring the same state path cannot share state through a common working directory",
+   relative_state(T, rel_b) == under_project(rel_b) and relative_state(T, rel_a) != relative_state(T, rel_b))
+old_db = write(os.path.join(nested, "task-state", proto.DB), "existing isolated dummy database")
+refusal = relative_state(nested, rel_a)
+ok("an existing legacy database is neither changed nor silently abandoned", "legacy database exists" in refusal and
+   os.path.exists(old_db) and not os.path.exists(os.path.join(rel_a, "task-state", proto.DB)))
+ok("an explicit state override still takes precedence over a legacy conflict",
+   query(nested, HERE, "cfg.db_path()", TASKQ_PROJECT=rel_a, TASKQ_REPO=fixture.REPO, TASKQ_STATE=os.path.dirname(old_db))
+   == repr(old_db))
+
 # An existing account keeps one coherent hub state directory (locks, database and jobs).
 old_home = fixture.tmpdir()
 old_state = os.path.join(old_home, ".local/state/taskq")
