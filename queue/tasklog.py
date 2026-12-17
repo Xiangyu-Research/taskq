@@ -17,11 +17,14 @@ are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
 """
 import argparse
+import glob
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -53,13 +56,20 @@ def machine_of(job):
 
 
 def log_files(key, data):
-    """This task's part logs (proto.is_part_log)."""
-    return sorted(proto.part_files(data, proto.safe(key), "*.log"))
+    """Only history looks at ambiguous old filenames; parse verifies the header before showing them."""
+    safe = proto.safe(key)
+    standard = set(proto.part_files(data, safe, "*.log"))
+    stem = glob.escape(os.path.join(data, proto.TASK_LOGS, safe + proto.SAFE))
+    older = set(glob.iglob(stem + f"*_{proto.LOG_PART}[0-9]*.log"))
+    return sorted(standard | older)
 
 
 def parse(path, key, now=None):
     """One part log -> [parts] (proto.TASKLOG_ATTEMPT)."""
     out, cur = [], None
+    filename = os.path.basename(path)
+    safe = proto.safe(key)
+    legacy = not proto.is_part_log(filename, safe)
     try:
         log = open(path, errors="replace", opener=open_log)
     except OSError:
@@ -67,14 +77,16 @@ def parse(path, key, now=None):
     with log as f:
         for ln in f:
             ln = ln.rstrip("\n")
-            m = HEAD.match(ln)
+            m = HEAD.fullmatch(ln)
             if m:
                 cur = None
                 if m.group(3) != key:
                     continue
                 job, part = m.group(1), int(m.group(4))
                 job = job[:-len(f"_{part}")] if job.endswith(f"_{part}") else job
-                cur = dict(file=os.path.basename(path), path=path, job=job, machine=machine_of(job), host=m.group(2), part=part,
+                if legacy and filename != f"{safe}{proto.SAFE}{job}_{proto.LOG_PART}{part}.log":
+                    continue
+                cur = dict(file=filename, path=path, job=job, machine=machine_of(job), host=m.group(2), part=part,
                            env=m.group(5), code=m.group(6), start=m.group(7), end=None, last=m.group(7), state=None, exit=None, note=None)
                 out.append(cur)
                 continue
@@ -163,6 +175,36 @@ def show(r):
                   + (f"  ({j['label']})" if j.get("label") else ""))
 
 
+def active_tails(key, sites, now=None):
+    """Display only the still-assigned attempt, without querying an executor or exposing the claim."""
+    import taskq
+    import taskstate as TS
+
+    try:
+        ci = taskq.claim_info(key)
+        if not ci or not taskq.find_task(key) or taskq.stopped_info(key) is not None:
+            return
+        latest = taskq.claim_info(key) or {}
+    except (OSError, ValueError, sqlite3.DatabaseError, taskq.DiskError):
+        return
+    identity = lambda c: (c.get("assigned"), c.get("token"), c.get("since"))  # noqa: E731
+    if identity(ci) != identity(latest):
+        return
+    owner = dict(key=key, assigned=ci.get("assigned"), claim_token=ci.get("token"), state=proto.S_CLAIMED)
+    site = TS.claim_site(owner)
+    snap = TS.claim_snapshot(owner, sites)
+    if not snap or snap.get("state") != proto.S_CLAIMED or snap.get("claim_confirmed") is False:
+        return
+    row = sites[site]
+    captured = row.get("time")
+    if not isinstance(captured, (int, float)):
+        return
+    now = now or datetime.now()
+    label = "stale snapshot" if TS.stale_observation(row, now) else "snapshot"
+    for name, lines in ((row.get("tails") or {}).get(key) or {}).items():
+        yield site, name, lines, captured, label
+
+
 def run(key, data=None, as_json=False, prog="taskq log"):
     path = data_dir(data)
     if data and not os.path.isdir(path):
@@ -178,12 +220,11 @@ def run(key, data=None, as_json=False, prog="taskq log"):
                 import hubstate
             except ImportError:  # executor bundles have no hub database
                 return 0
-            for site, rec in hubstate.sites().items():
-                for name, lines in (rec.get("tails") or {}).get(key, {}).items():
-                    stamp = time.strftime("%F %T", time.localtime(rec["time"]))
-                    print(f"\n{site}  {name}  (snapshot {stamp})")
-                    for line in lines:
-                        print(f"  | {line}")
+            for site, name, lines, captured, label in active_tails(key, hubstate.sites()):
+                stamp = time.strftime("%F %T", time.localtime(captured))
+                print(f"\n{site}  {name}  ({label} {stamp})")
+                for line in lines:
+                    print(f"  | {line}")
     return 0
 
 

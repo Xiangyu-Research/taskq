@@ -77,10 +77,19 @@ def add(source, msg, db=None, **kw):
     add_many([_row(source, msg, **kw)], db)
 
 
+class KeyedLine(str):
+    """A printable execution message carrying its exact task identity into the event log."""
+
+    def __new__(cls, text, key):
+        obj = super().__new__(cls, text)
+        obj.key = key
+        return obj
+
+
 def lines(source, msgs, db=None, **kw):
     """Several lines of text from one source at the same moment."""
     now = time.time()
-    add_many([_row(source, m, t=now, **kw) for m in msgs], db)
+    add_many([_row(source, m, t=now, **(dict(kw, key=m.key) if isinstance(m, KeyedLine) else kw)) for m in msgs], db)
 
 
 def flush(db):
@@ -250,7 +259,9 @@ def query(db, since=None, until=None, key=None, site=None, source=None, kind=Non
     if key:
         terms.append(("(key=? OR (key IS NULL AND instr(msg, ?)>0))", (key, key)))
     pat = re.compile(grep) if grep else None
-    kpat = re.compile(re.escape(key) + r"(?![\w/])") if key else None
+    # Null-key legacy rows may contain prose, not just standalone keys.
+    # A separator followed by more text is part of a longer token; sentence commas and periods are fine.
+    kpat = re.compile(r"(?<![\w/_.+@,-])" + re.escape(key) + r"(?![\w/_+@-]|[.,](?=\S))") if key else None
     rows = _select(db, f"SELECT id,{','.join(COLS)} FROM log", terms, "t DESC, id DESC")
     out = []
     for r in rows:

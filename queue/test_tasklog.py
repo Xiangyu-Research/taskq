@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from testdata import fixture  # noqa: E402
@@ -70,6 +71,9 @@ EV.add("relay", f"site-res claimed {KEY}/x (not counted)", t=_t(2026, 11, 1, 9, 
 EV.add("advance", f"queued fetch: {KEY}", key=KEY, t=_t(2026, 10, 31, 8, 0, 0))
 EV.add("note", "looked at it", key=KEY, kind="fix", t=_t(2026, 11, 2, 9, 0, 0))
 EV.add("note", "other task", key=KEY + "/x")
+for q in ("more/" + KEY, "prefix" + KEY, KEY + "-extra", KEY + ".suffix", KEY + ",后缀"):
+    EV.add("relay", f"fixture event for {q} (other task)")
+
 JD = cfg.state(proto.JOBS)
 private_fixture = "synthetic-internal-history-marker"
 J1 = jobs.start(JD, f"relay_fetch:{KEY}", f"exit 3 # {private_fixture}", step="relay_fetch", key=KEY, to="site-res",
@@ -118,12 +122,38 @@ p = subprocess.run([sys.executable, tq, "log", KEY, "--data", D, "--json"], capt
 j = json.loads(p.stdout) if p.returncode == 0 else {}
 ok("taskq log --json", p.returncode == 0 and len(j.get("attempts", [])) == 8 and j["data"] == D, p.stderr[-300:])
 import hubstate  # noqa: E402
-hubstate.put_site("site-res", dict(time=time.time(), tails={KEY: {"job.log": ["live step 9"]}, "another": {"b": ["private"]}}))
+import taskq
+claim_token = "synthetic-current-log-fixture"
+with taskq.Lock():
+    taskq.write_tasks([dict(key=KEY, order=1, nice=0, added="fixture", recipe="toy", params={})])
+    taskq.ST().claim_new(KEY, dict(assigned="site-res", worker="site-res", since=time.time(), token=claim_token))
+captured = time.time()
+active = dict(time=captured, tasks={KEY: dict(state=proto.S_CLAIMED, claim_token=claim_token)},
+              tails={KEY: {"job.log": ["live step 9"]}, "another": {"b": ["private"]}})
+old = dict(time=captured, tasks={KEY: dict(state=proto.S_CLAIMED, claim_token="previous-fixture")},
+           tails={KEY: {"other.log": ["previous attempt only"]}})
+hubstate.put_site("site-res", active)
+hubstate.put_site("site-slurm", old)
 env["TASKQ_DATA"] = D
+env["TASKQ_MACHINE"] = "hub"
 p = subprocess.run([sys.executable, tq, "log", KEY], capture_output=True, text=True, env=env)
 ok("taskq log without --data: refused (taskq show --log is the everyday form)", p.returncode == 2 and "--data" in p.stderr, p.stderr)
 p = subprocess.run([sys.executable, tq, "show", KEY, "--log"], capture_output=True, text=True, env=env)
-ok("show --log includes the Hub snapshot for this key only", "live step 9" in p.stdout and "private" not in p.stdout)
+ok("show --log includes the matching current Hub snapshot only", "live step 9" in p.stdout
+   and "private" not in p.stdout and "previous attempt only" not in p.stdout and claim_token not in p.stdout, p.stdout)
+stale = dict(active, time=captured - proto.SITE_FRESH - 2)
+ok("a matching older snapshot is marked stale", list(L.active_tails(KEY, {"site-res": stale}))[0][-1] == "stale snapshot")
+ok("the same executor's earlier token does not become the current tail", not list(L.active_tails(KEY, {"site-res": old})))
+ok("an empty replacement snapshot clears previous tails", not list(L.active_tails(KEY, {"site-res": dict(active, tails={})})))
+ok("a tokenless site observation is not trusted for a modern claim", not list(L.active_tails(KEY, {"site-res":
+   dict(active, tasks={KEY: dict(state=proto.S_CLAIMED)})})))
+with patch.object(taskq, "claim_info", return_value={"assigned": "site-res", "since": captured}):
+    ok("an old task and executor both without a token still match", bool(list(L.active_tails(KEY, {"site-res":
+       dict(active, tasks={KEY: dict(state=proto.S_CLAIMED)})}))))
+    ok("a modern site observation is not trusted for an old tokenless claim", not list(L.active_tails(KEY, {"site-res": active})))
+with patch.object(taskq, "claim_info", return_value=None):
+    ok("a released task no longer prints a prior executor tail", not list(L.active_tails(KEY, {"site-res": active})))
+
 local = subprocess.run([sys.executable, tq, "show", KEY, "--log", "--data", D], capture_output=True, text=True, env=env)
 ok("show --log --data is local only", local.returncode == 0 and "live step 9" not in local.stdout)
 ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 parts" in p.stdout and "part 2  job site-res-gpu1-202611030900 (res)" in p.stdout
@@ -150,6 +180,27 @@ try:
 finally:
     jobs.stop(JD, running)
 
+EV.lines("relay", [EV.KeyedLine("fixture event whose text has no duplicate task key", KEY)])
+EV.add("relay", f"legacy event for {KEY}, see the original fixture")
+EV.add("relay", f"legacy group: ({KEY}) and (other/task/0)")
+with DB.connect(ro=True) as c:
+    observed = EV.query(c, key=KEY)
+    ok("historical events use explicit key or complete legacy tokens without confusing longer keys",
+       not any("other task" in x["msg"] for x in observed)
+       and any(x["key"] == KEY and "fixture event whose text" in x["msg"] for x in observed)
+       and any("legacy event" in x["msg"] for x in observed) and any("legacy group" in x["msg"] for x in observed))
+
+
+taskq.ST().claim_drop(KEY)
+legacy = "node__old_job"
+comma = "demo/有,逗号/0"
+write(f"{S}__{legacy}_part7.log", head(legacy, 7))
+write(f"{S}__child__{legacy}_part7.log", head(legacy, 7, key=KEY + "/child"))
+write(f"{proto.safe(comma)}__{legacy}_part9.log", head(legacy, 9, key=comma))
+ok("read-only history distinguishes a legacy job tag from a longer task's filename",
+   [(a["job"], a["part"]) for a in L.attempts(KEY, D) if a["job"] == legacy] == [(legacy, 7)])
+ok("part headers accept a legal comma-bearing task key",
+   [(a["job"], a["part"]) for a in L.attempts(comma, D)] == [(legacy, 9)])
 p = subprocess.run([sys.executable, tq, "retry", KEY], capture_output=True, text=True, env=dict(env, TASKQ_MACHINE="hub"))
 remaining = {j["id"] for j in jobs.jobs(JD)}
 ok("retry removes only the named task's transfer failure, not backup, build, or untyped records sharing the key",

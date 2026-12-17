@@ -878,7 +878,7 @@ def is_ws_env(name):
 # ---------------- one task's history (taskq show --log, queue/tasklog.py) ----------------
 # first line of each part in a part log (run_task.sh writes): job_part @ host, task=key, part N, env E, code C, start time
 LOG_HEAD_FMT = "job %s @ %s, task=%s, part %s, env %s, code %s, %s"  # printf format: job, host, key, part, env, code, start
-LOG_HEAD = r"job (\S+) @ ([^,]+), task=([^,]*), part (\d+), env ([^,]*), code ([^,]*), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+LOG_HEAD = r"job (\S+) @ ([^,]+), task=(.*?), part (\d+), env ([^,]*), code ([^,]*), (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
 # lines after the header (tasklog.py reads):
 LOG_ENDED_FMT = "command ended (exit %s), %s"  # command, exit code, rest
 LOG_ENDED_RE = r"command ended \(exit (-?\d+)\), (.*)"

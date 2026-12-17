@@ -861,7 +861,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 if r is None or r[0]:
                     msgs.append(f"{L} did not claim {k}: {RM.queue_error(r)}")
                     continue
-                msgs.append(f"{L} claimed {k} (nice {a['nice']})")
+                msgs.append(events.KeyedLine(f"{L} claimed {k} (nice {a['nice']})", k))
                 tokens[k] = token
                 if k in rows:
                     rows[k].update(worker=name, assigned=name, state="claimed", claim_token=token)
@@ -869,10 +869,10 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
             if transfer := TRANSFERS.get(op):
                 doing = transfer.doing.format(key=k, label=L)
                 job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"))
-                msgs.append(transfer.started.format(key=k, label=L, doing=doing, job=job))
+                msgs.append(events.KeyedLine(transfer.started.format(key=k, label=L, doing=doing, job=job), k))
             elif op == "abandon":
                 RT.abandon(name, k, a["token"], a["staged"])
-                msgs.append(f"retired an unqueued stage of {k} on {L}")
+                msgs.append(events.KeyedLine(f"retired an unqueued stage of {k} on {L}", k))
             elif op == "drop":
                 try:
                     expected = a.get("placement")
@@ -887,7 +887,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                     msgs.append(f"failed to drop {k} on {L} ({err})")
                     kept.add(k)
                 else:
-                    msgs.append(f"dropped the task and results for {k} on {L}")
+                    msgs.append(events.KeyedLine(f"dropped the task and results for {k} on {L}", k))
             elif op == "envbuild":
                 import envs_cli
                 try:
