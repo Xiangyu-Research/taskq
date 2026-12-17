@@ -120,7 +120,7 @@ class FileStore(Records):
         return out, bad
 
     def write_tasks(self, recs, *, guard=nullcontext):
-        atomic_write(self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), guard=guard)
+        atomic_write(self.where(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), mode=0o600, guard=guard)
 
     # ---- claims ----
     def _cd(self, key):
@@ -167,11 +167,11 @@ class FileStore(Records):
         """Make the claim unless one exists -> made?"""
         d = self._cd(key)
         try:
-            os.makedirs(os.path.dirname(d), exist_ok=True)
-            os.mkdir(d)
+            os.makedirs(os.path.dirname(d), mode=0o700, exist_ok=True)
+            os.mkdir(d, mode=0o700)
         except FileExistsError:
             return False
-        write_json(os.path.join(d, proto.CLAIM_INFO), info, indent=None)
+        write_json(os.path.join(d, proto.CLAIM_INFO), info, indent=None, mode=0o600)
         return True
 
     def claim_clear(self, key):
@@ -186,7 +186,7 @@ class FileStore(Records):
         return True
 
     def claim_put(self, key, info):
-        write_json(os.path.join(self._cd(key), proto.CLAIM_INFO), info, indent=None)
+        write_json(os.path.join(self._cd(key), proto.CLAIM_INFO), info, indent=None, mode=0o600)
 
     def claim_drop(self, key):
         d = self._cd(key)
@@ -211,12 +211,8 @@ class FileStore(Records):
             return None
 
     def put(self, kind, key, text):
-        os.makedirs(self.path(Q[kind]), exist_ok=True)
-        if kind in ("failtail", "skips"):
-            atomic_write(self.path(Q[kind], safe(key)), text)
-            return
-        with open(self.path(Q[kind], safe(key)), "w", encoding="utf-8") as f:
-            f.write(text)
+        os.makedirs(self.path(Q[kind]), mode=0o700, exist_ok=True)
+        atomic_write(self.path(Q[kind], safe(key)), text, mode=0o600)
 
     def drop(self, kind, key):
         try:
@@ -232,8 +228,14 @@ class FileStore(Records):
             return set()
 
     def add_line(self, kind, key, line):
-        os.makedirs(self.path(Q[kind]), exist_ok=True)
-        with open(self.path(Q[kind], safe(key)), "a", encoding="utf-8") as f:
+        os.makedirs(self.path(Q[kind]), mode=0o700, exist_ok=True)
+        path = self.path(Q[kind], safe(key))
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a", encoding="utf-8") as f:
+            current = os.fstat(f.fileno())
+            if current.st_uid != os.getuid():
+                raise PermissionError(f"{path}: queue record belongs to a different account")
+            if current.st_mode & 0o077:
+                os.fchmod(f.fileno(), current.st_mode & 0o600)
             f.write(line + "\n")
 
     def lines(self, kind, key=None):

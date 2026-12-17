@@ -116,10 +116,10 @@ class Lock:
         self.done = threading.Event()
 
     def __enter__(self):
-        os.makedirs(TQ, exist_ok=True)
+        os.makedirs(TQ, mode=0o700, exist_ok=True)
         for _ in range(self.tries):
             try:
-                os.mkdir(self.d)
+                os.mkdir(self.d, mode=0o700)
             except FileExistsError:
                 try:
                     old = self._ident(self.d)
@@ -621,6 +621,18 @@ def claim_state(key, age, ci=_OBSERVE_CLAIM):
     return "stale", f"claim by job {ci.get('worker')} expired"
 
 
+def unknown_file_controls(key):
+    """An empty mark and a failed control-record read carry different meaning for assignment."""
+    if _DB is not None:
+        return False
+    try:
+        for kind in ("stopped", "inputs", "failtail"):
+            ST().get(kind, key, strict=True)
+    except (OSError, ValueError):
+        return True
+    return False
+
+
 # ---------------- on an executor: claim, heartbeat, release ----------------
 def _claim(a, pick):
     """Claim the first free / stale task in order for which pick(t) is not None -> (exit code, pick result)."""
@@ -632,6 +644,7 @@ def _claim(a, pick):
     if why:  # the state here is not in this code's on-disk format (self migrate has not reached it): claim nothing, as when paused
         print(why, file=sys.stderr)
         return PAUSED, None
+    blocked = None
     busy_ahead = 0  # ahead of us and just stopped (log updated in the last 15 minutes, unclaimed)
     try:  # outside the lock: reading every task's files takes long, and claims are checked again under the lock below
         checked = {t["key"]: t for t in read_tasks()}
@@ -656,14 +669,9 @@ def _claim(a, pick):
             out = pick(t)
             if out is None:
                 continue
-            if _DB is None:
-                try:
-                    # Display can cope with unavailable marks. A new claim
-                    # must not treat an unreadable stop, input, or failure as absent.
-                    for mark in ("stopped", "inputs", "failtail"):
-                        ST().get(mark, t["key"], strict=True)
-                except (OSError, ValueError):
-                    return _err(f"{t['key']}: could not read queue control records", PAUSED), None
+            if unknown_file_controls(t["key"]):
+                blocked = blocked or t["key"]
+                continue
             if busy_ahead >= a.free_slots and time.time() < a.patience_until:
                 return WAIT, None  # keep the slot for an earlier task; wait until its log is older than 15 minutes
             with _commit(t["key"], claim_info(t["key"])):
@@ -680,6 +688,8 @@ def _claim(a, pick):
                     a.claim_key = None
                     continue
             return 0, out
+    if blocked:
+        return _err(f"{blocked}: could not read queue control records; retry after storage recovers", PAUSED), None
     return NOTHING, None
 
 
@@ -1048,6 +1058,8 @@ def cmd_take(a):
             return NOTHING
         ci = claim_info(a.key)
         mine = bool(ci and ci.get("assigned")) and owns(ci, a)
+        if not mine and unknown_file_controls(a.key):
+            return _err(f"{a.key}: could not read queue control records", PAUSED)
         if not mine and (why := assignment_block(a.worker)):
             return _err(f"{a.key}: not assigning: {why}", PAUSED)
         if ci and ci.get("assigned") and not mine:
@@ -1577,6 +1589,8 @@ def _status(tasks, full, snapshot):
         f = F.get(t["key"])
         ci = claim_info(t["key"])
         st, note = state(t, f, ci)
+        if st in (proto.S_FREE, proto.S_STALE) and unknown_file_controls(t["key"]):
+            st, note = proto.S_BAD, "queue control record unreadable; retry after storage recovers"
         ci = ci or {}
         row = dict(t, spec=specs[t["key"]], state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                    assigned=ci.get("assigned"), beat=ci.get("beat"))

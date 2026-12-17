@@ -224,8 +224,8 @@ def pass_lock_path():
     return os.path.join(_cfg().state("health"), _proto().PASS + ".lock")
 
 
-def write_json(path, obj, indent=1):
-    atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=indent))
+def write_json(path, obj, indent=1, *, mode=0o666):
+    atomic_write(path, json.dumps(obj, ensure_ascii=False, indent=indent), mode=mode)
 
 
 def sha256(path):

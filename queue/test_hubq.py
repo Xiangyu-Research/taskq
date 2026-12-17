@@ -488,4 +488,52 @@ with patch.object(taskq, "_DB", fate_store):
        not taskq.stop_if_assignment(key, "site-A", original, added, "a replay") and
        (taskq.stopped_info(key) or "").endswith("normal worker time limit"))
 
+import stat  # noqa: E402
+private_root = os.path.join(T, "private-file-queue")
+shared_data_mode = stat.S_IMODE(os.stat(DATA).st_mode)
+prev_umask = os.umask(0)
+try:
+    private = ("file", private_root)
+    assert tq(private, *toy(0))[0] == 0
+    key = status(private)["tasks"][0]["key"]
+    assert tq(private, "take", "--worker", "site-A", key)[0] == 0
+    assert tq(private, "beat", "--worker", "site-A", key)[0] == 0
+    assert tq(private, "stop", "--why", "normal pause", key)[0] == 0
+    files = taskq.qstore.FileStore(private_root)
+    files.add_line("skips", key, "synthetic")
+    assert tq(private, "set-nice", "--nice", "2", key)[0] == 0
+finally:
+    os.umask(prev_umask)
+mode = lambda path: stat.S_IMODE(os.stat(path).st_mode)
+claim = files._cd(key)
+ok("new queue, claim, and stop directories are owner-only even under a permissive process umask",
+   all(mode(path) == 0o700 for path in (private_root, os.path.dirname(claim), claim, files.path(proto.QUEUE["stopped"]))))
+ok("queue rewrite, heartbeat and control records use owner-only files without touching shared data modes",
+   all(mode(path) == 0o600 for path in (files.where(), os.path.join(claim, proto.CLAIM_INFO),
+                                       files.path(proto.QUEUE["stopped"], proto.safe(key)), files.path(proto.QUEUE["skips"], proto.safe(key))))
+   and mode(DATA) == shared_data_mode)
+
+unknown_root = os.path.join(T, "unknown-file-mark")
+unknown_queue = ("file", unknown_root)
+assert tq(unknown_queue, *toy(0))[0] == tq(unknown_queue, *toy(1))[0] == 0
+owner, peer = sorted(t["key"] for t in status(unknown_queue)["tasks"])
+unknown_files = taskq.qstore.FileStore(unknown_root)
+marker = unknown_files.path(proto.QUEUE["stopped"], proto.safe(owner))
+os.makedirs(marker)
+ok("a local unreadable control is visible without guessing whether the task may run",
+   any(t["key"] == owner and t["state"] == proto.S_BAD and "unreadable" in t["note"] for t in status(unknown_queue)["tasks"]))
+rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
+ok("the next worker skips only the task with unknown controls and claims a healthy peer", rc == 0 and out.startswith(peer + "\n")
+   and unknown_files.claim(owner) is None, out)
+rc, out = tq(unknown_queue, "take", "--worker", "site-res", owner)
+ok("one-off take refuses rather than ignoring an unreadable control", rc == taskq.PAUSED and unknown_files.claim(owner) is None)
+os.rmdir(marker)
+with open(marker, "wb") as f:
+    f.write(b"\xff")
+rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
+ok("with no healthy task eligible, malformed UTF-8 gives a retryable paused result", rc == taskq.PAUSED and unknown_files.claim(owner) is None, out)
+os.unlink(marker)
+rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
+ok("normal reads allow the original task to be claimed after recovery", rc == 0 and out.startswith(owner + "\n"), out)
+
 fixture.finish()
