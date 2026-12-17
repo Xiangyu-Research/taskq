@@ -49,6 +49,8 @@ H_DATA_SIG, H_EOF, H_CANCEL = "X-Sig", "X-Eof", "X-Cancel"
 WAIT = int(os.environ.get("TASKQ_AGENT_WAIT", 25))  # seconds a long poll may hang on the hub (well inside Cloudflare's 100)
 ALIVE_EVERY = float(os.environ.get("TASKQ_AGENT_ALIVE", 10))  # seconds between reports of running commands
 SKEW = 900  # a command older than this (by the hub's clock) is refused: a replay, or the caller gave up long ago
+OUTPUT_IDLE = 30  # seconds allowed without acknowledgement for one output chunk
+RESULT_IDLE = 45  # maximum wait before freeing a finished command
 CHUNK = 8 << 20  # most bytes per request (Cloudflare refuses bodies over 100 MB)
 MARK = "# taskq-agent"
 CATCHUP = 600  # seconds: after a gap (agent down, machine asleep), clock entries due within this long still run, once each
@@ -159,7 +161,8 @@ class Command:
         self.a, self.id, self.cmd = agent, spec["id"], spec["cmd"]
         self.p = None
         self.cancelled = False
-        self.input_failed = False
+        self.input_failed = self.output_failed = False
+        self.interrupted = threading.Event()
 
     def confirmed(self):
         """Only the still-live caller for this exact command may authorize launch."""
@@ -182,6 +185,7 @@ class Command:
 
     def kill(self):
         self.cancelled = True
+        self.interrupted.set()
         if self.p is None or self.p.poll() is not None:
             return
         for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
@@ -236,46 +240,74 @@ class Command:
             except OSError:
                 pass
 
+    def send_output(self, stream, off, data):
+        """Retry only the same unacknowledged chunk; never turn a gap into success."""
+        until = time.monotonic() + OUTPUT_IDLE
+        while not self.cancelled:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                st, _, _ = self.a.http.call("POST", "/out/%s?s=%s&off=%d" % (self.id, stream, off),
+                                            body=data, timeout=min(4, remaining / 2))
+            except (OSError, http.client.HTTPException):
+                st = 503
+            if st == 200:
+                return
+            if st in (404, 410):
+                raise OSError("the caller no longer accepts output (HTTP %d)" % st)
+            if st not in (408, 425, 429) and st < 500:
+                raise OSError("incomplete output at %d (HTTP %d)" % (off, st))
+            if self.interrupted.wait(min(2, max(0, until - time.monotonic()))):
+                break
+        raise OSError("output delivery at %d was not confirmed" % off)
+
     def drain(self, f, stream):
         fd, off = f.fileno(), 0
-        while True:
-            b = bytearray(os.read(fd, 1 << 16))
-            if not b:
-                return
-            while len(b) < CHUNK and select.select([fd], [], [], 0.05)[0]:  # take what is already there: fewer, larger requests
-                more = os.read(fd, min(1 << 20, CHUNK - len(b)))
-                if not more:
-                    break
-                b.extend(more)
-            while True:
-                try:
-                    st, _, _ = self.a.http.call("POST", "/out/%s?s=%s&off=%d" % (self.id, stream, off), body=b, timeout=120)
-                    if st == 200:
+        try:
+            while not self.cancelled:
+                if not select.select([fd], [], [], 0.2)[0]:
+                    continue
+                b = bytearray(os.read(fd, 1 << 16))
+                if not b:
+                    return
+                while len(b) < CHUNK and select.select([fd], [], [], 0.05)[0]:
+                    more = os.read(fd, min(1 << 20, CHUNK - len(b)))
+                    if not more:
                         break
-                    if st in (404, 409, 410):  # the hub forgot it: keep reading so the command is not blocked on a full pipe
-                        b = b""
+                    b.extend(more)
+                self.send_output(stream, off, b)
+                off += len(b)
+        except OSError as e:
+            self.output_failed = True
+            log("%s: %s" % (self.id, e))
+            self.kill()
+        finally:
+            f.close()
+
+    def finish(self, drains):
+        try:
+            for t in drains:
+                t.join()
+            rc = self.p.wait()
+            if self.input_failed or self.output_failed or self.cancelled:
+                rc = 255
+            rc = 128 - rc if rc < 0 else rc  # killed by a signal: like a shell reports it
+            until = time.monotonic() + RESULT_IDLE
+            while True:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    st, _, _ = self.a.http.call("POST", "/done/%s?rc=%d" % (self.id, rc),
+                                                timeout=min(4, remaining / 2))
+                    if st in (200, 404, 410):
                         break
                 except (OSError, http.client.HTTPException):
                     pass
-                time.sleep(2)
-            off += len(b)
-
-    def finish(self, drains):
-        for t in drains:
-            t.join()
-        rc = self.p.wait()
-        if self.input_failed or self.cancelled:
-            rc = 255
-        rc = 128 - rc if rc < 0 else rc  # killed by a signal: like a shell reports it
-        for _ in range(100):
-            try:
-                st, _, _ = self.a.http.call("POST", "/done/%s?rc=%d" % (self.id, rc), timeout=60)
-                if st in (200, 404, 410):
-                    break
-            except (OSError, http.client.HTTPException):
-                pass
-            time.sleep(3)
-        self.a.forget(self.id)
+                time.sleep(min(3, max(0, until - time.monotonic())))
+        finally:
+            self.a.forget(self.id)
 
 
 class Agent:
@@ -302,30 +334,41 @@ class Agent:
     def info(self):
         return json.dumps(dict(sha=self.sha, host=self.host, pid=os.getpid(), py=sys.version.split()[0], running=len(self.running)))
 
+    def report_alive(self):
+        with self.lock:
+            ids = list(self.running)
+        st, _, b = self.http.call("POST", "/alive", body=json.dumps(ids).encode(), timeout=60,
+                                 headers={H_INFO: self.info()})
+        if st != 200:
+            return
+        record = json.loads(b.decode())
+        cancel = record.get("cancel", []) if isinstance(record, dict) else None
+        if not isinstance(cancel, list) or any(not isinstance(cid, str) for cid in cancel):
+            raise ValueError("invalid heartbeat acknowledgement")
+        with self.lock:
+            commands = [(cid, self.running[cid]) for cid in set(cancel) if cid in self.running]
+        for cid, c in commands:
+            log("%s: the hub side gave up, stopping it" % cid)
+            threading.Thread(target=c.kill, daemon=True).start()
+
     def alive_loop(self):
         while True:
             time.sleep(ALIVE_EVERY)
-            with self.lock:
-                ids = list(self.running)
             try:
-                st, _, b = self.http.call("POST", "/alive", body=json.dumps(ids).encode(), timeout=60,
-                                          headers={H_INFO: self.info()})
-                if st == 200:
-                    for cid in json.loads(b.decode()).get("cancel", []):
-                        c = self.running.get(cid)
-                        if c:
-                            log("%s: the hub side gave up, stopping it" % cid)
-                            threading.Thread(target=c.kill, daemon=True).start()
+                self.report_alive()
             except (OSError, http.client.HTTPException, ValueError):
                 pass
 
     def accept(self, spec):
-        cid = spec.get("id", "")
+        if not isinstance(spec, dict) or any(not isinstance(spec.get(k), str) or not spec[k]
+                                               for k in ("id", "cmd", "ts", "sig")):
+            raise ValueError("invalid command offer")
+        cid = spec["id"]
         if not hmac.compare_digest(spec.get("sig", ""), sign(self.key, "cmd", self.m, cid, spec.get("ts", ""), spec.get("cmd", ""))):
             log("%s: bad signature, refused" % cid)
             return
         now = time.time()
-        if abs(now - float(spec["ts"])) > SKEW or cid in self.seen:
+        if not -SKEW <= float(spec["ts"]) - now <= SKEW or cid in self.seen:
             log("%s: too old or already run, refused" % cid)
             return
         self.seen = {k: v for k, v in self.seen.items() if now - v < 2 * SKEW}
@@ -347,6 +390,8 @@ class Agent:
     def update(self, want):
         """The hub has another agent.py (sha want): fetch it, check it, install it (code_path) and exec it. Only when idle."""
         st, h, b = self.http.call("GET", "/code", timeout=120)
+        if st in (408, 425, 429) or st >= 500:
+            raise OSError("agent update temporarily unavailable (HTTP %s)" % st)
         if st != 200 or sha256(b) != want or not hmac.compare_digest(h.get(H_DATA_SIG.lower(), ""), sign(self.key, "code", self.m, want)):
             log("update to %s refused (status %s, digest or signature wrong)" % (want[:12], st))
             return False
@@ -366,7 +411,7 @@ class Agent:
     def loop(self):
         threading.Thread(target=self.alive_loop, daemon=True).start()
         threading.Thread(target=clock_loop, args=(self.m,), daemon=True).start()
-        pause, refused = 1, None
+        pause, refused, update_after = 1, None, 0
         log("agent %s up (pid %d, sha %s, hub %s)" % (self.m, os.getpid(), self.sha[:12], self.url))
         while True:
             try:
@@ -376,19 +421,29 @@ class Agent:
                 time.sleep(pause)
                 pause = min(2 * pause, 30)
                 continue
-            pause = 1
             if st == 403:
                 log("the hub refused this agent's signature (key changed?), retrying in 60s")
                 time.sleep(60)
                 continue
-            if st == 200:
-                self.accept(json.loads(b.decode()))
-            elif st != 204:
-                time.sleep(5)
+            try:
+                if st == 200:
+                    self.accept(json.loads(b.decode()))
+                elif st != 204:
+                    raise OSError("unexpected poll response (HTTP %s)" % st)
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                log("agent control reply unavailable (%s), retrying in %ds" % (e, pause))
+                time.sleep(pause)
+                pause = min(2 * pause, 30)
+                continue
+            pause = 1
             want = h.get(H_CODE.lower())
-            if want and want != self.sha and want != refused and not self.running:
-                if not self.update(want):
-                    refused = want
+            if want and want != self.sha and want != refused and not self.running and time.monotonic() >= update_after:
+                try:
+                    if self.update(want) is False:
+                        refused = want
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    log("agent update deferred (%s)" % e)
+                    update_after = time.monotonic() + 15
 
 
 # ---------------- clock ----------------
