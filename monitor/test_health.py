@@ -197,6 +197,15 @@ ok("gather: job status is collected on the store (site_ops collect), filed under
    {repr(c) for c in calls if c[0] == "store_op"} == {repr(("store_op", "collect", ["specs", "wait"]))} and g["src"] == {"hub": COLLECTED})
 
 
+with patch.dict(H.M.MACHINES["hub"], {"scheduler": "resident", "root": os.path.join(HJ, "resident-fixture")}):
+    for advertised, expected in (("JOBS|" + json.dumps(RES_JOBS), RES_JOBS), ("JOBS|[]", []), ("JOBS|", None)):
+        with patch.object(H, "run_on", return_value=(0, "BOOT|2026-10-01 08:00:00\n" + advertised + "\n")):
+            g = H.gather()
+        ok("co-located worker history remains independent of the Hub background job history",
+           g["worker_jobs"]["hub"] == expected
+           and any(j["id"] == hj and j["name"] == f"relay_fetch:{MEN0}" and j["state"] == "done" for j in g["jobs"]["hub"]),
+           (g["jobs"], g["worker_jobs"]))
+
 with patch.object(H.RM, "store_op", side_effect=RuntimeError("timeout")):
     g = H.gather()
 ok("gather: collection on the store failed -> record the reason, report collect (not machine down: relay still swaps its bundle), no error",
