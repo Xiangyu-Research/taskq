@@ -238,6 +238,26 @@ with ThreadPoolExecutor(6) as pool:
         one = web.Documents(D, CMD, live=LIVEF)
         list(pool.map(lambda i: one.get("slow", [("t", "0.2"), ("i", str(i))]), range(3)))
 ok("at most API_BUILDS documents are made at once; the others wait their turn", runs() == "sesese")
+gate_entered, gate_release = web.threading.Event(), web.threading.Event()
+cache = web.Documents(D, CMD, live=LIVEF)
+ready = cache.get("echo", [("key", "independent")])[0]
+snapshot = web.answer(200, {"version": P.API_VERSION})
+def loading(*_):
+    gate_entered.set()
+    gate_release.wait(3)
+    return snapshot, 0
+with patch.object(cache, "reading", side_effect=loading), ThreadPoolExecutor(2) as pool:
+    blocked = pool.submit(cache.get, "summary", [])
+    assert gate_entered.wait(2), "fixture snapshot did not start"
+    try:
+        independent = pool.submit(cache.get, "echo", [("key", "independent")])
+        ok("a slow snapshot does not hold the independent cache condition or block a cached document",
+           independent.result(timeout=1)[0] is ready)
+    finally:
+        gate_release.set()
+    ok("the snapshot is still available to its own requester", blocked.result(timeout=2)[0] is snapshot)
+runs()
+
 web.P.API_KEPT = 2
 few = web.Documents(D, CMD, live=LIVEF)
 k1, k2, k3 = (few.get("echo", [("i", str(i))])[0] for i in range(3))

@@ -143,11 +143,12 @@ class Documents:
         self.cond = threading.Condition()
         self.slots = {}  # (document, parameters) -> Slot
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
+        self.snapshot_lock = threading.Lock()
         self.snapshot = None
         self.published = {}
 
     def reading(self, repo, name):
-        """Under cond. Only serve complete, recent snapshots of this project and API version."""
+        """Under snapshot_lock, independently of document cache readers and builders."""
         path = os.path.join(self.d, P.UI_SNAPSHOT)
         try:
             st = os.stat(path)
@@ -184,10 +185,15 @@ class Documents:
             if self.repo != repo:
                 self.slots.clear()  # never serve a cached answer from another project or mode
                 self.repo = repo
-            if not params and name in ("summary", "tasks"):
+        result = None
+        if not params and name in ("summary", "tasks"):
+            with self.snapshot_lock:
                 result = self.reading(repo, name)
-                if result:
-                    return result
+        with self.cond:
+            if self.repo != repo:
+                return refusal("failed", "the hub project changed during this read"), 0
+            if result:
+                return result
             now = time.monotonic()
             s = self.slots.get(key) or self.place(key, now)
             if s is not None:
