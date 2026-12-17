@@ -157,6 +157,28 @@ EV.flush(db)
 ok("concurrent fallback writers and rotation lose no events", all(p.wait() == 0 for p in writers)
    and len({r["msg"] for r in EV.query(db, grep="^fallback-")}) == 36)
 
+# Advancing the unfiltered high-water mark never replays old rows that the first filter hid.
+EV.add("feed", "initial-selected", key="fixture/follow", t=100)
+EV.add("feed", "initial-excluded", key="fixture/follow", t=1)
+rows, cursor = EV.follow_rows(db, since=99, key="fixture/follow", limit=1)
+ok("follow keeps the initial time window and a watermark for even excluded historical rows",
+   [r["msg"] for r in rows] == ["initial-selected"] and cursor > rows[0]["id"])
+orig_query = EV.query
+
+
+def query_after_insert(*args, **kwargs):
+    EV.add("feed", "inserted while initial snapshot is open", key="fixture/follow", t=101)
+    return orig_query(*args, **kwargs)
+
+
+with patch.object(EV, "query", side_effect=query_after_insert):
+    rows, before_insert = EV.follow_rows(db, since=101, key="fixture/follow")
+new_rows, after_insert = EV.follow_rows(db, after_id=before_insert, key="fixture/follow")
+again, _ = EV.follow_rows(db, after_id=after_insert, key="fixture/follow")
+ok("follow startup sees a consistent empty snapshot, then displays a concurrent insert exactly once",
+   not rows and before_insert == cursor and [r["msg"] for r in new_rows] == ["inserted while initial snapshot is open"]
+   and not again and not db.in_transaction)
+
 # A backlog needs one connection and at most one indexed query per 500 exact keys.
 now = time.time()
 pairs = {f"bulk/{i}": "here" for i in range(1001)}

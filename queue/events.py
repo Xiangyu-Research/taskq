@@ -269,6 +269,21 @@ def site_key(name):
         return name
 
 
+def follow_rows(db, **options):
+    """Take the filtered view and unfiltered insert cursor from one short snapshot."""
+    if db is None:
+        return [], options.get("after_id") or 0
+    outer = not db.in_transaction
+    if outer:
+        db.execute("BEGIN")
+    try:
+        watermark = db.execute("SELECT coalesce(max(id),0) FROM log").fetchone()[0]
+        return query(db, **options), max(watermark, options.get("after_id") or 0)
+    finally:
+        if outer:
+            db.rollback()
+
+
 def cmd_events(argv):
     ap = argparse.ArgumentParser(prog="taskq events", description="event log: what happened (scheduler, passes, notes)")
     ap.add_argument("--since", help=f"from when (default {proto.span(proto.EVENTS_BACK)} ago; unlimited with -n or --key; 'all' is everything)")
@@ -296,23 +311,27 @@ def cmd_events(argv):
         print(f"taskq events: no database at {D.path()} (the first pass on the hub creates it)", file=sys.stderr)
         return 1
     q = dict(since=since, until=until, key=a.key, site=site_key(a.site), source=a.source, kind=a.kind, level=a.level, grep=a.grep)
-    rows = query(db, limit=a.n, **q)
+    with closing(db):
+        if a.follow:
+            rows, last = follow_rows(db, limit=a.n, **q)
+        else:
+            rows = query(db, limit=a.n, **q)
     show = (lambda d: print(json.dumps(as_json(d), ensure_ascii=False))) if a.json else (lambda d: print(fmt(d)))
     for d in rows:
         show(d)
     if not a.follow:
         return 0
-    last = max([d["id"] for d in rows if d["id"]] or [db.execute("SELECT coalesce(max(id),0) FROM log").fetchone()[0]])
-    db.close()
+    sys.stdout.flush()
     try:
         while True:
             time.sleep(2)
-            db = D.connect(ro=True)
-            new = query(db, after_id=last, **{**q, "since": None})
-            db.close()
+            conn = D.connect(ro=True)
+            if conn is None:
+                continue
+            with closing(conn):
+                new, last = follow_rows(conn, after_id=last, **{**q, "since": None})
             for d in new:
                 show(d)
-                last = max(last, d["id"])
             sys.stdout.flush()
     except KeyboardInterrupt:
         return 0
@@ -366,8 +385,12 @@ def snapshot(db, tasks, t=None):
             return (json.loads(d) or {}).get("word") if isinstance(d, str) else (d or {}).get("word")
         except (ValueError, AttributeError):
             return None
+    tasks = list(tasks)
+    keys = json.dumps(list(dict.fromkeys(x["key"] for x in tasks)))
     last = {k: (s, p, w, word(d)) for k, s, p, w, d in db.execute(
-        "SELECT key, state, progress, site, data FROM progress p WHERE t=(SELECT max(t) FROM progress WHERE key=p.key)")}
+        "SELECT p.key,p.state,p.progress,p.site,p.data FROM json_each(?) k "
+        "JOIN progress p ON p.rowid=(SELECT rowid FROM progress WHERE key=k.value ORDER BY t DESC LIMIT 1)",
+        (keys,))}
     rows = [(t, x["key"], x.get("state"), x.get("progress"), x.get("site"), json.dumps(x.get("data"), ensure_ascii=False))
             for x in tasks if last.get(x["key"]) != (x.get("state"), x.get("progress"), x.get("site"), word(x.get("data")))]
     with D.tx(db):
