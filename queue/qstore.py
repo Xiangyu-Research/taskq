@@ -294,7 +294,23 @@ class DbStore(Records):
             return self.q(sql)
         return self.q(sql + " WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),))
 
+    @contextmanager
+    def read_snapshot(self):
+        c = self.conn()
+        outer = not c.in_transaction
+        if outer:
+            c.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if outer:
+                c.rollback()
+
     def read_tasks(self, *, keys=None, snapshot=False):
+        with self.read_snapshot():
+            return self._read_tasks(keys=keys, snapshot=snapshot)
+
+    def _read_tasks(self, *, keys=None, snapshot=False):
         """Only status readers share nested definitions. Reuse exactly matching SQLite rows from the last scan."""
         previous = getattr(self._local, "definitions", {}) if snapshot else {}
         out, missing, current = [], [], {}
@@ -314,7 +330,8 @@ class DbStore(Records):
         if snapshot:
             self._local.definitions = current
         if missing:
-            deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec'"))
+            deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec' AND name IN (SELECT value FROM json_each(?))",
+                                   (json.dumps([safe(t["key"]) for t in missing]),)))
             for t in missing:
                 if raw := deferred.get(safe(t["key"])):
                     t["resolved"] = json.loads(raw)
@@ -340,19 +357,12 @@ class DbStore(Records):
     @contextmanager
     def status_reads(self):
         """Read one consistent queue snapshot. End the read transaction before checking disk or calling the store."""
-        c = self.conn()
-        outer = not c.in_transaction
-        if outer:
-            c.execute("BEGIN")
-        try:
+        with self.read_snapshot():
             tasks, _ = self.read_tasks(snapshot=True)
             claims = {name: (info, t) for name, info, t in self.q("SELECT name, info, t FROM claim")}
             marks = {}
             for kind, name, body in self.q("SELECT kind, name, body FROM mark"):
                 marks.setdefault(kind, {})[name] = body
-        finally:
-            if outer:
-                c.rollback()
         old = getattr(self._local, "status", None)
         self._local.status = SimpleNamespace(claims=claims, marks=marks)
         try:

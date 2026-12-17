@@ -339,7 +339,24 @@ assert taskq.run(release + ["other", "cmd/0"])[0] == 0
 ok("renew preserves the token and stale release is harmless", taskq.claim_info("cmd/0")["token"] == "original")
 with patch.object(jobs, "jobs", return_value=[dict(step="relay_fetch", key="cmd/0", state="running")]):
     ok("a fetch that is committing the result holds its claim", taskq.run(release + ["original", "cmd/0"])[0] == taskq.REFUSED)
-assert taskq.run(release + ["original", "cmd/0"])[0] == 0
+release_client = qstore.DbStore(store.p)
+select = store.select
+calls = []
+
+
+def select_and_release(*args, **kwargs):
+    yield from select(*args, **kwargs)
+    if not calls:
+        with patch.object(taskq, "_DB", release_client):
+            calls.append(taskq.run(release + ["original", "cmd/0"])[0])
+
+
+with patch.object(store, "select", side_effect=select_and_release), patch.object(E, "resolve_task", side_effect=AssertionError("read the current recipe")):
+    taskq._specs.clear()
+    frozen_at_read = taskq.find_task("cmd/0")
+    ok("ordinary reads see the frozen definition as a second connection releases the previous claim",
+       calls == [0] and taskq.spec_of(frozen_at_read)["cmd"] == "true" and not db.in_transaction)
+release_client.conn().close()
 ok("the original release promotes only its own frozen definition", not taskq.claim_info("cmd/0")
    and db.execute("SELECT count(spec) FROM task").fetchone()[0] == 100 and not store.names("deferred_spec"))
 
