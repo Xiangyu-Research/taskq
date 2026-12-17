@@ -854,24 +854,35 @@ def cmd_retry(a):
     keys = list(dict.fromkeys(a.keys))
     if not keys:
         return _err("nothing to retry (give keys)", GONE)
-    sites = {}
-    with Lock():
-        if why := ST().check_keys(keys):
-            return _err(why, REFUSED)
-        have = {t["key"] for t in read_tasks(keys=keys)}
-        for k in keys:
-            n = ST().keep_lines("skips", k, lambda ln: False)
-            got = ([f"{n[0] - n[1]} skip(s)"] if n and n[0] > n[1] else []) + _clear_failures(k)
-            print(f"{k}: removed {', '.join(got)}" if got else f"{k}: nothing recorded here" + ("" if k in have else " (not in the queue)"))
-            s = (claim_info(k) or {}).get("assigned") if k in have else None
-            if s:
-                sites.setdefault(s, []).append(k)
-    if here() != queue_host():
-        return 0
     import events
+    sites, summaries = {}, []
+    central = here() == queue_host()
+    rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here",
+                        kind=proto.EV_RETRY_CLEAR, key=k) for k in keys] if central else []
+    try:
+        with Lock():
+            if why := ST().check_keys(keys):
+                return _err(why, REFUSED)
+            have = {t["key"] for t in read_tasks(keys=keys)}
+            if central and _DB is not None:
+                events.record(_DB.conn(), rows)
+            for k in keys:
+                n = ST().keep_lines("skips", k, lambda ln: False)
+                got = ([f"{n[0] - n[1]} skip(s)"] if n and n[0] > n[1] else []) + _clear_failures(k)
+                summaries.append(f"{k}: removed {', '.join(got)}" if got else
+                                 f"{k}: nothing recorded here" + ("" if k in have else " (not in the queue)"))
+                site = (claim_info(k) or {}).get("assigned") if k in have else None
+                if site:
+                    sites.setdefault(site, []).append(k)
+    except (OSError, sqlite3.Error) as e:
+        return _err(f"could not save retry: {e}", REFUSED)
+    for summary in summaries:
+        print(summary)
+    if not central:
+        return 0
     import jobs
-    for k in keys:
-        events.add("taskq", f"taskq retry {k}: automatic retries count from here", kind=proto.EV_RETRY_CLEAR, key=k)
+    if _DB is None:
+        events.add_many(rows)
     d = cfg.state(proto.JOBS)
     for j in jobs.jobs(d):
         if j.get("key") in keys and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"]):

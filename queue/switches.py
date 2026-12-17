@@ -165,8 +165,8 @@ def put(name, target, value, until=None, why_="", who=None, now=None):
         with D.tx(c):
             c.execute(f"INSERT INTO switch({','.join(COLS)}) VALUES({','.join('?' * len(COLS))}) ON CONFLICT(name, target) DO UPDATE SET "
                       + ", ".join(f"{k}=excluded.{k}" for k in COLS[2:]), tuple(r[k] for k in COLS))
-            events.add_many([events._row("switch", f"{name} {target} {value}".replace("  ", " ") + f" ({why(r)}; by {r['by']})",
-                                         kind="set", site=target.partition("/")[0] or None, data=r, t=now)], db=c)
+            events.record(c, [events._row("switch", f"{name} {target} {value}".replace("  ", " ") + f" ({why(r)}; by {r['by']})",
+                                         kind="set", site=target.partition("/")[0] or None, data=r, t=now)])
     finally:
         c.close()
     _cache[1] = None
@@ -190,9 +190,9 @@ def drop(name, target="", reason="cleared", who=None, now=None, *, expected=None
                 return None
             if not c.execute("DELETE FROM switch WHERE name=? AND target=?", (name, target)).rowcount:
                 return None
-            events.add_many([events._row("switch", f"{name} {target} {reason}".replace("  ", " ") + f" (was {r['value']}; by {who or by()})",
+            events.record(c, [events._row("switch", f"{name} {target} {reason}".replace("  ", " ") + f" (was {r['value']}; by {who or by()})",
                                          kind=reason, site=target.partition("/")[0] or None, data=r,
-                                         t=time.time() if now is None else now)], db=c)
+                                         t=time.time() if now is None else now)])
     finally:
         c.close()
         _cache[1] = None

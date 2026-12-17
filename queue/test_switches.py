@@ -64,6 +64,23 @@ SW.put("drain", "site-res", "on")
 ok("set again: replaced, not added", len([x for x in SW.rows() if x["name"] == "drain"]) == 1 and SW.drained("site-res")["value"] == "on")
 ok("clear: removed with an event", SW.drop("drain", "site-res") and SW.get("drain", "site-res") is None and evs()[-1]["kind"] == "cleared")
 ok("clear what is not set: None, no event", SW.drop("drain", "site-res") is None and len(evs()) == 3)
+# When recording the control event fails, nothing is committed on either path.
+for removing in (False, True):
+    if removing:
+        SW.put("drain", "site-res", "on")
+    before = SW.get("drain", "site-res"), evs()
+    with patch.object(SW.events, "_insert", side_effect=OSError("fixture write failure")):
+        try:
+            if removing:
+                SW.drop("drain", "site-res")
+            else:
+                SW.put("drain", "site-res", "on")
+            raise AssertionError("must report the failed control event")
+        except OSError:
+            pass
+    ok("switch update and its control event roll back together",
+       (SW.get("drain", "site-res"), evs()) == before and not os.path.exists(SW.events.spool_path()))
+SW.drop("drain", "site-res")
 for bad, args in (("unknown name", ("nope", "", "on")), ("bad value", ("drain", "site-res", "maybe")),
                   ("unknown machine", ("drain", "nowhere", "on")), ("unknown worker", ("drain", "site-res/gpu9", "on")),
                   ("worker on a machine-only switch", ("pause", "site-res/gpu0", "on")), ("a removed switch", ("hold", "lprob/*", "on")),

@@ -38,6 +38,11 @@ def _insert(db, rows):
                        [tuple(r[c] for c in COLS) for r in rows])
 
 
+def record(db, rows):
+    """Write control events with their caller's transaction, never to a separate spool."""
+    _insert(db, rows)
+
+
 def add_many(rows, db=None):
     """rows: made by _row(). Never raises."""
     rows = list(rows)
@@ -82,7 +87,7 @@ def flush(db):
     """Import complete batches, including an older process's interrupted rotations.
     Writers share the short rotation lock, never the lock held for database I/O."""
     p = spool_path()
-    directory, name = os.path.split(p)
+    directory, name = os.path.dirname(p) or ".", os.path.basename(p)
     with C.flock(p + ".flush"):
         with C.flock(p + ".lock"):
             if os.path.exists(p):
@@ -91,21 +96,39 @@ def flush(db):
         total = 0
         for batch in batches:
             path = os.path.join(directory, batch)
-            rows = []
+            rows, invalid = [], False
             with open(path, encoding="utf-8", errors="replace") as f:
                 for i, line in enumerate(f):
                     try:
                         row = json.loads(line)
                     except ValueError:
+                        invalid = True
                         continue  # partial trailing line from an interrupted writer
+                    if not isinstance(row, dict) or any(
+                            k not in row or not isinstance(row[k], (str, int, float, type(None))) for k in COLS if k != "uid"):
+                        invalid = True
+                        continue
+                    if not isinstance(row.get("uid"), (str, type(None))):
+                        invalid = True
+                        continue
                     if not row.get("uid"):
                         # Stable across retries even if a crash follows COMMIT.
                         raw = f"{batch}:{i}:{line}".encode()
                         row["uid"] = "spool:" + hashlib.sha256(raw).hexdigest()
                     rows.append(row)
-            _insert(db, rows)
-            os.remove(path)  # any failure leaves this exact batch to replay
-            total += len(rows)
+                    if len(rows) >= 1000:
+                        _insert(db, rows)
+                        total += len(rows)
+                        rows = []
+            if rows:
+                _insert(db, rows)
+                total += len(rows)
+            # Keep malformed batches inspectable, but do not block the next batch.
+            # On a write failure, the original batch remains for an idempotent retry.
+            if invalid:
+                os.replace(path, path + ".invalid")
+            else:
+                os.remove(path)
         return total
 
 

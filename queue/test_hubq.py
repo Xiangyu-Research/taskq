@@ -146,6 +146,7 @@ ok("... and the next take replaces it in the database", tq(HD, "take", "--worker
    and status(HD)["tasks"][0]["worker"] == "siteZ")
 
 import qstore  # noqa: E402
+import events  # noqa: E402
 
 # A stopped lock holder may resume with a stale generation in memory. Exercise the
 # commit boundary with the same worker name to make the token the only difference.
@@ -175,6 +176,23 @@ with patch.object(taskq, "_DB", None), patch.object(taskq, "TQ", H[1]):
                 ok("publication and stale-lock takeover exclude each other", True)
 
 claims = qstore.DbStore(HD[1])
+
+# Retry is a single control transaction: no request survives a failed local edit.
+retry_store = qstore.DbStore(os.path.join(T, "isolated-retry.sqlite"))
+retry_store.add_line("skips", "retry/check", "fixture")
+with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return_value=taskq.queue_host()):
+    real_keep = retry_store.keep_lines
+
+    def interrupted_keep(*args):
+        real_keep(*args)
+        raise OSError("fixture write failure")
+
+    with patch.object(retry_store, "keep_lines", side_effect=interrupted_keep):
+        rc, out, err = fixture.capture(taskq.main, ["retry", "retry/check"])
+    ok("retry failure rolls back both the control request and its local records",
+       rc != 0 and not out and "could not save retry" in err and retry_store.lines("skips", "retry/check") == ["fixture"]
+       and not events.query(retry_store.conn(), key="retry/check"))
+retry_store.conn().close()
 
 
 def saved_claim():

@@ -120,6 +120,27 @@ assert os.path.exists(batch)
 EV.flush(db)
 ok("rotated batches replay exactly once across interruption", not os.path.exists(batch) and len(EV.query(db, key="ev/test")) == 1)
 
+batch = EV.spool_path() + ".102"
+later = EV.spool_path() + ".103"
+with open(batch, "w") as f:
+    for i in range(1005):
+        f.write(json.dumps(EV._row("feed", f"bounded-{i}", key="bounded")) + "\n")
+        if i == 1:
+            f.write(json.dumps({"t": 42, "msg": "incomplete event shape"}) + "\n")
+with open(later, "w") as f:
+    f.write(json.dumps(EV._row("feed", "next batch", key="bounded")) + "\n")
+with patch.object(EV, "_insert", side_effect=[None, sqlite3.OperationalError("fixture interruption")]) as mocked:
+    try:
+        EV.flush(db)
+        raise AssertionError("expected retryable insertion failure")
+    except sqlite3.OperationalError:
+        pass
+    sizes = [len(call.args[1]) for call in mocked.call_args_list]
+ok("batch replay keeps failed input and bounds database writes", sizes == [1000, 5] and os.path.exists(batch))
+ok("a malformed row does not hide good records or block later batches",
+   EV.flush(db) == 1006 and EV.flush(db) == 0 and len(EV.query(db, key="bounded")) == 1006
+   and os.path.exists(batch + ".invalid") and not os.path.exists(later))
+
 fallback = ("import sys; sys.path.insert(0, %r); import events as EV\n"
             "for i in range(18): EV.add('relay', 'fallback-%%s-%%d' %% (sys.argv[1], i), db=object())") % HERE
 writers = [subprocess.Popen([sys.executable, "-c", fallback, str(i)]) for i in range(2)]
