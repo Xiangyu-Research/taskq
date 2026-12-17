@@ -127,7 +127,9 @@ def site_doc(machine, worker_ids, now=None):
     worker_ids: {worker name: worker id} (mtab.workers)."""
     d = {}
     for r in rows(now):
-        m, _, w = r["target"].partition("/")
+        m, sep, w = r["target"].partition("/")
+        if sep and not w:  # an old malformed target must never widen to all workers
+            continue
         e = dict(value=r["value"], until=r["until"], why=r["why"], by=r.get("by") or "")
         if r["name"] == "drain" and m == machine and (not w or w in worker_ids):
             d.setdefault("drain", {})[worker_ids[w] if w else "*"] = e
@@ -148,7 +150,9 @@ def check(name, target, value):
         raise ValueError(f"{name} needs a target ({tdesc})")
     import cfg
     M = cfg.mtab()
-    m, _, w = target.partition("/")
+    m, sep, w = target.partition("/")
+    if sep and not w:
+        raise ValueError("a trailing slash needs a worker name")
     if tdesc.startswith("machine"):
         if m not in M.MACHINES:
             raise ValueError(f"no machine {m!r} (machines: {', '.join(M.MACHINES)})")
@@ -249,11 +253,22 @@ def in_window(v, now=None):
 
 
 def next_at(hm, now=None):
-    """The next time of day hm ("HH:MM", hub local time) after now → epoch seconds."""
+    """Next exact local HH:MM; skip nonexistent clock times, choose the first future repeated one."""
+    from datetime import date, timedelta
+    mins = minute(hm)
+    if mins is None:
+        raise ValueError(f"invalid local time {hm!r}; expected HH:MM")
     now = time.time() if now is None else now
-    lt, (h, m) = time.localtime(now), divmod(minute(hm), 60)
-    t = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
-    return t if t > now else time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, h, m, 0, 0, 0, -1))
+    day = date(*time.localtime(now)[:3])
+    hour, minute_ = divmod(mins, 60)
+    for offset in range(3):
+        d = day + timedelta(days=offset)
+        wall = (d.year, d.month, d.day, hour, minute_)
+        times = {time.mktime((*wall, 0, 0, 0, flag)) for flag in (-1, 0, 1)}
+        exact = [t for t in times if t > now and time.localtime(t)[:5] == wall]
+        if exact:
+            return min(exact)
+    raise ValueError(f"no occurrence of {hm} found in the next three local days")
 
 
 def window_drains(dry=False, now=None, planned=None):
@@ -311,10 +326,7 @@ def end_time(a, now=None):
     if a.until:
         s = a.until.strip()
         if len(s) <= 5 and ":" in s:
-            h, m = map(int, s.split(":"))
-            lt = time.localtime(now)
-            t = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
-            return t + 86400 if t <= now else t
+            return next_at(s, now)
         return events.ahead(s, now)
     return None
 
@@ -329,7 +341,8 @@ def timing(p):
 def show(rs, now=None):
     if not rs:
         return ["no switches set"]
-    return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}" for r in rs]
+    return [f"{r['name']:8} {r['target'] or '-':22} {r['value']:5} {why(r)}; set {when(r['t'])} by {r['by']}"
+            + ("; invalid target (ignored, clear using this exact target)" if r["target"].endswith("/") else "") for r in rs]
 
 
 CMDS = dict(drain="drain", pause="pause", queue="queue")

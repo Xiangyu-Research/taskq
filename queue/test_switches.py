@@ -85,12 +85,22 @@ for bad, args in (("unknown name", ("nope", "", "on")), ("bad value", ("drain", 
                   ("unknown machine", ("drain", "nowhere", "on")), ("unknown worker", ("drain", "site-res/gpu9", "on")),
                   ("worker on a machine-only switch", ("pause", "site-res/gpu0", "on")), ("a removed switch", ("hold", "lprob/*", "on")),
                   ("a kind that is config, not a switch", ("ready", "site-res", "2")),
-                  ("target on the queue switch", ("queue", "hub", "off")), ("no target", ("drain", "", "on"))):
+                  ("target on the queue switch", ("queue", "hub", "off")), ("no target", ("drain", "", "on")),
+                  ("incomplete drain target", ("drain", "site-res/", "on")), ("incomplete pause target", ("pause", "site-res/", "on"))):
     try:
         SW.put(*args)
         ok(f"refused: {bad}", False, "accepted")
     except ValueError:
         ok(f"refused: {bad}", True)
+c = SW.D.connect(create=True)
+try:
+    c.execute("INSERT INTO switch(name,target,value,t,until,why,by) VALUES('drain','site-res/','on',?,NULL,'old typo','fixture')", (now,))
+finally:
+    c.close()
+SW._cache[1] = None
+ok("a previously stored incomplete target is listed as invalid and never sent to the whole executor",
+   SW.site_doc("site-res", {}) == {} and "invalid target" in SW.show([SW.get("drain", "site-res/")])[0])
+ok("an old incomplete target can still be cleared by its exact text", bool(SW.drop("drain", "site-res/")))
 try:
     SW.put("pause", "site-slurm", "on", until=now - 5)
     ok("refused: an end time in the past", False, "accepted")
@@ -297,6 +307,19 @@ ok("window_ok: two HH:MM times that differ, or None", all(map(SW.window_ok, (Non
    and not any(map(SW.window_ok, (("23:00",), ("24:00", "09:00"), ("9:00", "17:00"), ("23:00", "23:00"), "23:00-09:00",
                                   (2300, 900), ("23:00", "09:60"), ("23:00", "09:00", "10:00")))))
 NIGHT, DAY = ("23:00", "09:00"), ("09:00", "17:00")
+for bad_time in ("25:00", "10:90"):
+    rc, out = cli("pause", "site-slurm2", "--until", bad_time)
+    ok("out of range wall-clock times are not normalized", rc == 2 and "invalid local time" in out)
+try:
+    with patch.dict(os.environ, TZ="EST5EDT,M3.2.0/2,M11.1.0/2"):
+        time.tzset()
+        before_spring = time.mktime((2026, 3, 8, 1, 15, 0, 0, 0, -1))
+        after_spring = time.localtime(SW.next_at("02:30", before_spring))
+        early_fall = time.mktime((2026, 11, 1, 1, 30, 0, 0, 0, 1))
+        ok("short switch times skip a nonexistent local time and choose the next repeated occurrence",
+           after_spring[:5] == (2026, 3, 9, 2, 30) and SW.next_at("01:30", early_fall + 20 * 60) == early_fall + 3600)
+finally:
+    time.tzset()
 ok("in_window across midnight: from the start, up to but not at the end",
    [SW.in_window(NIGHT, at(*x)) for x in ((22, 59, 59), (23,), (3,), (8, 59, 59), (9,), (12,))] == [False, True, True, True, False, False])
 ok("in_window within a day; None = always",

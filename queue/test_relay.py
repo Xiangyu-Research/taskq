@@ -556,9 +556,15 @@ def test_plan():
         with patched(relay.events, **many), patched(relay.switches, get=lambda *a, **kw: dict(by=by, why="w")):
             acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rf), st)
         assert "drain" not in [a["op"] for a in acts] and (f"site:{NAME}:drained" in stuck) == shown, (by, acts, stuck)
-    with patched(relay.switches, put=lambda *a, **kw: put.append((a, kw))), patched(relay, push_switches=lambda *a, **kw: pushed.append(kw) or (["pushed"], {})):
+    with patched(relay.switches, put=lambda *a, **kw: put.append((a, kw)) or {"value": "soft"}), patched(relay, push_switches=lambda *a, **kw: pushed.append(kw) or (["pushed"], {})):
         msgs = relay.execute(NAME, [dict(op="drain", key=NAME, why="w")], S0([]))
-    assert put == [(("drain", NAME, "soft"), dict(why_="w", who=proto.DRAIN_BY))] and pushed == [dict(now=True)] and "pushed" in msgs, (put, pushed, msgs)
+    assert put == [(("drain", NAME, "soft"), dict(why_="w", who=proto.DRAIN_BY, automatic=True))] and pushed == [dict(now=True)] and "pushed" in msgs, (put, pushed, msgs)
+    oid = proto.alert_id("site", NAME, "drained")
+    parked = {oid: {}}
+    with (patched(relay.switches, put=lambda *a, **kw: None, get=lambda *a, **kw: {"by": "operator"}),
+          patched(relay, push_switches=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected push")))):
+        msgs = relay.execute(NAME, [dict(op="drain", key=NAME, why="w")], S0([]), stuck=parked)
+    assert not msgs and not parked
     txt = plain.problem(f"site:{NAME}:drained", dict(msg="m", data={}))
     assert f"taskq drain {NAME} --clear" in txt, txt
     ok("DRAIN_FAILS different tasks failing on one executor within DRAIN_WINDOW (this pass's included): a soft drain switch by the relay with"
