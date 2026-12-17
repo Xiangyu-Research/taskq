@@ -29,7 +29,7 @@ if os.path.isfile(mark) and not os.path.islink(mark):
 elif os.path.lexists(mark):
     sys.exit(f"install.sh: not replacing the installer record {mark}")
 known = {os.path.join(home, p, "bin", "taskq") for p in (".taskq/core", ".local/share/taskq")
-         if not os.path.islink(os.path.join(home, p))}
+         if not os.path.islink(os.path.join(home, p)) and os.path.isdir(os.path.join(home, p, ".git"))}
 if os.path.lexists(path):
     if not os.path.islink(path):
         sys.exit(f"install.sh: not replacing your existing command {path}")
@@ -54,14 +54,29 @@ if action == "publish":
 PYENTRY
 }
 entry check
+read_version() {
+    local launcher=$1/bin/taskq version
+    [[ -f $launcher && -x $launcher ]] || return 1
+    version=$("$launcher" self version) || return 1
+    [[ -n $version ]] || return 1
+    printf '%s\n' "$version"
+}
 if [[ -d $DEST/.git ]]; then
-    python3 "$DEST/bin/taskq" self update || echo "install.sh: update failed, staying on the old version" >&2
+    if ! read_version "$DEST" >/dev/null; then
+        echo "install.sh: cannot run the current launcher in $DEST; link left unchanged" >&2
+        exit 1
+    fi
+    if ! "$DEST/bin/taskq" self update; then
+        version=$(read_version "$DEST" || true)
+        echo "install.sh: update did not complete (version now: ${version:-unreadable}); installer link left unchanged" >&2
+        exit 1
+    fi
 else
     parent=$(dirname "$DEST")
     mkdir -p "$parent"
     work=$(mktemp -d "$parent/.taskq-install.XXXXXXXX")
     trap 'rm -rf -- "${work:?}"' EXIT
-    installed() { [[ -d $DEST/.git && -f $DEST/bin/taskq ]]; }
+    installed() { [[ -d $DEST/.git ]] && read_version "$DEST" >/dev/null; }
     for i in 1 2 3 4 5; do
         installed && break
         [[ ! -e $DEST && ! -L $DEST ]] || { echo "install.sh: $DEST exists and is not a git checkout; move it away first" >&2; exit 1; }
@@ -69,14 +84,21 @@ else
         if git clone --quiet "$ORIGIN" "$candidate"; then
             # Cooperating installers publish one complete checkout on the same filesystem.
             python3 - "$candidate" "$DEST" "$parent" <<'PY'
-import fcntl, os, sys
+import fcntl, os, subprocess, sys
 candidate, dest, parent = sys.argv[1:]
 fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
 fcntl.flock(fd, fcntl.LOCK_EX)
 def valid(path):
-    return os.path.isdir(os.path.join(path, ".git")) and os.path.isfile(os.path.join(path, "bin", "taskq"))
+    launcher = os.path.join(path, "bin", "taskq")
+    if not (os.path.isdir(os.path.join(path, ".git")) and os.path.isfile(launcher) and os.access(launcher, os.X_OK)):
+        return False
+    try:
+        result = subprocess.run([launcher, "self", "version"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
 if not valid(candidate):
-    sys.exit("install.sh: clone is missing the taskq entry point")
+    sys.exit("install.sh: clone has no runnable taskq entry point")
 if not os.path.lexists(dest):
     os.rename(candidate, dest)
 elif not valid(dest):
@@ -89,7 +111,11 @@ PY
         sleep $((i * 5))
     done
 fi
+if ! version=$(read_version "$DEST"); then
+    echo "install.sh: installation version could not be checked; link left unchanged" >&2
+    exit 1
+fi
 entry publish
 bash "$DEST/skills/link.sh" || echo "install.sh: some Claude Code skills were not linked" >&2
-echo "taskq $(python3 "$BIN/taskq" self version) -> $BIN/taskq"
+echo "taskq $version -> $BIN/taskq"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "($BIN is not on PATH)" ;; esac

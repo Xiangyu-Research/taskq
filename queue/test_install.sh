@@ -10,10 +10,17 @@ mkdir -p "$T/bin" "$T/source"/{.git,bin,skills}
 cp "$CORE/install.sh" "$T/source/"
 cp "$CORE/skills/link.sh" "$T/source/skills/"
 cat > "$T/source/bin/taskq" <<'PY'
+#!/usr/bin/env python3
+import os
 import sys
-if sys.argv[1] in ("--project", "--no-project"):
+if sys.argv[1:] == ["self", "version"]:
+    print("fixture-version")
+elif sys.argv[1:] == ["self", "update"]:
+    sys.exit(1 if os.environ.get("TQTEST_FAIL_UPDATE") else 0)
+elif sys.argv[1] in ("--project", "--no-project"):
     print(*sys.argv)
 PY
+chmod +x "$T/source/bin/taskq"
 cat > "$T/bin/git" <<'SH'
 #!/bin/bash
 set -eu
@@ -122,6 +129,30 @@ export TASKQ_HOME="relative path"
 (cd "$T" && bash "$CORE/install.sh" > "$T/out")
 [[ $(readlink "$HOME/.local/bin/taskq") == "$T/relative path/bin/taskq" && -f "$HOME/.local/bin/taskq" ]]
 echo "PASS: install paths expand tilde and relative paths, and a repeat preserves the existing link"
+export HOME=$base_home
+
+export HOME="$T/broken installs"
+mkdir -p "$HOME"
+export TASKQ_HOME="$HOME/known working core"
+bash "$CORE/install.sh" > "$T/out"
+first=$(readlink "$HOME/.local/bin/taskq")
+if TQTEST_FAIL_UPDATE=1 bash "$CORE/install.sh" > "$T/failed-update.out" 2>&1; then exit 1; fi
+grep -q 'update did not complete (version now: fixture-version)' "$T/failed-update.out"
+[[ $(readlink "$HOME/.local/bin/taskq") == "$first" ]]
+for broken in missing nonexecutable fails; do
+    cp -r "$T/source" "$T/fixture-$broken"
+    launcher="$T/fixture-$broken/bin/taskq"
+    case $broken in
+        missing) rm "$launcher" ;;
+        nonexecutable) chmod 0600 "$launcher" ;;
+        fails) printf '#!/bin/sh\nexit 1\n' > "$launcher" ;;
+    esac
+    dest="$HOME/core-$broken"
+    if TASKQ_ORIGIN="$T/fixture-$broken" TASKQ_HOME="$dest" bash "$CORE/install.sh" > "$T/broken.out" 2>&1; then exit 1; fi
+    [[ ! -e $dest && $(readlink "$HOME/.local/bin/taskq") == "$first" ]]
+    grep -q 'no runnable taskq entry point' "$T/broken.out"
+done
+echo "PASS: broken clones are not published and incomplete updates report their actual version"
 export HOME=$base_home
 
 # Run the container command through its real CLI, without booting the service.
