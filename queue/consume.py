@@ -1164,6 +1164,10 @@ class Worker:
                 if changed:
                     self.switch(head)
                     changed = self.code_changed(head)
+                    if head in self.bad:
+                        # A rejected bundle's selftest can outlast the idle timeout.
+                        # Recheck admission on the current code before deciding to exit.
+                        continue
                     break
                 tried = True
                 jt = f"{self.W}-{time.strftime('%Y%m%d%H%M%S')}" if self.tag_each else self.W  # several workers on one machine starting in the same minute do not collide

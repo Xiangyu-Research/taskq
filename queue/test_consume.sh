@@ -39,7 +39,8 @@ fi
 if want hs; then
 fresh_queue 't/s base' 't/s2 base'
 bundle
-printf 'raise RuntimeError("broken")\n' > "$T/code/b/scripts/taskq/queue/consumers/slurm.py"
+# The failed selftest takes longer than IDLE_EXIT, even with work waiting.
+printf 'import time; time.sleep(1.1); raise RuntimeError("broken")\n' > "$T/code/b/scripts/taskq/queue/consumers/slurm.py"
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 FAKE_SECS=3 \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/whs.out" 2>&1 &
 wpid=$!
