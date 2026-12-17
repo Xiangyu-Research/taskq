@@ -145,8 +145,9 @@ BUNDLE_REF = "origin/main"  # commit to build bundles from (pinned in tests; pus
 def bundle_key(commit, core, config=None):
     """Include both the rules and the site files that come from outside git."""
     if config is None:
-        config = RB.config_files()
-    rules = hashlib.sha256(repr(RB.rules(commit)).encode()).hexdigest()[:12]
+        config = RB.config_files(commit)
+    resolved = getattr(config, "rules", None)
+    rules = hashlib.sha256(repr(RB.rules(commit) if resolved is None else resolved).encode()).hexdigest()[:12]
     return f"{commit}:{core}:{rules}:{RB.bundle_id(config)}"
 
 
@@ -156,7 +157,7 @@ def wanted_bundle():
     the recorded one (bundle_for in relay's bookkeeping) instead of rebuilding."""
     commit = RB.project_ref(BUNDLE_REF)
     core = subprocess.run(["git", "-C", cfg.CORE, "rev-parse", RB.CORE_REF], capture_output=True, text=True).stdout.strip()
-    config = RB.config_files()
+    config = RB.config_files(commit)
     key = bundle_key(commit, core, config)
     had = ST.load_state("bundle_for").get("bundle_for") or {}
     bid = had.get(key)

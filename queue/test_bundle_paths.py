@@ -72,8 +72,8 @@ def child():
     acts = [dict(op="stage", key="k/1", nice=0), dict(op="fetch", key="k/2"), dict(op="archive", key="k/3")]
     relay.execute("site-res", acts, {}, run_add=lambda *a, **kw: hubq.append(a[2]) or 1)
     rp = cfg.local("queue", "relay.py")
-    assert len(hubq) == 3 and f"python3 {rp} stage site-res" in hubq[0] and f"python3 {rp} fetch site-res" in hubq[1] \
-        and f"python3 {rp} archive " in hubq[2], hubq
+    assert len(hubq) == 3 and f"python3 -u {rp} stage site-res" in hubq[0] and f"python3 -u {rp} fetch site-res" in hubq[1] \
+        and f"python3 -u {rp} archive " in hubq[2], hubq
     assert os.path.isabs(rp) and os.path.isfile(rp) and ".." not in rp, rp
     print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (taskq.py, site_ops.py, job submission, resident worker) use only {BC}/... and no ..; "
           "hub jobs use the core's absolute path")
@@ -133,6 +133,35 @@ def child_account():
         assert not any("/plugins/" in name for name in files)
         assert cfg._project().loads(files[B.PROJECT_FILE][0])["plugins"] == []
         print("PASS:a project without Git uses only its explicit bundle paths and plugin list")
+        from unittest.mock import patch
+        real_walk, real_lstat = os.walk, os.lstat
+        out = Path(cfg.REPO) / "bad-bundle-output"
+
+        def expect_refusal(expected):
+            try:
+                B.build(None, out=out)
+            except B.BundleError as e:
+                assert expected in str(e) and not out.exists(), str(e)
+            else:
+                raise AssertionError("partial bundle published")
+
+        def interrupted(path, *a, **k):
+            if os.path.basename(path) == "src":
+                k["onerror"](PermissionError(13, "fixture permission denied", os.path.join(path, "unreadable")))
+            return real_walk(path, *a, **k)
+
+        with patch.object(B.os, "walk", interrupted):
+            expect_refusal("cannot enumerate bundle path src/unreadable")
+
+        def disappeared(path, *a, **k):
+            if os.fspath(path) == os.path.join(cfg.REPO, "src", "run.py"):
+                raise FileNotFoundError(2, "fixture file disappeared", path)
+            return real_lstat(path, *a, **k)
+
+        with patch.object(B.os, "lstat", disappeared):
+            expect_refusal("cannot inspect bundle path src/run.py")
+        assert B.contents(None)[B.PROJECT_FILE] == files[B.PROJECT_FILE]
+        print("PASS:unreadable and disappearing entries never publish a partial non-Git bundle; recovery reproduces the snapshot")
         return
     root = Path(cfg.REPO)
     if not cfg.workflow_file():
@@ -216,6 +245,60 @@ def test_account(home):
     run(project)
 
 
+def test_git_plugin_cache(home):
+    """A fixed git commit, plugin dirs already covered by one parent, and changing selector order."""
+    from unittest.mock import patch
+    from testdata import fixture
+    fixture.use()
+    import cfg
+    import relay as R
+    B = R.RB
+    repo = home / "git"
+    repo.mkdir(parents=True)
+    cfgdir = home / "conf"
+    cfgdir.mkdir()
+    (cfgdir / "machines.py").write_text("MACHINES = {}\n")
+    (repo / ".taskq.toml").write_text('bundle = ["mods"]\nplugins = ["mods/a", "mods/b"]\n')
+    dirs = [repo / "mods" / x for x in ("a", "b")]
+    for i, d in enumerate(dirs):
+        d.mkdir(parents=True)
+        (d / "recipes.py").write_text(f"RECIPES = {{'fixture{i}': {{}}}}\n")
+
+    def call(*argv):
+        return subprocess.run(["git", "-C", os.fspath(repo), *argv], check=True, capture_output=True, text=True).stdout.strip()
+
+    call("init", "-q")
+    call("add", ".")
+    call("-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "fixture")
+    commit = call("rev-parse", "HEAD")
+    order = list(dirs)
+    state = {}
+
+    def save(fn, *a):
+        fn(state)
+
+    with patch.object(B, "REPO", str(repo)), patch.object(B, "OUT", str(home / "out")), patch.object(B, "own_project", return_value=True), \
+            patch.object(R, "BUNDLE_REF", commit), patch.object(cfg, "config_dir", return_value=str(cfgdir)), \
+            patch.object(cfg, "plugin_dirs", side_effect=lambda: [os.fspath(d) for d in order]), \
+            patch.object(R.ST, "load_state", return_value=state), patch.object(R.ST, "update_state", side_effect=save):
+        before, path = R.wanted_bundle()
+        file = Path(path) / B.PROJECT_FILE
+        assert cfg._project().loads(file.read_text())["plugins"] == ["mods/a", "mods/b"]
+        frozen = B.config_files(commit)
+        same_ids = B.rules(commit)
+        order.reverse()
+        assert B.rules(commit) == same_ids
+        after, path = R.wanted_bundle()
+        assert after != before
+        assert cfg._project().loads((Path(path) / B.PROJECT_FILE).read_text())["plugins"] == ["mods/b", "mods/a"]
+        assert B.build(commit, out=home / "cold")[0] == after
+        assert B.build(commit, out=home / "frozen", config=frozen)[0] == before
+        with patch.object(B, "build", side_effect=AssertionError("cache should already be warm")):
+            assert R.wanted_bundle()[0] == after
+
+    print("PASS:reordering covered Git plugins invalidates the warm key and builds the same as cold; a frozen snapshot does not reread it")
+
+
 def main():
     if sys.argv[1:] == ["--account"]:
         return child_account()
@@ -226,6 +309,7 @@ def main():
     core = os.path.dirname(HERE)
     with tempfile.TemporaryDirectory(prefix="test_bundle_paths.") as T:
         test_account(Path(T) / "home")
+        test_git_plugin_cache(Path(T) / "tracked")
         os.makedirs(os.path.join(T, "proj", "scripts"))
         os.symlink(core, os.path.join(T, "proj", "scripts", "taskq"))
         os.makedirs(os.path.join(T, "other"))

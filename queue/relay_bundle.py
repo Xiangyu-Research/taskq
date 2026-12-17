@@ -14,6 +14,7 @@ import fnmatch
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,12 +55,12 @@ def conf_path(name):
     return os.path.join(conf_rel(), name)
 
 
-def _tops(bundle):
+def _tops(bundle, plugins=None):
     """Dirs or files in the project repo that go into the bundle: the bundle setting, plus the config dir and the plugin dirs
     inside the repo when they are not already inside one of those."""
     tops = list(schema.strings(bundle))
     config = _repo_dir(cfg.config_dir())
-    for c in ([config] if config else []) + plugin_tops():
+    for c in ([config] if config else []) + (plugin_tops() if plugins is None else plugins):
         if not any(t in ("", ".") or c == t.rstrip("/") or c.startswith(t.rstrip("/") + "/") for t in tops):
             tops.append(c)
     return tuple(tops)
@@ -91,18 +92,18 @@ def own_project():
     return not cfg.standalone() and os.path.realpath(cfg.project_dir()) == os.path.realpath(REPO)
 
 
-def rules(commit):
+def rules(commit, plugins=None):
     """(TOPS, SKIP) for a bundle of commit: read from .taskq.toml as of that commit, so the dirs and skips always match the files
     taken from it (a process that loaded an older .taskq.toml still builds the right bundle). The loaded ones when commit is
     None or the repo has no .taskq.toml of its own at commit."""
     text = project_file(commit) if commit and own_project() and git_project() else None
     if text is None:
-        return TOPS, SKIP
+        return (TOPS if plugins is None else _tops(cfg.setting("bundle"), plugins)), SKIP
     try:
         conf = cfg._project().loads(text)
     except Exception as err:
         raise BundleError(f"cannot read {PROJECT_FILE} at {commit}: {type(err).__name__}: {err}") from None
-    return _tops(conf.get("bundle")), tuple(schema.strings(conf.get("bundle_skip")))
+    return _tops(conf.get("bundle"), plugins), tuple(schema.strings(conf.get("bundle_skip")))
 BC = proto.BUNDLE_CORE  # where the core sits in the bundle (fixed, independent of where the local core lives)
 CORE_REF = "HEAD"  # core files come from this commit of the core repo (the installed checkout)
 # Scheduler files executors need (relative to the core root; placed under BC/ in the bundle): worker entry point and loop,
@@ -253,17 +254,31 @@ def _local_entries(specs):
             raise BundleError(f"cannot include the account directory in a bundle: {spec}")
         if any(os.path.commonpath([real, d]) == d for d in separate):
             continue
-        if not os.path.exists(p):
-            raise BundleError(f"missing bundle path: {p}")
-        walk = os.walk(p) if os.path.isdir(p) else [(os.path.dirname(p), [], [os.path.basename(p)])]
+        try:
+            topst = os.lstat(p)
+        except FileNotFoundError:
+            raise BundleError(f"missing bundle path: {top}") from None
+        except OSError as err:
+            raise BundleError(f"cannot inspect bundle path {top}: {err.strerror}") from None
+
+        def unreadable(err):
+            rel = os.path.relpath(err.filename or p, REPO)
+            raise BundleError(f"cannot enumerate bundle path {rel}: {err.strerror}") from None
+
+        walk = os.walk(p, onerror=unreadable) if stat.S_ISDIR(topst.st_mode) else [(os.path.dirname(p), [], [os.path.basename(p)])]
         for d, dirs, names in walk:
             dirs[:] = [x for x in dirs if not x.startswith(".") and x != "__pycache__" and os.path.realpath(os.path.join(d, x)) not in separate]
             for name in names:
                 f = os.path.join(d, name)
                 rel = os.path.relpath(f, REPO)
-                if name.startswith(".") or _core_owned(rel) or os.path.islink(f) or not os.path.isfile(f):
+                if name.startswith(".") or _core_owned(rel):
                     continue
-                files[rel] = (rel, "100755" if os.access(f, os.X_OK) else "100644", None, os.path.getsize(f), REPO, f)
+                try:
+                    st = os.lstat(f)
+                except OSError as err:
+                    raise BundleError(f"cannot inspect bundle path {rel}: {err.strerror}") from None
+                if stat.S_ISREG(st.st_mode):
+                    files[rel] = (rel, "100755" if os.access(f, os.X_OK) else "100644", None, st.st_size, REPO, f)
     return list(files.values())
 
 
@@ -289,11 +304,11 @@ def core_entries(core, tops=None):
     return _entries(core, list(RUNTIME) + extra, CORE, prefix=BC + "/")
 
 
-def source_files(commit, core=CORE_REF):
+def source_files(commit, core=CORE_REF, rules_snapshot=None):
     """{path in the bundle: (content bytes, executable)}: files from the project repo at commit + files from the core repo at
     core (commit None reads both worktrees)."""
     core = None if commit is None else core
-    tops, skip = rules(commit)
+    tops, skip = rules(commit) if rules_snapshot is None else rules_snapshot
     project = project_entries(commit, tops=tops) if git_project() else []  # config_files snapshots non-Git files for the cache
     ents = [e for e in project + core_entries(core, tops) if e[1].startswith("100") and _wanted(e[0], e[3], skip)]
     return dict(sorted(_load(ents).items()))
@@ -347,20 +362,26 @@ def plugin_paths():
             yield rel or f"{BC}/plugins/{i}", files, rel is None
 
 
-def config_files():
-    """Snapshot everything outside Git once for both the cache key and the build. Never walk the account root."""
-    out = {}
+class ConfigSnapshot(dict):
+    """Bytes plus resolved traversal rules for one bundle build."""
+
+
+def config_files(commit=None):
+    """Snapshot generated and non-Git files once for both key and build. Never walk the account root."""
+    out = ConfigSnapshot()
 
     def add(dest, path):
         with open(path, "rb") as f:
             out[dest] = (f.read(), False)
 
     plugins = list(plugin_paths())
+    out.rules = rules(commit, [dest for dest, _, external in plugins if not external])
     if not git_project():
-        out.update(_load([e for e in project_entries(None) if _wanted(e[0], e[3])]))
+        tops, skip = out.rules
+        out.update(_load([e for e in project_entries(None, tops=tops) if _wanted(e[0], e[3], skip)]))
         if workflow := cfg.workflow_file():
             add(proto.WORKFLOW_FILE, workflow)
-        out[PROJECT_FILE] = (project_text(None, plugins).encode(), False)
+    out[PROJECT_FILE] = (project_text(commit, plugins).encode(), False)
     if not config_in_repo():
         machines = os.path.join(cfg.config_dir(), "machines.py")
         if os.path.isfile(machines):
@@ -424,8 +445,8 @@ def contents(commit="origin/main", core=CORE_REF, config=None):
     core = None if commit is None else core
     out = {}
     if config is None:
-        config = config_files()
-    for path, (raw, exe) in {**source_files(commit, core), **config}.items():
+        config = config_files(commit)
+    for path, (raw, exe) in {**source_files(commit, core, getattr(config, "rules", None)), **config}.items():
         try:
             text = raw.decode()
         except UnicodeDecodeError as err:
