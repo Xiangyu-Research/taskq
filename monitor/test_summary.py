@@ -52,7 +52,7 @@ queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claime
 relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
-                            squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
+                            squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"], ["3"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=(NOW - timedelta(hours=3)).timestamp())}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),

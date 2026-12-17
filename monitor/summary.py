@@ -292,12 +292,15 @@ def build(d, now):
                 attention.append(dict(id=f"overdue:{k}", since=None,
                                       text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
         slots = sum(w.get("slots") or 1 for w in M.workers(n)) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else None
-        jobs = [j[2] for j in r.get("squeue") or []]
+        squeue = r.get("squeue")
+        if squeue is not None:  # older saved snapshots can contain incomplete scheduler rows
+            squeue = [j for j in squeue if isinstance(j, (list, tuple)) and len(j) >= 6 and j[2]]
+        jobs = [j[2] for j in squeue or []]
         machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
                              stale=not r or age >= proto.SITE_FRESH,
                              count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
-                             resources=r.get("resources"), free=r.get("free"), squeue=r.get("squeue"),
-                             jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
+                             resources=r.get("resources"), free=r.get("free"), squeue=squeue,
+                             jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if squeue is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))
         if r and age >= proto.SITE_FRESH and not M.paused(n):  # a paused machine is not read (taskq pause)

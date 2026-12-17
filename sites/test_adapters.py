@@ -406,7 +406,7 @@ def slurm_job_ends():
        "JOB_LIMIT_FULL of its run time")
 
     k = SL.job_ends("site-slurm2", rs([["21", pair, "RUNNING"]]), {}, Fake([]), t0)["known"]
-    for rows in ("21|COMPLETING|0:0|x|x|01:00:00|None\n", ""):
+    for rows in ("21|COMPLETING|0:0|x|x|01:00:00|None\n", "21||0:0|x|x|01:00:00|None\n", ""):
         r = SL.job_ends("site-slurm2", rs([]), k, Fake([("sacct", (0, "UID|1000\n" + rows))]), t0 + 60)
         assert r["ends"] == [] and "gone" in r["known"]["21"], r
     r = SL.job_ends("site-slurm2", rs([]), r["known"], Fake([("sacct", (1, "UID|1000\n"))]), t0 + proto.JOB_END_WAIT + 60)
@@ -569,6 +569,9 @@ def main():
         ok("slurm.status / parse: each QOS's limit, job count and queued count (no squeue command column); unreadable → None")
         assert SL.squeue("101|w|RUNNING|1:00|long|n1\n\n") == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
         ok("slurm.squeue: split each line on |, skip blank lines")
+        assert SL.parse_status("site-slurm2", "incomplete\n103|w||1:00|long|n2\n101|w|RUNNING|1:00|long|n1\n")["squeue"] == [
+            ["101", "w", "RUNNING", "1:00", "long", "n1"]]
+        ok("slurm scheduler status ignores incomplete rows without losing valid jobs")
 
         qos = SL.qos_of("site-slurm2")["gpu"]
         assert SL.distribute(qos, st["counts"], 5, "gpu") == [("long", "3-00:00:00", 2, "gpu"), ("normal", "1-00:00:00", 3, "gpu")]

@@ -148,11 +148,11 @@ def read_status(A):
 def parse_status(name, raw):
     """→ squeue: our jobs (squeue)."""
     if isinstance(raw, dict):
-        rows = squeue(raw["jobs"])
+        rows = [r for r in squeue(raw["jobs"]) if len(r) >= 6 and r[2].strip()]
         allocations = sorted([r[6], r[0], *r[7:]] for r in rows if len(r) == 10 and r[2] == "RUNNING")
         return dict(squeue=[r[:6] for r in rows], resources=dict(user=raw["user"], nodes=None,
                     nodes_restricted=True, allocations=allocations))
-    return dict(squeue=squeue(raw))
+    return dict(squeue=[r for r in squeue(raw) if len(r) >= 6 and r[2].strip()])
 
 
 def nodes(text):
@@ -363,7 +363,7 @@ def job_ends(name, rs, known, run, now):
             f = ln.strip().split("|")
             if f[0] == "UID" and len(f) == 2:
                 uid = f[1]
-            elif len(f) >= 6 and f[0] in known:
+            elif len(f) >= 6 and f[0] in known and f[1].strip():
                 got[f[0]] = f
     ends = []
     for jid in gone:
