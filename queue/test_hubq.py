@@ -136,6 +136,8 @@ for bad_info in ("not json", "[]", "{}", '{"worker":"job","beat":"invalid"}'):
         conn.execute("UPDATE claim SET info=?", (bad_info,))
     ok("neither queue reassigns a malformed old claim as an empty directory",
        all(tq(w, "take", "--worker", "siteZ", key)[0] == 10 for w in (H, HD)))
+    ok("protected malformed claim is not reported as a confirmed worker",
+       all(status(w)["tasks"][0]["claim_confirmed"] is False for w in (H, HD)))
 os.unlink(info)
 os.utime(os.path.dirname(info), (old, old))
 with sqlite3.connect(HD[1]) as conn:

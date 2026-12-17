@@ -565,6 +565,12 @@ def state(t, f, ci=_OBSERVE_CLAIM):
     return cs or ("free", "")
 
 
+def known_local_claim(ci):
+    """A protected incomplete claim prevents reassignment but does not prove running."""
+    beat = (ci or {}).get("beat")
+    return bool((ci or {}).get("worker") and isinstance(beat, (int, float)) and 0 < beat < float("inf"))
+
+
 def claim_state(key, age, ci=_OBSERVE_CLAIM):
     """Claim record (age: seconds since the part log last changed) -> None (absent) / ("claimed", note) (alive) / ("stale", note) (expired, can be claimed again)."""
     ci = claim_info(key) if ci is _OBSERVE_CLAIM else ci
@@ -582,7 +588,7 @@ def claim_state(key, age, ci=_OBSERVE_CLAIM):
         return ("claimed", "being claimed") if proto.claim_alive(None, made, now, half=HALF_CLAIM) else ("stale", "incomplete claim (dir only, no info)")
     if ci.get("assigned"):
         return "claimed", f"assigned to {ci['assigned']}"
-    if not ci.get("worker") or not isinstance(ci.get("beat"), (int, float)) or not 0 < ci["beat"] < float("inf"):
+    if not known_local_claim(ci):
         return "claimed", "invalid claim; repair the record before reassigning"
     if proto.claim_alive(ci, None, now, age, stale=STALE_BEAT, fresh=FRESH_LOG):
         return "claimed", f"job {ci.get('worker')} @ {ci.get('host')}"
@@ -1475,6 +1481,8 @@ def _status(tasks, full, snapshot):
         ci = ci or {}
         row = dict(t, spec=specs[t["key"]], state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                    assigned=ci.get("assigned"), beat=ci.get("beat"))
+        if st == proto.S_CLAIMED and not ci.get("assigned") and not known_local_claim(ci):
+            row["claim_confirmed"] = False
         if ci.get("idle_since"):
             row["idle_since"] = ci["idle_since"]
         row.pop("resolved", None)

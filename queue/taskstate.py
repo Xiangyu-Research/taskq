@@ -106,6 +106,8 @@ def compute(queue, sites, stored, now, definitions=None):
         x = qt.get(k) or {}
         sp = x.get("spec") or t["spec"] or x
         word = HUB_WORDS.get(x.get("state"), NOT_QUEUED) if x else DONE if k in stored else NOT_QUEUED
+        if x.get("state") == P.S_CLAIMED and (x.get("claim_confirmed") is False or x.get("assigned") and not claim_site(x)):
+            word = W["unobserved"]
         w = WS.of_task(sp)
         if w:
             dirs[k] = os.path.normpath("/" + str(w["ws"]).lstrip("/"))
@@ -122,6 +124,8 @@ def compute(queue, sites, stored, now, definitions=None):
             continue
         f = claim_snapshot(x, sites, now)
         row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
+        if row["word"] == RUNNING and f.get("claim_confirmed") is False:
+            row["word"] = W["unobserved"]
         if row["word"] == RUNNING:
             pg = S.progress_of(f)
             if f.get("runs") and f["runs"][-1].get("phase"):

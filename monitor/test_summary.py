@@ -76,6 +76,10 @@ _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hub
 _T2 = SU.build(dict(d, queue=_q2), NOW)["tasks"]
 ok("claimed by a worker on the hub itself, or unclaimed with its log still changing (busy): running",
    (_T2[keys[22]]["word"], _T2[keys[22]]["where"], _T2[keys[23]]["word"]) == (TS.RUNNING, "hubhost", TS.RUNNING))
+for task, sites in [(dict(q(WAIT, "claimed"), claim_confirmed=False), {}),
+                    (q(WAIT, "claimed", "site-res"), {"site-res": {"tasks": {WAIT: dict(state="claimed", claim_confirmed=False)}}})]:
+    ok("a protected claim without running evidence stays unobserved",
+       TS.compute([task], sites, set(), NOW)[WAIT]["word"] == TS.W["unobserved"])
 ok("a running training has progress and an estimated finish", abs(T[RUN]["frac"] - 0.5) < 1e-9 and T[RUN]["eta"] > NOW)
 ok("a training past its estimated finish by over an hour is overdue and listed under Needs you",
    T[LATE]["word"] == TS.OVERDUE and any(LATE in a and "past its estimated finish" in a for a in AT))

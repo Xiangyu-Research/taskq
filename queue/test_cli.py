@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -175,6 +176,23 @@ class Routing(unittest.TestCase):
         self.assertEqual(taskq("rm", "D2/V/0").returncode, 0)
         r = taskq("wait", "D2/V/0", "--until", "done")
         self.assertEqual(r.returncode, W["gone"], r.stdout + r.stderr)
+
+    def test_wait_requires_readable_job_and_queue(self):
+        import proto
+        key = "D1/V/0"
+        claim = os.path.join(TQ, proto.QUEUE["claims"], proto.safe(key))
+        os.makedirs(claim)
+        r = taskq("wait", key, "--until", "running", "--timeout", "0")
+        self.assertEqual(r.returncode, proto.WAIT_EXIT["timeout"], r.stdout + r.stderr)
+        self.assertEqual(old("queue/taskq.py", "take", "--worker", "site-res", key).returncode, 10)
+        with open(os.path.join(claim, proto.CLAIM_INFO), "w") as f:
+            json.dump(dict(worker="test", host="hub", beat=time.time(), since=time.time()), f)
+        r = taskq("wait", key, "--until", "running", "--timeout", "0")
+        self.assertEqual(r.returncode, proto.WAIT_EXIT["reached"], r.stdout + r.stderr)
+        with open(os.path.join(TQ, "tasks.jsonl"), "a") as f:
+            f.write("queue line not readable\n")
+        r = taskq("wait", "NOPE/X/0", "--until", "running", "--timeout", "0")
+        self.assertEqual(r.returncode, proto.WAIT_EXIT["unreadable"], r.stdout + r.stderr)
 
     def test_bad_spec_visible(self):
         key = "missing/recipe"

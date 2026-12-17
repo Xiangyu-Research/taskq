@@ -929,6 +929,8 @@ def site_view(name, rs, st):
             state = proto.S_CLAIMED if a["state"] == proto.S_DONE and proto.worker_holds(a, now) else a["state"]
             out[real] = dict(state=state, worker=a.get("worker"), runs=f.get("runs") or [], final=f.get("final"),
                              resumable=f.get("resumable"), ran=a.get("progress"), debug=f.get("debug") or {}, since=a.get("since"))
+            if a.get("claim_confirmed") is False:
+                out[real]["claim_confirmed"] = False
             if a.get("idle_since"):
                 out[real]["idle_since"] = a["idle_since"]
             if rec.get("claim_token"):
