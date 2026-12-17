@@ -325,7 +325,7 @@ def failed_delete(what, data):
     raise RuntimeError("cannot remove")
 
 
-for op in (failed_delete, lambda what, data: {} if what == "rm" else A.RM.store_op(what, data)):
+for op in (failed_delete, lambda what, data: {} if what == "rm_if" else A.RM.store_op(what, data)):
     did, stuck = A.run(snap(), tq=lambda steps: {}, store=op)
     ok("a failed deletion or markers left behind prevent requeue", "literal" not in did and "advance:rerun:literal" in stuck)
 did, stuck = A.run(snap(), tq=lambda steps: {})
