@@ -174,6 +174,43 @@ with patch.object(w, "tq", side_effect=[1, C.X["lost"]]) as calls, patch.object(
        not w.record_exit("release", "fixture/key", "--failed", "fixture", token="fixture")
        and [c.args[0] for c in calls.call_args_list] == ["release", "beat"] and excl.called)
 
+from types import SimpleNamespace  # noqa: E402
+del w.tq  # restore the normal subprocess command path
+w.FAIL_WINDOW = 3600
+w.runs, w.fail_at, w.task_cpus, w.MAX_OWN_FAIL = {}, [], 1, float("inf")
+with (patch.object(w, "hooks", return_value=[]), patch.object(C, "out_of", return_value=""),
+      patch.object(C.subprocess, "Popen", return_value=SimpleNamespace(pid=42423)),
+      patch.object(C.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as issued):
+    w.start("fixture/started\n[]\nstarted-token", "fixture")
+    live = w.runs[42423]
+    os.close(live.sid_fd)
+    live.sid_fd = None
+    for rc, command, failed in ((C.X["run_done"], "release", False),
+                                (C.X["run_not_done"], "release", True),
+                                (C.X["run_missing"], "missing", False)):
+        issued.reset_mock()
+        live.rc = rc
+        w.settle(live, live.started + w.EARLY_FAIL + 1)
+        argv = issued.call_args.args[0]
+        ok(f"actual settlement {command} (failed={failed}) keeps the token parsed at launch",
+           issued.call_count == 1 and argv[2] == command and argv[-1] == live.key
+           and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "started-token"
+           and ("--failed" in argv) == failed)
+    live.why = "lost"
+    issued.reset_mock()
+    w.settle(live, live.started + 1)
+    ok("a superseded launch cannot issue any settlement", not issued.called)
+with (patch.object(w, "hooks", return_value=[]),
+      patch.object(C.subprocess, "Popen", side_effect=OSError("fixture launch failed")),
+      patch.object(C.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as issued):
+    prior = set(w.runs)
+    w.start("fixture/not-started\n[]\nfailed-launch-token", "fixture")
+    argv = issued.call_args.args[0]
+    ok("failed launch settles only its original token and does not register an execution",
+       set(w.runs) == prior and issued.call_count == 1 and argv[2] == "release" and argv[-1] == "fixture/not-started"
+       and argv.count("--token") == 1 and argv[argv.index("--token")+1] == "failed-launch-token"
+       and "--failed" in argv)
+
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:
     f.seek(1 << 28)

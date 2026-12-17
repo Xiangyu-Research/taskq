@@ -306,7 +306,7 @@ fi
 # secret. a spec with a token in vars: the worker hands it to run_task.sh and spec.py on stdin (a 0600 file already unlinked), so
 #   it is on no command line (every user of the node can read those), and the worker log names only the task
 if want secret; then
-python3 - "$HERE" << 'EOT' > "$T/secret_unit.out" 2>&1
+env -u PYTHONOPTIMIZE python3 - "$HERE" << 'EOT' > "$T/secret_unit.out" 2>&1
 import json, os, shlex, stat, sys
 sys.path.insert(0, sys.argv[1])
 import consume
@@ -338,8 +338,9 @@ assert said == ["started t/x (pid 4242)"], said
 assert (w.runs[4242].outdir, w.runs[4242].safe, w.runs[4242].token) == ("/d/out", "t__x", "tok1"), vars(w.runs[4242])
 print("ok")
 EOT
+secret_unit_status=$?
 check "start: run_task.sh --stdin gets the arguments from a 0600 unlinked file, spec.py shell on stdin, the log line names only the task" \
-  'grep -qx ok $T/secret_unit.out || { cat $T/secret_unit.out; false; }'
+  '[[ $secret_unit_status == 0 ]] && grep -qx ok $T/secret_unit.out || { cat $T/secret_unit.out; false; }'
 reset
 SECRET=sec-$RANDOM$RANDOM$RANDOM  # its own token: ps sees other tests' processes too
 python3 - "$TASKQ_DIR/tasks.jsonl" "$T" "$HERE" "$SECRET" << 'EOT'
