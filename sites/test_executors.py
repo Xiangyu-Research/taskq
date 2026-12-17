@@ -146,6 +146,8 @@ def read_status():
         assert SL.read_status({}) == "101|w|RUNNING|1:00|long|n1\n"
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[:4] == ["-u", "someone", "-h", "-o"]
         assert open(os.path.join(d, "squeue.argv")).read().split("\n")[4] == "%i|%j|%T|%M|%q|%R"
+        assert SL.read_status(dict(account_only=True)) == dict(user="someone", jobs="101|w|RUNNING|1:00|long|n1\n")
+        assert open(os.path.join(d, "squeue.argv")).read().splitlines() == ["-u", "someone", "-h", "-o", "%i|%j|%T|%M|%q|%R|%N|%C|%m|%b"]
     finally:
         for k, v in old.items():
             if v is None:

@@ -1262,6 +1262,24 @@ def test_tilde_root():
     ok("root ~/...: the ~ is unquoted in commands (expanded remotely), including job submission and worker start commands")
 
 
+def test_restricted_nodes():
+    """A denial persists across readings, even across a failed read and an old executor bundle."""
+    raw = dict(user="alice", jobs="32|w|RUNNING|1:00|long|n1|n1|4|16G|gres/gpu:1\n33|w|PENDING|0:00|long|(Priority)||4|16G|gres/gpu:1\n")
+    def status(name, what, args, timeout):
+        assert name == NAME and what == "status" and not args["resources"] and args["account_only"]
+        return dict(sched_raw=reading, resources=None, taskq=dict(tasks=[]))
+    with sites_as({NAME: dict(resources=dict(nodes_restricted=True))}), patch.dict(M.MACHINES["hub"], ui_proxy=("127.0.0.1",)), \
+            patched(RM, unreachable=lambda n: None, op=status):
+        assert not HS.nodes_restricted("site-slurm")
+        for reading in (None, "32|w|RUNNING|1:00|long|n1\n", raw):
+            rs = relay.remote_status(NAME)
+            assert rs["resources"]["nodes_restricted"]
+            HS.put_site(NAME, dict(resources=rs["resources"]))
+        assert rs["resources"]["allocations"] == [["n1", "32", "4", "16G", "gres/gpu:1"]]
+        assert len(rs["squeue"]) == 2 and rs["squeue"][1][-1] == "(Priority)"
+    ok("restricted node reports stay disabled while personal jobs and allocations still update")
+
+
 def test_adapters_in_relay():
     """All scheduler reads and writes go through the executor types in sites/ (resident.py, slurm.py)."""
     g1 = M.workers("site-res")[0]
@@ -2681,6 +2699,7 @@ if __name__ == "__main__":
     test_resident_worker()
     test_slurm_topup_ready()
     test_tilde_root()
+    test_restricted_nodes()
     test_adapters_in_relay()
     test_place()
     test_run_lines()

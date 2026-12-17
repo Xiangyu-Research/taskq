@@ -891,7 +891,9 @@ its own:
 - **Page** (`sync/ui/`) shows alerts, running, waiting and unfinished task counts, estimated time remaining, running
   tasks in stage ETA order, machines and transfers. Selecting a machine shows its latest reading and a link to its tasks.
   Resident executors report host CPU and memory, load and individual GPU readings. Slurm executors report the configured
-  account's jobs and the resource allocations on each visible node. The executor status check gathers these readings.
+  account's jobs and the resource allocations on each visible node. After Slurm denies node access, the hub remembers
+  the restriction in that executor's saved report. Subsequent checks skip the node query and read personal allocations
+  with the same account-scoped `squeue` call that lists jobs. The executor status check gathers these readings.
   Opening the page never probes a machine. Use `/` to search tasks. Search, filters and sort order are in the URL.
   Task details include scheduling decisions and a timeline of recent events. Both transfer views estimate the finish of
   the current batch using its last progress sample. Later batches have no known total.

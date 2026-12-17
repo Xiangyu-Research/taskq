@@ -66,12 +66,17 @@ def remote_status(name, ws=()):
     c = RM.conf(name)
     if RM.unreachable(name):
         return None
+    display = bool(M.machine(M.hub()).get("ui_proxy"))
+    restricted = display and c["scheduler"] == "slurm" and HS.nodes_restricted(name)
     try:
         rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
-                                             resources=bool(M.machine(M.hub()).get("ui_proxy")),
+                                             resources=display and not restricted, account_only=restricted,
                                              envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
     except RuntimeError:
         return None
+    if restricted:
+        # Keep the denial even when squeue fails or the old bundle doesn't know account_only yet.
+        rs["resources"] = dict(nodes_restricted=True, nodes=None)
     return parse_sched(name, rs)
 
 

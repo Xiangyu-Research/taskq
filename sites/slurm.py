@@ -4,6 +4,7 @@ queue/worker.sbatch starts worker_start.sh under the root's code/current when th
 cpus, memory (the table's jobs gpu entry), QOS and time limit (its qos), logs, TASKQ_ROOT and TASKQ_MACHINE on the command
 line. run: fn(command) → (exit code, output)."""
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -60,15 +61,33 @@ def qos_of(name):
     return {k: o["qos"] for k, o in (M.machine(name)["jobs"] or {}).items() if (o or {}).get("qos")}
 
 
+def dur(s):
+    """Slurm duration ([days-]hh:mm:ss, mm:ss, mm) → seconds; unlimited or invalid → None."""
+    if not s or not re.fullmatch(r"(?:\d+-)?\d+(?::\d+){0,2}", s):
+        return None
+    days = 0
+    has_days = "-" in s
+    if has_days:
+        d, s = s.split("-", 1)
+        days = int(d)
+    p = [int(x) for x in s.split(":")]
+    if len(p) == 3:
+        sec = p[0] * 3600 + p[1] * 60 + p[2]
+    elif len(p) == 2:
+        sec = (p[0] * 3600 + p[1] * 60) if has_days else (p[0] * 60 + p[1])
+    else:
+        sec = p[0] * (3600 if has_days else 60)
+    return days * 86400 + sec
+
+
 def usable_limits(qos):
     """QOS a worker can claim in, with their limits in seconds (None for unlimited)."""
-    import slurm_eta
     if _qos_bad(qos):
         return {}
     out = {}
     for q, v in qos.items():
         t = v if isinstance(v, str) else v[0]
-        seconds = slurm_eta.dur(t)
+        seconds = dur(t)
         if t == "UNLIMITED" or seconds == 0:
             out[q] = None
         elif seconds is not None and seconds > proto.MIN_LEFT:
@@ -115,19 +134,28 @@ def status_args(name):
 
 
 def read_status(A):
-    q = subprocess.run(["squeue", "-u", os.environ.get("USER", ""), "-h", "-o", "%i|%j|%T|%M|%q|%R"], capture_output=True, text=True, timeout=60)
+    user = os.environ.get("USER", "")
+    fmt = "%i|%j|%T|%M|%q|%R"
+    if A.get("account_only"):
+        fmt += "|%N|%C|%m|%b"
+    q = subprocess.run(["squeue", "-u", user, "-h", "-o", fmt], capture_output=True, text=True, timeout=60)
+    if A.get("account_only") and not q.returncode:
+        return dict(user=user, jobs=q.stdout)
     return q.stdout if q.returncode == 0 else None
 
 
 def parse_status(name, raw):
     """→ squeue: our jobs (squeue)."""
+    if isinstance(raw, dict):
+        rows = squeue(raw["jobs"])
+        allocations = sorted([r[6], r[0], *r[7:]] for r in rows if len(r) == 10 and r[2] == "RUNNING")
+        return dict(squeue=[r[:6] for r in rows], resources=dict(user=raw["user"], nodes=None,
+                    nodes_restricted=True, allocations=allocations))
     return dict(squeue=squeue(raw))
 
 
 def nodes(text):
     """One scontrol -o record per visible node. Memory is MiB, allocations are scheduler reservations."""
-    import re
-
     def number(v):
         return int(v) if v and v.isdigit() else None
 

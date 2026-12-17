@@ -360,7 +360,7 @@ def test_in_bundle(T, bid, path):
 
 
 HUB_ONLY = ("check", "db", "envs", "events", "hubstate", "intents", "problems", "refill", "relay", "relay_bundle", "relay_remote", "relay_store", "relay_transfer",
-            "slurm_eta", "switches", "taskstate", "web")
+            "switches", "taskstate", "web")
 
 
 def test_runtime_imports():
@@ -450,6 +450,11 @@ def test_worker_in_bundle(T):
     # Test case 1 needs two slots. Bundled workers read the packaged table even with a stray TASKQ_CONFIG.
     with open(os.path.join(path, B.conf_path("machines.py")), "a") as f:
         f.write('\nfor _job in MACHINES["site-slurm"]["jobs"].values():\n    _job["slots"] = 2\n')
+    # The worker catches import errors and silently falls back to one slot. Test the packaged table directly.
+    probe = "import sys; sys.path.insert(0, sys.argv[1]); import mtab; print(mtab.workers(mtab.whoami(), 'gpu')[0]['slots'])"
+    r = run(["python3", "-I", "-c", probe, os.path.join(path, cfg.bundle_rel("sites"))],
+            dict(TASKQ_ROOT=R, TASKQ_MACHINE="site-slurm"))
+    assert r.returncode == 0 and r.stdout.strip() == "2", r
     fake = os.path.join(path, os.path.dirname(B.conf_rel()))  # FAKE from the bundle machine table (testdata/)
     for d in {fake, os.path.join(path, BQ, "testdata")}:  # fake venvs (bin/activate is not code, so not in the bundle) for the bundle's config and for fixture.sh's
         shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(d, "venv"), dirs_exist_ok=True)

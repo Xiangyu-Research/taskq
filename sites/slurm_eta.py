@@ -25,6 +25,7 @@ cfg.use_config()
 import proto  # noqa: E402
 import common as C  # noqa: E402
 import mtab as M  # noqa: E402
+from slurm import dur  # noqa: E402
 
 METHOD = 2  # raise by one whenever the simulation rules change
 HORIZON = 14 * 86400
@@ -115,25 +116,6 @@ def kv(line):
     for k, v in re.findall(r"(?:^|\s)([A-Za-z][\w:/]*)=(\S*)", line):
         d.setdefault(k, v)
     return d
-
-
-def dur(s):
-    """Slurm duration ([days-]hh:mm:ss, mm:ss, mm) → seconds; unlimited or invalid → None."""
-    if not s or not re.fullmatch(r"(?:\d+-)?\d+(?::\d+){0,2}", s):
-        return None
-    days = 0
-    has_days = "-" in s
-    if has_days:
-        d, s = s.split("-", 1)
-        days = int(d)
-    p = [int(x) for x in s.split(":")]
-    if len(p) == 3:
-        sec = p[0] * 3600 + p[1] * 60 + p[2]
-    elif len(p) == 2:
-        sec = (p[0] * 3600 + p[1] * 60) if has_days else (p[0] * 60 + p[1])
-    else:
-        sec = p[0] * (3600 if has_days else 60)
-    return days * 86400 + sec
 
 
 def fmt_limit(sec):

@@ -76,6 +76,13 @@ def sites():
         return {n: json.loads(b) for n, b in db.execute("SELECT name, body FROM site")} if db else {}
 
 
+def nodes_restricted(name):
+    """Remember a Slurm access denial across passes and bundle changes for this executor."""
+    with _db() as db:
+        row = db.execute("SELECT body FROM site WHERE name=?", (name,)).fetchone() if db else None
+        return bool(row and (json.loads(row[0]).get("resources") or {}).get("nodes_restricted"))
+
+
 def put_site(name, rec):
     with _db(write=True) as db:
         db.execute("INSERT INTO site(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (name, _dump(rec)))
