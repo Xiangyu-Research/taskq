@@ -55,6 +55,13 @@ for name in ("id", "exp", "data", "repo", f"{axis}_list", 1):
     else:
         ok(False, f"reserved template name {name!r} was accepted")
 E.check_experiment("fixture", dict(entry, names={"custom": "still allowed"}))
+for expid in ("", "  "):
+    try:
+        E.check_experiment("fixture", dict(entry, id=expid))
+    except S.SpecError as e:
+        ok("id must not be empty" in str(e), "empty experiment identifiers cannot silently lose parameter overrides")
+    else:
+        ok(False, "accepted empty experiment identifier")
 
 # ---- 1. instance ids ----
 ok(not F.errors, f"testdata's experiment table has compile errors: {F.errors}")

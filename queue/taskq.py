@@ -1172,8 +1172,20 @@ def cmd_add(a):
             e = E.experiment(a.exp)
             if e is None:
                 return _err(f"no {a.exp} in the experiment table (have: {', '.join(x['id'] for x in E.load()[0])})", GONE)
-            new = [dict(exp=t["exp"], recipe=t["recipe"], params=t["params"], resolved=t["spec"])
-                   for t in E.expand(e, only_of(a.only))]
+            filters = only_of(a.only)
+            selected = E.expand(e, filters)
+            if filters:
+                unmatched = []
+                for k, values in filters.items():
+                    matched = {str(t["each"][k]) for t in selected}
+                    missing = list(dict.fromkeys(v for v in values if v not in matched))
+                    if missing:
+                        unmatched.append(f"{k}={','.join(missing)}")
+                if not selected:
+                    raise S.SpecError(f"no tasks in {a.exp} match --only {'; '.join(unmatched)}")
+                if unmatched:
+                    print(f"warning: --only did not select {'; '.join(unmatched)} in {a.exp}", file=sys.stderr)
+            new = [dict(exp=t["exp"], recipe=t["recipe"], params=t["params"], resolved=t["spec"]) for t in selected]
             if a.nice is None:
                 a.nice = e.get("nice")
                 if a.nice is None:

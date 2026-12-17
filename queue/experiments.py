@@ -63,6 +63,8 @@ def check_experiment(path, e):
     where = f"experiment {e.get('id') if isinstance(e, dict) else repr(e)[:40]} in {path}"
     _check_fields(where, e, schema.EXP_FIELDS)
     errors = field_errors(e, schema.EXP_FIELDS)
+    if isinstance(e.get("id"), str) and not e["id"].strip():
+        errors.append("id must not be empty")
     if errors:
         raise spec.SpecError(f"{where}: {'; '.join(errors)}")
     each = e.get("each") or {}
