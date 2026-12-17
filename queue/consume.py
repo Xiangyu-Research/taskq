@@ -1076,7 +1076,7 @@ def selftest():
             compile(f.read(), s, "exec")
     w = Worker.__new__(Worker)
     w.t0 = w.changed = 1
-    w.excl, w.later, w.fail_at, w.idle_since = ["a/c"], {}, [], 0
+    w.excl, w.later, w.fail_at, w.idle_since, w.pending_missing = ["a/c"], {}, [], 0, {"a/d": "u"}
     w.runs = {1: Run(1, "a/b", sid=2, why="stall", token="t")}
     h = json.loads(json.dumps(w.handoff()))
     assert set(h) == set(proto.HANDOFF_TOP) and set(h["tasks"][0]) == set(proto.HANDOFF_TASK) and h["tasks"][0]["token"] == "t"
