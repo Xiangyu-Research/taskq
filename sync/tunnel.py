@@ -166,6 +166,98 @@ def settle(part, path, mode=None, mtime=None):
 PART_SUFFIX = ".tunnelpart"
 
 
+def transfer_names(rels):
+    """Validate the whole file listing before any transfer or filesystem mutation."""
+    seen = set()
+    for rel in rels:
+        if (not isinstance(rel, str) or "\x00" in rel or any(x in ("", ".", "..") for x in rel.split("/"))):
+            raise ValueError("transfer inventory contains a noncanonical relative filename")
+        try:
+            rel.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("transfer filenames must be representable in UTF-8") from None
+        if rel in seen:
+            raise ValueError("transfer inventory repeats a filename")
+        seen.add(rel)
+
+
+def part_path(destination, owner):
+    """A bounded sibling filename unique to one transfer and destination."""
+    parent, name = os.path.split(destination)
+    ident = hashlib.sha256(owner.encode() + b"\0" + os.fsencode(name)).hexdigest()[:40]
+    return os.path.join(parent, ".tq-" + ident + PART_SUFFIX)
+
+
+@contextmanager
+def owned_parent(root, rel, create=False):
+    """Open each target subdirectory below the configured root without following aliases."""
+    transfer_names([rel])
+    root = os.path.realpath(root)
+    if create:
+        os.makedirs(root, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        nodes = rel.split("/")
+        for component in nodes[:-1]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(component, dir_fd=fd)
+            next_fd = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd, nodes[-1]
+    finally:
+        os.close(fd)
+
+
+def file_at(fd, leaf):
+    return os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+
+
+def matches_at(fd, leaf, size, mtime, resolution):
+    if resolution is None:
+        return False  # mirror already selected entries by identity, not only size and mtime
+    try:
+        st = file_at(fd, leaf)
+        return (stat.S_ISREG(st.st_mode) and st.st_size == size
+                and st.st_mtime_ns // (resolution or 1) == mtime // (resolution or 1))
+    except FileNotFoundError:
+        return False
+
+
+def digest_at(fd, leaf):
+    h = hashlib.md5()
+    with os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
+        for data in iter(lambda: f.read(1 << 20), b""):
+            h.update(data)
+    return h.hexdigest()
+
+
+def place_at(fd, staging, leaf, mode=None, mtime=None):
+    staged = os.open(staging, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        if not stat.S_ISREG(os.fstat(staged).st_mode):
+            raise OSError("staging entry is not a regular file")
+        if mode is not None:
+            os.fchmod(staged, mode & MODE_BITS)
+            os.utime(staged, ns=(mtime, mtime))
+        os.fsync(staged)
+    finally:
+        os.close(staged)
+    os.replace(staging, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+
+
+def clear_at(fd, leaf):
+    with suppress(FileNotFoundError):
+        os.unlink(leaf, dir_fd=fd)
+
+
+def clear_owned_part(root, rel, owner):
+    with suppress(OSError), owned_parent(root, rel) as (fd, leaf):
+        clear_at(fd, part_path(leaf, owner))
+
+
 def clear_part(part):
     with suppress(FileNotFoundError):
         os.unlink(part)
@@ -269,10 +361,30 @@ class Served:
 
     def __init__(self, path, d):
         self.files = {r: tuple(v) for r, v in d["files"].items()}
+        transfer_names(self.files)
+        self.path = path
+        self.owner = os.path.basename(path)[:-len(".json")]
+        self.part_locks = tuple(threading.Lock() for _ in range(64))
         self.src, self.dst, self.chunk, self.pid = d.get("src"), d.get("dst"), d.get("chunk", CHUNK), d["pid"]
         self.out = path[:-len(".json")] + ".out"
         self.lock = threading.Lock()
         self.pending, self.flushed, self.sent = 0, time.time(), {}
+
+    def part_of(self, rel):
+        return part_path(os.path.join(self.dst, rel), self.owner)
+
+    def part_lock(self, rel):
+        return self.part_locks[hash(rel) % len(self.part_locks)]
+
+    def clear_parts(self):
+        if self.dst:
+            for rel in self.files:
+                lock = self.part_lock(rel)
+                if lock.acquire(blocking=False):
+                    try:
+                        clear_owned_part(self.dst, rel, self.owner)
+                    finally:
+                        lock.release()
 
     def emit(self, *ev):
         fd = os.open(self.out, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -344,6 +456,8 @@ class Registry:
                         except FileNotFoundError:
                             pass
                 self.cache.pop(t, None)
+            if s:
+                s.clear_parts()
         return n
 
 
@@ -451,34 +565,55 @@ def handler(reg, key, box=None, web=None):
             S, rel, q = self.session()
             if S is None or S.dst is None or rel not in S.files:
                 return self.reply(404)
-            dest = os.path.join(S.dst, rel)
-            part = dest + PART_SUFFIX
+            with S.part_lock(rel):
+                if not os.path.isfile(S.path):
+                    return self.reply(410)
+                try:
+                    return self.receive_part(S, rel, q, method)
+                finally:
+                    if not os.path.exists(S.path):
+                        clear_owned_part(S.dst, rel, S.owner)
+
+        def receive_part(self, S, rel, q, method):
+            try:
+                with owned_parent(S.dst, rel, create=method == "PUT") as (directory, leaf):
+                    return self.receive_in(S, rel, q, method, directory, leaf)
+            except OSError:
+                return self.reply(409)
+
+        def receive_in(self, S, rel, q, method, directory, leaf):
+            part = part_path(leaf, S.owner)
             size = S.files[rel][0]
             if method == "POST":
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 g = {k: v[0] for k, v in q.items()}
-                ok = os.path.isfile(part) and os.path.getsize(part) == size and md5_of(part) == g.get("md5")
+                try:
+                    st = file_at(directory, part)
+                    ok = stat.S_ISREG(st.st_mode) and st.st_size == size and digest_at(directory, part) == g.get("md5")
+                except FileNotFoundError:
+                    ok = False
                 if ok:
-                    settle(part, dest, int(g["mode"]), int(g["mtime"]))
-                elif os.path.exists(part):
-                    clear_part(part)
+                    place_at(directory, part, leaf, int(g["mode"]), int(g["mtime"]))
+                else:
+                    clear_at(directory, part)
                 S.emit("D", rel, ok)
                 return self.reply(200 if ok else 409)
             n = int(self.headers.get("Content-Length", -1))
             off = int((q.get("off") or ["-1"])[0])
             if n < 0 or (size > 0 and n == 0) or off < 0 or off + n > size or n > S.chunk:
                 return self.reply(400)
-            os.makedirs(os.path.dirname(part), exist_ok=True)
-            fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o600)
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             try:
                 got = 0
                 for got, b in read_chunks(self.rfile.read, n):
-                    os.pwrite(fd, b, off + got - len(b))
+                    if os.pwrite(fd, b, off + got - len(b)) != len(b):
+                        return self.reply(409)
                     S.touch(len(b))
             finally:
                 os.close(fd)
             S.touch(0, flush=True)
             return self.reply(200 if got == n else 400)
+
 
     return H
 
@@ -597,6 +732,7 @@ class Session:
 
     def __init__(self, files, src=None, dst=None):
         self.token = secrets.token_urlsafe(24)
+        transfer_names(files)
         self.files, self.src, self.dst = files, src, dst
         self.sent, self.done, self.moved, self.last, self.off = {}, {}, 0, time.time(), 0
         self.url, self.bind = url(), bind()
@@ -895,40 +1031,46 @@ def home_path(p):
 
 
 def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
-    """Executor on the same machine as this one: src/<rel> → dst/<rel> here directly, no tunnel. files {rel: (size, mtime_ns,
-    ...)}: the source as stat'ed or listed (a source file no longer like that fails). A file there with that size and mtime
-    is skipped (not read). link (push): a hard link when on the same filesystem, checked to be the source's inode and size;
-    else a copy whose MD5 is compared with the source's, given the source's mode and mtime. Written to .tunnelpart in the
-    same dir, flushed, then renamed. Return the files not copied (partials removed)."""
+    """Copy verified source bytes into an opened target parent, never through a parent alias."""
+    transfer_names(files)
     bad = []
     for r, (size, mtime, *extra) in files.items():
-        a, b = os.path.join(src, r), os.path.join(dst, r)
-        part = None
+        a = os.path.join(src, r)
         try:
             st = os.stat(a)
-            if (st.st_size, st.st_mtime_ns) != (size, mtime):
+            if not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != (size, mtime):
                 raise IOError("changed since it was listed")
-            if same(b, size, mtime, resolution) and (link or os.lstat(b).st_nlink == 1):
-                continue
-            part = f"{b}.{RUN}.{secrets.token_hex(4)}{PART_SUFFIX}"
-            prepare_part(part)
-            if link and os.stat(os.path.dirname(part)).st_dev == st.st_dev and hard_link(os.path.realpath(a), part):
-                got = os.stat(part)
-                if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
-                    raise IOError("the hard link is not the source file")
-                settle(part, b)
-            else:
-                shutil.copyfile(a, part)
-                expected = extra[1] if len(extra) > 1 else md5_of(a)
-                if os.path.getsize(part) != size or md5_of(part) != expected:
-                    raise IOError("the copy's size or MD5 differs from the source's")
-                settle(part, b, st.st_mode, mtime)
+            with owned_parent(dst, r, create=True) as (fd, leaf):
+                if matches_at(fd, leaf, size, mtime, resolution) and (link or file_at(fd, leaf).st_nlink == 1):
+                    continue
+                part = part_path(leaf, RUN + secrets.token_hex(4))
+                try:
+                    linked = False
+                    if link and os.fstat(fd).st_dev == st.st_dev:
+                        try:
+                            os.link(os.path.realpath(a), part, follow_symlinks=False, dst_dir_fd=fd)
+                            linked = True
+                        except OSError:
+                            pass
+                    if linked:
+                        got = file_at(fd, part)
+                        if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
+                            raise IOError("the hard link is not the source file")
+                        place_at(fd, part, leaf)
+                    else:
+                        with open(a, "rb") as inp:
+                            with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                   0o600, dir_fd=fd), "wb") as out:
+                                shutil.copyfileobj(inp, out, 1 << 20)
+                        expected = extra[1] if len(extra) > 1 else md5_of(a)
+                        if file_at(fd, part).st_size != size or digest_at(fd, part) != expected:
+                            raise IOError("the copy's size or MD5 differs from the source's")
+                        place_at(fd, part, leaf, st.st_mode, mtime)
+                finally:
+                    clear_at(fd, part)
         except OSError as e:
             log(f"failed {r}: {e}")
             bad.append(r)
-        finally:
-            if part is not None:
-                clear_part(part)
     return bad
 
 
@@ -964,6 +1106,7 @@ def upload_chunk(value):
 def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False, background=False):
     """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
     import proto
+    transfer_names(files)
     if not files:
         return []
     direction, root = ("to", dst) if sending else ("from", src)
@@ -975,7 +1118,16 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
         upload_chunk(CHUNK)
     with take_lock(name, background):
         if not sending:
-            files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
+            needed = {}
+            for r, v in files.items():
+                try:
+                    with owned_parent(dst, r) as (fd, leaf):
+                        if matches_at(fd, leaf, *v, resolution):
+                            continue
+                except FileNotFoundError:
+                    pass
+                needed[r] = v
+            files = needed
             if not files:
                 return []
         total = sum(v[0] for v in files.values())
@@ -989,7 +1141,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
             serve.close()
             if not sending:
                 for r in files:
-                    clear_part(os.path.join(dst, r) + PART_SUFFIX)
+                    clear_owned_part(dst, r, serve.token)
     transfer_event(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
     return bad
 
@@ -1027,37 +1179,33 @@ def rounds(name, serve, plan):
 
 
 def copy_aliases(top, aliases, resolution):
-    """Materialize verified input aliases locally. Independent copies preserve write isolation."""
-    import os
-    import shutil
-    import stat
-    import tempfile
-
+    """Materialize verified aliases as independent copies within known target parents."""
+    transfer_names(row[0] for row in aliases)
+    for row in aliases:
+        transfer_names([row[1]])
     bad = []
     for name, original, size, mtime in aliases:
-        src, dst = os.path.join(top, original), os.path.join(top, name)
         try:
-            st = os.lstat(src)
-            if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_mtime_ns // resolution != mtime // resolution:
-                bad.append(name)
-                continue
-            parent = os.path.dirname(dst)
-            os.makedirs(parent, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=parent, delete=False) as tmp:
-                part = tmp.name
-            try:
-                shutil.copyfile(src, part)
-                os.chmod(part, st.st_mode & 0o777)
-                os.utime(part, ns=(mtime, mtime))
-                with open(part, "rb") as f:
-                    os.fsync(f.fileno())
-                if os.stat(part).st_size != size or os.stat(src).st_ctime_ns != st.st_ctime_ns:
-                    bad.append(name)
-                    continue
-                os.replace(part, dst)
-            finally:
-                if os.path.exists(part):
-                    os.unlink(part)
+            with owned_parent(top, original) as (src_fd, src_leaf):
+                with owned_parent(top, name, create=True) as (dst_fd, dst_leaf):
+                    part = part_path(dst_leaf, secrets.token_hex(16))
+                    try:
+                        source = os.open(src_leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd)
+                        with os.fdopen(source, "rb") as inp:
+                            st = os.fstat(inp.fileno())
+                            if (not stat.S_ISREG(st.st_mode) or st.st_size != size
+                                    or st.st_mtime_ns // resolution != mtime // resolution):
+                                bad.append(name)
+                                continue
+                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                            with os.fdopen(os.open(part, flags, 0o600, dir_fd=dst_fd), "wb") as out:
+                                shutil.copyfileobj(inp, out, 1 << 20)
+                            if file_at(dst_fd, part).st_size != size or os.fstat(inp.fileno()).st_ctime_ns != st.st_ctime_ns:
+                                bad.append(name)
+                                continue
+                            place_at(dst_fd, part, dst_leaf, st.st_mode, mtime)
+                    finally:
+                        clear_at(dst_fd, part)
         except OSError:
             bad.append(name)
     return bad
@@ -1068,6 +1216,8 @@ def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, in
     A file there with the source's size and mtime is skipped without reading. Retry files that did not arrive or do not
     match a few times (ROUNDS); return the ones still bad. A missing receipt never deletes a destination file.
     link: on the same machine, hard links where possible. backup: a source file gone meanwhile is left out."""
+    rels = tuple(rels)
+    transfer_names(rels)
     files, sources, aliases = {}, {}, []
     # The caller already filtered writable workspace inputs; an existing file
     # with matching timestamps may still be a link to another task's input.
@@ -1081,6 +1231,8 @@ def push(name, src, dst, rels, link=True, backup=False, resolution=MTIME_RES, in
             if backup:
                 continue
             raise
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{r}: the transfer source is not a regular file")
         files[r] = (st.st_size, st.st_mtime_ns, st.st_mode & MODE_BITS)
         if dedup:
             original = sources.setdefault((st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns), r)
@@ -1098,12 +1250,14 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
     """src/<rel> on machine name → dst/<rel> here. items: [(rel, size, mtime_ns)] as listed there (a file no longer like that
     fails). A file here with that size and mtime is skipped; a received one gets that mtime. Retry files that did not
     arrive a few times (ROUNDS); return the ones still missing."""
+    items = tuple(items)
+    transfer_names(row[0] for row in items)
     files = {r: (int(n), int(m)) for r, n, m in items}
     os.makedirs(dst, exist_ok=True)
     return transfer(name, src, dst, files, sending=False, resolution=resolution)
 
 
-def scan(top, rels=None, links=False, pending=None, limit=0):
+def scan(top, rels=None, links=False, pending=None, limit=0, regular=False):
     """Stat an inventory, or one paged source inventory with ctime and mode. Also sent over SSH."""
     import os
     import stat
@@ -1114,7 +1268,13 @@ def scan(top, rels=None, links=False, pending=None, limit=0):
     def entry(rel, st=None, required=False):
         path = os.path.join(top, rel) if rel or rels is not None else top
         try:
-            st = st or os.stat(path, follow_symlinks=not (links or page))
+            if regular and rel:
+                ancestor = os.path.dirname(rel)
+                while ancestor:
+                    if os.path.islink(os.path.join(top, ancestor)):
+                        return
+                    ancestor = os.path.dirname(ancestor)
+            st = st or os.stat(path, follow_symlinks=not (links or page or regular))
             if stat.S_ISREG(st.st_mode) and (not page or not rel.endswith(".tunnelpart")):
                 row = [st.st_size, st.st_mtime_ns]
                 entries[rel] = row + [st.st_ctime_ns, st.st_mode & 0o777] if page else row
@@ -1166,9 +1326,18 @@ def scan(top, rels=None, links=False, pending=None, limit=0):
 
 
 def remote_source(fn):
-    if getattr(fn, "__module__", None) == __name__:
-        return "".join(inspect.getblock(_SOURCE.splitlines(keepends=True)[fn.__code__.co_firstlineno - 1:]))
-    return inspect.getsource(fn)
+    def source(f):
+        f = inspect.unwrap(f)
+        if getattr(f, "__module__", None) == __name__:
+            return "".join(inspect.getblock(_SOURCE.splitlines(keepends=True)[f.__code__.co_firstlineno - 1:]))
+        return inspect.getsource(f)
+    plain = source(fn)
+    if fn in (copy_aliases, put_links):
+        prefix = ("import hashlib, os, secrets, shutil, stat\nfrom contextlib import contextmanager, suppress\n"
+                  f"PART_SUFFIX = {PART_SUFFIX!r}\nMODE_BITS = {MODE_BITS!r}\n")
+        helpers = (transfer_names, part_path, owned_parent, file_at, place_at, clear_at)
+        plain = prefix + "\n".join(source(f) for f in helpers) + "\n" + plain
+    return plain
 
 
 def remote(name, fn, top, *args, timeout=300, force_remote=False):
@@ -1180,10 +1349,13 @@ def remote(name, fn, top, *args, timeout=300, force_remote=False):
     return control_reply(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
-def listing(name, path, rels=None, *, force_remote=False):
+def listing(name, path, rels=None, *, force_remote=False, regular=False):
     """scan(path, rels) on machine name (path relative to its home, or absolute), with one ssh command → (kind, {rel: (size,
     mtime_ns)})."""
-    kind, got = remote(name, scan, path or ".", rels, force_remote=force_remote)
+    if rels is not None:
+        rels = list(rels)
+        transfer_names(rels)
+    kind, got = remote(name, scan, path or ".", rels, False, None, 0, regular, force_remote=force_remote)
     return kind, {r: tuple(v) for r, v in got.items()}
 
 
@@ -1191,7 +1363,7 @@ def check(name, here_dir, there, rels, *, force_remote=False):
     """The rels whose file at there/<rel> on machine name is missing or differs in size or mtime (to the whole second) from
     here_dir/<rel>."""
     _, mine = scan(here_dir, rels)
-    _, theirs = listing(name, there, rels, force_remote=force_remote)
+    _, theirs = listing(name, there, rels, force_remote=force_remote, regular=True)
 
     def key(v):
         return v and (v[0], v[1] // MTIME_RES)
@@ -1200,24 +1372,27 @@ def check(name, here_dir, there, rels, *, force_remote=False):
 
 # ---------------- mirror: a tree copied to another machine, nothing deleted there ----------------
 def put_links(top, links):
-    """links {rel: target}: make each top/rel a symlink to target (parent dirs made), replacing a file or symlink there; a dir
-    there stays → the rels not made. Also runs on the other side (mirror)."""
-    import os
+    """Replace only explicit link leaves within verified mirror destination parents."""
+    transfer_names(links)
     bad = []
-    for r, t in links.items():
-        p = os.path.join(top, r)
-        part = p + ".tunnelpart"
+    for rel, target in links.items():
         try:
-            if os.path.isdir(p) and not os.path.islink(p):
-                bad.append(r)
-                continue
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            if os.path.lexists(part):
-                os.unlink(part)
-            os.symlink(t, part)
-            os.replace(part, p)
+            with owned_parent(top, rel, create=True) as (fd, leaf):
+                part = part_path(leaf, secrets.token_hex(16))
+                try:
+                    try:
+                        is_directory = stat.S_ISDIR(file_at(fd, leaf).st_mode)
+                    except FileNotFoundError:
+                        is_directory = False
+                    if is_directory:
+                        bad.append(rel)
+                        continue
+                    os.symlink(target, part, dir_fd=fd)
+                    os.replace(part, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+                finally:
+                    clear_at(fd, part)
         except OSError:
-            bad.append(r)
+            bad.append(rel)
     return bad
 
 
@@ -1502,6 +1677,7 @@ def copy_batch(plan, copy_one):
 def remote_fetch(plan):
     """Download the plan's files. One already there with the same size and mtime is not read ("=" in results.tsv); any other is
     put in place only when its size and MD5 match what the server sent. New plans use JSON file receipts."""
+    transfer_names(row[0] for row in plan["files"])
     root = home_path(plan["root"])
     lock = threading.Lock()
     structured = plan.get("receipt_format") == 2
@@ -1509,14 +1685,12 @@ def remote_fetch(plan):
 
     def curl(rel, query, output=None):
         cfg = {"url": plan["base"] + "/" + urllib.parse.quote(rel) + "?" + query, "user-agent": UA["User-Agent"]}
-        if output:
-            cfg["output"] = output
         if plan.get("token"):
             cfg["header"] = f"{TOKEN_HEADER}: {plan['token']}"
         cfg = "".join(f'{k} = "{v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"\n' for k, v in cfg.items())
         retries = [] if plan.get("background") else ["--retry", "5", "--retry-all-errors"]
         p = subprocess.run(["curl", "-sSf", *retries, "--speed-limit", "1024", "--speed-time", "180", "-K", "-"],
-                           input=cfg, text=True, capture_output=True)
+                           input=cfg, text=True, stdout=output if output is not None else subprocess.PIPE, stderr=subprocess.PIPE)
         if p.returncode == 22 and "410" in p.stderr:
             raise FileNotFoundError(rel)
         p.check_returncode()
@@ -1524,36 +1698,43 @@ def remote_fetch(plan):
 
     def one(item):
         rel, size, mtime, mode, *expected = item
-        p = os.path.join(root, rel)
-        if same(p, size, mtime, plan.get("resolution", MTIME_RES)):
-            digest = "="
-        else:
-            part = p + PART_SUFFIX
+        try:
+            with owned_parent(root, rel, create=True) as (fd, leaf):
+                if matches_at(fd, leaf, size, mtime, plan.get("resolution", MTIME_RES)):
+                    digest = "="
+                else:
+                    part = part_path(leaf, RUN)
 
-            def get():
-                prepare_part(part)
-                curl(rel, "r=" + RUN, part)
-                n = os.path.getsize(part)
-                if n != size:
-                    raise IOError(f"received only {n} / {size} bytes")
-                return md5_of(part), curl(rel, "md5=1").strip()
+                    def get():
+                        clear_at(fd, part)
+                        part_fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                          0o600, dir_fd=fd)
+                        with os.fdopen(part_fd, "wb") as stream:
+                            curl(rel, "r=" + RUN, stream)
+                        n = file_at(fd, part).st_size
+                        if n != size:
+                            raise IOError(f"received only {n} / {size} bytes")
+                        return digest_at(fd, part), curl(rel, "md5=1").strip()
 
-            try:
-                got = retry(get, rel, 1 if plan.get("background") else 5)
-                if got is None:
-                    return
-                digest, sent = got
-                if rel == bad:
-                    digest = "0" * 32
-                if expected and digest != expected[0]:
-                    print(f"failed {rel}: changed while copying", flush=True)
-                    return
-                if digest != sent:
-                    print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
-                    return
-                settle(part, p, mode, mtime)
-            finally:
-                clear_part(part)
+                    try:
+                        got = retry(get, rel, 1 if plan.get("background") else 5)
+                        if got is None:
+                            return
+                        digest, sent = got
+                        if rel == bad:
+                            digest = "0" * 32
+                        if expected and digest != expected[0]:
+                            print(f"failed {rel}: changed while copying", flush=True)
+                            return
+                        if digest != sent:
+                            print(f"failed {rel}: MD5 {digest} is not that of the bytes sent ({sent})", flush=True)
+                            return
+                        place_at(fd, part, leaf, mode, mtime)
+                    finally:
+                        clear_at(fd, part)
+        except OSError as e:
+            print(f"failed {rel}: cannot write its target directory ({e})", flush=True)
+            return
         with lock:
             out.write((json.dumps([rel, digest]) if structured else f"{rel}\t{digest}") + "\n")
             out.flush()
@@ -1563,6 +1744,7 @@ def remote_fetch(plan):
 
 
 def remote_send(plan):
+    transfer_names(row[0] for row in plan["files"])
     chunk = upload_chunk(plan.get("chunk"))
     root = home_path(plan["root"])
     base = urllib.parse.urlsplit(plan["base"])
@@ -1675,7 +1857,8 @@ def copy_main(argv):
         sroot, pre = spath or ".", ""
     src = {(pre + r).rstrip("/"): v for r, v in found.items()}
     src = {r: v for r, v in src.items() if not picked(r, a.exclude) and (not a.only or picked(r, a.only))}
-    _, have = (scan(dpath or ".", list(src)) if rs else listing(name, dpath, list(src)))
+    _, have = (scan(dpath or ".", list(src), regular=True) if rs
+               else listing(name, dpath, list(src), regular=True))
     todo = sorted(r for r, v in src.items() if not (tuple(have.get(r, ())) == tuple(v) or a.update and r in have and have[r][1] > v[1]))
     gb = sum(src[r][0] for r in todo) / 1e9
     if a.dry_run:
