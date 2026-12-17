@@ -227,7 +227,7 @@ def load(path, data=None, doc=None, lock=True):
 def size_of(root, links=None):
     import ws_merge as W
     try:
-        return sum(n for n, _ in W.scan(root, links).values())
+        return sum(n for n, _ in W.scan(root, links, sendable=True).values())
     except (W.Unsent, OSError) as e:
         raise WsError(str(e)) from None
 

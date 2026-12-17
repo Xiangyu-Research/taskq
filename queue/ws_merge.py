@@ -80,7 +80,7 @@ def via_link(ws, rel):
     return next(("/".join(parts[:i]) for i in range(1, len(parts) + 1) if os.path.islink(os.path.join(ws, *parts[:i]))), None)
 
 
-def scan(ws, links=None):
+def scan(ws, links=None, *, sendable=False):
     """Files under the workspace dir ws except its top-level proto.WS_DIR -> {rel: [size, mtime ns]}; its symlinks (to files or dirs)
     go into the dict links as {rel: real target} (link_target: one that cannot be sent -> Unsent); ws not a dir -> Unsent."""
     if not os.path.isdir(ws) or os.path.islink(ws):
@@ -99,6 +99,17 @@ def scan(ws, links=None):
             raise Unsent(f"cannot read {rel}")
         else:
             files[rel] = [x.st_size, x.st_mtime_ns]
+    if sendable and links:
+        # Empty directory records do not exist on older executors. Neither a wholly
+        # empty tree nor one with only empty descendants would materialize there.
+        paths = set(files) | set(links)
+        parents = {"/".join(names[:i]) for p in paths for names in (p.split("/"),) for i in range(1, len(names))}
+        root = os.path.realpath(ws)
+        for rel, target in links.items():
+            if C.under(target, root) and os.path.isdir(target):
+                dest = os.path.relpath(target, root)
+                if dest not in parents:
+                    raise Unsent(f"{rel} points to the empty dir {dest}; add a file or remove the link")
     return files
 
 

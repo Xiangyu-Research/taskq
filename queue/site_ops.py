@@ -126,11 +126,26 @@ def op_ws_links(A):
     D = sub(R, "data")
     out = rel_ok(A["out"], 2)
     with lock(R):
-        miss = []
-        for rel, to in A["links"]:
-            r, t = rel_ok(rel), rel_ok(to, 2)
+        pairs = [(rel_ok(rel), rel_ok(to, 2)) for rel, to in A["links"]]
+        for r, t in pairs:
             if not C.under(r, out) or r == out or C.under(r, t) or C.under(t, os.path.join(out, proto.WS_DIR)):
                 raise Bad(f"link {r} -> {t}: invalid link or target for the copy {out}")
+        # Materialize parents before following any target. A directory containing
+        # only links must exist even when its incoming link appears first.
+        checked = set()
+        for r, _ in pairs:
+            parent = D
+            for name in r.split("/")[:-1]:
+                parent = os.path.join(parent, name)
+                if parent not in checked:
+                    if os.path.lexists(parent):
+                        if os.path.islink(parent) or not os.path.isdir(parent):
+                            raise Bad(f"{os.path.relpath(parent, D)} is not an actual directory for {r}")
+                    else:
+                        os.mkdir(parent)
+                    checked.add(parent)
+        miss = []
+        for r, t in pairs:
             p = os.path.join(D, r)
             if not os.path.exists(os.path.join(D, t)):
                 miss.append(t)

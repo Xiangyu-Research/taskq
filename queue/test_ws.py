@@ -345,6 +345,15 @@ w = ws.load(WL, DATA)
 ok(f"load: links to a file and a dir outside and into another workspace are fine, their bytes not counted ({w['links']}, {w['bytes']})",
    w["links"] == {"a.txt": os.path.join(SHARED, "a.txt"), "ds": SHARED, "in/b_res": os.path.join(WB, "res")}
    and w["bytes"] == len('after = ["../wb"]\n' + SMALL) and w["after"] == [WB] and w["linked"] == [WB])
+EMPTY_LINK = workspace("proj/empty-internal-target", SMALL, files=())
+os.makedirs(os.path.join(EMPTY_LINK, "empty", "nested"))
+os.symlink("empty", os.path.join(EMPTY_LINK, "alias"))
+rc, out = submit(EMPTY_LINK, "-n")
+ok("submit reports an internal link to an empty directory tree instead of retrying its transfer",
+   rc == P.EXIT["spec_refused"] and "alias points to the empty dir empty" in out, out)
+write(os.path.join(EMPTY_LINK, "empty", "nested", "keep.txt"), "fixture")
+rc, out = submit(EMPTY_LINK, "-n")
+ok("the same internal link can be submitted once its target has a regular member", rc == 0, out)
 write(os.path.join(DATA, "top.txt"), "t")
 for i, (what, target, word) in enumerate((("a dangling link", "nowhere.txt", "does not exist"),
                                           ("a link to the workspace root", ".", "holds the workspace"),

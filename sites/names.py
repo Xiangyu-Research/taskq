@@ -126,7 +126,7 @@ def export_ws(spec, root):
     out = _rel(spec, "output dir", spec["out"], 2)
     links = {}
     try:
-        files = W.scan(spec["ws"], links)
+        files = W.scan(spec["ws"], links, sendable=True)
         got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
         for r, t in sorted(links.items()):
             if C.under(t, spec["ws"]):

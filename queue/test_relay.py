@@ -2155,6 +2155,9 @@ def test_ws_links():
         os.makedirs(os.path.join(w, "in"))
         os.symlink(os.path.join(shared, "f.txt"), os.path.join(w, "in", "f.txt"))
         os.symlink(outside, os.path.join(w, "ds"))
+        os.symlink("zdir", os.path.join(w, "adirectory"))
+        os.makedirs(os.path.join(w, "zdir"))
+        os.symlink("../keep.txt", os.path.join(w, "zdir", "only-link.txt"))
         sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, TN.ROOT))
         specs[sp["key"]] = sp
     RT.lookup = lambda k: specs[k]
@@ -2174,7 +2177,11 @@ def test_ws_links():
     assert RT.stage(NAME, k1, nice=5, say=lambda m: None) == k1
     assert os.readlink(os.path.join(copy, "in", "f.txt")) == "../../../shared/lk/f.txt" and os.path.realpath(os.path.join(copy, "ds")) == os.path.join(os.path.realpath(D), odir)
     sent = json.load(open(os.path.join(ws1, proto.WS_SENT)))
-    assert sent["links"] == [["ds", odir], ["in/f.txt", "shared/lk/f.txt"]] and sorted(f[0] for f in sent["files"]) == ["keep.txt", proto.WS_FILE], sent
+    assert sent["links"] == [["adirectory", sp1["out"] + "/zdir"], ["ds", odir], ["in/f.txt", "shared/lk/f.txt"],
+                             ["zdir/only-link.txt", sp1["out"] + "/keep.txt"]], sent
+    assert sorted(f[0] for f in sent["files"]) == ["keep.txt", proto.WS_FILE], sent
+    assert open(os.path.join(copy, "adirectory", "only-link.txt")).read() == "k"
+    ok("workspace links: a directory with only links is placed before incoming links regardless of sort order")
     rec = ST.keys_of(ST.load_state(), NAME)[k1]
     assert rec["views"] == [odir] and "shared/lk/f.txt" in rec["placed"], rec
     ok("workspace links: the next stage places the targets at their own paths (store data dir: same path; elsewhere abs/), the copy "
