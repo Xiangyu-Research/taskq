@@ -470,9 +470,32 @@ def drop_remote(name, key, gone=False):
     """Drop the remote task (taskq.py remove checks under the lock that nobody claimed it), then remove its outputs, cleanup
     paths and logs that no other task uses; its input paths no other task uses go cold (cleanup removes them when space runs
     low; staging reuses them). Finally its record goes → error text or None."""
-    if not gone:
+    with target_lock(name, wait=False) as held:
+        if not held:
+            return "the executor's staging lock is busy"
+        return _drop_remote(name, key, gone)
+
+
+def _drop_remote(name, key, gone):
+    supported = ST.keys_of(ST.load_state("keys"), name).get(key) or {}
+    token, staged = supported.get("claim_token"), supported.get("staged")
+
+    def update(st, pending):
+        row = ST.keys_of(st, name).get(key)
+        if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
+            return
+        if pending:
+            row["drop_pending"] = token
+        else:
+            row.pop("drop_pending", None)
+
+    if not gone or (token and supported.get("drop_pending") == token):
+        if token:
+            ST.update_state(lambda st: update(st, True), "keys")
         r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
-        if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
+        if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task no longer exists there
+            if r and token:  # definite refusal; a timeout retains the intent for the next pass
+                ST.update_state(lambda st: update(st, False), "keys")
             return f"task not removed, paths left: {RM.queue_error(r)}"
     ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()), "keys")
     keys = ST.keys_of(ST.load_state("keys"), name)

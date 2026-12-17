@@ -888,6 +888,31 @@ def test_drop_refused():
        "task dropped but paths left → release as usual, record dropped, remove paths next pass")
 
 
+def test_drop_after_lost_receipt():
+    key, token = "fixture/replay_drop", "fixture-assignment"
+    stored = dict(keys={NAME: {key: dict(record(key), claim_token=token, staged=1000)}})
+    touch = []
+
+    def update(fn, *fields):
+        return fn(stored)
+
+    snapshot = S0([mtask(key, claim_token=token)])
+    with (patched(ST, load_state=lambda *fields: stored, update_state=update),
+          patched(RM, rtq=lambda *_: None, op=lambda n, what, data=None: touch.append(what))):
+        assert RT.drop_remote(NAME, key) and not touch
+    assert stored["keys"][NAME][key]["drop_pending"] == token
+    acts, _ = relay.plan(snapshot, NAME, RS(), stored)
+    assert ops(acts) == [("beat", key), ("drop", key), ("release", key)], acts
+    changed = S0([mtask(key, claim_token="successor")])
+    later, _ = relay.plan(changed, NAME, RS(), stored)
+    assert not any(a["op"] in ("drop", "release") for a in later), later
+    with (patched(ST, load_state=lambda *fields: stored, update_state=update),
+          patched(RM, rtq=lambda *_: (proto.EXIT["gone"], ""), op=lambda n, what, data=None: touch.append(what))):
+        assert RT.drop_remote(NAME, key, gone=True) is None
+    assert touch == ["drop"] and key not in stored["keys"][NAME]
+    ok("drop intent survives an unconfirmed reply and cannot remove a new assignment's results")
+
+
 def test_plan_task_error():
     """One task raising while planning (a plugin, a bad record) only affects that task: its actions are rolled back, it keeps
     its claim (beat) and gets its own alert; the other tasks are planned as usual."""
@@ -2891,6 +2916,7 @@ def test_site_status_format():
 
 if __name__ == "__main__":
     test_drop_refused()
+    test_drop_after_lost_receipt()
     test_beat_lost()
     test_claim_round()
     test_refcount()

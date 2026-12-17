@@ -329,8 +329,12 @@ def plan(s, name, rs, st, now=None):
             ast = None
         if tstate == "done":
             return placed_done(t, k, since, steps)
-        if not a and k and k.get("dropped"):
+        if not a and k and k.get("dropped") and k.get("claim_token") in (None, t.get("claim_token")):
             return [act("drop", key, gone=True), act("release", key, why="remote task already removed")]
+        if not a and k and (token := t.get("claim_token")) and k.get("claim_token") == k.get("drop_pending") == token:
+            if running(history.last(STAGE, key, since)):
+                return [beat]
+            return [beat, act("drop", key, gone=True), act("release", key, why="confirming prior remote removal")]
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return [beat, act("rstop", key)]
