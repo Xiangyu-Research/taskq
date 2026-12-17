@@ -879,27 +879,28 @@ its own:
   how fast each is, read from the progress lines the transfer writes to its job's log. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`) or 4 (`not_found`).
-- **Gateway** (`sync/web.py`, on the file service): the documents under `/ui/`. `GET /ui/api/v6/` (`proto.API_PATH`) says the API version and who is
-  signed in; `GET /ui/api/v6/<document>?<parameter>=<value>` is that document, made by `taskq hub get` in a child process in the
-  hub's live project (`~/.taskq/config/live.json`, so it follows `taskq self update` without a restart), kept `API_CACHE` for
-  later requests, at most 4 made at once, each within `API_TIMEOUT`. When a new one does not come within `API_WAIT` (a cold or
-  busy disk), the request gets the document kept from before instead, when it is at most `API_STALE` old, while the new one is
-  still made for the next request; a refusal never stands in, and a failure is not kept. `Age` says how many seconds ago an
-  answer began to be made. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`); a hub that is busy or slow answers
-  503, never 502 or 504, for which Cloudflare puts its own page in place of the hub's. Any other method than GET and HEAD is
-  refused with 405 and `Allow`.
-- **Page** (`sync/ui/`, served at `/ui/`). The overview puts alerts first, then completion, running and waiting counts,
-  the finish estimate, running tasks in ETA order, machine status, current transfers and each running task’s own stage. The summary and
-  transfer preview load independently. Use `/` to search tasks, or select a machine or count to open a filtered list.
-  Search, filters and sort order are in the URL. Each task shows its state and suggested next step with the full scheduling
-  report under **Full scheduling details**. Transfers distinguish the current batch from the cumulative bytes sent.
-  The page updates every minute while visible, offers manual refresh and keeps the last reading with a warning on failure.
+- **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v6/` reports the API
+  version and who is signed in. `GET /ui/api/v6/<document>?<parameter>=<value>` returns a document. When the console is enabled,
+  each scheduling and progress pass publishes `summary` and `tasks` together in `tunnel_srv/serve.queue`. Both use the same
+  queue, executor readings and store observations. The gateway checks the live project, API version and snapshot age before
+  serving either one. Conditional requests with a matching ETag return 304.
+  Missing or expired snapshots, task details and transfer logs use `taskq hub get` in a child process in the hub's
+  live project. The gateway shares these answers for `API_CACHE` seconds, with up to `API_BUILDS` concurrent builds.
+  A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
+  answer in seconds. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
+- **Page** (`sync/ui/`) shows alerts, running, waiting and unfinished task counts, estimated time remaining, running
+  tasks in stage ETA order, machines and transfers. Selecting a machine shows its latest reading and a link to its tasks.
+  Resident executors report host CPU and memory, load and individual GPU readings. Slurm executors report the configured
+  account's jobs and the resource allocations on each visible node. The executor status check gathers these readings.
+  Opening the page never probes a machine. Use `/` to search tasks. Search, filters and sort order are in the URL.
+  Task details include scheduling decisions and a timeline of recent events. Both transfer views estimate the finish of
+  the current batch using its last progress sample. Later batches have no known total.
+  The visible page checks for updates every five seconds and checks again on returning to the tab. The header also has
+  a manual refresh control. A failed refresh keeps the last successful reading with a warning.
   Run `node sync/test_ui.cjs` with Playwright and Chromium installed for browser tests using local fixtures only.
-- **Finish estimate** (`monitor/summary.py`, in the summary document, the overview and `taskq status`): the running time every task
-  left still needs, over the pace. A running task needs the time to its estimated finish; one not started yet (being sent, ready,
-  pending or not queued yet) needs its step's typical run time, the median of that step's runs that went on to done within
-  `SUMMARY_RUNS` (from the progress rows each pass records); the pace is the running task-hours per day within `SUMMARY_PACE`.
-  Tasks whose step has no such run, and failed, stopped or missing-input tasks, are left out and counted.
+- **Finish estimate** (`monitor/summary.py`) uses stage progress, historical step runtimes, worker slots, dependencies
+  and transfer times. The forecast can include dependent work that has yet to enter the queue. The page shows how
+  many tasks the forecast covers when some are blocked or lack an estimate.
 - **Text** (`monitor/views.py`): what `taskq status` (with `--all` or `<words>`) and `taskq problems` print, drawn
   from the documents alone, so the console and the commands show the same.
 

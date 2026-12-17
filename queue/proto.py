@@ -1009,9 +1009,9 @@ API_DOC = ("name", "needs", "takes", "text")
 # now: when it was made; checked: the last pass; hub: the hub's machine; labels: {machine: label}; queue_ok: the hub queue
 # could be read; words: [[word, text]] in display order; window: seconds that soon looks ahead and done / failed look back;
 # soon: [API_TASK] expected to finish within it, soonest first; done, failed: how many tasks finished / failed within it;
-# finish: API_FINISH
+# finish: API_FINISH; running: [API_TASK] including work running on the hub without an executor
 API_SUMMARY = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", "attention", "machines", "steps", "soon",
-               "window", "done", "failed", "finish")
+               "window", "done", "failed", "finish", "running")
 # when every task left is expected done (monitor/summary.py finish). tasks: those counted (running, being sent, ready, pending,
 # not queued yet); work: seconds of running they need (a running one until its estimated finish, any other its step's typical
 # run time, SUMMARY_RUNS); pace: running seconds per day within SUMMARY_PACE; eta: now + work / pace (null: nothing counted,
@@ -1025,7 +1025,10 @@ API_ATTENTION = ("id", "text", "since", "more")
 # count: {word: tasks there} without zeros; slots: slots of its resident workers (null: it has none); jobs: {running, queued}
 # at its scheduler (null: it has none); held: [API_HELD] tasks its queue refused (its bundle cannot read their spec), handed back
 # until it switches bundles; running: [API_TASK] running or overdue there
-API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running")
+# resources: optional executor observation (sites/resident.py or sites/slurm.py resources), free: disk bytes;
+# squeue: this account's [id, name, state, elapsed, QOS, nodes or pending reason] rows, null when unavailable
+API_MACHINE = ("name", "label", "paused", "read", "stale", "count", "slots", "jobs", "held", "running",
+               "scheduler", "resources", "free", "squeue")
 API_HELD = ("key", "why", "since")
 API_STEP = ("step", "total", "count")  # count: {word: tasks of this step} without zeros; steps with most tasks first; a
 # workspace step's step is a dir holding workspaces, ending in "/" (queue/taskstate.py dir_rows)
@@ -1053,6 +1056,7 @@ UI_USER_HEADER = "Remote-User"  # who is signed in, set by the front proxy; a re
 # in the file service's dir: {proxies: [address]}, the front proxies whose requests the UI_PREFIX mount takes. Each pass
 # writes it from the hub's ui_proxy (none: removes it); the file service reads it again whenever it changes
 UI_FRONT = "serve.front"
+UI_SNAPSHOT = "serve.queue"  # atomic {repo, summary, tasks} from the last scheduling or progress pass
 
 # ---------------- commands that run on the hub ----------------
 # command words -> "read" (it only reads: bin/taskq sets TASKQ_DRY) or "change". Typed on another machine on the hub's host

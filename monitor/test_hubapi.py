@@ -24,6 +24,7 @@ sys.path.insert(0, HERE)
 import db as D  # noqa: E402
 
 D.connect(create=True)
+import events  # noqa: E402
 import hubapi as HA  # noqa: E402
 import proto as P  # noqa: E402
 import show as W  # noqa: E402
@@ -114,6 +115,8 @@ ok("a running task: the fields of API_TASK, word by name, progress, times in sec
    and r["eta"] > s["now"] and r["since"] == int(since) and r["last"] == s["now"] and (r["epochs"], r["total"]) == (500, 1000)
    and (r["nice"], r["rank"], r["note"]) == (5, 1, None), r)
 ok("overdue tasks are listed with the running ones of their machine", [t["word"] for t in sl["running"]] == ["overdue"])
+ok("running tasks include jobs on the hub outside executor lists", RUN in {
+    t["key"] for t in HA.summary(NOW, dict(d, queue=dict(tasks=[q(RUN, "busy")])))["running"]})
 ok("soon: running tasks expected within the window", [t["key"] for t in s["soon"]] == [RUN] and tuple(s["soon"][0]) == P.API_TASK)
 st = s["steps"]
 ok("steps: most tasks first, counts by word name without zeros that add up to the total",
@@ -153,9 +156,13 @@ ok("taskq hub get tasks: exit 0 and one line of JSON", rc == 0 and out.count("\n
 ok("the added tasks are pending, at the nice they were added with", {x["key"]: (x["word"], x["nice"]) for x in o["tasks"]}[K[0]] == ("pending", 50))
 rc, out, err = hub("summary")
 ok("taskq hub get summary on a hub without a pass yet: checked is null", rc == 0 and json.loads(out)["checked"] is None, (rc, err))
+events.add("relay", "example task event\nsecond line", key=K[0], site="site-res", t=NOW.timestamp())
 rc, out, err = hub("task", f"key={K[0]}")
 o = json.loads(out)
 g = W.gather(K[0])
+ok("structured scheduling events preserve line breaks, origin and time",
+   any(e["at"] == int(NOW.timestamp()) and e["source"] == "relay" and e["site"] == "site-res"
+       and e["message"] == "example task event\nsecond line" for e in o["why"]["timeline"]))
 ok("taskq hub get task key=<key>: the task row, the object of taskq show --json and the page taskq show prints",
    rc == 0 and tuple(o) == P.API_TASK_PAGE and o["key"] == K[0] and o["task"]["word"] == "pending" and o["why"] == json.loads(json.dumps(g))
    and o["page"] == W.show(g), (rc, err))

@@ -14,7 +14,12 @@ const summary = { ...base, attention: [], machines: running.map(t => ({
   name:t.where, label:base.labels[t.where], count:{running:1}, slots:1, running:[t], held:[]
 })), steps:[{step:"train",total:2,count:{running:2}}, {step:"score",total:205,count:{done:205}}],
   finish:{tasks:1,unknown:1,over:604800,eta:now+180}, soon:[running[1]], window:86400, done:3,failed:0 };
-const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:0 };
+summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,available:8*2**30,
+  gpus:[0,1].map(index => ({index,name:"Example GPU",used:8192,total:16384,util:72,temperature:63}))};
+Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
+  resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
+const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
+const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30 };
 
 async function test(browser) {
   const p = await browser.newPage();
@@ -34,13 +39,19 @@ async function test(browser) {
       }});
     }
     requests.push(filename);
-    if (filename === "summary") return offline ? r.abort() : r.fulfill({json:overview});
-    if (filename === "transfers") return r.fulfill({json:{...base,transfers}});
+    if (filename === "summary") {
+      if (offline) return r.abort();
+      // WebKit routing cannot synthesize a 304. It still sends the validator.
+      if (browser.browserType() !== webkit && overview === summary && r.request().headers()["if-none-match"] === 'W/"initial"') return r.fulfill({status:304,headers:{Age:"5"}});
+      return r.fulfill({json:overview, headers:overview === summary ? {ETag:'W/"initial"'} : {}});
+    }
+    if (filename === "transfers") return r.fulfill({json:{...base,transfers,backups}});
     if (filename === "tasks") return r.fulfill({json:{...base,tasks}});
     assert.equal(filename, "task");
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
-    return r.fulfill({json:{...base,task,why:{next:"Look at progress"},page:"<em>diagnostics</em>"}});
+    return r.fulfill({json:{...base,task,why:{next:"Look at progress",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
+      timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"}});
   });
 
   const text = selector => p.locator(selector).innerText();
@@ -57,19 +68,40 @@ async function test(browser) {
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
   assert.match(await text(".mini"), /Batch 4[\s\S]*25%[\s\S]*650 B/);
-  assert.match(await text(".forecast"), /1 not yet estimated/);
+  assert.match(await text(".metrics"), /Unfinished\s+2/);
+  assert.match(await text(".metrics"), /Est. remaining\s+3 min[\s\S]*1 of 2 estimated/);
+  assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
+  assert.match(await text(".mini"), /Est. batch finish .*2 min left/);
+  assert.match(await text(".backup-status"), /Next [0-9]/);
+  assert.equal(await p.locator("header .refresh").count(),1);
   assert.equal(await p.locator(".running .identity").first().getAttribute("aria-label"), running[1].key);
+  const cached = p.waitForResponse(r => r.url().endsWith("/summary") && r.request().headers()["if-none-match"] === 'W/"initial"');
+  await p.click(".refresh");
+  assert.equal((await cached).status(),browser.browserType() === webkit ? 200 : 304);
+  await ready();
+  assert.equal(await p.locator("#banner").isVisible(),false);
+  overview = {...summary,steps:[...summary.steps,{step:"new",total:3,count:{pending:3}}]};
+  await p.locator(".metric").filter({hasText:"Unfinished"}).locator("strong").filter({hasText:"5"}).waitFor({timeout:9000});
+  overview = summary;
   for (const w of [320,390,768,1024,1440]) await fits(w);
-  await p.click(".running button");
-  assert.equal(await p.locator(".running .identity").count(),1);
-  await p.click(".running .identity");
-  assert.equal(await text(".detail h2"), running[1].key);
+  await p.click(".running .identity >> nth=0");
+  assert.equal(await text(".detail:first-of-type h2"), running[1].key);
   assert.match(await text(".hint"),/Look at progress/);
-  await p.click(".diagnostics summary");
-  assert.equal(await text("pre"),"<em>diagnostics</em>");
+  assert.match(await text(".task"),/Scheduling details[\s\S]*Eligible machines[\s\S]*First, Second/);
+  assert.equal(await text(".timeline li:last-child p"),"<em>Event</em>");
+  assert.equal(await p.locator(".task details,.timeline em").count(),0);
   await fits(320);
   await p.click(".task > .jump");
+  await p.click(".machine:first-of-type > a");
+  await p.waitForSelector(".machine-detail table");
+  assert.match(await text(".machine-detail"),/CPU usage[\s\S]*23%[\s\S]*24 \/ 32 GiB[\s\S]*GPU 0[\s\S]*GPU 1/);
+  await fits(320);
+  await p.click(".machine-detail > .jump");
   await p.click(".machine:nth-of-type(2) > a");
+  await p.waitForSelector(".machine-detail table");
+  assert.match(await text(".machine-detail"),/myuser[\s\S]*Priority[\s\S]*node1[\s\S]*MIXED/);
+  await fits(390);
+  await p.click(".machine-detail .detail .jump");
   await p.waitForSelector(".task-row .identity");
   assert.equal(await p.locator(".task-row .identity").count(),1);
   await p.click(".matches button");
@@ -109,8 +141,12 @@ async function test(browser) {
   await p.waitForSelector(".transfer.panel");
   assert.equal(await p.locator(".command").filter({hasText:"taskq jobs log 7"}).count(),1);
   assert.match(await text(".transfers"),/Waiting for transfer channel · #7 backup/);
+  assert.match(await text(".transfers"),/Est. batch finish .*2 min left/);
+  assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);
   await fits(320);
   transfers = [];
+  await p.waitForSelector(".transfers .empty",{timeout:9000});
+  assert.match(await text(".transfers"), /No active transfers[\s\S]*Next [0-9]/);
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");

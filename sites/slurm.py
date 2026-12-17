@@ -124,6 +124,51 @@ def parse_status(name, raw):
     return dict(squeue=squeue(raw))
 
 
+def nodes(text):
+    """One scontrol -o record per visible node. Memory is MiB, allocations are scheduler reservations."""
+    import re
+
+    def number(v):
+        return int(v) if v and v.isdigit() else None
+
+    def gpu(tres):
+        fields = dict(x.split("=", 1) for x in tres.split(",") if "=" in x)
+        if "gres/gpu" in fields:
+            return number(fields["gres/gpu"])
+        typed = [number(v) for k, v in fields.items() if k.startswith("gres/gpu:")]
+        return sum(typed) if typed and None not in typed else None
+
+    rows = []
+    for line in text.splitlines():
+        r = dict(re.findall(r"(?:^|\s)(\w+)=(\S+)", line))
+        if "NodeName" not in r:
+            continue
+        total = gpu(r.get("CfgTRES", ""))
+        if total is None:
+            counts = re.findall(r"(?:^|,)gpu:(?:[^:,()]+:)?(\d+)(?=[,(]|$)", r.get("Gres", ""))
+            if counts:
+                total = sum(map(int, counts))
+            elif r.get("Gres") == "(null)":
+                total = 0
+        allocated = gpu(r.get("AllocTRES", ""))
+        if allocated is None and (total == 0 or r.get("State") == "IDLE"):
+            allocated = 0
+        rows.append(dict(name=r["NodeName"], state=r.get("State"), partitions=r.get("Partitions"),
+                         cpus=number(r.get("CPUTot")), cpu_alloc=number(r.get("CPUAlloc")), load=r.get("CPULoad"),
+                         memory=number(r.get("RealMemory")), mem_alloc=number(r.get("AllocMem")),
+                         gpus=total, gpu_alloc=allocated, gres=r.get("Gres")))
+    return rows
+
+
+def resources():
+    result = dict(user=os.environ.get("USER"), nodes=None)
+    try:
+        result["nodes"] = nodes(subprocess.check_output(["scontrol", "show", "nodes", "-o"], text=True, stderr=subprocess.DEVNULL, timeout=4))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return result
+
+
 def probe(name):
     """One line per GPU QOS "QOS|name|submit limit|our queued and running jobs|of which still queued (not started)"; any
     command failing fails the whole probe (not counted as 0). QOS come from the jobs gpu entry's qos."""

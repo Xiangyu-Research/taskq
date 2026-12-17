@@ -35,12 +35,13 @@ from taskstate import OVERDUE, RUNNING, ORDER  # noqa: E402
 
 
 # ---------------- reading ----------------
-def read_local(now, full=(), *, history=True):
+def read_local(now, full=(), *, history=True, snapshot=None):
     """Everything the summary uses, from this machine only -> dict(queue, relay, problems, checked, changes, failed, stored, runs);
     queue: taskq.display_status(full), every field only for the keys in full; runs: events.runs within SUMMARY_RUNS."""
     import taskq
     try:
-        queue = taskq.display_status(full)
+        # At the end of a pass, include new claims without scanning the store's result files a second time.
+        queue = taskq.display_status(full) if snapshot is None else taskq.local_status(full, snapshot=snapshot)
     except taskq.DiskError:
         queue = None
     db = PR.open_db(write=False)
@@ -257,7 +258,8 @@ def build(d, now):
         jobs = [j[2] for j in r.get("squeue") or []]
         machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
                              stale=not r or age >= proto.SITE_FRESH,
-                             count=count, slots=slots,
+                             count=count, slots=slots, scheduler=M.MACHINES[n].get("scheduler"),
+                             resources=r.get("resources"), free=r.get("free"), squeue=r.get("squeue"),
                              jobs=(jobs.count("RUNNING"), jobs.count("PENDING")) if r.get("squeue") is not None else None,
                              held=[dict(key=k, why=held_why(h, now), since=h.get("since")) for k, h in sorted(held.items())],
                              running=[t for t in mine if t["word"] in (RUNNING, OVERDUE)]))

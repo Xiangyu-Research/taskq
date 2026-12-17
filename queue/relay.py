@@ -68,6 +68,7 @@ def remote_status(name, ws=()):
         return None
     try:
         rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
+                                             resources=bool(M.machine(M.hub()).get("ui_proxy")),
                                              envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
     except RuntimeError:
         return None
@@ -887,6 +888,7 @@ def write_status(name, rs, st):
     segs = [x for x in rs.get("seglogs") or [] if S.part_key(x.get("name", ""), mine)]
     tails = {k: v for k, v in (rs.get("tails") or {}).items() if k in out}
     HS.put_site(name, dict(time=time.time(), label=RM.conf(name)["label"], tasks=out, seglogs=segs, tails=tails, squeue=rs.get("squeue"),
+                           resources=rs.get("resources"), free=rs.get("free"),
                            bundle=rs.get("bundle"), held={k: r for k, r in RT.refused(st, name).items() if r.get("bundle") == rs.get("bundle")}))
 
 

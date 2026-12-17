@@ -54,6 +54,38 @@ def parse_status(name, raw):
     return dict(jobs=raw if isinstance(raw, list) else None)
 
 
+def resources():
+    """Host totals and a short CPU sample. Only device counters, never other users' processes."""
+    import csv
+    import subprocess
+
+    def cpu():
+        with open("/proc/stat") as f:
+            ticks = list(map(int, f.readline().split()[1:9]))
+        return sum(ticks), sum(ticks[3:5])
+
+    total, idle = cpu()
+    started = time.monotonic()
+    with open("/proc/meminfo") as f:
+        mem = {k.rstrip(":"): int(v) * 1024 for k, v, *_ in map(str.split, f)}
+    result = dict(cpus=os.cpu_count(), load=list(os.getloadavg()), memory=mem.get("MemTotal"), available=mem.get("MemAvailable"), gpus=None)
+    try:
+        output = subprocess.check_output(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                                          "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        result["gpus"] = []
+        for row in csv.reader(output.splitlines(), skipinitialspace=True):
+            if len(row) == 6:
+                util, used, capacity, temp = [int(v) if v.isdigit() else None for v in row[2:]]
+                result["gpus"].append(dict(index=row[0], name=row[1], util=util, used=used, total=capacity, temperature=temp))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    time.sleep(max(0, 0.2 - (time.monotonic() - started)))
+    end, rest = cpu()
+    if end > total:
+        result["cpu"] = round(100 * (1 - (rest - idle) / (end - total)), 1)
+    return result
+
+
 def resident_plan(name, rs):
     """Workers a resident executor should start -> (workers, why none, {problem id: alert}). Each worker's newest job (rs["jobs"],
     queue/jobs.py dicts named by worker id) decides: running, leave it; failed, start it again after each wait of

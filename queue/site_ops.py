@@ -314,11 +314,17 @@ def op_status(A):
         raw = executor_type(A.get("sched")).read_status(A)
     except Exception:
         raw = None
+    resources = None
+    if A.get("resources"):
+        try:
+            resources = executor_type(A["sched"]).resources()
+        except Exception:  # an optional probe must not invalidate the scheduler's reading
+            pass
     envs_st = env_states(R, A)
     free = shutil.disk_usage(R).free
     out_used = outputs_used(data, sp)
     return dict(taskq=st, tasks=col.get("tasks"), tails=live_logs(data, st["tasks"]),
-                seglogs=col.get("seglogs") or [], sched_raw=raw, free=free, dev=os.stat(R).st_dev,
+                seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
                 envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]},
                 bundle=os.path.basename(os.path.realpath(sub(R, "current"))))

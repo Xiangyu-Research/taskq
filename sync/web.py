@@ -18,7 +18,9 @@ it changes. So whichever checkout or bundle started the service, it takes people
 
 HEAD is answered like GET, without the body; any other method gets 405 with Allow; a path that is none of these is 404.
 
-A document is made by taskq hub get in a child process, using the hub's current mode (proto.LIVE), so documents follow taskq self
+For summary and tasks with no parameters the passes publish one project-scoped snapshot. Conditional requests can reuse
+the browser's in-memory document until the snapshot changes. Without a recent snapshot, or for other requests, the
+document is made by taskq hub get in a child process, using the hub's current mode (proto.LIVE), so documents follow taskq self
 update and a project sync without a restart here, and a fault in one cannot take transfers down. An answer, a refusal the
 command printed included, serves later requests for the same document and parameters for API_CACHE seconds, whoever asks;
 requests for one being made wait for it; at most API_BUILDS are made at once. When a new one is slow to come (a cold or busy
@@ -27,6 +29,7 @@ made for the next request; Age says how many seconds ago an answer began to be m
 text}} with the status proto.API_ERRORS gives the kind.
 """
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -118,6 +121,10 @@ def live_project(live=None):
     return repo
 
 
+def publish(d, repo, summary, tasks):
+    C.atomic_write(os.path.join(d, P.UI_SNAPSHOT), dump(dict(repo=repo, summary=summary, tasks=tasks)), mode=0o600)
+
+
 class Documents:
     """Answers for (document, parameters), each made by cmd in a child process: at most API_BUILDS at once, each stopped after
     API_TIMEOUT. An answer serves every request for API_CACHE seconds. A later request has a new one made, or joins the one being
@@ -136,6 +143,29 @@ class Documents:
         self.cond = threading.Condition()
         self.slots = {}  # (document, parameters) -> Slot
         self.room = threading.BoundedSemaphore(P.API_BUILDS)
+        self.snapshot = None
+        self.published = {}
+
+    def reading(self, repo, name):
+        """Under cond. Only serve complete, recent snapshots of this project and API version."""
+        path = os.path.join(self.d, P.UI_SNAPSHOT)
+        try:
+            st = os.stat(path)
+            stamp = repo, st.st_ino, st.st_mtime_ns
+            if self.snapshot != stamp:
+                with open(path, "rb") as f:
+                    data = json.load(f)
+                if data["repo"] != repo or any(data[k]["version"] != P.API_VERSION for k in ("summary", "tasks")):
+                    return None
+                self.published = {k: (answer(200, data[k]), int(data[k]["now"])) for k in ("summary", "tasks")}
+                self.snapshot = stamp
+            a, at = self.published[name]
+            age = time.time() - at
+            if 0 <= age < P.API_STALE:
+                return a, age
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
 
     def fresh(self, s, now):
         return s.answer is not None and now - s.made < P.API_CACHE
@@ -154,6 +184,10 @@ class Documents:
             if self.repo != repo:
                 self.slots.clear()  # never serve a cached answer from another project or mode
                 self.repo = repo
+            if not params and name in ("summary", "tasks"):
+                result = self.reading(repo, name)
+                if result:
+                    return result
             now = time.monotonic()
             s = self.slots.get(key) or self.place(key, now)
             if s is not None:
@@ -352,7 +386,12 @@ class Gateway:
         except ValueError as e:
             return self.send(h, refusal("bad_request", str(e)), JSON)
         a, age = self.docs.get(name, params)
-        return self.send(h, a, JSON, {"Age": str(int(age))})
+        headers = {"Age": str(int(age))}
+        if a.status == 200:
+            headers["ETag"] = 'W/"' + hashlib.sha256(a.raw).hexdigest() + '"'
+            if h.headers.get("If-None-Match") == headers["ETag"]:
+                a = Answer(304, b"", None)
+        return self.send(h, a, JSON, headers)
 
     # ---- answering ----
     def send(self, h, a, ctype, more=None):
@@ -361,7 +400,9 @@ class Gateway:
         body = a.gz if zipped else a.raw
         h.send_response(a.status)
         more = {k: v for k, v in (more or {}).items() if k != "Allow" or a.status == 405}
-        for k, v in {**HEADERS, **more, "Content-Type": ctype, "Content-Length": str(len(body)), "Vary": "Accept-Encoding"}.items():
+        if a.status != 304:
+            more["Content-Length"] = str(len(body))
+        for k, v in {**HEADERS, **more, "Content-Type": ctype, "Vary": "Accept-Encoding"}.items():
             h.send_header(k, v)
         if zipped:
             h.send_header("Content-Encoding", "gzip")

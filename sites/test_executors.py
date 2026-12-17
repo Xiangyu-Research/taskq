@@ -85,6 +85,25 @@ def types():
     ok("table checks: resident needs workers; Slurm needs jobs, writes no workers, job_names in STYLES")
 
 
+def resources():
+    from unittest.mock import patch
+    with patch("subprocess.check_output", return_value="0, Card A, 75, 1024, 4096, 51\n1, Card B, N/A, 0, 8192, 33\n"):
+        host = RS.resources()
+        assert host["gpus"][0]["util"] == 75 and host["gpus"][1]["util"] is None
+        assert host["memory"] >= host["available"] and host["cpus"] > 0
+    with patch("subprocess.check_output", return_value=(
+            "NodeName=node1 CPUAlloc=3 CPUTot=8 CPULoad=3.0 RealMemory=4096 AllocMem=1024 State=MIXED "
+            "CfgTRES=cpu=8,gres/gpu=2 AllocTRES=cpu=3,gres/gpu=1 Partitions=gpu\nNodeName=node2 State=DOWN\n")):
+        first, second = SL.resources()["nodes"]
+        assert first["cpu_alloc"] == 3 and first["gpus"] == 2 and first["gpu_alloc"] == 1
+        assert second["state"] == "DOWN" and second["cpus"] is None
+    idle = SL.nodes("NodeName=node3 State=IDLE Gres=gpu:card:4(S:0-1) CfgTRES=cpu=48")[0]
+    assert idle["gpus"] == 4 and idle["gpu_alloc"] == 0
+    with patch("subprocess.check_output", side_effect=OSError()):
+        assert SL.resources()["nodes"] is None and RS.resources()["gpus"] is None
+    ok("resource reports include all cards and nodes and tolerate missing utilities")
+
+
 def jobtags():
     w = M.workers("site-res")[0]
     assert RS.owns_jobtag("site-res", w["id"]) and RS.owns_jobtag("site-res", w["id"] + "-20261107120001")
@@ -153,6 +172,7 @@ def via():
 def main():
     registry()
     types()
+    resources()
     jobtags()
     read_status()
     via()

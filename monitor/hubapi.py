@@ -87,11 +87,11 @@ def index(now):
     return cut(P.API_INDEX, dict(version=P.API_VERSION, documents=docs))
 
 
-def summary(now, d=None):
+def summary(now, d=None, built=None):
     """d: what summary.read_local read (tests pass their own)."""
     import summary as SU
     d = SU.read_local(now) if d is None else d
-    o = SU.build(d, now)
+    o = built if built is not None else SU.build(d, now)
     row = rower(d)
     machines = [cut(P.API_MACHINE, dict(
         m, read=epoch(m["read"]), count=count(m["count"]),
@@ -103,15 +103,17 @@ def summary(now, d=None):
         head(now), checked=epoch(o["checked"]), queue_ok=o["queue_ok"],
         attention=[cut(P.API_ATTENTION, dict(id=a["id"], text=a["text"], since=epoch(a.get("since")), more=list(a.get("more") or [])))
                    for a in o["attention"]],
+        running=[row(t) for t in o["tasks"].values() if t["word"] in (SU.RUNNING, SU.OVERDUE)],
         machines=machines, steps=steps, soon=[row(t) for t in o["soon"]], window=P.SUMMARY_WINDOW, done=o["done"], failed=o["failed"],
         finish=cut(P.API_FINISH, dict(o["finish"], eta=epoch(o["finish"]["eta"])))))
 
 
-def tasks(now, d=None):
+def tasks(now, d=None, rows=None):
     import summary as SU
     d = SU.read_local(now, history=False) if d is None else d
     row = rower(d)
-    rows = SU.task_rows(d, now)
+    if rows is None:
+        rows = SU.task_rows(d, now)
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=d["queue"] is not None, tasks=[row(t) for t in rows.values()]))
 
 

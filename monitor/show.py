@@ -78,12 +78,17 @@ def gather(key, q=None, rows=None):
             out["placement"] = dict(time=hm(pl.get("t")), kind=(pl.get("blocked") or {}).get(key), why=(pl.get("keys") or {}).get(key), wait=(pl.get("waits") or {}).get(key),
                                     by_site=(pl.get("by_site") or {}).get(key) or [],
                                     sites={n: r for n, r in (pl.get("sites") or {}).items() if n in places and r})
-        out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay().get("in_use") or {}).items() if key in r}
+        out["in_use"] = {n: r[key].get("why") for n, r in (HS.relay("in_use").get("in_use") or {}).items() if key in r}
     machines = set(places) | {(out.get("claim") or {}).get("assigned")} - {None}
     out["switches"] = [dict(name=r["name"], target=r["target"], value=r.get("value"), why=switches.why(r)) for r in switches.rows()
                        if r["name"] == "queue" or (r["name"] in ("pause", "drain") and r["target"].split("/")[0] in machines)]
     out["intents"] = [dict(id=r["id"], kind=r["kind"], key=r["key"], note=r["note"]) for r in I.rows(key=key)]
-    out["events"] = [events.fmt(d).splitlines()[0][:240] for d in events.query(db, key=key, limit=10)] if db else []
+    if out.get("fail_tail"):
+        out["failure_class"] = P.fail_class(out["fail_tail"])
+    recent = events.query(db, key=key, limit=10) if db else []
+    out["events"] = [events.fmt(d).splitlines()[0][:240] for d in recent]
+    out["timeline"] = [dict(at=int(d["t"]), source=d["source"], kind=d.get("kind"), level=d.get("level"),
+                            site=d.get("site"), message=d["msg"][:4096]) for d in recent]
     out["next"] = suggest(out)
     return out
 

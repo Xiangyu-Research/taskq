@@ -351,6 +351,20 @@ ok("a query that cannot be taken: bad_request with the reason, and no document i
    and "given twice" in json.loads(ask(port, API + "echo?k=1&k=2", **USER)[1])["error"]["text"] and runs() == "")
 ok("the command's refusals and failures arrive with their status and the same object",
    [err(ask(port, API + n, **USER)) for n in ("gone", "bad", "crash")] == [(404, "not_found"), (400, "bad_request"), (500, "failed")])
+snap = dict(version=P.API_VERSION, now=int(time.time()), tasks=["a"])
+web.publish(D, LP, dict(snap, done=2), snap)
+runs()
+s, b_, h = ask(port, API + "tasks", **USER)
+conditional = {**USER, "If-None-Match": h["ETag"]}
+ok("published documents need no subprocess and an unchanged reading needs no response body",
+   json.loads(b_) == snap and json.loads(ask(port, API + "summary", **USER)[1])["done"] == 2
+   and ask(port, API + "tasks", **conditional)[:2] == (304, b"") and runs() == "")
+web.publish(D, LP, snap, dict(snap, tasks=["b"]))
+ok("a new snapshot replaces a fresh reading immediately", json.loads(ask(port, API + "tasks", **conditional)[1])["tasks"] == ["b"])
+ok("requests with parameters still go to the command", ask(port, API + "summary?x=1", **USER)[0] != 200)
+for repo, doc in ((None, snap), (LP, dict(snap, now=snap["now"]-P.API_STALE)), (LP, dict(snap, version=-1))):
+    web.publish(D, repo, doc, doc)
+    ok("a different mode, expired or incompatible snapshot never serves", gw.docs.reading(LP, "summary") is None)
 plain = ask(port, API + "big", **USER)
 s, z, h = ask(port, API + "big", **USER, **{"Accept-Encoding": "gzip, br"})
 ok("compressed for a caller that takes gzip", s == 200 and h.get("Content-Encoding") == "gzip" and gzip.decompress(z) == plain[1] and h["Vary"] == "Accept-Encoding"

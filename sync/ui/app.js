@@ -1,11 +1,9 @@
 "use strict";
 (() => {
-  const API = "api/v6/", SPEAKS = 6, EVERY = 60000, PAGE = 200;
-  const SHAPE = {running: "run", sending: "move", back: "move", overdue: "warning", held: "held", ready: "idle", pending: "idle",
-    not_queued: "idle", stopped: "off", missing: "serious", bad: "serious", failed: "critical", done: "good"};
+  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, PAGE = 200;
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
-  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, missed: false, scroll: {}};
+  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, scroll: {}};
 
   function h(tag, props, ...kids) {
     const e = document.createElement(tag);
@@ -23,6 +21,7 @@
   const pad = n => String(n).padStart(2, "0");
   function when(t, now) {
     const d = new Date(t * 1000), n = new Date(now * 1000), hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+    if (d.getFullYear() !== n.getFullYear()) return full(t);
     return d.toDateString() === n.toDateString() ? hm : pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + hm;
   }
   function full(t) {
@@ -31,16 +30,16 @@
   }
   function span(sec) {
     const m = Math.round(Math.max(0, sec) / 60);
-    if (m < 1) return "<1 min";
+    if (sec < 60) return "<1 min";
     if (m < 60) return m + " min";
     const hr = Math.floor(m / 60);
-    return hr < 48 ? hr + "h" + (m % 60 ? " " + m % 60 + "m" : "") : Math.round(hr / 24) + " days";
+    return hr < 48 ? hr + "h" + (m % 60 ? " " + m % 60 + "m" : "") : Math.floor(hr / 24) + "d" + (hr % 24 ? " " + hr % 24 + "h" : "");
   }
   const time = (t, now) => h("time", {datetime: new Date(t * 1000).toISOString(), title: full(t)}, when(t, now));
   const pct = f => Math.floor(f * 1000 + 1e-8) / 10 + "%";
   const label = m => m == null ? "" : legend.labels[m] || m;
   const said = w => legend.words[w] || w;
-  const state = (w, text) => h("span", {class: "state " + (SHAPE[w] || "idle")}, text || said(w));
+  const state = w => h("span", {class:"state", "data-state":w}, said(w));
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
   function meter(frac) {
     const m = h("span", {class: "meter", "aria-hidden": "true"}), i = m.appendChild(h("i"));
@@ -61,13 +60,20 @@
 
   async function get(name, params) {
     const q = params ? new URLSearchParams(params).toString() : "";
+    const previous = S.docs[docId([name,params])], headers = {Accept:"application/json"};
+    if (previous?.etag) headers["If-None-Match"] = previous.etag;
     let r, o = null;
     try {
-      r = await fetch(API + name + (q ? "?" + q : ""), {headers: {Accept: "application/json"}, cache: "no-store", credentials: "same-origin", redirect: "manual"});
+      r = await fetch(API + name + (q ? "?" + q : ""), {headers, cache: "no-store", credentials: "same-origin", redirect: "manual"});
     } catch (e) {
       throw new Refused("offline", "the hub cannot be reached");
     }
     if (r.type === "opaqueredirect" || r.status === 401 || r.status === 403) throw new Refused("signed_out", "the sign-in has ended");
+    const age = Number(r.headers.get("Age") || 0);
+    if (r.status === 304 && previous) {
+      previous.age = age;
+      return previous;
+    }
     if ((r.headers.get("Content-Type") || "").startsWith("application/json")) {
       try {
         o = await r.json();
@@ -79,7 +85,8 @@
     if (!r.ok || !o) throw new Refused("failed", `the hub answered ${r.status}${r.statusText ? " " + r.statusText : ""}`);
     const v = name ? o.version : o.api;
     if (v !== SPEAKS) throw new Refused("version", `the hub speaks API ${v} and this page API ${SPEAKS}`);
-    o.age = Number(r.headers.get("Age") || 0);
+    o.age = age;
+    o.etag = r.headers.get("ETag");
     return o;
   }
 
@@ -93,24 +100,11 @@
 
   // Keep the console self-contained under the Hub's content security policy.
   const paths = {
-    overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
-    tasks: "M9 6h12M9 12h12M9 18h12M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2",
-    transfers: "M3 7h17l-4-4M21 17H4l4 4",
     search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
     moon: "M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z",
     sun: "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1",
     refresh: "M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6",
-    play: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM10 8.5v7l5.5-3.5Z",
-    clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
-    calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M3 10h18m-13 5 2.5 2.5L16 13",
-    check: "M4 12l5 5L20 6",
-    arrow: "M4 12h16m-6-6 6 6-6 6",
-    right: "m9 6 6 6-6 6",
-    back: "M20 12H4m6-6-6 6 6 6",
-    server: "M3 4h18v6H3zM3 14h18v6H3zM7 7h.1M7 17h.1",
-    cluster: "M8 3h8v5H8zM2 16h7v5H2zM15 16h7v5h-7zM12 8v4m-6 4v-4h12v4",
     alert: "M12 3 2 21h20ZM12 9v5m0 3v.2",
-    copy: "M8 8h12v13H8zM4 16V3h12",
     sort: "M8 5v14m-4-4 4 4 4-4M16 19V5m-4 4 4-4 4 4",
   };
   function icon(name, size = 17) {
@@ -124,34 +118,26 @@
 
   const btn = (cls, text, onclick) => h("button", {type:"button", class:cls, onclick}, text);
   const fmt = n => n.toLocaleString("en-US");
-  const count = n => h("span", {class:"badge"}, fmt(n));
-  const jump = (href, text) => h("a", {class:"jump", href}, text, icon("arrow", 15));
+  const count = n => h("span", {class:"muted"}, "(" + fmt(n) + ")");
+  const jump = (href, text) => h("a", {class:"jump", href}, text);
   const active = ["running", "overdue"], waiting = ["ready", "pending", "not_queued"];
   const taskList = (words, extra) => link("tasks", {word:words.join(",") || "all", ...extra});
-  const day = t => new Date(t * 1000).toLocaleDateString("en-US", {day:"numeric", month:"short"});
-
-  function pageTitle(title, d, status) {
-    const refresh = btn("icon-btn refresh", icon("refresh"), () => reload());
-    refresh.title = "Refresh now · Automatic refresh every minute";
-    refresh.setAttribute("aria-label", "Refresh now");
+  function stamp(d) {
     const checked = "checked" in d ? d.checked : d.now;
-    return h("div", {class:"page-title"}, h("h1", null, title), status,
-      h("div", {class:"stamp muted"}, checked ? [d.checked ? "Last pass " : "Updated ", time(checked, d.now), d.age >= 60 ? " · Cached " + span(d.age) + " ago" : ""] : "No pass yet", refresh));
+    $("updated").replaceChildren(...(checked ? [d.checked ? "Last pass " : "Updated ", time(checked, d.now)] : ["No pass yet"]));
   }
 
   function notice(text, action) {
     return h("div", {class:"notice"}, icon("alert"), h("div", null, text), action);
   }
   function identity(t) {
-    const i = t.key.indexOf("/");
-    const split = i > 0 && t.key.length > 32;
-    const sub = [t.phase || t.title || t.step, t.exp, split ? t.key.slice(i + 1) : null].filter(Boolean);
+    const sub = [t.phase || t.title || t.step, t.exp].filter(Boolean);
     return h("a", {class:"identity", href:taskLink(t.key), title:t.key, "aria-label":t.key},
-      h("strong", null, split ? t.key.slice(0, i) : t.key), h("small", null, sub.join(" · ")));
+      h("strong", null, keyText(t.key)), h("small", null, sub.join(" · ")));
   }
 
   function progress(t, now) {
-    if (t.word === "done") return h("span", {class:"positive"}, icon("check", 14), "100%");
+    if (t.word === "done") return h("span",null,"100%");
     if (t.frac == null) return h("span", {class:"muted"}, t.since && active.includes(t.word) ? span(now - t.since) + " elapsed" : "—");
     return h("div", {class:"line", title:t.total ? `${t.epochs} / ${t.total}` : null}, meter(t.frac), pct(t.frac));
   }
@@ -168,14 +154,14 @@
   }
 
   function copyButton(value, text) {
-    const copy = btn("secondary", [icon("copy", 15), text], async () => {
+    const copy = btn("secondary", text, async () => {
       try {
         await navigator.clipboard.writeText(value);
         copy.textContent = "Copied";
       } catch {
         copy.textContent = "Copy failed";
       }
-      setTimeout(() => copy.replaceChildren(icon("copy", 15), text), 1500);
+      setTimeout(() => copy.replaceChildren(text), 1500);
     });
     return copy;
   }
@@ -190,32 +176,25 @@
     return sums;
   }
 
-  function metrics(d, n) {
+  function metrics(d, n, running) {
     const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
-    const done = n.done || 0, f = d.finish;
-    const ring = h("span", {class:"ring"}, h("b", null, n.all ? pct(done / n.all) : "—"));
-    ring.style.setProperty("--done", (done / (n.all || 1)) * 360 + "deg");
-    const metric = (name, tone, title, value, text, href) => h("a", {class:"metric " + tone, href},
-      h("span", {class:"metric-name"}, icon(name, 18), title), h("strong", null, value), h("small", null, text));
-    const estimate = !d.queue_ok ? "Unknown" : f.eta ? day(f.eta) : f.unknown || f.tasks ? "Unknown" : f.stuck ? "Blocked" : "Complete";
-    const reason = [
-      f.tasks ? `${fmt(f.tasks)} tasks in the forecast` : "",
-      f.unknown ? `${f.unknown} not yet estimated` : "",
-      f.stuck ? `${f.stuck} blocked` : "",
-    ].filter(Boolean).join(" · ");
-    const hours = Math.round(d.window / 3600);
-    const outstanding = legend.order.filter(w => w !== "done" && n[w]);
+    const f = d.finish, left = n.all - (n.done || 0);
+    const outstanding = legend.order.filter(w => w !== "done");
+    const metric = (title, value, text, words) => h("a", {class:"metric", href:taskList(words)},
+      h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"), d.queue_ok ? h("small", null, text) : null);
+    const eta = f.eta > d.now;
+    const duration = eta ? span(f.eta - d.now) :
+      f.tasks || f.unknown ? "Unknown" : f.stuck ? "Blocked" : left ? "Unknown" : "Complete";
+    const blocked = sum(["failed","bad","missing","stopped"]);
+    const busy = new Set(running.map(t => t.where || d.hub)).size;
+    const forecast = f.tasks + (f.unknown || 0) + (f.stuck || 0);
+    const coverage = f.tasks < forecast ? ` · ${fmt(f.tasks)} of ${fmt(forecast)} estimated` : "";
     return h("section", {class:"panel metrics", "aria-label":"Queue totals"},
-      h("a", {class:"completion", href:taskList([])}, ring,
-        h("div", null, h("span", {class:"metric-name"}, "Completed"),
-          h("strong", null, fmt(done), h("span", {class:"denom"}, " / " + fmt(n.all))),
-          h("small", null, h("b", {class:"positive"}, "+" + fmt(d.done)), " in the last " + hours + "h"))),
-      metric("play", "teal", "Running", fmt(sum(active)), `${d.soon.length} due in ${hours}h`, taskList(active)),
-      metric("clock", "gold", "Waiting", fmt(sum(waiting)), `${n.ready || 0} ready to start`, taskList(waiting)),
-      h("a", {class:"metric purple", href:taskList(outstanding), title:reason},
-        h("span", {class:"metric-name"}, icon("calendar",18), "Est. finish"),
-        h("strong", null, estimate),
-        h("small", null, !d.queue_ok ? "Queue unavailable" : f.eta ? [span(f.eta - d.now), " · ", plural(f.tasks, "task")] : f.tasks ? "No recent activity" : f.unknown ? "No history yet" : f.stuck ? "Check blocked tasks" : "Queue cleared")));
+      metric("Running", fmt(sum(active)), n.overdue ? fmt(n.overdue) + " overdue" : "On " + plural(busy,"machine"), active),
+      metric("Waiting", fmt(sum(waiting)), fmt(n.ready || 0) + " ready to start", waiting),
+      metric("Unfinished", fmt(left), fmt(blocked) + " blocked", outstanding),
+      metric("Est. remaining", duration, eta ? ["Finish ", time(f.eta,d.now),coverage] :
+        f.unknown ? fmt(f.unknown) + " not yet estimated" : f.stuck ? fmt(f.stuck) + " blocked" : "", outstanding));
   }
 
   function attention(d, n) {
@@ -226,7 +205,7 @@
       return notice([key ? h("a", {href:taskLink(key)}, a.text) : a.text,
         a.since ? h("span", {class:"muted"}, " · Since ", time(a.since, d.now)) : null]);
     });
-    if (d.checked && d.now + d.age - d.checked > 900) issues.unshift(notice("Last scheduling pass was " + span(d.now + d.age - d.checked) + " ago. These readings may be out of date."));
+    if (d.checked && d.now - d.checked > 900) issues.unshift(notice("Last scheduling pass was " + span(d.now - d.checked) + " ago. These readings may be out of date."));
     if (!d.queue_ok) issues.unshift(notice("Hub queue unavailable. Task counts may be incomplete."));
     if (blocked.length || d.failed) {
       const facts = blocked.map(w => `${n[w]} ${said(w)}`);
@@ -244,75 +223,117 @@
         const run = m.running.length, warn = m.stale || m.paused;
         const status = m.stale ? "Stale" : m.paused ? "Paused" : run ? "Running" : "Idle";
         const detail = m.jobs ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
-          m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
+          m.scheduler === "slurm" ? "Job report unavailable" : m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
         const extras = ["ready","sending","back"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`);
         return h("article", {class:"machine"},
-          h("a", {href:taskList([], {machine:m.name}), title:m.read ? "Last read " + full(m.read) : "No report yet"},
-            h("span", {class:"device"}, icon(m.jobs ? "cluster" : "server", 20)),
+          h("a", {href:link("machine",{name:m.name}), title:m.read ? "Last read " + full(m.read) : "No report yet"},
             h("div", null, h("strong", null, m.label), h("small", null, detail)),
-            h("span", {class:"activity"}, h("span", {class:"signal " + (warn ? "warn" : run ? "on" : "")}, warn ? status : run ? run + " running" : "Idle"),
-              h("small", null, extras.join(" · "))), icon("right", 15)),
+            h("span", {class:"activity"}, h("span", {class:"signal"}, warn ? status : run ? run + " running" : "Idle"),
+              h("small", null, extras.join(" · ")))),
           m.paused ? h("p", {class:"caution"}, m.paused) : null,
           m.stale ? h("p", {class:"caution"}, m.read ? ["Last seen ", time(m.read, d.now)] : "No report yet") : null,
           m.held.map(t => h("p", {class:"caution"}, "Held · ", h("a", {href:taskLink(t.key)}, t.key), " · ", t.why)));
       }) : empty("No machines configured"));
   }
 
+  function facts(rows) {
+    return h("dl", {class:"facts"}, rows.map(([k,v]) => h("div", null, h("dt",null,k), h("dd",null,v ?? "—"))));
+  }
+
+  const section = (title, body, action) => h("section", {class:"panel detail"},
+    h("div", {class:"section-title"}, h("h2", null, title), action), body);
+  const ratio = (a,b) => [a ?? "—", " / ", b ?? "—"];
+  const gib = mb => mb == null ? "—" : fmt(Math.round(mb / 1024 * 10) / 10);
+  function resourceTable(headings, rows) {
+    return h("div", {class:"table-scroll"}, h("table", null,
+      h("thead",null,h("tr",null,headings.map(x => h("th",null,x)))),
+      h("tbody",null,rows.map(row => h("tr",null,row.map(x => h("td",null,x ?? "—")))))));
+  }
+
+  function Machine(params) {
+    const name = params.get("name"), root = h("div",{class:"machine-detail stack"});
+    const back = h("a",{class:"jump",href:"#"},"← ","Overview");
+    return {
+      root, need:() => ["summary"],
+      paint(d) {
+        const m = d.machines.find(m => m.name === name);
+        document.title = "taskq · " + (m?.label || name);
+        if (!m) return root.replaceChildren(back,empty("Machine no longer configured"));
+        const r = m.resources || {}, cluster = m.scheduler === "slurm" || m.jobs;
+        const info = [["Last reading",m.read ? full(m.read) : "No report yet"],["Running tasks",d.queue_ok ? m.running.length : null],["Free disk",m.free != null ? size(m.free) : null]];
+        if (cluster) {
+          info.push(["Slurm user",r.user],["Running jobs",m.jobs?.running],["Queued jobs",m.jobs?.queued]);
+        } else {
+          const ram = r.memory && r.available != null ? [gib((r.memory-r.available)/2**20)," / ",gib(r.memory/2**20)," GiB"] : null;
+          info.push(["CPU usage",r.cpu != null ? r.cpu + "%" : null],["Logical CPUs",r.cpus],["Memory used",ram],
+            ["Load · 1 / 5 / 15 min",r.load?.map(x => x.toFixed(2)).join(" / ")],["Worker slots",m.slots]);
+        }
+        const panels = [];
+        if (cluster) {
+          panels.push(section("My jobs", m.squeue?.length ?
+            resourceTable(["Job","Name","State","Elapsed","QoS","Node or reason"],m.squeue) :
+            empty(m.squeue ? "No jobs for this account" : "Job report unavailable")));
+          panels.push(section("Node allocations",r.nodes?.length ?
+            resourceTable(["Node","State","GPUs","CPUs","Memory (GiB)","CPU load","Partitions","GPU configuration"],
+              r.nodes.map(n => [n.name,n.state,ratio(n.gpu_alloc,n.gpus),ratio(n.cpu_alloc,n.cpus),
+                ratio(gib(n.mem_alloc),gib(n.memory)),n.load,n.partitions,n.gres])) : empty("No node report available"),
+            h("small",null,"Allocated / total")));
+        } else {
+          panels.push(section("GPUs", r.gpus?.length ?
+            resourceTable(["Device","Model","Utilization","Memory used (GiB)","Temperature"],r.gpus.map(g => [
+              "GPU " + g.index,g.name,g.util != null ? [meter(g.util / 100),g.util + "%"] : null,
+              ratio(gib(g.used),gib(g.total)),g.temperature != null ? g.temperature + " °C" : null])) :
+            empty(r.gpus ? "No GPUs detected" : "No GPU report available")));
+        }
+        root.replaceChildren(back, ...(m.paused ? [notice(m.paused)] : []), ...(m.stale ? [notice("Machine readings may be out of date.")] : []),
+          section(m.label,facts(info),jump(taskList([],{machine:name}),"View tasks")), ...panels,
+          d.queue_ok ? runningList(m.running,d.now,taskList(active,{machine:name})) : empty("Running tasks unavailable"));
+      },
+    };
+  }
+
   const empty = text => h("p", {class:"empty muted"}, text);
+  function runningList(tasks, now, href) {
+    const rows = [...tasks].sort((a,b) => compare(a.eta,b.eta));
+    return h("section", {class:"panel running"},
+      h("div", {class:"section-title"}, h("h2", null, "Running tasks"), count(rows.length),jump(href,"View all")),
+      rows.length ? h("div", {class:"run-list"},
+        h("div", {class:"run-row headings"}, ["Task","Machine","Progress","Stage ETA ↓"].map(text => h("span", null,text))),
+        rows.slice(0,12).map(t => h("div", {class:"run-row"}, identity(t), h("span", {class:"where"}, label(t.where) || "—"),
+          progress(t, now), eta(t, now))),
+        rows.length > 12 ? jump(href, "All running tasks") : null) : empty("No tasks running"));
+  }
+
   function Overview() {
     const root = h("div", {class:"overview"});
-    const transfers = h("section", {class:"panel mini-transfers"});
-    const running = h("section", {class:"panel running"});
-    let soon = false, doc;
-    function runs() {
-      const all = doc.machines.flatMap(m => m.running).sort((a,b) => compare(a.eta,b.eta));
-      const rows = soon ? doc.soon : all;
-      const toggle = btn("chip", [icon("clock", 14), "Due in " + doc.window / 3600 + "h"], () => {
-        soon = !soon;
-        runs();
-        running.querySelector("button").focus({preventScroll:true});
-      });
-      toggle.setAttribute("aria-pressed", String(soon));
-      running.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Running tasks"), count(rows.length),
-        h("div", {class:"actions"}, toggle, jump(taskList(active), "View all"))),
-        rows.length ? h("div", {class:"run-list"},
-          h("div", {class:"run-row headings"}, h("span", null,"Task"), h("span", null,"Machine"), h("span", null,"Progress"), h("span", null,"Stage ETA ↓")),
-          rows.slice(0, soon ? rows.length : 12).map(t => h("div", {class:"run-row"}, identity(t), h("span", {class:"where"}, label(t.where)),
-            progress(t, doc.now), eta(t, doc.now), icon("right",15))),
-          !soon && rows.length > 12 ? jump(taskList(active,{sort:"eta"}), "All running tasks") : null) :
-          empty(soon ? "No tasks due in this window" : "No tasks running"));
-    }
+    const transfers = h("section", {class:"panel mini-transfers"},empty("Reading transfers…"));
+    let fetching = false;
     return {
       root, need: () => ["summary"],
       paint(d) {
-        doc = d;
-        const n = totals(d), issues = attention(d,n);
-        const status = issues.length ? "Needs attention" : !d.checked ? "Awaiting first pass" : "All clear";
-        document.title = `taskq · ${issues.length ? status : (n.running || 0) + " running"}`;
-        const extras = [];
-        if (d.finish.unknown) extras.push(`${d.finish.unknown} not yet estimated`);
-        if (d.finish.stuck) extras.push(`${d.finish.stuck} blocked`);
-        runs();
-        if (!transfers.firstChild) transfers.append(empty("Reading transfers…"));
-        root.replaceChildren(pageTitle("Queue overview", d, h("span", {class:"status " + (issues.length || !d.checked ? "warn" : "on")},
-          icon(issues.length || !d.checked ? "alert" : "check", 14), status)),
-          ...issues.slice(0, 2),
+        const n = totals(d), issues = attention(d,n), running = d.running || d.machines.flatMap(m => m.running);
+        document.title = d.queue_ok ? "taskq · " + ((n.running || 0) + (n.overdue || 0)) + " running" : "taskq · Queue unavailable";
+        root.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
             h("summary",null,plural(issues.length-2,"more alert")), issues.slice(2)) : "",
-          metrics(d,n),
-          h("div", {class:"columns"}, h("div", {class:"stack"}, running, transfers),
-            h("aside", {class:"stack"}, machines(d),
-              d.queue_ok && (d.finish.tasks || extras.length) ? h("div", {class:"forecast"}, h("strong", null, "Finish estimate"),
-                h("p", null, d.finish.eta ? [time(d.finish.eta,d.now), " · "] : null,
-                  `${plural(d.finish.tasks,"task")} including dependent work. Uses runtime history, worker slots and transfers.`,
-                  extras.length ? " Excludes " + extras.join(" and ") + "." : "")) : null)));
+          metrics(d,n,running),
+          h("div", {class:"columns"}, h("div", {class:"stack"},
+            d.queue_ok ? runningList(running, d.now, taskList(active,{sort:"eta"})) :
+              empty("Running tasks unavailable"), transfers), machines(d)));
       },
-      async secondary(seq) {
+      async secondary() {
+        if (fetching) return;
+        fetching = true;
         let d;
-        try { d = await get("transfers"); } catch { /* The summary remains useful when transfers are unavailable. */ }
-        if (seq !== S.seq) return;
+        try { d = await get("transfers"); } catch { /* Still show the queue. */ }
+        fetching = false;
+        if (this !== S.view) return;
+        if (d) {
+          S.docs.transfers = d;
+          d = {...d,now:d.now + d.age};
+        }
         transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Transfers"), d ? count(d.transfers.length) : null, jump("#transfers","View all")),
-          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]), backupStatus(d));
+          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]), ...backupStatus(d));
       },
     };
   }
@@ -344,13 +365,13 @@
     const total = h("span", {class:"muted", "aria-live":"polite"});
     const body = h("div", {class:"results"});
     const more = btn("more", "", () => { limit += PAGE; history.replaceState({limit}, ""); draw(); });
-    const title = h("div"), warning = h("div");
+    const warning = h("div");
     const reset = btn("jump", "Clear filters", () => {
       f.q = f.machine = search.value = "";
       words.clear();
       change();
     });
-    const root = h("div", {class:"tasks"}, title, warning, h("section", {class:"panel"},
+    const root = h("div", {class:"tasks"}, warning, h("section", {class:"panel"},
       h("div", {class:"controls"}, h("div", {class:"toolbar"}, h("label", {class:"search"}, icon("search"), search), filters),
         chips, h("div", {class:"matches"}, total, reset)), body, more));
 
@@ -421,7 +442,7 @@
         h("div", {class:"info"}, identity(t), t.note ? h("small",{class:"note",title:t.note},t.note) : null),
         state(t.word), h("span", {class:"where"}, label(t.where) || "—"),
         progress(t,doc.now), active.includes(t.word) ? eta(t,doc.now) : h("span",{class:"muted"},"—"),
-        h("span", {class:"rank"}, t.rank ? "#" + fmt(t.rank) : "—"), h("span", {class:"nice"}, t.nice ?? "—"), icon("right",15))));
+        h("span", {class:"rank"}, t.rank ? "#" + fmt(t.rank) : "—"), h("span", {class:"nice"}, t.nice ?? "—"))));
       if (!rows.length) body.replaceChildren(empty(doc.tasks.length ? "No matching tasks. Try clearing a filter." : "The queue is empty."));
       more.hidden = rows.length <= limit;
       more.textContent = "Show " + Math.min(PAGE,rows.length-limit) + " more";
@@ -433,11 +454,46 @@
       paint(d) {
         doc = d;
         document.title = "taskq · Tasks";
-        title.replaceChildren(pageTitle("Tasks", d));
         warning.replaceChildren(...(d.queue_ok ? [] : [notice("Hub queue unavailable. Task counts may be incomplete.")]));
         draw();
       },
     };
+  }
+
+  function scheduling(why, t) {
+    const claim = why.claim || {}, p = why.placement, failure = why.fail_tail;
+    const rows = [["Hub queue",why.queued ? why.state : "Not queued"]];
+    const machines = list => list.map(label).join(", ");
+    if (why.queued) rows.push(["Eligible machines",machines(why.places || []) || "No compatible workers"]);
+    if (claim.assigned || claim.host) rows.push(["Claimed by",label(claim.assigned || claim.host)]);
+    if (claim.worker && claim.worker !== claim.assigned) rows.push(["Worker",claim.worker]);
+    if (claim.since) rows.push(["Claimed at",full(claim.since)]);
+    if (claim.beat) rows.push(["Last heartbeat",full(claim.beat)]);
+    if (why.note && why.note !== t?.note) rows.push(["Queue note",why.note]);
+    if (why.stopped) rows.push(["Stopped",why.stopped]);
+    if (why.input_since) rows.push(["Waiting for inputs since",full(why.input_since)]);
+    if (why.skipped_by?.length) rows.push(["Unable to run on",machines(why.skipped_by)]);
+    if (why.failures) rows.push(["Failures",why.failures]);
+    for (const [n,at] of Object.entries(why.retry_at || {})) rows.push(["Automatic retry · " + label(n),at]);
+    for (const [n,reason] of Object.entries(why.in_use || {})) rows.push(["Held on " + label(n),reason]);
+    for (const s of why.switches || []) rows.push([[s.name,s.target,s.value].filter(Boolean).join(" · "),s.why]);
+    for (const i of why.intents || []) rows.push(["In progress · " + i.kind + " #" + i.id,i.note || i.key]);
+    const parts = [section("Scheduling details",facts(rows))];
+    if (why.ws) parts.push(section(why.ws.title || "Workspace",[facts([["Workspace",why.ws.path]]),
+      ...why.ws.cmds.map(cmd => h("pre",null,cmd))]));
+    if (t?.word === "pending") {
+      const reasons = new Map(p?.by_site || []);
+      for (const [n,reason] of Object.entries(p?.sites || {})) if (!reasons.has(n)) reasons.set(n,reason);
+      parts.push(section("Last assignment",[h("p",{class:"explanation"},p?.why || p?.wait || (p ? "No obstacle recorded" : "Awaiting first assignment")),
+        ...[...reasons].map(([n,reason]) => h("p",{class:"explanation"},h("strong",null,label(n)), " · ",reason))],h("small",null,p?.time)));
+    }
+    if (failure) parts.push(section("Last failure",[facts([["When",failure.time],["Machine",label(failure.machine)],["Reason",failure.why || why.failure_class]]),
+      failure.lines?.length ? h("pre",null,failure.lines.slice(-8).join("\n")) : null]));
+    const events = why.timeline || (why.events || []).map(message => ({message}));
+    if (events.length) parts.push(section("Recent events",h("ol",{class:"timeline"},[...events].reverse().map(e =>
+      h("li",null,h("div",null,h("strong",null,[e.source,e.kind,label(e.site)].filter(Boolean).join(" · ")),
+        e.at ? h("small",null,full(e.at) + ":" + pad(new Date(e.at * 1000).getSeconds())) : null),h("p",null,e.message))))));
+    return parts;
   }
 
   function Task(params) {
@@ -445,16 +501,15 @@
     const root = h("div", {class:"task"});
     const back = h("a", {class:"jump", href:S.previous || "#tasks", onclick:e => {
       if (S.previous && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); history.back(); }
-    }}, icon("back",15), S.previous === "#" ? "Overview" : "Tasks");
+    }}, "← ", S.previous === "#" ? "Overview" : S.previous?.startsWith("#machine") ? "Machine" : "Tasks");
     return {
       root, need:() => ["task",{key}],
       paint(d) {
         const t = d.task, why = d.why || {};
-        const open = root.querySelector("details")?.open;
         document.title = "taskq · " + key;
         const rows = [];
         if (t) {
-          if (t.where) rows.push(["Machine", h("a", {href:taskList([],{machine:t.where})}, label(t.where))]);
+          if (t.where) rows.push(["Machine", h("a", {href:link("machine",{name:t.where})}, label(t.where))]);
           if (t.exp) rows.push(["Experiment", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
           rows.push(["Stage", t.phase || t.title || t.step]);
           if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
@@ -466,13 +521,12 @@
           if (t.nice != null) rows.push(["Priority", t.nice]);
           if (t.note) rows.push(["Note",t.note]);
         }
-        root.replaceChildren(back, pageTitle("Task details",d,t ? state(t.word) : null),
-          h("div", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(key)),copyButton(key,"Copy key")),
+        root.replaceChildren(back,
+          h("section", {class:"panel detail"}, h("div", {class:"section-title"}, h("h2", null, keyText(key)),state(t?.word || why.word),copyButton(key,"Copy key")),
             !d.queue_ok ? notice("Hub queue unavailable. Details may be incomplete.") : null,
-            t ? h("dl", {class:"facts"}, rows.map(([k,v]) => h("div", null, h("dt",null,k), h("dd",null,v)))) : null,
-            why.placement?.why && t?.word === "pending" ? h("p",{class:"hint"},why.placement.why) : null,
-            why.next ? h("p",{class:"hint"},h("strong",null,"Next step"), " ",why.next) : null),
-          h("details",{class:"panel diagnostics",open:open ?? !t},h("summary",null,"Full scheduling details"),h("pre",null,d.page)));
+            t ? facts(rows) : null,
+            why.next ? h("p",{class:"hint"},h("strong",null,"Next step"),why.next) : null),
+          ...scheduling(why,t));
       },
       refused(e) {
         if (e.kind !== "not_found") return false;
@@ -491,8 +545,8 @@
   function backupStatus(d) {
     return (d?.backups || []).map(b => h("p", {class:"backup-status"},
       h("strong", null, (d.labels[b.machine] || b.machine) + " backup · " + b.state),
-      h("small", null, [b.success ? "Last success " + full(b.success) : "No recent success recorded",
-        b.state !== "running" && b.next > d.now ? "Next " + time(b.next,d.now) : null].filter(Boolean).join(" · "))));
+      h("small", null, b.success ? "Last success " + full(b.success) : "No recent success recorded",
+        b.state !== "running" && b.next > d.now ? [" · Next ", time(b.next,d.now)] : null)));
   }
 
   function transfer(x, d, mini) {
@@ -505,19 +559,23 @@
     const why = x.waiting === "staging" ? "Waiting for input staging" :
       x.waiting === "foreground" ? "Paused for task transfers" : x.waiting ? "Waiting for transfer channel" : "";
     const wait = why && holder ? why + " · #" + holder.id + " " + (holder.step || holder.name).replace(/^relay_/,"") : why;
-    const remaining = x.speed > 0 && batch && x.total > x.moved ? span((x.total-x.moved)/x.speed) : null;
-    const facts = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
+    const rate = x.speed ?? x.average;
+    const finish = !wait && batch && rate > 0 && x.total > x.moved ? (x.last || d.now - d.age) + (x.total-x.moved)/rate : null;
+    const left = finish - d.now;
+    const details = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
       ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
       ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
     return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null},
-      h("div", {class:"route"}, icon("transfers",18), h("strong",null,name), x.channel || x.to ? [icon("arrow",14),d.labels[x.channel || x.to] || x.channel || x.to] : null,
+      h("div", {class:"route"}, h("strong",null,name), x.channel || x.to ? ["→ ",d.labels[x.channel || x.to] || x.channel || x.to] : null,
         h("small",null,mini ? speed : "Job #" + x.id)),
       !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
       wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
         h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
-      !wait && batch && (queued || remaining) ? h("small",null,[remaining && remaining+" left in batch",queued ? queued+" waiting" : ""].filter(Boolean).join(" · ")) : null,
+      !wait && batch ? h("small",{class:"batch-eta"},left > 0 ?
+        ["Est. batch finish ", time(finish,d.now), " · " + (left < 60 ? Math.ceil(left) + "s" : span(left)) + " left"] :
+        x.moved >= x.total ? "Finalizing batch" : "Batch ETA unavailable", queued ? " · " + queued + " waiting" : "") : null,
       mini ? h("small",null,size(x.sent) + " transferred in total") :
-        [h("dl", {class:"facts"}, facts.map(([k,v]) => h("div",null,h("dt",null,k),h("dd",null,v)))),
+        [facts(details),
           h("div",{class:"command"},h("code",null,"taskq jobs log " + x.id),copyButton("taskq jobs log " + x.id,"Copy command"))]);
   }
 
@@ -527,19 +585,19 @@
       root, need:() => ["transfers"],
       paint(d) {
         document.title = "taskq · Transfers";
-        root.replaceChildren(pageTitle("Transfers",d,count(d.transfers.length)),
-          d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
-            h("section", {class:"panel"}, empty("No active transfers")), backupStatus(d));
+        root.replaceChildren(d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
+          h("section", {class:"panel"}, empty("No active transfers")), ...backupStatus(d));
       },
     };
   }
 
   // ---------------- views, refreshing, errors ----------------
-  const VIEWS = {overview: Overview, tasks: Tasks, task: Task, transfers: Transfers};
+  const VIEWS = {overview: Overview, machine: Machine, tasks: Tasks, task: Task, transfers: Transfers};
 
   function where() {
     const raw = location.hash.replace(/^#\/?/, ""), i = raw.indexOf("?");
     const path = i < 0 ? raw : raw.slice(0, i), params = new URLSearchParams(i < 0 ? "" : raw.slice(i + 1));
+    if (path === "machine" && params.get("name")) return ["machine", params];
     if (path === "tasks") return ["tasks", params];
     if (path === "transfers") return ["transfers", params];
     if (path === "task" && params.get("key")) return ["task", params];
@@ -548,20 +606,31 @@
 
   const docId = ([name, params]) => name + (params ? "?" + new URLSearchParams(params) : "");
 
+  function paint(view, d) {
+    // The reading may be several minutes old. Count down from the hub clock even with a skewed browser clock.
+    const now = d.now + d.age;
+    view.minute = Math.floor(now / 60);
+    learn(d);
+    stamp(d);
+    view.paint({...d, now});
+  }
+
   function go() {
     const [name, params] = where();
     S.view = VIEWS[name](params);
     S.view.name = name;
     S.error = null;
     for (const a of document.querySelectorAll(".tabs a")) {
-      const on = a.dataset.view === name || (name === "task" && a.dataset.view === "tasks");
+      const on = a.dataset.view === name || (name === "machine" && a.dataset.view === "overview") || (name === "task" && a.dataset.view === "tasks");
       on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
     }
     const view = $("view");
     view.replaceChildren(S.view.root);
 
     const had = S.docs[docId(S.view.need())];
-    if (had) { learn(had); S.view.paint(had); }
+    $("updated").replaceChildren();
+    view.setAttribute("aria-label", name[0].toUpperCase() + name.slice(1));
+    if (had) paint(S.view,had);
     view.setAttribute("aria-busy", had ? "false" : "true");
     if (!had) S.view.root.prepend(h("p", {class: "muted loading"}, "Reading the hub…"));
     window.scrollTo(0, had && S.scroll[location.hash] || 0);
@@ -574,18 +643,19 @@
     S.timer = null;
     const view = S.view, need = view.need(), id = docId(need), seq = ++S.seq;
     $("view").setAttribute("aria-busy", "true");
-    view.secondary?.(seq);
+    $("refresh").disabled = true;
+    view.secondary?.();
     let again = true;
     try {
       const d = await get(...need);
       if (seq !== S.seq) return;
       if (view.name === "task" && S.detail && S.detail !== id) delete S.docs[S.detail];
       if (view.name === "task") S.detail = id;
+      const changed = d !== S.docs[id];
       S.docs[id] = d;
       S.error = null;
-      learn(d);
       view.root.querySelector(":scope > .loading")?.remove();
-      view.paint(d);
+      if (changed || (view.name === "overview" && view.minute !== Math.floor((d.now + d.age)/60))) paint(view,d);
     } catch (e) {
       if (seq !== S.seq) return;
       view.root.querySelector(":scope > .loading")?.remove();
@@ -593,6 +663,7 @@
       S.error = view.refused && view.refused(e) ? null : e;
       again = !["signed_out", "version", "not_found"].includes(e.kind);
     }
+    $("refresh").disabled = false;
     $("view").setAttribute("aria-busy", "false");
     banner();
     if (again) S.timer = setTimeout(tick, EVERY);
@@ -600,15 +671,13 @@
 
   function tick() {
     S.timer = null;
-    if (document.hidden) S.missed = true;
-    else reload();
+    if (!document.hidden) reload();
   }
 
+  $("refresh").replaceChildren(icon("refresh"));
+  $("refresh").onclick = reload;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && S.missed) {
-      S.missed = false;
-      reload();
-    }
+    if (!document.hidden && !$("refresh").disabled && !["signed_out","version"].includes(S.error?.kind)) reload();
   });
 
   function banner() {
@@ -651,7 +720,6 @@
     theme(preference);
     try { localStorage.setItem("taskq.theme", preference); } catch {}
   };
-  for (const a of document.querySelectorAll(".tabs a")) a.prepend(icon(a.dataset.view));
   $("find").prepend(icon("search"));
   $("find").onclick = () => {
     if (S.view.focus) S.view.focus();
@@ -672,7 +740,7 @@
   window.addEventListener("hashchange", e => {
     const old = new URL(e.oldURL).hash;
     S.scroll[old] = window.scrollY;
-    if (where()[0] === "task") S.previous = old.startsWith("#tasks") ? old : "#";
+    if (where()[0] === "task") S.previous = old.startsWith("#tasks") || old.startsWith("#machine") ? old : "#";
     go();
     if (S.find) S.view.focus?.();
     S.find = false;

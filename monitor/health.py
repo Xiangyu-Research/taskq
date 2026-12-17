@@ -511,6 +511,26 @@ def main(argv=None):
         return 1
 
 
+def web_snapshot(s):
+    """Publish both views of one pass together. The gateway can still build on demand if this fails."""
+    if not M.machine(M.hub()).get("ui_proxy"):
+        return
+    try:
+        import hubapi
+        import summary
+        import tunnel
+        import web
+        now = datetime.now()
+        queue = s["taskq"].get(M.hub())
+        snapshot = taskq.store_status(queue, s["now"].timestamp()) if queue is not None else None
+        data = summary.read_local(now, snapshot=snapshot)
+        built = summary.build(data, now)
+        repo = None if cfg.standalone() else os.path.realpath(cfg.project_dir())
+        web.publish(tunnel.srv_dir(), repo, hubapi.summary(now, data, built), hubapi.tasks(now, data, built["tasks"]))
+    except Exception as e:  # noqa: BLE001
+        print(f"web snapshot not recorded: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 def web_front():
     """Hand the hub's ui_proxy (the front proxies that sign people in) to the file service on this machine: its web side
     (sync/web.py) takes people from those addresses only, and is off without any. -> what went wrong, or None."""
@@ -590,6 +610,7 @@ def progress(a, db, can_write):
         progress_snapshot(s, db)
         with PR.D.tx(db):
             PR.D.set_meta(db, "gpulog", s.get("gpulog") or {})
+        web_snapshot(s)
     print(f"read {', '.join(read) or 'no executor'}")
     return 0
 
@@ -719,6 +740,7 @@ def one_pass(a):
             C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)
+        web_snapshot(s)
     if not a.dry_run:
         mark_live()
     if a.dry_run:

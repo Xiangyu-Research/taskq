@@ -806,6 +806,14 @@ try:
     _front = os.path.join(_TU.srv_dir(), H.proto.UI_FRONT)
     ok("web_front: writes the hub's front proxies for the file service, readable only by this account",
        _err is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10", "fd00::1"] and os.stat(_front).st_mode & 0o077 == 0)
+    with patch.object(H.taskq, "facts", side_effect=AssertionError("repeated store scan")):
+        H.web_snapshot(snap(taskq={"hub": {"tasks": []}}))
+    with open(os.path.join(_TU.srv_dir(), H.proto.UI_SNAPSHOT)) as f:
+        _snapshot = json.load(f)
+    ok("a pass publishes both documents together without another store scan",
+       _snapshot["repo"] == os.path.realpath(fixture.FIX)
+       and _snapshot["tasks"]["now"] == _snapshot["summary"]["now"]
+       and len(_snapshot["tasks"]["tasks"]) == sum(x["total"] for x in _snapshot["summary"]["steps"]))
     _hubm["ui_proxy"] = "172.18.255.10"
     ok("web_front: one address given as a string is one address", H.web_front() is None and _WEB.read_front(_TU.srv_dir()) == ["172.18.255.10"])
     _hubm.pop("ui_proxy")
