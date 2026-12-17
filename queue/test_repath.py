@@ -129,6 +129,25 @@ for table, row in (("claim", "INSERT INTO claim(name, info, t) VALUES(?, '{\"ass
 
 # ---- 3. apply after the move ----
 N1, N2 = ws.key_of(W2, 1), ws.key_of(W2, 2)
+alias = P.safe(N2)
+assert alias != N2
+d = db()
+with D.tx(d):
+    d.execute("INSERT INTO task(key, ord, nice, exp, recipe, params, spec, added) VALUES(?, 99, 5, NULL, 'toy', '{}', NULL, 1)", (alias,))
+for opts in ((), ("--apply",)):
+    rc, out = run(OLD, NEW, *opts)
+    ok("preview and apply both refuse a distinct queued key with the destination marker name",
+       rc == P.EXIT["refused"] and "task name collision" in out and K2 in keys("task") and N2 not in keys("task") and
+       before[1] == os.readlink(os.path.join(W2, "sub", "abs.txt")))
+with D.tx(d):
+    d.execute("DELETE FROM task WHERE key=?", (alias,))
+    d.execute("INSERT INTO mark(kind, name, body) VALUES('stopped', ?, 'isolated old target mark')", (alias,))
+rc, out = run(OLD, NEW, "--apply")
+ok("an occupied destination marker refuses changes even when there is no queued owner", rc == P.EXIT["refused"]
+   and "already occupied" in out and K2 in keys("task") and N2 not in keys("task"))
+with D.tx(d):
+    d.execute("DELETE FROM mark WHERE kind='stopped' AND name=?", (alias,))
+
 rc, out = run(OLD, NEW, "--apply")
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
@@ -170,6 +189,20 @@ for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.
            rc == P.EXIT["refused"] and "output conflict" in out and keys("task") == original, out)
         with D.tx(d):
             d.execute("DELETE FROM meta WHERE k=?", (ws.plan_key(other),))
+        never_queued = "fixture/unsubmitted"
+        for target in (expected, expected + "/child", os.path.dirname(expected)):
+            with D.tx(d):
+                D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint", target])}, external=[]))
+            rc, out = run(tree, dest, "--apply")
+            ok("unsubmitted frozen experiment output blocks same-path and ancestor collisions",
+               rc == P.EXIT["refused"] and never_queued in out and "output conflict" in out and keys("task") == original)
+        with D.tx(d):
+            D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint"], inputs=[tree + "/input"])}, external=[]))
+        rc, out = run(tree, dest, "--apply")
+        ok("a frozen experiment definition affected by the move is not silently changed",
+           rc == P.EXIT["refused"] and never_queued in out and "frozen experiment definition" in out and keys("task") == original)
+        with D.tx(d):
+            D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint"])}, external=[]))
     rc, out = run(tree, dest, "--apply")
     disk = [(json.loads(p), frozen.unpack_task(dict(key=k, params=json.loads(p), recipe=P.WS_RECIPE), json.loads(s)))
             for k, p, s in db().execute("SELECT key, params, spec FROM task")]

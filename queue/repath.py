@@ -3,6 +3,7 @@ the hub's own records that name paths under OLD; lists by default, --apply chang
 queue/README.md "Moving a dir tree".
 """
 import argparse
+from collections import Counter
 import contextlib
 import json
 import os
@@ -13,6 +14,7 @@ sys.path.insert(0, HERE)
 import common as C  # noqa: E402
 import frozen as F  # noqa: E402
 import proto as P  # noqa: E402
+import qstore  # noqa: E402
 import ws  # noqa: E402
 
 EXAMPLES = 3
@@ -139,19 +141,31 @@ def plan(db, mv, jobs_dir):
             keys[key] = k2 or key
             rows.setdefault("task", []).append((key, dict(key=k2 or key, params=json.dumps(p2, ensure_ascii=False, sort_keys=True),
                                                          spec=None if spec is None else F.task_json(dict(task, key=k2 or key, params=p2, spec=s2)))))
-    taken = {r[0] for r in db.execute("SELECT key FROM task")} - set(keys)
-    clash = sorted(k for k in keys.values() if k in taken)
-    if clash:
-        blockers.append(f"the hub queue has these keys already: {', '.join(clash[:EXAMPLES])}")
+    all_keys = [r[0] for r in db.execute("SELECT key FROM task")]
+    final_keys = [keys.get(k, k) for k in all_keys]
+    counts = Counter(final_keys)
+    raw_collisions = sorted(k for k, count in counts.items() if count > 1)
+    if raw_collisions:
+        blockers.append(f"the hub queue has these keys already: {', '.join(raw_collisions[:EXAMPLES])}")
+    for message in sorted(set(qstore.collisions(final_keys, ()).values())):
+        blockers.append(f"task name collision: {message}")
     names = {P.safe(k): P.safe(v) for k, v in keys.items()}
+    import_names = {v for k, v in names.items() if k != v}
     orig = {P.safe(k): k for k in keys}
     for name, info in db.execute("SELECT name, info FROM claim"):
-        if name in names or mv.name(name):
+        if name in names or name in import_names or mv.name(name):
             a = (jload(info) or {}) if info else {}
             blockers.append(f"{orig.get(name) or name.replace(P.SAFE, '/')}: claimed by {a.get('assigned') or a.get('worker') or '?'}")
-    for rid, name in db.execute("SELECT rowid, name FROM mark"):
+    final_marks = set()
+    for rid, kind, name in db.execute("SELECT rowid, kind, name FROM mark"):
         n2 = names.get(name) or mv.name(name)
-        if n2:
+        if not n2 and name in import_names:
+            blockers.append(f"destination task mark {kind} for {name!r} is already occupied")
+        final = (kind, n2 or name)
+        if final in final_marks:
+            blockers.append(f"marker collision: {kind} for {final[1]!r}")
+        final_marks.add(final)
+        if n2 and n2 != name:
             rows.setdefault("mark", []).append((rid, dict(name=n2)))
     for site, key, body in db.execute("SELECT site, key, body FROM placed"):
         if key in hit or mv.key(key) or walk(jload(body), mv.any)[1]:
@@ -186,6 +200,16 @@ def plan(db, mv, jobs_dir):
             blockers.append(f"a submitted plan for {path} already exists")
         if path or n:
             rows.setdefault("meta", []).append((rid, dict(k=ws.plan_key(path) if path else k, v=json.dumps(F.pack_plan(plan), ensure_ascii=False))))
+    import db as D
+    experiments = D.get_meta(db, F.PLAN) or {}
+    for key, node in experiments.get("nodes", {}).items():
+        for path in node.get("outputs") or ():
+            outputs.add(key, path)
+        if spec := node.get("spec"):
+            # Use the task key as owner, so a queued copy and its frozen declaration are one owner.
+            outputs.record(key, spec, spec)
+        if mv.key(key) or walk(node, mv.any)[1]:
+            blockers.append(f"{key}: its frozen experiment definition would change; update that plan explicitly before moving")
     outputs.check()
     for name, body in db.execute("SELECT name, body FROM relay"):
         b2, n = walk(jload(body), mv.key)
