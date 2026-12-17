@@ -795,6 +795,20 @@ child_hash = E.vhash("tiny", "default")
 fixture.write(child_built, "0" * 64 + "\n")
 ok("matching state .ok but different active .built cannot mark the child ready", E.states("toff")["tiny"] != "ok")
 fixture.write(child_built, child_hash + "\n")
+pins = M.environment_pins("toff", ["tiny"])
+activation = M.pinned_activation("toff", "tiny", pins)
+ok("a newly staged managed environment pins its full immutable prefix and avoids the active alias",
+   pins == {"tiny": child_hash} and f"tiny-{child_hash[:12]}/.activate" in activation)
+fixture.write(okf, "e" * 64 + "\n")
+try:
+    M.pinned_activation("toff", "tiny", pins)
+except ValueError as e:
+    ok("an environment switch cannot make a queued old placement start with the new version", "not ready" in str(e))
+else:
+    ok("an environment switch cannot make a queued old placement start with the new version", False)
+fixture.write(okf, child_hash + "\n")
+ok("the original digest becomes launchable after rollback without re-resolving its version",
+   M.pinned_activation("toff", "tiny", pins) == activation)
 SAVE_CHECK = open(f"{LD}/specs/tiny.check.py").read()
 open(f"{LD}/specs/tiny.check.py", "w").write("raise SystemExit(3)\n")
 assert open(okf).read().strip() == E.vhash("tiny", "default")

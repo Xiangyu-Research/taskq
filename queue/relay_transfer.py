@@ -47,11 +47,14 @@ def lookup(key):
     return s
 
 
-def remote_spec(real, ex):
-    """Keep the submitted command. Older stores only returned rewritten params for absolute inputs."""
-    if ex.get("spec"):
-        return ex["spec"]
-    return S.sendable(real if real["params"] == ex["params"] else S.resolve(real["recipe"], ex["params"]))
+def remote_spec(real, ex, name=None):
+    """Keep the submitted command and pin this placement's managed environments."""
+    spec = (ex.get("spec") or S.sendable(
+        real if real["params"] == ex["params"] else S.resolve(real["recipe"], ex["params"])))
+    if name is None:
+        return spec
+    pins = M.environment_pins(name, S.envs_of(spec))
+    return dict(spec, env_pins=pins) if pins else spec
 
 
 def frozen_placement(store, worker):
@@ -171,7 +174,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if cancelled():
                 return None
 
-            submitted = remote_spec(real, ex)
+            submitted = remote_spec(real, ex, name)
             frozen = frozen_placement(real, submitted)
             staged_at = time.time()
 
@@ -450,7 +453,12 @@ def _resend(name, say):
                 if moved:
                     raise RelayError(f"its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
                 rec, params = real["recipe"], ex["params"]
-                spec = remote_spec(real, ex)
+                spec = remote_spec(real, ex, name)
+                if k.get("frozen"):
+                    previous = saved_definition(key, k, worker=True).get("env_pins")
+                    current = spec.get("env_pins")
+                    if previous and previous != current:
+                        raise RelayError(f"{key}: the pinned environment changed; re-stage it explicitly")
         except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
             say(f"{key} not updated: {e}")
             continue

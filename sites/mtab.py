@@ -459,6 +459,48 @@ def activate(name, env):
     return spec_activation(name, env) if is_spec(e) else f"{DEACT}\nsource {q(e[1])}/bin/activate"
 
 
+def environment_pins(name, envs):
+    """Resolve immutable managed versions on the Hub, leaving manual venvs alone."""
+    configured = machine(name)["envs"] or {}
+    return {env: spec_hash(env, spec_variant(name, env)) for env in envs
+            if is_spec(configured.get(env)) or proto.is_ws_env(env)}
+
+
+def pinned_activation(name, primary, pins):
+    """Validate every required managed env and activate the immutable primary prefix."""
+    if not isinstance(pins, dict) or not pins:
+        raise ValueError("no pinned managed environments")
+    configured = machine(name)["envs"] or {}
+    folder = os.path.expanduser(env_root(name))
+    state = os.path.expanduser(os.path.join(machine(name)["root"], proto.ROOT["envs_ok"]))
+    primary_path = None
+    for env, digest in pins.items():
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+", env) or env in (".", "..")
+                or not (is_spec(configured.get(env)) or proto.is_ws_env(env))
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ValueError("invalid pinned managed environment")
+        prefix = os.path.join(folder, f"{env}-{digest[:12]}")
+        try:
+            for path in (os.path.join(state, env + proto.ENV_MARK["ok"]), os.path.join(prefix, ".built")):
+                with open(path) as f:
+                    if f.read(128).strip() != digest:
+                        raise ValueError(f"{env} is not ready at the version recorded for this task")
+            if not os.path.isfile(os.path.join(prefix, proto.ENV_ACTIVATE)):
+                raise ValueError(f"{env} is missing its activation script")
+        except OSError:
+            raise ValueError(f"{env} is not ready at the version recorded for this task") from None
+        if env == primary:
+            primary_path = prefix
+    if primary_path:
+        return f"{DEACT}\nsource {q(primary_path)}/{proto.ENV_ACTIVATE}"
+    if primary and (is_spec(configured.get(primary)) or proto.is_ws_env(primary)):
+        raise ValueError("the primary managed environment does not have a version in this placement")
+    old = activate(name, primary) if primary else ""
+    if old is None:
+        raise ValueError("the primary manual environment is not available")
+    return old
+
+
 def worker_activate(name):
     """Shell statements that activate the env the worker (and the GPU pad) runs in: worker_env, activated the same way as
     for tasks; none → None."""
@@ -520,8 +562,8 @@ def main(argv):
         if name in (".", None):
             return err("cannot tell which machine this is", 1)
         return err(f"no {name} in the machine table (have: {', '.join(MACHINES)}; this machine: {me or 'unrecognised'})", EXIT["gone"])
-    usage = {"via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
-    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
+    usage = {"via": "<name>", "get": "<name|.> <field>", "activate": "<env> [name|.]", "pinned-activate": "<env> <versions>", "worker-activate": "[name|.]", "names": "[role|scheduler]"}
+    nargs = {"whoami": (0, 0), "via": (1, 1), "get": (2, 2), "names": (0, 1), "backups": (0, 0), "activate": (1, 2), "pinned-activate": (2, 2), "worker-activate": (0, 1), "fields": (0, len(schema.TABLES))}
     if cmd not in nargs:
         return err(f"unknown command ({prog} --help)", 2)
     lo, hi = nargs[cmd]
@@ -564,6 +606,14 @@ def main(argv):
         if a is None:
             return err(f"no env {args[0]} on {name} (have: {', '.join(machine(name)['envs'] or {}) or 'none'})", EXIT["gone"])
         print(a)
+    elif cmd == "pinned-activate":
+        if me not in MACHINES or len(args) != 2:
+            return err("cannot resolve the pinned activation on this machine", 2)
+        try:
+            import json
+            print(pinned_activation(me, args[0], json.loads(args[1])))
+        except (ValueError, KeyError) as e:
+            return err(str(e), 2)
     elif cmd == "worker-activate":
         name = me if not args or args[0] == "." else args[0]
         if name not in MACHINES:

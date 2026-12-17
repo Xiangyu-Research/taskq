@@ -67,7 +67,13 @@ done_() { spec_py done; }
 done_; rc=$?
 (( rc == TQ_EXIT_DONE_YES )) && { echo "$(ts) already done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"; }
 (( rc == TQ_EXIT_DONE_UNREADABLE )) && { early "disk unreadable, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
-ACT=; [[ -z $TASK_ENV ]] || ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
+pinned_activation() { python3 "$CORE/sites/mtab.py" pinned-activate "$TASK_ENV" "$TASK_ENV_PINS"; }
+ACT=
+if [[ -n ${TASK_ENV_PINS:-} ]]; then
+    ACT=$(pinned_activation) || { early "the task's pinned environment is not ready"; exit "$TQ_EXIT_RUN_UNREADABLE"; }
+elif [[ -n $TASK_ENV ]]; then
+    ACT=$(python3 "$CORE/sites/mtab.py" activate "$TASK_ENV") || { early "this machine has no env $TASK_ENV (machine table machines.py)"; exit "$TQ_EXIT_RUN_BAD"; }
+fi
 mkdir -p "$DATA/$TQ_TASK_LOGS" "$TASK_OUT"
 RUN_DIR=$REPO
 [[ ${TASK_WS:-0} == 1 ]] && RUN_DIR=$TASK_OUT
@@ -172,6 +178,10 @@ if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_K
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
 unset LAUNCH_CLAIM
+if [[ -n ${TASK_ENV_PINS:-} ]] && ! ACT=$(pinned_activation); then
+    not_started "the verified environment changed while preparing inputs; waiting for the pinned version"
+    exit "$TQ_EXIT_RUN_UNREADABLE"
+fi
 # own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
 ( task_env; eval "$ACT" && cd "$RUN_DIR" || exit 1
   export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH"
