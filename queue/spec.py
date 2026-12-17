@@ -416,12 +416,17 @@ def listed_inputs(cmd, data, vars=None, timeout=300):
     TASKQ_DATA=data go to it, and it gets the core lib and commands like a task's command from run_task.sh (TASKQ_LIB, the core's
     bin/ first on PATH). Error or timeout -> SpecError."""
     cmd = expand(cmd, data)
-    env = dict(os.environ, **{k: str(expand(v, data)) for k, v in (vars or {}).items()}, TASKQ_DATA=data, TASKQ_LIB=HERE,
-               PATH=os.path.join(CORE, "bin") + os.pathsep + os.environ.get("PATH", ""))
+    from shutil import which
+    env = dict(os.environ)
+    env.update({k: str(expand(v, data)) for k, v in (vars or {}).items()})
+    core_bin, search = os.path.join(CORE, "bin"), env.get("PATH")
+    env.update(TASKQ_DATA=data, TASKQ_LIB=HERE, PATH=os.pathsep.join([core_bin, search]) if search else core_bin)
     try:
-        p = subprocess.run(["bash", "-c", cmd], cwd=REPO, capture_output=True, text=True, timeout=timeout, env=env)
+        p = subprocess.run([which("bash") or "bash", "-c", cmd], cwd=REPO, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise SpecError(f"inputs_cmd timed out ({timeout}s): {cmd}")
+    except OSError as e:
+        raise SpecError(f"could not start inputs_cmd: {type(e).__name__}") from None
     if p.returncode:
         raise SpecError(f"inputs_cmd failed ({p.returncode}): {(p.stderr or p.stdout).strip()[-300:]}")
     return [ln.strip().rstrip("/") for ln in p.stdout.splitlines() if ln.strip()]

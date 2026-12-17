@@ -9,6 +9,7 @@ import os
 import shlex
 import shutil
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -86,6 +87,27 @@ try:
     ok("machines show NAME...: only those machines", set(d2["machines"]) == {"site-res", "hub"} and d2["machines"]["site-res"] == ms["site-res"])
     r = taskq("machines", "show", "nope")
     ok("machines show with an unknown machine -> 4 (proto.EXIT gone), reason on stderr", r.returncode == proto.EXIT["gone"] and "nope" in r.stderr and not r.stdout)
+
+    import cli_json as CJ
+    other_specs = os.path.join(T, "local-specs")
+    shutil.copytree(M.SPECS, other_specs)
+    for name, config in (("bad-shape", 'torch: 7\n'), ("bad-row", 'torch: {fake: wrong}\n'),
+                         ("hash-unavailable", 'torch: {}\n')):
+        with open(os.path.join(other_specs, f"{name}.yml"), "w") as f:
+            f.write('python: "3.12"\n' + config)
+    actual_hash = M.spec_hash
+    def hash_or_busy(name, *args, **kwargs):
+        if name == "hash-unavailable":
+            raise OSError("fixture hash read unavailable")
+        return actual_hash(name, *args, **kwargs)
+    with patch.object(M, "SPECS", other_specs), patch.object(M, "spec_hash", side_effect=hash_or_busy) as hashes:
+        rc, out, err = fixture.capture(CJ.main, ["machines-show", "hub"])
+        obj = json.loads(out)
+        ok("environment definition/hash failures are isolated to their own diagnostic records",
+           rc == 0 and out.count("\n") == 1 and list(obj["machines"]) == ["hub"] and obj["version"] == proto.VERSION
+           and not obj["specs"]["base"]["error"] and not obj["specs"]["alt"]["error"] and obj["specs"]["bad-shape"]["error"] and obj["specs"]["bad-row"]["error"]
+           and obj["specs"]["hash-unavailable"]["hash"] is None and "calculate hash" in obj["specs"]["hash-unavailable"]["error"]
+           and sum(c.args == ("hash-unavailable",) for c in hashes.call_args_list) == 1, (err, out[:300]))
 
     # ---------------- taskq exp steps ----------------
     exps, final = E.load()
@@ -179,6 +201,24 @@ try:
     r = taskq("exp", "steps", "--level", "nope")
     ok("exp steps with bad args -> 2", r.returncode == 2)
 
+    # Compiling an experiment or importing an extension may itself print
+    # diagnostic output but the protocol is still exactly one line.
+    file = os.path.join(PROJ, ".taskq.toml")
+    orig = open(file).read()
+    noisy = os.path.join(PROJ, "noisy-experiments.py")
+    with open(noisy, "w") as f:
+        f.write("print('fixture experiment diagnostic')\nEXPERIMENTS = []\nFINAL = []\n")
+    with open(file, "w") as f:
+        f.write(orig.replace(f"{fixture.EXPS}/*/experiments.py", noisy))
+    try:
+        r = taskq("exp", "steps")
+        ok("experiment import diagnostics go to stderr and not the JSON protocol",
+           r.returncode == 0 and r.stdout.count("\n") == 1 and "fixture experiment diagnostic" in r.stderr
+           and "fixture experiment diagnostic" not in r.stdout and json.loads(r.stdout)["version"] == proto.VERSION, (r.stdout, r.stderr))
+    finally:
+        with open(file, "w") as f:
+            f.write(orig)
+
     # ---------------- taskq spec export / import ----------------
     DS, DI = "D777_fake", "PlanM_full"
     CASES = ["s101", "s101_b", "s102", "x-00582-000-syn"]
@@ -212,6 +252,31 @@ try:
        and ex["files"] == [list(f) for f in want["files"]] and ex["views"] == want["views"] and ex["outs"] == want["outs"]
        and ex["cleanup"] == want["cleanup"] and ex["params"] == want["params"] and ex["logs"] == S.outputs(sp)["logs"])
     ok("spec export --spec takes JSON directly", js("spec", "export", "--spec", spj, "--root", ROOT) == ex)
+    standard = N.export(sp, ROOT)
+    def noisy_export(sp, path):
+        print("fixture export diagnostic")
+        return standard
+    def noisy_failure(sp, path):
+        print("fixture export diagnostic")
+        raise N.RelayError("fixture verification failed")
+    for callback, rc_wanted in ((noisy_export, 0), (noisy_failure, 1)):
+        with patch.object(N, "export", callback):
+            rc, out, err = fixture.capture(CJ.main, ["spec-export", "--spec", spj, "--root", ROOT])
+        ok("export callback diagnostics never contaminate success or error stdout",
+           rc == rc_wanted and "fixture export diagnostic" in err and "fixture export diagnostic" not in out
+           and (out.count("\n") == 1 and json.loads(out) == ex if not rc else out == ""))
+    corrupt = spj[:-1] + ', "fixture": {"nested": VALUE}}'
+    for bad in ("NaN", "Infinity", "-Infinity", "1e999999"):
+        r = taskq("spec", "import", "--spec", corrupt.replace("VALUE", bad), "--root", ROOT,
+                  "--src", ROOT, "--dst", os.path.join(T, "invalid-json-destination"))
+        ok("a nested non-finite input is rejected before import writes anything",
+           r.returncode == 2 and not r.stdout and "non-finite" in r.stderr and "Traceback" not in r.stderr
+           and not os.path.exists(os.path.join(T, "invalid-json-destination")), (r.returncode, r.stderr))
+    with patch.dict(CJ.CMDS, {"fixture-nonfinite": lambda _: dict(version=proto.VERSION, nested={"bad": float("nan")})}):
+        rc, out, err = fixture.capture(CJ.main, ["fixture-nonfinite"])
+        ok("non-finite output returns a concise error before stdout is written",
+           rc == 1 and out == "" and "standard JSON" in err and "Traceback" not in err)
+
 
     src = os.path.join(T, "src")
     out = os.path.join(src, sp["out"])

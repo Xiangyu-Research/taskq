@@ -5,9 +5,11 @@ Errors: bad spec or plugin check exit 1 on stderr, bad args 2, not in a table 4 
 """
 import argparse
 import json
+import math
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -15,12 +17,11 @@ for d in ("sites", "monitor"):
     sys.path.insert(0, os.path.join(CORE, d))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
-cfg.use_config()
 import proto  # noqa: E402
 
 
 def _line(obj):
-    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str))
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False))
 
 
 def _fail(msg, rc=1):
@@ -46,12 +47,19 @@ def machine_json(n):
 def spec_json(env):
     import envs as EV
     M = cfg.mtab()
+    errors, base, torch = [], None, {}
     try:
         sp = EV.load(env)
-    except Exception as e:  # noqa: BLE001  cannot read the description (missing field, not YAML, yaml not installed)
-        return dict(hash=M.spec_hash(env), base=None, torch={}, error=f"{type(e).__name__}: {e}")
-    torch = {k: (v or {}).get("index_url") for k, v in (sp.get("torch") or {}).items()}
-    return dict(hash=M.spec_hash(env), base=sp.get("base"), torch=torch, error=None)
+        base = sp.get("base")
+        torch = {k: (v or {}).get("index_url") for k, v in (sp.get("torch") or {}).items()}
+    except Exception as e:  # noqa: BLE001  a description must not break unrelated environments
+        errors.append(f"{type(e).__name__}: {e}")
+    try:
+        digest = M.spec_hash(env)
+    except Exception as e:  # noqa: BLE001  hashes include transitive lock files
+        digest = None
+        errors.append(f"cannot calculate hash ({type(e).__name__})")
+    return dict(hash=digest, base=base, torch=torch, error="; ".join(errors) or None)
 
 
 def machines_show(argv):
@@ -66,9 +74,8 @@ def machines_show(argv):
     if bad:
         return _fail(f"not in the machine table: {', '.join(bad)} (have: {', '.join(every)})", proto.EXIT["gone"])
     specs = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
-    _line(dict(version=proto.VERSION, hub=M.hub(), machines={n: machine_json(n) for n in a.names or every},
-               specs={s: spec_json(s) for s in specs}))
-    return 0
+    return dict(version=proto.VERSION, hub=M.hub(), machines={n: machine_json(n) for n in a.names or every},
+                specs={s: spec_json(s) for s in specs})
 
 
 # ---------------- taskq exp steps ----------------
@@ -122,8 +129,7 @@ def exp_steps(argv):
             return _fail(f"cannot read completion markers for {i.id}: {e}", proto.EXIT["done_unreadable"])
     if a.needs:
         need_rows(out, [flow.instances[r["id"]] for r in out], data)
-    _line(dict(version=proto.VERSION, data=data, steps=out, errors=flow.errors))
-    return 0
+    return dict(version=proto.VERSION, data=data, steps=out, errors=flow.errors)
 
 
 def _fill_data(text, data):
@@ -162,9 +168,17 @@ def need_rows(rows, insts, data):
 
 
 # ---------------- taskq spec export / import ----------------
+def nonfinite(_):
+    raise ValueError("non-finite numbers are not valid spec values")
+
+
+def finite_float(text):
+    x = float(text)
+    return x if math.isfinite(x) else nonfinite(text)
+
 def _spec_arg(text):
     import spec as S
-    raw = json.loads(sys.stdin.read() if text == "-" else text)
+    raw = json.loads(sys.stdin.read() if text == "-" else text, parse_constant=nonfinite, parse_float=finite_float)
     if not isinstance(raw, dict) or "key" not in raw:
         raise ValueError("expected a resolved spec (the output of taskq spec resolve)")
     s = S.from_sent(raw)
@@ -190,18 +204,16 @@ def spec_relay(argv, which):
     import spec as S
     try:
         sp = _spec_arg(a.spec)
-    except ValueError as e:  # includes JSONDecodeError
+    except (ValueError, RecursionError) as e:  # includes JSONDecodeError
         ap.error(f"--spec: {e}")
     try:
         if which == "export":
             ex = N.export(sp, a.root)
-            _line(dict(version=proto.VERSION, params=ex["params"], files=[list(f) for f in ex["files"]],
-                       texts=ex["texts"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], logs=S.outputs(sp)["logs"]))
-        else:
-            _line(dict(version=proto.VERSION, written=N.import_(sp, a.src, a.dst, a.root)))
+            return dict(version=proto.VERSION, params=ex["params"], files=[list(f) for f in ex["files"]],
+                        texts=ex["texts"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], logs=S.outputs(sp)["logs"])
+        return dict(version=proto.VERSION, written=N.import_(sp, a.src, a.dst, a.root))
     except (N.RelayError, S.SpecError, ValueError, KeyError) as e:
         return _fail(f"{type(e).__name__}: {e}")
-    return 0
 
 
 CMDS = {"machines-show": machines_show, "exp-steps": exp_steps,
@@ -212,7 +224,19 @@ def main(argv):
     if not argv or argv[0] not in CMDS:
         print(__doc__, file=sys.stderr)
         return 2
-    return CMDS[argv[0]](argv[1:])
+    cmd, args = CMDS[argv[0]], argv[1:]
+    if proto.given(args, ("--help", "-h")):  # parse and display help before reading extensions
+        return cmd(args)
+    with redirect_stdout(sys.stderr):
+        cfg.use_config()
+        result = cmd(args)
+    if isinstance(result, int):
+        return result
+    try:
+        _line(result)
+    except (ValueError, TypeError, RecursionError):
+        return _fail("cannot produce a standard JSON document from the configured values")
+    return 0
 
 
 if __name__ == "__main__":

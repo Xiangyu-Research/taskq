@@ -716,4 +716,10 @@ finally:
 ok("inputs_cmd: core bin/ first on PATH, TASKQ_LIB is the core queue/ (like run_task.sh gives a task command)",
    _li == [os.path.join(os.path.dirname(HERE), "bin", "taskq"), HERE])
 
+data_for_env = fixture.tmpdir()
+vars_for_env = dict(PATH="/custom-fixture-bin", TASKQ_DATA="ignored-data", TASKQ_LIB="ignored-lib", TASKQ_EXTRA="custom-value")
+listed = S.listed_inputs("printf '%s\\n' \"$PATH\" \"$TASKQ_DATA\" \"$TASKQ_LIB\" \"$TASKQ_EXTRA\"", data_for_env, vars_for_env)
+ok("inputs command reserves the real data/core, preserves additional env, and prepends the core to a declared PATH",
+   listed == [os.path.join(S.CORE, "bin") + os.pathsep + "/custom-fixture-bin", data_for_env, S.HERE, "custom-value"], listed)
+
 fixture.finish()

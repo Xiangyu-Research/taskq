@@ -74,6 +74,11 @@ def read_spec(env):
         raise EnvError(f"{env}.yml: base must be a spec environment name")
     if "base" in sp and "torch" in sp:
         raise EnvError(f"{env}.yml: with base (a venv) there can be no torch (it comes from the base)")
+    torch = sp.get("torch")
+    if torch is not None and (not isinstance(torch, dict) or any(
+            not isinstance(name, str) or (row is not None and (not isinstance(row, dict)
+            or row.get("index_url") is not None and not isinstance(row["index_url"], str))) for name, row in torch.items())):
+        raise EnvError(f"{env}.yml: torch and its variants must be mappings with optional string index_url")
     return sp, yml
 
 
