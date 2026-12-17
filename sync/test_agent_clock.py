@@ -62,5 +62,19 @@ class Clock(unittest.TestCase):
         self.assertEqual(list(self.plan.parent.glob(".clock.*")), [])
 
 
+    def test_config_identity_mismatch_refuses_before_transport(self):
+        bases = agent.file_paths("config", "test")
+        for rel in bases:
+            config = Path(agent.home()) / rel
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({"machine": "other", "url": "fixture-url", "key": "fixture-key"}))
+            with patch.object(agent, "Http") as transport:
+                with self.assertRaisesRegex(ValueError, "machine mismatch") as e:
+                    agent.Agent("test")
+                transport.assert_not_called()
+                self.assertNotIn("fixture-key", str(e.exception))
+            config.unlink()
+
+
 if __name__ == "__main__":
     unittest.main()

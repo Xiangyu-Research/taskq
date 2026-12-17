@@ -280,9 +280,16 @@ class Command:
 
 class Agent:
     def __init__(self, m):
-        with open(path("config", m)) as f:
-            c = json.load(f)
-        self.m, self.key, self.url = c["machine"], c["key"], c["url"]
+        config = path("config", m)
+        try:
+            with open(config) as f:
+                c = json.load(f)
+        except (OSError, ValueError):
+            raise ValueError("cannot read agent configuration: " + config) from None
+        if (not isinstance(c, dict) or c.get("machine") != m
+                or any(not isinstance(c.get(k), str) or not c[k].strip() for k in ("url", "key"))):
+            raise ValueError("invalid configuration or machine mismatch: " + config)
+        self.m, self.key, self.url = m, c["key"], c["url"]
         self.http = Http(self.url, self.m, self.key)
         self.running, self.seen, self.lock = {}, {}, threading.Lock()
         self.sha, self.host = code_sha(), socket.gethostname()
@@ -659,7 +666,12 @@ def main(argv):
     if len(argv) >= 2 and argv[0] == "run":
         if hold_lock(argv[1]) is None:
             return 0  # another agent for this machine already runs here
-        Agent(argv[1]).loop()
+        try:
+            agent = Agent(argv[1])
+        except ValueError as e:
+            sys.stderr.write("agent.py run: %s\n" % e)
+            return 2
+        agent.loop()
     if len(argv) == 2 and argv[0] == "ensure":
         return ensure(argv[1])
     if len(argv) == 2 and argv[0] == "stop":
