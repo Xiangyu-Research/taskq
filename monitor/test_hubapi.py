@@ -296,6 +296,7 @@ ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"
 # A split hub renders from local queue rows and the most recent successful store check.
 from unittest.mock import patch  # noqa: E402
 import relay_remote as RM  # noqa: E402
+import wait as W  # noqa: E402
 q = taskq.local_status()
 q["tasks"][0]["state"] = "done"
 saved = taskq.store_status(q, NOW.timestamp() - P.SITE_FRESH)
@@ -307,9 +308,11 @@ with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "sto
     sm = HA.summary(NOW)
     ok("split hub reports old store data", sm["queue_ok"] and any(a["id"] == "stale:store" for a in sm["attention"]))
     ok("split hub uses saved completion for the same task", HA.task(NOW, K[0])["task"]["word"] == "done")
+    ok("split hub wait uses the saved completion without reading the store", W.snapshot()[0][K[0]] == "done")
     saved["tasks"][K[0]]["added"] = "old"
     D.set_meta(c, "store_status", saved)
     ok("an older instance does not mark a new task done", HA.task(NOW, K[0])["task"]["word"] == "pending")
+    ok("split hub wait does not reach completion from an earlier generation", W.snapshot()[0][K[0]] == "pending")
 c.close()
 
 fixture.finish()

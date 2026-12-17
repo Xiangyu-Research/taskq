@@ -31,7 +31,9 @@ def words():
     import hubstate as HS
     import problems as PR
     import events
-    status = taskq.local_status(full=set())
+    # As with other Hub views, a split Store is observed by relay. Use those
+    # saved facts instead of a remote full-queue read on every poll.
+    status = taskq.display_status(full=set())
     if not TS.queue_readable(status):
         raise OSError("cannot read hub queue")
     q = status["tasks"]
