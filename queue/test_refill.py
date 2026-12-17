@@ -171,6 +171,18 @@ sp_ = site("site-res", dict(gpu=0), idle=idle)
 got, res = pick([ctq("w/1", nice=50), ctq("w/2", nice=50, order=2)], [sp_])
 ok("when full: a more important task swaps in for a prepared unclaimed one (one per kind per pass)", got == {"w/1": "site-res"}
    and [(a["key"], b["key"]) for a, b in sp_.swaps] == [("old/1", "w/1")] and "full" in res["why"]["w/2"])
+shared = (("fixture", "shared-preemption"), 40.0)
+candidate = ctq("swap/new", nice=10, out_gb=5, place=["site-res"])
+for name in ("site-res", "site-slurm"):
+    gpu = site("site-res", dict(gpu=0, cpu=1 if name == "site-res" else 0), root=shared, keep=10, reserved=25,
+               idle={"gpu": [dict(key="swap/old", nice=100, out=25.0)]})
+    sites = [gpu]
+    if name != "site-res":
+        sites.append(site(name, dict(gpu=1), root=shared, keep=10))
+    later = ctq("swap/independent", nice=20, device="cpu" if name == "site-res" else "gpu", out_gb=20, place=[name])
+    got, res = pick([candidate, later], sites)
+    ok("planned replacement does not spend an unconfirmed disk release on its own or another executor",
+       got == {"swap/new": "site-res"} and "no room" in res["why"]["swap/independent"], (got, res))
 got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-res", dict(gpu=0))])
 ok("a full queue also blocks negative nice", got == {})
 got, _ = pick([ctq("u/a", nice=-1), ctq("n/a", order=2)], [site("site-res", dict(gpu=1))])

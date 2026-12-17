@@ -197,7 +197,7 @@ class Site:
 
     def fit(self, t, sp, sizes, planned):
         """Can t go to this executor -> None (yes, and record it) or Why (why not). sizes {input: GB or None}; planned {disk:
-        GB already planned this pass}; space reserved for yielded tasks is added back."""
+        GB already planned this pass}; only the direct replacement can borrow an existing reservation."""
         k = kind_of(sp)
         if k not in self.room:
             return Why("worker", f"no {k} worker")
@@ -229,7 +229,9 @@ class Site:
             return Why("block", why)
         if ws:
             return self.env_wait(ws)
-        planned[self.root[0]] = planned.get(self.root[0], 0.0) - back + out + gb
+        # The drop can be refused after planning. Its output allowance may help the direct replacement
+        # fit, but the unused portion cannot be spent by another task or another executor yet.
+        planned[self.root[0]] = planned.get(self.root[0], 0.0) + max(0.0, out - back) + gb
         if swap:
             self.idle[k] = []  # one swap per kind per pass
             self.swaps.append((swap, t))
