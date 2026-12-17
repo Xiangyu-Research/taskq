@@ -198,6 +198,13 @@ def test_slurm_topup_ready():
     assert subs == [] and "no GPU tasks in the queue" in why
     assert relay.topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down")) == ([], "cannot read job counts", {})
     ok("Slurm executor (site-slurm2): with tasks, fill the quota (to build queue time); submit nothing when full, without tasks, or when job counts cannot be read")
+    limits = jobs_qos(NAME, gpu={q: ("3-00:00:00", 1)})
+    with mpatch(NAME, jobs=limits):
+        for spec, submits in [(dict(hours=72), False), (dict(hours=71), True), (dict(hours=72, resumable=True), True)]:
+            tq = dict(tasks=[dict(key="e/x/0", state="free", spec=spec)])
+            subs, why, _ = relay.topup(NAME, dict(taskq=tq), run=probe(f"QOS|{q}|10|0|0\n"))
+            assert bool(subs) == submits, (spec, subs, why)
+    ok("Slurm top-up includes startup time in the finite job limit but preserves resumable jobs")
     cpu = dict(enabled=True, tasks=[dict(key="e/x/0", state="free", spec=dict(device="cpu"))])
     subs, why, _ = relay.topup(NAME, dict(taskq=cpu), run=probe(f"QOS|{q}|10|0|0\n"))
     assert subs == [] and "CPU" not in why, (subs, why)
@@ -1418,6 +1425,18 @@ def test_stranded():
         ok("stranded: a half-done one (progress over there or on the store) is not handed back: problem site:<executor>:stranded:<key>"
            " naming the drain to clear and taskq move <key> --to <executor> --restart")
         SW.drop("drain", NAME)
+        q = next(iter(M.machine(NAME)["jobs"]["gpu"]["qos"]))
+        long_task = dict(old, spec=dict(old["spec"], hours=10))
+        with mpatch(NAME, jobs=jobs_qos(NAME, gpu={q: ("8:00:00", 0)})):
+            back, stuck = run([long_task])
+            assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and not stuck
+            assert "worker startup time" in back[NAME][1][2]
+            assert run([dict(long_task, since=now - H)]) == ({}, {})
+            assert run([long_task], RS(rtask(K, "claimed", "1"))) == ({}, {})
+            assert run([dict(long_task, spec=dict(long_task["spec"], resumable=True))]) == ({}, {})
+            back, stuck = run([long_task], RS(rtask(K, "free"), tasks={K: dict(runs=[dict(epochs_done=3)])}))
+            assert not back and "worker startup time" in stuck[sid]["msg"]
+        ok("stranded: a reduced job limit hands back only old, inactive tasks with no progress")
         cpu = dict(old, spec=dict(old["spec"], device="cpu"))
         back, stuck = run([cpu])
         assert [x[:2] for x in back[NAME]] == [("drop", K), ("release", K)] and "has no cpu worker" in back[NAME][1][2], back

@@ -272,8 +272,8 @@ def topup_plan(tq, counts, qos, worker=None):
         return [], "task queue refuses claims (on-disk format)"
     if not refill.unclaimed(tq, "gpu", worker) and not training(tq):
         return [], "no GPU tasks in the queue (none prepared, none running)"
-    from spec import kind_of, uninterrupted_seconds
-    need = min((uninterrupted_seconds(t.get("spec") or {}) for t in tq["tasks"]
+    from spec import kind_of, scheduled_seconds
+    need = min((scheduled_seconds(t.get("spec") or {}) for t in tq["tasks"]
                 if t["state"] in (*refill.UNCLAIMED, proto.S_CLAIMED) and kind_of(t.get("spec") or {}) == "gpu"
                 and (not worker or refill.worker_fit(worker, t.get("spec") or {})[0])), default=0)
     limits = usable_limits(qos)

@@ -77,7 +77,7 @@ def destinations(sp):
     """Return the candidates in preference order and the job limits that disqualified other machines.
     A checkpoint pattern allows scheduling across jobs. Actual progress still needs a checkpoint on disk."""
     names = places(sp)
-    seconds = S.uninterrupted_seconds(sp)
+    seconds = S.scheduled_seconds(sp)
     if not seconds:
         return names, {}
     limits = {n: limit for n in names if (limit := job_hours(n)) is not None and seconds > limit * 3600}
@@ -121,7 +121,7 @@ def static_options(sp, memo=None):
 
 def long_why(sp, lims):
     """Explain a job limit rejection."""
-    return (f"needs about {float(sp['hours']):g} h, longer than one job may run on " + ", ".join(f"{n} ({lim:g} h)" for n, lim in lims.items())
+    return (f"needs about {float(sp['hours']):g} h plus worker startup time, longer than one job may run on " + ", ".join(f"{n} ({lim:g} h)" for n, lim in lims.items())
             + "; set resumable = true if it continues from its own checkpoint")
 
 

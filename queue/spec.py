@@ -367,6 +367,12 @@ def uninterrupted_seconds(s):
     return 0 if s.get("resumable") or s.get("resume") else float(s.get("hours") or 0) * 3600
 
 
+def scheduled_seconds(s):
+    """Allow a minute for a finite allocation to start its worker before it can claim."""
+    required = uninterrupted_seconds(s)
+    return required + 60 if required else 0
+
+
 def fits(res, cpus=None, mem_mb_=None, gpu_mem=None):
     """The task's res fits what the worker offers (an item the worker does not state is not checked) -> (fits, shortfall)."""
     res = res or {}

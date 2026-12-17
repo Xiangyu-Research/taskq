@@ -704,13 +704,15 @@ def stranded(s, ctxs, now=None):
                 continue
             k = refill.kind_of(t["spec"])
             ws_, short = refill.eligible(n, t["spec"])
-            rows = switches.drain_rows(n, ws_, now) if ws_ else []
-            if ws_ and (not rows or any(r.get("until") for r in rows)):
+            _, limits = refill.destinations(t["spec"])
+            limit_why = refill.long_why(t["spec"], {n: limits[n]}) if n in limits else ""
+            rows = switches.drain_rows(n, ws_, now) if ws_ and not limit_why else []
+            if ws_ and not limit_why and (not rows or any(r.get("until") for r in rows)):
                 continue
             h = (now - max([t.get("since") or 0] + [r["t"] for r in rows])) / 3600
             if h * 3600 < proto.STRANDED_WAIT:
                 continue
-            why = f"{L}: {short}" if short else f"{L} has no {k} worker"
+            why = limit_why or (f"{L}: {short}" if short else f"{L} has no {k} worker")
             if rows:
                 why = f"every {k} worker on {L} drained for {h:.0f} h ({switches.why(rows[0])})"
             try:

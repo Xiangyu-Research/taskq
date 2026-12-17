@@ -107,7 +107,8 @@ got, res = pick([ctq("l/1", hours=80, place=["site-slurm", "site-res"])], three(
 ok("hours above an executor's job time limit: sent where it fits (resident) instead", got == {"l/1": "site-res"})
 ok("placement, move and stranded task hints use the same time limits and continuation rule",
    R.destinations(dict(hours=80, place=["site-res", "site-slurm"])) == (["site-res"], {"site-slurm": 72})
-   and R.destinations(dict(hours=72, place=["site-slurm"])) == (["site-slurm"], {})
+   and R.destinations(dict(hours=72, place=["site-slurm", "site-res"])) == (["site-res"], {"site-slurm": 72})
+   and R.destinations(dict(hours=71, place=["site-slurm"])) == (["site-slurm"], {})
    and R.destinations(dict(hours=80, resume=["ckpt"], place=["site-slurm"])) == (["site-slurm"], {}))
 got, res = pick([ctq("l/2", hours="80", place=["site-slurm", "site-slurm2"])], three())
 ok("hours above every allowed executor's job time limit: not sent, why names the limits and resumable",
