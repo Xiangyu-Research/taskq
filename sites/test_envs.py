@@ -301,9 +301,20 @@ try:
     from concurrent.futures import ThreadPoolExecutor
     open(f"{W2}/environment.yml", "a").write("# fresh parallel env\n")
     before = len(locked)
-    with ThreadPoolExecutor(2) as pool:
+    import common as C
+    original_write = C.atomic_write
+    staged_specs = []
+
+    def slow_spec_write(path, data, *a, **kw):
+        if path.endswith(".yml"):
+            staged_specs.append(path)
+            time.sleep(0.05)
+        return original_write(path, data, *a, **kw)
+
+    with patch.object(C, "atomic_write", side_effect=slow_spec_write), ThreadPoolExecutor(2) as pool:
         out = list(pool.map(lambda _: E.ws_env(W2, "environment.yml"), range(2)))
-    ok("parallel submissions of the same workspace environment solve once", out[0] == out[1] and len(locked) == before + 1)
+    ok("parallel submissions of the same workspace environment publish the spec and solve only once",
+       out[0] == out[1] and len(locked) == before + 1 and staged_specs == [M.spec_path(out[0])])
     msgs = {}
     for what, rel in (("missing", "nosuch.yml"), ("outside", "../x.yml"), ("bad spec", "bad.yml")):
         msgs[what] = env_error(E.ws_env, WSD, rel)

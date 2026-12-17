@@ -499,8 +499,12 @@ def ws_env(ws, rel, lock=True, say=None):
         return env
     sp = M.spec_path(env)
     if not os.path.isfile(sp):
-        os.makedirs(os.path.dirname(sp), exist_ok=True)
-        C.atomic_write(sp, b)
+        with C.flock(sp + ".init"):
+            if not os.path.isfile(sp):
+                C.atomic_write(sp, b)
+    with open(sp, "rb") as f:
+        if f.read() != b:
+            raise EnvError(f"env {rel}: saved spec for {env} does not match this workspace file")
     try:
         load(env)
     except EnvError as e:
