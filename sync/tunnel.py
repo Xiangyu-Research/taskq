@@ -444,7 +444,7 @@ def handler(reg, key, box=None, web=None):
                 return self.reply(200 if ok else 409)
             n = int(self.headers.get("Content-Length", -1))
             off = int((q.get("off") or ["-1"])[0])
-            if n < 0 or off < 0 or off + n > size or n > S.chunk:
+            if n < 0 or (size > 0 and n == 0) or off < 0 or off + n > size or n > S.chunk:
                 return self.reply(400)
             os.makedirs(os.path.dirname(part), exist_ok=True)
             fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -704,8 +704,11 @@ def run_remote(name, mode, plan, serve, total):
     ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
     ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\npython3 {script} {mode} plan.json >> log 2>&1\ntouch done\n")
     serve.ensure()
+    round_start, t0 = serve.moved, time.monotonic()
+    if plan.get("round"):
+        log(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
     ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
-    t0, seen, where, wait = time.time(), time.time(), "", 2
+    seen, where, wait = time.time(), "", 2
     try:
         while True:
             time.sleep(min(wait, POLL))
@@ -728,10 +731,9 @@ def run_remote(name, mode, plan, serve, total):
                 raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
             if time.time() - serve.last > STALL:
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
-            dt = time.time() - t0
             if wait < POLL:
                 continue
-            log(proto.XFER_MOVED.format(moved=serve.moved / 1e9, total=total / 1e9, rate=serve.moved / 1e6 / dt))
+            log(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
         out = ssh(name, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
         res, fails = out.split("===\n", 1)
         for ln in fails.splitlines():
@@ -790,6 +792,27 @@ def hard_link(a, b):
         return False
 
 
+def round_progress(moved, round_start, total, duration):
+    import proto
+    delta = moved - round_start
+    return proto.XFER_MOVED.format(moved=delta / 1e9, total=total / 1e9, rate=delta / 1e6 / max(duration, 1e-6))
+
+
+def transfer_summary(files, bad, moved, duration):
+    import proto
+    bad = set(bad)
+    good = sum(v[0] for r, v in files.items() if r not in bad)
+    return (proto.XFER_DONE + f"{len(files) - len(bad)} files match ({good / 1e9:.2f} GB), {len(bad)} missing or mismatched; "
+            f"{moved / 1e9:.2f} GB sent, {duration / 60:.0f} min, average {moved / 1e6 / max(duration, 1e-6):.1f} MB/s"
+            + proto.XFER_DONE_BYTES.format(moved=moved))
+
+
+def upload_chunk(value):
+    if type(value) is not int or value <= 0:
+        raise RuntimeError("upload chunk size must be a positive integer")
+    return value
+
+
 def transfer(name, src, dst, files, *, sending, resolution, link=False, force_remote=False, background=False):
     """Both directions use the same machine lock, session and retry loop. Finish cleanup before releasing the lock."""
     import proto
@@ -799,6 +822,8 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
     if not force_remote and local(name):
         log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
         return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
+    if not sending:
+        upload_chunk(CHUNK)
     with take_lock(name, background):
         if not sending:
             files = {r: v for r, v in files.items() if not same(os.path.join(dst, r), *v, resolution)}
@@ -816,8 +841,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
             if not sending:
                 for r in files:
                     clear_part(os.path.join(dst, r) + PART_SUFFIX)
-    dt = max(time.monotonic() - t0, 1e-6)
-    log(proto.XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
+    log(transfer_summary(files, bad, serve.moved, time.monotonic() - t0))
     return bad
 
 
@@ -1367,9 +1391,9 @@ def remote_fetch(plan):
 
 
 def remote_send(plan):
+    chunk = upload_chunk(plan.get("chunk"))
     root = home_path(plan["root"])
     base = urllib.parse.urlsplit(plan["base"])
-    chunk = plan["chunk"]
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
     local = threading.local()
 
@@ -1487,7 +1511,9 @@ def copy_main(argv):
     bad = []
     if todo:
         bad = pull(name, sroot, dpath, [(r, *src[r]) for r in todo], resolution=1) if rs else push(name, sroot, dpath, todo, resolution=1)
-    print(f"copied {len(todo) - len(bad)} files ({gb:.2f} GB), skipped {len(src) - len(todo)}, {len(bad)} missing or mismatched")
+    failed = set(bad)
+    done_gb = sum(src[r][0] for r in todo if r not in failed) / 1e9
+    print(f"copied {len(todo) - len(bad)} files ({done_gb:.2f} GB), skipped {len(src) - len(todo)}, {len(bad)} missing or mismatched")
     return 1 if bad else 0
 
 

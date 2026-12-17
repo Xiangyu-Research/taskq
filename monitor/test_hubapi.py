@@ -250,6 +250,15 @@ LOG = "\n".join([
     at(70, P.XFER_MOVED.format(moved=6.0, total=20.0, rate=100.0)), at(500, P.XFER_DONE + "100 files match, 0 missing or mismatched"),
     at(510, P.XFER_START.format(files=5, gb=12.5, where="to site-slurm:/st/a")),
     at(570, "transferred 1.2 / 12.5 GB, average 20.0 MB/s"), at(630, P.XFER_MOVED.format(moved=4.2, total=12.5, rate=35.0)), ""])
+NEW_LOG = "\n".join([at(0, P.XFER_START.format(files=3, gb=3.0, where="fixture")),
+                       at(30, P.XFER_ROUND.format(round=1, moved=4_000_000_000)),
+                       at(40, P.XFER_MOVED.format(moved=1.0, total=2.0, rate=100.0))])
+working = HA.moving(NEW_LOG)
+ok("transfer monitoring separates current-round average from cumulative sent bytes",
+   working["sent"] == 5_000_000_000 and working["moved"] == 1_000_000_000 and working["average"] == 100_000_000)
+done = HA.moving(NEW_LOG + "\n" + at(41, P.XFER_DONE + "fixture complete" + P.XFER_DONE_BYTES.format(moved=5_001_000_000)))
+ok("new completed-transfer logs report exact measured bytes, not planned capacity",
+   done["sent"] == 5_001_000_000 and done["batches"] == 1)
 fake_job(1, P.BACKUP, "site-slurm", LOG)
 fake_job(2, P.ENV_BUILD, "site-res", "building\n")
 fake_job(3, "relay_fetch", "e1/train/0", at(5, P.XFER_START.format(files=3, gb=1.5, where="from site-res:/q/e1")) + "\n")

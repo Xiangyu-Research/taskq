@@ -90,4 +90,60 @@ def window_check(size):
     return len(done) == size and outstanding[0] == 0 and outstanding[1] <= 6
 
 fixture.ok("pending file work is bounded and later small files pass a slow first file", window_check(10000) and window_check(100000))
+# Pass requests to an in-memory recorder; this never opens a connection or listener.
+calls = {}
+class FakeConnection:
+    def __init__(self, *_args, **_kw):
+        pass
+
+    def request(self, method, path, body, headers):
+        self.path = path.partition("?")[0]
+        if method == "PUT":
+            size = sum(len(part) for part in body)
+            assert int(headers["Content-Length"]) == size
+            calls.setdefault(self.path, []).append(size)
+
+    def getresponse(self):
+        return self
+
+    def read(self):
+        return b""
+
+    status = 200
+
+with tempfile.TemporaryDirectory() as d:
+    base = os.getcwd()
+    os.chdir(d)
+    try:
+        files = []
+        for size in (0, 1, 4, 5):
+            filename = f"size-{size}"
+            with open(filename, "wb") as f:
+                f.write(b"x" * size)
+            files.append([filename, size, os.stat(filename).st_mtime_ns])
+        plan = dict(root=d, base="http://fixture.invalid", files=files, chunk=4, npar=1)
+        with patch.object(tunnel.http.client, "HTTPConnection", FakeConnection):
+            for bad in (0, -1, True, "4"):
+                try:
+                    tunnel.remote_send(dict(plan, chunk=bad))
+                except RuntimeError as e:
+                    fixture.ok("invalid chunk size is rejected before any transfer calls", "positive integer" in str(e) and not calls)
+                else:
+                    fixture.ok("invalid chunk size is rejected before any transfer calls", False)
+            tunnel.remote_send(plan)
+        fixture.ok("empty, one-byte, one-chunk and split files have exactly the expected write sizes",
+                   calls == {"/size-0": [0], "/size-1": [1], "/size-4": [4], "/size-5": [4, 1]})
+    finally:
+        os.chdir(base)
+
+sizes = {"fixture/finished": [2_000_000_000, 1], "fixture/failed": [3_000_000_000, 2]}
+summary = tunnel.transfer_summary(sizes, ["fixture/failed"], 4_000_000_000, 20)
+fixture.ok("transfer statistics distinguish successfully matched size from the real bytes sent including retries",
+           "1 files match (2.00 GB)" in summary and "4.00 GB sent" in summary and "average 200.0 MB/s" in summary)
+skipped = tunnel.transfer_summary(sizes, [], 0, 1)
+fixture.ok("a fully skipped transfer has zero measured body traffic",
+           "2 files match (5.00 GB)" in skipped and "0.00 GB sent" in skipped and "average 0.0 MB/s" in skipped)
+fixture.ok("retry progress compares bytes from its own round against only the round's payload",
+           tunnel.round_progress(5_000_000_000, 4_000_000_000, 2_000_000_000, 10)
+           == "transferred 1.00 / 2.00 GB, average 100.0 MB/s")
 fixture.finish()

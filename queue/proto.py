@@ -809,6 +809,8 @@ BACKUP_SECONDS = 60  # adapt the next batch to measured throughput
 XFER_START = "tunnel transfer of {files} files, {gb:.2f} GB {where}"  # where: "to <machine>:<dir>" or "from <machine>:<dir>"
 XFER_MOVED = "transferred {moved:.2f} / {total:.2f} GB, average {rate:.1f} MB/s"
 XFER_DONE = "done: "  # the start of a batch's last line
+XFER_ROUND = "transfer round {round} from {moved} bytes"
+XFER_DONE_BYTES = " (bytes sent: {moved})"  # exact completed traffic, in addition to human-readable metrics
 XFER_READ = (r"tunnel transfer of \d+ files, (?P<gb>[\d.]+) GB ", r"transferred (?P<moved>[\d.]+) / (?P<total>[\d.]+) GB, ")
 
 # ---------------- env build states (sites/envs.py classify writes them; relay.py's env problem lists them; taskq site env -n prints them) ----------------
