@@ -39,6 +39,7 @@ fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
+AUDITED = "ee6eced4a5f5628ba6ba51934f2c4416e4fb380a"  # main immediately before the audit repairs
 PREVIOUS = "2d1d9439edb6525d292ebccd967af639850a7bc5"  # immediately before queue edit consolidation
 OLD = "f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
 
@@ -409,10 +410,10 @@ def old_core_tests(OLDC):
        and "errors" in jo[0] and jo[0]["seglogs"])
 
 
-def mixed_hub(previous):
+def mixed_hub(previous, scenario="previous"):
     """Previous and candidate use the same fresh SQLite Hub, including an old process's event spool."""
-    q, d = new_queue("hub_upgrade")
-    db = os.path.join(T, "hub_upgrade.sqlite")
+    q, d = new_queue(f"hub_upgrade_{scenario}")
+    db = os.path.join(T, f"hub_upgrade_{scenario}.sqlite")
     kw = dict(TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_DB=db)
     keys = ("mixed/active", "mixed/pending")
 
@@ -423,7 +424,7 @@ def mixed_hub(previous):
         r = invoke(previous, "add", "--nice", "0", "--recipe", "command", f"key={key}", "cmd=true",
                    "env=base", f"out=out/{key}", "done=ok.txt", "device=cpu")
         assert r.returncode == 0, (r.stdout, r.stderr)
-    worker_args = ("--worker", "hub-test-worker")
+    worker_args = ("--worker", MACHINE)
     next_args = ("next", *worker_args, "--envs", "base", "--device", "cpu")
     initial = invoke(previous, *next_args)
     claim = claimed(initial)
@@ -435,6 +436,47 @@ def mixed_hub(previous):
        before == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
        and invoke(CORE, *next_args, "--exclude", keys[1]).returncode == WORKER_RC["nothing"], after)
     b = invoke(CORE, "beat", "--strict", *lease)
+    if scenario == "audited":
+        stage = os.path.join(T, "recovered-output")
+        out = "out/" + keys[0]
+        paths = [f"{out}/data.txt", f"{out}/ok.txt"]
+        for path in paths:
+            fixture.write(os.path.join(stage, path), "recovered")
+        action = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import site_ops
+mode, stage, data, key, machine, token, status = sys.argv[2:]
+queued = json.loads(status)
+t = next(t for t in queued["tasks"] if t["key"] == key)
+out = "out/" + key
+if mode == "publish":
+    site_ops.place(stage, data, [out + "/data.txt", out + "/ok.txt"], t["spec"])
+else:
+    import relay
+    remote = {"taskq": {"tasks": [{"key": key, "state": "done", "spec": t["spec"]}]},
+              "tasks": {}, "free": 500e9, "envs_ok": {}, "bundle": None}
+    t["claim_token"] = token
+    placement = {"keys": {machine: {key: {"claim_token": token, "staged": t["since"], "outs": [out]}}}}
+    steps, stuck = relay.plan({"taskq": {relay.taskq.queue_host(): queued}}, machine, remote, placement)
+    print("@@JSON " + json.dumps({"steps": [step["op"] for step in steps], "stuck": stuck}))
+"""
+        r = run(["-c", action, os.path.join(CORE, "queue"), "publish", stage, d, keys[0], MACHINE, claim[2],
+                 json.dumps(status(CORE, q, d, **kw)[0])], env_for(CORE, q, d, **kw))
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        marker, datafile = (os.path.join(d, path) for path in reversed(paths))
+        identities = [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)]
+        for core in (previous, CORE):
+            snapshot = status(core, q, d, **kw)[0]
+            r = run(["-c", action, os.path.join(core, "queue"), "plan", stage, d, keys[0], MACHINE, claim[2],
+                     json.dumps(snapshot)], env_for(core, q, d, **kw))
+            plan = marked(r.stdout)
+            assert r.returncode == 0 and plan, (r.stdout, r.stderr)
+            item = next(t for t in snapshot["tasks"] if t["key"] == keys[0])
+            ok("recovered result stays published once: done after version switch, no second fetch",
+               item["state"] == "done" and "fetch" not in plan[0]["steps"] and not plan[0]["stuck"]
+               and identities == [(os.stat(path).st_ino, os.stat(path).st_mtime_ns) for path in (marker, datafile)],
+               (core, item, plan))
     _, rollback = status(previous, q, d, **kw)
     r = invoke(previous, "release", *lease)
     ok("previous Hub client reads the new heartbeat and releases with its original token",
@@ -467,7 +509,11 @@ else:
        rows == [(keys[0], "old held event")] and integrity == ("ok",), (rows, integrity))
 
 
-for rev, fn in ((OLD, old_core_tests), (PREVIOUS, mixed_hub)):
+def audited_hub(previous):
+    mixed_hub(previous, "audited")
+
+
+for rev, fn in ((OLD, old_core_tests), (PREVIOUS, mixed_hub), (AUDITED, audited_hub)):
     if have(rev):
         t0 = time.monotonic()
         fn(unpack(rev))
