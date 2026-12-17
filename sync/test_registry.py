@@ -5,6 +5,7 @@ import os
 import secrets
 import sys
 import tempfile
+import threading
 import weakref
 from unittest.mock import patch
 
@@ -46,4 +47,47 @@ with tempfile.TemporaryDirectory() as d:
     early.close()
     fixture.ok("once all the clients close, prune empties the cache", reg.prune() == 0 and not reg.cache)
 
+with tempfile.TemporaryDirectory() as d:
+    client = tunnel.Session.__new__(tunnel.Session)
+    client.base = os.path.join(d, "receipt-fixture")
+    client.off, client.moved, client.last = 0, 0, 0
+    client.sent, client.done = {}, {}
+    with open(client.base + ".out", "wb") as f:
+        f.write(b'["M",12,1]\n["S","fixture",')
+    client.poll()
+    fixture.ok("poll consumes only complete transfer receipts", client.moved == 12 and client.sent == {})
+    with open(client.base + ".out", "ab") as f:
+        f.write(b'"digest"]\n["M",9,2]\n')
+    client.poll()
+    client.poll()
+    fixture.ok("the split receipt is consumed on the next pass without double counting bytes",
+               client.moved == 21 and client.sent == {"fixture": "digest"})
+
+# Normal transfers must make progress even when their first item is slow.
+def window_check(size):
+    outstanding = [0, 0]
+    done = set()
+    guard = threading.Lock()
+    later_finished = threading.Event()
+
+    def items():
+        for number in range(size):
+            with guard:
+                outstanding[0] += 1
+                outstanding[1] = max(outstanding)
+            yield number
+
+    def visitor(i):
+        if i == 0:
+            assert later_finished.wait(3)
+        if i == 6:
+            later_finished.set()
+        with guard:
+            done.add(i)
+            outstanding[0] -= 1
+
+    tunnel.visit_bounded(items(), visitor, 3)
+    return len(done) == size and outstanding[0] == 0 and outstanding[1] <= 6
+
+fixture.ok("pending file work is bounded and later small files pass a slow first file", window_check(10000) and window_check(100000))
 fixture.finish()

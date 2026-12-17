@@ -36,7 +36,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 from contextlib import contextmanager, nullcontext, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -613,19 +614,19 @@ class Session:
         try:
             with open(self.base + ".out", "rb") as f:
                 f.seek(self.off)
-                b = f.read()
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        break  # another process has not written a complete receipt yet
+                    k, a, c = json.loads(line)
+                    if k == "M":
+                        self.moved, self.last = self.moved + a, max(self.last, c)
+                    elif k == "S":
+                        self.sent[a] = c
+                    elif k == "D":
+                        self.done[a] = c
+                    self.off += len(line)
         except FileNotFoundError:
             return
-        b = b[:b.rfind(b"\n") + 1]
-        self.off += len(b)
-        for ln in b.splitlines():
-            k, a, c = json.loads(ln)
-            if k == "M":
-                self.moved, self.last = self.moved + a, max(self.last, c)
-            elif k == "S":
-                self.sent[a] = c
-            elif k == "D":
-                self.done[a] = c
 
     def close(self):
         for ext in (".json", ".out"):
@@ -1276,6 +1277,19 @@ def retry(f, what, attempts=5):
     return None
 
 
+def visit_bounded(items, visit, workers):
+    """Retain at most two batches of work, processing fast completions ahead of slow files."""
+    work = iter(items)
+    with ThreadPoolExecutor(workers) as pool:
+        pending = {pool.submit(visit, item) for item in islice(work, workers * 2)}
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            slots = len(done)
+            while done:
+                done.pop().result()
+            pending.update(pool.submit(visit, item) for item in islice(work, slots))
+
+
 def copy_batch(plan, copy_one):
     """A transfer round visits every requested file, reporting test-injected loss as an unacknowledged file."""
     drop = set((os.environ.get("TUNNEL_TEST_DROP") or "").split(",")) if not plan.get("round") else set()
@@ -1286,8 +1300,7 @@ def copy_batch(plan, copy_one):
         else:
             copy_one(item)
 
-    with ThreadPoolExecutor(plan.get("npar", NPAR)) as ex:
-        list(ex.map(one, plan["files"]))
+    visit_bounded(plan["files"], one, plan.get("npar", NPAR))
     print("complete", flush=True)
 
 
