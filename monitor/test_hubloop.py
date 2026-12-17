@@ -16,6 +16,7 @@ script that records its arguments and ends as told; timings are shortened. Nothi
 import json
 import os
 import sys
+import shlex
 import time
 from unittest.mock import patch
 
@@ -309,20 +310,29 @@ with D.tx(db):
     D.set_meta(db, "pass_running", 0)
 db.close()
 jobs_dir = HL.cfg.state(P.JOBS)
-jid = JB.start(jobs_dir, "relay_fetch:k1", "sleep 1", step="relay_fetch", key="k1", to="site-res", label="fetch k1",
-               wake=HL.cfg.state(P.WAKE))
+wake_root = HL.cfg.state(P.WAKE)
+gate = os.path.join(HOME, "allow-fixture-job-end")
+local = "import os,time,sys; end=time.monotonic()+25\nwhile not os.path.exists(sys.argv[1]) and time.monotonic()<end: time.sleep(.04)"
+cmd = " ".join(map(shlex.quote, (sys.executable, "-c", local, gate)))
+jid = JB.start(jobs_dir, "relay_fetch:k1", cmd, step="relay_fetch", key="k1", to="site-res", label="fetch k1", wake=wake_root)
 run(lp, 0.5)
 ok("nothing woke it (a hub job started, files changed elsewhere): no pass", len(passes()) == n0 and not lp.dirty, (whys()[n0:], lp.dirty))
-end = time.time() + 10
-while JB.get(jobs_dir, jid)["state"] == "running" and time.time() < end:
-    time.sleep(0.05)
-settle(lp)
+open(gate, "w").close()
+end = time.monotonic() + 20
+while time.monotonic() < end:
+    if os.path.isdir(wake_root) and any(n.startswith(f"job.{jid}.") for n in os.listdir(wake_root)):
+        break
+    time.sleep(0.04)
+else:
+    raise AssertionError("the local Hub job never wrote its wake record")
+settle(lp, limit=20)
 ok("the hub job ended: its wake file makes one pass naming it", len(passes()) == n0 + 1 and whys()[-1] == f"hub job {jid} ended",
    whys()[n0:])
 run(lp, 1)
 ok("then nothing more", len(passes()) == n0 + 1, whys()[n0:])
 P.PASS_EVERY = 2
-run(lp, 1.5)
+lp.last_start = time.time() - P.PASS_EVERY - 1
+finish_pass(lp)
 ok("PASS_EVERY after the last pass started: one pass with no wake, saying why", len(passes()) == n0 + 2
    and whys()[-1] == f"{P.PASS_EVERY // 60} min since the last pass", whys()[n0:])
 P.PASS_EVERY = 3600
