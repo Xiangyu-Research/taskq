@@ -52,11 +52,18 @@ def path(d, jid, what):
     return os.path.join(d, f"{jid}{F[what]}")
 
 
-def read_json(p):
+def read_json(p, *, strict=False):
     try:
         with open(p) as f:
-            return json.load(f)
+            result = json.load(f)
+        if strict and not isinstance(result, dict):
+            raise ValueError("expected a job record object")
+        return result
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
+        if strict:
+            raise
         return None
 
 
@@ -64,14 +71,19 @@ def write_json(p, o):
     C.atomic_write(p, json.dumps(o, ensure_ascii=False))
 
 
-def ticks(pid):
+def ticks(pid, *, strict=False):
     """Start time of process pid in clock ticks since boot (tells a reused pid apart), or None when it is not there."""
-    st = C.proc_stat(pid)
+    st = C.proc_stat(pid, strict=strict)
     return None if not st or st[0] == "Z" else int(st[19])
 
 
-def alive(pt):
-    return bool(pt) and pt[1] is not None and ticks(pt[0]) == pt[1]
+def alive(pt, *, strict=False):
+    if strict and pt is not None and (not isinstance(pt, list) or len(pt) != 2 or not isinstance(pt[0], int) or pt[0] <= 1
+                                     or not isinstance(pt[1], int) or pt[1] < 0):
+        raise ValueError("unreadable job process identity")
+    if not pt or pt[1] is None:
+        return False
+    return (ticks(pt[0], strict=True) if strict else ticks(pt[0])) == pt[1]
 
 
 class Lock:
@@ -87,28 +99,44 @@ class Lock:
         self.f.close()
 
 
-def ids(d):
+def ids(d, *, strict=False):
     try:
         names = os.listdir(d)
     except OSError:
+        if strict:
+            raise
         return []
     return sorted(int(n[:-len(F["meta"])]) for n in names if n.endswith(F["meta"]) and n[:-len(F["meta"])].isdigit())
 
 
-def get(d, jid, now=None):
-    """Job jid as a dict: its N.json fields plus state, rc, ended, pid (the command's), stop (when one was asked); None when gone."""
-    meta = read_json(path(d, jid, "meta"))
+def get(d, jid, now=None, *, strict=False, name=None):
+    """Job fields, or None when gone or a different name. Strict reads are used only for admission."""
+    def read(what):
+        p = path(d, jid, what)
+        return read_json(p, strict=True) if strict else read_json(p)
+
+    meta = read("meta")
     if not isinstance(meta, dict):
         return None
-    rc, pids, stop = read_json(path(d, jid, "rc")), read_json(path(d, jid, "pid")) or {}, read_json(path(d, jid, "stop"))
+    if strict and not isinstance(meta.get("name"), str):
+        raise ValueError(f"job {jid} has no readable name")
+    if name is not None and meta["name"] != name:
+        return None
+    rc, pids, stop = read("rc"), read("pid") or {}, read("stop")
     j = dict(meta, rc=None, ended=None, pid=(pids.get("main") or [None])[0], stop=(stop or {}).get("t"))
     if not isinstance(rc, dict):
-        if alive(pids.get("main")) or alive(pids.get("wrapper")) or (
-                not pids and (now or time.time()) - meta.get("started", 0) < STARTING):
+        if strict and pids and not pids.get("main") and not pids.get("wrapper"):
+            raise ValueError(f"job {jid} has no readable process identity")
+        def running(what):
+            p = pids.get(what)
+            return alive(p, strict=True) if strict else alive(p)
+
+        if running("main") or running("wrapper") or (not pids and (now or time.time()) - meta.get("started", 0) < STARTING):
             return dict(j, state="running")
         # The wrapper can finish and publish its final state while we check PID liveness.
-        rc = read_json(path(d, jid, "rc"))
-        stop = read_json(path(d, jid, "stop"))
+        rc, stop = read("rc"), read("stop")
+        if strict and not pids and not rc:
+            raise ValueError(f"cannot confirm whether job {jid} ever started")
         j["stop"] = (stop or {}).get("t")
     if isinstance(rc, dict):
         j.update(rc=rc.get("rc"), ended=rc.get("ended"))
@@ -132,16 +160,21 @@ def start(d, name, cmd, cwd=None, env=None, **meta):
     that name is running, RuntimeError when the wrapper could not start the command."""
     os.makedirs(d, exist_ok=True)
     with Lock(d):
-        busy = running(d, name)
-        if busy:
-            raise Busy(f"{name} is already running (job {busy[-1]['id']})")
         nxt = os.path.join(d, P.JOB_NEXT)
         try:
-            with open(nxt) as f:
-                jid = int(f.read().strip())
-        except (OSError, ValueError):
-            jid = 1
-        jid = max([jid] + [i + 1 for i in ids(d)])
+            existing = ids(d, strict=True)
+            for old_id in reversed(existing):
+                j = get(d, old_id, strict=True, name=name)
+                if j and j["state"] == "running":
+                    raise Busy(f"{name} is already running (job {old_id})")
+            try:
+                with open(nxt) as f:
+                    jid = int(f.read().strip())
+            except FileNotFoundError:
+                jid = 1
+        except (OSError, ValueError, TypeError, IndexError) as e:
+            raise RuntimeError(f"cannot confirm existing jobs for {name}: {e}") from e
+        jid = max([jid] + [i + 1 for i in existing])
         C.atomic_write(nxt, f"{jid + 1}\n")
         write_json(path(d, jid, "meta"), dict(meta, id=jid, name=name, cmd=cmd, cwd=os.path.abspath(cwd or os.getcwd()), started=time.time()))
     try:

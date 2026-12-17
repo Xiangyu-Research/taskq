@@ -200,6 +200,29 @@ class Jobs(unittest.TestCase):
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
         self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
 
+    def test_start_refuses_unreadable_job_state(self):
+        name = "fixture-worker"
+        meta, pid = (J.path(self.d, 1, field) for field in ("meta", "pid"))
+        with patch.object(J.os, "listdir", side_effect=PermissionError("fixture directory unreadable")):
+            with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
+                J.start(self.d, name, "true")
+        with open(meta, "w") as f:
+            f.write("unreadable job record")
+        with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
+            J.start(self.d, name, "true")
+        J.write_json(meta, dict(id=1, name=name, started=time.time() - J.STARTING - 1))
+        J.write_json(pid, [])
+        with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
+            J.start(self.d, name, "true")
+        J.write_json(pid, dict(main=[61023, 123], wrapper=[61024, 123]))
+        with patch.object(J.C, "proc_stat", side_effect=PermissionError("fixture process unreadable")):
+            with self.assertRaisesRegex(RuntimeError, "cannot confirm existing jobs"):
+                J.start(self.d, name, "true")
+        self.assertFalse(os.path.exists(os.path.join(self.d, P.JOB_NEXT)))
+        self.assertFalse(os.path.exists(J.path(self.d, 2, "meta")))
+        J.write_json(J.path(self.d, 1, "rc"), dict(rc=0, ended=time.time()))
+        self.assertEqual(J.start(self.d, name, "true"), 2)
+
     def test_late_terminal_record_is_not_lost_or_pruned(self):
         now = time.time()
         for jid, rc, stop, state in ((1, 0, None, "done"), (2, 2, None, "failed"), (3, 2, {"t": now}, "stopped")):
