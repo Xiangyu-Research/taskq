@@ -214,6 +214,7 @@ class Worker:
         self.MAX_OWN_FAIL = float("inf")
         self.runs = {}
         self.later, self.excl, self.fail_at = {}, [], []
+        self.pending_missing, self.missing_retry_at = {}, 0
         self.changed = self.t0
         self.own = 0
         self.why_not = ""
@@ -397,16 +398,36 @@ class Worker:
         d = n - r.ooms
         return f"; out of memory: {d} process{'es' if d > 1 else ''} of this job killed by the OOM killer since it started"
 
-    def record_exit(self, cmd, key, *args, token=None):
+    def record_exit(self, cmd, key, *args, token=None, exclude_on_failure=True):
         """Retry the same settlement only while the queue confirms this lease."""
         for attempt in range(3):
             if self.tq(cmd, key, *args, token=token) == 0:
                 return True
             if attempt == 2 or token is None or self.tq("beat", key, "--strict", token=token, quiet=True) != 0:
                 break
-        self.exclude(key)
+        if exclude_on_failure:
+            self.exclude(key)
         say(f"{key}: could not confirm {cmd}; not converting it to an ordinary release")
         return False
+
+    def record_missing(self, key, token):
+        if not self.record_exit("missing", key, "--why", f"job {self.W} checked before start", token=token,
+                                exclude_on_failure=not token) and token:
+            self.pending_missing[key] = token
+
+    def retry_missing(self):
+        """Retry one uncertain missing-input settlement for the same still-owned claim."""
+        now = time.monotonic()
+        if not self.pending_missing or now < self.missing_retry_at:
+            return
+        self.missing_retry_at = now + max(1, self.POLL)
+        key = next(iter(self.pending_missing))
+        token = self.pending_missing.pop(key)
+        rc = self.tq("beat", key, "--strict", token=token, quiet=True)
+        if rc == 0:
+            self.record_missing(key, token)
+        elif rc != X["lost"]:
+            self.pending_missing[key] = token
 
     def fail(self, key, why, ran, r=None, token=None):
         self.record_exit("release", key, "--failed", why + self.oom_note(r), token=r.token if r else token)
@@ -727,7 +748,7 @@ class Worker:
             res += ["--gpu-mem", str(self.gpu_gb)]
         cmd = [PY, TASKQ, "next", "--worker", self.W, *(["--log-tag", jt] if self.tag_each else []), "--envs", self.envs,
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),
-               "--exclude", *self.excl, *self.later]
+               "--exclude", *self.excl, *self.later, *self.pending_missing]
         try:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         except OSError as e:
@@ -740,7 +761,7 @@ class Worker:
         tasks = [{k: r.detached if k == "zomb" else getattr(r, k) for k in proto.HANDOFF_TASK} for r in self.all_runs()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
-                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()})
+                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()}, pending_missing=self.pending_missing)
 
     def adopt(self):
         h = os.environ.pop("TASKQ_HANDOFF", None)
@@ -756,6 +777,7 @@ class Worker:
             self.changed = int(d.get("changed") or self.changed)
             self.excl = list(d.get("excl") or [])
             self.later = dict(d.get("later") or {})
+            self.pending_missing = dict(d.get("pending_missing") or {})
             self.fail_at = list(d.get("fail_at") or [])
             s = int(d.get("idle_since") or 0)
             if self.t0 <= s <= time.time():
@@ -876,8 +898,7 @@ class Worker:
             say(f"done {key}")
         elif rc == X["run_missing"]:
             say(f"{key} has missing inputs and did not start; releasing and recording missing inputs (not a failure, not claimed until they are there)")
-            self.record_exit("missing", key, "--why", f"job {self.W} checked before start", token=r.token)
-            self.exclude(key)
+            self.record_missing(key, r.token)
             return
         elif rc == X["run_unreadable"]:
             say(f"{key}: input or result check could not complete; releasing (not a training failure), this job can claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
@@ -986,6 +1007,7 @@ class Worker:
             if time.monotonic() - last_beat >= interval:
                 self.beat(now)
                 last_beat = time.monotonic()
+            self.retry_missing()
             for pname, f in self.hooks("tick"):
                 self.guard(pname, "tick", f, self)
             head = self.head_now()

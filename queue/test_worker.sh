@@ -115,9 +115,18 @@ ts = [json.loads(l) for l in open(p)]
 ts[0]["params"]["inputs"] = ["in/nothere"]
 open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))
 PY
-SLURM_JOB_ID=900110 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2m.out" 2>&1
+SLURM_JOB_ID=900110 TASKQ_IDLE_MAX=8 FAKE_SECS=0.5 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2m.out" 2>&1 &
+wpid=$!
+waitfor 15 '[[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
 check "missing inputs: did not start, no failure, recorded as missing inputs, next task trained" '! grep -q "start .* t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failtail/t__a ]] && [[ -e $TASKQ_DIR/inputs/t__a ]] && grep -q "end .* t/b" $T/train.log'
 check "missing inputs: claim released" '[[ ! -e $TASKQ_DIR/claims/t__a ]]'
+mkdir -p "$TASKQ_DATA/in"
+: > "$TASKQ_DATA/in/nothere"
+python3 "$HERE/taskq.py" input-ok t/a
+waitfor 15 'grep -q "end .* t/a" $T/train.log'
+check "after input-ok, the same worker picks up the task that was missing inputs" '[[ $(grep -c "^start .* t/a" $T/train.log) == 1 ]] && grep -q "end .* t/a" $T/train.log && grep -q "started t/a" $T/w2m.out'
+wait "$wpid"
+rm -f "$TASKQ_DATA/in/nothere"
 rm -rf "$TASKQ_DIR/inputs"
 fi
 

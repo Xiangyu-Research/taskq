@@ -42,6 +42,7 @@ ok("cgroup without memory files: None", C.oom_kills(os.path.join(T, "bare", "pro
 count = [4]
 C.oom_kills = lambda *a: count[0]
 w = C.Worker.__new__(C.Worker)
+w.pending_missing, w.missing_retry_at = {}, 0
 r = C.Run(1, "a/b", sid=2)
 ok("a run records the job's OOM kill count when it starts", r.ooms == 4)
 ok("no OOM kill since the run started: no note", w.oom_note(r) == "")
@@ -169,6 +170,19 @@ with patch.object(w, "tq", side_effect=[1, 0, 0]) as calls:
     ok("missing-input settlement retries the same record after confirmed renewal",
        w.record_exit("missing", "fixture/key", "--why", "input needed", token="fixture")
        and [c.args[0] for c in calls.call_args_list] == ["missing", "beat", "missing"])
+with patch.object(w, "tq", side_effect=[1, 1, 0, 0]) as calls, patch.object(w, "exclude") as excl:
+    w.record_missing("fixture/temporarily-unavailable", "original")
+    ok("uncertain missing-input settlement keeps its original token without permanently excluding the key",
+       w.pending_missing == {"fixture/temporarily-unavailable": "original"} and not excl.called)
+    w.retry_missing()
+    ok("deferred missing-input settlement checks the lease and records the mark once restored",
+       not w.pending_missing and [c.args[0] for c in calls.call_args_list] == ["missing", "beat", "beat", "missing"]
+       and all(c.kwargs["token"] == "original" for c in calls.call_args_list))
+w.pending_missing, w.missing_retry_at = {"fixture/replaced-lease": "old"}, 0
+with patch.object(w, "tq", return_value=C.X["lost"]) as calls:
+    w.retry_missing()
+    ok("a deferred mark from a lost lease is discarded without touching its replacement",
+       not w.pending_missing and [c.args[0] for c in calls.call_args_list] == ["beat"])
 with patch.object(w, "tq", side_effect=[1, C.X["lost"]]) as calls, patch.object(w, "exclude") as excl:
     ok("an unconfirmed failure never becomes an ordinary release",
        not w.record_exit("release", "fixture/key", "--failed", "fixture", token="fixture")
