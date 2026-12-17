@@ -882,7 +882,8 @@ md5s = [c.args[0] for c in md5.call_args_list]
 ok("local push where a hard link fails (another disk): copied, MD5 of the copy compared with the source's, mode and mtime set",
    not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
-   and os.path.join(lsrc, "a/x.bin") in md5s and os.path.join(lcp, "a/x.bin.tunnelpart") in md5s)
+   and os.path.join(lsrc, "a/x.bin") in md5s
+   and any(p.startswith(os.path.join(lcp, "a/x.bin.")) and p.endswith(".tunnelpart") for p in md5s))
 lnl = os.path.join(T, "lnolink")
 assert not tunnel.push("hub", lsrc, lnl, list(FILES))
 assert os.path.samefile(os.path.join(lsrc, "a/x.bin"), os.path.join(lnl, "a/x.bin"))
@@ -910,9 +911,10 @@ open(os.path.join(lpull, "a/x.bin.tunnelpart"), "wb").write(b"old")  # partial l
 two = [("a/x.bin", FILES["a/x.bin"], MT), ("top.pth", FILES["top.pth"], MT)]
 with patch.object(tunnel.shutil, "copyfile", half_copy):
     bad = tunnel.pull("hub", lsrc, lpull, two)
-ok("local copy interrupted halfway: reported not copied (caller does not count it done), no partial at the target, .tunnelpart removed", sorted(bad) == ["a/x.bin", "top.pth"]
+ok("interrupted local copy removes only its own incomplete staging files", sorted(bad) == ["a/x.bin", "top.pth"]
    and not os.path.exists(os.path.join(lpull, "a/x.bin")) and not os.path.exists(os.path.join(lpull, "top.pth"))
-   and not any(p.endswith(".tunnelpart") for p in tree(lpull)))
+   and [p for p in tree(lpull) if p.endswith(".tunnelpart")] == ["a/x.bin.tunnelpart"]
+   and open(os.path.join(lpull, "a/x.bin.tunnelpart"), "rb").read() == b"old")
 bad = tunnel.pull("hub", lsrc, lpull, two)
 ok("local copy after a half-copy: completed", not bad and same(lsrc, lpull, ["a/x.bin", "top.pth"]))
 
