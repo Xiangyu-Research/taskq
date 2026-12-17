@@ -58,6 +58,7 @@ def wait_for(cond, what, t=15):
 
 FAKE_CRONTAB = """#!/bin/bash
 f=$HOME/crontab.txt
+[[ $1 != - || -z ${FAKE_CRONTAB_REJECT:-} ]] || exit 1
 if [[ $1 == -l ]]; then if [[ -f $f ]]; then cat "$f"; else echo "no crontab for $(id -un)" >&2; exit 1; fi; elif [[ $1 == - ]]; then cat > "$f.new" && mv "$f.new" "$f"; fi
 """
 # fake ssh: record the args, run the command here (swapping the bundle's core for this checkout)
@@ -158,7 +159,9 @@ def setup():
     ag = os.path.join(home, ".local", "share", "taskq-agent", "agent.py")  # an installed agent (ensure: already running)
     os.makedirs(os.path.dirname(ag))
     with open(ag, "w") as f:
-        f.write("import sys\nsys.exit(0)\n")
+        f.write("import os, pathlib, sys\n"
+                "pathlib.Path.home().joinpath('ensure.called').touch()\n"
+                "sys.exit(1 if os.environ.get('FAKE_ENSURE_REJECT') else 0)\n")
     r, cron = run("hub", crontab="MAILTO=x\n0 3 * * * /usr/bin/backup.sh\n")
     assert r.returncode == 0, r.stdout + r.stderr
     c = clock("hub")
@@ -173,6 +176,25 @@ def setup():
         and f"{ag} ensure site-res" in lines[1] and lines[1].endswith("# taskq-agent site-res"), (r.stderr, lines)
     ok("site setup (an executor with the agent installed, without agent in the table): crontab gets the agent's one line every minute, "
        "which runs its clock")
+
+    ensure = os.path.join(home, "ensure.called")
+    os.unlink(ensure)
+    r, kept = run("site-res", crontab=cron, FAKE_CRONTAB_REJECT="1")
+    assert r.returncode == 1 and "clock saved" in r.stderr and "crontab entry" in r.stderr and kept == cron and os.path.exists(ensure)
+    r, new_cron = run("site-res", crontab=kept, FAKE_ENSURE_REJECT="1")
+    assert r.returncode == 1 and "clock saved" in r.stderr and "agent did not start" in r.stderr, (r, new_cron)
+    r, new_cron = run("site-res", crontab=new_cron)
+    assert r.returncode == 0 and new_cron.splitlines().count("MAILTO=x") == 1 and new_cron.count("# taskq-agent site-res") == 1
+    minimal = os.path.join(home, "minimal-bin")
+    os.mkdir(minimal)
+    for name in ("python3", "bash", "readlink", "dirname", "hostname", "git"):
+        path = shutil.which(name)
+        if path:
+            os.symlink(path, os.path.join(minimal, name))
+    os.unlink(ensure)
+    r, _ = run("site-res", PATH=minimal)
+    assert r.returncode == 1 and "crontab is unavailable" in r.stderr and os.path.exists(ensure), r
+    ok("site setup starts an installed agent even without crontab, reports partial failure and retries without duplicates")
 
     os.remove(os.path.join(home, ".taskq", "config", "agent-site-res.clock.json"))
     r, cron = run("hub", "site-res")

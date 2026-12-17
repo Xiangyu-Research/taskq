@@ -94,15 +94,28 @@ PUBLISH_PROJECT
         [[ -n $when ]] && clock+=("$when"$'\t'"bash $(printf %q "$H/$entry") $sub")
     done <<< "$mine"
 fi
+AG=$(python3 "$CORE/sync/agent.py" path)
+hubs=$("${M[@]}" names hub)
+hub=
+[[ " $hubs " == *" $me "* ]] && hub=1
 printf '%s\n' "${clock[@]}" | python3 -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t", 1) for l in sys.stdin if l.strip()]))' \
     | python3 "$CORE/sync/agent.py" clock "$me"
-AG=$(python3 "$CORE/sync/agent.py" path) hub=
-[[ " $("${M[@]}" names hub) " == *" $me "* ]] && hub=1
-if [[ -z $hub && -f $AG ]] && command -v crontab > /dev/null; then
-    python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)"
-    python3 "$AG" ensure "$me" || echo "$me: the agent did not start" >&2
+rc=0
+if [[ -z $hub && -f $AG ]]; then
+    if ! command -v crontab > /dev/null; then
+        echo "$me: clock saved; crontab is unavailable, so agent restart on this host is not configured" >&2
+        rc=1
+    elif ! python3 "$CORE/sync/agent.py" cron "$me" "$(command -v python3)"; then
+        echo "$me: clock saved, but the agent's crontab entry could not be updated; retry setup" >&2
+        rc=1
+    fi
+    if ! python3 "$AG" ensure "$me"; then
+        echo "$me: clock saved, but the agent did not start; retry setup" >&2
+        rc=1
+    fi
 fi
 if [[ -n $hub ]]; then echo "$me: the hub, its clock runs under taskq hub run"
 elif [[ ! -f $AG ]]; then echo "$me: no agent installed, its clock does not run until taskq site agent install $me (on the hub)" >&2; fi
 echo "$me clock:"
 (( ${#clock[@]} )) && printf '  %s\n' "${clock[@]}" || echo "  (empty)"
+exit "$rc"
