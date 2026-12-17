@@ -164,11 +164,18 @@ class Update:
 
 
 @contextmanager
+def update_lock(root, *, wait=True):
+    """The same checkout lock is used by publication and by the supervisor before exec."""
+    gitdir = _git(root, "rev-parse", "--absolute-git-dir")
+    with open(os.path.join(gitdir, "taskq-update.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+@contextmanager
 def prepare(root, tries=1):
     """Serialize updates; keep the candidate out of both live files and origin/main until it passes."""
-    gitdir = _git(root, "rev-parse", "--absolute-git-dir")
-    with open(os.path.join(gitdir, "taskq-update.lock"), "a") as lock, tempfile.TemporaryDirectory(prefix="taskq-check-") as tmp:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with update_lock(root), tempfile.TemporaryDirectory(prefix="taskq-check-") as tmp:
         ref = "refs/taskq-check/" + os.path.basename(tmp)
         tracking = _tracking(root)
         for attempt in range(1, tries + 1):
@@ -196,24 +203,63 @@ def prepare(root, tries=1):
             raise
 
 
+_CHECK_HUB_IMPORTS = r"""
+import importlib
+import os
+import sys
+
+core = sys.argv[1]
+for folder in ('queue', 'sites', 'monitor', 'sync'):
+    sys.path.insert(0, os.path.join(core, folder))
+import cfg
+cfg.use_config()
+import mtab
+if mtab.whoami() is None or mtab.whoami() != mtab.hub():
+    raise SystemExit('the selected configuration does not identify this machine as the hub')
+for name in ('hubrun', 'health'):
+    mod = importlib.import_module(name)
+    if os.path.realpath(mod.__file__) != os.path.realpath(os.path.join(core, 'monitor', name + '.py')):
+        raise SystemExit('wrong module loaded for ' + name)
+    if not callable(getattr(mod, 'main', None)):
+        raise SystemExit('missing entry point: ' + name)
+    if getattr(mod, 'LOAD_ERROR', None) is not None:
+        raise SystemExit('startup imports failed for ' + name)
+print('TASKQ_PREFLIGHT_OK')
+"""
+
+
 def preflight(core, repo=None, *, hub=False):
-    """Check the installed CLI and, on the hub, both processes that have to load the new pair."""
+    """Check installed entry points and the actual Hub role without running services or a pass."""
+    core = os.path.realpath(core)
     cmd = [sys.executable, "-B", os.path.join(core, "bin", "taskq")]
-    checks = [["--version"]]
-    if hub:
-        mode = ["--project", repo] if repo else ["--no-project"]
-        checks.extend([["--here", *mode, *words, "--help"] for words in (("hub", "run"), ("internal", "pass"))])
     try:
         for rel in ("queue/taskq.py", "queue/project.py", "monitor/health.py", "monitor/hubrun.py", "monitor/hubloop.py"):
             path = os.path.join(core, rel)
-            if os.path.isfile(path):
+            if hub or os.path.isfile(path):
                 with open(path, "rb") as f:
                     compile(f.read(), path, "exec")
+        mode = ["--project", repo] if repo else ["--no-project"]
+        checks = [["--version"]]
+        if hub:
+            checks.append(["--here", *mode, "hub", "run", "--help"])
         for args in checks:
             r = subprocess.run(cmd + args, cwd=core, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
             if r.returncode:
                 raise RuntimeError(f"preflight {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[-300:]}")
-    except (OSError, SyntaxError, subprocess.TimeoutExpired) as e:
+        if hub:
+            child_env = {k: v for k, v in os.environ.items() if k not in ENV_VARS}
+            if repo:
+                child_env.pop("TASKQ_STANDALONE", None)
+                child_env.update(env_of(os.path.realpath(repo)))
+            else:
+                child_env["TASKQ_STANDALONE"] = "1"
+                if os.environ.get("TASKQ_STANDALONE") == "1" and os.environ.get("TASKQ_CONFIG"):
+                    child_env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
+            r = subprocess.run([sys.executable, "-B", "-c", _CHECK_HUB_IMPORTS, core], cwd=core, env=child_env,
+                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            if r.returncode or (r.stdout.strip().splitlines() or [None])[-1] != "TASKQ_PREFLIGHT_OK":
+                raise RuntimeError(f"hub entry point preflight failed: {(r.stderr or r.stdout).strip()[-300:]}")
+    except (OSError, SyntaxError, subprocess.TimeoutExpired, ValueError) as e:
         raise RuntimeError(f"preflight failed: {e}") from e
 
 

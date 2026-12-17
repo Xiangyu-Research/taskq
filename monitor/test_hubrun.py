@@ -197,6 +197,9 @@ HR.reap(keep={kid})
 ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 
 # ---- 3 ----
+from contextlib import nullcontext
+real_locks = HR.update_locks
+HR.update_locks = nullcontext  # timing tests below replace all process calls
 codes, execs, shut, polls, at_exec = [], [], [], [], []
 real_execv, real_run, real_time = os.execv, HR.subprocess.run, HR.time
 HR.code = lambda: codes.pop(0) if codes else "same"
@@ -294,6 +297,14 @@ try:
     rc, out, _ = quiet(HR.main, [])
     ok("code that changed while a pass runs: in place once the pass has ended, not before", rc == 0 and at_exec == [5]
        and "scheduler code changed (a -> b)" in out, (rc, at_exec, out))
+    execs[:], polls[:], at_exec[:], HR.time = [], [], [], Clock(10)
+    codes[:] = ["a", "b"]
+    checked = iter([True, False])
+    HR.loads = lambda: next(checked)
+    rc, out, _ = quiet(HR.main, [])
+    ok("candidate becoming unreadable while a pass drains is rechecked and not executed",
+       rc == 0 and not execs and "updated checkout does not load" in out, (rc, execs, out))
+    HR.loads = lambda: True
     execs[:], polls[:], at_exec[:], FakeLoop.restart_at, HR.time = [], [], [], 2, Clock(10)
     rc, out, _ = quiet(HR.main, [])
     ok("the project clone changed while a pass runs: in place once it has ended", rc == 0 and at_exec == [5]
@@ -304,9 +315,37 @@ try:
     FakeLoop.restart_at, FakeLoop.busy, FakeLoop.sync_pending = None, 0, False
 finally:
     sys.argv = was_argv
-    HR.os.execv, HR.time, HR.subprocess.run = real_execv, real_time, real_run
+    HR.os.execv, HR.time, HR.subprocess.run, HR.update_locks = real_execv, real_time, real_run, real_locks
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+# --help itself doesn't prove either actual entry point exists.
+candidate = fixture.tmpdir()
+for rel in ("bin/taskq", "queue/taskq.py", "queue/project.py", "monitor/hubrun.py", "monitor/hubloop.py", "monitor/health.py",
+            "queue/cfg.py", "sites/mtab.py"):
+    full = os.path.join(candidate, rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as f:
+        f.write({
+            "queue/cfg.py": "def use_config(): pass\n",
+            "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
+            "monitor/health.py": "def main(argv): raise AssertionError('must not call main')\n",
+        }.get(rel, ""))
+def refusal(text):
+    try:
+        HR.HL.project.preflight(candidate, hub=True)
+    except RuntimeError as e:
+        return text in str(e)
+    return False
+
+ok("successful fake help cannot mask a missing actual Hub entry", refusal("missing entry point: hubrun"))
+with open(os.path.join(candidate, "monitor/hubrun.py"), "w") as f:
+    f.write("def main(argv): raise AssertionError('must not start a service')\n")
+HR.HL.project.preflight(candidate, hub=True)
+ok("strict preflight validates imports and role without calling either entry point", True)
+with open(os.path.join(candidate, "sites/mtab.py"), "w") as f:
+    f.write("def whoami(): return 'executor'\ndef hub(): return 'hub'\n")
+ok("strict preflight rejects a candidate configured as an executor", refusal("does not identify this machine as the hub"))
 
 os.environ["TUNNEL_BIND"] = "127.0.0.1:1"
 try:

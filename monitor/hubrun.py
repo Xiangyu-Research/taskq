@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -136,12 +137,24 @@ def argv():
 
 
 def loads():
-    """The scheduler code on disk now loads this command → True."""
+    """The actual scheduler entry points load this machine's configuration."""
     try:
-        r = subprocess.run([*argv(), "--help"], capture_output=True, timeout=120)
-        return r.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        HL.project.preflight(CORE, None if cfg.standalone() else cfg.project_dir(), hub=True)
+        return True
+    except RuntimeError:
         return False
+
+
+@contextmanager
+def update_locks():
+    with ExitStack() as locks:
+        roots = [CORE]
+        if not cfg.standalone() and os.path.realpath(cfg.project_dir()) != os.path.realpath(CORE):
+            roots.append(cfg.project_dir())
+        for root in roots:
+            if os.path.lexists(os.path.join(root, ".git")):
+                locks.enter_context(HL.project.update_lock(root, wait=False))
+        yield
 
 
 def step(me, beat, bind, now, keep=()):

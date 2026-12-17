@@ -437,7 +437,22 @@ git("remote", "add", "origin", "git@example.com:Lab/Demo.git")
 os.makedirs(os.path.join(CLONE, "bin"))
 with open(os.path.join(CLONE, "bin", "taskq"), "w") as f:
     f.write("import os, sys\nif '--project' in sys.argv and os.path.exists(os.path.join(sys.argv[sys.argv.index('--project')+1], 'INVALID')): sys.exit(1)\n")
-git("add", "bin/taskq")
+# A minimal valid pair for actual import-and-role preflight without a real service.
+for rel, body in {
+    ".taskq.toml": 'name = "fixture-project"\n',
+    "queue/taskq.py": "",
+    "queue/project.py": "",
+    "queue/cfg.py": "def use_config(): pass\n",
+    "sites/mtab.py": "def whoami(): return 'hub'\ndef hub(): return 'hub'\n",
+    "monitor/hubrun.py": "def main(argv): assert False, 'must not start a Hub during preflight'\n",
+    "monitor/hubloop.py": "",
+    "monitor/health.py": "def main(argv): assert False, 'must not run a pass during preflight'\n",
+}.items():
+    dest = os.path.join(CLONE, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w") as f:
+        f.write(body)
+git("add", ".")
 git("commit", "-q", "--allow-empty", "-m", "a")
 A = git("rev-parse", "HEAD")
 git("commit", "-q", "--allow-empty", "-m", "b")
