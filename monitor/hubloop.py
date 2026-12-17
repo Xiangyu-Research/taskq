@@ -543,14 +543,15 @@ class Loop:
             self.restart = True
         self.save()
 
-    def poll(self, now):
-        """One tick at time now."""
+    def poll(self, now, *, allow_start=True):
+        """One tick at time now. An in-flight site setup lets existing work finish without starting another child."""
         self.read_wakes(now)
         if self.proc is not None:
             self.check_pass(now)
-        elif not self.restart and not self.sync_pending and not pending_publication():  # Git can still retry
+        elif allow_start and not self.restart and not self.sync_pending and not pending_publication():  # Git can still retry
             self.maybe_start(now)
-        self.timers_due(now)
+        if allow_start:
+            self.timers_due(now)
 
 
 def main(argv):

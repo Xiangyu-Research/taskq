@@ -505,12 +505,12 @@ def clock_start(m, when, cmd):
 _NO_TICK = object()
 
 
-def clock_tick(m, now, start=clock_start, boot=None):
+def clock_tick(m, now, start=clock_start, boot=None, *, entries=None):
     """One clock step at time now: @reboot entries once per boot, crontab entries for each minute since the last step (at
     most CATCHUP back), each once. boot: what names the current boot (default the kernel's boot id; taskq hub run adds the
     start of pid 1, so a container restart counts). → the commands started, as (when, command)."""
     st = read_json(path("tick", m), _NO_TICK)
-    entries = check_clock(read_json(path("clock", m), []))
+    entries = check_clock(read_json(path("clock", m), []) if entries is None else entries)
     cur = int(now // 60)
     ran = []
     b = boot_id() if boot is None else boot

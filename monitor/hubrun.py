@@ -10,6 +10,7 @@ What it runs each HUB_STEP, how it stops and the hub loop it holds: queue/README
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -30,7 +31,7 @@ import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
 SETUP_TIMEOUT = 900
-HEARTBEAT = ("pid", "identity", "started", "stopped", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers", "git")
+HEARTBEAT = ("pid", "identity", "started", "stopped", "step", "setup", "clock_paused", "boot", "server", "code", "loop", "last_pass", "timers", "git")
 
 
 class Stop(BaseException):
@@ -68,15 +69,80 @@ def boot():
     return f"{A.boot_id()}/{start}"
 
 
+def setup_command():
+    return ["bash", os.path.join(CORE, "queue", "setup.sh")], dict(os.environ, TASKQ_PROG="taskq site setup")
+
+
 def setup():
-    """taskq site setup for this machine → its exit code (its output goes to ours)."""
-    env = dict(os.environ, TASKQ_PROG="taskq site setup")
+    """Synchronous setup for a direct step; the foreground supervisor polls its setup child."""
+    cmd, env = setup_command()
     try:
-        return subprocess.run(["bash", os.path.join(CORE, "queue", "setup.sh")], env=env, stdin=subprocess.DEVNULL,
-                              timeout=SETUP_TIMEOUT).returncode
+        return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, timeout=SETUP_TIMEOUT).returncode
     except subprocess.TimeoutExpired:
         log(f"taskq site setup did not finish within {SETUP_TIMEOUT} s")
         return P.EXIT["timeout"]
+
+
+def start_setup():
+    cmd, env = setup_command()
+    return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+class SetupLoop:
+    """One supervised setup session. All timings here are monotonic and never block the pass loop."""
+
+    def __init__(self):
+        self.child = None
+        self.deadline, self.kill_after, self.retry = 0.0, None, 0.0
+
+    def signal(self, sig):
+        if self.child is not None:
+            try:
+                os.killpg(self.child.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def poll(self, me, beat, busy=False):
+        now = time.monotonic()
+        if self.child is not None:
+            rc = self.child.poll()
+            if rc is not None:
+                self.child = None
+                setup_result(me, beat, rc if self.kill_after is None else P.EXIT["timeout"])
+                self.retry = now + P.HUB_STEP
+                return
+            if now >= self.deadline and self.kill_after is None:
+                self.signal(signal.SIGTERM)
+                self.kill_after = now + 3
+            elif self.kill_after is not None and now >= self.kill_after:
+                self.signal(signal.SIGKILL)
+                self.kill_after = float("inf")
+            return
+        if busy or beat["setup"] == 0 or now < self.retry:
+            return
+        log("taskq site setup")
+        try:
+            self.child = start_setup()
+            self.deadline = now + SETUP_TIMEOUT
+            self.kill_after = None
+        except OSError as err:
+            setup_result(me, beat, 1)
+            self.retry = now + P.HUB_STEP
+            log(f"cannot start site setup: {err}")
+
+    def stop(self):
+        if self.child is None:
+            return
+        self.signal(signal.SIGTERM)
+        try:
+            self.child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.signal(signal.SIGKILL)
+            try:
+                self.child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                log("site setup is not yet reaped after its stop timeout")
+
 
 
 def transfer(me):
@@ -157,20 +223,59 @@ def update_locks():
         yield
 
 
-def step(me, beat, bind, now, keep=()):
+def clock_owner():
+    return dict(mode="standalone", project=None) if cfg.standalone() else dict(mode="project", project=os.path.realpath(cfg.project_dir()))
+
+
+def clock_snapshot(me):
+    clock = A.path("clock", me)
+    with open(clock, "rb") as f:
+        raw = f.read()
+    stamp = dict(clock_owner(), sha256=hashlib.sha256(raw).hexdigest())
+    return A.check_clock(json.loads(raw)), stamp, clock + ".owner.json"
+
+
+def remember_clock(me):
+    _, stamp, metadata = clock_snapshot(me)
+    A.write_json(metadata, stamp, mode=0o600)
+
+
+def checked_clock(me):
+    try:
+        items, stamp, metadata = clock_snapshot(me)
+        return items if A.read_json(metadata, None) == stamp else None
+    except (OSError, ValueError):
+        return None
+
+
+def setup_result(me, beat, rc):
+    beat["setup"] = rc
+    if not rc:
+        try:
+            remember_clock(me)
+        except (OSError, ValueError) as err:
+            beat["setup"] = 1
+            log(f"could not record clock ownership: {err}")
+    if beat["setup"]:
+        log(f"taskq site setup: exit {beat['setup']}; again after the retry interval")
+
+
+def step(me, beat, bind, now, keep=(), *, supervised_setup=False):
     """One step at time now (beat: the heartbeat so far, updated; keep: see reap)."""
     reap(keep)
-    if beat["setup"] != 0:
+    if beat["setup"] != 0 and not supervised_setup:
         log("taskq site setup")
-        beat["setup"] = setup()
-        if beat["setup"]:
-            log(f"taskq site setup: exit {beat['setup']}; again at the next step")
+        setup_result(me, beat, setup())
     beat["boot"] = beat["boot"] or boot()
     try:
-        # An old clock may still call the previous project until setup replaces it.
-        if not beat["setup"] or not cfg.standalone():
-            for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"]):
+        entries = checked_clock(me)
+        if entries is not None:
+            for when, cmd in A.clock_tick(me, now, start=A.clock_start, boot=beat["boot"], entries=entries):
                 log(f"clock {when}: {cmd}")
+            beat["clock_paused"] = False
+        elif not beat["clock_paused"]:
+            beat["clock_paused"] = True
+            log("clock paused: no checked clock for this project and mode")
     except Exception as e:  # noqa: BLE001  the clock keeps going whatever one step does
         log(f"clock: step failed: {e}")
     if bind:
@@ -178,7 +283,7 @@ def step(me, beat, bind, now, keep=()):
         if s != "up":
             log(f"file server on {bind}: {s}")
         beat["server"] = s
-    beat["step"] = int(now)
+    beat["step"] = int(time.time() if supervised_setup else now)
     A.write_json(paths()[0], beat, mode=0o644)
 
 
@@ -280,6 +385,7 @@ def locked(me, fd):
     HL.mark_live()
 
     loop, polling, requested = None, False, False
+    installer = SetupLoop()
 
     def stop(*_):
         nonlocal requested
@@ -299,8 +405,17 @@ def locked(me, fd):
         next_step, retry_load, moved = 0, 0, None
         while True:
             now = time.time()
+            polling = True  # Wait out process creation so TERM cannot lose an unregistered child.
+            installer.poll(me, beat, busy=bool(loop.proc or loop.git or loop.restart or loop.sync_pending))
+            polling = False
+            if requested:
+                raise Stop
             if now >= next_step:
-                step(me, beat, bind, now, loop.children())
+                children = loop.children()
+                if children is not None and installer.child is not None:
+                    children = {*children, installer.child.pid}
+                step(me, beat, bind, now, children, supervised_setup=True)
+                now = time.time()
                 next_step = now - now % P.HUB_STEP + P.HUB_STEP + 1
                 new = code()
                 if new and fp and new != fp and not moved and loop.git is None and not loop.sync_pending:
@@ -312,11 +427,11 @@ def locked(me, fd):
                         loop.restart = True
                         retry_load = next_step
             polling = True
-            loop.poll(now)
+            loop.poll(time.time(), allow_start=installer.child is None)
             polling = False
             if requested:
                 raise Stop
-            if (moved or loop.restart) and loop.proc is None and loop.git is None and not loop.sync_pending and now >= retry_load:
+            if (moved or loop.restart) and loop.proc is None and loop.git is None and installer.child is None and not loop.sync_pending and now >= retry_load:
                 try:
                     with update_locks():
                         # An earlier successful check is not sufficient: a pass
@@ -341,6 +456,7 @@ def locked(me, fd):
         stopping(me, bind)
         return 0
     finally:
+        installer.stop()
         if loop is not None and loop.proc:
             loop.stop_pass()
 
