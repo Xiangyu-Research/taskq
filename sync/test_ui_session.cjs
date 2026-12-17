@@ -17,13 +17,15 @@ class Element {
     this.attrs = {};
     this.children = [];
     this.style = {};
+    this.handlers = {};
     this.isConnected = true;
   }
   append(...children) { this.children.push(...children); }
   prepend(...children) { this.children.unshift(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(k, v) { this.attrs[k] = v; }
-  addEventListener() {}
+  addEventListener(name,fn) { this.handlers[name] = fn; }
+  click() { return this.handlers.click?.(); }
   contains(x) { return x === this || this.children.some(c => c?.contains?.(x)); }
   get lastChild() { return this.children[this.children.length - 1]; }
   getAttribute(k) { return this.attrs[k] ?? null; }
@@ -33,7 +35,7 @@ class Element {
   set textContent(s) { this.children = [s]; }
 }
 
-function init(handler) {
+function init(handler, clipboard = {writeText:async () => {}}) {
   const els = new Map(), pending = new Map();
   let clock = 0, nextTimer = 0;
   const history = {last:null, replaceState(_state,_title,to) { this.last = to; }};
@@ -48,14 +50,14 @@ function init(handler) {
   };
   const window = {addEventListener() {}};
   const ctx = vm.createContext({
-    AbortController, URL, URLSearchParams, document, window, history,
+    AbortController, URL, URLSearchParams, document, window, history,navigator:{clipboard},
     location:{pathname:"/ui/",search:"",hash:"#task?key=private-fixture"},
     fetch:handler, matchMedia:() => ({matches:false,addEventListener() {}}),
     setTimeout(fn,ms) { const id = ++nextTimer; pending.set(id,[clock+ms,fn]); return id; },
     clearTimeout(id) { pending.delete(id); },
     localStorage:{getItem:() => null,setItem() {}},
   });
-  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, stamp, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, route, transfer, generation, jobDisplay, historyResult, retainedHistory, scrollAnchor, locateAnchor};\n})();"), ctx);
+  vm.runInContext(source.replace(suffix, "\n  globalThis.fixture = {S, get, reload, stamp, progressValue, compareOrder, cleanTaskWords, machines, Tasks, learn, route, transfer, generation, jobDisplay, historyResult, retainedHistory, scrollAnchor, locateAnchor, copyButton, clearCopyFeedback};\n})();"), ctx);
   return { ...ctx.fixture, document, history, el:id => document.getElementById(id), advance(ms) {
     clock += ms;
     for (const [id,[when,fn]] of [...pending]) if (when <= clock) { pending.delete(id); fn(); }
@@ -220,5 +222,64 @@ function seed(f) {
   const anchor = f.scrollAnchor(["old a","old b","retain c","retain d","retain e"],2);
   assert.equal(f.locateAnchor(["old b","retain c","retain d","retain e","new f"],anchor),1);
   assert.equal(f.locateAnchor(["new f","new g"],anchor),-1);
-  console.log("PASS: console session, timeouts, stale cache, unknown statuses and generation-specific transfer history");
+  const delayedCopies = [];
+  const c = init(async () => response(200), {writeText:v => new Promise((yes,no) => delayedCopies.push({yes,no,v}))});
+  const one = c.copyButton("first","Copy log","active-record");
+  const firstCopy = one.click();
+  one.click();
+  assert.equal(delayedCopies.length,1,"the same pending target is coalesced");
+  const repainted = c.copyButton("new tail","Copy log","active-record");
+  assert.equal(repainted.textContent,"Copying…");
+  delayedCopies[0].yes();
+  await firstCopy;
+  assert.equal(repainted.textContent,"Copied");
+  c.advance(1000);
+  const later = repainted.click();
+  delayedCopies[1].no();
+  await later;
+  c.advance(600);
+  assert.equal(repainted.textContent,"Copy failed","the previous reset cannot shorten the next feedback");
+  c.advance(900);
+  assert.equal(repainted.textContent,"Copy log");
+  c.clearCopyFeedback();
+  assert.equal(c.copyButton("none","Copy log","new-record").textContent,"Copy log");
+
+  let malformedCalls = 0;
+  const failure = init(async () => { malformedCalls++; return response(400,{error:{kind:"bad_request",text:"fixture bad link"}}); });
+  seed(failure);
+  await failure.reload();
+  failure.advance(24000);
+  assert.equal(malformedCalls,1);
+  assert.match(failure.el("banner-act").textContent,/Open task list/);
+  const invalidJson = init(async () => response(200,null,{"Content-Type":"text/plain"}));
+  await seed(invalidJson);
+  await invalidJson.reload();
+  assert.match(invalidJson.el("banner-text").textContent,/response could not be read/);
+  assert.doesNotMatch(invalidJson.el("banner-text").textContent,/200 OK/);
+
+  let completeRead, coalesced = 0;
+  const common = init(async () => {
+    coalesced++;
+    return new Promise(resolve => { completeRead = resolve; });
+  });
+  seed(common);
+  const pendingRead = common.reload();
+  await common.reload();
+  await common.reload();
+  assert.equal(coalesced,1);
+  completeRead(response(304,null,{Age:"10"}));
+  await pendingRead;
+  assert.equal(common.el("refresh").disabled,false);
+
+  const draw = init(async () => response(200,{task:{key:"but-unrenderable"},version:6,now:9},{ETag:"must-not-be-used"}));
+  const good = seed(draw);
+  draw.S.view.paint = doc => {
+    draw.S.view.root.replaceChildren(doc.task.key);
+    if (doc.task.key !== good.task.key) throw Error("fixture paint fails");
+  };
+  await draw.reload();
+  assert.equal(draw.S.docs["task?key=private-fixture"],good);
+  assert.equal(draw.S.view.root.textContent,good.task.key);
+  assert.match(draw.el("banner-text").textContent,/could not be displayed.*Showing/);
+  console.log("PASS: deterministic console session, rendering, retry, copy, sorting and transfer browser state");
 })().catch(e => { console.error(e); process.exitCode = 1; });

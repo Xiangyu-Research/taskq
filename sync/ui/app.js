@@ -4,7 +4,7 @@
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
-    signedOut: false, requests: new Set()};
+    signedOut: false, requests: new Set(), copies: new Map()};
   const VALIDATED = Symbol("unchanged reading");
 
   function h(tag, props, ...kids) {
@@ -83,6 +83,7 @@
     S.noRetry = true;
     for (const {controller} of S.requests) controller.abort();
     S.requests.clear();
+    clearCopyFeedback();
     Object.assign(legend, {words:{}, order:[], labels:{}});
     S.view?.root.replaceChildren();
     S.view = null;
@@ -223,16 +224,51 @@
       options.map(([v, text]) => h("option", {value:v, selected:v === value}, text)));
   }
 
-  function copyButton(value, text) {
-    const copy = btn("secondary", text, async () => {
+  function clearCopyFeedback() {
+    for (const copy of S.copies.values()) clearTimeout(copy.timer);
+    S.copies.clear();
+  }
+
+  function copyButton(value, text, key = text + ":" + value) {
+    function render(feedback) {
+      for (const button of feedback.buttons) {
+        button.textContent = feedback.label;
+        button.disabled = feedback.pending;
+      }
+    }
+    const copy = btn("secondary",text,async () => {
+      const previous = S.copies.get(key);
+      if (previous?.pending || S.signedOut) return;
+      clearTimeout(previous?.timer);
+      const attempt = {pending:true,label:"Copying…",buttons:new Set([copy,...(previous?.buttons || [])])};
+      S.copies.set(key,attempt);
+      render(attempt);
+      function finish(label) {
+        if (S.copies.get(key) !== attempt || !attempt.pending) return;
+        clearTimeout(attempt.timer);
+        attempt.pending = false;
+        attempt.label = label;
+        render(attempt);
+        attempt.timer = setTimeout(() => {
+          if (S.copies.get(key) !== attempt) return;
+          S.copies.delete(key);
+          attempt.label = text;
+          render(attempt);
+        },1500);
+      }
+      attempt.timer = setTimeout(() => finish("Copy failed"),REQUEST_MAX);
       try {
         await navigator.clipboard.writeText(value);
-        copy.textContent = "Copied";
+        finish("Copied");
       } catch {
-        copy.textContent = "Copy failed";
+        finish("Copy failed");
       }
-      setTimeout(() => copy.replaceChildren(text), 1500);
     });
+    const active = S.copies.get(key);
+    if (active) {
+      active.buttons.add(copy);
+      render(active);
+    }
     return copy;
   }
 
@@ -657,9 +693,9 @@
       h("small",null,right));
   }
 
-  function jobLog(id, log, active) {
+  function jobLog(id, log, active, record = id) {
     return h("div", {class:"job-log"},
-      h("div", {class:"section-title"}, h("strong",null,"Recent log"), log ? copyButton(log,"Copy log") : null),
+      h("div", {class:"section-title"}, h("strong",null,"Recent log"), log ? copyButton(log,"Copy log","job-log:" + record) : null),
       log ? h("pre", {tabindex:0, "aria-label":"Log for job #" + id}, log) :
         h("small",null,active ? "Waiting for log output…" : "No log output available"));
   }
@@ -690,7 +726,7 @@
         h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
       !wait && batch ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " waiting" : "") : null,
       mini ? h("small",null,size(x.sent) + " transferred in total") :
-        [facts(details), jobLog(x.id, x.log, true)]);
+        [facts(details), jobLog(x.id, x.log, true, generation(x,d))]);
   }
 
   const generation = (x,d) => x.record || JSON.stringify([d.hub || "",x.id,x.started,x.name]);
@@ -719,7 +755,7 @@
         if (doc.id !== x.id || x.record && doc.record !== x.record) {
           throw new Refused("not_found", "The job record changed. Refresh transfer history before reading its log.");
         }
-        output.replaceChildren(jobLog(x.id, doc.log, false));
+        output.replaceChildren(jobLog(x.id, doc.log, false, generation(x,d)));
         const log = output.querySelector("pre");
         if (log) log.scrollTop = log.scrollHeight;
       } catch (e) {
@@ -831,6 +867,7 @@
     try {
       learn(d);
       view.paint({...d, now});
+      stamp(d,now);
     } catch (e) {
       Object.assign(legend, before);
       document.title = title;
@@ -839,12 +876,12 @@
       throw err;
     }
     view.minute = Math.floor(now / 60);
-    stamp(d);
   }
 
   function go() {
     if (S.signedOut) return;
     for (const {controller,view} of S.requests) if (view === S.view) controller.abort();
+    clearCopyFeedback();
     const [name, params] = where();
     S.view = VIEWS[name](params);
     S.view.name = name;
@@ -866,6 +903,7 @@
         paint(S.view, had);
       } catch {
         delete S.docs[id];
+        S.view.root.replaceChildren();
         had = null;
       }
     }
@@ -910,8 +948,15 @@
     } catch (e) {
       if (seq !== S.seq) return;
       if (e.kind === "not_found") delete S.docs[id];
-      if (e.partial && S.docs[id]) {
-        try { paint(view, S.docs[id]); } catch { delete S.docs[id]; }
+      if (e.partial) {
+        const previous = S.docs[id];
+        try {
+          if (previous) paint(view,previous);
+          else view.root.replaceChildren(empty("No readable document yet"));
+        } catch {
+          delete S.docs[id];
+          view.root.replaceChildren(empty("The previous document could not be restored"));
+        }
       }
       S.error = view.refused && view.refused(e) ? null : e;
       again = !NO_RETRY.has(e.kind);
