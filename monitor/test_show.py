@@ -84,6 +84,39 @@ rc, out = why(k2)
 ok("not queued: reports known absence without guessing about dependencies", rc == 0 and "not queued yet" in out
    and "shows the last known state" in out and "upstream steps" not in out, out)
 
+from unittest.mock import patch
+
+with patch.object(taskq, "display_status", side_effect=taskq.DiskError("unreadable fixture storage")):
+    for key in (k0, "nope/x/0"):
+        for flags in ([], ["--json"]):
+            rc, out = why(key, *flags)
+            ok("a disk read error returns a safe distinct exit, even for an otherwise known task",
+               rc == proto.EXIT["api_read"] and "cannot read the local Hub queue" in out
+               and "Traceback" not in out and proto.JSON_MARK not in out, out)
+
+_maintenance = dict(key=k0, queued=True, switches=[dict(name="queue")])
+_words = {word: W.suggest(dict(_maintenance, word=word)) or "" for word in ("done", "running", "overdue", "failed", "stopped", "pending")}
+ok("a global pause concerns pending dispatch only; task diagnosis never suggests clearing it globally",
+   _words["done"] == "" and "--log" in _words["running"] and "--log" in _words["overdue"]
+   and "retry " in _words["failed"] and "resume " in _words["stopped"] and "not dispatching" in _words["pending"]
+   and all("--clear" not in v for v in _words.values()))
+ok("check skip reasons before retry clears their history",
+   "--spec" in W.suggest(dict(key=k0, queued=True, word="pending", switches=[], placement=dict(kind="skipped"))))
+HS.put_placement(dict(t=1.8e9, sites={"site-res": "fixture placement unavailable"}))
+rc, out = why(k0)
+ok("missing per-task scheduling evidence is not treated as already sending",
+   rc == 0 and "no decision for this task" in out and "placement unavailable" in out and "sent now" not in out)
+with patch("refill.static_options", side_effect=ValueError("invalid fixture")):
+    ok("unable to resolve the spec's targets is not made up as a worker-kind mismatch",
+       "configured targets could not be resolved" in why(k0)[1])
+with patch("refill.static_options", return_value={}):
+    ok("environment or resource filtering is reported as configured constraints, not an invented placement mismatch",
+       "resources and environment requirements" in why(k0)[1])
+with patch("refill.destinations", return_value=([], {"site-res": 1.0})):
+    ok("the explicitly known job-time rejection is described distinctly", "job time limit" in why(k0)[1])
+with patch("refill.destinations", return_value=([], {})):
+    ok("a genuinely unmatched placement is described as such", "placement and worker kind" in why(k0)[1])
+
 # ---- 5 ----
 rc, out = why(k0, "--spec")
 ok("--spec: the run_task.sh line and the spec's fields", rc == 0 and out.startswith(f"{k0}: nice") and "run_task.sh" in out and "  cmd " in out, out)

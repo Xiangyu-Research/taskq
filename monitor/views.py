@@ -216,4 +216,8 @@ def doc_list():
 
 def problems(doc):
     """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids."""
-    return [f"as of the pass at {stamp(doc['checked'])}"] + (attention_lines(doc, ids=True) or ["", "Nothing needs you"])
+    heading = [f"as of the pass at {stamp(doc['checked'])}"]
+    available = doc.get("queue_ok", False)
+    if not available:
+        heading += ["", "Hub queue unavailable; this list may be incomplete."]
+    return heading + (attention_lines(doc, ids=True) or (["", "Nothing needs you"] if available else []))

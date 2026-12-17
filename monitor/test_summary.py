@@ -282,6 +282,17 @@ ok("problems: as of the pass, what needs you with ids",
    _pr[0] == "as of the pass at 2026-10-16 11:35" and _pr[1:4] == ["", "Needs you", "  ! something broke"] and "      posted:board (since " in "\n".join(_pr), _pr)
 ok("problems with nothing to do say so", V.problems(dict(S, attention=[])) == ["as of the pass at 2026-10-16 11:35", "", "Nothing needs you"])
 
+for attention in ([], S["attention"]):
+    from unittest.mock import patch
+    import hubapi as HA
+    import problems as PR
+    with patch.object(HA, "summary", return_value=dict(S, queue_ok=False, attention=attention)):
+        for flags in ([], ["--all"]):
+            rc, text, err = fixture.capture(PR.cmd_problems, flags)
+            ok("text problems retain known alerts but do not claim an unreadable queue is healthy",
+               rc == 1 and "list may be incomplete" in text and "Nothing needs you" not in text
+               and (not attention or "something broke" in text))
+
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)
 for age in (SU.P.SITE_FRESH - 1, SU.P.SITE_FRESH, SU.P.SITE_FRESH + 1, 0):

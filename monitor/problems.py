@@ -117,7 +117,7 @@ def problem_rows(probs, everything=False):
 def cmd_problems(argv):
     ap = argparse.ArgumentParser(prog="taskq problems", description="Problems found by the last pass and problems posted by hand")
     ap.add_argument("--all", action="store_true", help="also list info problems and those not reported yet (waiting for after or --at)")
-    ap.add_argument("--json", action="store_true", help="one line of JSON (proto.PROBLEMS_TOP; each problem proto.OVERVIEW_PROBLEM)")
+    ap.add_argument("--json", action="store_true", help="saved problem records only; taskq hub get summary includes full attention and queue availability")
     a = ap.parse_args(argv)
     db = open_db(write=False)
     probs, checked = problems(db) if db else ({}, None)
@@ -137,7 +137,7 @@ def cmd_problems(argv):
         out += ["", f"Info and not reported yet ({len(rest)})"] + [f"  [{r['level']}] {r['plain'] or r['msg']}\n      {r['id']} (since {r['first']})"
                                                                 for r in rest] if rest else []
     print("\n".join(out))
-    return 0
+    return 0 if doc.get("queue_ok", False) else 1
 
 
 def main(argv):

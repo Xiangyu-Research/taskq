@@ -34,13 +34,15 @@ def hm(t):
     return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "?"
 
 
-def queue_view(key):
+def queue_view(key, *, strict=False):
     """Read the hub queue once; a failed observation isn't an empty queue."""
     import taskq
     import taskstate as TS
     try:
         snapshot = taskq.display_status((key,))
     except taskq.DiskError:
+        if strict:
+            raise
         return [], False
     ok = TS.queue_readable(snapshot)
     return ((snapshot or {}).get("tasks") or []) if ok else [], ok
@@ -74,10 +76,20 @@ def gather(key, q=None, rows=None, *, queue_ok=True):
     if x is not None:
         sp = x.get("spec")
         try:
-            pool = refill.destinations(sp)[0] if sp else []  # before the last pass inspected resources and envs
+            pool, limits = refill.destinations(sp) if sp else ([], {})
             places = list(refill.static_options(sp)) if sp else []
+            if not places:
+                if not sp:
+                    out["places_reason"] = "the task specification is unavailable"
+                elif pool:
+                    out["places_reason"] = "no candidate meets the configured worker resources and environment requirements"
+                elif limits:
+                    out["places_reason"] = "no candidate can run within its configured job time limit"
+                else:
+                    out["places_reason"] = "no executor matches the task's configured placement and worker kind"
         except Exception:  # noqa: BLE001
             places = []
+            out["places_reason"] = "configured targets could not be resolved"
         ci = {k: x.get(k) for k in ("worker", "host", "assigned", "since", "beat")}
         import ws
         w = ws.of_task(x)
@@ -116,8 +128,6 @@ def suggest(o, *, queue_ok=True):
             return None
         return ("taskq status --all shows the last known state" if queue_ok else
                 "retry when the hub queue is available; it is not possible to confirm whether the task is queued")
-    if any(s["name"] == "queue" for s in o["switches"]):
-        return "the hub queue is off: taskq queue --clear"
     if w == "stopped" or o.get("stopped"):
         return f"taskq resume {k}"
     if w == "failed" and o.get("retry_at"):
@@ -129,9 +139,11 @@ def suggest(o, *, queue_ok=True):
     if w in ("running", "overdue"):
         return f"taskq show {k} --log"
     if w == "pending":
+        if any(s["name"] == "queue" for s in o["switches"]):
+            return "the hub is not dispatching pending tasks; taskq queue shows the maintenance switch"
         p = o.get("placement") or {}
         if p.get("kind") == "skipped":
-            return f"every executor it can go to released it as unable to run it: fix the cause, then taskq retry {k}"
+            return f"every executor it can go to released it as unable to run it: inspect the per-executor reasons with taskq show {k} --spec, fix them, then taskq retry {k}"
         if p.get("wait"):
             return "check the wait above; it is sent automatically once that clears"
         if p.get("kind") == "full":
@@ -161,7 +173,7 @@ def show(o):
             lines.append(f"  stopped: {o['stopped'].strip()}")
         if o.get("input_since"):
             lines.append(f"  waiting for inputs since {o['input_since']}")
-        lines.append(f"  can go to: {', '.join(o['places']) or 'no executor (its place and worker kinds do not intersect)'}")
+        lines.append(f"  can go to: {', '.join(o['places']) or o.get('places_reason', 'no configured targets to show')}")
         ft = o.get("fail_tail")
         if ft:
             lines.append(f"  failed {ft.get('time') or ''}" + (f" on {ft['machine']}" if ft.get("machine") else "")
@@ -174,7 +186,7 @@ def show(o):
         if not p and o["word"] == "pending":
             lines.append("  last assignment: not recorded yet (each pass records it)")
         if p and o["word"] == "pending":
-            lines.append(f"  last assignment ({p['time']}): " + (p["why"] or "nothing held it back (being sent now, or added since)"))
+            lines.append(f"  last assignment ({p['time']}): " + (p["why"] or "the pass recorded no decision for this task"))
             lines += [f"    {n}: {r}" for n, r in p.get("by_site") or []]
             lines += [f"    {n} got nothing that pass: {r}" for n, r in sorted((p.get("sites") or {}).items())
                       if n not in {s for s, _ in p.get("by_site") or []}]
@@ -215,7 +227,11 @@ def main(argv):
         return taskq.main(["show", a.key, *(["--json"] if a.json else [])])
     if taskq.off_hub("show"):
         return P.EXIT["no_queue"]
-    q, observed = queue_view(a.key)
+    try:
+        q, observed = queue_view(a.key, strict=True)
+    except taskq.DiskError:
+        print(f"{a.key}: cannot read the local Hub queue; check storage availability and try again", file=sys.stderr)
+        return P.EXIT["api_read"]
     o = gather(a.key, q, queue_ok=observed)
     if o is None:
         if not observed:
