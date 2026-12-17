@@ -757,13 +757,14 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
     bad = []
     for r, (size, mtime, *extra) in files.items():
         a, b = os.path.join(src, r), os.path.join(dst, r)
-        part = b + PART_SUFFIX
+        part = None
         try:
             st = os.stat(a)
             if (st.st_size, st.st_mtime_ns) != (size, mtime):
                 raise IOError("changed since it was listed")
             if same(b, size, mtime, resolution) and (link or os.lstat(b).st_nlink == 1):
                 continue
+            part = f"{b}.{RUN}.{secrets.token_hex(4)}{PART_SUFFIX}"
             prepare_part(part)
             if link and os.stat(os.path.dirname(part)).st_dev == st.st_dev and hard_link(os.path.realpath(a), part):
                 got = os.stat(part)
@@ -780,7 +781,8 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
             log(f"failed {r}: {e}")
             bad.append(r)
         finally:
-            clear_part(part)
+            if part is not None:
+                clear_part(part)
     return bad
 
 
@@ -820,8 +822,9 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
         return []
     direction, root = ("to", dst) if sending else ("from", src)
     if not force_remote and local(name):
-        log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
-        return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
+        with take_lock(name, background):
+            log(f"local copy of {len(files)} files, {sum(v[0] for v in files.values()) / 1e9:.2f} GB {direction} {root}")
+            return local_copy(src if sending else home_path(src), home_path(dst) if sending else dst, files, link=link, resolution=resolution)
     if not sending:
         upload_chunk(CHUNK)
     with take_lock(name, background):

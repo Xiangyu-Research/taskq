@@ -185,6 +185,62 @@ with patch.dict(M.MACHINES[BK], ssh=None, root=str(target), agent=False):
     rc = tunnel.main(["push", *args])
     ok("archive with shared storage: even a preexisting hard link becomes an independent copy",
        rc == 0 and not os.path.samefile(source / "result", target / "result") and (target / "result").read_text() == "ok")
+import threading  # noqa: E402
+
+first, foreground, second = (threading.Event() for _ in range(3))
+active, order, errors = [], [], []
+copy_baseline = tunnel.local_copy
+same_files = tunnel.scan(str(source), ["result"])[1]
+
+def synchronized_copy(*args, **kwargs):
+    tag = threading.current_thread().name
+    if active:
+        errors.append("copies overlapped")
+    active.append(tag)
+    order.append(tag)
+    try:
+        if tag == "first-backup":
+            first.set()
+            assert second.wait(8)
+        return copy_baseline(*args, **kwargs)
+    finally:
+        active.remove(tag)
+
+def transfer_log(message):
+    if threading.current_thread().name == "foreground-archive" and "waiting for it" in message:
+        foreground.set()
+
+def copy_under_lock(background):
+    try:
+        errors.extend(tunnel.transfer(BK, str(source), str(target), same_files,
+                                      sending=True, resolution=tunnel.MTIME_RES, background=background))
+    except Exception as e:
+        errors.append(e)
+
+threads = [threading.Thread(target=copy_under_lock, name=tag, args=(background,)) for tag, background in
+           [("first-backup", True), ("foreground-archive", False), ("next-backup", True)]]
+foreign_part = target / ("result" + tunnel.PART_SUFFIX)
+foreign_part.write_text("different copy's partial")
+with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "local_copy", side_effect=synchronized_copy), \
+        patch.object(tunnel, "log", side_effect=transfer_log), patch.object(tunnel, "LOCK", str(Path(T, "xfer-lock"))):
+    threads[0].start()
+    try:
+        assert first.wait(8), errors
+        threads[1].start()
+        assert foreground.wait(8), (order, errors)
+        threads[2].start()
+    finally:
+        second.set()
+        for thread in threads:
+            if thread.ident:
+                thread.join(8)
+ok("shared filesystem copies use the transfer lock and prioritize queued foreground archive over the next batch",
+   order == ["first-backup", "foreground-archive", "next-backup"] and not errors, (order, errors))
+ok("matched local copies never remove a different copy's temporary file",
+   foreign_part.read_text() == "different copy's partial" and (target / "result").read_text() == "ok" and
+   list(target.glob("*" + tunnel.PART_SUFFIX)) == [foreign_part])
+foreign_part.unlink()
+
 dest = Path(T, "archive")
 left, right = (Path(T, n, "runs") for n in ("a", "b"))
 for d in (left, right):
