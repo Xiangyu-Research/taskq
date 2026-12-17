@@ -7,6 +7,7 @@
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -90,10 +91,22 @@ def git_sync(repo=None):
 
 
 def reach(at, root):
-    """TASKQ_AT on the hub ("<origin> <commit>" of the checkout a command was typed in): return once root, the hub's clone, has
+    """TASKQ_AT on the Hub (checkout identity, or old "<origin> <commit>" format): return once root, the hub's clone, has
     the commit, asking the loop for its git step when it does not yet; raises RuntimeError for another project's checkout, when
     taskq hub run is not up, when the git step asked for failed or ended without the commit, or after GIT_WAIT."""
-    origin, _, commit = at.rpartition(" ")
+    if at.startswith("{"):
+        try:
+            context = json.loads(at)
+            origin, commit, location = (context[k] for k in ("origin", "commit", "project"))
+            if not all(isinstance(x, str) for x in (origin, commit, location)) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) or not location:
+                raise ValueError("missing checkout fields")
+        except (TypeError, ValueError, KeyError) as e:
+            raise RuntimeError(f"invalid forwarded project identity: {e}") from None
+        mine_location = project.checkout_location(root)
+        if location != mine_location:
+            raise RuntimeError(f"typed in project {location!r}; the Hub is configured for project {mine_location!r}")
+    else:
+        origin, _, commit = at.rpartition(" ")
     mine = project.origin(root)
     if origin and mine and origin != mine:
         raise RuntimeError(f"typed in a checkout of {origin}; the hub runs {mine}")

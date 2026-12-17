@@ -492,7 +492,13 @@ def in_hub(cmd, argv, kind, here, root, seen=None):
             raise ValueError(f"runs on the hub, in its clone of origin/main, and this checkout's commit {head[:12]} is not "
                              "on origin/main: push it first")
         import project
-        env["TASKQ_AT"] = f"{project.origin(root) or ''} {head}"
+        import json
+        try:
+            location = project.checkout_location(root)
+        except RuntimeError as e:
+            raise ValueError(f"cannot identify the project within its checkout: {e}") from None
+        env["TASKQ_AT"] = json.dumps({"origin": project.origin(root) or "", "commit": head, "project": location},
+                                    separators=(",", ":"))
     tty = ["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []
     mode = ["--project", h.get("repo") or root] if root else ["--no-project"]
     return [*proto.HUB_EXEC, *tty, *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], h["container"],
@@ -556,6 +562,9 @@ def main(argv):
                 say("--project needs a dir")
                 return USAGE
             explicit = a.split("=", 1)[1] if "=" in a else argv.pop(0)
+            if not explicit.strip():
+                say("--project needs a nonempty directory")
+                return USAGE
             continue
         say(f"unknown option {a} (taskq --help)")
         return USAGE
@@ -597,7 +606,9 @@ def main(argv):
                 use_project(explicit)
             return node.fn(rest, prog)
         root = use_project(explicit)
-        if at and root and kind == "change":
+        if at and kind == "change":
+            if not root:
+                raise ValueError("forwarded checkout requires a project on the Hub")
             try:
                 load("hubloop").reach(at, root)
             except RuntimeError as e:

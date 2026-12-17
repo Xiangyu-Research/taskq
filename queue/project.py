@@ -108,14 +108,19 @@ def origin(root):
     return f"{m.group(1)}/{m.group(2)}".lower() if m else (url.lower() or None)
 
 
-def _git(root, *args):
+def _git(root, *args, strip=True):
     try:
         r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"git {args[0]} in {root} timed out") from e
     if r.returncode:
         raise RuntimeError(f"git {args[0]} in {root}: {(r.stderr or r.stdout).strip()[-200:]}")
-    return r.stdout.strip()
+    return r.stdout.strip() if strip else r.stdout.rstrip("\n")
+
+
+def checkout_location(root):
+    """Project path inside its Git checkout (not the machine-specific absolute path)."""
+    return _git(root, "rev-parse", "--show-prefix", strip=False).rstrip("/") or "."
 
 
 class PublicationError(RuntimeError):
@@ -220,10 +225,19 @@ def fast_forward(root, tries=1, *, hub=False, repo=None):
 
 
 def export(root, force=False):
-    """Set the project's env vars in os.environ (ones already set are unchanged; force: --project was explicit, overwrite) -> the
+    """Set the project's env vars in os.environ (existing config overrides remain; selected roots are made absolute; force: --project was explicit, overwrite) -> the
     newly set {name: value}. With force, the ENV_VARS this project does not state are removed (left over from another project)."""
     env = env_of(root)
     new = {k: v for k, v in env.items() if force or k not in os.environ}
+    if not force:
+        # Bind both selected roots before a subprocess can interpret them from a different cwd.
+        for k in ("TASKQ_REPO", "TASKQ_PROJECT"):
+            if value := os.environ.get(k):
+                absolute = os.path.abspath(os.path.expanduser(value))
+                if absolute != value:
+                    new[k] = absolute
+            else:
+                new[k] = env[k]
     if force:
         for k in set(ENV_VARS) - set(env):
             os.environ.pop(k, None)
@@ -235,11 +249,24 @@ ENV_VARS = ("TASKQ_REPO", "TASKQ_PROJECT", "TASKQ_CONFIG", "TASKQ_PLUGINS")
 
 
 def main(argv):
-    if not argv or argv[0] != "sh" or len(argv) not in (1, 3) or (len(argv) == 3 and argv[1] != "--project"):
+    if argv[:1] != ["sh"]:
         print(__doc__.split("\n\n")[-1].rstrip(), file=sys.stderr)
         return 2
-    force = len(argv) == 3
-    root = find(argv[2] if force else None)
+    flags = argv[1:]
+    explicit = None
+    if flags:
+        if len(flags) == 2 and flags[0] == "--project":
+            explicit = flags[1]
+        elif len(flags) == 1 and flags[0].startswith("--project="):
+            explicit = flags[0].split("=", 1)[1]
+        else:
+            print(__doc__.split("\n\n")[-1].rstrip(), file=sys.stderr)
+            return 2
+        if not explicit.strip():
+            print("project.py sh: --project needs a nonempty directory", file=sys.stderr)
+            return 2
+    force = explicit is not None
+    root = find(explicit)
     if not root:
         print(f"project.py: no {NAME} above {os.getcwd()} and TASKQ_PROJECT is not set", file=sys.stderr)
         return 1

@@ -441,6 +441,13 @@ ok("project.py sh --project", r.returncode == 0 and f"export TASKQ_REPO={PJ}\n" 
 r = proj_sh(T, "--project", os.path.join(T, "proj_s"), TASKQ_CONFIG="/other/conf", TASKQ_REPO="/other")
 ok("project.py sh --project: prints every one it states, unsets another project's leftovers",
    r.returncode == 0 and "unset TASKQ_CONFIG\n" in r.stdout and f"export TASKQ_REPO={T}/proj_s\n" in r.stdout)
+for options in (("--project", ""), ("--project=",), ("--project", "  ")):
+    r = proj_sh(PJ, *options, TASKQ_PROJECT=PJ)
+    ok("an explicit empty shell project selection never falls back to the current project",
+       r.returncode == 2 and r.stdout == "" and "nonempty" in r.stderr)
+r = proj_sh(T, TASKQ_PROJECT=os.path.relpath(PJ, T), TASKQ_REPO=os.path.relpath(rel_a, T))
+ok("shell export binds independently configured relative project and repo roots before a cwd change",
+   r.returncode == 0 and f"export TASKQ_PROJECT={PJ}\n" in r.stdout and f"export TASKQ_REPO={rel_a}\n" in r.stdout)
 r = proj_sh(T, "--project", T)
 ok("project.py sh --project <a dir without .taskq.toml>: exit 1, prints nothing", r.returncode == 1 and r.stdout == "" and ".taskq.toml" in r.stderr)
 r = subprocess.run([sys.executable, os.path.join(HERE, "project.py")], capture_output=True, text=True)

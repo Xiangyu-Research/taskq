@@ -445,7 +445,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(m.in_hub("status", ["--all"], "read", False, repo),
                                  ["docker", "exec", "-i", "-e", "TASKQ_BY=me@near", "c1", "taskq", "--project", "~/auto/demo", "status", "--all"])
                 self.assertEqual(m.in_hub("drain", ["res", "--why", "x y"], "change", False, repo),
-                                 ["docker", "exec", "-i", "-e", "TASKQ_BY=me@near", "-e", f"TASKQ_AT={project.origin(repo)} {head}", "c1",
+                                 ["docker", "exec", "-i", "-e", "TASKQ_BY=me@near", "-e", "TASKQ_AT=" + json.dumps(dict(origin=project.origin(repo), commit=head, project="."), separators=(",", ":")), "c1",
                                   "taskq", "--project", "~/auto/demo", "drain", "res", "--why", "x y"], "a change carries the pushed commit")
                 for why, args in (("--here", ("status", [], "read", True, repo)), ("runs where typed", ("exp", [], None, False, repo))):
                     self.assertIsNone(m.in_hub(*args), why)
@@ -499,6 +499,12 @@ class Project(unittest.TestCase):
         self.assertEqual(taskq("--project", PROJ, "status", "--json", cwd=elsewhere).stdout, want)
         r = taskq("--project", elsewhere, "status")
         self.assertEqual(r.returncode, 2)
+
+    def test_empty_selection(self):
+        for options in (("--project", ""), ("--project=",), ("--project", "  ")):
+            r = taskq(*options, "path", "db", cwd=PROJ, env=dict(ENV, TASKQ_PROJECT=PROJ))
+            self.assertEqual((r.returncode, r.stdout), (2, ""))
+            self.assertIn("nonempty", r.stderr)
 
     @unittest.skipIf(CORE.endswith(os.path.join("scripts", "taskq")), "when embedded in a repo, the old layout can find the config")
     def test_no_project(self):

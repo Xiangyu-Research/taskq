@@ -357,6 +357,25 @@ def reach(at):
 
 ok("reach: the clone has the commit: at once", reach(f"example.com/lab/demo {A}") is None)
 ok("reach: a checkout of another repo is refused", "the hub runs example.com/lab/demo" in (reach(f"example.com/lab/other {A}") or ""))
+same_name = os.path.join(CLONE, "project-a")
+other_name = os.path.join(CLONE, "project-b")
+os.makedirs(same_name)
+os.makedirs(other_name)
+identity = json.dumps(dict(origin="example.com/lab/demo", commit=A, project="project-a"))
+HL.reach(identity, same_name)
+try:
+    HL.reach(identity, other_name)
+except RuntimeError as e:
+    ok("same Git commit and origin do not authorize a write for a different subproject", "project-a" in str(e) and "project-b" in str(e))
+else:
+    ok("same Git commit and origin do not authorize a write for a different subproject", False)
+mapped_clone = os.path.join(HOME, "mapped-clone")
+subprocess.run(["git", "clone", "-q", CLONE, mapped_clone], env=G, check=True)
+subprocess.run(["git", "-C", mapped_clone, "remote", "set-url", "origin", git("remote", "get-url", "origin")], env=G, check=True)
+mapped_project = os.path.join(mapped_clone, "project-a")
+os.mkdir(mapped_project)
+HL.reach(identity, mapped_project)
+ok("the same subproject identity works across different absolute paths of local Git clones", True)
 real_up = HL.cfg.hub_run
 HL.cfg.hub_run = lambda: None
 ok("reach: a commit the clone lacks, taskq hub run not up: refused", "not up" in (reach(f"example.com/lab/demo {B}") or ""))
