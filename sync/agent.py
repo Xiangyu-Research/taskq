@@ -36,6 +36,7 @@ import select
 import signal
 import socket
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -437,28 +438,47 @@ def read_json(p, default):
     try:
         with open(p) as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return default
+    except (OSError, ValueError):
+        raise ValueError("clock state unavailable: " + os.path.basename(p)) from None
 
 
 def write_json(p, d, mode=0o600):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    os.write(fd, json.dumps(d).encode())
-    os.close(fd)
-    os.replace(p + ".tmp", p)
+    directory = os.path.dirname(p)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".clock.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(d, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
-def set_clock(m, entries):
-    """Check and store this machine's clock entries [[when, command], ...]."""
+def check_clock(entries):
     if not isinstance(entries, list):
         raise ValueError("clock entries are a list")
     for e in entries:
         if not (isinstance(e, list) and len(e) == 2 and all(isinstance(x, str) and x.strip() for x in e)):
-            raise ValueError("a clock entry is [when, command]: %r" % (e,))
+            raise ValueError("a clock entry must contain a time expression and a command")
         if e[0] != "@reboot":
-            cron_due(e[0], time.time())
-    write_json(path("clock", m), entries)
+            try:
+                cron_due(e[0], time.time())
+            except ValueError:
+                raise ValueError("invalid clock expression") from None
+    return entries
+
+
+def set_clock(m, entries):
+    """Check and store this machine's clock entries [[when, command], ...]."""
+    write_json(path("clock", m), check_clock(entries))
 
 
 def clock_start(m, when, cmd):
@@ -475,31 +495,35 @@ def clock_start(m, when, cmd):
             log("clock: cannot start %r: %s" % (cmd, e))
 
 
+_NO_TICK = object()
+
+
 def clock_tick(m, now, start=clock_start, boot=None):
     """One clock step at time now: @reboot entries once per boot, crontab entries for each minute since the last step (at
     most CATCHUP back), each once. boot: what names the current boot (default the kernel's boot id; taskq hub run adds the
     start of pid 1, so a container restart counts). → the commands started, as (when, command)."""
-    st = read_json(path("tick", m), None)
-    entries = read_json(path("clock", m), [])
+    st = read_json(path("tick", m), _NO_TICK)
+    entries = check_clock(read_json(path("clock", m), []))
     cur = int(now // 60)
     ran = []
     b = boot_id() if boot is None else boot
-    if not isinstance(st, dict):
-        st = dict(boot=b, minute=cur - 1)  # first start: no record of an earlier boot, so no @reboot
+    if st is _NO_TICK:
+        st = dict(boot=None, minute=cur - 1)  # first start: no record of an earlier boot
+    if (not isinstance(st, dict) or type(st.get("minute")) is not int
+            or st.get("boot") is not None and not isinstance(st["boot"], str)):
+        raise ValueError("invalid clock progress record")
     todo = []
-    if b != st.get("boot"):
-        todo += [e for e in entries if e[0] == "@reboot"]
+    if b:
+        if st.get("boot") and b != st["boot"]:
+            todo += [e for e in entries if e[0] == "@reboot"]
         st["boot"] = b
     last = st.get("minute", cur - 1)
     mins = range(max(last + 1, cur - CATCHUP // 60 + 1), cur + 1)
     for when, cmd in entries:
         if when == "@reboot":
             continue
-        try:
-            if any(cron_due(when, x * 60) for x in mins):
-                todo.append([when, cmd])
-        except ValueError as e:
-            log("clock: %s" % e)
+        if any(cron_due(when, x * 60) for x in mins):
+            todo.append([when, cmd])
     st["minute"] = max(last, cur)
     write_json(path("tick", m), st)  # recorded before starting: a crash in between skips a run rather than doubling it
     for when, cmd in todo:
