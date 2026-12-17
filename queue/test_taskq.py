@@ -988,7 +988,8 @@ check("add --spec-stdin: an existing old record (no spec) gets a spec", rc == 0 
 rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", "--update-only",
                 stdin=json.dumps([dict(sp_a, cmd="python3 -c 3"), S.sendable(S.resolve("command", dict(key="gone/x", cmd="true", env="stats", out="gone/x", done="D")))]))
 ts = {t["key"]: t for t in records(TQS)}
-check("add --update-only: only replace existing specs, do not add ones not in the queue", rc == 0 and "gone/x" not in ts and ts["sp/a"]["spec"]["cmd"] == "python3 -c 3")
+check("add --update-only: replaces existing specs, reports partial refusal, and does not add absent keys",
+      rc == taskq.REFUSED and "gone/x" not in ts and ts["sp/a"]["spec"]["cmd"] == "python3 -c 3")
 rc, _, err = tqs("set", sp_b["key"], "env=alt2")
 ts = {t["key"]: t for t in records(TQS)}
 check("set: does not change a spec sent by the hub (change the hub queue, then resend)", rc == 2 and "resend" in err and ts[sp_b["key"]]["spec"] == sp_b
@@ -1073,6 +1074,17 @@ tx = {t["key"]: t for t in records(TQX)}
 check("--update-only: reports bad ones one by one, replaces the rest; prints ones not in the queue; a running task with changed out is not replaced", rc == 2 and "cannot replace: x/h" in out
       and "not in queue, not replaced: x/zz" in out and "spec replaced: x/a" in out and "running" in out and tx["x/a"]["spec"]["cmd"] == "python3 -c 9"
       and tx["x/b"]["spec"]["out"] == xb["out"] and "x/h" not in tx and "x/zz" not in tx)
+rc, out = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([dict(xb, out="x/new")]))
+check("a temporarily busy spec is not acknowledged or classified as an incompatible spec",
+      rc == taskq.REFUSED and "not replaced yet" in out and "spec replaced" not in out)
+rc, out = tqx("add", "--nice", "0", "--spec-stdin", "--update-only", stdin=json.dumps([cspec("x/zz")]))
+check("an update of only absent specs is not reported successful", rc == taskq.REFUSED and "not in queue" in out)
+rc, out = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps([cspec("x/conflicting"), dict(cspec("x/conflicting"), cmd="echo alternate")]))
+check("same-name conflicting input specs cannot silently replace each other",
+      rc == 2 and "conflicting definitions" in out and "x/conflicting" not in status(ENVX))
+rc, out = tqx("add", "--nice", "0", "--spec-stdin", "--update-only", stdin=json.dumps([dict(xb, key=[]), dict(xa, cmd="echo accepted")]))
+check("malformed key values are reported per entry without preventing an independent update",
+      rc == 2 and "invalid entry" in out and "spec replaced: x/a" in out)
 rc, out = tqx("add", "--nice", "0", "--spec-stdin", "--update-only", stdin=json.dumps([dict(xb, cmd="python3 -c 8")]))
 tx = {t["key"]: t for t in records(TQX)}
 check("--update-only: a running task with only a command change (out, done unchanged) is replaced", rc == 0 and tx["x/b"]["spec"]["cmd"] == "python3 -c 8")

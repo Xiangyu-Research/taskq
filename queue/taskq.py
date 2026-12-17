@@ -1084,7 +1084,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
     """Add tasks (exp, recipe, params, nice and optional sent spec) -> (exit code, messages, errors by key).
     Resolve and preflight once outside the lock. Advance (partial) keeps valid tasks when others are bad.
     Relay resend (update_only) replaces existing specs only and reports each one it cannot resolve."""
-    messages, errors, pairs = [], {}, []
+    messages, errors, pairs, delayed = [], {}, [], {}
     for t in new:
         try:
             if not _valid_nice(t.get("nice")):
@@ -1093,8 +1093,21 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
         except S.SpecError as e:
             if not (partial or update_only):
                 raise
-            key = (t.get("spec") or t["params"]).get("key", "?")
+            raw = t.get("spec") or t["params"]
+            key = raw.get("key", "?") if isinstance(raw, dict) else "?"
+            if not isinstance(key, str) or S.bad_key(key):
+                key = f"invalid entry {len(errors) + 1}"
             errors[key] = f"{proto.REPLACE_REFUSED}{key}: {e}" if update_only else str(e)
+    by_key, conflicts = {}, set()
+    for t, s in pairs:
+        key = s["key"]
+        prev = by_key.setdefault(key, (t, s))
+        if prev[0]["nice"] != t["nice"] or prev[1] != s:
+            conflicts.add(key)
+            errors[key] = f"{proto.REPLACE_REFUSED if update_only else 'cannot add: '}{key}: conflicting definitions in this request"
+    if conflicts and not (partial or update_only):
+        return X["spec_refused"], messages, errors
+    pairs = [p for p in by_key.values() if p[1]["key"] not in conflicts]
     if preflight:
         specs = [s for _, s in pairs if not s.get("ws")]
         if specs:
@@ -1106,7 +1119,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
             pairs = [(t, s) for t, s in pairs if s["key"] not in errors]
     if not pairs:
         return (X["spec_refused"] if errors else 0), messages, errors
-    selected = {s["key"] for t, s in pairs if t.get("exp")}
+    selected = {s["key"] for t, s in pairs if t.get("exp")} if not update_only else set()
     if selected and _DB:
         import experiments as E
         plan = E.compile_plan(selected, read_tasks() if have_queue() else [])
@@ -1125,7 +1138,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
         if update_only:
             for _, s in pairs:
                 if s["key"] not in have:
-                    print(f"not in queue, not replaced: {s['key']}", file=sys.stderr)
+                    delayed[s["key"]] = f"not in queue, not replaced: {s['key']}"
             pairs = [(t, s) for t, s in pairs if s["key"] in have]
         bad = same_file([s["key"] for t, s in pairs if not (t.get("spec") and s["key"] in have)], orders)
         if bad:
@@ -1149,7 +1162,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
                     was = spec_of(dict(old))
                     outputs_changed = was and (was["out"], was["done"]) != (s["out"], s["done"])
                     if outputs_changed and (claim_state(s["key"], None) or ("",))[0] == "claimed":
-                        print(f"{proto.REPLACE_REFUSED}{s['key']}: running, out / done changed, not replaced yet (next resend)", file=sys.stderr)
+                        delayed[s["key"]] = f"{proto.REPLACE_REFUSED}{s['key']}: running, out / done changed, not replaced yet (next resend)"
                         continue
                     old.update(spec=t["spec"], recipe=t["recipe"], params=t["params"])
                     changed[s["key"]] = old
@@ -1185,7 +1198,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
                 _DB.put_tasks(changed.values())
             else:
                 write_tasks(tasks)
-    return (X["spec_refused"] if errors else 0), messages, errors
+    return (X["spec_refused"] if errors else REFUSED if delayed else 0), messages, {**delayed, **errors}
 
 
 def _differs(a, b):

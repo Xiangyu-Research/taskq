@@ -425,7 +425,9 @@ def _resend(name, say):
         say("no staged tasks to update")
         return
     r = RM.rtq(name, "add --nice 0 --spec-stdin --update-only", input=json.dumps(specs))
-    if r is None or r[0] not in (0, proto.EXIT["spec_refused"]):
+    if (r is None or r[0] not in (0, proto.EXIT["spec_refused"], proto.EXIT["refused"])
+            or r[0] == proto.EXIT["refused"] and not any(line.startswith((proto.REPLACE_REFUSED, "not in queue, not replaced: "))
+                                                         for line in r[1].splitlines())):
         raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
     acknowledged = {ln[len(prefix):] for ln in r[1].splitlines()
                     for prefix in ("spec replaced: ", "exists, skipped: ") if ln.startswith(prefix)}

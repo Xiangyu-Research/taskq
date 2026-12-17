@@ -284,6 +284,10 @@ for flags, expected in [(("--only", "frag=0"), {"X77/V_save/0", "part/numbers_f0
 
 ok("rm --exp persists even for derived tasks, without dropping frozen definitions",
    {i.id for i in derived} <= set(E.saved_plan()["external"]))
+before_plan = E.saved_plan()
+rc, why = tq("add", "--exp", "numbers", "--only", "frag=0", "--update-only")
+ok("update-only never reactivates a previously deactivated plan branch",
+   rc == taskq.REFUSED and "not in queue" in why and E.saved_plan() == before_plan)
 tq("add", "--exp", "numbers", "--only", "frag=0")
 step = next(i for i in derived if i.id == "part/numbers_f0")
 p = dict(nice=1, params=E.queue_params(step))
