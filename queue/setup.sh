@@ -63,11 +63,32 @@ if [[ -n ${SETUP_GPU_LOG-$("${M[@]}" get . gpu_log)} ]]; then
     fi
     clock+=("@reboot"$'\t'"TASKQ_MACHINE=$me $gl")
 fi
-if [[ -n $entry && -n $mine ]]; then
-    if [[ ! -e $H/.git && ! -f $H/$entry ]]; then
+if [[ -n $mine ]]; then
+    [[ -n $entry ]] || { echo "$me: project cron needs an entry; existing clock left unchanged" >&2; exit 1; }
+    if [[ ! -f $H/$entry || ! -r $H/$entry ]]; then
+        [[ ! -e $H && ! -L $H ]] || { echo "$me: cannot read $H/$entry; repair the checkout first (clock left unchanged)" >&2; exit 1; }
         origin=${SETUP_ORIGIN-$(project_origin)}
         [[ -n $origin ]] || { echo "$me: $H is not cloned and the hub repo has no git origin to clone it from" >&2; exit 1; }
-        git clone -q --recurse-submodules "$origin" "$H"
+        parent=$(dirname "$H")
+        mkdir -p "$parent"
+        work=$(mktemp -d "$parent/.taskq-project.XXXXXXXX")
+        trap 'rm -rf -- "${work:?}"' EXIT
+        git clone -q --recurse-submodules "$origin" "$work/repo"
+        python3 - "$parent" "$work/repo" "$H" "$entry" <<'PUBLISH_PROJECT'
+import fcntl, os, sys
+parent, staged, dest, entry = sys.argv[1:]
+def good(root):
+    path = os.path.join(root, entry)
+    return os.path.isfile(path) and os.access(path, os.R_OK)
+if not good(staged):
+    sys.exit("setup.sh: cloned project is missing its entry; existing clock left unchanged")
+fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+if not os.path.lexists(dest):
+    os.rename(staged, dest)
+elif not good(dest):
+    sys.exit("setup.sh: project destination changed while cloning; existing clock left unchanged")
+PUBLISH_PROJECT
     fi
     while IFS=$'\t' read -r when sub; do
         [[ -n $when ]] && clock+=("$when"$'\t'"bash $(printf %q "$H/$entry") $sub")

@@ -87,7 +87,11 @@ def setup():
     home = fixture.tmpdir()
     fb = os.path.join(home, "fakebin")
     os.makedirs(fb)
-    os.makedirs(os.path.join(home, "auto", "demo", ".git"))  # the hub's repo: already cloned
+    repo = os.path.join(home, "auto", "demo")
+    os.makedirs(os.path.join(repo, ".git"))  # the hub's repo: already cloned
+    os.makedirs(os.path.join(repo, "bin"))
+    with open(os.path.join(repo, "bin", "loop.sh"), "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
     for name, text in (("crontab", FAKE_CRONTAB), ("ssh", FAKE_SSH), ("fake-bundle", FAKE_BUNDLE), ("nvidia-smi", FAKE_NVIDIA_SMI)):
         with open(os.path.join(fb, name), "w") as f:
             f.write(text)
@@ -219,6 +223,40 @@ def setup():
     r, _ = run("hub", config=cc, project=pd)
     assert r.returncode == 0 and not any(x[1].endswith(" reg") for x in clock("hub")) and len(clock("hub")) == len(cfg.setting("cron")), clock("hub")
     ok("site setup: a cron entry naming a machine goes into that machine's clock, calling entry in its repo, and not into the hub's")
+
+    expected = clock("site-res")
+    cron_before = "MAILTO=fixture\n"
+    toml = os.path.join(pd, ".taskq.toml")
+    with open(toml, "w") as f:
+        f.write(re.sub(r"^entry\s*=.*\n", "", pt, flags=re.M))
+    r, cron = run("site-res", config=cc, project=pd, crontab=cron_before)
+    assert r.returncode and "cron needs an entry" in r.stderr and clock("site-res") == expected and cron == cron_before, r
+    with open(toml, "w") as f:
+        f.write(pt)
+    missing = os.path.join(repo, "bin", "loop.sh")
+    os.unlink(missing)
+    r, cron = run("site-res", config=cc, project=pd, crontab=cron_before)
+    assert r.returncode and "repair the checkout" in r.stderr and os.path.isdir(os.path.join(repo, ".git"))
+    assert clock("site-res") == expected and cron == cron_before
+    old_repo = repo + "-incomplete"
+    os.rename(repo, old_repo)
+    git = os.path.join(fb, "git")
+    with open(git, "w") as f:
+        f.write('''#!/bin/bash
+[[ $1 == clone ]] || exit 2
+mkdir -p "${!#}/.git" "${!#}/bin"
+[[ ${FAKE_SETUP_CLONE:-} == good ]] || exit 1
+: > "${!#}/bin/loop.sh"
+''')
+    os.chmod(git, 0o700)
+    try:
+        r, cron = run("site-res", config=cc, project=pd, crontab=cron_before, SETUP_ORIGIN="fixture")
+        assert r.returncode and not os.path.exists(repo) and clock("site-res") == expected and cron == cron_before
+        r, _ = run("site-res", config=cc, project=pd, crontab=cron_before, SETUP_ORIGIN="fixture", FAKE_SETUP_CLONE="good")
+        assert r.returncode == 0 and os.path.isfile(missing) and clock("site-res") == expected, r
+    finally:
+        os.unlink(git)
+    ok("site setup keeps prior schedules and the user's checkout after missing entry and clone failure; a verified clone can be published")
 
     r, _ = run("site-slurm")
     assert r.returncode == 0 and clock("site-slurm") == [] and "(empty)" in r.stdout, (r.returncode, r.stdout + r.stderr)
