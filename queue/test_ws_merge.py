@@ -153,12 +153,12 @@ class Rig:
         assert got["workspace"] and not got["bad"]
         return got["items"], got["links"]
 
-    def pull(self, items=None, links=None, env=None):
+    def pull(self, items=None, links=None, env=None, token=None):
         it, ln = self.listing()
         r = subprocess.run([sys.executable, SITE_OPS, "pull"], capture_output=True, text=True, cwd=REPO, timeout=120,
                            env=dict(os.environ, TASKQ_ROOT=os.path.join(self.tmp, "pull_root"), HOME=self.home, **(env or {})),
                            input=json.dumps(dict(data=self.D, frm=self.M.hub(), spec=self.sp, items=it if items is None else items,
-                                                 links=ln if links is None else links)))
+                                                 links=ln if links is None else links, token=token)))
         return r.returncode, S.json_in(r.stdout), r.stderr
 
     def pull_during(self, edit):
@@ -401,6 +401,30 @@ if _n and sys.argv and sys.argv[0].endswith("site_ops.py"):
 '''
 
 
+def test_pull_receipt(tmp):
+    g = Rig(tmp, "receipt", True)
+    g.send({"both.txt": "start"})
+    g.put(g.ws, "both.txt", "kept here")
+    g.put(g.copy, "both.txt", "changed there")
+    g.put(g.copy, ".taskq/done/1", "")
+    marker = os.path.join(g.ws, ".taskq/done/1")
+    sent = W.read_sent(g.ws)
+    rc, first, err = g.pull(token="claim-before-ack")
+    assert rc == 0 and first["conflicts"], err
+    emitted = os.stat(marker).st_ino, os.stat(marker).st_mtime_ns
+    # Match the crash window between durable receipt and retiring the sent record.
+    W.write_sent(g.ws, sent["step"], sent["to"], sent["files"], sent["links"])
+    rc, replay, err = g.pull(token="claim-before-ack")
+    assert W.read_sent(g.ws) is None
+    assert rc == 0 and replay == first and emitted == (os.stat(marker).st_ino, os.stat(marker).st_mtime_ns), err
+    rc, _, err = g.pull(token="later-claim")
+    assert rc and "cannot merge it back" in err, err
+    os.remove(marker)
+    rc, _, err = g.pull(token="claim-before-ack")
+    assert rc and "cannot merge it back" in err, err
+    ok("a lost workspace-pull response replays its original conflict receipt only for the same intact claim")
+
+
 def test_replay_writeback(tmp):
     ws = os.path.join(tmp, "replay")
     inbox = os.path.join(tmp, "replay.in")
@@ -467,6 +491,7 @@ def main():
         test_shape(tmp)
         test_changed_instance(tmp)
         test_fetch(tmp)
+        test_pull_receipt(tmp)
         test_replay_writeback(tmp)
         test_halfway(tmp)
     finally:

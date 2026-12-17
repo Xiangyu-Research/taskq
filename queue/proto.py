@@ -186,6 +186,7 @@ WS_DIR = ".taskq"             # taskq's own files inside a workspace (never sent
 WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command once every command exited 0; in the workspace dir, written last once the step is back
 WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]], "links": [[rel, target rel to the data dir]]} (rel to the workspace dir)
 WS_LINKED = ".taskq/linked.json"  # in the workspace dir: the other workspaces its links point into, ["<dir>", ...], written when a step is queued; its steps wait for them as for pipeline after
+WS_RECEIPT = ".taskq/received.json"  # replay proof for a published workspace result in the same assignment
 WS_IN = ".taskq/in"           # in the workspace dir: files coming back land here first, then move into place; in a copy: files taskq patch sends, likewise
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_FROM = ".from-"            # <name>.from-<machine>: the executor's version of a file changed on both sides (the workspace's stays)

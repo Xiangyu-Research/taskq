@@ -409,7 +409,7 @@ def fetch(name, key, say=print, token=None):
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
     try:
-        r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"]), timeout=proto.MOVE_TIMEOUT, say=say)
+        r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token), timeout=proto.MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
         raise RelayError(f"could not fetch {key} to the store: {e}") from None
     if r.get("conflicts"):

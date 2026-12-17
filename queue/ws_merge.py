@@ -20,7 +20,7 @@ class Unsent(Exception):
 def own(rel):
     """taskq's own paths in a workspace dir, never taken from a copy: the done markers (written last by the store), the inbox and the
     sent list."""
-    return any(rel == x or rel.startswith(x + "/") for x in (P.WS_DONE, P.WS_IN, P.WS_SENT))
+    return any(rel == x or rel.startswith(x + "/") for x in (P.WS_DONE, P.WS_IN, P.WS_SENT, P.WS_RECEIPT))
 
 
 def link_target(ws, rel):
@@ -186,7 +186,7 @@ def commit_markers(root, moved, touched, markers, place, extra=()):
     C.fsync_paths(dirs_up(root, markers))
 
 
-def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=None):
+def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=None, receipt=None):
     """Put plan p in place in the workspace dir ws: taken files from inbox/<rel> (same filesystem: renamed), links as relative links,
     changed-on-both-sides files and links beside their local version; deletions (and the dirs they empty); part logs (paths under
     inbox's sibling log dir, copied into each of log_dirs); flush all that; then the done markers (rels to ws, in order, the first
@@ -292,6 +292,8 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=Non
                         moved.append(q)
     moved = sorted(set(moved))
     commit_markers(ws, moved, rels, tuple(reversed(tuple(done))), lambda rel: C.atomic_write(os.path.join(ws, rel), ""), log_dirs)
+    if receipt is not None:
+        receipt()
     try:
         os.remove(os.path.join(ws, P.WS_SENT))
     except FileNotFoundError:

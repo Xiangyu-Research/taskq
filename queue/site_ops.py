@@ -712,12 +712,37 @@ def pull_ws(A, D, sp, S, T):
     Links sent with the copy (sent's links) stay as they are; a file or dir in their place over there, or anything that would be
     written or deleted through a link in the workspace dir, stops the merge before anything is written."""
     ws, out, frm = sp["ws"], rel_ok(sp["out"], 2), A["frm"]
+    o = S.outputs(sp)
+    done = [item[0] for item in o["done"]]
+    token = A.get("token")
+    def digest(contents):
+        return hashlib.sha256(json.dumps(contents, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    signature = digest([token, frm, sp, sorted(A["items"]), sorted(A["links"])]) if token else None
+    receipt_path = os.path.join(ws, proto.WS_RECEIPT)
+
+    def identities():
+        return marker_identity(ws, [os.path.join(ws, rel_ok(r)) for r in done])
+
     sent = W.read_sent(ws)
+    if signature:
+        with result_lock(D), lock(root()):
+            sent = W.read_sent(ws)
+            try:
+                with open(receipt_path) as f:
+                    last = json.load(f)
+                if (last.get("digest") == signature and (sent is None or last.get("sent") == digest(sent))
+                        and last.get("markers") == identities()):
+                    if sent is not None:
+                        os.unlink(os.path.join(ws, proto.WS_SENT))
+                    shutil.rmtree(os.path.join(ws, proto.WS_IN), ignore_errors=True)
+                    return last["result"]
+            except (FileNotFoundError, ValueError, AttributeError, KeyError):
+                pass
     if sent is None:
         raise Bad(f"{sp['key']}: no {proto.WS_SENT} in {ws} (what its copy was sent with), cannot merge it back")
     if sent["to"] != frm or sent["step"] != sp["params"]["step"]:
         raise Bad(f"{sp['key']}: {proto.WS_SENT} in {ws} belongs to another step or executor")
-    o = S.outputs(sp)
     sl = {r for r, _ in sent.get("links") or []}
     dev, logs, off = {}, {}, []
     for rel, size, mtime in A["items"]:
@@ -768,16 +793,24 @@ def pull_ws(A, D, sp, S, T):
     bad = T.pull(frm, f"{troot}/{proto.ROOT['data']}/{proto.TASK_LOGS}", logd, [(n, *v) for n, v in logs.items()]) if logs else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
+    result = dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)),
+                  links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
+                  deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
+
+    def receipt():
+        C.atomic_write(receipt_path, json.dumps(dict(digest=signature, sent=digest(sent), markers=identities(), result=result)), mode=0o600)
+        C.fsync_paths([receipt_path, os.path.dirname(receipt_path)])
+
     with result_lock(D), lock(root()):
         if W.read_sent(ws) != sent:
             raise Bad(f"{sp['key']}: {proto.WS_SENT} changed while fetching; retry the merge")
         try:
             W.apply(ws, inbox, p, dev, frm, local, logs=[os.path.join(logd, n) for n in sorted(logs)],
-                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]], sent=have)
+                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=done, sent=have,
+                    receipt=receipt if signature else None)
         except W.Unsent as e:
             raise Bad(str(e)) from None
-    return dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)), links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
-                deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
+    return result
 
 
 def op_sent(A):

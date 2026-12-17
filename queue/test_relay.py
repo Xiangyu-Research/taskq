@@ -369,6 +369,17 @@ def test_plan():
         assert ops(acts) == [("archive", K), ("beat", K)], acts
     ok("archive: verified result survives job trimming; failed verification and older generations cannot authorize cleanup")
 
+    t = mtask(K, "done", claim_token="current", spec=dict(ws="/fixture/workspace"))
+    failed_fetch = hjob("relay_fetch", K, "failed", ended=time.time() - proto.XFER_WAITS[0] - 5)
+    failed_fetch["claim_token"] = "current"
+    acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
+    assert ops(acts) == [("beat", K), ("fetch", K)], acts
+    failed_fetch["ended"] = time.time()
+    with patched(proto, XFER_WAITS=(60, 60)):
+        acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
+    assert ops(acts) == [("beat", K)], acts
+    ok("a done workspace's failed fetch can replay its receipt only after the normal retry delay")
+
     import events
     quiet = dict(retries=lambda k, site, now=None: [], failures=lambda site, since: {})
     with patched(relay.events, **quiet):
