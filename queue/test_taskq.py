@@ -10,12 +10,12 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 T = fixture.tmpdir()
 TQ, DATA = os.path.join(T, "taskq"), os.path.join(T, "data")
 RES = os.path.join(DATA, "results")
@@ -55,6 +55,25 @@ def status(env, rows=False):
 
 
 tq = runner(ENV)
+
+
+class LeaseFixture:
+    """A task's legacy lease as seen by a worker; lets a scenario inject wall-clock age."""
+    def __init__(self, directory, key):
+        self.info = os.path.join(directory, "claims", taskq.safe(key), "info")
+
+    def read(self):
+        with open(self.info) as f:
+            return json.load(f)
+
+    def age(self, seconds, **fields):
+        row = self.read()
+        row.update(beat=time.time() - seconds, **fields)
+        write_json(self.info, row)
+        return row
+
+    def exists(self):
+        return os.path.isfile(self.info)
 
 
 def part(ds, tr, f):
@@ -112,47 +131,34 @@ check("claim V_s with env alt", "env=alt" in claim("103", "D101_z/V_s/0", "claim
 claim("102", 10, "nothing to claim")
 
 # claim expired (heartbeat 30 minutes ago, log not updated either) -> can be claimed again
-p = os.path.join(TQ, "claims", taskq.safe("D103_y/V_save/0"), "info")
-ci = json.load(open(p))
-ci["beat"] = time.time() - 1800
-json.dump(ci, open(p, "w"))
+late, log_busy = LeaseFixture(TQ, K103), LeaseFixture(TQ, key2)
+late.age(1800)
 out = claim("104", K103, "expired heartbeat and no log update: claimed again")
-check("the new claim records the new worker", json.load(open(p))["worker"] == "104")
-
-# next's third line is the token for this claim; after a worker with the same name restarts (a resident worker's name does not change), releasing or beating with the old round's token does not touch the new claim
+check("the new claim records the new worker", late.read()["worker"] == "104")
 lines = out.splitlines()
-check("next's third line is the token, same as in the claim record", len(lines) == 3 and lines[2] == json.load(open(p))["token"])
-ci = json.load(open(p))
-ci["beat"] = time.time() - 600
-json.dump(ci, open(p, "w"))
-tq("beat", "--worker", "104", "--token", "0ld0ld", K103)
-check("old round's token: beat does not change the record", time.time() - json.load(open(p))["beat"] > 500)
-tq("release", "--worker", "104", "--token", "0ld0ld", K103)
-check("old round's token: cannot release", os.path.exists(p))
-rc, _ = tq("missing", "--worker", "104", "--token", "0ld0ld", K103)
-check("old round's token: cannot record missing inputs", rc == 1 and os.path.exists(p) and taskq.input_info(K103) is None)
+check("next's third line is the token, same as in the claim record", len(lines) == 3 and lines[2] == late.read()["token"])
+late.age(600)
+for op, explanation, unchanged in [
+    ("beat", "beat does not change the record", lambda _: time.time() - late.read()["beat"] > 500),
+    ("release", "cannot release", lambda _: late.exists()),
+    ("missing", "cannot record missing inputs", lambda rc: rc == 1 and late.exists() and taskq.input_info(K103) is None),
+]:
+    rc, _ = tq(op, "--worker", "104", "--token", "0ld0ld", K103)
+    check("old round's token: " + explanation, unchanged(rc))
 tq("beat", "--worker", "104", "--token", lines[2], K103)
-check("this round's token: beat updates", time.time() - json.load(open(p))["beat"] < 10)
-
-# heartbeat expired but the training log was just updated -> still counts as training
-p2 = os.path.join(TQ, "claims", taskq.safe(key2), "info")
-ci = json.load(open(p2))
-ci["beat"] = time.time() - 1800
-json.dump(ci, open(p2, "w"))
+check("this round's token: beat updates", time.time() - late.read()["beat"] < 10)
+log_busy.age(1800)
 open(os.path.join(part("D121_x", "V_save", "2"), "train_log_y.txt"), "w").write("y")
 claim("105", 10, "expired heartbeat but a fresh log: not claimed")
-
-# heartbeat
-rc, _ = tq("beat", "--worker", "100", key2)
-check("beat updates", rc == 0 and time.time() - json.load(open(p2))["beat"] < 10)
-rc, _ = tq("beat", "--worker", "999", key2)
-check("another worker's beat does not change the record", json.load(open(p2))["worker"] == "100")
-
-# release: only its own claim can be released; a failure is recorded once
-rc, _ = tq("release", "--worker", "999", key2)
-check("another worker cannot release", os.path.exists(p2))
-rc, _ = tq("release", "--worker", "100", key2, "--failed", "exit code 1")
-check("release --failed deletes the claim and writes the failure record", not os.path.exists(p2) and taskq.failed(key2)
+for worker, description, good in [
+    ("100", "beat updates", lambda rc: rc == 0 and time.time() - log_busy.read()["beat"] < 10),
+    ("999", "another worker's beat does not change the record", lambda _: log_busy.read()["worker"] == "100"),
+]:
+    check(description, good(tq("beat", "--worker", worker, key2)[0]))
+tq("release", "--worker", "999", key2)
+check("another worker cannot release", log_busy.exists())
+tq("release", "--worker", "100", key2, "--failed", "exit code 1")
+check("release --failed deletes the claim and writes the failure record", not log_busy.exists() and taskq.failed(key2)
       and json.load(open(os.path.join(TQ, "failtail", taskq.safe(key2))))["why"] == "exit code 1")
 tq("release", "--worker", "104", "D103_y/V_save/0", "--failed", "exit code 1")
 for f in os.listdir(part("D121_x", "V_save", "2")):
@@ -228,17 +234,18 @@ check(f"set-nice: absent key exits {taskq.GONE}", rc == taskq.GONE)
 UM = "D101_alpha/V_m/0"
 SWK = "D101_alpha/V_s/0"
 rc, out = tq2("take", "--worker", "res-host", UM)
-ci = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
-check("take: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM) and ci["worker"] == "res-host" and ci["assigned"] == "res-host")
-rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
-check("assigned to res-host: Slurm jobs do not claim it", rc == 10)
-ci["beat"] = time.time() - 3 * 86400
-json.dump(ci, open(os.path.join(TQ2, "claims", taskq.safe(UM), "info"), "w"))
-rc, out = tq2("next", "--worker", "500", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
-check("assigned tasks do not expire: heartbeat 3 days ago still counts as claimed", rc == 10)
-rc, out = tq2("take", "--worker", "res-host", UM)
-ci2 = json.load(open(os.path.join(TQ2, "claims", taskq.safe(UM), "info")))
-check("take on one already assigned to it: continues, claim time unchanged", rc == 0 and ci2["since"] == ci["since"] and time.time() - ci2["beat"] < 10)
+assigned_lease = LeaseFixture(TQ2, UM)
+check("take: assign one given task, record worker and assigned", rc == 0 and out.startswith(UM)
+      and assigned_lease.read()["worker"] == assigned_lease.read()["assigned"] == "res-host")
+for age, heading in [(None, "assigned to res-host: Slurm jobs do not claim it"),
+                     (3 * 86400, "assigned tasks do not expire: heartbeat 3 days ago still counts as claimed")]:
+    if age:
+        assigned_lease.age(age)
+    check(heading, tq2("next", "--worker", "500", "--envs", ALL, "--exclude", SWK, "D116_gamma/V_save/4")[0] == 10)
+since = assigned_lease.read()["since"]
+rc, _ = tq2("take", "--worker", "res-host", UM)
+ci2 = assigned_lease.read()
+check("take on one already assigned to it: continues, claim time unchanged", rc == 0 and ci2["since"] == since and time.time() - ci2["beat"] < 10)
 rc, out = tq2("take", "--worker", "other", UM)
 check("take on one assigned to someone else: cannot assign (exit code 10)", rc == 10)
 rc, _ = tq2("take", "--worker", "other", "--from", "res-host", UM)
@@ -332,17 +339,15 @@ rc, _ = tq2("release", "--worker", "504", "--lock-wait", "1", SWK)
 check("release --lock-wait 1: the lock is held, gives up after about 1 second (non-zero exit code) and does not release",
       rc != 0 and time.time() - t0 < 5 and os.path.exists(os.path.join(TQ2, "claims", taskq.safe(SWK), "info")))
 shutil.rmtree(os.path.join(TQ2, "lock"))
-info_p = os.path.join(TQ2, "claims", taskq.safe(SWK), "info")
-ci3 = json.load(open(info_p))
+legacy = LeaseFixture(TQ2, SWK)
+ci3 = legacy.read()
 ci3.pop("ttl", None)
-ci3["beat"] = time.time() - 600
-json.dump(ci3, open(info_p, "w"))
-rc, _ = tq2("next", "--worker", "505", "--envs", ALL, "--exclude", UM)
-check("worker: a claim record without ttl, heartbeat 10 minutes ago still counts as training", rc == 10)
-ci3["beat"] = time.time() - 1300
-json.dump(ci3, open(info_p, "w"))
-rc, out = tq2("next", "--worker", "505", "--envs", ALL, "--exclude", UM)
-check("worker: a claim record without ttl, heartbeat over 20 minutes ago expires and someone else can claim it", rc == 0 and out.startswith(SWK))
+write_json(legacy.info, ci3)
+for age, expected, detail in [(600, 10, "10 minutes ago still counts as training"),
+                              (1300, 0, "over 20 minutes ago expires and someone else can claim it")]:
+    legacy.age(age)
+    rc, out = tq2("next", "--worker", "505", "--envs", ALL, "--exclude", UM)
+    check(f"worker: a claim record without ttl, heartbeat {detail}", rc == expected and (rc == 10 or out.startswith(SWK)))
 NOQ = os.path.join(T, "no_tasks")
 os.makedirs(NOQ)
 r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "506", "--envs", ALL],
@@ -725,96 +730,91 @@ ENVR = dict(ENV, TASKQ_DIR=TQR, TASKQ_DATA=DATA)
 tqr = runner(ENVR)
 
 
-def try_lock(tries=4):
+@contextmanager
+def attempted_lock(tries=4):
     try:
         lk = taskq.Lock(tries=tries).__enter__()
     except SystemExit:
-        return None
-    return lk
+        lk = None
+    try:
+        yield lk
+    finally:
+        if lk:
+            lk.__exit__()
 
 
-tq_orig, taskq.TQ = taskq.TQ, TQR
+def lock_owner(record="", age=0, *, replace=False):
+    if replace:
+        shutil.rmtree(LK)
+    os.mkdir(LK)
+    if record:
+        fixture.write(os.path.join(LK, "owner"), record)
+    age_lock(age)
+
+
+def age_lock(seconds):
+    os.utime(LK, (time.time() - seconds,) * 2)
+
+
+def lock_process(*, keep="30"):
+    """A real writer: stays alive until stdin ends and attempts the same queue write."""
+    code = ("import sys, taskq\nwith taskq.Lock():\n    print('held', flush=True)\n"
+            "    if sys.stdin.readline():\n        taskq.write_tasks([dict(order=1, nice=0, key='late/write', recipe='command')])\n"
+            "        print('wrote', flush=True)")
+    p = subprocess.Popen([sys.executable, "-c", code], env=dict(ENVR, PYTHONPATH=HERE, TASKQ_LOCK_KEEP=keep),
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert p.stdout.readline().strip() == "held"
+    return p
+
+
 LK = os.path.join(TQR, "lock")
-holder = subprocess.Popen([sys.executable, "-c", "import sys, taskq\nwith taskq.Lock():\n    print('held', flush=True)\n    sys.stdin.read()"],
-                          env=dict(ENV, TASKQ_DIR=TQR, PYTHONPATH=HERE), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-check("lock: another process gets the lock", holder.stdout.readline().strip() == "held")
-os.utime(LK, (time.time() - 121,) * 2)
-lk = try_lock()
-check("lock: holder is on this host and alive, lock dir untouched for 2 minutes is not taken", lk is None and os.path.isdir(LK))
-if lk:
-    lk.__exit__()
-holder.stdin.close()
-holder.wait(timeout=30)
-check("lock: the holder removes its own lock on exit", not os.path.exists(LK))
-# a holder that is working touches its lock dir (every 0.2 s here), so it is never taken however long it holds it; one that is
-# frozen (SIGSTOP: its pid is still there) stops touching, is taken after LOCK_MAX, and writes nothing when it wakes up
-HOLD = ("import sys, taskq\nwith taskq.Lock():\n    print('held', flush=True)\n    sys.stdin.readline()\n"
-        "    taskq.write_tasks([dict(order=1, nice=0, key='late/write', recipe='command')])\n    print('wrote', flush=True)")
-holder = subprocess.Popen([sys.executable, "-c", HOLD], env=dict(ENV, TASKQ_DIR=TQR, PYTHONPATH=HERE, TASKQ_LOCK_KEEP="0.2"),
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-holder.stdout.readline()
-os.utime(LK, (time.time() - taskq.LOCK_MAX - 1,) * 2)
-time.sleep(1.5)
-lk = try_lock()
-check("lock: a holder that is still working keeps its lock dir fresh, so it is not taken even long past LOCK_MAX",
-      lk is None and time.time() - os.stat(LK).st_mtime < 60)
-if lk:
-    lk.__exit__()
-os.kill(holder.pid, signal.SIGSTOP)
-time.sleep(0.5)
-os.utime(LK, (time.time() - taskq.LOCK_MAX - 1,) * 2)
-lk = try_lock()
-check("lock: a frozen holder (process there, lock dir untouched for LOCK_MAX) is taken over", lk is not None)
-taskq.write_tasks([dict(order=1, nice=0, key="new/holder", recipe="command")])
-os.kill(holder.pid, signal.SIGCONT)
-out, err = holder.communicate("\n", timeout=30)
-check("lock: the old holder wakes up and writes nothing (stops with 'lost the queue lock'), and leaves the new holder's lock alone",
-      holder.returncode == 1 and "wrote" not in out and "lost the queue lock" in err
-      and [t["key"] for t in taskq.read_tasks()] == ["new/holder"] and lk.mine())
-if lk:
-    lk.__exit__()
-os.remove(taskq.tasks_path())
-dead = subprocess.Popen([sys.executable, "-c", "pass"])
-dead.wait()
-os.mkdir(LK)
-open(os.path.join(LK, "owner"), "w").write(f"{socket.gethostname()}\t{dead.pid}\tx\n")
-os.utime(LK, (time.time() - 121,) * 2)
-lk = try_lock()
-check("lock: the holder's process is gone, taken as usual after 2 minutes", lk is not None)
-if lk:
-    lk.__exit__()
-os.mkdir(LK)
-open(os.path.join(LK, "owner"), "w").write(f"elsewhere\t{os.getpid()}\tx\n")
-lk = try_lock()
-check("lock: held on another host, lock dir fresh -> wait", lk is None)
-os.utime(LK, (time.time() - 121,) * 2)
-lk = try_lock()
-check("lock: held on another host, untouched for 2 minutes -> still wait (cannot see whether it is alive)", lk is None)
-os.utime(LK, (time.time() - taskq.LOCK_REMOTE - 1,) * 2)
-lk = try_lock()
-check("lock: held on another host, untouched for LOCK_REMOTE -> take", lk is not None)
-if lk:
-    lk.__exit__()
-os.mkdir(LK)
-os.utime(LK, (time.time() - 121,) * 2)
-lk = try_lock()
-check("lock: an empty lock dir left by an old version is taken as usual after 2 minutes", lk is not None)
-if lk:
-    lk.__exit__()
-lk = taskq.Lock().__enter__()
-shutil.rmtree(LK, ignore_errors=True)
-os.mkdir(LK)
-lk.__exit__()
-check("lock: taken over by an old-version process (empty dir), the original holder does not remove it on exit", os.path.isdir(LK))
-shutil.rmtree(LK, ignore_errors=True)
-lk = taskq.Lock().__enter__()
-shutil.rmtree(LK, ignore_errors=True)
-os.mkdir(LK)
-open(os.path.join(LK, "owner"), "w").write("other\t1\tzz\n")
-lk.__exit__()
-check("lock: taken over by someone else, the original holder does not remove it on exit", os.path.exists(os.path.join(LK, "owner")))
-shutil.rmtree(LK, ignore_errors=True)
-taskq.TQ = tq_orig
+with patch.object(taskq, "TQ", TQR):
+    holder = lock_process()
+    age_lock(121)
+    with attempted_lock() as lk:
+        check("lock: another process holds it; alive here, untouched 2 min, not taken", lk is None and os.path.isdir(LK))
+    holder.communicate(timeout=30)
+    check("lock: the holder removes its own lock on exit", not os.path.exists(LK))
+
+    holder = lock_process(keep="0.2")
+    age_lock(taskq.LOCK_MAX + 1)
+    time.sleep(1.5)
+    with attempted_lock() as lk:
+        check("lock: a working holder refreshes it past LOCK_MAX", lk is None and time.time() - os.stat(LK).st_mtime < 60)
+    os.kill(holder.pid, signal.SIGSTOP)
+    time.sleep(0.5)
+    age_lock(taskq.LOCK_MAX + 1)
+    with attempted_lock() as lk:
+        check("lock: a frozen holder past LOCK_MAX is replaced", lk is not None)
+        taskq.write_tasks([dict(order=1, nice=0, key="new/holder", recipe="command")])
+        os.kill(holder.pid, signal.SIGCONT)
+        out, err = holder.communicate("\n", timeout=30)
+        check("lock: the resumed writer cannot write or remove the successor's lock",
+              holder.returncode == 1 and "wrote" not in out and "lost the queue lock" in err
+              and [t["key"] for t in taskq.read_tasks()] == ["new/holder"] and lk.mine())
+    os.remove(taskq.tasks_path())
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    for record, times in (
+        (f"{socket.gethostname()}\t{dead.pid}\tx\n", [(121, True, "local owner gone")]),
+        (f"elsewhere\t{os.getpid()}\tx\n", [(0, False, "fresh foreign"), (121, False, "foreign after 2 min"),
+                                                 (taskq.LOCK_REMOTE + 1, True, "foreign past LOCK_REMOTE")]),
+        ("", [(121, True, "old empty lock")]),
+    ):
+        lock_owner(record)
+        for age, allowed, case in times:
+            age_lock(age)
+            with attempted_lock() as lk:
+                check(f"lock: {case} (take={allowed})", bool(lk) == allowed)
+    for record in ("", "other\t1\tzz\n"):
+        with attempted_lock() as lk:
+            assert lk
+            lock_owner(record, replace=True)
+        owner = os.path.join(LK, "owner")
+        check(f"lock: original holder does not remove the {'new holder' if record else 'older empty replacement'}",
+              os.path.isdir(LK) and (open(owner).read() == record if record else not os.path.exists(owner)))
+        shutil.rmtree(LK)
 
 kp, kc, kr = "r/prereq", "r/child", "r/rel"
 rows_r = [cmdtask(1, kp), cmdtask(2, kc), cmdtask(3, kr)]

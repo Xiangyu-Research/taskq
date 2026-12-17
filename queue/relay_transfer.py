@@ -143,14 +143,13 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
         if r is not None and r[0] == proto.EXIT["spec_refused"]:
             refuse(name, key, RM.err_tail(r[1]), say)
             return None
-        if r is None or r[0]:
-            raise RuntimeError(f"could not add to the {RM.conf(name)['label']} queue: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
-        say(r[1])
-    else:  # restage (the remote side reported missing inputs): clear the marker so it can claim again
+    else:  # restage: clear the missing-input marker so the task can claim again
         r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
-        if r is None or r[0]:
-            raise RuntimeError(f"could not clear the missing-input marker on {RM.conf(name)['label']}: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
-        say(r[1] or "no missing-input marker over there")
+    if r is None or r[0]:
+        label = RM.conf(name)["label"]
+        edit = f"add to the {label} queue" if add else f"clear the missing-input marker on {label}"
+        raise RuntimeError(f"could not {edit}: {RM.queue_error(r, 300)}")
+    say(r[1] if add else r[1] or "no missing-input marker over there")
     return key
 
 
@@ -361,7 +360,7 @@ def resend(name, say=print):
         return
     r = RM.rtq(name, "add --nice 0 --spec-stdin --update-only", input=json.dumps(specs))
     if r is None or r[0] not in (0, proto.EXIT["spec_refused"]):
-        raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.err_tail((r or [0, 'ssh unreachable'])[1])}")
+        raise RuntimeError(f"could not replace specs on {RM.conf(name)['label']}: {RM.queue_error(r, 300)}")
     for ln in r[1].splitlines():
         if ln.startswith(proto.REPLACE_REFUSED):
             sent.pop(ln[len(proto.REPLACE_REFUSED):].partition(": ")[0], None)
@@ -459,7 +458,7 @@ def drop_remote(name, key, gone=False):
     if not gone:
         r = RM.rtq(name, f"remove -- {shlex.quote(key)}")
         if not r or r[0] not in (0, proto.EXIT["gone"]):  # gone: the task was removed last time but paths were left
-            return f"task not removed, paths left: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}"
+            return f"task not removed, paths left: {RM.queue_error(r)}"
     ST.update_state(lambda st: (ST.keys_of(st, name).get(key) or {}).update(dropped=time.time()), "keys")
     keys = ST.keys_of(ST.load_state("keys"), name)
     k = keys.get(key) or {}

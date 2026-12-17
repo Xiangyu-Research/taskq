@@ -332,18 +332,21 @@ def waits_of(path, db=None):
 
 
 def cycle(path, w, db=None):
-    """WsError when following what workspaces wait for (the loaded w's after and linked, then each one's waits_of) leads back to path."""
-    todo, seen = [(d, [path, d]) for d in sorted(set(w["after"]) | set(w["linked"]))], set()
-    while todo:
-        d, trail = todo.pop()
-        if d == path:
-            raise WsError("after and links make a cycle (" + " -> ".join(trail) + "): none of them would ever be sent")
-        if d not in seen:
-            seen.add(d)
-            try:
-                todo += [(e, trail + [e]) for e in waits_of(d, db)]
-            except WsError:
-                pass
+    """Refuse only a dependency cycle through the workspace being submitted."""
+    from flow.graph import traverse
+
+    def deps(node):
+        if node == path:
+            return sorted(set(w["after"]) | set(w["linked"]), reverse=True)
+        try:
+            return list(waits_of(node, db))[::-1]
+        except WsError:
+            return ()
+
+    for _, ring in traverse((path,), deps):
+        if ring and ring[0] == path:
+            trail = " -> ".join([*ring, path])
+            raise WsError(f"after and links make a cycle ({trail}): none of them would ever be sent")
 
 
 def left(d, n, tasks, relay, failed):

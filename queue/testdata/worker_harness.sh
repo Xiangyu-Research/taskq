@@ -59,6 +59,12 @@ os.setpgid(0, 0)
 open(sys.argv[1], "w").write(str(os.getpid()))
 time.sleep(float(sys.argv[2]))' "$FAKE_LOG.escape" "${FAKE_ESCAPE_SECS:-20}"
     sleep 120 & wait $!
+elif [[ ${FAKE_GATE_TASK:-} == "$1" ]]; then
+    for _ in $(seq 900); do
+        [[ ! -f $FAKE_GATE_FILE ]] || break
+        sleep 0.1
+    done
+    [[ -f $FAKE_GATE_FILE ]]
 elif [[ ${FAKE_BUSY:-} == "$1" ]]; then  # keep writing the output dir without logging (like probability sparsification)
     for _ in $(seq "${FAKE_BUSY_SECS:-10}"); do touch "$out/progress"; sleep 1; done
 elif [[ ${FAKE_HANG:-} == "$1" ]]; then
@@ -91,18 +97,18 @@ check() { if eval "$2"; then echo "PASS:$1"; else echo "FAIL:$1"; fails=$((fails
 waitfor() { local i; for (( i = 0; i < $1 * 5; i++ )); do eval "$2" && return 0; sleep 0.2; done; return 1; }  # seconds condition
 finish() { (( fails == 0 )) && echo "all passed" || { echo "$fails checks failed"; exit 1; }; }
 want() { [[ -z ${WORKER_TEST_ONLY:-} || " $WORKER_TEST_ONLY " == *" $1 "* ]]; }
-table() {  # each line: task name env [device]
-    : > "$TASKQ_DIR/tasks.jsonl"
-    local i=0 name env dev
-    while read -r name env dev; do
-        i=$((i + 1))
-        python3 - "$TASKQ_DIR/tasks.jsonl" "$i" "$name" "$env" "$T/fake_train.sh" "${dev:-gpu}" << 'EOT'
+table() {  # rows from arguments or stdin: task name env [device]
+    local -a rows=("$@")
+    if (( ! ${#rows[@]} )); then mapfile -t rows; fi
+    python3 - "$TASKQ_DIR/tasks.jsonl" "$T/fake_train.sh" "${rows[@]}" << 'EOT'
 import json, sys
-p, i, name, env, fake, dev = sys.argv[1:]
-t = dict(order=int(i), nice=0, key=name, exp=None, recipe="command",
-         params=dict(key=name, cmd=f"bash {fake} {name}", env=env, out=f"runs/{name}", done=["DONE"], device=dev))
-open(p, "a").write(json.dumps(t) + "\n")
+path, fake, *rows = sys.argv[1:]
+with open(path, "w") as f:
+    for i, row in enumerate(rows, 1):
+        name, env, *device = row.split(maxsplit=2)
+        params = dict(key=name, cmd=f"bash {fake} {name}", env=env, out=f"runs/{name}", done=["DONE"], device=device[0] if device else "gpu")
+        f.write(json.dumps(dict(order=i, nice=0, key=name, exp=None, recipe="command", params=params)) + "\n")
 EOT
-    done
 }
+fresh_queue() { reset; table "$@"; }
 reset() { : > "$T/train.log"; rm -f "$T/chain.ready"; rm -rf "$TASKQ_DATA/runs" "$TASKQ_DIR/claims" "$TASKQ_DIR/failtail" "$TASKQ_DIR/released" "$TASKQ_DIR/stopped"; }

@@ -45,14 +45,17 @@ def err_tail(text, n=300, own=()):
     return f"{hit[:n]} …… {tail}" if hit and hit not in tail else tail
 
 
+def queue_error(result, n=150):
+    """A queue edit's failure output, including a skipped remote command."""
+    return err_tail(result[1] if result else "ssh unreachable", n)
+
+
 def conf(name):
     return M.machine(name)
 
 
 def root(name):
     return conf(name)["root"].rstrip("/")
-
-
 
 
 def unreachable(name):

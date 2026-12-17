@@ -7,8 +7,6 @@
   5. --spec: the spec and state in the queue (--json: the resolved spec); --log: the task's history (--json); --data only with --log.
     python3 monitor/test_show.py
 """
-import contextlib
-import io
 import json
 import os
 import sys
@@ -36,10 +34,8 @@ ok = fixture.ok
 
 
 def why(*a):
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = W.main(list(a))
-    return rc, out.getvalue() + err.getvalue()
+    rc, out, err = fixture.capture(W.main, list(a))
+    return rc, out + err
 
 
 taskq.run(["add", "--nice", "50", "--exp", "arch_m"])

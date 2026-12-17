@@ -37,10 +37,13 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # scheduler code root
+# A running transfer must keep sending the same worker and helper code after an update.
+with open(__file__, encoding="utf-8") as _source:
+    _SOURCE = _source.read()
 # Import scheduler modules only on demand: _fetch and _send run with just this file.
 sys.path.insert(0, os.path.join(CORE, "queue"))
 CHUNK = int(os.environ.get("TUNNEL_CHUNK", 90 * 2 ** 20))
@@ -108,6 +111,14 @@ def ssh(name, cmd, check=True, input=None, timeout=300):
     return out
 
 
+def read_chunks(read, size):
+    """Yield cumulative offset and bytes up to the requested length."""
+    count = 0
+    while count < size and (data := read(min(1 << 20, size - count))):
+        count += len(data)
+        yield count, data
+
+
 def md5_of(path):
     m = hashlib.md5()
     with open(path, "rb") as f:
@@ -137,6 +148,18 @@ def settle(part, path, mode=None, mtime=None):
         os.fsync(f.fileno())
     os.replace(part, path)
 
+
+PART_SUFFIX = ".tunnelpart"
+
+
+def clear_part(part):
+    with suppress(FileNotFoundError):
+        os.unlink(part)
+
+
+def prepare_part(part):
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    clear_part(part)
 
 # ---------------- file server on this machine ----------------
 # All transfers share one file server process on bind (_serve): the first transfer starts it, another starts it again if
@@ -362,9 +385,8 @@ def handler(reg, key, box=None, web=None):
                 self.send_header("Content-Length", str(size))
                 self.send_header("Cache-Control", NO_CACHE)
                 self.end_headers()
-                while n < size and (b := f.read(min(1 << 20, size - n))):
+                for n, b in read_chunks(f.read, size):
                     h.update(b)
-                    n += len(b)
                     if n == size:
                         S.sent[rel] = h.hexdigest()  # before the last bytes go out: the receiver asks right after them
                     self.wfile.write(b)
@@ -379,49 +401,45 @@ def handler(reg, key, box=None, web=None):
                 self.send_error(501, "Unsupported method ('HEAD')")
 
         def do_PUT(self):
-            if self.routed("PUT"):
+            self.receive("PUT")
+
+        def do_POST(self):
+            self.receive("POST")
+
+        def receive(self, method):
+            if self.routed(method):
                 return
             S, rel, q = self.session()
             if S is None or S.dst is None or rel not in S.files:
                 return self.reply(404)
+            dest = os.path.join(S.dst, rel)
+            part = dest + PART_SUFFIX
             size = S.files[rel][0]
+            if method == "POST":
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                g = {k: v[0] for k, v in q.items()}
+                ok = os.path.isfile(part) and os.path.getsize(part) == size and md5_of(part) == g.get("md5")
+                if ok:
+                    settle(part, dest, int(g["mode"]), int(g["mtime"]))
+                elif os.path.exists(part):
+                    clear_part(part)
+                S.emit("D", rel, ok)
+                return self.reply(200 if ok else 409)
             n = int(self.headers.get("Content-Length", -1))
             off = int((q.get("off") or ["-1"])[0])
             if n < 0 or off < 0 or off + n > size or n > S.chunk:
                 return self.reply(400)
-            part = os.path.join(S.dst, rel) + ".tunnelpart"
             os.makedirs(os.path.dirname(part), exist_ok=True)
             fd = os.open(part, os.O_WRONLY | os.O_CREAT, 0o600)
             try:
                 got = 0
-                while got < n:
-                    b = self.rfile.read(min(1 << 20, n - got))
-                    if not b:
-                        break
-                    os.pwrite(fd, b, off + got)
-                    got += len(b)
+                for got, b in read_chunks(self.rfile.read, n):
+                    os.pwrite(fd, b, off + got - len(b))
                     S.touch(len(b))
             finally:
                 os.close(fd)
             S.touch(0, flush=True)
-            self.reply(200 if got == n else 400)
-
-        def do_POST(self):
-            if self.routed("POST"):
-                return
-            S, rel, q = self.session()
-            if S is None or S.dst is None or rel not in S.files:
-                return self.reply(404)
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            part = os.path.join(S.dst, rel) + ".tunnelpart"
-            g = {k: v[0] for k, v in q.items()}
-            ok = os.path.isfile(part) and os.path.getsize(part) == S.files[rel][0] and md5_of(part) == g.get("md5")
-            if ok:
-                settle(part, os.path.join(S.dst, rel), int(g["mode"]), int(g["mtime"]))
-            elif os.path.exists(part):
-                os.unlink(part)
-            S.emit("D", rel, ok)
-            self.reply(200 if ok else 409)
+            return self.reply(200 if got == n else 400)
 
     return H
 
@@ -662,12 +680,10 @@ def run_remote(name, mode, plan, serve, total):
     results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else under that account's tmp dir."""
     import proto
     m = machines().machine(name)
-    with open(__file__) as f:
-        src = f.read()
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
     script = "xfer.py"
     wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
-    ssh(name, f"cat > {wd}/{script}", input=src)
+    ssh(name, f"cat > {wd}/{script}", input=_SOURCE)
     ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
     ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\npython3 {script} {mode} plan.json >> log 2>&1\ntouch done\n")
     serve.ensure()
@@ -722,16 +738,14 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
     bad = []
     for r, (size, mtime, *extra) in files.items():
         a, b = os.path.join(src, r), os.path.join(dst, r)
-        part = b + ".tunnelpart"
+        part = b + PART_SUFFIX
         try:
             st = os.stat(a)
             if (st.st_size, st.st_mtime_ns) != (size, mtime):
                 raise IOError("changed since it was listed")
             if same(b, size, mtime, resolution) and (link or os.lstat(b).st_nlink == 1):
                 continue
-            os.makedirs(os.path.dirname(b), exist_ok=True)
-            if os.path.lexists(part):
-                os.unlink(part)
+            prepare_part(part)
             if link and os.stat(os.path.dirname(part)).st_dev == st.st_dev and hard_link(os.path.realpath(a), part):
                 got = os.stat(part)
                 if (got.st_dev, got.st_ino, got.st_size) != (st.st_dev, st.st_ino, size):
@@ -747,8 +761,7 @@ def local_copy(src, dst, files, link=False, resolution=MTIME_RES):
             log(f"failed {r}: {e}")
             bad.append(r)
         finally:
-            if os.path.lexists(part):
-                os.unlink(part)
+            clear_part(part)
     return bad
 
 
@@ -785,10 +798,7 @@ def transfer(name, src, dst, files, *, sending, resolution, link=False, force_re
             serve.close()
             if not sending:
                 for r in files:
-                    try:
-                        os.unlink(os.path.join(dst, r) + ".tunnelpart")
-                    except FileNotFoundError:
-                        pass
+                    clear_part(os.path.join(dst, r) + PART_SUFFIX)
     dt = max(time.monotonic() - t0, 1e-6)
     log(proto.XFER_DONE + f"{len(files) - len(bad)} files match, {len(bad)} missing or mismatched; {dt / 60:.0f} min, average {total / 1e6 / dt:.1f} MB/s")
     return bad
@@ -903,59 +913,79 @@ def pull(name, src, dst, items, resolution=MTIME_RES):
     return transfer(name, src, dst, files, sending=False, resolution=resolution)
 
 
-def scan(top, rels=None, links=False):
-    """List sizes and mtimes under top, or just the requested rels. Normal copies follow file links only.
-    Mirror requests link targets instead. Sent as a standalone function over SSH."""
+def scan(top, rels=None, links=False, pending=None, limit=0):
+    """Stat an inventory, or one paged source inventory with ctime and mode. Also sent over SSH."""
     import os
     import stat
 
-    def entry(p, required=False):
+    page = pending is not None
+    entries = {}
+
+    def entry(rel, st=None, required=False):
+        path = os.path.join(top, rel) if rel or rels is not None else top
         try:
-            st = os.stat(p, follow_symlinks=not links)
-            if stat.S_ISREG(st.st_mode):
-                return [st.st_size, st.st_mtime_ns]
-            if links and stat.S_ISLNK(st.st_mode):
-                return os.readlink(p)
+            st = st or os.stat(path, follow_symlinks=not (links or page))
+            if stat.S_ISREG(st.st_mode) and (not page or not rel.endswith(".tunnelpart")):
+                row = [st.st_size, st.st_mtime_ns]
+                entries[rel] = row + [st.st_ctime_ns, st.st_mode & 0o777] if page else row
+            elif (links or page) and stat.S_ISLNK(st.st_mode):
+                entries[rel] = os.readlink(path)
+            elif page and stat.S_ISDIR(st.st_mode):
+                if rels is not None:
+                    raise RuntimeError(f"backup source became a directory: {rel}")
+                pending.append(rel)
         except FileNotFoundError:
             if required:
                 raise
-        return None
 
     if rels is not None:
-        if links:  # A former backup link must never redirect writes into another tree.
-            checked = set()
-            for r in rels:
-                parent = os.path.dirname(r)
+        checked = set()
+        for rel in rels:
+            if links and not page:  # A former backup link must not redirect writes.
+                parent = os.path.dirname(rel)
                 while parent not in checked:
                     if os.path.islink(os.path.join(top, parent) if parent else top):
                         raise RuntimeError(f"backup parent is a symlink: {top}/{parent}")
                     checked.add(parent)
                     parent = os.path.dirname(parent)
-        got = {r: entry(os.path.join(top, r)) for r in rels}
-        return "dir", {r: v for r, v in got.items() if v is not None}
-    if not os.path.isdir(top):
-        v = entry(top)
-        return ("file", {"": v}) if v else ("none", {})
-    out = {}
-    def failed(error):
-        raise error
+            entry(rel)
+    elif page:
+        while pending and len(entries) < limit:
+            d = pending.pop()
+            if d and os.path.islink(os.path.join(top, d)):
+                raise RuntimeError(f"backup source directory changed: {d}")
+            with os.scandir(os.path.join(top, d)) as it:
+                for e in it:
+                    try:
+                        entry(os.path.join(d, e.name), e.stat(follow_symlinks=False))
+                    except FileNotFoundError:
+                        continue
+    elif not os.path.isdir(top):
+        entry("")
+        return ("file" if entries else "none"), entries
+    else:
+        def failed(error):
+            raise error
 
-    for d, _, names in os.walk(top, onerror=failed):
-        rel = os.path.relpath(d, top)
-        prefix = "" if rel == "." else rel + os.sep
-        for name in names:
-            if not name.endswith(".tunnelpart"):
-                v = entry(os.path.join(d, name), required=True)
-                if v is not None:
-                    out[prefix + name] = v
-    return "dir", out
+        for d, _, names in os.walk(top, onerror=failed):
+            top_rel = os.path.relpath(d, top)
+            for name in names:
+                if not name.endswith(".tunnelpart"):
+                    entry(name if top_rel == "." else os.path.join(top_rel, name), required=True)
+    return (pending if page else "dir"), entries
+
+
+def remote_source(fn):
+    if getattr(fn, "__module__", None) == __name__:
+        return "".join(inspect.getblock(_SOURCE.splitlines(keepends=True)[fn.__code__.co_firstlineno - 1:]))
+    return inspect.getsource(fn)
 
 
 def remote(name, fn, top, *args, timeout=300, force_remote=False):
     """Run the same operation locally, or send its source with JSON arguments over one ssh command."""
     if not force_remote and local(name):
         return fn(home_path(top), *args)
-    code = inspect.getsource(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n"
+    code = remote_source(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n"
     return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
@@ -978,44 +1008,6 @@ def check(name, here_dir, there, rels, *, force_remote=False):
 
 
 # ---------------- mirror: a tree copied to another machine, nothing deleted there ----------------
-def tree(top, pending, limit, rels=None):
-    """A page of the source inventory or a post-transfer check. Sent verbatim to remote sources.
-    Do not follow symlinks or silently publish an incomplete scan after an I/O error."""
-    import os
-    import stat
-
-    entries = {}
-
-    def record(r, st):
-        if stat.S_ISREG(st.st_mode) and not r.endswith(".tunnelpart"):
-            entries[r] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode & 0o777]
-        elif stat.S_ISLNK(st.st_mode):
-            entries[r] = os.readlink(os.path.join(top, r))
-        elif stat.S_ISDIR(st.st_mode):
-            if rels is not None:
-                raise RuntimeError(f"backup source became a directory: {r}")
-            pending.append(r)
-
-    if rels is not None:
-        for r in rels:
-            try:
-                record(r, os.lstat(os.path.join(top, r)))
-            except FileNotFoundError:
-                continue
-    else:
-        while pending and len(entries) < limit:
-            d = pending.pop()
-            if d and os.path.islink(os.path.join(top, d)):
-                raise RuntimeError(f"backup source directory changed: {d}")
-            with os.scandir(os.path.join(top, d)) as it:
-                for e in it:
-                    try:
-                        record(os.path.join(d, e.name), e.stat(follow_symlinks=False))
-                    except FileNotFoundError:
-                        continue
-    return pending, entries
-
-
 def put_links(top, links):
     """links {rel: target}: make each top/rel a symlink to target (parent dirs made), replacing a file or symlink there; a dir
     there stays → the rels not made. Also runs on the other side (mirror)."""
@@ -1117,12 +1109,12 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
         # Do not send the whole outstanding directory stack back on each remote page.
         n = proto.BACKUP_LIST
         if not source:
-            return tree(src, pending, n, rels)[1]
+            return scan(src, rels, pending=pending, limit=n)[1]
         dirs = []
         if rels is None:
             dirs = pending[-n:]
             del pending[-n:]
-        rest, page = remote(source, tree, src, dirs, n, rels, timeout=1800, force_remote=True)
+        rest, page = remote(source, scan, src, rels, False, dirs, n, timeout=1800, force_remote=True)
         pending.extend(rest)
         return page
 
@@ -1268,14 +1260,27 @@ def retry(f, what, attempts=5):
     return None
 
 
+def copy_batch(plan, copy_one):
+    """A transfer round visits every requested file, reporting test-injected loss as an unacknowledged file."""
+    drop = set((os.environ.get("TUNNEL_TEST_DROP") or "").split(",")) if not plan.get("round") else set()
+
+    def one(item):
+        if item[0] in drop:
+            print(f"failed {item[0]}: test", flush=True)
+        else:
+            copy_one(item)
+
+    with ThreadPoolExecutor(plan.get("npar", NPAR)) as ex:
+        list(ex.map(one, plan["files"]))
+    print("complete", flush=True)
+
+
 def remote_fetch(plan):
     """Download the plan's files. One already there with the same size and mtime is not read ("=" in results.tsv); any other is
     put in place only when its size and MD5 match what the server sent (its MD5 in results.tsv)."""
     root = home_path(plan["root"])
-    out = open("results.tsv", "a")
     lock = threading.Lock()
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
-    drop = (os.environ.get("TUNNEL_TEST_DROP") or "").split(",") if not plan.get("round") else []
 
     def curl(rel, query, output=None):
         cfg = {"url": plan["base"] + "/" + urllib.parse.quote(rel) + "?" + query, "user-agent": UA["User-Agent"]}
@@ -1295,22 +1300,19 @@ def remote_fetch(plan):
     def one(item):
         rel, size, mtime, mode, *expected = item
         p = os.path.join(root, rel)
-        part = p + ".tunnelpart"
-        if rel in drop:
-            print(f"failed {rel}: test", flush=True)
-            return
         if same(p, size, mtime, plan.get("resolution", MTIME_RES)):
             digest = "="
         else:
+            part = p + PART_SUFFIX
+
             def get():
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                if os.path.lexists(part):
-                    os.unlink(part)
+                prepare_part(part)
                 curl(rel, "r=" + RUN, part)
                 n = os.path.getsize(part)
                 if n != size:
                     raise IOError(f"received only {n} / {size} bytes")
                 return md5_of(part), curl(rel, "md5=1").strip()
+
             try:
                 got = retry(get, rel, 1 if plan.get("background") else 5)
                 if got is None:
@@ -1326,15 +1328,13 @@ def remote_fetch(plan):
                     return
                 settle(part, p, mode, mtime)
             finally:
-                if os.path.lexists(part):
-                    os.unlink(part)
+                clear_part(part)
         with lock:
             out.write(f"{rel}\t{digest}\n")
             out.flush()
 
-    with ThreadPoolExecutor(plan.get("npar", NPAR)) as ex:
-        list(ex.map(one, plan["files"]))
-    print("complete", flush=True)
+    with open("results.tsv", "a") as out:
+        copy_batch(plan, one)
 
 
 def remote_send(plan):
@@ -1342,10 +1342,22 @@ def remote_send(plan):
     base = urllib.parse.urlsplit(plan["base"])
     chunk = plan["chunk"]
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
-    drop = (os.environ.get("TUNNEL_TEST_DROP") or "").split(",") if not plan.get("round") else []
     local = threading.local()
 
+    headers = {"User-Agent": UA["User-Agent"]}
+    if plan.get("token"):
+        headers[TOKEN_HEADER] = plan["token"]
+
     def req(method, path, f=None, off=0, n=0, h=None):
+        def body():
+            f.seek(off)
+            count = 0
+            for count, block in read_chunks(f.read, n):
+                hh.update(block)
+                yield block
+            if count != n:
+                raise IOError("file shrank")
+
         for i in range(5):
             try:
                 c = getattr(local, "c", None)
@@ -1353,22 +1365,7 @@ def remote_send(plan):
                     cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
                     c = local.c = cls(base.netloc, timeout=300)
                 hh = h.copy() if h else None
-                c.putrequest(method, base.path + "/" + path)
-                c.putheader("Content-Length", str(n))
-                c.putheader("User-Agent", UA["User-Agent"])
-                if plan.get("token"):
-                    c.putheader(TOKEN_HEADER, plan["token"])
-                c.endheaders()
-                if f:
-                    f.seek(off)
-                    left = n
-                    while left:
-                        b = f.read(min(1 << 20, left))
-                        if not b:
-                            raise IOError("file shrank")
-                        c.send(b)
-                        hh.update(b)
-                        left -= len(b)
+                c.request(method, base.path + "/" + path, body() if f else None, {**headers, "Content-Length": str(n)})
                 r = c.getresponse()
                 r.read()
                 return r.status, hh
@@ -1381,9 +1378,6 @@ def remote_send(plan):
     def one(item):
         rel, size, mtime = item
         p = os.path.join(root, rel)
-        if rel in drop:
-            print(f"failed {rel}: test", flush=True)
-            return
         try:
             st = os.stat(p)
             if (st.st_size, st.st_mtime_ns) != (size, mtime):
@@ -1404,9 +1398,7 @@ def remote_send(plan):
         except Exception as e:
             print(f"failed {rel}: {e}", flush=True)
 
-    with ThreadPoolExecutor(plan.get("npar", NPAR)) as ex:
-        list(ex.map(one, plan["files"]))
-    print("complete", flush=True)
+    copy_batch(plan, one)
 
 
 # ---------------- taskq copy ----------------

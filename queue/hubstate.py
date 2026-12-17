@@ -141,19 +141,16 @@ def update_relay(fn, *fields):
         if fields and st.keys() - set(fields):
             raise ValueError("relay update changed a field it did not load")
         after = _rows(st)
-        for t, a, b in before.keys() - after.keys():
-            if t == "relay":
-                db.execute("DELETE FROM relay WHERE name=?", (a,))
-            else:
-                db.execute("DELETE FROM placed WHERE site=? AND key=?", (a, b))
-        for (t, a, b), v in after.items():
-            if before.get((t, a, b)) == v:
-                continue
-            if t == "relay":
-                db.execute("INSERT INTO relay(name, body) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET body=excluded.body", (a, v))
-            else:
-                db.execute("INSERT INTO placed(site, key, body) VALUES(?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET body=excluded.body",
-                           (a, b, v))
+        removed = before.keys() - after.keys()
+        changed = {k: v for k, v in after.items() if before.get(k) != v}
+        for table, cols in (("relay", ("name",)), ("placed", ("site", "key"))):
+            args = lambda row: row[1:1 + len(cols)]  # noqa: E731  one key encoding for both edits
+            where = " AND ".join(f"{c}=?" for c in cols)
+            db.executemany(f"DELETE FROM {table} WHERE {where}", (args(row) for row in removed if row[0] == table))
+            fields = ",".join(cols)
+            bind = ",".join("?" for _ in range(len(cols) + 1))
+            db.executemany(f"INSERT INTO {table}({fields},body) VALUES({bind}) ON CONFLICT({fields}) DO UPDATE SET body=excluded.body",
+                           ((*args(row), value) for row, value in changed.items() if row[0] == table))
         return out
 
 

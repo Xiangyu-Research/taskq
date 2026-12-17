@@ -101,6 +101,21 @@ def tree(root):
 
 FILES = {"a/x.bin": 2_500_000, "a/b/y.bin": 10, "z.bin": 0, "top.pth": 300_000}
 
+
+def check_rounds(direction, copy, source, dest, missed):
+    """The same retry contract applies to push and pull acknowledgements."""
+    shutil.rmtree(dest)
+    r = copy(dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
+    rest = sorted(set(FILES) - {"a/x.bin"})
+    ok(f"{direction}: checksum mismatch never publishes a partial; three rounds then fail",
+       r.returncode == 1 and tree(dest) == rest and same(source, dest, rest) and "retry 1 missing (round 3)" in r.stdout
+       and "round 4" not in r.stdout and (direction != "push" or "is not that of the bytes sent" in r.stdout))
+    shutil.rmtree(dest)
+    r = copy(dict(ENV, TUNNEL_TEST_DROP=f"a/x.bin,{missed}"))
+    ok(f"{direction}: retry only the two missed on the first round, no partials once finished",
+       r.returncode == 0 and tree(dest) == sorted(FILES) and same(source, dest, FILES) and "retry 2 missing (round 1)" in r.stdout
+       and "round 2" not in r.stdout and (direction != "push" or "4 files match" in r.stdout))
+
 # push: hub → "the other side"
 src = os.path.join(T, "src")
 make(src, FILES)
@@ -143,17 +158,7 @@ ok("push: a file there with another mtime, or a symlink, is replaced by the sour
    same(src, dst, ["z.bin", "a/b/y.bin"]) and not os.path.islink(os.path.join(dst, "a/b/y.bin"))
    and os.stat(os.path.join(dst, "z.bin")).st_mode & 0o777 == os.stat(os.path.join(src, "z.bin")).st_mode & 0o777)
 
-shutil.rmtree(dst)
-r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
-ok("push MD5 mismatch: never put in place, 3 retry rounds still bad → exit 1, no file or .tunnelpart there, the rest stay",
-   r.returncode == 1 and not os.path.exists(os.path.join(dst, "a/x.bin")) and not os.path.exists(os.path.join(dst, "a/x.bin.tunnelpart"))
-   and same(src, dst, [f for f in FILES if f != "a/x.bin"]) and "retry 1 missing (round 3)" in r.stdout and "round 4" not in r.stdout
-   and "is not that of the bytes sent" in r.stdout)
-
-shutil.rmtree(dst)
-r = run("push", HOST, src, "st/pushed", lst, env=dict(ENV, TUNNEL_TEST_DROP="a/x.bin,z.bin"))
-ok("push first round drops two: retry only those in the same run, exit 0, all match", r.returncode == 0 and same(src, dst, FILES)
-   and "retry 2 missing (round 1)" in r.stdout and "round 2" not in r.stdout and "4 files match" in r.stdout)
+check_rounds("push", lambda e: run("push", HOST, src, "st/pushed", lst, env=e), src, dst, "z.bin")
 
 # copied halfway: a transfer stopped while a/x.bin is coming (here its download stalls halfway, then the transfer process and the
 # other side's process are killed) leaves that file only as .tunnelpart, every file at its own name complete; the next run
@@ -218,15 +223,7 @@ r = run("pull", HOST, "st/remote", pdst, items + "2")
 ok("pull: a file there no longer as listed (another mtime) fails every round, nothing put in place",
    r.returncode == 1 and not os.path.exists(pp) and "changed since it was listed" in r.stdout and "retry 1 missing (round 3)" in r.stdout)
 
-shutil.rmtree(pdst)
-r = run("pull", HOST, "st/remote", pdst, items, env=dict(ENV, TUNNEL_TEST_BADMD5="a/x.bin"))
-ok("pull checksum mismatch: 3 retry rounds still bad → exit 1, no such file on the hub and no partial", r.returncode == 1
-   and tree(pdst) == sorted(f for f in FILES if f != "a/x.bin") and "retry 1 missing (round 3)" in r.stdout)
-
-shutil.rmtree(pdst)
-r = run("pull", HOST, "st/remote", pdst, items, env=dict(ENV, TUNNEL_TEST_DROP="a/x.bin,top.pth"))
-ok("pull first round drops two: retry only those in the same run, exit 0, all match", r.returncode == 0 and same(rsrc, pdst, FILES)
-   and "retry 2 missing (round 1)" in r.stdout and "round 2" not in r.stdout and not any(p.endswith(".tunnelpart") for p in tree(pdst)))
+check_rounds("pull", lambda e: run("pull", HOST, "st/remote", pdst, items, env=e), rsrc, pdst, "top.pth")
 
 # the shared server only accepts the session token and paths in the list
 sys.path.insert(0, HERE)
@@ -516,17 +513,17 @@ with patch.object(proto, "BACKUP_VERIFY_EVERY", 0):
 # Same size and mtime, even to the nanosecond. The ctime changed.
 (source_tree / "a").write_bytes(b"newer")
 os.utime(source_tree / "a", ns=(MT, MT))
-with patch.object(tunnel, "scan", wraps=tunnel.scan) as listing:
+with patch.object(tunnel, "remote", wraps=tunnel.remote) as listing:
     changed = backup()
 ok("one modified file alone is checked and replaced, even if mtime was restored",
-   [call.args[1] for call in listing.call_args_list] == [["a"]] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
+   [call.args[3] for call in listing.call_args_list] == [["a"]] and changed["files"] == 1 and (dest / "a").read_bytes() == b"newer")
 previous = snap.read_bytes()
 (source_tree / "a").write_bytes(b"again")
 with patch.object(tunnel, "transfer", return_value=["a"]):
     ok("unacknowledged data never enters the inventory", backup()["bad"] == ["a"] and snap.read_bytes() == previous)
 ok("incomplete backup forces a fresh check", backup()["full"] and (dest / "a").read_bytes() == b"again")
 previous = snap.read_bytes()
-for target, fault in (("tree", OSError("unreadable")), ("remote", RuntimeError("unreachable")), ("remote", KeyboardInterrupt())):
+for target, fault in (("scan", OSError("unreadable")), ("remote", RuntimeError("unreachable")), ("remote", KeyboardInterrupt())):
     with patch.object(tunnel, target, side_effect=fault):
         try:
             backup(full=True)
@@ -535,15 +532,15 @@ for target, fault in (("tree", OSError("unreadable")), ("remote", RuntimeError("
             ok(f"inventory unchanged after {type(fault).__name__}", snap.read_bytes() == previous)
 snap.write_text("truncated")
 ok("corrupt index falls back to full verification", backup()["full"])
-tree_fn = tunnel.tree
+scan_inventory = tunnel.scan
 
 
-def locked(*args):
+def locked(*args, **kw):
     assert tunnel.core().flock(str(snap) + ".lock", wait=False) is None
-    return tree_fn(*args)
+    return scan_inventory(*args, **kw)
 
 
-with patch.object(tunnel, "tree", locked):
+with patch.object(tunnel, "scan", locked):
     ok("incremental and forced scans hold the same inventory lock", backup()["cached"] == 3 and backup(full=True)["cached"] == 0)
 (source_tree / "dir/b").unlink()
 ok("removing source keeps old copy", not backup()["bad"] and (dest / "dir/b").exists())
@@ -599,15 +596,15 @@ with patch.object(tunnel, "LOCK", T + "/priority"):
 one, two = Path(T) / "resume-src", Path(T) / "resume-dst"
 make(one, {"p": 7, "q": 8})
 resume = dict(name="hub", src=one, dst=two, index=T + "/resume.json")
-scan = tunnel.scan
+destination_read = tunnel.remote
 with patch.object(proto, "BACKUP_LIST", 1):
-    with patch.object(tunnel, "scan", side_effect=[(None, {}), KeyboardInterrupt()]):
+    with patch.object(tunnel, "remote", side_effect=[(None, {}), KeyboardInterrupt()]):
         try:
             tunnel.mirror(**resume)
             raise AssertionError("second page did not interrupt")
         except KeyboardInterrupt:
             pass
-    with patch.object(tunnel, "scan", wraps=scan) as listing:
+    with patch.object(tunnel, "remote", wraps=destination_read) as listing:
         result = tunnel.mirror(**resume)
         ok("resume checks only the unacknowledged page", listing.call_count == 1 and result["cached"] == 1
            and same(one, two, ["p", "q"]))

@@ -12,8 +12,7 @@ import sys
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 fixture.use()
 os.environ.update(TASKQ_QSTORE="db", TASKQ_MACHINE="hub", HOME=fixture.tmpdir())

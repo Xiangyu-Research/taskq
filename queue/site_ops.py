@@ -161,10 +161,8 @@ def op_list(A):
         for p in glob.glob(os.path.join(os.path.dirname(os.path.join(D, outs[0])), x)):
             if os.path.isfile(p) and not os.path.islink(p):
                 add(p)
-    sk = proto.safe(A["key"])
-    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(sk + proto.SAFE) + "*")):
-        if proto.is_part_log(os.path.basename(p), sk):
-            add(p)
+    for p in proto.part_files(D, proto.safe(A["key"])):
+        add(p)
     miss = done_missing(D, outs[0], A["done"])
     res = dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
     if A.get("workspace"):
@@ -218,9 +216,8 @@ def op_drop(A):
                 n += 1
         except Bad:
             continue
-    for p in glob.glob(os.path.join(D, proto.TASK_LOGS, glob.escape(A["logs"] + proto.SAFE) + "*")):
-        if proto.is_part_log(os.path.basename(p), A["logs"]):
-            os.remove(p)
+    for p in proto.part_files(D, A["logs"]):
+        os.remove(p)
     return n
 
 
@@ -537,11 +534,12 @@ def place(src, D, written, sp, links=()):
     rout = o["outs"][0]
     par = os.path.dirname(rout)
     rank = {f"{rout}/{alt}": n for n, item in enumerate(o["done"]) for alt in item}
-    done = sorted((w for w in written if w in rank), key=lambda w: -rank[w])
-    parent = [w for w in written if w not in rank and os.path.dirname(w) == par
-              and any(fnmatch.fnmatch(os.path.basename(w), x) for x in o["extra"])]
-    man = [w for w in written if w == f"{rout}/{proto.MANIFEST}" and w not in rank]
-    first = [w for w in written if w not in rank and w not in parent and w not in man]
+    first, parent, man, done = [], [], [], []
+    for w in written:
+        group = (done if w in rank else man if w == f"{rout}/{proto.MANIFEST}" else parent
+                 if os.path.dirname(w) == par and any(fnmatch.fnmatch(os.path.basename(w), x) for x in o["extra"]) else first)
+        group.append(w)
+    done.sort(key=lambda w: -rank[w])
 
     def mv(w):
         p = os.path.join(D, w)
@@ -558,10 +556,8 @@ def place(src, D, written, sp, links=()):
     for rel, to in links:
         p = os.path.join(D, rel)
         C.atomic_link(os.path.relpath(os.path.join(D, to), os.path.dirname(p)), p)
-    C.fsync_paths([os.path.join(D, w) for w in moved] + W.dirs_up(D, moved + [r for r, _ in links] + man + done))
-    for w in man + done:
-        mv(w)
-    C.fsync_paths(W.dirs_up(D, man + done))
+    markers = man + done
+    W.commit_markers(D, (os.path.join(D, w) for w in moved), moved + [r for r, _ in links] + markers, markers, mv)
 
 
 def op_pull(A):

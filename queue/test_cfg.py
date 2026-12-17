@@ -10,8 +10,7 @@ import textwrap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 import schema  # noqa: E402
 T = fixture.tmpdir()
 HOME = os.environ["HOME"] = os.path.join(T, "home")

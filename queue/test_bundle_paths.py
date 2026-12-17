@@ -16,8 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def child():
-    sys.path.insert(0, os.path.join(HERE, "testdata"))
-    import fixture
+    from testdata import fixture
     fixture.use()
     sys.path.insert(0, HERE)
     import cfg
@@ -84,8 +83,7 @@ def child_conf(site):
     """The config dir outside the repo (a site settings dir): machines.py and env files go into the bundle under conf_rel(), its state
     files and other dirs do not, and the bundle's .taskq.toml names that place even when the repo's own names none."""
     import shutil
-    sys.path.insert(0, os.path.join(HERE, "testdata"))
-    import fixture
+    from testdata import fixture
     fixture.use()
     shutil.copytree(fixture.CONFIG, site, ignore=shutil.ignore_patterns("__pycache__"))
     put = {"specs/base.yml": "python: \"3.11\"\n", "specs/base.check.py": "print(1)\n", "specs/base.cu12.lock.json": "{}\n",

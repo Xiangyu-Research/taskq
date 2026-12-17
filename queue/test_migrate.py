@@ -11,8 +11,7 @@ from unittest.mock import patch, Mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 
 fixture.use()
@@ -44,10 +43,7 @@ for n, root in ROOTS.items():
     M.MACHINES[n]["root"] = root
 
 
-def write(path, text):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text)
-    return path
+write = fixture.write
 
 
 def run(*args):
@@ -268,5 +264,12 @@ finally:
     M.MACHINES["hub"]["root"] = saved
 ok(f"relay deploy making a new root stamps it with this code's format; an existing root is left to self migrate ({first} {again})",
    first == proto.FORMAT and not again)
+
+# A preview that cannot attach a reader must not turn the queue's clear refusal into a cleanup traceback.
+import taskq  # noqa: E402
+with patch.object(taskq, "ST", return_value=Mock(db=True)), patch.object(taskq, "here", side_effect=taskq.queue_host), \
+        patch.object(D, "connect", return_value=None):
+    rc, _, err = run("--tasks")
+ok("unavailable Hub reader gives a clean refusal", rc == 1 and "cannot open the hub queue" in err and "Traceback" not in err, err)
 
 fixture.finish()

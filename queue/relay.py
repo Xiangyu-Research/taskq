@@ -51,6 +51,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
+from relay_flow import ARCHIVE, FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, failed  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -226,37 +227,15 @@ def prune_bundles(bid):
 
 
 # ---------------- each pass ----------------
-def io_job(history, step, key, since):
-    """The latest job for this assignment and its history (before a restage, ignore earlier input failures)."""
-    js = [j for j in history.get(f"{step}:{key}", ()) if j["started"] >= since - 60]
-    return (js[-1] if js else None), js
+def running(job):
+    return job is not None and job["state"] == "running"
 
 
-def running(j):
-    return j is not None and j["state"] == "running"
-
-
-def failed(j):
-    """Ended without success: failed or stopped by hand (reported, not run again automatically)."""
-    return j is not None and j["state"] in ("failed", "stopped")
-
-
-def again(js, code, now):
-    """The newest run of this step failed and the failures since the code last changed (code: state bundle_since; a new bundle
-    may fix what failed) have not used up proto.XFER_WAITS -> True: the wait after the newest has passed, queue it again; None:
-    wait (neither queue nor report); False: no automatic retry."""
-    n = sum(failed(j) for j in js if j["started"] >= code - 60)
-    if not js or not failed(js[-1]) or js[-1]["state"] == "stopped" or n > len(proto.XFER_WAITS):
-        return False
-    due = js[-1]["ended"] + proto.XFER_WAITS[max(n, 1) - 1]
-    return True if now >= due else None
-
-
-def job_failed(j, doing, key, kept, machine, step):
-    """Alert for a failed hub job: what it did, where its output is and how to run it again."""
-    how = "stopped by hand" if j["state"] == "stopped" else f"exit {j['rc']}"
-    return alert(f"{doing} failed ({M.hub()} job {j['id']}, {how}); {kept}. Its output: taskq jobs log {j['id']};"
-                 f" taskq retry {key} runs it again next pass", machine=machine, step=step, job=j["id"], rc=j["rc"])
+def transfer_failure(op, job, name, label, key, kept):
+    doing = op.failure.format(key=key, label=label)
+    how = "stopped by hand" if job["state"] == "stopped" else f"exit {job['rc']}"
+    return alert(f"{doing} failed ({M.hub()} job {job['id']}, {how}); {kept}. Its output: taskq jobs log {job['id']};"
+                 f" taskq retry {key} runs it again next pass", machine=name, step=op.op, job=job["id"], rc=job["rc"])
 
 
 def plan(s, name, rs, st, now=None):
@@ -267,7 +246,6 @@ def plan(s, name, rs, st, now=None):
     now = now or time.time()
     mtq = s.get("taskq", {}).get(taskq.queue_host())
     L, keys = RM.conf(name)["label"], ST.keys_of(st, name)
-    code = st.get("bundle_since") or 0
     mine = [t for t in (mtq or {}).get("tasks", []) if t.get("worker") == name]
     acts, stuck = [], {}
     if not mtq or not mtq.get("enabled"):
@@ -284,192 +262,182 @@ def plan(s, name, rs, st, now=None):
     view = site_view(name, rs, st)  # half-done is judged on these entries (they carry ran), never on raw rs["tasks"]
     owned, refused = set(), RT.refused(st, name)
     mt = {t["key"]: t for t in mtq["tasks"]}
-    history, staging = {}, set()
-    for j in (s.get("jobs") or {}).get(M.hub()) or ():
-        if j["state"] == "lost" or j.get("to", name) != name:
-            continue
-        if running(j) and j.get("step") == "relay_stage":
-            staging.add(j.get("key"))
-        if j.get("claim_token") == (mt.get(j.get("key")) or {}).get("claim_token"):
-            history.setdefault(j["name"], []).append(j)
+    history = History((s.get("jobs") or {}).get(M.hub()) or (), mt, name, st.get("bundle_since") or 0)
 
-    def fetched(key, since, kept):
-        """A task finished over there whose results the store does not have: queue its fetch, wait while it runs, report a failed
-        one (kept: what stays as it is meanwhile) → the fetch job once it has succeeded, else None."""
-        ft, js = io_job(history, "relay_fetch", key, since)
-        retry = again(js, code, now)
-        if ft is None or retry:
-            acts.append(dict(op="fetch", key=key))
-        elif ft["state"] == "done":
-            return ft
-        elif failed(ft) and retry is False:
-            stuck[alert_id("relayfetch", key)] = job_failed(ft, f"fetching {key} from {L}", key, kept, name, "fetch")
+    def complaint(op, job, key, kept="claim kept"):
+        stuck[alert_id(op.alert, key)] = transfer_failure(op, job, name, L, key, kept)
+
+    def transfer(op, key, since, kept="claim kept"):
+        phase, job = history.status(op, key, since, now)
+        if phase is Phase.STUCK:
+            complaint(op, job, key, kept)
+        return phase, job
+
+    def act(op, key, **data):
+        return dict(op=op, key=key, **data)
+
+    def fetched(steps, key, since, kept):
+        phase, job = transfer(FETCH, key, since, kept)
+        if phase is Phase.START:
+            steps.append(act(FETCH.op, key))
+        elif phase is Phase.DONE:
+            return job
         return None
 
     def late(key, ft):
-        """Fetched, but the hub queue still does not show it as done after a while: report it."""
         if now - ft["ended"] > proto.FETCH_LATE:
             stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched and archived successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", job=ft["id"])
+
+    def placed_done(t, k, since, steps):
+        """Only the store's done marker authorizes dropping the remote results."""
+        key = t["key"]
+        ft, at = (history.last(op, key, since) for op in (FETCH, ARCHIVE))
+        beat = act("beat", key)
+        if running(ft) or running(at):
+            return [beat]
+        if failed(ft):
+            complaint(FETCH, ft, key)
+            return [beat]
+        if k:
+            steps.append(act("drop", key))
+        archived = at is not None and at["state"] == "done"
+        if ft is not None and not archived and S.archive_of(t.get("spec") or {}):
+            if failed(at):
+                complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
+                return [beat]
+            if not C.backup_down():
+                return [beat] + ([] if C.backup_down(s.get("ok")) else [act(ARCHIVE.op, key)])
+        return [act("release", key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)"))]
+
+    def assigned(t, key, k, a, steps):
+        since, tstate = t.get("since") or 0, t["state"]
+        beat = act("beat", key)
+        asked = False
+        if a:
+            ast = a["state"]
+            if k.get("claim_token") and t.get("claim_token") != k["claim_token"] and ast != "stopped":
+                stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} belongs to a previous claim; keeping its results there", state=ast)
+                return [beat]
+            at = taskq.fail_time(a.get("fail_tail")) if ast == proto.S_FAILED else None
+            asked = at is not None and events.retried(key, name, at)
+            if newer_tail(a.get("fail_tail"), t.get("fail_tail")) and not asked:
+                steps.append(act("failtail", key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
+        else:
+            ast = None
+        if tstate == "done":
+            return placed_done(t, k, since, steps)
+        if not a and k and k.get("dropped"):
+            return [act("drop", key, gone=True), act("release", key, why="remote task already removed")]
+        if tstate == "stopped" and ast != "done":
+            if a and ast != "stopped":
+                return [beat, act("rstop", key)]
+            if (not a and running(history.last(STAGE, key, since))) or (a and a.get("worker")):
+                return [beat]
+            if not a and k and k.get("claim_token") == t.get("claim_token"):
+                return [beat, act("abandon", key, token=k.get("claim_token"), staged=k.get("staged")), act("release", key, why="stopped before queueing")]
+            return [act("release", key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))]
+        if a is None:
+            why = None
+            rf = refused.get(key)
+            if rf and rf.get("bundle") == rs.get("bundle"):
+                why = f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles"
+            elif transfer(STAGE, key, since)[0] in (Phase.START, Phase.DONE):
+                why = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)]).get(key)
+                if not why and not in_use_by(st, name, key, keys, rt):
+                    return [beat, act(STAGE.op, key, nice=t["nice"])]
+            if why:
+                return ([act("drop", key, gone=True)] if key in keys else []) + [act("release", key, why=why)]
+            return [beat]
+
+        steps.append(beat)
+        if ast not in ("done", "failed", "bad") and a.get("nice") is not None and a["nice"] != t["nice"]:
+            steps.append(act("rnice", key, nice=t["nice"]))
+        if ast == "done" and not proto.worker_holds(a, now):
+            ft = fetched(steps, key, since, "claim kept")
+            if ft:
+                late(key, ft)
+        elif ast == "stopped":
+            steps.append(act("rresume", key))
+        elif ast == "input" and transfer(RESTAGE, key, a.get("input_since") or since)[0] in (Phase.START, Phase.DONE):
+            steps.append(act(RESTAGE.op, key))
+        elif ast == proto.S_BAD:
+            steps[-1] = act("drop", key)
+            return [act("release", key, why=f"the {L} queue cannot read its spec ({a.get('note')}); handed back to be sent again")]
+        elif ast == "failed":
+            if asked:
+                steps.append(act("forget", key, why="taskq retry", asked=True))
+            else:
+                failed_remote(t, a, key, steps)
+        return []
+
+    def failed_remote(t, a, key, steps):
+        ft = a.get("fail_tail") or {}
+        why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now)
+        due = taskq.retry_due(ft, done)
+        if due is not None and now >= due:
+            steps.append(act("forget", key, why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
+        elif due is None:
+            stuck[alert_id("site", name, "fail", key)] = alert(
+                f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
+                + (f" {'Reason' if why == taskq.tail_reason(dict(why=ft.get('why'))) else 'Last log line'}: {why}." if why else "")
+                + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to run it elsewhere: taskq move {key} --to <executor>",
+                state="failed", progress=bool(refill.site_progress(view.get(key))), failures=a.get("failures"), why=why or None, cls=cls,
+                retries=len(done))
+
+    def orphan(a, key, k, m, steps):
+        ast = a["state"]
+        if k is None:
+            stuck[alert_id("site", name, "orphan", key)] = alert(f"cannot map {key} in the {L} queue to a task (no placement record on the hub)", unknown=True, state=ast)
+        elif ast in ("claimed", "busy") or ast == "done" and (m or {}).get("claim_token") and m["state"] != "done":
+            stuck[alert_id("site", name, "orphan", key)] = alert(f"{L} has {key}, but the hub queue does not have it claimed there; compare the hub queue and the {L} queue",
+                                                                 unknown=False, state=ast, assigned=(m or {}).get("worker"))
+        elif ast == "done" and not (m and m["state"] == "done"):
+            if not proto.worker_holds(a, now):
+                ft = fetched(steps, key, k.get("staged") or 0, f"its results stay on {L}")
+                if ft:
+                    if m is None:
+                        steps.append(act("drop", key))
+                    else:
+                        late(key, ft)
+        elif m is None or m["state"] == "done" or m.get("worker") and m["worker"] != name:
+            steps.append(act("drop", key))
+        elif ast != "stopped":
+            steps.append(act("rstop", key))
+        elif m["state"] != proto.S_STOPPED and not m.get("worker") and not refill.site_progress(view.get(key)):
+            steps.append(act("drop", key))
+
     for t in mine:
-        n0 = len(acts)
+        key, steps = t["key"], []
         try:
-            key = t["key"]
             k = keys.get(key)
             a = rt.get(key) if k else None
-            asked = False
             if a:
                 owned.add(key)
-                if k.get("claim_token") and t.get("claim_token") != k["claim_token"] and a["state"] != "stopped":
-                    acts.append(dict(op="beat", key=key))
-                    stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} belongs to a previous claim; keeping its results there", state=a["state"])
-                    continue
-                at = taskq.fail_time(a.get("fail_tail")) if a["state"] == proto.S_FAILED else None
-                asked = at is not None and events.retried(key, name, at)
-                if newer_tail(a.get("fail_tail"), t.get("fail_tail")) and not asked:
-                    acts.append(dict(op="failtail", key=key, tail=dict(a["fail_tail"], machine=name), group=fail_group(t)))
-            if not a and k and k.get("dropped") and t["state"] != "done":
-                acts.extend([dict(op="drop", key=key, gone=True), dict(op="release", key=key, why="remote task already removed")])
-                continue
-            if t["state"] == "done":
-                ft, _ = io_job(history, "relay_fetch", key, t.get("since") or 0)
-                at, _ = io_job(history, "relay_archive", key, t.get("since") or 0)
-                if running(ft) or running(at):  # it is on the store, but fetch/archive is still running: wait
-                    acts.append(dict(op="beat", key=key))
-                    continue
-                # the hub queue says done: the store has it (the result itself, not the fetch record). Report fetch failures
-                if failed(ft):
-                    acts.append(dict(op="beat", key=key))
-                    stuck[alert_id("relayfetch", key)] = job_failed(ft, f"fetching {key} from {L}", key, "claim kept", name, "fetch")
-                    continue
-                if k:  # once the store has it, drop the remote task and results without waiting for archive (executor disks are only staging)
-                    acts.append(dict(op="drop", key=key))
-                want = ft is not None and S.archive_of(t.get("spec") or {})
-                archived = at is not None and at["state"] == "done"
-                if want and not archived:
-                    if failed(at):
-                        acts.append(dict(op="beat", key=key))
-                        stuck[alert_id("relayfetch", key)] = job_failed(at, f"archiving {key} to the backup machine", key,
-                                                                        f"it is on {M.hub()} and the claim is kept", name, "archive")
-                        continue
-                    if not C.backup_down():  # backup machine usable: the hub queues archive separately and releases only after success; if it is just unreachable this time, retry next pass
-                        acts.append(dict(op="beat", key=key))
-                        if not C.backup_down(s.get("ok")):
-                            acts.append(dict(op="archive", key=key))
-                        continue
-                acts.append(dict(op="release", key=key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)")))
-                continue
-            acts.append(dict(op="beat", key=key))
-            if t["state"] == "stopped" and not (a and a["state"] == "done"):
-                sg = None if a else io_job(history, "relay_stage", key, t.get("since") or 0)[0]
-                if a and a["state"] != "stopped":
-                    acts.append(dict(op="rstop", key=key))
-                elif running(sg):
-                    pass  # its staging has not ended (one waiting for the staging lock gives up within STAGE_POLL): keep the claim, so a task it still adds over there is stopped from here next pass
-                elif not (a and a.get("worker")):  # no longer claimed over there (or not staged yet)
-                    if not a and k and k.get("claim_token") == t.get("claim_token"):
-                        acts.append(dict(op="abandon", key=key, token=k.get("claim_token"), staged=k.get("staged")))
-                        acts.append(dict(op="release", key=key, why="stopped before queueing"))
-                    else:
-                        acts[-1] = dict(op="release", key=key, why="stopped (taskq.py stop)" + ("; remote results kept" if a else ""))
-                continue
-            if a and a["state"] not in ("done", "failed", "bad") and a.get("nice") is not None and a["nice"] != t["nice"]:
-                acts.append(dict(op="rnice", key=key, nice=t["nice"]))  # nice changed in the hub queue (set-nice): follow over there
-            since = t.get("since") or 0
-            if a is None:
-                sg, js = io_job(history, "relay_stage", key, since)
-                rf = refused.get(key)
-                retry = again(js, code, now)
-                if rf and rf.get("bundle") == rs.get("bundle"):
-                    acts[-1:] = ([dict(op="drop", key=key, gone=True)] if key in keys else []) + [dict(
-                        op="release", key=key, why=f"the {L} queue refused its spec ({rf.get('err')}); handed back until {L} switches bundles")]
-                elif sg is None or sg["state"] == "done" or retry:
-                    w = ws_waits([t], mtq, st, [k for k, x in rt.items() if x["state"] in (proto.S_FAILED, proto.S_BAD)]).get(key)
-                    if w:
-                        acts[-1:] = ([dict(op="drop", key=key, gone=True)] if key in keys else []) + [dict(op="release", key=key, why=w)]
-                    elif not in_use_by(st, name, key, keys, rt):
-                        acts.append(dict(op="stage", key=key, nice=t["nice"]))
-                elif failed(sg) and retry is False:
-                    stuck[alert_id("relaystage", key)] = job_failed(sg, f"staging {key} to {L}", key, "claim kept", name, "stage")
-                continue
-            ast = a["state"]
-            if ast == "done" and proto.worker_holds(a, now):
-                pass  # done marker exists but the worker still claims it: the command is still writing results, so only beat and fetch after release; an expired claim (worker died without releasing) fetches as usual
-            elif ast == "done":
-                ft = fetched(key, since, "claim kept")
-                if ft:
-                    late(key, ft)
-            elif ast == "stopped":
-                acts.append(dict(op="rresume", key=key))
-            elif ast == "input":  # remote side found missing inputs before starting (taskq.py missing): send what is not there, then clear the marker
-                sg, js = io_job(history, "relay_stage", key, a.get("input_since") or since)
-                retry = again(js, code, now)
-                if sg is None or sg["state"] == "done" or retry:
-                    acts.append(dict(op="restage", key=key))
-                elif failed(sg) and retry is False:
-                    stuck[alert_id("relaystage", key)] = job_failed(sg, f"restaging missing inputs for {key} to {L}", key, "claim kept", name, "restage")
-            elif ast == "failed" and asked:
-                acts.append(dict(op="forget", key=key, why="taskq retry", asked=True))
-            elif ast == "failed":
-                ft = a.get("fail_tail") or {}
-                why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now)
-                due = taskq.retry_due(ft, done)
-                if due is not None and now >= due:
-                    acts.append(dict(op="forget", key=key, why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))
-                elif due is None:
-                    stuck[alert_id("site", name, "fail", key)] = alert(
-                        f"{key} ({a['key']}) failed on {L} ({cls})" + (f" after {len(done)} automatic retries" if done else "") + "; claim kept."
-                        + (f" {'Reason' if why == taskq.tail_reason(dict(why=ft.get('why'))) else 'Last log line'}: {why}." if why else "")
-                        + f" taskq show {key} has the end of its log; once fixed: taskq retry {key}; to run it elsewhere: taskq move {key} --to <executor>",
-                        state="failed", progress=bool(refill.site_progress(view.get(key))), failures=a.get("failures"), why=why or None, cls=cls,
-                        retries=len(done))
-            elif ast == proto.S_BAD:
-                acts[-1] = dict(op="drop", key=key)
-                acts.append(dict(op="release", key=key, why=f"the {L} queue cannot read its spec ({a.get('note')}); handed back to be sent again"))
-        except Exception as e:  # noqa: BLE001  one task's error stays with it: its claim is kept (beat), the other tasks go on
-            del acts[n0:]
-            acts.append(dict(op="beat", key=t["key"]))
-            stuck[alert_id("site", name, "error", t["key"])] = alert(f"{t['key']} on {L}: planning it failed ({type(e).__name__}: {e}"[:300] + "); its claim is kept, the other tasks go on",
-                                                                   key=t["key"], error=f"{type(e).__name__}: {e}"[:300])
-    mk = {t["key"] for t in mine}
+            tail = assigned(t, key, k, a, steps)
+            acts.extend(steps + tail)
+        except Exception as e:  # noqa: BLE001
+            acts.append(act("beat", key))
+            error = f"{type(e).__name__}: {e}"[:300]
+            msg = f"{key} on {L}: planning it failed ({error}"[:300]
+            stuck[alert_id("site", name, "error", key)] = alert(msg + "); its claim is kept, the other tasks go on", key=key, error=error)
     for a in rs["taskq"]["tasks"]:
-        n0 = len(acts)
-        try:
-            if a["key"] in owned:
-                continue
-            real = a["key"] if a["key"] in keys else None
-            m = mt.get(real) if real else None
-            if real is None:
-                stuck[alert_id("site", name, "orphan", a["key"])] = alert(f"cannot map {a['key']} in the {L} queue to a task (no placement record on the hub)",
-                                                                          unknown=True, state=a["state"])
-            elif a["state"] in ("claimed", "busy") or a["state"] == "done" and (m or {}).get("claim_token") and m["state"] != "done":
-                stuck[alert_id("site", name, "orphan", real)] = alert(f"{L} has {real}, but the hub queue does not have it claimed there; compare the hub queue and the {L} queue",
-                                                                      unknown=False, state=a["state"], assigned=(m or {}).get("worker"))
-            elif a["state"] == "done" and not (m and m["state"] == "done"):
-                # finished here, but the hub queue no longer has it on this machine (released, assigned elsewhere or removed) and does
-                # not show it as done: its results exist only here, so fetch them first; they are dropped once the store has them
-                if not proto.worker_holds(a, now):  # a worker still holding it is still writing results
-                    ft = fetched(real, keys[real].get("staged") or 0, f"its results stay on {L}")
-                    if ft and m is None:  # not in the hub queue (nothing will show it as done): the fetch verified what it placed
-                        acts.append(dict(op="drop", key=real))
-                    elif ft:
-                        late(real, ft)
-            elif m is None or m["state"] == "done" or m.get("worker") and m["worker"] != name:  # done, or assigned to another executor: drop
-                acts.append(dict(op="drop", key=real))
-            elif a["state"] != "stopped":
-                acts.append(dict(op="rstop", key=real))
-            elif m["state"] != proto.S_STOPPED and not m.get("worker") and not refill.site_progress(view.get(real)):
-                acts.append(dict(op="drop", key=real))  # resumed in the hub queue unassigned, stopped over there with no progress → drop
-        except Exception as e:  # noqa: BLE001  one remote task's error stays with it
-            del acts[n0:]
-            stuck[alert_id("site", name, "error", a.get("key"))] = alert(f"{a.get('key')} in the {L} queue: planning it failed ({type(e).__name__}: {e}"[:300] + "); the other tasks go on",
-                                                                       key=a.get("key"), error=f"{type(e).__name__}: {e}"[:300])
+        key, steps = a.get("key"), []
+        if key not in owned:
+            try:
+                orphan(a, a["key"], keys.get(key), mt.get(key), steps)
+                acts.extend(steps)
+            except Exception as e:  # noqa: BLE001
+                error = f"{type(e).__name__}: {e}"[:300]
+                msg = f"{key} in the {L} queue: planning it failed ({error}"[:300]
+                stuck[alert_id("site", name, "error", key)] = alert(msg + "); the other tasks go on", key=key, error=error)
+    mk = {t["key"] for t in mine}
     for real, k in keys.items():  # remote task dropped but paths left (drop_remote recorded dropped): remove them again
         if real in mk or real in rt:
             continue
         if k.get("dropped"):
             acts.append(dict(op="drop", key=real, gone=True))
-        elif k.get("claim_token") and k.get("staged") and real not in staging:
+        elif k.get("claim_token") and k.get("staged") and real not in history.staging:
             # A claim may have gone away after placement but before remote add.
             acts.append(dict(op="abandon", key=real, token=k["claim_token"], staged=k["staged"]))
     bad = auto_drain(name, now, {x["key"]: dict(cls=proto.fail_class(x["tail"]), group=x.get("group")) for x in acts if x["op"] == "failtail"})
@@ -747,12 +715,12 @@ def execute(name, acts, s, run_add=None, stuck=None):
     L, msgs = RM.conf(name)["label"], []
     stuck = {} if stuck is None else stuck
     raw_add = run_add or refill.add
-    what = dict(relay_stage="staging", relay_fetch="fetch", relay_archive="archive")
 
     rows = {t["key"]: t for t in (s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks", [])}
     tokens = {k: t["claim_token"] for k, t in rows.items() if t.get("worker") == name and t.get("claim_token")}
 
-    def add(step, k, args, lab):
+    def add(op, k, args, lab):
+        step = op.step
         meta = {}
         if token := tokens.get(k):
             meta["claim_token"] = token
@@ -763,7 +731,8 @@ def execute(name, acts, s, run_add=None, stuck=None):
         except jobs.Busy:
             return "it was running already"
         except Exception as e:  # noqa: BLE001
-            stuck[alert_id("relayadd", name, step, k)] = alert(f"{k} for {L}: could not start the {what[step]} job on {M.hub()} ({RM.err_tail(str(e), 200)}); will retry next pass",
+            doing = "staging" if op.verb == "stage" else op.verb
+            stuck[alert_id("relayadd", name, step, k)] = alert(f"{k} for {L}: could not start the {doing} job on {M.hub()} ({RM.err_tail(str(e), 200)}); will retry next pass",
                                                                 machine=name, step=step, key=k)
             raise
 
@@ -781,28 +750,28 @@ def execute(name, acts, s, run_add=None, stuck=None):
         elif rc:
             lost.update(beats)
             msgs.append(f"could not renew the claim for {L} ({RM.err_tail(out + err, 150)})")
-    kept = set()  # not removed over there: do not release in the hub queue (another executor would claim it and run it in two places)
+    kept = set()  # failed remote removals: releasing could run the same task in two places
     for a in acts:
-        k = a["key"]
-        if a["op"] == "beat" or k in lost or a.get("after_drop") in (kept | lost):
+        k, op = a["key"], a["op"]
+        if op == "beat" or k in lost or (prior := a.get("after_drop")) in kept or prior in lost:
             continue
         try:
             token = tokens.get(k)
             RT.check_claim(name, k, token)
-            if a["op"] == "release" and k in kept:
+            if op == "release" and k in kept:
                 msgs.append(f"{k} was not removed from {L}; not releasing yet")
-            elif a["op"] == "release":
+            elif op == "release":
                 guard = f" --token {shlex.quote(token)}" if token else ""
                 r = master(f"release --worker {name}{guard} -- {shlex.quote(k)}")
-                msgs.append(f"{L} released {k}: {a['why']}" if r and r[0] == 0 else f"{L} failed to release {k}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
-            elif a["op"] == "failtail":
+                msgs.append(f"{L} released {k}: {a['why']}" if r and r[0] == 0 else f"{L} failed to release {k}: {RM.queue_error(r)}")
+            elif op == "failtail":
                 if not taskq.write_fail_tail(k, a["tail"]):
                     msgs.append(f"could not record {k}'s failure on {L} in the hub queue")
                     continue
                 why, cls = taskq.tail_reason(a["tail"]), proto.fail_class(a["tail"])
                 events.add("relay", f"{k} failed on {L} ({cls})" + (f": {why}" if why else ""), kind=proto.EV_FAILED, key=k, site=name,
                            data=dict(why=why or None, cls=cls, group=a.get("group")))
-            elif a["op"] == "drain":
+            elif op == "drain":
                 try:
                     switches.put("drain", name, "soft", why_=a["why"], who=proto.DRAIN_BY)
                 except (OSError, ValueError) as e:
@@ -812,31 +781,25 @@ def execute(name, acts, s, run_add=None, stuck=None):
                 sw, sst = push_switches(name, None, False, now=True)
                 msgs += sw
                 stuck.update(sst)
-            elif a["op"] == "take":
+            elif op == "take":
                 token = os.urandom(12).hex()
                 r = master(f"take --worker {name} --token {token} -- {shlex.quote(k)}")
                 if r is None or r[0]:
-                    msgs.append(f"{L} did not claim {k}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
+                    msgs.append(f"{L} did not claim {k}: {RM.queue_error(r)}")
                     continue
                 msgs.append(f"{L} claimed {k} (nice {a['nice']})")
                 tokens[k] = token
                 if k in rows:
                     rows[k].update(worker=name, assigned=name, state="claimed", claim_token=token)
-                a = dict(a, op="stage")
-            if a["op"] in ("stage", "restage"):
-                doing = f"{'restage of missing inputs' if a['op'] == 'restage' else 'staging'} for {k} to {L}"
-                job = add("relay_stage", k, f"stage {name} {shlex.quote(k)} " + ("--no-add" if a["op"] == "restage" else f"--nice {int(a['nice'])}"), doing)
-                msgs.append(f"started {doing} ({job})")
-            elif a["op"] == "fetch":
-                job = add("relay_fetch", k, f"fetch {name} {shlex.quote(k)}", f"fetch of {k} from {L}")
-                msgs.append(f"{k} is done on {L}; started its fetch ({job})")
-            elif a["op"] == "archive":
-                job = add("relay_archive", k, f"archive {shlex.quote(k)}", f"archive of {k} from {L}")
-                msgs.append(f"started the archive of {k} from {L} ({job})")
-            elif a["op"] == "abandon":
+                op = STAGE.op
+            if transfer := TRANSFERS.get(op):
+                doing = transfer.doing.format(key=k, label=L)
+                job = add(transfer, k, transfer.command(name, k, a), doing)
+                msgs.append(transfer.started.format(key=k, label=L, doing=doing, job=job))
+            elif op == "abandon":
                 RT.abandon(name, k, a["token"], a["staged"])
                 msgs.append(f"retired an unqueued stage of {k} on {L}")
-            elif a["op"] == "drop":
+            elif op == "drop":
                 try:
                     err = RT.drop_remote(name, k, gone=a.get("gone"))
                 except RT.PathsLeft as e:  # task already dropped and cannot run again: release as usual, remove paths next pass
@@ -847,33 +810,34 @@ def execute(name, acts, s, run_add=None, stuck=None):
                     kept.add(k)
                 else:
                     msgs.append(f"dropped the task and results for {k} on {L}")
-            elif a["op"] == "envbuild":
+            elif op == "envbuild":
                 import envs_cli
                 try:
                     jid = raw_add(proto.ENV_BUILD, name, envs_cli.command(name, a["envs"]), name, f"build of {k} on {L}", envs=a["envs"])
                     msgs.append(f"started the build of {k} on {L} for the tasks that need it ({M.hub()} job {jid})")
                 except jobs.Busy:
                     msgs.append(f"an env build for {L} is running; {k} waits for it")
-            elif a["op"] == "rnice":
-                r = RM.rtq(name, f"set-nice --nice {int(a['nice'])} -- {shlex.quote(k)}")
-                msgs.append(f"{k} on {L} set to nice {a['nice']}" if r and r[0] == 0 else f"could not change nice for {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
-            elif a["op"] == "forget":
+            elif op == "forget":
                 r = RM.rtq(name, f"forget -- {shlex.quote(k)}")
                 if r and r[0] == 0:
                     taskq.ST().drop("failtail", k)
                     msgs.append(f"cleared the failure record of {k} on {L} so it runs again there ({a['why']})")
                     events.add("relay", f"{k} retried on {L}: {a['why']}", kind=None if a.get("asked") else proto.EV_RETRY, key=k, site=name)
                 else:
-                    msgs.append(f"could not clear the failure record of {k} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
-            elif a["op"] in ("rstop", "rresume"):
-                if token and a["op"] == "rresume":
+                    msgs.append(f"could not clear the failure record of {k} on {L}: {RM.queue_error(r)}")
+            elif op in ("rstop", "rresume", "rnice"):
+                if token and op == "rresume":
                     ST.update_state(lambda st: ST.keys_of(st, name)[k].update(claim_token=token), "keys")
-                r = RM.rtq(name, ("stop --why stopped-from-hub-queue -- " if a["op"] == "rstop" else "resume -- ") + shlex.quote(k))
-                what = "stopped" if a["op"] == "rstop" else "resumed"
-                msgs.append(f"{what} {k} on {L}" if r and r[0] == 0 else f"failed to set {k} {what} on {L}: {RM.err_tail((r or [0, 'ssh unreachable'])[1], 150)}")
+                if op == "rnice":
+                    cmd, ok, bad = f"set-nice --nice {int(a['nice'])}", f"{k} on {L} set to nice {a['nice']}", f"could not change nice for {k} on {L}"
+                else:
+                    cmd, what = ("stop --why stopped-from-hub-queue", "stopped") if op == "rstop" else ("resume", "resumed")
+                    ok, bad = f"{what} {k} on {L}", f"failed to set {k} {what} on {L}"
+                r = RM.rtq(name, f"{cmd} -- {shlex.quote(k)}")
+                msgs.append(ok if r and r[0] == 0 else f"{bad}: {RM.queue_error(r)}")
         except Exception as e:  # noqa: BLE001
-            msgs.append(f"{a['op']} {k} on {L} failed: {e}")
-            if a["op"] in ("drop", "abandon"):
+            msgs.append(f"{op} {k} on {L} failed: {e}")
+            if op in ("drop", "abandon"):
                 kept.add(k)
     return msgs
 
@@ -1261,68 +1225,59 @@ def main(argv):
     if argv[:1] == ["jobs"]:
         return jobs_main(f"{ap.prog} jobs", argv[1:])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("stage", help="stage inputs and add to the remote queue")
-    p.add_argument("name")
-    p.add_argument("key")
-    p.add_argument("--nice", type=int)
-    p.add_argument("--no-add", action="store_true")
-    p.add_argument("--token")
-    p = sub.add_parser("fetch", help="fetch a finished task, verify it and put it in the store data dir")
-    p.add_argument("name")
-    p.add_argument("key")
-    p.add_argument("--token")
-    p = sub.add_parser("archive", help="back up this task's store results to the backup machine and verify")
-    p.add_argument("key")
-    p.add_argument("--token")
-    p = sub.add_parser("bundle", help="push the wanted bundle and switch current (an executor, or a store/hub with a root)")
-    p.add_argument("name")
-    p = sub.add_parser("status", help="remote queue, disk, code and jobs")
-    p.add_argument("name")
-    p = sub.add_parser("resend", help="replace staged tasks' specs in the remote queue with the hub's current ones")
-    p.add_argument("name")
+    for op in (STAGE, FETCH, ARCHIVE):
+        op.arguments(sub.add_parser(op.op, help=op.help))
+    for name, text in [
+        ("bundle", "push the wanted bundle and switch current (an executor, or a store/hub with a root)"),
+        ("status", "remote queue, disk, code and jobs"),
+        ("resend", "replace staged tasks' specs in the remote queue with the hub's current ones"),
+    ]:
+        sub.add_parser(name, help=text).add_argument("name")
     a = ap.parse_args(argv)
     if getattr(a, "name", None):
         a.name = machine_name.key(a.name)
-    why = C.format_problem() if a.cmd in ("stage", "fetch", "archive") else None
-    if why:  # hub IO jobs: not on state in another format (taskq self migrate first)
+    op = TRANSFERS.get(a.cmd)
+    if op and (why := C.format_problem()):
         print(f"{ap.prog} {a.cmd}: not run: {why}", file=sys.stderr)
         return 1
-    if a.cmd == "archive":
-        try:
-            RT.check_claim(None, a.key, a.token)
-            RT.archive(a.key)
-        except (RelayError, S.SpecError, RuntimeError) as e:
-            print(f"{ap.prog} archive {a.key}: {e}", file=sys.stderr)
-            return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
-        return 0
-    if a.cmd == "bundle" and a.name in code_only():
-        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
     if a.cmd == "status":
         return status_cmd(ap.prog, a.name)
-    if not M.is_exec(a.name):
+    if a.cmd == "bundle" and a.name in code_only():
+        return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
+    if op is not ARCHIVE and not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
-        return 2 if a.cmd == "stage" else proto.EXIT["gone"]
-    if a.cmd in ("stage", "fetch"):
-        if a.cmd == "stage" and a.nice is None and not a.no_add:
-            ap.error("--nice is required (or use --no-add)")
-        if a.cmd == "stage":
-            signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
-        try:
-            if a.cmd == "fetch":
-                RT.fetch(a.name, a.key, token=a.token)
-            else:
-                RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
-        except (RelayError, S.SpecError, RuntimeError, OSError, subprocess.SubprocessError) as e:
-            if a.cmd == "stage":
-                print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)
-                return 1
-            print(f"{ap.prog} {a.cmd} {a.name}: {e}", file=sys.stderr)
-            return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
-    elif a.cmd == "bundle":
+        return 2 if op is STAGE else proto.EXIT["gone"]
+    if op:
+        return transfer_cmd(ap, op, a)
+    if a.cmd == "bundle":
         rs = remote_status(a.name)
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, (rs or {}).get("bundle"), claim_times(rs)))
-    elif a.cmd == "resend":
-        RT.resend(a.name)
+    RT.resend(a.name)
+    return 0
+
+
+def transfer_cmd(ap, op, a):
+    if op is STAGE:
+        if a.nice is None and not a.no_add:
+            ap.error("--nice is required (or use --no-add)")
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+    try:
+        if op is ARCHIVE:
+            RT.check_claim(None, a.key, a.token)
+            RT.archive(a.key)
+        elif op is FETCH:
+            RT.fetch(a.name, a.key, token=a.token)
+        else:
+            RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
+    except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:
+        if op is STAGE:
+            print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
+        if op is ARCHIVE and isinstance(e, (OSError, subprocess.SubprocessError)):
+            raise  # archive has historically not rewritten these
+        target = a.key if op is ARCHIVE else a.name
+        print(f"{ap.prog} {a.cmd} {target}: {e}", file=sys.stderr)
+        return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
     return 0
 
 

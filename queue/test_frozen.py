@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Read submitted definitions without reloading plugins, defaults or queue tasks of the same name."""
 import json
-import os
 import sys
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 fixture.use()
 
 import db as D  # noqa: E402

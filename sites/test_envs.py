@@ -11,12 +11,10 @@ wheelhouse, then build them and a venv on the Python env offline.
 import copy
 import glob
 import hashlib
-import io
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -171,7 +169,6 @@ ok("states: building, building for a long time", st["base"] == "building" and st
 ok("unreachable or the read failed → None", E.states("tsite", run_op=failed) is None)
 
 # ---------- taskq site env: one hub job per machine; --wait builds here, base envs first ----------
-import contextlib  # noqa: E402
 import envs_cli  # noqa: E402
 import jobs  # noqa: E402
 
@@ -182,15 +179,11 @@ def cli(*argv, states=None, build=None, add=None):
     E.states = lambda name, run=None: dict(states) if states is not None else None
     E.build = build or (lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")))
     refill.add = add or (lambda *a: (_ for _ in ()).throw(AssertionError("started a job")))
-    out = io.StringIO()
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = envs_cli.main(list(argv))
-    except SystemExit as e:
-        rc = e.code
+        rc, out, _ = fixture.capture(envs_cli.main, list(argv), combined=True, exit_code=True)
+        return rc, out
     finally:
         E.states, E.build, refill.add = save
-    return rc, out.getvalue()
 
 
 adds = []
@@ -363,17 +356,6 @@ def tiny_wheel(d, name="tinypkg", ver="0.1"):
     return fn
 
 
-def tarball(path, mode, members):
-    """A tar archive (mode w:gz / w:bz2) of {name: text}, every file executable → path."""
-    with tarfile.open(path, mode) as t:
-        for n, txt in members.items():
-            b = txt.encode()
-            ti = tarfile.TarInfo(n)
-            ti.size, ti.mode = len(b), 0o755
-            t.addfile(ti, io.BytesIO(b))
-    return path
-
-
 def put(wh, p):
     """Put a file into the wheelhouse (<first two>/<sha256>) → the common fields of a lock entry."""
     h = sha(p)
@@ -411,8 +393,10 @@ whl, bwhl, bwhl2 = tiny_wheel(WD), tiny_wheel(WD, "basepkg", "1.0"), tiny_wheel(
 ok("wheel file name: the local version becomes the metadata version, nothing else changes", E.wheel_name(dict(fn="m_s-2.3.0+cu12torch2.5-cp311-cp311-linux_x86_64.whl", version="2.3.0"))
    == "m_s-2.3.0-cp311-cp311-linux_x86_64.whl" and E.wheel_name(dict(fn="a-1.0-py3-none-any.whl", version="1.0")) == "a-1.0-py3-none-any.whl"
    and E.wheel_name(dict(fn="x-1.0.conda", version="1.0")) == "x-1.0.conda")
-pyt = tarball(f"{LD}/cpython-3.12.0+20990101-x86_64-unknown-linux-gnu-install_only.tar.gz", "w:gz", {"python/bin/python3": FAKE_PY})
-mmt = tarball(f"{LD}/micromamba-9.9.9-0.tar.bz2", "w:bz2", {"bin/micromamba": FAKE_MM, "info/index.json": "{}\n"})
+pyt = fixture.write(f"{LD}/cpython-3.12.0+20990101-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                    fixture.tar_bytes([("python/bin/python3", FAKE_PY)], "w:gz"))
+mmt = fixture.write(f"{LD}/micromamba-9.9.9-0.tar.bz2",
+                    fixture.tar_bytes([("bin/micromamba", FAKE_MM), ("info/index.json", "{}\n")], "w:bz2"))
 pkg = f"{LD}/fake-1.0-0.conda"
 open(pkg, "wb").write(b"not really a conda package")
 pye = dict(put(WH, pyt), version="3.12.0", release="20990101")

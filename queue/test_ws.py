@@ -21,9 +21,7 @@ queue is a temp state dir and taskq.py add really runs.
      --env: a CPU step with no env; bin/taskq leaves the value of --env as typed.
     python3 queue/test_ws.py
 """
-import contextlib
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -32,8 +30,7 @@ import time
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 fixture.use()
 os.environ["HOME"] = fixture.tmpdir()
 DATA = os.path.realpath(fixture.tmpdir())
@@ -98,10 +95,8 @@ def refused(path, data=DATA):
 
 
 def submit(*argv):
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = ws.submit([str(a) for a in argv])
-    return rc, out.getvalue() + err.getvalue()
+    rc, out, err = fixture.capture(ws.submit, list(map(str, argv)))
+    return rc, out + err
 
 
 def queue():

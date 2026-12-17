@@ -9,11 +9,12 @@ import os
 import shutil
 import subprocess
 import sys
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 fixture.use()
 sys.path.insert(0, HERE)
@@ -31,6 +32,7 @@ F = [10, 5 * 10 ** 9]
 
 
 ok = fixture.passed
+raises = TestCase().assertRaisesRegex
 
 
 def test_plan():
@@ -91,27 +93,18 @@ def test_scan(tmp):
     refused(tmp, "holds the workspace")
     os.makedirs(os.path.join(tmp, ".hid", "k"), exist_ok=True)
     refused(os.path.join(tmp, ".hid", "k"), "hidden path")
-    try:
+    with raises(W.Unsent, "no workspace dir"):
         W.scan(os.path.join(tmp, "none"))
-        raise AssertionError("a missing workspace dir should be refused")
-    except W.Unsent as e:
-        assert "no workspace dir" in str(e), e
     ok("scan: a link to .taskq, to a dir holding the workspace, to a hidden path, or dangling is refused with the way out; a missing workspace dir too")
     os.symlink("../x.txt", os.path.join(ds, "d", "again.txt"))
     os.symlink("..", os.path.join(ds, "d", "up"))
-    try:
+    with raises(W.Unsent, "loop"):
         W.tree(ds)
-        raise AssertionError("a link loop should be refused")
-    except W.Unsent as e:
-        assert "loop" in str(e), e
     os.remove(os.path.join(ds, "d", "up"))
     assert W.tree(ds) == [("d/again.txt", os.path.join(ds, "x.txt")), ("d/y.txt", os.path.join(ds, "d/y.txt")), ("x.txt", os.path.join(ds, "x.txt"))]
     os.symlink("gone.txt", os.path.join(ds, "dangle"))
-    try:
+    with raises(W.Unsent, "does not exist"):
         W.tree(ds)
-        raise AssertionError("a dangling link inside a linked dir should be refused")
-    except W.Unsent as e:
-        assert "does not exist" in str(e), e
     ok("tree (a linked dir): every file, links followed to their real files; a loop or a dangling link inside is refused")
 
 
@@ -167,6 +160,22 @@ class Rig:
                            input=json.dumps(dict(data=self.D, frm=self.M.hub(), spec=self.sp, items=it if items is None else items,
                                                  links=ln if links is None else links)))
         return r.returncode, S.json_in(r.stdout), r.stderr
+
+    def pull_during(self, edit):
+        """Copy the actual listed files, then change workspace state before the store commits."""
+        items, links = self.listing()
+
+        def pull(frm, src, dest, todo):
+            for rel, *_ in todo:
+                p = os.path.join(dest, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                shutil.copy2(os.path.join(self.copy, rel), p)
+            edit()
+            return []
+
+        args = dict(items=items, links=links, frm=self.M.hub())
+        with patch.object(SO, "root", return_value=self.tmp), patch.object(SO, "reach", return_value=self.tmp):
+            return SO.pull_ws(args, self.D, self.sp, S, SimpleNamespace(pull=pull))
 
     def text(self, rel):
         with open(os.path.join(self.ws, rel)) as f:
@@ -278,31 +287,20 @@ def test_workspace_files(tmp):
 
 
 def test_fetch_edits(tmp):
-    from types import SimpleNamespace
     g = Rig(tmp, "edits", True)
     g.send({"out": "old", "remove": "old", "rename": "old"})
     g.put(g.copy, "out", "result")
     g.put(g.copy, "rename", "another result")
     os.remove(os.path.join(g.copy, "remove"))
     g.put(g.copy, WS.done_rel(1), "")
-    items, links = g.listing()
-    args = dict(items=items, links=links, frm=g.M.hub())
 
-    def pull(frm, src, dest, todo):
-        for r, *_ in todo:
-            os.makedirs(os.path.dirname(os.path.join(dest, r)), exist_ok=True)
-            shutil.copy2(os.path.join(g.copy, r), os.path.join(dest, r))
+    def edit():
         g.put(g.ws, "out", "saved")
         g.put(g.ws, "remove", "saved")
         os.rename(os.path.join(g.ws, "rename"), os.path.join(g.ws, "moved"))
-        return []
 
-    with patch.object(SO, "root", return_value=tmp), patch.object(SO, "reach", return_value=tmp):
-        try:
-            SO.pull_ws(args, g.D, g.sp, S, SimpleNamespace(pull=pull))
-            raise AssertionError("changed workspace should force a new plan")
-        except SO.Bad as e:
-            assert "changed" in str(e), e
+    with raises(SO.Bad, "changed"):
+        g.pull_during(edit)
     assert g.text("out") == g.text("remove") == "saved" and g.text("moved") == "old"
     assert g.text(os.path.join(P.WS_IN, "out")) == "result" and WS.done_rel(1) not in g.files()
     side = W.beside("out", g.M.hub())
@@ -337,26 +335,13 @@ def test_shape(tmp):
 
 
 def test_changed_instance(tmp):
-    from types import SimpleNamespace
     g = Rig(tmp, "instance", True)
     g.send({"code": "old"})
     g.put(g.copy, "code", "new result")
     g.put(g.copy, WS.done_rel(1), "")
-    items, links = g.listing()
-
-    def replace_sent(frm, src, dest, todo):
-        for r, *_ in todo:
-            os.makedirs(os.path.dirname(os.path.join(dest, r)), exist_ok=True)
-            shutil.copy2(os.path.join(g.copy, r), os.path.join(dest, r))
-        W.write_sent(g.ws, 2, g.M.hub(), [])
-        return []
-
-    with patch.object(SO, "root", return_value=tmp), patch.object(SO, "reach", return_value=tmp):
-        try:
-            SO.pull_ws(dict(items=items, links=links, frm=g.M.hub()), g.D, g.sp, S, SimpleNamespace(pull=replace_sent))
-            raise AssertionError("the sent list changed")
-        except SO.Bad as e:
-            assert P.WS_SENT in str(e) and "changed" in str(e), e
+    with raises(SO.Bad, "changed") as exc:
+        g.pull_during(lambda: W.write_sent(g.ws, 2, g.M.hub(), []))
+    assert P.WS_SENT in str(exc.exception), exc.exception
     assert g.text("code") == "old" and W.read_sent(g.ws)["step"] == 2 and WS.done_rel(1) not in g.files()
     key = g.sp["key"]
     os.remove(os.path.join(g.copy, WS.done_rel(1)))
@@ -377,7 +362,6 @@ def test_changed_instance(tmp):
 
 
 def test_fetch(tmp):
-    from unittest.mock import Mock
     g = Rig(tmp, "retry", True)
     inbox = os.path.join(g.ws, P.WS_IN)
     _, n, mt = g.put(inbox, "ok", "cached", 1000)
@@ -395,11 +379,8 @@ def test_fetch(tmp):
     assert os.listdir(inbox) == ["ok"]
     shutil.rmtree(inbox)
     os.symlink(g.X, inbox)
-    try:
+    with raises(SO.Bad, "inbox"):
         SO.fetch(remote, "site", "data", inbox, {})
-        raise AssertionError("symlinked inbox accepted")
-    except SO.Bad as e:
-        assert "inbox" in str(e)
     assert os.listdir(g.X) == ["outside"]
     ok("partial fetch reuses only matching files and never follows a stale inbox link")
 

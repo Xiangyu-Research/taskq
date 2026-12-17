@@ -24,6 +24,7 @@ Temp dirs only; no real task runs (run_task.sh is replaced by a script that exit
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -32,13 +33,13 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 BIN = os.path.join(CORE, "bin", "taskq")
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 fixture.use()
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 
+PREVIOUS = "2d1d9439edb6525d292ebccd967af639850a7bc5"  # immediately before queue edit consolidation
 OLD = "f2abd7a2db5ce7204d9e2ac9c824690b581b2fcd"  # the format 7 cutover (12-01): self migrate --apply moved every executor to a bundle at least this new
 
 # ---------------- pinned: written here on purpose, not read from proto.py ----------------
@@ -58,18 +59,14 @@ HANDOFF_V = 1  # the handoff an old consumer gives the new one on a bundle switc
 
 T = fixture.tmpdir(prefix="test_compat_")
 PROJ = os.path.join(T, "proj")
-os.makedirs(PROJ)
-with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\n')
+fixture.write(os.path.join(PROJ, ".taskq.toml"), f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\n')
 MACHINE = "site-slurm"  # the queue is this executor's own queue (R/queue); the name exists in the old test config too
-RUN_TASK = os.path.join(T, "run_task_stub.sh")  # stands in for run_task.sh: the worker starts it, it exits at once
-with open(RUN_TASK, "w") as f:
-    f.write("#!/bin/bash\nexit 0\n")
+RUN_TASK = fixture.write(os.path.join(T, "run_task_stub.sh"), "#!/bin/bash\nexit 0\n")
 
 # A worker without its main loop: the given core's consume.Worker, its queue methods called step by step. argv: queue dir of that
 # core, the taskq.py its tq / claim call, steps (JSON). Prints one line "@@RESULT <JSON>": one result per step.
 DRIVER = r'''
-import json, os, sys
+import inspect, json, os, sys
 qdir, taskq_py, steps = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 sys.path.insert(0, qdir)
 import consume as C
@@ -80,6 +77,15 @@ w.W, w.device, w.envs = os.environ["COMPAT_WORKER"], "cpu", "base,alt"
 w.task_cpus, w.mem_mb, w.slots, w.gpu_gb, w.tag_each, w.PATIENCE = 2, 4096, 2, 8.0, True, 0
 w.tok, w.later, w.excl, w.fail_at, w.runs, w.zomb, w.plugins, w.bad = {}, {}, [], [], {}, {}, [], set()
 w.idle_since, w.own, w.FAIL_RETRY, w.EARLY_FAIL, w.FAIL_WINDOW, w.MAX_OWN_FAIL = 0, 0, 1800, 600, 3600, 2
+explicit = "token" in inspect.signature(w.tq).parameters
+
+def lease(r):
+    w.tok[r.key] = r.token if explicit else w.tok.get(r.key)
+    return [r.key, w.tok[r.key]]
+
+def opts(key):
+    return {"token": w.tok.get(key)} if explicit else {}
+
 res = []
 for st in steps:
     m, a = st[0], st[1:]
@@ -88,13 +94,13 @@ for st in steps:
         if rc == 0:
             w.start(out, a[0])
             r = list(w.runs.values())[-1]
-            res.append([rc, r.key, w.tok.get(r.key)])
+            res.append([rc, *lease(r)])
         else:
             res.append([rc, out, err[-300:]])
     elif m == "tq":
-        res.append(w.tq(*a, quiet=True))
+        res.append(w.tq(*a, quiet=True, **opts(a[1])))
     elif m == "fail":
-        res.append(w.fail(a[0], a[1], 99999))
+        res.append(w.fail(a[0], a[1], 99999, **opts(a[0])))
     elif m == "token":
         w.tok[a[0]] = a[1]
         res.append(None)
@@ -106,15 +112,13 @@ for st in steps:
     elif m == "adopt":
         os.environ["TASKQ_HANDOFF"] = a[0]
         w.adopt()
-        res.append([[r.key, w.tok.get(r.key)] for r in w.runs.values()])
+        res.append([lease(r) for r in w.runs.values()])
 for r in w.runs.values():
     if getattr(r, "proc", None):
         r.proc.wait()
 print("@@RESULT " + json.dumps(res))
 '''
-DRIVER_PY = os.path.join(T, "driver.py")
-with open(DRIVER_PY, "w") as f:
-    f.write(DRIVER)
+DRIVER_PY = fixture.write(os.path.join(T, "driver.py"), DRIVER)
 
 
 ok = fixture.ok
@@ -141,9 +145,8 @@ def marked(out):
 
 def new_queue(name):
     q, data = os.path.join(T, name, "q"), os.path.join(T, name, "data")
-    os.makedirs(q)
     os.makedirs(data)
-    open(os.path.join(q, "tasks.jsonl"), "w").close()  # an executor's queue (setup creates it)
+    fixture.write(os.path.join(q, "tasks.jsonl"))  # this is what executor setup leaves
     return q, data
 
 
@@ -158,9 +161,9 @@ def add(core, q, data, *keys):
         assert a.returncode == 0, (core, a.stdout[-300:], a.stderr[-500:])
 
 
-def status(core, q, data):
+def status(core, q, data, **kw):
     """core's taskq.py status --json -> (whole object, {key: task})."""
-    r = run([os.path.join(core, "queue", "taskq.py"), "status", "--json"], env_for(core, q, data))
+    r = run([os.path.join(core, "queue", "taskq.py"), "status", "--json"], env_for(core, q, data, **kw))
     js = marked(r.stdout)
     assert r.returncode == 0 and len(js) == 1, (core, r.returncode, r.stdout[-300:], r.stderr[-500:])
     return js[0], {t["key"]: t for t in js[0]["tasks"]}
@@ -302,7 +305,7 @@ def have(commit):
 
 
 def unpack(commit):
-    d = os.path.join(T, "old")
+    d = os.path.join(T, commit)
     os.makedirs(d)
     tar = subprocess.run(["git", "-C", CORE, "archive", "--format=tar", commit, "queue", "sites", "sync", "monitor", "bin"],
                          capture_output=True, check=True).stdout
@@ -380,21 +383,20 @@ def old_core_tests(OLDC):
        res[0][:2] == [0, "ot/a"] and res[1] == 0 and res[3][:2] == [0, "ot/b"] and res[4] == 0 and st["ot/a"]["failures"] == 1
        and st["ot/b"]["worker"] is None and not gone)
 
-    # --- bundle switch: old consumer hands over to the current one, and back (rollback)
     q, d = new_queue("handoff")
     add(CORE, q, d, "ho/a", "ho/b")
-    res = drive(OLDC, OLDC, q, d, "hw", [["claim", "hw-1"], ["handoff"]])
-    h = res[1]
-    res = drive(CORE, CORE, q, d, "hw", [["adopt", h], ["tq", "beat", "ho/a", "--strict"], ["tq", "release", "ho/a"]])
-    _, st = status(CORE, q, d)
-    ok("old consumer's handoff -> current consume.py adopts the task with its token, beats (0) and releases (0) the old taskq.py's claim",
-       res[0] and [k for k, _ in res[0]] == ["ho/a"] and res[0][0][1] and res[1] == 0 and res[2] == 0 and st["ho/a"]["worker"] is None)
-    res = drive(CORE, CORE, q, d, "hw", [["claim", "hw-2"], ["handoff"]])
-    h = res[1]
-    res = drive(OLDC, OLDC, q, d, "hw", [["adopt", h], ["tq", "beat", res[0][1], "--strict"], ["tq", "release", res[0][1]]])
-    _, st = status(CORE, q, d)
-    ok("rollback: the current consumer's handoff -> old consume.py adopts it, beats (0) and releases (0) the current taskq.py's claim",
-       res[0] and len(res[0]) == 1 and res[0][0][1] and res[1] == 0 and res[2] == 0 and all(t["worker"] is None for t in st.values()))
+    for sender, receiver, key, name in (
+        (OLDC, CORE, "ho/a", "upgrade"), (CORE, OLDC, "ho/b", "rollback"),
+    ):
+        exclude = [["exclude", "ho/a"]] if name == "rollback" else []
+        *_, launch, handoff = drive(sender, sender, q, d, "hw", [*exclude, ["claim", f"hw-{name}"], ["handoff"]])
+        adopted, beat, release = drive(receiver, receiver, q, d, "hw", [
+            ["adopt", handoff], ["tq", "beat", key, "--strict"], ["tq", "release", key],
+        ])
+        _, current = status(CORE, q, d)
+        ok(f"{name}: consume.py adopts the exact live worker token, beats and releases across versions",
+           launch[:2] == [0, key] and adopted == [[key, launch[2]]] and launch[2]
+           and beat == release == 0 and all(t["worker"] is None for t in current.values()))
 
     # --- collect --json, old vs current on the same input
     env_o, env_n = env_for(OLDC, QP, DP), env_for(CORE, QP, DP)
@@ -407,13 +409,72 @@ def old_core_tests(OLDC):
        and "errors" in jo[0] and jo[0]["seglogs"])
 
 
-if have(OLD):
-    t0 = time.time()
-    old_core_tests(unpack(OLD))
-    print(f"old core {OLD}: {int(time.time() - t0)} s")
-elif os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
-    raise SystemExit(f"required compatibility baseline {OLD} is missing; fetch full history")
+def mixed_hub(previous):
+    """Previous and candidate use the same fresh SQLite Hub, including an old process's event spool."""
+    q, d = new_queue("hub_upgrade")
+    db = os.path.join(T, "hub_upgrade.sqlite")
+    kw = dict(TASKQ_MACHINE="hub", TASKQ_QSTORE="db", TASKQ_DB=db)
+    keys = ("mixed/active", "mixed/pending")
+
+    def invoke(core, *args):
+        return run([os.path.join(core, "queue", "taskq.py"), *args], env_for(core, q, d, **kw))
+
+    for key in keys:
+        r = invoke(previous, "add", "--nice", "0", "--recipe", "command", f"key={key}", "cmd=true",
+                   "env=base", f"out=out/{key}", "done=ok.txt", "device=cpu")
+        assert r.returncode == 0, (r.stdout, r.stderr)
+    worker_args = ("--worker", "hub-test-worker")
+    next_args = ("next", *worker_args, "--envs", "base", "--device", "cpu")
+    initial = invoke(previous, *next_args)
+    claim = claimed(initial)
+    assert claim and claim[0] == keys[0] and claim[2], (initial.returncode, initial.stdout, initial.stderr)
+    lease = (*worker_args, "--token", claim[2], keys[0])
+    _, before = status(previous, q, d, **kw)
+    _, after = status(CORE, q, d, **kw)
+    ok("Hub upgrade sees the existing active claim, frozen spec and pending task; does not reassign the active task",
+       before == after and after[keys[0]]["state"] == "claimed" and after[keys[1]]["state"] == "free"
+       and invoke(CORE, *next_args, "--exclude", keys[1]).returncode == WORKER_RC["nothing"], after)
+    b = invoke(CORE, "beat", "--strict", *lease)
+    _, rollback = status(previous, q, d, **kw)
+    r = invoke(previous, "release", *lease)
+    ok("previous Hub client reads the new heartbeat and releases with its original token",
+       b.returncode == r.returncode == 0 and rollback[keys[0]]["beat"] >= before[keys[0]]["beat"]
+       and not status(CORE, q, d, **kw)[1][keys[0]]["worker"], (b.stderr, r.stderr, rollback))
+    claim = claimed(invoke(CORE, *next_args, "--exclude", keys[0]))
+    assert claim and claim[0] == keys[1] and claim[2]
+    ok("candidate claims the old pending task; rollback can beat and release its claim",
+       all(invoke(previous, cmd, *worker_args, "--token", claim[2], keys[1]).returncode == 0
+           for cmd in ("beat", "release")))
+
+    events = r"""import sys
+sys.path.insert(0, sys.argv[1])
+import db, events
+if sys.argv[2] == "spool":
+    row = events._row("fixture", "old held event", key="mixed/active", uid="upgrade-fixture")
+    with open(events.spool_path(), "w") as spool:
+        spool.write((events.json.dumps(row) + "\n") * 2)
 else:
-    print(f"SKIP:commit {OLD} is not in the git history (shallow clone): old worker / old core checks not run")
+    with db.connect() as conn:
+        print(events.flush(conn))
+"""
+    for core, command, result in [(previous, "spool", ""), (CORE, "replay", "2"), (previous, "replay", "0")]:
+        r = run(["-c", events, os.path.join(core, "queue"), command], env_for(core, q, d, **kw))
+        assert r.returncode == 0 and r.stdout.strip() == result, (r.stdout, r.stderr)
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT key,msg FROM log WHERE uid='upgrade-fixture'").fetchall()
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()
+    ok("old SQLite event spool replays once across upgrade and rollback; Hub database passes integrity check",
+       rows == [(keys[0], "old held event")] and integrity == ("ok",), (rows, integrity))
+
+
+for rev, fn in ((OLD, old_core_tests), (PREVIOUS, mixed_hub)):
+    if have(rev):
+        t0 = time.monotonic()
+        fn(unpack(rev))
+        print(f"{fn.__name__} {rev}: {int(time.monotonic() - t0)} s")
+    elif os.environ.get("TQTEST_REQUIRE_OLD_CORE") == "1":
+        raise SystemExit(f"required compatibility baseline {rev} is missing; fetch full history")
+    else:
+        print(f"SKIP:commit {rev} is not in the git history (shallow clone): {fn.__name__}")
 
 fixture.finish()

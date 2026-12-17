@@ -8,8 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 T = fixture.tmpdir()
 os.environ["TASKQ_DB"] = os.path.join(T, "taskq.db")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

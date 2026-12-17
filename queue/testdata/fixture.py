@@ -18,6 +18,10 @@ import sys
 import tempfile
 
 FIX = os.path.dirname(os.path.abspath(__file__))
+# Direct scripts may import fixture; queue tests import testdata.fixture. Share one mock environment.
+if __name__ == "testdata.fixture":
+    sys.modules.setdefault("fixture", sys.modules[__name__])
+    sys.path.insert(0, FIX)
 CORE = os.path.dirname(os.path.dirname(FIX))
 REPO = CORE[:-len("/scripts/taskq")] if CORE.endswith("/scripts/taskq") else CORE
 CONFIG = os.path.join(FIX, "config")
@@ -61,6 +65,17 @@ def use():
     if not os.environ.get("TASKQ_DB"):  # tests never use the real hub database
         os.environ["TASKQ_DB"] = os.path.join(tmpdir(prefix="taskq-db-"), "taskq.db")
     return CONFIG, PLUGINS
+
+
+def use_hub():
+    """Load a fresh Hub fixture and return its database module; no on-disk state from the user's HOME."""
+    use()
+    os.environ.update(TASKQ_QSTORE="db", TASKQ_MACHINE="hub", HOME=tmpdir())
+    for subdir in ("queue", "monitor"):
+        sys.path.insert(0, os.path.join(CORE, subdir))
+    import db
+    db.connect(create=True).close()
+    return db
 
 
 fails = 0
@@ -114,21 +129,53 @@ def tmpdir(**kw):
     return d
 
 
+def write(path, data=""):
+    """Create a fixture file and its parents; text and binary contents use the same setup."""
+    path = os.fspath(path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f:
+        f.write(data)
+    return path
+
+
 def run(script, *args, **kw):
     """Python script with args in a child process, text output captured -> CompletedProcess; kw goes to subprocess.run."""
     return subprocess.run([sys.executable, script, *args], capture_output=True, text=True, **kw)
 
 
-def capture(fn, *args, encoding="utf-8"):
+def capture(fn, *args, encoding="utf-8", combined=False, exit_code=False):
     """fn(*args) with stdout (a byte buffer, text written as encoding) and stderr captured -> (its result, stdout, stderr)."""
     import contextlib
     import io
     raw, err = io.BytesIO(), io.StringIO()
     out = io.TextIOWrapper(raw, encoding=encoding)
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = fn(*args)
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out if combined else err):
+        try:
+            rc = fn(*args)
+        except SystemExit as e:
+            if not exit_code:
+                raise
+            rc = e.code
     out.flush()
     return rc, raw.getvalue().decode(), err.getvalue()
+
+
+def tar_bytes(members, mode):
+    """Fake archive from ordered (path, contents) pairs; ('link', target) makes a symlink."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as t:
+        for name, data in members:
+            info = tarfile.TarInfo(name)
+            if isinstance(data, tuple):
+                info.type, info.linkname = tarfile.SYMTYPE, data[1]
+                t.addfile(info)
+            else:
+                data = data.encode() if isinstance(data, str) else data
+                info.size, info.mode = len(data), 0o755
+                t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
 
 
 def site_op(what, root, data=None, env=None, **kw):

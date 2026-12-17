@@ -11,25 +11,36 @@ def users_of(inst):
     return users
 
 
+def traverse(roots, dependencies, *, ordered=True):
+    """Yield dependency-order nodes and exact cycle rings, or just nodes in visit order."""
+    end = object()
+    frames, seen, path = [(end, iter(roots))], set(), {}
+    while frames:
+        parent, children = frames[-1]
+        key = next(children, end)
+        if key is end:
+            frames.pop()
+            if ordered and parent is not end:
+                del path[parent]
+                yield parent, None
+        elif key in path:
+            yield key, list(path)[path[key]:]
+        elif key not in seen:
+            seen.add(key)
+            if (deps := dependencies(key)) is not None:
+                if ordered:
+                    path[key] = len(path)
+                else:
+                    yield key, None
+                frames.append((key, iter(deps)))
+
+
 def dependency_order(inst):
-    """Iterative depth-first traversal in table order. Report back edges with the exact cycle."""
-    ordered, path, cycles = {}, {}, []
-    for root in inst:
-        if root in ordered:
-            continue
-        stack = [(root, False)]
-        while stack:
-            key, leaving = stack.pop()
-            if leaving:
-                del path[key]
-                ordered[key] = None
-            elif key in path:
-                cycles.append(list(path)[path[key]:])
-            elif key in inst and key not in ordered:
-                path[key] = len(path)
-                stack.append((key, True))
-                stack.extend((dep, False) for dep in reversed(inst[key].deps))
-    return list(ordered), cycles
+    """Dependency order and every encountered cycle, preserving the experiment table's order."""
+    ordered, cycles = [], []
+    for key, ring in traverse(inst, lambda k: inst[k].deps if k in inst else None):
+        (ordered if ring is None else cycles).append(key if ring is None else ring)
+    return ordered, cycles
 
 
 class Graph:
@@ -56,18 +67,10 @@ class Graph:
 
     def _walk(self, seeds, *, upstream=False):
         """Visit each reachable instance once, even when many seeds share dependencies."""
-        seen = set(seeds)
-        todo = list(seen)
-        while todo:
-            key = todo.pop()
-            if key not in self.inst:
-                continue
-            neighbors = self.inst[key].deps if upstream else self.users.get(key, ())
-            for n in neighbors:
-                if n in self.inst and n not in seen:
-                    seen.add(n)
-                    todo.append(n)
-        return seen
+        roots = set(seeds)
+        def deps(key):
+            return None if key not in self.inst else self.inst[key].deps if upstream else self.users.get(key, ())
+        return roots.union(key for key, _ in traverse(roots, deps, ordered=False))
 
     def selection(self, selected):
         """Only the selected tasks and their consumers run. Other prerequisites are observed."""

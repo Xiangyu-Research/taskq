@@ -20,8 +20,7 @@ from contextlib import redirect_stderr
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir(prefix="tqswitch")
 os.environ["HOME"] = os.path.join(T, "home")

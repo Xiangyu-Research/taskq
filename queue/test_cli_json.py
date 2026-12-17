@@ -13,8 +13,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 BIN = os.path.join(CORE, "bin", "taskq")
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 T = fixture.tmpdir(prefix="test_cli_json_")
 HOME, PROJ, DATA = (os.path.join(T, x) for x in ("home", "proj", "data"))

@@ -26,8 +26,7 @@ sys.path.insert(0, HERE)
 import cfg as _cfg  # noqa: E402  core root and project repo root
 QR = _cfg.rel("queue")  # queue/ under the repo root (scripts/taskq/queue when nested, queue in a standalone checkout)
 BQ = _cfg.bundle_rel("queue")  # scheduler queue/ inside a bundle (always scripts/taskq/queue)
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 import proto  # noqa: E402
 
 fixture.use()
@@ -251,10 +250,12 @@ def test_plan():
     K = A = "D1_x/tr/0"
     st = keymap(K)
 
-    acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "claimed", "123")), st)
-    assert ops(acts) == [("beat", K)] and not stuck, acts
-    acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(rtask(A, "free")), st)
-    assert ops(acts) == [("beat", K)], acts
+    def probe(remote, worker=None, *, jobs=(), **fields):
+        return relay.plan(S0([mtask(K)], jobs), NAME, RS(dict(rtask(A, remote, worker), **fields)), st)
+
+    for state, worker in (("claimed", "123"), ("free", None)):
+        acts, stuck = probe(state, worker)
+        assert ops(acts) == [("beat", K)] and not stuck, (state, acts, stuck)
     ok("queued and running over there → only beat")
     acts, _ = relay.plan(S0([mtask(K, nice=-101)]), NAME, RS(rtask(A, "free")), st)
     assert ops(acts) == [("beat", K), ("rnice", K)] and [a for a in acts if a["op"] == "rnice"][0]["nice"] == -101, acts
@@ -308,35 +309,30 @@ def test_plan():
         ("123", {}, True),
         ("123", dict(beat=now - 3600, task_log_age=30), False),
     ]:
-        done = dict(rtask(A, "done", worker), **fields)
-        acts, _ = relay.plan(S0([mtask(K)]), NAME, RS(done), st)
-        assert ops(acts) == ([("beat", K), ("fetch", K)] if fetch else [("beat", K)]), (done, acts)
+        acts, _ = probe("done", worker, **fields)
+        assert ops(acts) == [("beat", K)] + ([("fetch", K)] if fetch else []), (worker, fields, acts)
     ok("done marker exists and the worker still claims it (the command is still writing results) → only beat, no fetch")
     ok("done marker with an expired claim (worker died without releasing) → fetch as usual; old heartbeat but the log is still being written → still claimed")
-    for fetch, archive, backup, expected in [
-        (None, None, None, "release"),
-        ("done", None, None, "release"),
-        ("running", None, None, "wait"),
-        ("failed", None, None, "error"),
-        ("failed", None, "paused", "error"),
-        ("done", None, "paused", "release"),
-        ("done", None, "down", "pending"),
-        ("done", None, "ready", "archive"),
-        ("done", "running", "ready", "wait"),
-        ("done", "done", "ready", "release"),
-        ("done", "failed", "ready", "archive failure"),
+    for fetch, archive, backup, moves, error in [
+        (None, None, None, "drop release", False),
+        ("done", None, None, "drop release", False),
+        ("running", None, None, "beat", False),
+        ("failed", None, None, "beat", True),
+        ("failed", None, "paused", "beat", True),
+        ("done", None, "paused", "drop release", False),
+        ("done", None, "down", "beat drop", False),
+        ("done", None, "ready", "archive beat drop", False),
+        ("done", "running", "ready", "beat", False),
+        ("done", "done", "ready", "drop release", False),
+        ("done", "failed", "ready", "beat drop", True),
     ]:
-        jobs = [fj(fetch)] if fetch else []
-        if archive:
-            jobs.append(hjob("relay_archive", K, archive, id=9))
+        jobs = ([fj(fetch)] if fetch else []) + ([hjob("relay_archive", K, archive, id=9)] if archive else [])
         done = mtask(K, "done", spec=dict(archive=bool(backup)))
         with patched(relay.C, backup_down=lambda ok=None: backup == "paused" or backup == "down" and ok is not None):
             acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), st)
-        want = {"release": ["drop", "release"], "archive": ["archive", "beat", "drop"], "pending": ["beat", "drop"],
-                "wait": ["beat"], "error": ["beat"], "archive failure": ["beat", "drop"]}
-        assert ops(acts) == [(op, K) for op in want[expected]], (fetch, archive, backup, acts)
-        assert set(stuck) == ({f"relayfetch:{K}"} if expected in ("error", "archive failure") else set()), stuck
-        if expected == "release":
+        assert ops(acts) == [(op, K) for op in moves.split()], (fetch, archive, backup, acts)
+        assert set(stuck) == ({f"relayfetch:{K}"} if error else set()), stuck
+        if moves.endswith("release"):
             assert (", archived" if archive else "not archived") in acts[-1]["why"]
     ok("store done: release after fetch and optional archive, retaining the claim while busy or on failure")
 
@@ -363,15 +359,16 @@ def test_plan():
         return dict(rtask(key, "failed"), fail_tail=dict(time=when, lines=list(lines), **tail))
     first = proto.RETRY_WAITS[0]
     with patched(relay.events, **quiet):
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60)), st)
-        assert nf(acts) == [("beat", K), ("forget", K)] and not stuck and "(oom)" in acts[-1]["why"] and "retry 1 of 3" in acts[-1]["why"], (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first - 60)), st)
-        assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(first + 60, ("Traceback", "FileNotFoundError: x"))), st)
-        assert nf(acts) == [("beat", K)] and stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == "missing", (acts, stuck)
-        killed = failed_at(first + 60, (), why="killed by SIGTERM (exit code 143)")
-        acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(killed), st)
-        assert nf(acts) == [("beat", K), ("forget", K)] and "(killed)" in acts[-1]["why"], (acts, stuck)
+        for task, retry, error in (
+            (failed_at(first + 60), ("(oom)", "retry 1 of 3"), None),
+            (failed_at(first - 60), (), None),
+            (failed_at(first + 60, ("Traceback", "FileNotFoundError: x")), (), "missing"),
+            (failed_at(first + 60, (), why="killed by SIGTERM (exit code 143)"), ("(killed)",), None),
+        ):
+            acts, stuck = probe("failed", fail_tail=task["fail_tail"])
+            assert nf(acts) == [("beat", K)] + ([("forget", K)] if retry else []), (task, acts)
+            assert (stuck[f"site:{NAME}:fail:{K}"]["data"]["cls"] == error if error else not stuck), stuck
+            assert all(msg in acts[-1]["why"] for msg in retry), acts
     with patched(relay.events, retries=lambda k, site, now=None: [time.time() - 600], failures=lambda site, since: {}):
         acts, stuck = relay.plan(S0([mtask(K)]), NAME, RS(failed_at(10 * 3600)), st)
     assert nf(acts) == [("beat", K)] and not stuck, (acts, stuck)
@@ -862,11 +859,10 @@ def test_plan_task_error():
     """One task raising while planning (a plugin, a bad record) only affects that task: its actions are rolled back, it keeps
     its claim (beat) and gets its own alert; the other tasks are planned as usual."""
     K, K2 = "D1_x/tr/0", "D2_y/tr/0"
-    real_io = relay.io_job
-    with patched(relay, io_job=lambda s, step, key, since=0: 1 / 0 if key == K else real_io(s, step, key, since)):
-        acts, stuck = relay.plan(S0([mtask(K), mtask(K2)]), NAME, RS(), {})
+    damaged = hjob("relay_stage", K, "running", started=None)
+    acts, stuck = relay.plan(S0([mtask(K), mtask(K2)], [damaged]), NAME, RS(), {})
     assert ops(acts) == [("beat", K), ("beat", K2), ("stage", K2)], acts
-    assert "ZeroDivisionError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
+    assert "TypeError" in stuck[proto.alert_id("site", NAME, "error", K)]["msg"], stuck
     ok("plan: a task raising keeps its claim (beat only) with its own alert site:<machine>:error:<key>; the others are planned as usual")
 
 
@@ -2289,7 +2285,7 @@ def test_list():
 
 def test_logs_exact():
     """Fetch and drop only take this task's own part logs: key a/b does not take a/b/c's."""
-    R = fixture.tmpdir(dir=T, prefix="lg_")
+    R = fixture.tmpdir(dir=T, prefix="lg_[literal]_")
     L = os.path.join(R, "data", proto.TASK_LOGS)
     os.makedirs(L)
     mine = ["X__tr__123_part1.log", "X__tr__w7e2837_part2.log", "X__tr__gpuhost-202611041200_part1.log"]

@@ -11,15 +11,19 @@ trap 'rm -rf "${T:?}"' EXIT
 export TASKQ_DIR=$T/tq TASKQ_DATA=$T/data TASKQ_MACHINE=site-res   # this machine is a resident executor
 source "$HERE/testdata/worker_harness.sh"
 
+copy_core() {
+    mkdir -p "$1"
+    local area
+    for area in queue sites monitor sync bin; do
+        if [[ -d $CORE/$area ]]; then cp -r "$CORE/$area" "$1/"; fi
+    done
+}
+
 # 6. outside Slurm (a resident worker of site-res, on GPU 1): WORKER_ID is the name, slots from the machine table worker's slots (unset → 1), only the GPU in CUDA_VISIBLE_DEVICES;
 #    idle less than IDLE_EXIT (default 30 minutes) and queue errors do not exit, failures do not stop claiming
 if want 6; then
 mkdir -p "$T/bin6"; printf '#!/bin/bash\necho "$*" >> %q\n[[ $* == *query-gpu=index,memory.used* ]] && echo "1, 0"\nexit 0\n' "$T/nvsmi.args" > "$T/bin6/nvidia-smi"; chmod +x "$T/bin6/nvidia-smi"
-reset
-table << EOF
-t/a base
-t/b base
-EOF
+fresh_queue 't/a base' 't/b base'
 (TASKQ_CONFIG=$FIXTURE_CFG WORKER_ID=site-res-gpu1 CUDA_VISIBLE_DEVICES=1 TASKQ_IDLE_POLL=0.3 PATH=$T/bin6:$PATH exec bash "$HERE/worker_start.sh") > "$T/w6.out" 2>&1 &
 wpid=$!
 waitfor 60 '[[ $(grep -c ^end $T/train.log) == 2 ]]'
@@ -46,12 +50,7 @@ check "outside Slurm: exits after idling past IDLE_EXIT (exit 0)" '[[ $rc == 0 ]
 fi
 
 if want 6c; then
-reset
-table << EOF
-t/a base
-t/b base
-t/c base
-EOF
+fresh_queue 't/a base' 't/b base' 't/c base'
 (WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_FAIL="t/a t/b" exec bash "$HERE/worker_start.sh") > "$T/w6c.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c "^fail" $T/train.log) == 2 ]]'
@@ -62,10 +61,7 @@ fi
 
 # CPU worker outside Slurm (site-res's resident CPU worker): uses at most its machine table worker's cpus cores, not an old TASKQ_CPUS in the environment
 if want 6f; then
-reset
-table << EOF
-t/c1 base cpu
-EOF
+fresh_queue 't/c1 base cpu'
 (WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 2 1) TASKQ_CPUS=4 TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$HERE/worker_start.sh") > "$T/w6f.out" 2>&1 &
 wpid=$!
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid
@@ -74,12 +70,8 @@ fi
 
 # 6e. bundles (<root>/code/<bundle>, current points at the one in use): when current changes and the worker is idle, exec the new bundle's worker_start.sh and keep running in the same process
 if want 6e; then
-reset
-table << EOF
-t/k base
-EOF
-mkdir -p "$T/code/a/scripts/taskq" "$T/code/b/scripts/taskq"   # config and plugins found through TASKQ_CONFIG, TASKQ_PLUGINS (testdata)
-cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/taskq/"   # the new bundle must pass the selftest (consume.py --selftest) to switch
+fresh_queue 't/k base'
+for bundle in a b; do copy_core "$T/code/$bundle/scripts/taskq"; done  # config and plugins come from the fixture
 printf '#!/bin/bash
 echo "new bundle start $WORKER_ID"
 ' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
@@ -87,7 +79,7 @@ ln -sfn a "$T/code/current"
 touch -d "5 days ago" "$T/code/a"
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=30 exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/w6e.out" 2>&1 &
 wpid=$!
-waitfor 20 'grep -q "no claimable tasks" $T/w6e.out'
+waitfor 20 'grep -q "no claimable tasks" $T/w6e.out 2> /dev/null'
 ln -sfn b "$T/code/current"
 waitfor 20 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "bundle changed: execs the new bundle's worker_start.sh while idle and keeps running, no exit and restart" '[[ $rc == 0 ]] && grep -q "switching to new code b and continuing" $T/w6e.out && grep -q "new bundle start site-res-gpu1" $T/w6e.out'
@@ -97,12 +89,9 @@ fi
 
 # 6z. bundle change with unstoppable training still running: hand it to the new bundle on exec, the new code keeps heartbeating, release once it stops
 if want 6z; then
-reset
-table << EOF
-t/z base
-EOF
-rm -rf "$T/code"; mkdir -p "$T/code/a/scripts/taskq" "$T/code/b/scripts/taskq" "$T/binz"
-cp -r "$CORE/." "$T/code/a/scripts/taskq/"; cp -r "$CORE/." "$T/code/b/scripts/taskq/"
+fresh_queue 't/z base'
+rm -rf "$T/code"; mkdir -p "$T/binz"
+for bundle in a b; do copy_core "$T/code/$bundle/scripts/taskq"; done
 printf '#!/bin/bash\necho "new bundle start"\nexec python3 "$(dirname "$0")/consume.py"\n' > "$T/code/b/scripts/taskq/queue/worker_start.sh"
 printf '#!/bin/bash\nexit 0\n' > "$T/binz/pkill"; chmod +x "$T/binz/pkill"
 ln -sfn a "$T/code/current"
@@ -118,6 +107,79 @@ check "bundle changed with an unstoppable task: execs the new bundle and hands i
 [[ -s $FAKE_LOG.escape ]] && kill -KILL "$(cat "$FAKE_LOG.escape")" 2> /dev/null
 waitfor 40 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "new code follows it: releases only once it stops, then exits" '[[ $rc == 0 ]] && grep -q "unstoppable t/z finally stopped; releasing" $T/w6z.out && [[ ! -e $TASKQ_DIR/claims/t__z ]]'
+fi
+
+# 6m. Upgrade a resident worker running a real synthetic child, then roll back while the same child is alive.
+if want 6m; then
+baseline=2d1d9439edb6525d292ebccd967af639850a7bc5
+if git -C "$CORE" cat-file -e "$baseline^{commit}" 2> /dev/null; then
+    rm -rf "$T/code"
+    old=$T/code/baseline/scripts/taskq
+    new=$T/code/candidate/scripts/taskq
+    mkdir -p "$old"
+    (set -o pipefail; git -C "$CORE" archive "$baseline" queue sites monitor sync bin | tar -x -C "$old") || exit 1
+    copy_core "$new"
+    set_current() { ln -s "$1" "$T/code/next" && mv -Tf "$T/code/next" "$T/code/current"; }
+    record() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$TASKQ_DIR/claims/t__live/info" "$1"; }
+    starts_once() { [[ $(grep -c "^start .* $1 " "$FAKE_LOG") == 1 && $(grep -c "^end .* $1$" "$FAKE_LOG") == 1 ]]; }
+    finish_resident() {
+        waitfor 30 '! kill -0 $wpid 2> /dev/null' || { cat "$T/migrate.log"; exit 1; }
+        wait "$wpid"; rc=$?
+        trap 'rm -rf "${T:?}"' EXIT
+    }
+    for slots in 2 1; do
+        fresh_queue 't/live base' 't/pending base cpu'
+        rm -f "$T/go" "$T/train.pid"
+        set_current baseline || exit 1
+        (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg "$slots") TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=4 TASKQ_BEAT=1 \
+          FAKE_GATE_TASK=t/live FAKE_GATE_FILE=$T/go FAKE_PID=$T/train.pid exec bash "$old/queue/worker_start.sh") > "$T/migrate.log" 2>&1 &
+        wpid=$!
+        trap 'kill -TERM "$wpid" 2> /dev/null; wait "$wpid" 2> /dev/null; rm -rf "${T:?}"' EXIT
+        waitfor 20 '[[ -s $T/train.pid && -s $TASKQ_DIR/claims/t__live/info ]]' || { cat "$T/migrate.log"; exit 1; }
+        train_pid=$(cat "$T/train.pid")
+        lease=$(record token)
+        beat=$(record beat)
+        if [[ $slots == 2 ]]; then
+            for bundle in candidate baseline; do
+                set_current "$bundle" || exit 1
+                waitfor 20 'grep -q "switching to new code $bundle and continuing (1 running handed to the new code)" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+                # Check the actual new process image is running before publishing another current link.
+                waitfor 20 '[[ $(grep -c "code $bundle$" "$T/migrate.log") == $([[ $bundle == baseline ]] && echo 2 || echo 1) ]]' || { cat "$T/migrate.log"; exit 1; }
+                waitfor 20 '[[ $(record token 2> /dev/null) == "$lease" && $(record beat 2> /dev/null) != "$beat" ]]'
+                check "$bundle: keeps both PIDs, claim generation and heartbeat; CPU task still pending" \
+                      'kill -0 "$wpid" "$train_pid" && [[ $(cat "$T/train.pid") == "$train_pid" && -n $lease && $(record token) == "$lease" && $(record beat) != "$beat" ]] && ! grep -q "start .* t/pending" "$FAKE_LOG"'
+                beat=$(record beat)
+            done
+        else
+            set_current candidate || exit 1
+            waitfor 10 '[[ $(record beat 2> /dev/null) != "$beat" ]]'
+            check "a full worker keeps running its old bundle and original training after the new bundle is published" \
+                  'kill -0 "$wpid" "$train_pid" && [[ $(record beat) != "$beat" && $(record token) == "$lease" ]] && ! grep -q "switching to new code" "$T/migrate.log"'
+        fi
+        touch "$T/go"
+        if [[ $slots == 1 ]]; then
+            waitfor 20 'grep -q "switching to new code candidate and continuing" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+            check "old worker finishes before adopting the new bundle; it does not hand the completed task over" \
+                  '[[ -f $TASKQ_DATA/runs/t/live/DONE && ! -e $TASKQ_DIR/claims/t__live ]] && ! grep -q "running handed" "$T/migrate.log"'
+            waitfor 10 'grep -q "code candidate$" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+            set_current baseline || exit 1
+            waitfor 20 'grep -q "switching to new code baseline and continuing" "$T/migrate.log"' || { cat "$T/migrate.log"; exit 1; }
+        fi
+        finish_resident
+        check "after rollback (slots=$slots): output completes exactly once; no stop, failure, or claim leak" \
+              '[[ $rc == 0 && -f $TASKQ_DATA/runs/t/live/DONE && ! -e $TASKQ_DIR/claims/t__live && ! -e $TASKQ_DIR/failtail/t__live ]] && starts_once t/live && ! grep -q "^term t/live$" "$FAKE_LOG"'
+        (unset TASKQ_REPO; WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 \
+          timeout 30 bash "$old/queue/worker_start.sh") > "$T/migrate-pending.log" 2>&1
+        rc=$?
+        check "previous-bundle CPU worker finishes the pending task once (slots=$slots)" \
+              '[[ $rc == 0 && -f $TASKQ_DATA/runs/t/pending/DONE && ! -e $TASKQ_DIR/claims/t__pending ]] && starts_once t/pending'
+    done
+elif [[ ${TQTEST_REQUIRE_OLD_CORE:-} == 1 ]]; then
+    echo "baseline required for real worker upgrade test: $baseline" >&2
+    exit 1
+else
+    echo "SKIP:baseline $baseline is not in this clone: real worker upgrade and rollback not run"
+fi
 fi
 
 # worker_start.sh activates worker_env as tasks activate their envs; a failed activation is logged clearly and the worker still starts

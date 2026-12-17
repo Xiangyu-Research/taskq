@@ -39,6 +39,14 @@ def collisions(keys, have):
     return bad
 
 
+def parse_claim(raw):
+    try:
+        value = json.loads(raw) if raw is not None else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 class Records:
     def check_keys(self, keys):
         """Under the queue lock, refuse ambiguous markers before any changes."""
@@ -121,8 +129,7 @@ class FileStore(Records):
     def claim(self, key):
         try:
             with open(os.path.join(self._cd(key), proto.CLAIM_INFO)) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else None
+                return parse_claim(f.read())
         except (OSError, ValueError):
             return None
 
@@ -340,32 +347,27 @@ class DbStore(Records):
             self._local.status = old
 
     # ---- claims ----
-    def claim(self, key):
+    def _lease(self, key):
+        """Read the same claim row in one live query or the pinned queue snapshot."""
+        name = safe(key)
         view = getattr(self._local, "status", None)
-        r = view.claims.get(safe(key)) if view else self.q("SELECT info FROM claim WHERE name=?", (safe(key),)).fetchone()
-        try:
-            info = json.loads(r[0]) if r and r[0] is not None else None
-        except ValueError:
-            return None
-        if not isinstance(info, dict):
-            return None
-        if info.get("assigned") and "worker" not in info and "host" not in info:
+        return (view.claims.get(name) if view else self.q("SELECT info,t FROM claim WHERE name=?", (name,)).fetchone()) or (None, None)
+
+    def claim(self, key):
+        raw, _ = self._lease(key)
+        info = parse_claim(raw)
+        if info and info.get("assigned") and "worker" not in info and "host" not in info:
             info["worker"] = info["host"] = info["assigned"]
         return info
 
     def incomplete(self, key):
-        view = getattr(self._local, "status", None)
-        row = view.claims.get(safe(key)) if view else self.q("SELECT info, t FROM claim WHERE name=?", (safe(key),)).fetchone()
-        if row and row[0] is not None:
+        raw, at = self._lease(key)
+        if raw is not None:
             raise OSError(f"cannot read the claim for {key}")
-        return row[1] if row else None
+        return at
 
     def claim_made(self, key):
-        view = getattr(self._local, "status", None)
-        if view:
-            return view.claims.get(safe(key), (None, None))[1]
-        r = self.q("SELECT t FROM claim WHERE name=?", (safe(key),)).fetchone()
-        return r[0] if r else None
+        return self._lease(key)[1]
 
     def no_claim(self, key):
         return self.q("SELECT 1 FROM claim WHERE name=?", (safe(key),)).fetchone() is None

@@ -9,8 +9,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir()
 sys.path.insert(0, HERE)
@@ -61,7 +60,7 @@ ok("a signal death with OOM evidence is out of memory too",
 ok("no run (cannot start run_task.sh): no note", w.oom_note(None) == "")
 
 w.t0 = w.changed = 1
-w.excl, w.later, w.fail_at, w.tok, w.idle_since, w.zomb = [], {}, [], {}, 0, {}
+w.excl, w.later, w.fail_at, w.idle_since = [], {}, [], 0
 w.runs = {1: r}
 h = json.loads(json.dumps(w.handoff()))
 ok("the handoff carries each run's OOM kill count", h["tasks"][0]["ooms"] == 4 and set(h["tasks"][0]) == set(proto.HANDOFF_TASK))
@@ -116,16 +115,30 @@ os.write(wr, b"12345\n")
 os.close(wr)
 with patch.object(C, "session_alive", return_value=True):
     ok("a late training session is still tracked", w.alive(orphan) and orphan.sid == 12345)
-w.slots, w.runs, w.zomb = 1, {}, {123: orphan}
+orphan.detached = True
+w.slots, w.runs = 1, {123: orphan}
 ok("a lingering training cannot free its worker slot", not w.can_add()[0])
 
-w.tok, w.later, w.POLL = {}, {}, 10
+# A detached process can outlive the lease it once held. Its heartbeat must
+# not borrow a newer process's token, including after the worker updates.
+fresh = C.Run(456, orphan.key, sid=456, token="candidate")
+orphan.token, w.runs[456] = "prior", fresh
+with (patch.object(w, "tq", side_effect=[0, C.X["lost"]]) as call, patch.object(w, "exclude") as exclude,
+      patch.object(w, "bundle_cur", return_value=None)):
+    w.beat(1000)
+    ok("the old process loses only its original lease; the current process keeps its own token",
+       [c.kwargs["token"] for c in call.call_args_list] == ["candidate", "prior"]
+       and orphan.why == "lost" and fresh.why != "lost" and exclude.called)
+ok("handoff keeps separate generations while retaining the old detached flag",
+   [(r["token"], r["zomb"]) for r in w.handoff()["tasks"]] == [("candidate", False), ("prior", True)])
+
+w.later, w.POLL = {}, 10
 with patch.object(w, "hooks", return_value=[("gpu_pad", lambda _: False)]), \
         patch.object(w, "guard", return_value=(True, False)), patch.object(w, "tq") as release, \
         patch.object(C.subprocess, "Popen") as launch:
     w.start("defer\n[]\nworker-token", "one")
     ok("a pad veto returns the claim and delays the next attempt without launching",
-       not launch.called and release.call_args.args == ("release", "defer") and "defer" in w.later)
+       not launch.called and release.call_args.args == ("release", "defer") and release.call_args.kwargs["token"] == "worker-token" and "defer" in w.later)
 
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:

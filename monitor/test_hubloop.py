@@ -87,6 +87,15 @@ def settle(lp, limit=10):
     return False
 
 
+def finish_pass(lp, now=None):
+    """Start the due pass, wait for its local child, then publish that exact exit."""
+    lp.poll(time.time() if now is None else now)
+    assert lp.proc is not None, "the expected pass did not start"
+    lp.proc["p"].wait(20)
+    lp.check_pass(max(time.time(), lp.proc["start"] + 0.01))
+
+
+
 def whys():
     return [p["argv"][p["argv"].index("--why") + 1] for p in passes()]
 
@@ -224,30 +233,30 @@ P.PASS_EVERY = 3600
 # ---- 3 ----
 n0 = len(passes())
 ctl(rc=1)
-time.sleep(P.PASS_GAP)
 HS.poke("cmd", "set")
-run(lp, 1.5)
+finish_pass(lp)
 ok("a crash: the reasons are kept, one failure counted, the next try waits CRASH_BACKOFF",
    lp.dirty.get("taskq set") and lp.fails == 1 and lp.retry_at - time.time() > P.CRASH_BACKOFF[0] - 5 and len(passes()) == n0 + 1,
    (lp.dirty, lp.fails, lp.retry_at - time.time()))
-run(lp, 1)
-ok("no new pass while backing off", len(passes()) == n0 + 1)
+lp.poll((lp.last_end + lp.retry_at) / 2)
+ok("no new pass while backing off", lp.proc is None and len(passes()) == n0 + 1)
 ctl(rc=P.EXIT["pass_busy"])
 pk = HS.poke("poke")
-run(lp, 1.5)
+finish_pass(lp, lp.last_end + P.PASS_GAP + 0.01)
 ok("taskq hub poke goes through the backoff; the lock held elsewhere (exit pass_busy): no failure counted, the reasons kept",
    len(passes()) == n0 + 2 and lp.fails == 1 and "taskq set" in lp.dirty and "taskq hub poke" in lp.dirty, (lp.fails, lp.dirty))
 ctl()
 lp.retry_at = 0
-settle(lp)
+finish_pass(lp, lp.last_end + P.PASS_GAP + 0.01)
 ok("after the backoff: the kept reasons run, the failures reset", lp.fails == 0 and "taskq set" in whys()[-1], (lp.fails, whys()[-1]))
 ok("the wake files of a pass that found the lock held are listed by the pass that runs", pk in beat["last_pass"]["names"], beat["last_pass"])
 pushed = []
 HL.PU.once = lambda key, msg, now=None: pushed.append(msg)
 ctl(sleep=60)
-time.sleep(P.PASS_GAP)
 HS.poke("cmd", "drain")
-run(lp, P.PASS_MAX + 2)
+lp.poll(lp.last_end + P.PASS_GAP + 0.01)
+assert lp.proc is not None, "the hang test must run a real child"
+lp.poll(lp.proc["start"] + P.PASS_MAX + 0.01)
 ok("a hang: killed at PASS_MAX, pushed once, counted as a failure with the reasons kept", lp.proc is None and len(pushed) == 1
    and "stopped" in pushed[0] and lp.fails == 1 and "taskq drain" in lp.dirty and beat["last_pass"]["rc"] == "killed", (pushed, lp.fails, lp.dirty))
 ctl()
@@ -259,24 +268,24 @@ lp.enabled = {"housekeep", "progress"}
 lp.timers.pop("housekeep", None)
 lp.timers.pop("progress", None)
 lp.running = 0
-time.sleep(P.PASS_GAP)
 n0 = len(passes())
-settle(lp)
-run(lp, P.PASS_GAP + 0.5)
-ps = passes()[n0:]
-ok("housekeep due: a --housekeep pass; no tasks running: no progress pass", [p["argv"][-1] for p in ps] == ["--housekeep"], ps)
-lp.running = 2
-run(lp, P.PASS_GAP + 0.8)
-ps = passes()[n0:]
-ok("tasks running: a --progress pass, then neither again before its time", [p["argv"][-1] for p in ps] == ["--housekeep", "--progress"], ps)
+for count, flags, description in (
+    (0, ["--housekeep"], "housekeep due: a --housekeep pass; no tasks running: no progress pass"),
+    (2, ["--housekeep", "--progress"], "tasks running: a --progress pass, then neither again before its time"),
+):
+    lp.running = count
+    finish_pass(lp, lp.last_end + P.PASS_GAP + 0.01)
+    lp.poll(lp.last_end + P.PASS_GAP + 0.01)
+    ps = passes()[n0:]
+    ok(description, lp.proc is None and [p["argv"][-1] for p in ps] == flags, ps)
 lp2, beat2, _ = new_loop(prev=dict(timers=beat["timers"], last_pass=beat["last_pass"]), timers=("housekeep", "progress"))
 lp2.running = 2
 n0 = len(passes())
-settle(lp2)
-run(lp2, P.PASS_GAP + 0.5)
+finish_pass(lp2, max(time.time(), lp2.last_end + P.PASS_GAP + 0.01))
+lp2.poll(lp2.last_end + P.PASS_GAP + 0.01)
 ps = passes()[n0:]
 ok("a restart: a pass again, the timers' last runs carried over (no housekeep or progress again)",
-   len(ps) == 1 and "start of taskq hub run" in whys()[-1], ps)
+   lp2.proc is None and len(ps) == 1 and "start of taskq hub run" in whys()[-1], ps)
 
 # Failed periodic passes carry no wake file. Only success consumes a timer.
 for mode, rc in (("housekeep", P.EXIT["pass_busy"]), ("progress", 1), ("schedule", P.EXIT["pass_busy"])):
@@ -372,9 +381,9 @@ ok("reach: not within GIT_WAIT: refused, naming the commit; a git step from befo
    "did not reach " + B[:12] in (reach(f"example.com/lab/demo {B}") or ""))
 P.GIT_WAIT = 30
 for err, want in (("boom", "syncing it failed: boom"), (None, "synced with its origin's main, does not have")):
-    threading.Timer(0.5, stepped, (0, err)).start()
     t0 = time.time()
-    got = reach(f"example.com/lab/demo {B}") or ""
+    with patch.object(HL.HS, "poke", side_effect=lambda kind: stepped(0, err)):
+        got = reach(f"example.com/lab/demo {B}") or ""
     ok(f"reach: the git step it asked for ended {'failing' if err else 'without the commit'}: refused at once, saying so",
        want in got and time.time() - t0 < 8, got)
 os.remove(HL.cfg.hub_run_path())

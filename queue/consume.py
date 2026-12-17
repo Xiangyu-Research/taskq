@@ -39,6 +39,11 @@ HOOK_FALLBACK = dict(active="using the plugin anyway, so its admit still decides
 HOOK_ERR_EVERY = 1800  # the same hook error is logged again at most this often (seconds)
 CURRENT = os.path.basename(proto.ROOT["current"])
 
+WORK_LIMITS = dict(ADD_AFTER=900, UTIL_MAX=90, MIN_LEFT=proto.MIN_LEFT, ERR_MAX=600,
+                       IDLE_MAX=2400, IDLE_POLL=60, IDLE_EXIT=1800, EARLY_FAIL=600, FAIL_WINDOW=3600,
+                       STALL_MAX=1800, GIVEUP=180, BEAT=proto.BEAT, STOP_POLL=proto.STOP_POLL,
+                       STOP_WAIT=proto.STOP_WAIT, TERM_WAIT=15, POLL=30)
+
 
 def ts():
     return time.strftime("%F %T")
@@ -157,13 +162,13 @@ def hook(p, name):
 class Run:
     """A run_task.sh and the training it started."""
 
-    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None, ooms=None, quiet=None):
-        self.pid, self.key, self.proc, self.quiet = pid, key, proc, quiet
+    def __init__(self, pid, key, proc=None, started=None, outdir="", safe="", jtag="", stalled=None, why="", sid=None, ooms=None, quiet=None, token=None):
+        self.pid, self.key, self.proc, self.quiet, self.token = pid, key, proc, quiet, token or None
         self.ooms = ooms if ooms is not None else oom_kills()
         self.started = started if started is not None else time.time()
         self.outdir, self.safe, self.jtag = outdir or "", safe or proto.safe(key), jtag or ""
         self.stalled, self.why, self.sid = stalled, why or "", sid
-        self.ended, self.rc = False, None
+        self.ended, self.rc, self.detached = False, None, False
         self.sid_fd = None  # pending launch, never handed to new code
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
@@ -193,26 +198,12 @@ class Worker:
         self.tag_each = False
         self.term_rc, self.term_why = 0, "its job was stopped"
         self.pad_now = lambda: 0
-        self.ADD_AFTER = num("TASKQ_ADD_AFTER", 900)
-        self.UTIL_MAX = num("TASKQ_UTIL_MAX", 90)
-        self.MIN_LEFT = num("TASKQ_MIN_LEFT", proto.MIN_LEFT)
+        for name, default in WORK_LIMITS.items():
+            setattr(self, name, num("TASKQ_" + name, default))
         self.PATIENCE = num("TASKQ_PATIENCE", 0 if self.device == "cpu" else 1200)
-        self.ERR_MAX = num("TASKQ_ERR_MAX", 600)
-        self.IDLE_MAX = num("TASKQ_IDLE_MAX", 2400)
-        self.IDLE_POLL = num("TASKQ_IDLE_POLL", 60)
-        self.IDLE_EXIT = num("TASKQ_IDLE_EXIT", 1800)
         self.MAX_OWN_FAIL = float("inf")
-        self.EARLY_FAIL = num("TASKQ_EARLY_FAIL", 600)
-        self.FAIL_WINDOW = num("TASKQ_FAIL_WINDOW", 3600)
-        self.STALL_MAX = num("TASKQ_STALL_MAX", 1800)
-        self.GIVEUP = num("TASKQ_GIVEUP", 180)
-        self.BEAT = num("TASKQ_BEAT", proto.BEAT)
-        self.STOP_POLL = num("TASKQ_STOP_POLL", proto.STOP_POLL)
-        self.STOP_WAIT = num("TASKQ_STOP_WAIT", proto.STOP_WAIT)
-        self.TERM_WAIT = num("TASKQ_TERM_WAIT", 15)
-        self.POLL = num("TASKQ_POLL", 30)
-        self.runs, self.zomb = {}, {}
-        self.tok, self.later, self.excl, self.fail_at = {}, {}, [], []
+        self.runs = {}
+        self.later, self.excl, self.fail_at = {}, [], []
         self.changed = self.t0
         self.own = 0
         self.why_not = ""
@@ -358,22 +349,24 @@ class Worker:
                                fallback=f"checking again in {self.POLL} seconds, exiting once idle for {self.IDLE_MAX // 60} minutes")
             if ok:
                 return d
-            return self.POLL if self.zomb or now - self.idle_since < self.IDLE_MAX else None
+            return self.POLL if self.following() or now - self.idle_since < self.IDLE_MAX else None
         return None
 
     def say(self, msg):
         say(msg)
 
     def busy(self):
-        return len(self.runs)
+        return sum(not r.detached for r in self.runs.values())
+
+    def following(self):
+        return [r for r in self.runs.values() if r.detached]
 
     def left(self):
         return 999999 if not self.end else self.end - time.time()
 
     # ---------- queue ----------
-    def tq(self, c, key, *args, quiet=False):
-        tok = self.tok.get(key)
-        cmd = [PY, TASKQ, c, "--worker", self.W, *(["--token", tok] if tok else []), *args, "--", key]  # -- : a name is never an option
+    def tq(self, c, key, *args, quiet=False, token=None):
+        cmd = [PY, TASKQ, c, "--worker", self.W, *(["--token", token] if token else []), *args, "--", key]  # -- : a name is never an option
         sys.stdout.flush()
         return subprocess.run(cmd, stdout=subprocess.DEVNULL if quiet else None).returncode
 
@@ -394,8 +387,8 @@ class Worker:
         d = n - r.ooms
         return f"; out of memory: {d} process{'es' if d > 1 else ''} of this job killed by the OOM killer since it started"
 
-    def fail(self, key, why, ran, r=None):
-        self.tq("release", key, "--failed", why + self.oom_note(r))
+    def fail(self, key, why, ran, r=None, token=None):
+        self.tq("release", key, "--failed", why + self.oom_note(r), token=r.token if r else token)
         if ran >= self.EARLY_FAIL:
             return
         self.fail_at.append(time.time())
@@ -515,17 +508,14 @@ class Worker:
                 kill(p, sig)
 
     def all_runs(self):
-        return list(self.runs.values()) + list(self.zomb.values())
-
-    def any_alive(self):
-        return any(self.alive(r) for r in self.all_runs())
+        return sorted(self.runs.values(), key=lambda r: r.detached)
 
     def let_go(self):
         for r in self.all_runs():
             if r.why == "lost":
                 continue
             if not self.alive(r):
-                if self.tq("release", r.key, "--lock-wait", "5") != 0:
+                if self.tq("release", r.key, "--lock-wait", "5", token=r.token) != 0:
                     say(f"{r.key} not released (cannot get the queue lock); once the claim expires someone else can take it")
             else:
                 say(f"{r.key} still running after the force kill; not releasing (someone else can take it only after the claim expires)")
@@ -534,6 +524,29 @@ class Worker:
         self.mon_stop.set()
         for pname, f in self.hooks("on_exit"):
             self.guard(pname, "on_exit", f, self)
+
+    def terminate(self, runs, wait, forced_wait, complain):
+        """A stopped wrapper is not proof that its training session is gone."""
+        def remaining():
+            return [r for r in runs if self.alive(r)]
+
+        def await_stop(secs):
+            for _ in range(int(secs)):
+                live = remaining()
+                if not live:
+                    return live
+                time.sleep(1)
+            return remaining()
+
+        for r in runs:
+            self.stop_tree(r)
+        live = await_stop(wait)
+        if live:
+            say(complain)
+            for r in live:
+                self.stop_tree(r, signal.SIGKILL)
+            live = await_stop(forced_wait)
+        return live
 
     def shutdown(self, msg, rc):
         """Stop everything running, release what is confirmed stopped, run on_exit, then exit rc (whatever fails on the way)."""
@@ -544,21 +557,7 @@ class Worker:
             for s in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(s, signal.SIG_IGN)
             say(msg)
-            for r in self.all_runs():
-                self.stop_tree(r)
-            for _ in range(int(self.TERM_WAIT)):
-                if not self.any_alive():
-                    break
-                time.sleep(1)
-            if self.any_alive():
-                say(f"did not stop within {self.TERM_WAIT} seconds; forcing")
-                for r in self.all_runs():
-                    if self.alive(r):
-                        self.stop_tree(r, signal.SIGKILL)
-                for _ in range(3):
-                    if not self.any_alive():
-                        break
-                    time.sleep(1)
+            self.terminate(self.all_runs(), self.TERM_WAIT, 3, f"did not stop within {self.TERM_WAIT} seconds; forcing")
             self.let_go()
         except Exception as e:  # noqa: BLE001
             say(f"!! stopping failed ({type(e).__name__}: {e}); tasks not released yet can be taken once their claim expires")
@@ -574,20 +573,11 @@ class Worker:
     def check_stops(self):
         n = False
         for pid, r in list(self.runs.items()):
-            if r.stalled or not os.path.exists(os.path.join(self.qdir, proto.QUEUE["stopped"], proto.safe(r.key))):
+            if r.detached or r.stalled or not os.path.exists(os.path.join(self.qdir, proto.QUEUE["stopped"], proto.safe(r.key))):
                 continue
             say(f"{r.key} stopped (taskq.py stop); stopping training and releasing")
-            self.stop_tree(r)
-            for _ in range(int(self.STOP_WAIT)):
-                if not self.alive(r):
-                    break
-                time.sleep(1)
-            if self.alive(r):
-                say(f"{r.key} did not stop within {self.STOP_WAIT} seconds; forcing")
-                self.stop_tree(r, signal.SIGKILL)
-                time.sleep(1)
-            if not self.alive(r):
-                self.tq("release", r.key)
+            if not self.terminate([r], self.STOP_WAIT, 1, f"{r.key} did not stop within {self.STOP_WAIT} seconds; forcing"):
+                self.tq("release", r.key, token=r.token)
                 del self.runs[pid]
                 n = True
             else:
@@ -625,7 +615,7 @@ class Worker:
     # ---------- starting training ----------
     def can_add(self):
         """→ (whether another task can be claimed, what blocks it); with training running the reason goes to why_not."""
-        n = len(self.runs) + len(self.zomb)
+        n = len(self.runs)
         self.why_not = ""
         if n >= self.slots:
             self.why_not = f"already {n} running"
@@ -643,12 +633,11 @@ class Worker:
     def start(self, out, jt):
         lines = (out.split("\n") + ["", "", ""])[:3]
         key, args, tok = lines
-        self.tok[key] = tok
         for pname, f in self.hooks("before_start"):
             _, ready = self.guard(pname, "before_start", f, self)
             if ready is False:  # an explicit veto, not an optional hook's absent return
                 say(f"{pname} is not ready; releasing {key} without starting it")
-                self.tq("release", key)
+                self.tq("release", key, token=tok)
                 self.later[key] = time.time() + self.POLL
                 return
         V = proto.RUN_VARS
@@ -678,9 +667,9 @@ class Worker:
                     os.close(wr)
         except (OSError, ValueError, TypeError) as e:  # TypeError: an env hook put in a value that is not a string
             say(f"!! {key}: cannot start run_task.sh ({type(e).__name__}: {e}); releasing and recording a failure")
-            self.fail(key, f"cannot start run_task.sh: {type(e).__name__}: {e}", 0)
+            self.fail(key, f"cannot start run_task.sh: {type(e).__name__}: {e}", 0, token=tok)
             return
-        r = Run(proc.pid, key, proc=proc, jtag=jt)  # registered before anything else can fail: the run is always followed
+        r = Run(proc.pid, key, proc=proc, jtag=jt, token=tok)  # registered before anything else can fail: the run is always followed
         r.sid_fd = rd
         self.runs[proc.pid] = r
         self.changed = int(time.time())
@@ -723,11 +712,10 @@ class Worker:
 
     # ---------- bundle switch ----------
     def handoff(self):
-        tasks = [dict(pid=r.pid, key=r.key, token=self.tok.get(r.key) or None, started=r.started, outdir=r.outdir, safe=r.safe,
-                      jtag=r.jtag, stalled=r.stalled, why=r.why, sid=r.sid, zomb=z, ended=r.ended, ooms=r.ooms, quiet=r.quiet)
-                 for z, rs in ((False, self.runs), (True, self.zomb)) for r in rs.values()]
+        # "zomb" remains the disk/wire name read by previously installed workers.
+        tasks = [{k: r.detached if k == "zomb" else getattr(r, k) for k in proto.HANDOFF_TASK} for r in self.all_runs()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
-                    idle_since=0 if self.runs else self.idle_since, tasks=tasks)
+                    idle_since=0 if self.busy() else self.idle_since, tasks=tasks)
 
     def adopt(self):
         h = os.environ.pop("TASKQ_HANDOFF", None)
@@ -749,18 +737,12 @@ class Worker:
                 self.idle_since = s
                 say(f"idle time carried over: idle for {int(time.time()) - s} s")
             for t in d.get("tasks") or []:
-                r = Run(int(t["pid"]), t["key"], started=t.get("started"), outdir=t.get("outdir"), safe=t.get("safe"),
-                        jtag=t.get("jtag"), stalled=t.get("stalled"), why=t.get("why"), sid=t.get("sid"), ooms=t.get("ooms"),
-                        quiet=t.get("quiet"))
+                fields = {k: t.get(k) for k in proto.HANDOFF_TASK if k not in ("pid", "key", "zomb", "ended")}
+                r = Run(int(t["pid"]), t["key"], **fields)
                 r.ended = bool(t.get("ended"))
-                if t.get("token"):
-                    self.tok[r.key] = t["token"]
-                if t.get("zomb"):
-                    self.zomb[r.pid] = r
-                    say(f"following unstoppable {r.key} (pid {r.pid})")
-                else:
-                    self.runs[r.pid] = r
-                    say(f"taking over {r.key} (pid {r.pid})")
+                r.detached = bool(t.get("zomb"))
+                self.runs[r.pid] = r
+                say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
 
     def selftest(self, core):
         try:
@@ -787,7 +769,7 @@ class Worker:
             return False
         env["TASKQ_HANDOFF"] = json.dumps(self.handoff(), ensure_ascii=False)
         say("code updated")
-        n = len(self.runs)
+        n = self.busy()
         say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
         self.mon_stop.set()
         sys.stdout.flush()
@@ -800,86 +782,100 @@ class Worker:
 
     # ---------- main loop ----------
     def reap(self, now):
-        for pid, r in list(self.runs.items()):
+        for r in self.all_runs():
+            if r.detached:
+                continue
             ended = self.ended(r)
             self.sid_of(r)
             if not ended or r.sid_fd is not None:
                 continue
-            if r.stalled and session_alive(r.sid):
-                continue
-            rc, key = r.rc, r.key
-            ran = now - r.started
-            del self.runs[pid]
-            if r.why == "lost":
-                say(f"{key} stopped (the claim is no longer this job's; not releasing)")
-            elif r.stalled:
-                say(f"{key} stopped; releasing")
-                self.tq("release", key)
-            # every stop this worker sends is marked on the run above (why stall / lost, stalled) or released where it is sent (shutdown,
-            # taskq stop); a signal death from here on came from elsewhere (an out-of-memory killer, an admin, ...) and counts as a
-            # failure, so a task killed every time reaches the failure limit instead of being retried forever
-            elif session_alive(r.sid):
-                subprocess.run(["pkill", "-TERM", "-s", str(r.sid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if rc is None:
-                    say(f"{key} ended during the code switch (exit code not received) but training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
-                    r.why = "killed"
-                else:
-                    say(f"{key}'s run_task.sh was killed ({signame(rc) or f'exit code {rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
-                    r.why = "signal"
-                r.stalled = now
-                self.zomb[pid] = r
-                self.exclude(key)
-            elif rc is None:
-                say(f"{key} ended during the code switch and its exit code was not received: releasing (not a failure)")
-                self.tq("release", key)
-            elif rc == X["run_done"]:
-                say(f"done {key}")
-                self.tq("release", key)
-            elif rc == X["run_missing"]:
-                say(f"{key} has missing inputs and did not start; releasing and recording missing inputs (not a failure, not claimed until they are there)")
-                if self.tq("missing", key, "--why", f"job {self.W} checked before start") != 0:
-                    self.tq("release", key)
-                self.exclude(key)
-            elif rc == X["run_unreadable"]:
-                say(f"{key}: disk unreadable, cannot tell whether training finished; releasing (not a failure), this job will claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
-                self.tq("release", key)
-                self.later[key] = time.time() + proto.UNREADABLE_WAIT
-            elif rc == X["run_not_done"]:
-                say(f"{key} command ended normally but training is not done; releasing and recording a failure")
-                self.fail(key, "exit code 0 but not done", ran, r)
-            elif signame(rc):  # run_term (143) included: run_task.sh or the training got SIGTERM, but not from this worker
-                say(f"{key} was killed by {signame(rc)} (run_task.sh exit code {rc}), not stopped by this worker (an out-of-memory killer, an admin, ...); releasing and recording a failure")
-                self.fail(key, f"killed by {signame(rc)} (exit code {rc}), not stopped by the worker", ran, r)
-            else:
-                say(f"{key} training failed (run_task.sh exit code {rc}); releasing and recording a failure")
-                extra = ""
-                if rc == X["run_bad"]:
-                    last = next((line for line in reversed(C.tail_lines(self.task_log(r))) if line), "")
-                    extra = (": " + re.sub(r"^[-0-9: ]*", "", last))[:300] if last else ""
-                self.fail(key, f"exit code {rc}{extra}", ran, r)
-        for pid, r in list(self.zomb.items()):
-            if self.alive(r):
-                if r.stalled and now - r.stalled >= self.STOP_WAIT:
-                    self.stop_tree(r, signal.SIGKILL)
-                continue
-            del self.zomb[pid]
-            if r.why == "lost":
-                say(f"unstoppable {r.key} finally stopped (the claim is no longer this job's; not releasing)")
-            elif r.why == "signal":
-                sig = signame(r.rc) or "a signal"
-                say(f"{r.key} finally stopped; releasing and recording a failure (its run_task.sh was killed by {sig}, not by this worker)")
-                self.fail(r.key, f"run_task.sh killed by {sig} while training ran, not stopped by the worker", now - r.started, r)
-            else:
-                say(f"unstoppable {r.key} finally stopped; releasing")
-                self.tq("release", r.key)
+            if not session_alive(r.sid):
+                self.close_run(r, now)
+            elif not r.stalled:
+                self.detach(r, now)
+        for r in self.following():
+            if not self.alive(r):
+                self.close_run(r, now)
+            elif r.stalled and now - r.stalled >= self.STOP_WAIT:
+                self.stop_tree(r, signal.SIGKILL)
+
+    def close_run(self, r, now):
+        del self.runs[r.pid]
+        self.settle(r, now)
+
+    def detach(self, r, now):
+        # The wrapper is gone but the slot still owns a live training session.
+        subprocess.run(["pkill", "-TERM", "-s", str(r.sid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.rc is None:
+            say(f"{r.key} ended during the code switch (exit code not received) but training is still running: stopping it and releasing once it stops (not a failure); this job will not claim it again")
+            r.why = "killed"
+        else:
+            say(f"{r.key}'s run_task.sh was killed ({signame(r.rc) or f'exit code {r.rc}'}), not by this worker, but training is still running: stopping it, then releasing and recording a failure; this job will not claim it again")
+            r.why = "signal"
+        r.stalled = now
+        self.follow(r)
+
+    def follow(self, r):
+        r.detached = True
+        self.runs[r.pid] = self.runs.pop(r.pid)
+        self.exclude(r.key)
+
+    def settle(self, r, now):
+        """A session is gone; only its still-owned lease may change."""
+        rc, key, sig = r.rc, r.key, signame(r.rc) if r.rc is not None else None
+        stopped = f"unstoppable {key} finally stopped" if r.detached else f"{key} stopped"
+        reason = None
+        if r.why == "lost":
+            say(f"{stopped} (the claim is no longer this job's; not releasing)")
+            return
+        if r.detached and r.why == "signal":
+            sig = sig or "a signal"
+            say(f"{key} finally stopped; releasing and recording a failure (its run_task.sh was killed by {sig}, not by this worker)")
+            reason = f"run_task.sh killed by {sig} while training ran, not stopped by the worker"
+        elif r.detached or r.stalled:
+            say(f"{stopped}; releasing")
+        elif rc is None:
+            say(f"{key} ended during the code switch and its exit code was not received: releasing (not a failure)")
+        elif rc == X["run_done"]:
+            say(f"done {key}")
+        elif rc == X["run_missing"]:
+            say(f"{key} has missing inputs and did not start; releasing and recording missing inputs (not a failure, not claimed until they are there)")
+            recorded = self.tq("missing", key, "--why", f"job {self.W} checked before start", token=r.token) == 0
+            if not recorded:
+                self.tq("release", key, token=r.token)
+            self.exclude(key)
+            return
+        elif rc == X["run_unreadable"]:
+            say(f"{key}: disk unreadable, cannot tell whether training finished; releasing (not a failure), this job will claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
+            self.tq("release", key, token=r.token)
+            self.later[key] = time.time() + proto.UNREADABLE_WAIT
+            return
+        elif rc == X["run_not_done"]:
+            say(f"{key} command ended normally but training is not done; releasing and recording a failure")
+            reason = "exit code 0 but not done"
+        elif sig:
+            say(f"{key} was killed by {sig} (run_task.sh exit code {rc}), not stopped by this worker (an out-of-memory killer, an admin, ...); releasing and recording a failure")
+            reason = f"killed by {sig} (exit code {rc}), not stopped by the worker"
+        else:
+            say(f"{key} training failed (run_task.sh exit code {rc}); releasing and recording a failure")
+            reason = f"exit code {rc}"
+            if rc == X["run_bad"]:
+                last = next((line for line in reversed(C.tail_lines(self.task_log(r))) if line), "")
+                if last:
+                    reason += (": " + re.sub(r"^[-0-9: ]*", "", last))[:300]
+        if reason:
+            self.fail(key, reason, now - r.started, r)
+        else:
+            self.tq("release", key, token=r.token)
 
     def watch_runs(self, now):
-        for pid, r in list(self.runs.items()):
+        for r in self.all_runs():
+            if r.detached:
+                continue
             if r.stalled:
                 if now - r.stalled >= self.GIVEUP:
                     say(f"{r.key} has not stopped for {self.GIVEUP} seconds (likely stuck in I/O); holding its slot, still heartbeating, releasing once it stops")
-                    self.exclude(r.key)
-                    self.zomb[pid] = self.runs.pop(pid)
+                    self.follow(r)
                 elif now - r.stalled >= self.GIVEUP // 3:
                     self.stop_tree(r, signal.SIGKILL)
                 continue
@@ -889,12 +885,12 @@ class Worker:
         for r in self.all_runs():
             if r.why == "lost":
                 continue
-            if self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True) != X["lost"]:
+            if self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True, token=r.token) != X["lost"]:
                 continue
             say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
             r.why = "lost"
             self.exclude(r.key)
-            if r.pid in self.zomb or r.stalled:
+            if r.detached or r.stalled:
                 continue
             r.stalled = now
             self.stop_tree(r)
@@ -950,7 +946,7 @@ class Worker:
             while self.left() > self.MIN_LEFT and self.own < self.MAX_OWN_FAIL:
                 ok, block = self.can_add()
                 if not ok:
-                    if not self.runs:
+                    if not self.busy():
                         why, self.blocked = "admit", block
                     break
                 if changed:
@@ -979,15 +975,15 @@ class Worker:
             if self.why_not and self.why_not != last_why:
                 say(f"not adding more training: {self.why_not}")
             last_why = self.why_not
-            if self.runs:
+            if self.busy():
                 self.idle_since = 0
             else:
                 self.idle_since = self.idle_since or int(now)
                 if changed and self.new_core():
                     self.switch(head)
                     changed = self.code_changed(head)
-                d = self.idle_wait(why, now, err_since)
-                if d is None and self.zomb:
+                d = self.idle_wait(why, time.time(), err_since)  # claiming can block; do not wait again on an expired idle timer
+                if d is None and self.runs:
                     d = self.POLL  # a plugin cannot give a live session's slot back
                 if d is None:
                     break
@@ -1009,8 +1005,8 @@ def selftest():
             compile(f.read(), s, "exec")
     w = Worker.__new__(Worker)
     w.t0 = w.changed = 1
-    w.excl, w.later, w.fail_at, w.tok, w.idle_since = ["a/c"], {}, [], {"a/b": "t"}, 0
-    w.runs, w.zomb = {1: Run(1, "a/b", sid=2, why="stall")}, {}
+    w.excl, w.later, w.fail_at, w.idle_since = ["a/c"], {}, [], 0
+    w.runs = {1: Run(1, "a/b", sid=2, why="stall", token="t")}
     h = json.loads(json.dumps(w.handoff()))
     assert set(h) == set(proto.HANDOFF_TOP) and set(h["tasks"][0]) == set(proto.HANDOFF_TASK) and h["tasks"][0]["token"] == "t"
     print("selftest passed")

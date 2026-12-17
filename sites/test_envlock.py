@@ -4,7 +4,6 @@ lock a tiny Python env with only six and a tiny conda env (real standalone Pytho
 
     python3 sites/test_envlock.py [--real]
 """
-import contextlib
 import glob
 import hashlib
 import io
@@ -14,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import urllib.error
 import zipfile
 
@@ -50,27 +48,11 @@ def torch_zip(abi):
     return buf.getvalue()
 
 
-def tarball(members, mode):
-    """members: [(path, bytes | ("link", target))] → a tar archive (mode w:gz / w:bz2)."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode=mode) as t:
-        for n, b in members:
-            ti = tarfile.TarInfo(n)
-            ti.mtime = 0
-            if isinstance(b, tuple):
-                ti.type, ti.linkname = tarfile.SYMTYPE, b[1]
-                t.addfile(ti)
-            else:
-                ti.size, ti.mode = len(b), 0o755
-                t.addfile(ti, io.BytesIO(b))
-    return buf.getvalue()
-
-
 def pbs_python(ver, evil=False):
     mm_ = ".".join(ver.split(".")[:2])
     m = [("python/bin/python" + mm_, f"#!/bin/sh\necho {ver}\n".encode()), ("python/bin/python3", ("link", "python" + mm_)),
          (f"python/lib/python{mm_}/os.py", b"")]
-    return tarball(m + ([("python/../evil", b"x")] if evil else []), "w:gz")
+    return fixture.tar_bytes(m + ([("python/../evil", b"x")] if evil else []), "w:gz")
 
 
 def pbs_fn(ver, tag, stripped=True, arch="x86_64"):
@@ -111,7 +93,7 @@ for tag, lines in SUMS.items():
 MISSING.add(f"{L.PBS}/releases/download/{GONE}/SHA256SUMS")
 MM_BIN = b"#!/bin/sh\necho micromamba 2.10.0\n"
 MM_URL = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-0.tar.bz2"
-MM = tarball([("info/index.json", b"{}"), ("bin/micromamba", MM_BIN)], "w:bz2")
+MM = fixture.tar_bytes([("info/index.json", b"{}"), ("bin/micromamba", MM_BIN)], "w:bz2")
 
 
 def content(url):
@@ -504,15 +486,13 @@ ok("a failure writes no lock", not os.path.exists(M.lock_path("bad")))
 # ---------- taskq env lock (main) ----------
 _Locker = L.Locker
 L.Locker = lambda build_sdist=False: _Locker(run=fake_run, get=fake_get, home=HOME, log=lambda m: None, build_sdist=build_sdist)
-out, err = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-    rc = L.main(["lock", "base"]), L.main(["lock", "stats"]), L.main(["lock", "layer"]), L.main(["lock", "bad"])
+rc, out, err = fixture.capture(lambda: tuple(L.main(["lock", env]) for env in ("base", "stats", "layer", "bad")))
 L.Locker = _Locker
-rows = [ln.split("\t") for ln in out.getvalue().splitlines() if "\t" in ln]
+rows = [ln.split("\t") for ln in out.splitlines() if "\t" in ln]
 ok("taskq env lock: one line per lock: file, what it is (Python version / conda package count / its base), pip count, MB",
    [r[1:4] for r in rows] == [["python 3.11.18", "pip 4", "0 MB"], ["conda 2", "pip 0", "0 MB"], ["on base", "pip 1", "0 MB"]]
-   and rows[0][0].endswith("base.default.lock.json"), out.getvalue())
-ok("taskq env lock: exit 0, and 1 with FAILED on stderr when a lock fails", rc == (0, 0, 0, 1) and "FAILED\tbad.default\t" in err.getvalue())
+   and rows[0][0].endswith("base.default.lock.json"), out)
+ok("taskq env lock: exit 0, and 1 with FAILED on stderr when a lock fails", rc == (0, 0, 0, 1) and "FAILED\tbad.default\t" in err)
 
 # ---------- which variant a machine uses, --all ----------
 SAVE = {k: dict(v) for k, v in M.MACHINES.items()}

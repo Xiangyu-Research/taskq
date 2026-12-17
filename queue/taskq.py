@@ -513,38 +513,42 @@ def recent_stalls(keys):
     return out
 
 
-def state(t, f):
+_OBSERVE_CLAIM = object()
+
+
+def state(t, f, ci=_OBSERVE_CLAIM):
     """-> (state, note): done / stopped (taskq.py stop) / input (missing inputs, taskq.py missing) / claimed / busy / failed / free / stale (claim expired, can be claimed again) / bad (spec cannot be resolved).
     f: facts for the same validated definition, or None if validation failed."""
     if f is None:
         return "bad", t.get("bad", "")
     if f["done"]:
         return "done", ""
-    stop = stopped_info(t["key"])
+    key = t["key"]
+    ci = claim_info(key) if ci is _OBSERVE_CLAIM else ci
+    stop = stopped_info(key)
     if stop is not None:
-        ci = claim_info(t["key"])
         return "stopped", f"stopped ({stop})" + (f", job {ci.get('worker')} still holds it and is stopping" if ci else "")
-    inp = input_info(t["key"])
-    if inp is not None and claim_info(t["key"]) is None:
+    inp = input_info(key)
+    if inp is not None and ci is None:
         return "input", f"missing inputs ({time.strftime('%m-%d %H:%M', time.localtime(inp[0]))} {inp[1]})"
     age = f["log_age"]
-    cs = claim_state(t["key"], age)
+    cs = claim_state(key, age, ci)
     if cs:
         return cs
     if age is not None and age < FRESH_LOG:
-        rel = released_at(t["key"])
+        rel = released_at(key)
         if rel is None or f["at"] - age > rel + 5:  # the log moved on after the release (or was never released): someone outside the queue is training
             # (at and age come from the same measurement: time.time() here would drift by however long reading the facts took)
             return "busy", f"part log updated {age / 60:.0f} minutes ago"
-    if failed(t["key"]):
-        ft = fail_tail(t["key"]) or {}
+    if failed(key):
+        ft = fail_tail(key) or {}
         return "failed", f"failed {ft.get('time') or ''}".rstrip() + (f" on {ft['machine']}" if ft.get("machine") else f", job {ft.get('job')}" if ft.get("job") else "")
     return "free", ""
 
 
-def claim_state(key, age):
+def claim_state(key, age, ci=_OBSERVE_CLAIM):
     """Claim record (age: seconds since the part log last changed) -> None (absent) / ("claimed", note) (alive) / ("stale", note) (expired, can be claimed again)."""
-    ci = claim_info(key)
+    ci = claim_info(key) if ci is _OBSERVE_CLAIM else ci
     now = time.time()
     if ci is None:
         # only the dir was made, info was never written (the claiming process was killed): stale after a few minutes, the next claim takes it
@@ -704,24 +708,34 @@ def owns(ci, a):
     return not getattr(a, "token", None) or ci.get("token") == a.token
 
 
+def _edit_leases(keys, effect, *, tries=None):
+    """One transaction for all requested keys; every effect sees the lease observed under this lock."""
+    with Lock() if tries is None else Lock(tries=tries):
+        if why := ST().check_keys(keys):
+            return _err(why, REFUSED)
+        for key in keys:
+            if rc := effect(key, claim_info(key)):
+                return rc
+    return 0
+
+
 def cmd_beat(a):
     lost = []
-    with Lock():
-        if why := ST().check_keys(a.keys):
-            return _err(why, REFUSED)
-        for key in a.keys:
-            ci = claim_info(key)
-            if owns(ci, a):
-                previous = ci
-                ci = dict(ci, beat=time.time())
-                if getattr(a, "idle_since", None):
-                    ci["idle_since"] = a.idle_since
-                else:
-                    ci.pop("idle_since", None)
-                with _commit(key, previous):
-                    ST().claim_put(key, ci)
-            elif ci is not None or _no_claim(key):  # unreadable records do not count as lost
-                lost.append(key)
+
+    def beat(key, lease):
+        if owns(lease, a):
+            changed = dict(lease, beat=time.time())
+            if getattr(a, "idle_since", None):
+                changed["idle_since"] = a.idle_since
+            else:
+                changed.pop("idle_since", None)
+            with _commit(key, lease):
+                ST().claim_put(key, changed)
+        elif lease is not None or _no_claim(key):  # unreadable records are not lost
+            lost.append(key)
+
+    if rc := _edit_leases(a.keys, beat):
+        return rc
     if a.strict and lost:
         print("\n".join(lost))
         return LOST
@@ -746,37 +760,36 @@ def unwanted(key, worker):
 
 
 def cmd_release(a):
-    with Lock(**({"tries": max(1, int(a.lock_wait / LOCK_WAIT))} if a.lock_wait else {})):
-        if why := ST().check_keys(a.keys):
-            return _err(why, REFUSED)
-        for key in a.keys:
-            if _release(a, key) == REFUSED:
-                return REFUSED
-    return 0
+    tries = max(1, int(a.lock_wait / LOCK_WAIT)) if a.lock_wait else None
+    return _edit_leases(a.keys, lambda key, lease: _release(a, key, lease), tries=tries)
 
 
-def _release(a, key):
-    ci = claim_info(key)
-    if getattr(a, "token", None) and not owns(ci, a):  # late release (a new round took over the claim, or it is gone): record nothing
-        if ci is None and (a.failed or a.skip):
+def _finish_lease(key, worker, why):
+    _mark_released(key, worker, why)
+    ST().claim_drop(key)
+
+
+def _release(a, key, lease):
+    owned = owns(lease, a)
+    if getattr(a, "token", None) and not owned:
+        if lease is None and (a.failed or a.skip):
             print(f"{key}: this round's claim is gone (expired and claimed elsewhere, or already released); not recording failure / skip")
         return
-    if ci and ci.get("assigned") and owns(ci, a):
+    if owned and lease.get("assigned"):
         import jobs
         if any(j.get("key") == key and j.get("step") == "relay_fetch" and j["state"] in ("starting", "running")
                for j in jobs.jobs(cfg.state(proto.JOBS))):
             return _err(f"{key}: fetch still running, retry release after it finishes", REFUSED)
-    tail = _record_tail(key, ci, a) if owns(ci, a) and a.failed else None
-    with _commit(key, ci):
+    tail = _record_tail(key, lease, a) if owned and a.failed else None
+    with _commit(key, lease):
         if a.skip:
             ST().add_line("skips", key, f"{time.strftime('%F %T')}\t{a.worker}\t{a.skip}")
-        if owns(ci, a):
+        if owned:
             if tail:
                 write_fail_tail(key, tail)
             else:
                 ST().drop("failtail", key)
-            _mark_released(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
-            ST().claim_drop(key)
+            _finish_lease(key, a.worker, "failed" if a.failed else "skip" if a.skip else "back")
 
 
 def _record_tail(key, ci, a):
@@ -791,50 +804,37 @@ def _record_tail(key, ci, a):
 
 
 def cmd_missing(a):
-    with Lock():
-        if why := ST().check_keys([a.key]):
-            return _err(why, REFUSED)
-        return _missing(a)
+    def missing(key, lease):
+        if not owns(lease, a):
+            return _err(f"{key} is not claimed by {a.worker}", 1)
+        why = (a.why or "").replace("\t", " ").replace("\n", " ")
+        with _commit(key, lease):
+            ST().put("inputs", key, f"{time.time()}\t{a.worker}\t{why}\n")
+            _finish_lease(key, a.worker, "missing")
+
+    return _edit_leases([a.key], missing)
 
 
-def _missing(a):
-    """Missing inputs: record inputs/<key> and release like release does (not a failure)."""
-    ci = claim_info(a.key)
-    if not owns(ci, a):
-        print(f"{a.key} is not claimed by {a.worker}", file=sys.stderr)
-        return 1
-    with _commit(a.key, ci):
-        ST().put("inputs", a.key, f"{time.time()}\t{a.worker}\t{(a.why or '').replace(chr(9), ' ').replace(chr(10), ' ')}\n")
-        _mark_released(a.key, a.worker, "missing")
-        ST().claim_drop(a.key)
-    return 0
+_MARK_EDITS = {
+    "input-ok": ("inputs", "inputs complete: {key}", ""),
+    "forget": ("failtail", "{key}: removed the failure record", "{key}: no failure recorded"),
+    "resume": ("stopped", "stop undone: {key}", "not stopped: {key}"),
+}
 
 
-def cmd_input_ok(a):
-    with Lock():
-        if why := ST().check_keys(a.keys):
-            return _err(why, REFUSED)
-        for k in a.keys:
-            if ST().drop("inputs", k):
-                print(f"inputs complete: {k}")
-    return 0
-
-
-def _clear_failures(k):
-    """Remove key's failure record -> what was removed, in words."""
-    return ["the failure record"] if ST().drop("failtail", k) else []
-
-
-def cmd_forget(a):
-    """Clear the failure record of keys in this queue, so a task that failed here is claimed again and resumes from its progress
-    (the hub's taskq retry and automatic retries call it on the executor)."""
+def cmd_clear_mark(a):
+    kind, cleared, absent = _MARK_EDITS[a.cmd]
     with Lock():
         if why := ST().check_keys(a.keys):
             return _err(why, REFUSED)
-        for k in a.keys:
-            got = _clear_failures(k)
-            print(f"{k}: removed {', '.join(got)}" if got else f"{k}: no failure recorded")
+        for key in a.keys:
+            if text := cleared if ST().drop(kind, key) else absent:
+                print(text.format(key=key))
     return 0
+
+
+def _clear_failures(key):
+    return ["the failure record"] if ST().drop("failtail", key) else []
 
 
 def cmd_retry(a):
@@ -917,7 +917,7 @@ def cmd_take(a):
         if ci and ci.get("assigned") and not mine:
             print(f"{a.key}: already assigned to {ci['assigned']}")
             return NOTHING
-        st, note = state(t, f)
+        st, note = state(t, f, ci)
         if st in ("done", "stopped", "bad") or (not mine and st not in ("free", "stale")):
             print(f"{a.key}: {st} {note}")
             return NOTHING
@@ -1218,13 +1218,13 @@ def cmd_remove(a, guard=None):
         for k in a.keys:
             if k in by:
                 f = F.get(k)
-                cs = claim_state(k, f["log_age"] if f else None)  # ignore state: a stopped or done task may still be claimed by a worker
-                ci = claim_info(k) or {}
-                if ci.get("assigned"):
+                ci = claim_info(k)
+                cs = claim_state(k, f["log_age"] if f else None, ci)  # stopped or done can still carry a worker
+                if ci and ci.get("assigned"):
                     bad.append(f"{k}: assigned to {ci['assigned']}, stop it first, remove after it is released")
                 elif cs and cs[0] == "claimed":
                     bad.append(f"{k}: claimed ({cs[1]}), someone holds it")
-                elif f and state(by[k], f)[0] == "busy":
+                elif f and state(by[k], f, ci)[0] == "busy":
                     bad.append(f"{k}: busy, someone is working on it")
         for k in missing:
             print(f"not in queue: {k}", file=sys.stderr)
@@ -1269,18 +1269,6 @@ def cmd_stop(a):
                 print(f"stopped: {k} (job {w} stops and releases within {proto.span(proto.STOP_POLL + proto.STOP_WAIT)})")
             else:
                 print(f"stopped: {k} (held by {w}; the hub stops and releases it at its next pass)")
-    return 0
-
-
-def cmd_resume(a):
-    with Lock():
-        if why := ST().check_keys(a.keys):
-            return _err(why, REFUSED)
-        for k in a.keys:
-            if ST().drop("stopped", k):
-                print(f"stop undone: {k}")
-            else:
-                print(f"not stopped: {k}")
     return 0
 
 
@@ -1394,8 +1382,9 @@ def _status(tasks, full, snapshot):
     stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])
-        st, note = state(t, f)
-        ci = claim_info(t["key"]) or {}
+        ci = claim_info(t["key"])
+        st, note = state(t, f, ci)
+        ci = ci or {}
         row = dict(t, spec=specs[t["key"]], state=st, note=note, worker=ci.get("worker"), host=ci.get("host"), since=ci.get("since"),
                    assigned=ci.get("assigned"), beat=ci.get("beat"))
         if ci.get("idle_since"):
@@ -1512,9 +1501,13 @@ def _parser(alias):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    def named(name, short):  # show the name used to call it in help and usage (taskq rm, taskq nice)
-        return sub.add_parser(short, aliases=[name]) if alias == short else sub.add_parser(name, aliases=[short])
-    p = sub.add_parser("next")
+    def route(name, handler, *, short=None, hub=False, **opts):
+        shown, other = (short, name) if short and alias == short else (name, short)
+        p = sub.add_parser(shown, aliases=[other] if other else [], **opts)
+        p.set_defaults(invoke=handler, canonical=name, forwards=hub)
+        return p
+
+    p = route("next", cmd_next)
     p.add_argument("--worker", required=True)
     p.add_argument("--free-slots", type=int, default=1)
     p.add_argument("--patience-until", type=float, default=0)
@@ -1526,8 +1519,8 @@ def _parser(alias):
     p.add_argument("--gpu-mem", type=float, help="GPU memory (GB); tasks with a larger res.gpu_mem are not claimed")
     p.add_argument("--log-tag", help="job name in the part log (run_task.sh TASK_JOBTAG), given when it differs from --worker; recorded as log in the claim")
     tok = "third line printed by next; when given, touch only this round's claim"
-    for name in ("beat", "release", "missing", "take"):
-        p = sub.add_parser(name)
+    for name, handler in (("beat", cmd_beat), ("release", cmd_release), ("missing", cmd_missing), ("take", cmd_take)):
+        p = route(name, handler, hub=name == "take")
         p.add_argument("--worker", required=True)
         p.add_argument("--token", help=tok)
         if name in ("beat", "release"):
@@ -1542,12 +1535,12 @@ def _parser(alias):
     p.add_argument("--skip", help="this machine cannot run it and will not claim it again (recorded in skips/, not a failure)")
     sub.choices["missing"].add_argument("--why", default="")
     for name in ("input-ok", "forget", "resume", "stop"):
-        sub.add_parser(name).add_argument("keys", nargs="+")
+        route(name, cmd_stop if name == "stop" else cmd_clear_mark, hub=name in ("resume", "stop")).add_argument("keys", nargs="+")
     sub.choices["stop"].add_argument("--why", default="")
-    p = sub.add_parser("retry", description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
+    p = route("retry", cmd_retry, description="let failed or skipped tasks run again: clear their skips and failure record here (the hub's next pass clears it on the executor holding them)")
     p.add_argument("keys", nargs="*")
     submit = alias == "submit"
-    p = named("add", "submit")
+    p = route("add", cmd_add, short="submit", hub=True)
     p.add_argument("-n", "--dry-run", action="store_true", help="validate and show which tasks would be added without changing the queue")
     p.add_argument("--nice", type=int, help="nice; with --exp, use the table's nice when omitted")
     p.add_argument("--exp", required=submit)
@@ -1560,19 +1553,19 @@ def _parser(alias):
         p.add_argument("--spec-stdin", action="store_true", help="read resolved specs from stdin (one or a list, the format of spec.py resolve; used by the hub's relay to send tasks)")
         p.add_argument("--update-only", action="store_true", help="only replace existing specs, do not add new ones (relay.py resend)")
         p.add_argument("args", nargs="*", help="--recipe k=v params")
-    p = sub.add_parser("set")
+    p = route("set", cmd_set, hub=True)
     p.add_argument("key")
     p.add_argument("kv", nargs="+")
-    p = named("set-nice", "nice")
+    p = route("set-nice", cmd_set_nice, short="nice", hub=True)
     p.add_argument("--nice", type=int, required=True)
     p.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     p.add_argument("keys", nargs="+")
-    p = named("remove", "rm")
+    p = route("remove", cmd_remove, short="rm", hub=True)
     p.add_argument("keys", nargs="+")
-    p = sub.add_parser("show")
+    p = route("show", cmd_show, hub=True)
     p.add_argument("--json", action="store_true")
     p.add_argument("key")
-    p = sub.add_parser("status")
+    p = route("status", cmd_status, hub=True)
     p.add_argument("--json", action="store_true", help="one line of JSON (prefix proto.JSON_MARK): {version, enabled, tasks, ...} (proto.STATUS_TOP, STATUS_FIELDS; for cross-version reads)")
     return ap, sub
 
@@ -1587,16 +1580,12 @@ def main(argv):
         active = cfg.workflow_file()
         if not active or os.path.realpath(a.file) != os.path.realpath(active):
             return _err("submit --exp requires the installed workflow.json so queued tasks can resolve it later", 2)
-    cmd = {"nice": "set-nice", "rm": "remove", "submit": "add"}.get(a.cmd, a.cmd)
-    if cmd in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
+    if a.canonical in proto.HUB_EDITS and not os.environ.get("TASKQ_DIR") and cfg.refuse_in_task(a.cmd, TQ):
         return X["no_queue"]
-    if cmd in ("add", "set", "set-nice", "take", "show", "remove", "stop", "resume", "status") and (submit or not have_queue()) and off_hub(a.cmd):
+    if a.forwards and (submit or not have_queue()) and off_hub(a.cmd):
         return X["no_queue"]
-    rc = dict(next=cmd_next, beat=cmd_beat, release=cmd_release, take=cmd_take, add=cmd_add, set=cmd_set,
-              set_nice=cmd_set_nice, show=cmd_show, remove=cmd_remove, status=cmd_status,
-              stop=cmd_stop, resume=cmd_resume,
-              missing=cmd_missing, input_ok=cmd_input_ok, forget=cmd_forget, retry=cmd_retry)[cmd.replace("-", "_")](a)
-    return rc
+    return a.invoke(a)
+
 
 
 if __name__ == "__main__":

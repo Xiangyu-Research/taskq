@@ -20,11 +20,7 @@ nclaims() { ls "$TASKQ_DIR/claims" 2> /dev/null | grep -vc '\.'; }
 
 # h. bundle switch with training running: exec the new bundle, the new process takes over, and receives and releases the exit codes of done and failed tasks
 if want h; then
-reset
-table << EOF
-t/h base
-t/f base
-EOF
+fresh_queue 't/h base' 't/f base'
 bundle
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 3) TASKQ_SLOTS=1 TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 FAKE_SECS=4 FAKE_FAIL=t/f \
   exec bash "$T/code/a/scripts/taskq/queue/worker_start.sh") > "$T/wh.out" 2>&1 &
@@ -41,11 +37,7 @@ fi
 
 # hs. new bundle fails its selftest: stay on the old bundle and keep claiming
 if want hs; then
-reset
-table << EOF
-t/s base
-t/s2 base
-EOF
+fresh_queue 't/s base' 't/s2 base'
 bundle
 printf 'raise RuntimeError("broken")\n' > "$T/code/b/scripts/taskq/queue/consumers/slurm.py"
 (unset TASKQ_REPO; WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 FAKE_SECS=3 \
@@ -60,10 +52,7 @@ fi
 # retry. after a failed release nobody claims the task, this worker included: its failure record waits for the hub, which runs it
 #   again (taskq forget) after a wait or hands it to you
 if want retry; then
-reset
-table << EOF
-t/r base
-EOF
+fresh_queue 't/r base'
 (WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=2 FAKE_FAIL=t/r \
   exec bash "$HERE/worker_start.sh") > "$T/wr.out" 2>&1 &
 wpid=$!
@@ -92,10 +81,7 @@ fi
 
 # idle. waiting for a free GPU (gpu_idle): no claims while someone else is on it or nvidia-smi cannot tell (do not exit), claim once free; run_task.sh itself does not check the GPU
 if want idle; then
-reset
-table << EOF
-t/i base
-EOF
+fresh_queue 't/i base'
 mkdir -p "$T/bini"
 printf '#!/bin/bash\n[[ -e %q ]] && exit 9\ncase "$*" in\n    *compute-apps*) [[ -e %q ]] && echo "99999999, 900" ;;\n    *query-gpu=index,memory.used*) echo "1, 0" ;;\nesac\nexit 0\n' \
   "$T/smifail" "$T/busy" > "$T/bini/nvidia-smi"; chmod +x "$T/bini/nvidia-smi"
@@ -189,10 +175,7 @@ touch "$T/open"
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "hooks raise: once admit works the task runs (before_start failing: started anyway; env failing half way: env unchanged), exit 0, on_exit ran" \
   '[[ $rc == 0 && $(cat $T/envseen 2> /dev/null) == unset && -s $T/exited ]] && grep -q "done t/k" $T/wk.out && grep -q "consumer plugin shaky: admit works again" $T/wk.out && grep -q "shaky: before_start failed (RuntimeError: broken on purpose); starting anyway" $T/wk.out && grep -q "shaky: env failed (RuntimeError: env broken); env vars for run_task.sh unchanged" $T/wk.out && grep -q "shaky: on_exit failed" $T/wk.out'
-reset
-table << EOF
-t/x base
-EOF
+fresh_queue 't/x base'
 rm -f "$T/sabotage" "$T/exited"
 (export DEMO_OPEN=$T/open DEMO_SABOTAGE=$T/sabotage DEMO_EXITED=$T/exited
  WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 FAKE_SECS=60 exec bash "$K/queue/worker_start.sh") > "$T/wk2.out" 2>&1 &
@@ -244,11 +227,11 @@ import consume
 w = consume.Worker.__new__(consume.Worker)
 def boom(*a):
     raise RuntimeError("no")
-w.plugins, w.hook_err, w.zomb, w.runs, w.slots = [("bad", types.SimpleNamespace(admit=boom, idle=boom))], {}, {}, {}, 1
+w.plugins, w.hook_err, w.runs, w.slots = [("bad", types.SimpleNamespace(admit=boom, idle=boom))], {}, {}, 1
 w.POLL, w.IDLE_MAX, w.idle_since = 7, 100, 1000
 assert w.can_add() == (False, "consumer plugin bad: admit failed"), w.can_add()
 assert w.idle_wait("nothing", 1050, 0) == 7 and w.idle_wait("nothing", 1200, 0) is None
-w.zomb = {1: None}
+w.runs = {1: types.SimpleNamespace(detached=True)}
 assert w.idle_wait("nothing", 1200, 0) == 7
 # Device selection belongs to the worker for resident and Slurm alike.
 os.environ.pop("WORKER_TEST_GPU")

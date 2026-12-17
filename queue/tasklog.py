@@ -17,7 +17,6 @@ are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
 """
 import argparse
-import glob
 import json
 import os
 import re
@@ -55,10 +54,7 @@ def machine_of(job):
 
 def log_files(key, data):
     """This task's part logs (proto.is_part_log)."""
-    sk = proto.safe(key)
-    d = os.path.join(data, proto.TASK_LOGS)
-    return sorted(p for p in glob.glob(os.path.join(glob.escape(d), glob.escape(sk + proto.SAFE) + "*.log"))
-                  if proto.is_part_log(os.path.basename(p), sk))
+    return sorted(proto.part_files(data, proto.safe(key), "*.log"))
 
 
 def parse(path, key, now=None):

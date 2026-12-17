@@ -30,8 +30,7 @@ HOST = os.environ.get("TQTEST_SSH_HOST", "").strip()
 if not HOST:
     print("SKIP:no real sshd to test against (TQTEST_SSH_HOST unset)")
     sys.exit(77)
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 fixture.use()
 # fixture.use() puts noremote/ (ssh that always fails) before the real ssh; this test is the one place that wants the real one

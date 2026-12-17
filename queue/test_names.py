@@ -7,8 +7,7 @@ import os
 import shutil
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 TMP = fixture.tmpdir(prefix="test_names_")
 os.environ.setdefault("TASKQ_STATE", os.path.join(TMP, "state"))  # relay bookkeeping (cfg.state("relay")) in a temp dir
 HERE = os.path.dirname(os.path.abspath(__file__))

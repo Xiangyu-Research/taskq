@@ -132,12 +132,9 @@ def snapshot(home, v, say):
     os.makedirs(tmp)
     p = D.path()
     if os.path.exists(p):  # an ordinary connection: the last one to close removes the -wal / -shm files, a read-only one cannot
-        src, dst = sqlite3.connect(p), sqlite3.connect(os.path.join(tmp, os.path.basename(p)))
-        try:
+        with contextlib.closing(sqlite3.connect(p)) as src, \
+                contextlib.closing(sqlite3.connect(os.path.join(tmp, os.path.basename(p)))) as dst:
             src.backup(dst)
-        finally:
-            src.close()
-            dst.close()
     if os.path.exists(C.format_path()):
         shutil.copy2(C.format_path(), os.path.join(tmp, proto.FORMAT_FILE))
     os.rename(tmp, to)
@@ -164,9 +161,11 @@ def freeze_tasks(apply):
     with contextlib.ExitStack() as stack:
         if apply:
             stack.callback(pass_lock().close)
-        db = store.conn() if apply else stack.enter_context(contextlib.closing(D.connect(ro=True)))
+        db = store.conn() if apply else D.connect(ro=True)
         if db is None:
             raise Stop("cannot open the hub queue")
+        if not apply:
+            stack.callback(db.close)
         tasks = taskq.read_tasks()
         plan = None if D.get_meta(db, E.PLAN) is not None else E.compile_plan(queue_tasks=tasks)
         pending = {}

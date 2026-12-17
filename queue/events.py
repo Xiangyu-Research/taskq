@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -142,7 +143,7 @@ def retry_times(sites, now=None):
     db = D.connect(ro=True)
     if db is None:
         return out
-    try:
+    with closing(db):
         since = (time.time() if now is None else now) - proto.RETRY_KEEP
         keys = list(sites)
         for offset in range(0, len(keys), 500):
@@ -155,8 +156,6 @@ def retry_times(sites, now=None):
                 elif kind == proto.EV_RETRY and site == sites[key]:
                     out[key].append(at)
         return out
-    finally:
-        db.close()
 
 
 def retried(key, site, since):
@@ -165,10 +164,8 @@ def retried(key, site, since):
     db = D.connect(ro=True)
     if db is None:
         return False
-    try:
+    with closing(db):
         return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR))
-    finally:
-        db.close()
 
 
 def failures(site, since):
@@ -177,7 +174,7 @@ def failures(site, since):
     db = D.connect(ro=True)
     if db is None:
         return {}
-    try:
+    with closing(db):
         for r in query(db, since=since, site=site, source="switch"):
             d = json.loads(r.get("data") or "{}")
             if d.get("name") == "drain" and d.get("target") == site:
@@ -188,36 +185,30 @@ def failures(site, since):
                 d = json.loads(r.get("data") or "{}")
                 out[r["key"]] = d if isinstance(d, dict) else {}
         return out
-    finally:
-        db.close()
+
+
+def _select(db, source, terms, order):
+    """Build a filtered SQLite read from internal predicates; values always stay separate."""
+    if db is None:
+        return ()
+    active = [(condition, args) for condition, args in terms if args]
+    where = " WHERE " + " AND ".join(condition for condition, _ in active) if active else ""
+    return db.execute(source + where + " ORDER BY " + order, [v for _, args in active for v in args])
 
 
 def query(db, since=None, until=None, key=None, site=None, source=None, kind=None, level=None, grep=None, limit=None, after_id=None):
     """-> [row dicts with id], oldest first. key matches the key column; rows without a key match the text."""
     if db is None:
         return []
-    w, a = [], []
-    for col, v in (("site", site), ("source", source), ("kind", kind), ("level", level)):
-        if v:
-            w.append(f"{col}=?")
-            a.append(v)
-    if since is not None:
-        w.append("t>=?")
-        a.append(since)
-    if until is not None:
-        w.append("t<?")
-        a.append(until)
-    if after_id is not None:
-        w.append("id>?")
-        a.append(after_id)
+    terms = [(f"{k}=?", (v,)) for k, v in (("site", site), ("source", source), ("kind", kind), ("level", level)) if v]
+    terms += [(k, (v,)) for k, v in (("t>=?", since), ("t<?", until), ("id>?", after_id)) if v is not None]
     if key:
-        w.append("(key=? OR (key IS NULL AND instr(msg, ?)>0))")
-        a += [key, key]
-    sql = f"SELECT id,{','.join(COLS)} FROM log" + (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY t DESC, id DESC"
+        terms.append(("(key=? OR (key IS NULL AND instr(msg, ?)>0))", (key, key)))
     pat = re.compile(grep) if grep else None
     kpat = re.compile(re.escape(key) + r"(?![\w/])") if key else None
+    rows = _select(db, f"SELECT id,{','.join(COLS)} FROM log", terms, "t DESC, id DESC")
     out = []
-    for r in db.execute(sql, a):
+    for r in rows:
         d = dict(zip(("id",) + COLS, r))
         if kpat and d["key"] != key and not kpat.search(d["msg"]):
             continue
@@ -425,16 +416,10 @@ def stored(db):
 
 
 def progress_rows(db, key=None, since=None):
-    w, a = [], []
-    if key:
-        w.append("key=?")
-        a.append(key)
-    if since is not None:
-        w.append("t>=?")
-        a.append(since)
-    sql = "SELECT t, key, state, progress, site, data FROM progress" + (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY t, key"
-    return [dict(time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])), t=r[0], key=r[1], state=r[2], progress=r[3], site=r[4],
-                 data=json.loads(r[5]) if r[5] else None) for r in db.execute(sql, a)] if db is not None else []
+    terms = (("key=?", (key,) if key else ()), ("t>=?", (since,) if since is not None else ()))
+    rows = _select(db, "SELECT t, key, state, progress, site, data FROM progress", terms, "t, key")
+    return [dict(time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), t=t, key=k, state=state, progress=p, site=site,
+                 data=json.loads(data) if data else None) for t, k, state, p, site, data in rows]
 
 
 def cmd_progress(argv):
@@ -461,12 +446,8 @@ def cmd_progress(argv):
 
 
 def main(argv):
-    if argv[:1] == ["progress"]:
-        return cmd_progress(argv[1:])
-    if argv[:1] == ["events"]:
-        return cmd_events(argv[1:])
-    if argv[:1] == ["note"]:
-        return cmd_note(argv[1:])
+    if argv and (handler := {"progress": cmd_progress, "events": cmd_events, "note": cmd_note}.get(argv[0])):
+        return handler(argv[1:])
     print(__doc__.strip(), file=sys.stderr)
     return 2
 

@@ -208,6 +208,13 @@ def is_part_log(name, safe_key):
     return name.startswith(pre) and SAFE not in name[len(pre):]
 
 
+def part_files(data, safe_key, suffix="*"):
+    """Files owned by this exact legacy task-log prefix."""
+    import glob
+    stem = glob.escape(os.path.join(data, TASK_LOGS, safe_key + SAFE))
+    return (p for p in glob.iglob(stem + suffix) if is_part_log(os.path.basename(p), safe_key))
+
+
 def task_log(key, job, part=1, kind="part"):
     """Path of a part log relative to the data dir."""
     return f"{TASK_LOGS}/{safe(key)}{SAFE}{job}_{kind}{part}.log"
@@ -446,21 +453,12 @@ EXIT = dict(
 REPLACE_REFUSED = "cannot replace: "  # add --update-only: this line prefix, then "<key>: <why>", for each spec it cannot read
 
 # ---------------- field tables ----------------
-# taskq.local_status() per task (beyond a line of tasks.jsonl)
-STATUS_FIELDS = ("spec", "state", "note", "worker", "host", "since", "assigned", "input_since", "beat", "log_age",
-                 "task_log_age", "out_age", "failures", "skipped_by", "progress",  # progress: half-done on this machine (taskq.has_progress)
-                 "fail_tail",  # fail_tail: the last failure's log tail (FAIL_TAIL_FIELDS) or None
-                 "retry_at",  # retry_at: {executor: when the hub runs it again there after its failure}
-                 "stall")  # stall: the last stall released to run again (taskq.recent_stalls) or None
-STATUS_TOP = ("enabled", "tasks", "recent_failures", "paused", "recent_skips")
-TASK_FIELDS = ("order", "nice", "key", "exp", "recipe", "params", "spec", "added")  # a line of tasks.jsonl; added: when it entered this queue
 # third item of released/<key>: why it was released (taskq.py records it from release's arguments; worker calls do not change)
 RELEASE_WHY = dict(back="back",        # normal release: stopped, time limit, stalled, not training this round
                    failed="failed",    # release --failed
                    skip="skip",        # release --skip: this machine cannot run it
                    missing="missing")  # missing: missing inputs
-# taskq status --help: what the --json fields mean (test_protocol: every name in STATUS_TOP, TASK_FIELDS, STATUS_FIELDS,
-# OVERVIEW_TOP, OVERVIEW_TASK and OVERVIEW_TASK_QUEUE is described)
+# Source of both the frozen status field lists and taskq status --help descriptions.
 STATUS_DOC = (
     ("taskq status --json: the hub queue", dict(
         enabled="the hub queue's master switch is on (tasks are sent out); always true for an executor's queue",
@@ -497,6 +495,13 @@ STATUS_DOC = (
         note="state in words", worker="claiming job", host="host")),
 )
 
+_STATUS_QUEUE, _STATUS_ROW, _OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE = (dict(fields) for _, fields in STATUS_DOC)
+STATUS_TOP = tuple(_STATUS_QUEUE)
+TASK_FIELDS = tuple(_STATUS_ROW)[:8]  # order through added: on-disk tasks.jsonl
+STATUS_FIELDS = ("spec", *tuple(_STATUS_ROW)[len(TASK_FIELDS):])
+OVERVIEW_TOP, OVERVIEW_TASK, OVERVIEW_TASK_QUEUE = map(tuple, (_OVERVIEW, _OVERVIEW_ROW, _OVERVIEW_QUEUE))
+
+
 COLLECT_FIELDS = ("key", "out", "done", "log", "progress", "info", "metrics", "resume", "trained", "ws")  # spec fields spec.collect wants
 COLLECT_TOP = ("tasks", "seglogs", "stuck", "errors")  # result of spec.collect
 COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")  # per task
@@ -527,16 +532,12 @@ RELAY_IMPORT_TOP = ("version", "written")
 
 # overview.py --json: all state a summary like the ledger needs, one JSON line
 OVERVIEW_VERSION = 2  # status --all --json is independent of the worker's frozen status --json protocol
-OVERVIEW_TOP = ("version", "now", "hub", "data", "queue", "sources", "machines", "tasks", "health", "code")
 OVERVIEW_MACHINE = ("name", "label", "scheduler", "ok", "why", "gpus", "jobs")  # gpus: [{gpu, uuid, util, mem, apps: [{pid, mem, args}]}]; jobs: queue/jobs.py dicts (the hub's own, a resident executor's workers), null when the machine was not read
-OVERVIEW_TASK = ("key", "exp", "recipe", "params", "names", "out", "queue", "copy", "total", "progress",
-                 "eta", "parts", "commits", "word", "where", "since")  # word, where, since (start on the executor, seconds; null unless running): taskstate.py (as taskq status shows it)
-OVERVIEW_TASK_QUEUE = ("rank", "state", "nice", "assigned", "note", "worker", "host")  # rank: position among unfinished tasks in the hub queue (1-based)
 # taskq wait (monitor/wait.py): --until name -> the task words (TASK_WORDS keys) that count as reached; a task in another settled word
 # ends the wait early; exit codes, first that applies: timeout, gone (a key not known, or removed from the queue without results), other, reached
 WAIT_UNTIL = dict(running=("running", "overdue", "back", "done"), done=("done",), failed=("failed", "bad"),
                   settled=("done", "failed", "bad", "stopped"))
-WAIT_SETTLED = ("done", "failed", "bad", "stopped")
+WAIT_SETTLED = WAIT_UNTIL["settled"]
 WAIT_EXIT = dict(reached=0, other=1, usage=2, gone=4, unreadable=5, timeout=124)
 WAIT_POLL = (60, 600)  # first interval, cap (doubles each time)
 WAIT_TIMEOUT = 24 * 3600

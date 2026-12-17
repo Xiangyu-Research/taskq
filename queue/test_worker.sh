@@ -14,13 +14,7 @@ source "$HERE/testdata/worker_harness.sh"
 
 # 1. how a Slurm job starts (worker.sbatch <worker_start.sh under code/current>): claim in order; 2 per GPU when it is not busy and memory is free; env per task
 if want 1; then
-reset
-table << EOF
-t/a base
-t/b alt
-t/c base
-t/d base
-EOF
+fresh_queue 't/a base' 't/b alt' 't/c base' 't/d base'
 FAKE_SECS=1.5 SLURM_JOB_ID=900101 TASKQ_CONFIG=$(slots_cfg 2) timeout 90 bash "$HERE/worker.sbatch" "$HERE/worker_start.sh" > "$T/w1.out" 2>&1
 check "Slurm job: all four finish" '[[ $(grep -c ^end $T/train.log) == 4 ]]'
 check "Slurm job: the first two start together while the GPU is not busy" '[[ $(head -2 $T/train.log | grep -c ^start) == 2 ]]'
@@ -33,11 +27,7 @@ fi
 
 # 1b. envs missing on this machine (x2 exists only on the hub) are not claimed
 if want 1b; then
-reset
-table << EOF
-t/x x2
-t/y base
-EOF
+fresh_queue 't/x x2' 't/y base'
 SLURM_JOB_ID=900102 timeout 60 bash "$HERE/worker_start.sh" > "$T/w1b.out" 2>&1
 check "an env missing here is not claimed, others are" '[[ $(grep -c ^end $T/train.log) == 1 ]] && grep -q "end .* t/y" $T/train.log && grep -q "no claimable tasks" $T/w1b.out'
 fi
@@ -51,9 +41,7 @@ wpid=$!
 waitfor 20 'grep -q "no claimable tasks; waiting, checking every" $T/w1c.out'
 sleep 1
 check "nothing claimable at start: does not end at once" 'kill -0 $wpid 2> /dev/null && ! grep -q "ending the job" $T/w1c.out'
-table << EOF
-t/a base
-EOF
+table 't/a base'
 waitfor 30 'grep -q "^end .* t/a" $T/train.log'
 check "task arrives while waiting: claimed and finished" 'grep -q "^end .* t/a" $T/train.log && grep -q "started t/a" $T/w1c.out'
 waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
@@ -71,32 +59,21 @@ fi
 
 # 2. GPU saturated (95% utilization): one training at a time
 if want 2; then
-reset
-table << EOF
-t/a base
-t/b base
-EOF
+fresh_queue 't/a base' 't/b base'
 SLURM_JOB_ID=900105 WORKER_TEST_GPU="95 10 30000 81920" timeout 60 bash "$HERE/worker_start.sh" > "$T/w2.out" 2>&1
 check "GPU saturated: the next starts only after the first finishes" '[[ $(sed -n 2p $T/train.log) == end* && $(grep -c ^end $T/train.log) == 2 ]]'
 fi
 
 # 2b. less than half the memory free (training uses 50GB): also one at a time
 if want 2b; then
-reset
-table << EOF
-t/a base
-t/b base
-EOF
+fresh_queue 't/a base' 't/b base'
 SLURM_JOB_ID=900106 WORKER_TEST_GPU="50 10 50000 81920" timeout 60 bash "$HERE/worker_start.sh" > "$T/w2b.out" 2>&1
 check "not enough memory: one at a time" '[[ $(sed -n 2p $T/train.log) == end* && $(grep -c ^end $T/train.log) == 2 ]]'
 fi
 
 # 2c. GPU pad: training starts only after it makes room (or writes ready)
 if want 2c; then
-reset
-table << EOF
-t/a base
-EOF
+fresh_queue 't/a base'
 rm -f "$T/pad.start" "$T/pad.released" "$T/pad.ready"
 echo 33000 > "$T/pad.mib"
 ( while [[ ! -e $T/pad.start ]]; do sleep 0.2; done; sleep 1; echo 0 > "$T/pad.mib"; date +%s.%N > "$T/pad.released" ) &
@@ -107,10 +84,7 @@ check "training starts only after the pad makes room" '[[ -f $T/pad.released ]] 
 fi
 
 if want 2c2; then
-reset
-table << EOF
-t/a base
-EOF
+fresh_queue 't/a base'
 rm -f "$T/pad.start" "$T/pad.released" "$T/pad.ready"
 echo 33000 > "$T/pad.mib"
 echo stale > "$T/pad.ready"
@@ -123,11 +97,7 @@ fi
 
 # 2d. training fails: release with its failure record (nobody claims it until the hub retries it), claim the next
 if want 2d; then
-reset
-table << EOF
-t/a base
-t/b base
-EOF
+fresh_queue 't/a base' 't/b base'
 SLURM_JOB_ID=900109 FAKE_FAIL=t/a TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2d.out" 2>&1
 check "training fails: its failure record written, next task claimed" '[[ -f $TASKQ_DIR/failtail/t__a ]] && grep -q "end .* t/b" $T/train.log && [[ $(grep -c "start .* t/a" $T/train.log) == 1 ]]'
 check "training fails: the end of its part log kept in failtail/" 'python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(not (r[\"log\"] == \"t__a__900109_part1.log\" and any(\"command ended (exit 1)\" in x for x in r[\"lines\"])))" $TASKQ_DIR/failtail/t__a'
@@ -137,10 +107,7 @@ fi
 if want 2d2; then
 reset
 rm -rf "$TASKQ_DIR/inputs"
-table << EOF
-t/a base
-t/b base
-EOF
+table 't/a base' 't/b base'
 python3 - "$TASKQ_DIR/tasks.jsonl" << 'PY'
 import json, sys
 p = sys.argv[1]
@@ -156,11 +123,7 @@ fi
 
 # 2f. idle and busy tasks finish normally
 if want 2f; then
-reset
-table << EOF
-t/a base
-t/b base
-EOF
+fresh_queue 't/a base' 't/b base'
 SLURM_JOB_ID=900111 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_STALL_MAX=2 FAKE_SECS=6 FAKE_BUSY=t/b FAKE_BUSY_SECS=5 timeout 90 bash "$HERE/worker_start.sh" > "$T/w2f.out" 2>&1
 check "silent training finishes normally" 'grep -q "end .* t/a" $T/train.log && ! grep -q "^term t/a" $T/train.log && [[ ! -e $TASKQ_DIR/failtail/t__a ]]'
 check "output directory changes keep a training active" 'grep -q "end .* t/b" $T/train.log && ! grep -q "t/b: no observed activity" $T/w2f.out'
@@ -169,10 +132,7 @@ fi
 
 # 4. an assigned claim (take, does not expire; heartbeat 30 minutes ago) is not claimed by a Slurm job
 if want 4; then
-reset
-table << EOF
-t/a base
-EOF
+fresh_queue 't/a base'
 python3 "$HERE/taskq.py" take --worker site-res-gpu1 t/a > /dev/null
 python3 - "$TASKQ_DIR" << 'EOF'
 import json, os, sys, time

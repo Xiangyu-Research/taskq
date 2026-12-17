@@ -13,8 +13,7 @@ CORE = os.path.dirname(HERE)  # root of the scheduler code
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import cfg as _cfg  # noqa: E402
 REPO = _cfg.REPO  # project repo root (cfg.py)
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 
 fixture.use()
 sys.path.insert(0, HERE)

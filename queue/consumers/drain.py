@@ -43,7 +43,7 @@ def tick(w):
     e = entry(w)
     if not e:
         return
-    busy = bool(w.runs or w.zomb)
+    busy = bool(w.runs)
     if e.get("value") == "soft":
         if not busy and e.get("by") != proto.DRAIN_BY:
             w.shutdown(f"{why(e)}; nothing running, exiting", 0)

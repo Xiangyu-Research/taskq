@@ -177,6 +177,14 @@ def dirs_up(ws, rels):
     return sorted(out)
 
 
+def commit_markers(root, moved, touched, markers, place, extra=()):
+    """Make verified data and directory edits durable before making completion visible."""
+    C.fsync_paths([*moved, *dirs_up(root, touched), *extra])
+    for rel in markers:
+        place(rel)
+    C.fsync_paths(dirs_up(root, markers))
+
+
 def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
     """Put plan p in place in the workspace dir ws: taken files from inbox/<rel> (same filesystem: renamed), links as relative links,
     changed-on-both-sides files and links beside their local version; deletions (and the dirs they empty); part logs (paths under
@@ -265,10 +273,7 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
             C.atomic_copy(lp, q)
             moved.append(q)
     rels = p["take"] + [beside(r, frm) for r in p["both"]] + p["gone"]
-    C.fsync_paths(moved + dirs_up(ws, rels) + list(log_dirs))
-    for rel in reversed(list(done)):
-        C.atomic_write(os.path.join(ws, rel), "")
-    C.fsync_paths(dirs_up(ws, done))
+    commit_markers(ws, moved, rels, tuple(reversed(tuple(done))), lambda rel: C.atomic_write(os.path.join(ws, rel), ""), log_dirs)
     try:
         os.remove(os.path.join(ws, P.WS_SENT))
     except FileNotFoundError:

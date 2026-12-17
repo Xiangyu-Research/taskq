@@ -15,8 +15,7 @@ from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 fixture.use()
 T = fixture.tmpdir(prefix="tqbackup")
 os.environ.update(HOME=T, TASKQ_MACHINE="hub", TASKQ_DB=os.path.join(T, "taskq.db"), TASKQ_LAST=os.path.join(T, "last"))

@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -120,6 +121,11 @@ def http_get(url, dest):
         return r.geturl()
 
 
+def file_md5(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "md5").hexdigest()
+
+
 def vtuple(v):
     return tuple(int(x) for x in v.split("."))
 
@@ -157,15 +163,25 @@ class Locker:
     def path(self, sha):
         return os.path.join(self.home, P.wheel(sha))
 
+    @contextmanager
+    def download_file(self, adjacent=False):
+        """Private download staging, optionally on the wheelhouse filesystem for atomic publication."""
+        d = os.path.join(self.wh, "tmp") if adjacent else None
+        if d:
+            os.makedirs(d, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=d)
+        os.close(fd)
+        try:
+            yield path
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
     def fetch(self, url, sha256=None, md5=None):
         """Fetch into the wheelhouse (skip when present), check sha256 (md5 when there is no sha256) → (sha256, bytes)."""
         if sha256 and os.path.isfile(self.path(sha256)):
             return sha256, os.path.getsize(self.path(sha256))
-        tmpd = os.path.join(self.wh, "tmp")
-        os.makedirs(tmpd, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=tmpd)
-        os.close(fd)
-        try:
+        with self.download_file(adjacent=True) as tmp:
             for i in range(3):
                 try:
                     self.get(url, tmp)
@@ -176,20 +192,12 @@ class Locker:
             got = C.sha256(tmp)
             if sha256 and got != sha256:
                 raise LockError(f"{url}: sha256 mismatch: expected {sha256}, got {got}")
-            if md5 and not sha256:
-                h = hashlib.md5()
-                with open(tmp, "rb") as f:
-                    for b in iter(lambda: f.read(1 << 20), b""):
-                        h.update(b)
-                if h.hexdigest() != md5:
-                    raise LockError(f"{url}: md5 mismatch")
+            if md5 and not sha256 and file_md5(tmp) != md5:
+                raise LockError(f"{url}: md5 mismatch")
             dest = self.path(got)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             os.replace(tmp, dest)
             return got, os.path.getsize(dest)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
 
     def store(self, src):
         """Put a local file into the wheelhouse → (sha256, bytes)."""
@@ -216,19 +224,16 @@ class Locker:
     def text(self, url):
         """The text at url (kept for this run); not there (HTTP 404) → None."""
         if url not in self._text:
-            fd, tmp = tempfile.mkstemp()
-            os.close(fd)
-            try:
-                self.get(url, tmp)
-                self._text[url] = open(tmp, encoding="utf-8").read()
-            except urllib.error.HTTPError as e:
-                if e.code != 404:
+            with self.download_file() as tmp:
+                try:
+                    self.get(url, tmp)
+                    self._text[url] = open(tmp, encoding="utf-8").read()
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise LockError(f"could not download {url}: {e}") from None
+                    self._text[url] = None
+                except OSError as e:
                     raise LockError(f"could not download {url}: {e}") from None
-                self._text[url] = None
-            except OSError as e:
-                raise LockError(f"could not download {url}: {e}") from None
-            finally:
-                os.remove(tmp)
         return self._text[url]
 
     # ---------- tools ----------
@@ -289,22 +294,17 @@ class Locker:
     def micromamba(self):
         """→ (the lock's micromamba entry: the newest conda-forge micromamba package, path of its binary unpacked under envlock/)."""
         if self._mm is None:
-            tmpd = os.path.join(self.wh, "tmp")
-            os.makedirs(tmpd, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=tmpd)
-            os.close(fd)
-            try:
-                url = self.get(MICROMAMBA, tmp) or MICROMAMBA
-                fn = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path))
-                m = re.fullmatch(r"micromamba-(\d+(?:\.\d+)+)-\w+\.tar\.bz2", fn)
-                if not m:
-                    raise LockError(f"{MICROMAMBA} led to {url}, not a micromamba .tar.bz2 package")
-                h, n = self.store(tmp)
-            except OSError as e:
-                raise LockError(f"could not download {MICROMAMBA}: {e}") from None
-            finally:
-                os.remove(tmp)
-            md5 = hashlib.md5(open(self.path(h), "rb").read()).hexdigest()
+            with self.download_file(adjacent=True) as tmp:
+                try:
+                    url = self.get(MICROMAMBA, tmp) or MICROMAMBA
+                    fn = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path))
+                    m = re.fullmatch(r"micromamba-(\d+(?:\.\d+)+)-\w+\.tar\.bz2", fn)
+                    if not m:
+                        raise LockError(f"{MICROMAMBA} led to {url}, not a micromamba .tar.bz2 package")
+                    h, n = self.store(tmp)
+                except OSError as e:
+                    raise LockError(f"could not download {MICROMAMBA}: {e}") from None
+            md5 = file_md5(self.path(h))
             d = os.path.join(self.home, P.ENVLOCK_TOOLS, f"micromamba-{h[:12]}")
             if not os.path.isfile(os.path.join(d, "bin", "micromamba")):
                 try:

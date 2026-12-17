@@ -11,12 +11,7 @@ source "$HERE/testdata/worker_harness.sh"
 
 # 2e. two tasks failing shortly after start: the job claims no more; failures after running a while, or two further apart than the window, are not a job problem and it keeps claiming
 if want 2e; then
-reset
-table << EOF
-t/a base
-t/b base
-t/c base
-EOF
+fresh_queue 't/a base' 't/b base' 't/c base'
 export FAKE_FAIL="t/a t/b"
 SLURM_JOB_ID=900201 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2e1.out" 2>&1
 check "two tasks fail shortly after start: the job claims no third" '[[ $(grep -c "^fail" $T/train.log) == 2 ]] && ! grep -q "start .* t/c" $T/train.log && grep -q "failed shortly after starting" $T/w2e1.out'
@@ -40,10 +35,7 @@ fi
 
 # 3. stop signal: stop training and release the claim (the next job can claim it)
 if want 3; then
-reset
-table << EOF
-t/a base
-EOF
+fresh_queue 't/a base'
 FAKE_SECS=60 SLURM_JOB_ID=900204 bash "$HERE/worker_start.sh" > "$T/w3.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q ^start $T/train.log 2> /dev/null'
@@ -53,12 +45,7 @@ fi
 
 # 3b. stop one task (taskq.py stop): stops within 30 seconds, releases, no failure, never claimed again; another keeps training; one ignoring the signal is forced
 if want 3b; then
-reset
-table << EOF
-t/a base
-t/b base
-t/c base
-EOF
+fresh_queue 't/a base' 't/b base' 't/c base'
 FAKE_SECS=40 FAKE_IGNORE=t/b SLURM_JOB_ID=900205 TASKQ_IDLE_MAX=60 TASKQ_STOP_WAIT=3 TASKQ_POLL=30 TASKQ_STOP_POLL=1 bash "$HERE/worker_start.sh" > "$T/w3b.out" 2>&1 &
 wpid=$!
 waitfor 30 '[[ $(grep -c ^start $T/train.log 2> /dev/null) == 2 ]]'
@@ -85,10 +72,7 @@ fi
 
 # 3c. job gets a stop signal while training ignores SIGTERM: force it, release only once stopped; no training processes remain when the job exits
 if want 3c; then
-reset
-table << EOF
-t/d base
-EOF
+fresh_queue 't/d base'
 FAKE_SECS=60 FAKE_IGNORE=t/d SLURM_JOB_ID=900206 TASKQ_IDLE_MAX=60 RUN_TASK_STOP_WAIT=2 bash "$HERE/worker_start.sh" > "$T/w3c.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "^start .* t/d" $T/train.log 2> /dev/null'
@@ -99,10 +83,7 @@ fi
 
 # 3d. stopping one task stops the whole group: training that writes its done file as soon as the child ends is not counted done because the child stopped first (without relying on 3a's fake training handling)
 if want 3d; then
-reset
-table << EOF
-t/e base
-EOF
+fresh_queue 't/e base'
 FAKE_EAGER=t/e SLURM_JOB_ID=900213 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_MAX=60 TASKQ_POLL=30 TASKQ_STOP_POLL=1 bash "$HERE/worker_start.sh" > "$T/w3d.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "^start .* t/e" $T/train.log 2> /dev/null && [[ -e $T/chain.ready ]]'
@@ -135,12 +116,7 @@ fi
 
 # 4b. CPU worker (site-res's resident one, WORKER_DEVICE=cpu): claims only device=cpu, one at a time, no GPU records; a GPU job does not claim device=cpu
 if want 4b; then
-reset
-table << EOF
-t/g base
-t/c1 base cpu
-t/c2 base cpu
-EOF
+fresh_queue 't/g base' 't/c1 base cpu' 't/c2 base cpu'
 TASKQ_MACHINE=site-res WORKER_ID=site-res-cpu WORKER_DEVICE=cpu TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 timeout 60 bash "$HERE/worker_start.sh" > "$T/w4b.out" 2>&1
 check "CPU worker: two CPU-only tasks finish one after the other, GPU tasks untouched" '[[ $(grep -c "^end .* t/c" $T/train.log) == 2 ]] && ! grep -q "t/g" $T/train.log'
 check "CPU worker: one at a time, no GPU records" '[[ $(head -2 $T/train.log | grep -c ^start) == 1 && ! -e $TASKQ_DATA/logs/workers/worker_site-res-cpu_gpu.csv ]] && grep -q "worker (cpu).*at most 1 at once" $T/w4b.out'
@@ -155,10 +131,7 @@ fi
 if want 5; then
 mkdir -p "$T/core"; rm -rf "$T/core/queue" "$T/core/sites"; cp -r "$HERE" "$T/core/queue"; cp -r "$HERE/../sites" "$T/core/sites"
 sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1:2] == ["done"] and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(5)\nif __name__ == "__main__" and sys.argv[1:2] == ["shell"] and os.path.exists(os.environ.get("FAKE_SHELL2", "/nonexistent")): sys.exit("spec.py: unknown {nosuch}")' "$T/core/queue/spec.py"
-reset
-table << EOF
-t/u base
-EOF
+fresh_queue 't/u base'
 touch "$T/unreadable"
 FAKE_DONE5=$T/unreadable SLURM_JOB_ID=900209 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$T/core/queue/worker_start.sh" > "$T/w5.out" 2>&1
 check "exit code 5: release, no failure, this job does not reclaim at once" '[[ $(grep -c "t/u: disk unreadable, cannot tell whether training finished; releasing" $T/w5.out) == 1 && -z $(ls $TASKQ_DIR/claims) && ! -e $TASKQ_DIR/failtail/t__u ]] && ! grep -q t/u $T/train.log'
@@ -172,10 +145,7 @@ fi
 
 # 6. only run_task.sh is stopped from outside (not by this worker): SIGTERM → training stops, released as a failure; SIGKILL → keep holding the claim while training runs, stop it, release only once it stops, as a failure
 if want 6; then
-reset
-table << EOF
-t/a base
-EOF
+fresh_queue 't/a base'
 FAKE_SECS=60 SLURM_JOB_ID=900211 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w6a.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q ^start $T/train.log 2> /dev/null'
@@ -206,10 +176,7 @@ for s in TERM KILL; do
     # A previous worker can exit during a claim. Give each signal its own queue and task logs.
     export TASKQ_DIR="$T/queue-$s" TASKQ_DATA="$T/data-$s"
     mkdir -p "$TASKQ_DIR" "$TASKQ_DATA"
-    reset
-    table << EOF
-t/k base
-EOF
+    fresh_queue 't/k base'
     FAKE_PID="$T/train.$s.pid" FAKE_SECS=60 SLURM_JOB_ID=900215 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w7$s.out" 2>&1 &
     wpid=$!
     if waitfor 30 '[[ -s $T/train.$s.pid ]] && read -r train_pid < "$T/train.$s.pid"'; then

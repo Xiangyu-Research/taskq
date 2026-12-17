@@ -5,11 +5,9 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 
 CORE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(CORE, "queue", "testdata"))
-import fixture  # noqa: E402  (only its helpers: the example uses its own project, not the fixture config)
+from testdata import fixture  # noqa: E402  (only its helpers: the example uses its own project, not the fixture config)
 HOME = fixture.tmpdir(prefix="tq_example_")
 ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "HOME": HOME}
 EXAMPLE = os.path.join(HOME, "example")

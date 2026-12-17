@@ -485,9 +485,13 @@ def is_done(s, root):
     return not P.done_missing(P.done_items(s.get("done")), lambda a: _C.exists(os.path.join(fd, a)))
 
 
+def training_logs(spec, out):
+    return glob.glob(os.path.join(out, spec["log"])) if spec.get("log") else []
+
+
 def log_age(s, root):
     """Seconds since the training log last changed; no log -> None."""
-    logs = glob.glob(os.path.join(out_dir(s, root), s["log"])) if s.get("log") else []
+    logs = training_logs(s, out_dir(s, root))
     return time.time() - max(os.path.getmtime(p) for p in logs) if logs else None
 
 
@@ -511,44 +515,41 @@ def part_logs(root):
         return []
 
 
-def _prefixed(names, pre):
-    """The names in sorted list names that start with pre."""
+def parts_of(root, key, names=None, tag=None):
+    """Part log paths for this exact key or a known worker tag."""
+    pre = f"{safe(key)}{SAFE}" + (f"{tag}_" if tag is not None else "")
+    pattern = f"{'*_' if tag is None else ''}{P.LOG_PART}*.log"
+    names = part_logs(root) if names is None else names
     i = bisect.bisect_left(names, pre)
-    out = []
     while i < len(names) and names[i].startswith(pre):
-        out.append(names[i])
+        name = names[i]
+        rest = name[len(pre):]
+        if (tag is not None or SAFE not in rest) and fnmatch.fnmatchcase(rest, pattern):
+            yield os.path.join(root, P.TASK_LOGS, name)
         i += 1
-    return out
+
+
+def part_mtimes(paths):
+    for path in paths:
+        try:
+            yield os.path.getmtime(path)
+        except OSError:
+            pass
 
 
 def seg_age(root, key, tag, names=None):
-    """Seconds since the part log that job tag (a log name or worker name in the claim) wrote for this task last changed
-    (run_task.sh); none -> None. names: part_logs(root) when the caller already listed it."""
-    pre = f"{safe(key)}{SAFE}{tag}_"
-    ms = []
-    for n in _prefixed(part_logs(root) if names is None else names, pre):
-        if fnmatch.fnmatchcase(n[len(pre):], f"{P.LOG_PART}*.log"):
-            try:
-                ms.append(os.path.getmtime(os.path.join(root, P.TASK_LOGS, n)))
-            except OSError:
-                pass
-    return time.time() - max(ms) if ms else None
+    """Seconds since the part log for this job was last changed, or None."""
+    mt = max(part_mtimes(parts_of(root, key, names, tag=str(tag))), default=None)
+    return None if mt is None else time.time() - mt
 
 
 def ran(root, key, since=None, names=None):
-    """Whether the data dir has a part log for this task (any job, any part; key a/b does not count for a/b/c);
-    since: only logs written at or after it (mtime; the task's added); None = any. names: part_logs(root) when already listed."""
-    pre = f"{safe(key)}{SAFE}"
-    for n in _prefixed(part_logs(root) if names is None else names, pre):
-        rest = n[len(pre):]
-        if SAFE in rest or not fnmatch.fnmatchcase(rest, f"*_{P.LOG_PART}*.log"):
-            continue
-        try:
-            if since is None or os.path.getmtime(os.path.join(root, P.TASK_LOGS, n)) >= float(since):
-                return True
-        except (OSError, TypeError, ValueError):
-            continue
-    return False
+    """Whether this exact task has a part log, optionally newer than since."""
+    paths = parts_of(root, key, names)
+    try:
+        return next(paths, None) is not None if since is None else any(m >= float(since) for m in part_mtimes(paths))
+    except (TypeError, ValueError):
+        return False
 
 
 def facts(items, root):
@@ -564,18 +565,17 @@ def facts(items, root):
     out = {}
     for it in items:
         s = it["spec"]
-        if it.get("lean"):
-            done = is_done(s, root)
-            out[s["key"]] = dict(done=done, log_age=None if done else log_age(s, root), at=at)
-            continue
-        fd = out_dir(s, root)
-        try:
-            res = bool(s.get("resume")) and resumable(s, fd)
-        except (OSError, KeyError, TypeError, ValueError):
-            res = False
-        out[s["key"]] = dict(done=is_done(s, root), log_age=log_age(s, root), out_age=dir_age(fd), resumable=res,
-                             ran=ran(root, s["key"], it.get("since"), names),
-                             tag_age={t: seg_age(root, s["key"], t, names) for t in it.get("tags") or [] if t}, at=at)
+        lean = it.get("lean")
+        done = is_done(s, root)
+        row = out[s["key"]] = dict(done=done, log_age=None if lean and done else log_age(s, root), at=at)
+        if not lean:
+            fd = out_dir(s, root)
+            try:
+                res = bool(s.get("resume")) and resumable(s, fd)
+            except (OSError, KeyError, TypeError, ValueError):
+                res = False
+            row.update(out_age=dir_age(fd), resumable=res, ran=ran(root, s["key"], it.get("since"), names),
+                       tag_age={t: seg_age(root, s["key"], t, names) for t in it.get("tags") or () if t})
     return out
 
 
@@ -832,7 +832,7 @@ def one_task(s, root, seen=None, pts=None):
     fd = out_dir(s, root)
     if not os.path.isdir(fd):
         return None
-    logs = sorted(glob.glob(os.path.join(fd, s["log"]))) if s.get("log") else []
+    logs = sorted(training_logs(s, fd))
     parse = PROGRESS.get(s.get("progress"), plain_log)
     runs = []
     for p in logs:

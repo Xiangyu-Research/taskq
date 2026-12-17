@@ -14,8 +14,7 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata"))
-import fixture  # noqa: E402
+from testdata import fixture  # noqa: E402
 TMP = fixture.tmpdir(prefix="test_review_conc_")
 os.environ["HOME"] = os.path.join(TMP, "home")
 os.makedirs(os.environ["HOME"])
