@@ -23,7 +23,9 @@ os.makedirs(os.environ["HOME"])
 DATA = os.path.join(T, "data")
 os.makedirs(DATA)
 os.environ.update(TASKQ_DATA=DATA, TASKQ_MACHINE="hub", TASKQ_LOCK_WAIT="0.05")
-os.environ.pop("TASKQ_QSTORE", None)
+for name in ("TASKQ_DIR", "TASKQ_ROOT", "TASKQ_QSTORE", "TASKQ_STATE"):
+    os.environ.pop(name, None)
+os.environ["TASKQ_DB"] = os.path.join(T, "hub-fixture.db")
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import spec as S  # noqa: E402
@@ -218,6 +220,7 @@ ok("hub_db(): the database on the hub (none made yet); never with TASKQ_DIR or a
 # Full and lean status must not query claims and marks per key.
 
 store = taskq.ST()
+assert isinstance(store, taskq.qstore.DbStore) and store.p == os.path.join(T, "hub-fixture.db")
 tasks = [dict(key=f"cmd/{i}", order=i, nice=0, recipe="command", added=i,
               params=dict(key=f"cmd/{i}", out=f"out/{i}", done="done", cmd="true", env="base")) for i in range(100)]
 store.write_tasks(tasks)

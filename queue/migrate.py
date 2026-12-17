@@ -7,6 +7,8 @@ import argparse
 import contextlib
 import json
 import os
+import re
+import tempfile
 import shutil
 import sqlite3
 import sys
@@ -128,20 +130,31 @@ def snapshot(home, v, say):
     to = os.path.join(base, f"{time.strftime('%Y%m%d-%H%M%S')}-format{v}")
     while os.path.lexists(to):
         to += "+"
-    tmp = C.tmp_of(to)
-    os.makedirs(tmp)
-    p = D.path()
-    if os.path.exists(p):  # an ordinary connection: the last one to close removes the -wal / -shm files, a read-only one cannot
-        with contextlib.closing(sqlite3.connect(p)) as src, \
-                contextlib.closing(sqlite3.connect(os.path.join(tmp, os.path.basename(p)))) as dst:
-            src.backup(dst)
-    if os.path.exists(C.format_path()):
-        shutil.copy2(C.format_path(), os.path.join(tmp, proto.FORMAT_FILE))
-    os.rename(tmp, to)
-    def age(x):  # by the time in the name, then mtime: two in the same second must not sort by their format label
+    os.makedirs(base, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".snapshot-", suffix=proto.TMP, dir=base)
+    try:
+        p = D.path()
+        if os.path.exists(p):
+            with contextlib.closing(sqlite3.connect(p)) as src, \
+                    contextlib.closing(sqlite3.connect(os.path.join(tmp, os.path.basename(p)))) as dst:
+                src.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise Stop("the new rollback snapshot failed integrity checks")
+        stamp = C.format_path()
+        if os.path.exists(stamp):
+            shutil.copy2(stamp, os.path.join(tmp, proto.FORMAT_FILE))
+        os.rename(tmp, to)
+    finally:
+        if os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+    # Wall clocks can go backwards. Never prune the snapshot just created, and
+    # don't touch unrelated directories or another process's temporary files.
+    def age(x):
         return os.path.basename(x)[:15], os.stat(x).st_mtime_ns, x
-    old = sorted((os.path.join(base, f) for f in os.listdir(base) if not f.endswith(proto.TMP)), key=age)
-    for x in old[:-proto.SNAPSHOT_KEEP] + [os.path.join(base, f) for f in os.listdir(base) if f.endswith(proto.TMP)]:
+    with os.scandir(base) as entries:
+        old = sorted((e.path for e in entries if e.path != to and e.is_dir(follow_symlinks=False)
+                      and re.fullmatch(r"[0-9]{8}-[0-9]{6}-format[0-9]+[+]*", e.name)), key=age)
+    for x in old[:max(0, len(old) + 1 - proto.SNAPSHOT_KEEP)]:
         shutil.rmtree(x, ignore_errors=True)
     say(f"snapshot of the hub database and stamp: {to} (to undo: stop, copy them back, run the older taskq)")
     return to

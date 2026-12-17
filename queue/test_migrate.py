@@ -109,6 +109,17 @@ ok(f"snapshots: only the newest {proto.SNAPSHOT_KEEP} stay, by time not by label
    left == sorted(made[-proto.SNAPSHOT_KEEP:]) and not any(x.endswith(proto.TMP) for x in left))
 
 
+# Retention must never discard the fresh rollback point on a clock correction.
+unrelated = Path(SNAPS, "operator-backup")
+unrelated.mkdir()
+with patch.object(MG.time, "strftime", return_value="20000101-000000"):
+    rollback = Path(MG.snapshot(STATE, proto.FORMAT, lambda _: None))
+ok("retention keeps the new rollback point and operator data after a clock correction",
+   rollback.is_dir() and unrelated.is_dir()
+   and (rollback / proto.FORMAT_FILE).read_text() == f"{F}\n")
+unrelated.rmdir()
+
+
 def dbv(v=None):
     """The hub database's schema; with v: set it to v (each time on its own connection, closed after)."""
     c = sqlite3.connect(DBP, isolation_level=None)
