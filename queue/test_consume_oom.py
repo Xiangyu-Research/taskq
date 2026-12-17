@@ -108,6 +108,15 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
     w.beat(112)
     ok("a confirmed renewal restores admission and advances the lease observation", w.can_add()[0] and r.lease_seen == 112)
 
+# The scheduler's fast polling does not imply a new process can load the queue that fast.
+with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "monotonic", return_value=115), \
+        patch.object(w, "tq", return_value=0) as legacy_probe:
+    r.lease_seen, w.POLL = None, .3
+    w.beat(115)
+    ok("a legacy lease gets a bounded real process startup budget independent of fast polling",
+       .3 < legacy_probe.call_args.kwargs["timeout"] <= 5 and r.lease_seen == 115 and not r.lease_unknown)
+    w.POLL = 1
+
 from unittest.mock import Mock
 from subprocess import TimeoutExpired
 timing = 200

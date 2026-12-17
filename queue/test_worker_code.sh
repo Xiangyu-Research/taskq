@@ -228,6 +228,30 @@ expected=$(printf '%s\n' "$T/a/bin:$first_path" "$T/b/bin:$first_path" "$first_p
 check "worker_start: A to B to no env to A restores the cold launch PATH without layering" \
       '[[ $rc == 0 && $(cat "$T/ws-chain.out") == "$expected" ]]'
 
+# Probe using the actual candidate core and the activated interpreter; it must not launch the Worker.
+probe="$(TASKQ_CONFIG=$T/cfg-none TASKQ_MACHINE=ws TASKQ_PREFLIGHT_FD=3 bash "$HERE/worker_start.sh" --probe \
+    3>"$T/probe-private.json" 2>"$T/probe.log")"
+rc=$?
+if [[ $rc != 0 ]]; then cat "$T/probe.log" >&2; fi
+check "worker preflight verifies the real queue imports and supplies the checked interpreter" \
+      '[[ $rc == 0 && $probe == "worker preflight ready" && -s "$T/probe-private.json" && $(cat "$T/probe.log") == *"selftest passed"* ]]'
+mkdir -p "$T/badpython/bin" "$T/cfg-badpython"
+printf '#!/bin/bash\nexit 71\n' > "$T/badpython/bin/python3"
+chmod +x "$T/badpython/bin/python3"
+printf 'export PATH="%s/bin:$PATH"\n' "$T/badpython" > "$T/badpython/bin/activate"
+printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s", worker_env="v", envs={"v": ("venv", "%s")})}\n' "$T/wsroot" "$T/badpython" > "$T/cfg-badpython/machines.py"
+TASKQ_CONFIG=$T/cfg-badpython TASKQ_MACHINE=ws bash "$HERE/worker_start.sh" --probe > "$T/badprobe.log" 2>&1
+rc=$?
+check "candidate preflight rejects an unusable activated Python instead of passing under the previous interpreter" \
+      '[[ $rc != 0 ]] && ! grep -q "worker preflight ready" "$T/badprobe.log"'
+
+TASKQ_CONFIG=$T/cfg-a TASKQ_MACHINE=ws TASKQ_HANDOFF='{}' TASKQ_WORKER_ORIGIN=1 TASKQ_WORKER_ORIGIN_PATH=$PATH \
+    TASKQ_CHECKED_WORKER_PY=$(command -v python3) PATH="$T/a/bin:$PATH" \
+    bash "$T/ws/queue/worker_start.sh" --prepared > "$T/prepared.out" 2>&1
+rc=$?
+check "prepared launcher reuses the environment it checked rather than restoring another PATH" \
+      '[[ $rc == 0 && $(cat "$T/prepared.out") == "$T/a/bin:$first_path" ]]'
+
 fi
 
 # gpu_stats / pad_now read real files (fake nvidia-smi): these two functions in consume.py's plugins consumers/gpu_share.py and gpu_pad.py

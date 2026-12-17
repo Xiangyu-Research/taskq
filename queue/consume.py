@@ -889,6 +889,27 @@ class Worker:
         last = (r.stdout.strip().split("\n") or [""])[-1][:300]
         return r.returncode == 0, last or f"exit code {r.returncode}"
 
+    def prepare_launcher(self, launcher, env):
+        """Check and capture a modern launcher's actual interpreter environment without starting a worker."""
+        try:
+            with tempfile.TemporaryFile() as private:
+                fd = private.fileno()
+                p = subprocess.run(["bash", launcher, "--probe"], env=dict(env, TASKQ_PREFLIGHT_FD=str(fd)),
+                                   pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+                if p.returncode != 0:
+                    return None
+                private.seek(0)
+                r = json.loads(private.read(512 * 1024))
+            path, prepared = r["python"], r["env"]
+            if not os.path.isabs(path) or not os.access(path, os.X_OK) or not isinstance(prepared, dict):
+                return None
+            if any(not isinstance(k, str) or not isinstance(v, str) for k, v in prepared.items()):
+                return None
+            prepared["TASKQ_CHECKED_WORKER_PY"] = path
+            return prepared
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            return None
+
     def switch(self, head):
         """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
         if (getattr(self, "pending_stopped", {}) or any(r.sid_fd is not None for r in self.all_runs())
@@ -900,11 +921,34 @@ class Worker:
             return False
         name = os.path.basename(target)
         env = worker_base_env(os.environ)
-        ok, why = self.selftest(core)
-        if not ok:
-            say(f"new bundle {name} failed its selftest ({why}); staying on {self.commit}")
-            self.bad.add(head)
-            return False
+        launcher = os.path.join(core, "queue", "worker_start.sh")
+        launch = ["bash", launcher]
+        try:
+            with open(launcher) as f:
+                probe_aware = any(s.strip() == "# TASKQ_WORKER_PREFLIGHT_V1" for s in f)
+        except OSError:
+            probe_aware = False
+        if probe_aware:
+            retry = getattr(self, "_launch_retry", None)
+            if retry is None:
+                self._launch_retry = retry = {}
+            if time.monotonic() < retry.get(head, 0):
+                return False
+            prepared = self.prepare_launcher(launcher, env)
+            if prepared is None:
+                say(f"new bundle {name} could not validate its worker environment; staying on {self.commit}")
+                retry.clear()
+                retry[head] = time.monotonic() + 30
+                return False
+            retry.clear()
+            env = prepared
+            launch.append("--prepared")
+        else:
+            ok, why = self.selftest(core)
+            if not ok:
+                say(f"new bundle {name} failed its selftest ({why}); staying on {self.commit}")
+                self.bad.add(head)
+                return False
         if self.bundle_cur() != target:
             return False  # a different bundle was selected during selftest
         env["TASKQ_HANDOFF"] = json.dumps(self.handoff(), ensure_ascii=False)
@@ -913,7 +957,7 @@ class Worker:
         say(f"switching to new code {name} and continuing" + (f" ({n} running handed to the new code)" if n else ""))
         sys.stdout.flush()
         try:
-            os.execvpe("bash", ["bash", os.path.join(core, "queue", "worker_start.sh")], env)
+            os.execvpe("bash", launch, env)
         except OSError as e:
             say(f"!! cannot switch to new code ({e}); staying on {self.commit}")
             self.bad.add(head)
@@ -1029,9 +1073,12 @@ class Worker:
             # Older handoffs with no observed renewal get one short initial probe.
             now_mono = time.monotonic()
             stop_at = r.lease_seen + ttl - reserve if r.lease_seen is not None else None
-            left = stop_at - now_mono if stop_at is not None else min(self.POLL, 2)
+            left = stop_at - now_mono if stop_at is not None else min(ttl / 8, 5)
+            # Scheduler polling can be much faster than starting and loading the
+            # isolated queue CLI. Keep a separate bounded I/O budget per probe.
+            budget = min(5, max(2, self.POLL))
             rc = (self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True,
-                          token=r.token, timeout=min(max(.01,self.POLL), left))
+                          token=r.token, timeout=min(budget, left))
                   if left > 0 else X["timeout"])
             if rc == 0 and (stop_at is None or time.monotonic() <= stop_at):
                 # The child may have written the record well before it exited.
@@ -1169,8 +1216,12 @@ def selftest():
     w.t0 = w.changed = 1
     w.excl, w.later, w.fail_at, w.idle_since, w.pending_missing = ["a/c"], {}, [], 0, {"a/d": "u"}
     w.runs = {1: Run(1, "a/b", sid=2, why="stall", token="t")}
+    w.runs[1].lease_unknown = True
+    w.pending_stopped = {"a/z": {"status": "test"}}
     h = json.loads(json.dumps(w.handoff()))
-    assert set(h) == set(proto.HANDOFF_TOP) and set(h["tasks"][0]) == set(proto.HANDOFF_TASK) and h["tasks"][0]["token"] == "t"
+    assert set(h) == set(proto.HANDOFF_TOP), "worker handoff fields differ from the protocol"
+    assert set(h["tasks"][0]) == set(proto.HANDOFF_TASK) and h["tasks"][0]["token"] == "t"
+    assert h["lease_unknown"] == {"1": "t"} and h["pending_stopped"] == w.pending_stopped
     print("selftest passed")
     return 0
 
