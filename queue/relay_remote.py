@@ -18,7 +18,6 @@ cfg.use_config()
 import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import spec as S  # noqa: E402
 import common as C  # noqa: E402
 import remote as R  # noqa: E402
 
@@ -130,34 +129,66 @@ def run_lines(argv, input, timeout, say):
     lines when competing with the line-by-line reader)."""
     import subprocess
     import threading
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    err, out = [], []
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding="utf-8", errors="replace")
+    except OSError as e:
+        return 255, "", f"could not start command: {e}"
+    err, out, observer = [], [], []
 
     def pump():
-        for ln in p.stderr:
-            err.append(ln)
-            say(ln.rstrip("\n"))
+        with p.stderr:
+            for ln in p.stderr:
+                err.append(ln)
+                if not observer:
+                    try:
+                        say(ln.rstrip("\n"))
+                    except Exception as e:  # the presentation callback must not stop pipe drainage
+                        observer.append(type(e).__name__)
 
     def feed():
         try:
-            p.stdin.write(input or "")
-            p.stdin.close()
+            with p.stdin:
+                p.stdin.write(input or "")
         except (BrokenPipeError, OSError):
             pass
-    ths = [threading.Thread(target=f, daemon=True) for f in (pump, feed, lambda: out.append(p.stdout.read()))]
+
+    def read():
+        with p.stdout:
+            out.append(p.stdout.read())
+
+    ths = [threading.Thread(target=f, daemon=True) for f in (pump, feed, read)]
     for th in ths:
         th.start()
     rc = None
     try:
         rc = p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
+        try:
+            p.kill()
+            p.wait(timeout=1)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
     for th in ths:
-        th.join(10)
+        th.join(1 if rc is None else 10)
     if rc is None:
         return proto.EXIT["timeout"], "".join(out), "".join(err) + f"\ntimed out after {timeout} s"
+    if any(th.is_alive() for th in ths):
+        return 255, "".join(out), "".join(err) + "\ncommand exited but its output did not close"
+    if observer:
+        err.append(f"\nprogress callback stopped ({observer[0]}); remote diagnostics were still collected")
     return rc, "".join(out), "".join(err)
+
+
+def operation_reply(out):
+    """An escaped replacement character is legal data; a lossy decoded raw frame is not."""
+    frames = [line for line in out.splitlines() if line.startswith(proto.JSON_MARK)]
+    if len(frames) != 1 or "\ufffd" in frames[0]:
+        raise ValueError("missing, ambiguous or invalid UTF-8 operation reply")
+    value = json.loads(frames[0][len(proto.JSON_MARK):])
+    if value is None:
+        raise ValueError("empty operation reply")
+    return value
 
 
 def op(name, what, data=None, timeout=600, say=None):
@@ -173,10 +204,12 @@ def op(name, what, data=None, timeout=600, say=None):
     rc, out, err = run_lines(argv, inp, timeout, say) if say else C.run(argv, None, timeout, input=inp)
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
-    res = S.json_in(out)
-    if rc or res is None:
+    if rc:
         raise RuntimeError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}")
-    return res
+    try:
+        return operation_reply(out)
+    except ValueError as e:
+        raise RuntimeError(f"{what}: {conf(name)['label']} returned an invalid operation reply; outcome unknown") from e
 
 
 def store_op(what, data, timeout=600, say=None):

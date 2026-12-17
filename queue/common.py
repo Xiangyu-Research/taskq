@@ -490,7 +490,7 @@ def remote_timeout(cmd, timeout):
 
 def run(cmd, host=None, timeout=120, input=None):
     """Run a command -> (exit code, stdout, stderr). A list runs locally; a string runs via bash -c locally, or on host (ssh name)
-    when given. Timeout or failed to start -> (124, "", reason). A broken ssh returns 255. Remote commands are also limited there
+    when given. Timeout returns 124; an OS start error returns 255. Remote commands are also limited there
     (remote_timeout), so no stuck process is left behind."""
     import shlex
     import subprocess
@@ -499,10 +499,14 @@ def run(cmd, host=None, timeout=120, input=None):
     elif host is not None:
         raise ValueError("list commands run locally only")
     try:
-        r = subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, input=input, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         return r.returncode, r.stdout, r.stderr
-    except Exception as e:  # noqa: BLE001
-        return _proto().EXIT["timeout"], "", str(e)
+    except subprocess.TimeoutExpired as e:
+        def partial(data):
+            return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+        return _proto().EXIT["timeout"], partial(e.stdout), partial(e.stderr) + f"\ntimed out after {timeout} s"
+    except OSError as e:
+        return 255, "", f"could not start command: {e}"
 
 
 def argv_on(name, cmd, timeout=300):
