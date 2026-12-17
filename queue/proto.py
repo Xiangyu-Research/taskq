@@ -165,7 +165,7 @@ SEGLOG_CACHE = "logs/seglogs.json"  # under the data dir: what collect last read
 PROGRESS_FILE = "PROGRESS.json"  # in a task's out dir: {"done": n, "total": m}, written by its command (path in TASKQ_PROGRESS)
 PROGRESS_CACHE = "logs/progress.json"  # under the data dir: stage identity and (time, done) observations from each PROGRESS_FILE (spec.progress_points)
 PROGRESS_KEEP = 6 * 3600  # PROGRESS_CACHE keeps points this recent
-DONE_LINE = "DONE"             # a part log line starting with it = done (run_task.sh writes, spec.py reads)
+DONE_LINE = "DONE"             # done record prefix, followed by an exact timestamp (LOG_DONE)
 STALL_LINE = "STALLED"         # legacy part log line recording an automatic stall stop
 STALL_WHY = "stalled: no output for {quiet} min (limit {limit} min)"  # how a stall reads in that line and in the failure reason (class stall)
 STALL_WHY_RX = re.escape(STALL_WHY).replace(r"\{quiet\}", r"\d+").replace(r"\{limit\}", r"\d+")  # STALL_WHY as a regex
@@ -887,6 +887,7 @@ LOG_NOT_STARTED_RE = r"not started: (.*)"
 LOG_UNREADABLE = "disk unreadable"           # prefix of the ENDED rest when the data dir cannot be read
 # full part-log line regexes: each writer format above plus the timestamp run_task.sh puts in front; readers use these
 LOG_TS = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+LOG_DONE = DONE_LINE + "(?: " + LOG_TS + ")?"  # bare DONE is a legacy exact record
 LOG_LINE_TS = r"^" + LOG_TS + r"(?:\.\d+)?:? ?(.*)$"
 LOG_ENDED = r"^" + LOG_TS + r" " + LOG_ENDED_RE + r"$"
 LOG_NOT_STARTED = r"^" + LOG_TS + r" " + LOG_NOT_STARTED_RE + r"$"

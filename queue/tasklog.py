@@ -35,6 +35,7 @@ import proto  # noqa: E402
 HEAD = re.compile(proto.LOG_HEAD)
 LINE_TS = re.compile(proto.LOG_LINE_TS)
 ENDED = re.compile(proto.LOG_ENDED)
+DONE = re.compile(proto.LOG_DONE)
 NOT_STARTED = re.compile(proto.LOG_NOT_STARTED)
 STALLED = re.compile(proto.LOG_STALLED)
 
@@ -95,15 +96,15 @@ def parse(path, key, now=None):
             t = LINE_TS.match(ln)
             if t:
                 cur["last"] = t.group(1)
-            if ln.startswith(proto.DONE_LINE):
-                t = re.search(proto.LOG_TS, ln)
-                cur.update(state="done", end=t.group(1) if t else cur["last"], exit=0)
+            if m := DONE.fullmatch(ln):
+                cur.update(state="done", end=m.group(1) or cur["last"], exit=0)
             elif m := STALLED.match(ln):
                 cur.update(state="stalled", end=m.group(1), note=m.group(2))
             elif m := ENDED.match(ln):
                 rc, rest = int(m.group(2)), m.group(3)
-                st = "unreadable" if rest.startswith(proto.LOG_UNREADABLE) else ("not_done" if rc == 0 else "failed")
-                cur.update(state=st, end=m.group(1), exit=rc)
+                stopped = rest == "stopped by the worker"
+                st = "unreadable" if rest.startswith(proto.LOG_UNREADABLE) else ("ended" if stopped else "not_done" if rc == 0 else "failed")
+                cur.update(state=st, end=m.group(1), exit=rc, note=rest if stopped else None)
             elif m := NOT_STARTED.match(ln):
                 cur.update(state="not_started", end=m.group(1), note=m.group(2))
     if out and out[-1]["state"] is None:

@@ -54,8 +54,10 @@ a = json.loads(sys.stdin.read())
 print(json.loads(a[1]).get("key") or "" if a[0] == "--spec" else next((x[4:] for x in a[1:] if x.startswith("key=")), ""))' <<< "$ARGS_JSON" 2> /dev/null)
     [[ -n $k ]] || return 0
     mkdir -p "$DATA/$TQ_TASK_LOGS" 2> /dev/null
-    { printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$k" "$PART" "${TASK_ENV:-unknown}" "$COMMIT" "$(ts)"
-      printf "$(ts) $TQ_LOG_NOT_STARTED_FMT\n" "$1"; } 2> /dev/null >> "$DATA/$TQ_TASK_LOGS/${TASK_SAFE:-${k//\//$TQ_SAFE}}$TQ_SAFE${JOBTAG}_$TQ_LOG_PART${PART}.log"
+    local log="$DATA/$TQ_TASK_LOGS/${TASK_SAFE:-${k//\//$TQ_SAFE}}$TQ_SAFE${JOBTAG}_$TQ_LOG_PART${PART}.log"
+    { [[ ! -s $log ]] || printf '\n'
+      printf "$TQ_LOG_HEAD_FMT\n" "${JOBTAG}_${PART}" "$(hostname -s)" "$k" "$PART" "${TASK_ENV:-unknown}" "$COMMIT" "$(ts)"
+      printf "$(ts) $TQ_LOG_NOT_STARTED_FMT\n" "$1"; } 2> /dev/null >> "$log"
 }
 if ! SH=$(spec_py shell 2> /dev/null); then
     early "bad task spec: $(spec_py shell 2>&1 > /dev/null | tail -n 1)"; exit "$TQ_EXIT_RUN_BAD"
@@ -106,12 +108,26 @@ watch_boss() {  # $1 training pid. Every BOSS_POLL seconds: this script gone (ki
 # the training process (session and group leader) and whether it is not reaped yet; the watcher's pid. Own names: bash scoping is
 # dynamic, so a trap firing inside a function sees that function's locals
 train_pid= train_up= WPID=
+append_record() { printf '\n%s\n' "$1" >> "$LOG"; }
+not_started() {
+    local note
+    note=$(printf "%s $TQ_LOG_NOT_STARTED_FMT" "$(ts)" "$1")
+    append_record "$note"
+    printf '%s\n' "$note"
+}
+command_ended() {
+    local note
+    note=$(printf "%s $TQ_LOG_ENDED_FMT" "$(ts)" "$1" "$2")
+    append_record "$note"
+    printf '%s\n' "$note"
+}
 on_term() {  # stop the training (whole session, forced after STOP_WAIT seconds), exit once it is gone
     [[ -n $WPID ]] && kill "$WPID" 2> /dev/null
     if [[ $train_pid =~ ^[0-9]+$ ]] && (( train_pid > 1 )); then
         echo "$(ts) got stop signal, stopping training"
         stop_session "$train_pid" ${train_up:+tree}
     fi
+    command_ended "$TQ_EXIT_RUN_TERM" "stopped by the worker"
     exit "$TQ_EXIT_RUN_TERM"
 }
 trap on_term TERM INT
@@ -134,7 +150,7 @@ if [[ -n ${TASK_INPUT_MANIFEST:-} ]] || (( ${#TASK_INPUTS[@]} )); then
         V=$(python3 "$HERE/inputs.py" prepare "$DATA" "$TASK_SAFE" "$LROOT" "${TASK_INPUTS[@]}" 2>> "$LOG"); rc=$?
     fi
     if (( rc == TQ_EXIT_RUN_MISSING )); then
-        echo "$(ts) not starting: $(tail -n 1 "$LOG")"
+        not_started "$(tail -n 1 "$LOG")"
         exit "$TQ_EXIT_RUN_MISSING"
     elif (( rc == 0 )) && [[ -n $V && -d $V ]]; then
         TASK_INPUTS_ROOT=$V
@@ -145,14 +161,14 @@ if [[ -n ${TASK_INPUT_MANIFEST:-} ]] || (( ${#TASK_INPUTS[@]} )); then
             echo "$(ts) inputs read from $V (copying to local disk in the background)" | tee -a "$LOG"
         fi
     else
-        echo "$(ts) not starting: could not verify inputs (checker exit $rc); can retry" | tee -a "$LOG"
+        not_started "could not verify inputs (checker exit $rc); can retry"
         exit "$TQ_EXIT_RUN_UNREADABLE"
     fi
 fi
 export TASK_INPUTS_ROOT
 trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
 if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "$LAUNCH_CLAIM" >> "$LOG" 2>&1; then
-    echo "$(ts) not starting: the queue did not confirm this task can still start" | tee -a "$LOG"
+    not_started "the queue did not confirm this task can still start"
     exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
 unset LAUNCH_CLAIM
@@ -185,10 +201,10 @@ fi
 train_pid=
 done_; drc=$?
 if (( drc == TQ_EXIT_DONE_YES )); then
-    echo "$TQ_DONE_LINE $(ts)" >> "$LOG"; echo "$(ts) done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"
+    append_record "$TQ_DONE_LINE $(ts)"; echo "$(ts) done: $TASK_KEY"; exit "$TQ_EXIT_RUN_DONE"
 elif (( drc == TQ_EXIT_DONE_UNREADABLE )); then
-    printf "$(ts) $TQ_LOG_ENDED_FMT\n" "$rc" "$TQ_LOG_UNREADABLE, cannot tell whether training finished" | tee -a "$LOG"; exit "$TQ_EXIT_RUN_UNREADABLE"
+    command_ended "$rc" "$TQ_LOG_UNREADABLE, cannot tell whether training finished"; exit "$TQ_EXIT_RUN_UNREADABLE"
 fi
-printf "$(ts) $TQ_LOG_ENDED_FMT\n" "$rc" "not done" | tee -a "$LOG"
+command_ended "$rc" "not done"
 (( rc == 0 )) && exit "$TQ_EXIT_RUN_NOT_DONE"
 exit $(( rc >= 128 ? rc : TQ_EXIT_RUN_FAILED ))

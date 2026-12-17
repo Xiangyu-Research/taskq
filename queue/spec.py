@@ -902,23 +902,25 @@ def part_key(name, keys):
 
 
 def seg_logs(root, specs=()):
-    """Part logs for collect: [{name, first, trained}]. trained: a line starts with run_task.sh's DONE_LINE or holds one of the
+    """Part logs for collect: [{name, first, trained}]. trained: a line is an exact run_task completion record or holds one of the
     trained marks of its task (among specs; a log of another task keeps what was read before, or counts DONE_LINE only). A log is
     read again only when it is new, shrank, changed while not yet trained, or was read with other marks (a trained log stays
     trained and its first line does not change); what was read is kept in SEGLOG_CACHE."""
     path = os.path.join(root, P.SEGLOG_CACHE)
     own = {P.safe(s["key"]): sorted(s.get("trained") or []) for s in specs}
+    done_record = re.compile(P.LOG_DONE)
     try:
         with open(path) as f:
-            old = json.load(f)["logs"]
-    except Exception:  # noqa: BLE001
+            cache = json.load(f)
+        old = cache["logs"] if cache.get("format") == 2 else {}
+    except (OSError, ValueError, KeyError, AttributeError):
         old = {}
     new, out, n = {}, [], 0
     flush = SEGLOG_FLUSH
 
     def save():
         try:
-            _C.write_json(path, {"logs": dict(old, **new)}, indent=None)
+            _C.write_json(path, {"format": 2, "logs": dict(old, **new)}, indent=None)
         except OSError:
             pass
 
@@ -949,7 +951,7 @@ def seg_logs(root, specs=()):
                 with open(p, errors="replace", opener=_C.open_log) as f:
                     header = f.readline(2048).strip()
                     first = P.log_line(header) if header.startswith("job ") else ""
-                    trained = any(line.startswith(P.DONE_LINE) or any(x in line for x in marks) for line in f)
+                    trained = any(done_record.fullmatch(line.rstrip("\r\n")) or any(x in line for x in marks) for line in f)
             except OSError:
                 continue
             n += 1
