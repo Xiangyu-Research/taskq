@@ -215,6 +215,7 @@ class Worker:
         self.runs = {}
         self.later, self.excl, self.fail_at = {}, [], []
         self.pending_missing, self.missing_retry_at = {}, 0
+        self.pending_stopped, self.stopped_retry_at = {}, 0
         self.changed = self.t0
         self.own = 0
         self.why_not = ""
@@ -553,6 +554,9 @@ class Worker:
         return sorted(self.runs.values(), key=lambda r: r.detached)
 
     def let_go(self):
+        for key, (token, _) in getattr(self, "pending_stopped", {}).items():
+            if self.tq("release", key, "--lock-wait", "0", token=token, quiet=True):
+                say(f"{key}: stopped but not released at shutdown; its original claim will expire")
         for r in self.all_runs():
             if r.why in ("lost", "lease-unconfirmed"):
                 continue
@@ -630,13 +634,31 @@ class Worker:
                 continue
             say(f"{r.key} stopped (taskq.py stop); stopping training and releasing")
             if not self.terminate([r], self.STOP_WAIT, 1, f"{r.key} did not stop within {self.STOP_WAIT} seconds; forcing"):
-                self.tq("release", r.key, token=r.token)
+                if self.tq("release", r.key, "--lock-wait", "0", token=r.token):
+                    if r.token:
+                        self.pending_stopped[r.key] = (r.token, time.monotonic() + 30)
+                    else:
+                        say(f"{r.key}: could not release an old claim without generation information")
                 del self.runs[pid]
                 n = True
             else:
                 say(f"{r.key} still running after the force kill; treating it as unstoppable")
                 r.stalled, r.why = r.stalled or time.time(), "stop"
         return n
+
+    def retry_stopped(self):
+        """Clear the stopped run's original lease without renewing it or blocking other runs."""
+        now = time.monotonic()
+        if not self.pending_stopped or now < self.stopped_retry_at:
+            return
+        self.stopped_retry_at = now + max(1, self.STOP_POLL)
+        key = next(iter(self.pending_stopped))
+        token, deadline = self.pending_stopped.pop(key)
+        if now >= deadline:
+            say(f"{key}: stopped but could not release its claim within 30s; the old claim will expire")
+        elif self.tq("release", key, "--lock-wait", "0", token=token, quiet=True):
+            # Rotate so one unreadable key cannot block every other stopped release.
+            self.pending_stopped[key] = (token, deadline)
 
     def nap(self, secs=None):
         end = time.time() + (self.POLL if secs is None else secs)
@@ -646,6 +668,7 @@ class Worker:
                 break
             if self.check_stops():
                 return
+            self.retry_stopped()
             time.sleep(min(d, self.STOP_POLL))
         self.check_stops()
 
@@ -763,7 +786,7 @@ class Worker:
             res += ["--gpu-mem", str(self.gpu_gb)]
         cmd = [PY, TASKQ, "next", "--worker", self.W, *(["--log-tag", jt] if self.tag_each else []), "--envs", self.envs,
                "--device", self.device, *res, "--free-slots", "1", "--patience-until", str(self.t0 + self.PATIENCE),
-               "--exclude", *self.excl, *self.later, *self.pending_missing]
+               "--exclude", *self.excl, *self.later, *self.pending_missing, *getattr(self, "pending_stopped", {})]
         try:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         except OSError as e:
@@ -776,7 +799,8 @@ class Worker:
         tasks = [{k: r.detached if k == "zomb" else getattr(r, k) for k in proto.HANDOFF_TASK} for r in self.all_runs()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
                     idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
-                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()}, pending_missing=self.pending_missing)
+                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()}, pending_missing=self.pending_missing,
+                    pending_stopped=getattr(self, "pending_stopped", {}))
 
     def adopt(self):
         h = os.environ.pop("TASKQ_HANDOFF", None)
@@ -793,6 +817,7 @@ class Worker:
             self.excl = list(d.get("excl") or [])
             self.later = dict(d.get("later") or {})
             self.pending_missing = dict(d.get("pending_missing") or {})
+            self.pending_stopped = dict(d.get("pending_stopped") or {})
             self.fail_at = list(d.get("fail_at") or [])
             s = int(d.get("idle_since") or 0)
             if self.t0 <= s <= time.time():
@@ -824,8 +849,8 @@ class Worker:
 
     def switch(self, head):
         """The bundle changed: selftest the new bundle, exec its worker_start.sh when it passes and hand over the running tasks; False when it cannot switch."""
-        if any(r.sid_fd is not None for r in self.all_runs()):
-            return False  # do not lose the launch handshake across exec
+        if getattr(self, "pending_stopped", {}) or any(r.sid_fd is not None for r in self.all_runs()):
+            return False  # old code must not lose pending cleanup or the launch handshake
         target = self.bundle_cur()
         core = self.new_core(target) if target else None
         if not core:
@@ -1023,6 +1048,7 @@ class Worker:
                 self.beat(now)
                 last_beat = time.monotonic()
             self.retry_missing()
+            self.retry_stopped()
             for pname, f in self.hooks("tick"):
                 self.guard(pname, "tick", f, self)
             head = self.head_now()

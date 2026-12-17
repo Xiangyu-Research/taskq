@@ -253,6 +253,31 @@ with patch.object(w, "alive", return_value=False), patch.object(w, "tq", return_
        calls.call_count == 1 and calls.call_args.args[:3] == ("release", active.key, "--lock-wait")
        and calls.call_args.kwargs.get("token") == "stop")
 
+from types import SimpleNamespace  # noqa: E402
+older = SimpleNamespace(key="fake/one", token="stopped-lease", stalled=False, detached=False)
+neighbor = SimpleNamespace(key="fake/two", token="live-lease", stalled=False, detached=False)
+w.qdir = os.path.join(T, "stopped-fixture")
+w.runs = {321: older, 654: neighbor}
+w.pending_stopped, w.stopped_retry_at, w.STOP_POLL, w.STOP_WAIT = {}, 0, 1, 1
+write(os.path.join(w.qdir, proto.QUEUE["stopped"], proto.safe(older.key)), "operator stopped this run")
+with patch.object(w, "terminate", return_value=[]), patch.object(w, "tq", side_effect=[1, 1, 0]) as calls, \
+        patch.object(C.time, "monotonic") as clock:
+    clock.return_value = 100
+    ok("stopped work leaves active tracking without waiting on the queue lock", w.check_stops() and list(w.runs) == [654]
+       and calls.call_args.args == ("release", older.key, "--lock-wait", "0"))
+    clock.return_value = 101
+    w.retry_stopped()
+    ok("one delayed release does not renew the exited run's lease or disturb its live neighbor",
+       older.key in w.pending_stopped and list(w.runs) == [654] and all(x.args[0] == "release" for x in calls.call_args_list))
+    clock.return_value = 102
+    w.retry_stopped()
+    ok("a recovered scheduler releases only the original stopped lease", not w.pending_stopped
+       and calls.call_args.kwargs["token"] == "stopped-lease" and calls.call_args.args[1] == older.key)
+    w.pending_stopped[older.key] = (older.token, 103)
+    clock.return_value = 104
+    w.retry_stopped()
+    ok("retry remains bounded after the original stopped lease times out", not w.pending_stopped and calls.call_count == 3)
+
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:
     f.seek(1 << 28)
