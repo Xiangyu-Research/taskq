@@ -279,6 +279,40 @@ ok("plugin automatic soft: idle → stays, claims nothing (its idle rule decides
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump({"drain": {"*": dict(value="on", until=time.time() - 1, why="")}}, f)
 ok("plugin: ended entry no longer counts", DP.admit(w) is None)
+from consumers import slurm as slurm_worker  # noqa: E402
+
+j = types.SimpleNamespace(qdir=w.qdir, ncpu=1, device="gpu", runs={1: object()},
+                          table_worker=lambda match: next(r for r in RM.M.workers("site-slurm") if match(r)),
+                          shutdown=lambda m, rc: calls.append((m, rc)))
+with patch.dict(os.environ, {"SLURM_JOB_ID": "1234"}):
+    slurm_worker.setup(j)
+SW.put("drain", "site-slurm/gpu", "on", why_="maintenance")
+slurm_doc = SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")})
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(slurm_doc, f)
+calls.clear()
+DP.tick(j)
+ok("worker-scoped Slurm hard drain releases an existing job, but preserves its concrete identity",
+   j.W == "1234" and calls and calls[-1][1] == 0 and "releasing" in calls[-1][0])
+SW.put("drain", "site-slurm/gpu", "soft")
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")}), f)
+calls.clear()
+DP.tick(j)
+ok("worker-scoped Slurm soft drain preserves current work but admits no next task", not calls and DP.admit(j) is not None)
+with patch.dict(os.environ, {"SLURM_JOB_ID": "5678"}):
+    slurm_worker.setup(j)
+j.runs = {}
+ok("a subsequently started Slurm job inherits the same drain policy", j.W == "5678" and DP.admit(j) is not None)
+slurm_doc["drain"][j.control_worker_id]["until"] = 100
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(slurm_doc, f)
+ok("logical Slurm drain expires without another Hub write", DP.entry(j, now=99) is not None and DP.entry(j, now=100) is None)
+SW.drop("drain", "site-slurm/gpu")
+with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
+    json.dump(SW.site_doc("site-slurm", {x["name"]: x["id"] for x in RM.M.workers("site-slurm")}), f)
+ok("clearing a Slurm worker drain restores admissions", DP.admit(j) is None)
+
 w2 = types.SimpleNamespace(W="other-worker", qdir=w.qdir)
 with open(os.path.join(root, proto.ROOT["overrides"]), "w") as f:
     json.dump(doc, f)

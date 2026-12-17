@@ -1,4 +1,4 @@
-"""Drain (taskq drain on the hub, which writes <root>/ROOT["overrides"] here): while this worker (WORKER_ID) or the whole machine
+"""Drain (taskq drain on the hub, which writes <root>/ROOT["overrides"] here): while this worker (concrete job or logical worker ID) or the whole machine
 ("*") is drained, claim nothing; "on": stop what is running, release it and exit 0; "soft": exit once nothing is running, except
 under an automatic drain (by proto.DRAIN_BY), where the worker's idle rule decides, so a job that starts or goes idle meanwhile waits
 for it to clear instead of giving up its place at once. An entry past its until no longer counts, so a drain ends on time even when
@@ -19,7 +19,9 @@ def entry(w, now=None):
     except (OSError, ValueError, AttributeError):
         return None
     now = time.time() if now is None else now
-    for k in (w.W, "*"):
+    for k in (w.W, getattr(w, "control_worker_id", None), "*"):
+        if not k:
+            continue
         e = d.get(k) if isinstance(d, dict) else None
         if isinstance(e, dict) and (not e.get("until") or e["until"] > now):
             return e

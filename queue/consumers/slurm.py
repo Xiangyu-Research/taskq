@@ -18,7 +18,9 @@ def setup(w):
     e = os.environ
     w.W = e["SLURM_JOB_ID"]
     w.mem_mb = int(e.get("SLURM_MEM_PER_NODE") or 0) or int(e.get("SLURM_MEM_PER_CPU") or 0) * w.ncpu
-    w.slots = int(w.table_worker(lambda x: x["kind"] == w.device).get("slots") or 1)
+    control = w.table_worker(lambda x: x["kind"] == w.device)
+    w.control_worker_id = control.get("id")
+    w.slots = int(control.get("slots") or 1)
     w.MAX_OWN_FAIL = 2
     w.term_rc, w.term_why = 143, "likely the time limit"
     w.end_text = "not known yet, checking later"
