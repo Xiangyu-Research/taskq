@@ -278,8 +278,13 @@ class Served:
 class Registry:
     def __init__(self, d):
         self.d, self.cache = d, {}
+        self.lock = threading.Lock()
 
     def get(self, token):
+        with self.lock:
+            return self._get(token)
+
+    def _get(self, token):
         p = os.path.join(self.d, token + ".json")
         if not TOKEN_RE.fullmatch(token) or not os.path.exists(p):
             self.cache.pop(token, None)
@@ -297,23 +302,34 @@ class Registry:
         try:
             names = os.listdir(self.d)
         except FileNotFoundError:
+            with self.lock:
+                self.cache.clear()
             return None
+        visible = set(names)
+        with self.lock:
+            for t in list(self.cache):
+                # Normal close removes the session file in the client process.
+                # Recheck names absent from the scan in case a newer one just appeared.
+                filename = t + ".json"
+                if filename not in visible and not os.path.exists(os.path.join(self.d, filename)):
+                    self.cache.pop(t, None)
         n = 0
         for f in names:
             if not f.endswith(".json"):
                 continue
             t = f[:-len(".json")]
-            s = self.get(t)
-            if s and alive(s.pid):
-                n += 1
-                continue
-            if s:
-                for ext in (".json", ".out"):
-                    try:
-                        os.unlink(os.path.join(self.d, t + ext))
-                    except FileNotFoundError:
-                        pass
-            self.cache.pop(t, None)
+            with self.lock:
+                s = self._get(t)
+                if s and alive(s.pid):
+                    n += 1
+                    continue
+                if s:
+                    for ext in (".json", ".out"):
+                        try:
+                            os.unlink(os.path.join(self.d, t + ext))
+                        except FileNotFoundError:
+                            pass
+                self.cache.pop(t, None)
         return n
 
 
