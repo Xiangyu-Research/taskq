@@ -325,10 +325,21 @@ def compile_plan(selected=None, queue_tasks=()):
     return dict(nodes=jsonable(nodes), external=sorted(needed - active))
 
 
+def _same_work(a, b):
+    def work(node):
+        st = node.get("step")
+        return dict(node, step={k: v for k, v in st.items() if k != "nice"}) if isinstance(st, dict) else node
+    return work(a) == work(b)
+
+
 def register_plan(db, plan, dry=False):
-    """Merge under the queue transaction. A repeated submission cannot change an existing step."""
+    """Merge under the queue transaction. A repeated submission cannot change what an existing step does; its priority
+    (the table's nice) and a cross-experiment step, whose inputs grow with every experiment submitted, take the new
+    definition. Only conflicts involving a step this submission adds or changes are refused."""
     import db as D
+    from flow.model import GLOBAL
     old = D.get_meta(db, PLAN)
+    touched = set(plan["nodes"])
     if old is not None:
         # Recheck input ownership against the stored graph before publishing new consumers. A previously
         # submitted producer might no longer appear in the experiment table we just compiled.
@@ -348,12 +359,16 @@ def register_plan(db, plan, dry=False):
                     raise spec.SpecError(f"{consumer}: input {path!r} belongs to already registered {min(missing)}, "
                                          "but this submission lacks its dependency; restore the producer definition before retrying")
         active = (old["nodes"].keys() - set(old["external"])) | (plan["nodes"].keys() - set(plan["external"]))
-        n = len(old["nodes"])
+        touched = set()
         for k, node in plan["nodes"].items():
-            if old["nodes"].setdefault(k, node) != node:
-                raise spec.SpecError(f"{k}: already registered with another definition, use a new task name")
+            was = old["nodes"].setdefault(k, node)
+            if was is node or was != node:
+                if was is not node and node.get("scope") != GLOBAL and not _same_work(was, node):
+                    raise spec.SpecError(f"{k}: already registered with another definition, use a new task name")
+                old["nodes"][k] = node
+                touched.add(k)
         external = sorted(old["nodes"].keys() - active)
-        if n == len(old["nodes"]) and old["external"] == external:
+        if not touched and old["external"] == external:
             return
         old["external"] = external
         plan = old
@@ -361,7 +376,7 @@ def register_plan(db, plan, dry=False):
     # ownership map inside the same transaction that publishes the plan and queue.
     from flow.compile import overlaps
     from flow.model import Instance
-    conflicts = overlaps({k: Instance(**node) for k, node in plan["nodes"].items()})
+    conflicts = [c for c in overlaps({k: Instance(**node) for k, node in plan["nodes"].items()}) if touched & set(c[1])]
     if conflicts:
         raise spec.SpecError(conflicts[0][0])
     if not dry:

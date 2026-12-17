@@ -80,6 +80,31 @@ store.write_tasks([])
 ok("graph definitions survive removal from the queue", D.get_meta(db, E.PLAN) == original)
 custom = dict(nodes={"next": dict(node, inputs=[], outputs=["other"], rule="other"), "partial": dict(spec={})})
 ok("overrides and partial nodes are retained", frozen.unpack_plan(frozen.pack_plan(custom)) == custom)
+E.register_plan(db, dict(nodes={"next": dict(node, step=dict(rerun=True, nice=5))}, external=[]))
+ok("a new priority for a registered step is taken over", D.get_meta(db, E.PLAN)["nodes"]["next"]["step"] == dict(rerun=True, nice=5))
+before = D.get_meta(db, E.PLAN)
+try:
+    E.register_plan(db, dict(nodes={"next": dict(node, spec=dict(step, cmd="another command"))}, external=[]))
+except spec.SpecError:
+    ok("a registered step cannot change what it runs", D.get_meta(db, E.PLAN) == before)
+else:
+    raise AssertionError("a changed command was accepted")
+summary = dict(scope="global", rule="sum", id="sum", exp="", inputs=["n"], outputs=["s"], deps=["next"], step=dict(nice=1),
+               spec=dict(step, key="sum", out="s"))
+E.register_plan(db, dict(nodes={"sum": summary}, external=[]))
+E.register_plan(db, dict(nodes={"sum": dict(summary, inputs=["n", "m"], deps=["next", "later"])}, external=[]))
+ok("a cross-experiment step follows the experiments submitted after it", D.get_meta(db, E.PLAN)["nodes"]["sum"]["deps"] == ["next", "later"])
+legacy = D.get_meta(db, E.PLAN)
+legacy["nodes"].update({k: dict(node, id=k, outputs=[o], deps=[]) for k, o in (("wide", "w"), ("narrow", "w/sub"))})
+D.set_meta(db, E.PLAN, legacy)
+E.register_plan(db, dict(nodes={"fresh": dict(node, id="fresh", outputs=["z"], deps=[])}, external=[]))
+ok("an old overlap between registered steps does not block an unrelated submission", "fresh" in D.get_meta(db, E.PLAN)["nodes"])
+try:
+    E.register_plan(db, dict(nodes={"inside": dict(node, id="inside", outputs=["w/sub/x"], deps=[])}, external=[]))
+except spec.SpecError:
+    ok("a submission inside a registered output is refused", "inside" not in D.get_meta(db, E.PLAN)["nodes"])
+else:
+    raise AssertionError("an output inside a registered one was accepted")
 pipeline = dict(needs={"/another": 1}, steps=[dict(want["spec"], plan_id="saved")])
 key = ws.plan_key("/example")
 db.execute("INSERT INTO meta VALUES(?, ?)", (key, json.dumps(pipeline)))
