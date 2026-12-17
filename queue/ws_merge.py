@@ -179,7 +179,8 @@ def dirs_up(ws, rels):
 
 def commit_markers(root, moved, touched, markers, place, extra=()):
     """Make verified data and directory edits durable before making completion visible."""
-    C.fsync_paths([*moved, *dirs_up(root, touched), *extra])
+    C.fsync_paths(moved)
+    C.fsync_paths([*dirs_up(root, touched), *extra], missing_ok=True)
     for rel in markers:
         place(rel)
     C.fsync_paths(dirs_up(root, markers))

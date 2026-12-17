@@ -78,6 +78,31 @@ ok("the handoff carries each run's own stall limit; without it the worker's limi
    h["tasks"][0]["quiet"] == 7200 and w.limit(r) == 7200 and w.limit(C.Run(3, "a/c", ooms=0)) == 1800)
 from unittest.mock import patch  # noqa: E402
 
+# Renewal failures may recover. Re-exec must not grant a fresh lease window.
+w.POLL, w.TERM_WAIT, w.slots = 1, 1, 3
+w.plugins = []
+w.bundle_cur = lambda: None
+stopped = []
+w.stop_tree = lambda rr: stopped.append(rr.key)
+w.tq = lambda *_a, **_kw: proto.EXIT["refused"]
+r.lease_seen = 100
+with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "monotonic", return_value=112):
+    w.beat(112)
+    ok("an unconfirmed lease temporarily prevents claiming new work", not w.can_add()[0] and not stopped)
+    handoff = w.handoff()
+    with patch.dict(os.environ, {"TASKQ_HANDOFF": json.dumps(handoff)}):
+        w.adopt()
+    r = w.runs[r.pid]
+    ok("handoff does not renew an existing lease", r.lease_seen == 100)
+    with patch.object(C.time, "monotonic", return_value=156):
+        w.beat(156)
+    ok("continued uncertainty stops the task before lease expiry, without releasing it",
+       stopped == ["a/b"] and r.why == "lease-unconfirmed")
+    r.why, r.stalled = "", None
+    w.tq = lambda *_a, **_kw: 0
+    w.beat(112)
+    ok("a confirmed renewal restores admission and advances the lease observation", w.can_add()[0] and r.lease_seen == 112)
+
 w.device = "gpu"
 r.pid = 123
 r.quiet = 2

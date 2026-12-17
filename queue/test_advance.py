@@ -136,8 +136,12 @@ ok("input newer than the done file: delete the done file and redo (already in th
    [t["op"] for t in rr] == ["rerun", "add"] and rr[0]["files"] == [ca.outputs[0] + "/compare_all.rec.json"] and rr[1]["queued"])
 todo, _ = A.plan(snap(queue=[dict(key="compare_all", state=proto.S_CLAIMED)]))
 ok("running: no redo", not [t for t in todo if t["id"] == "compare_all"])
-calls = []
-did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
+todo, _ = A.plan(snap(queue=[dict(key="compare_all", state=proto.S_DONE, worker="executor", claim_token="current")]))
+ok("a done step still assigned to an executor cannot be destructively recomputed", not [t for t in todo if t["id"] == "compare_all"])
+calls, invalidated = [], set()
+did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]), tq=lambda steps: calls.extend(t["id"] for t in steps) or {},
+                   invalidated=invalidated)
+ok("deleting a completion marker invalidates the queue observation even without requeueing", invalidated == {"compare_all"})
 ok("run: delete the done file on the store, do not add compare_all to the queue",
    not os.path.exists(os.path.join(DATA, ca.outputs[0], "compare_all.rec.json")) and "compare_all" not in calls and not stuck)
 finish("compare_all")

@@ -701,7 +701,7 @@ for _k in ("ADD_AFTER", "UTIL_MAX", "MIN_LEFT", "PATIENCE", "ERR_MAX", "IDLE_MAX
     ENV["TASKQ_" + _k] = ("test", "consume.py threshold, default in Worker.__init__")
 # consumer bundle switch: the old process writes its tasks as JSON into TASKQ_HANDOFF and execs the new bundle's worker_start.sh, which takes over
 HANDOFF = 1                # handoff format version; a new process accepts only the same version, otherwise the claim expires and someone else can take it
-HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since")  # idle_since: when the worker went idle,
+HANDOFF_TOP = ("v", "t0", "changed", "excl", "later", "fail_at", "tasks", "idle_since", "lease_seen")  # idle_since: when the worker went idle,
 # so IDLE_EXIT keeps counting across a bundle switch; missing → counted from the switch
 HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "stalled", "why", "sid", "zomb", "ended", "ooms", "quiet")  # ooms: the
 # job's OOM kill count when the run started (absent from an older worker: counted from the handoff); quiet: its stall limit in seconds

@@ -132,18 +132,22 @@ def atomic_write(path, data, mode=0o666):
     atomic_put(path, make)
 
 
-def fsync_paths(paths):
-    """Flush files and directories (their entries) to disk, so a marker written after them never lands before the data it
-    marks; paths that are gone, and directories a filesystem refuses to sync, are skipped."""
+def fsync_paths(paths, *, missing_ok=False):
+    """Flush files and directory entries; don't hide writeback failures."""
+    import errno
+    import stat
     for p in paths:
         try:
             fd = os.open(p, os.O_RDONLY)
-        except OSError:
-            continue
+        except (FileNotFoundError, NotADirectoryError):
+            if missing_ok:  # a directory may have been removed or replaced in this transaction
+                continue
+            raise
         try:
             os.fsync(fd)
-        except OSError:
-            pass
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOTSUP) or not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise
         finally:
             os.close(fd)
 

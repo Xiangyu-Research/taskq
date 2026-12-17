@@ -330,7 +330,7 @@ rc, out = tq2("beat", "--worker", "999", "--strict", SWK, "gone/x/0")
 check("beat --strict: claims are someone else's or gone -> exit code 13, prints those keys", rc == 13 and out.split("\n") == [SWK, "gone/x/0"])
 os.makedirs(os.path.join(TQ2, "claims", taskq.safe("gone/x/0")))
 rc, out = tq2("beat", "--worker", "999", "--strict", "gone/x/0")
-check("beat --strict: claim dir exists but the record is unreadable, not counted as lost", rc == 0)
+check("beat --strict: claim dir exists but the record is unreadable, so renewal is unconfirmed (not lost)", rc == taskq.REFUSED)
 os.rmdir(os.path.join(TQ2, "claims", taskq.safe("gone/x/0")))
 os.makedirs(os.path.join(TQ2, "lock"))
 open(os.path.join(TQ2, "lock", "owner"), "w").write(f"{socket.gethostname()}\t{os.getpid()}\tx\n")
@@ -716,6 +716,12 @@ for what, line in (("broken JSON", '{"order": 9, "nice": 0, "key": "guest/alice/
     rc, out, err = tqf("status")
     check(f"unreadable line ({what}): status still lists the readable tasks and says so on stderr",
           rc == 0 and "guest/alice/toy" in out and "line 4 cannot be read" in err)
+    rc, out, err = tqf("status", "--json")
+    check(f"unreadable line ({what}): JSON explicitly marks the observation incomplete",
+          rc == 0 and S.json_in(out)["unreadable_rows"] == 1)
+    rc, _, err = tqf("next", "--worker", "safe-worker", "--envs", ALL)
+    check(f"unreadable line ({what}): a new consumer does not claim tasks from an incomplete queue",
+          rc == taskq.PAUSED and "incomplete queue" in err)
 open(tjf, "w").write(good)
 rc, _, err = addc(dict(sheet, key="guest/alice/f", out="guest/alice/f"), nice="1")
 check("the line fixed by hand: the queue can be changed again, and the write leaves no temp file behind",

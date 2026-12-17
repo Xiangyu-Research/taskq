@@ -172,6 +172,7 @@ class Run:
         self.sid_fd = None  # pending launch, never handed to new code
         self.activity, self.sampled, self.idle_since = None, 0, None
         self.active_at = self.started
+        self.lease_seen, self.lease_unknown = time.monotonic(), False
 
 
 class Worker:
@@ -512,7 +513,7 @@ class Worker:
 
     def let_go(self):
         for r in self.all_runs():
-            if r.why == "lost":
+            if r.why in ("lost", "lease-unconfirmed"):
                 continue
             if not self.alive(r):
                 if self.tq("release", r.key, "--lock-wait", "5", token=r.token) != 0:
@@ -617,6 +618,9 @@ class Worker:
         """→ (whether another task can be claimed, what blocks it); with training running the reason goes to why_not."""
         n = len(self.runs)
         self.why_not = ""
+        if any(r.lease_unknown for r in self.runs.values()):
+            self.why_not = "waiting for confirmation of an existing lease"
+            return False, self.why_not
         if n >= self.slots:
             self.why_not = f"already {n} running"
             return False, self.why_not
@@ -715,7 +719,8 @@ class Worker:
         # "zomb" remains the disk/wire name read by previously installed workers.
         tasks = [{k: r.detached if k == "zomb" else getattr(r, k) for k in proto.HANDOFF_TASK} for r in self.all_runs()]
         return dict(v=proto.HANDOFF, t0=self.t0, changed=self.changed, excl=self.excl, later=self.later, fail_at=self.fail_at,
-                    idle_since=0 if self.busy() else self.idle_since, tasks=tasks)
+                    idle_since=0 if self.busy() else self.idle_since, tasks=tasks,
+                    lease_seen={str(r.pid): r.lease_seen for r in self.all_runs()})
 
     def adopt(self):
         h = os.environ.pop("TASKQ_HANDOFF", None)
@@ -741,6 +746,13 @@ class Worker:
                 r = Run(int(t["pid"]), t["key"], **fields)
                 r.ended = bool(t.get("ended"))
                 r.detached = bool(t.get("zomb"))
+                # Old workers did not send this optional field. Refresh immediately
+                # and avoid assuming the whole lease is still available on failure.
+                seen = (d.get("lease_seen") or {}).get(str(r.pid))
+                if isinstance(seen, (int, float)) and 0 < seen <= time.monotonic():
+                    r.lease_seen = seen
+                else:
+                    r.lease_seen = None
                 self.runs[r.pid] = r
                 say(f"{'following unstoppable' if r.detached else 'taking over'} {r.key} (pid {r.pid})")
 
@@ -825,7 +837,7 @@ class Worker:
         rc, key, sig = r.rc, r.key, signame(r.rc) if r.rc is not None else None
         stopped = f"unstoppable {key} finally stopped" if r.detached else f"{key} stopped"
         reason = None
-        if r.why == "lost":
+        if r.why in ("lost", "lease-unconfirmed"):
             say(f"{stopped} (the claim is no longer this job's; not releasing)")
             return
         if r.detached and r.why == "signal":
@@ -883,16 +895,27 @@ class Worker:
 
     def beat(self, now):
         for r in self.all_runs():
-            if r.why == "lost":
+            if r.why in ("lost", "lease-unconfirmed"):
                 continue
-            if self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True, token=r.token) != X["lost"]:
+            rc = self.tq("beat", r.key, "--strict", "--idle-since", str(r.idle_since or 0), quiet=True, token=r.token)
+            if rc == 0:
+                r.lease_seen, r.lease_unknown = time.monotonic(), False
                 continue
-            say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
-            r.why = "lost"
+            if rc != X["lost"]:
+                r.lease_unknown = True
+                ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
+                # Leave time to signal, reap, and retry before another worker
+                # can legitimately take over. Unknown preserves the old record.
+                reserve = min(ttl / 2, self.TERM_WAIT + self.POLL + 5)
+                if r.lease_seen is not None and time.monotonic() - r.lease_seen < ttl - reserve:
+                    continue
+                r.why = "lease-unconfirmed"
+                say(f"{r.key}: lease renewal unconfirmed before expiry; stopping without releasing")
+            else:
+                r.why = "lost"
+                say(f"{r.key}: claim is no longer this job's (taken over after expiry, or gone); stopping this training and not releasing")
             self.exclude(r.key)
-            if r.detached or r.stalled:
-                continue
-            r.stalled = now
+            r.stalled = r.stalled or now
             self.stop_tree(r)
         if self.bundle_cur():
             self.touch_repo()
@@ -923,7 +946,7 @@ class Worker:
                 self.gpu_gb = (min(total for _, total in memory.values()) + 512) // 1024
         signal.signal(signal.SIGTERM, self.on_signal)
         signal.signal(signal.SIGINT, self.on_signal)
-        last_beat = time.time()
+        last_beat = time.monotonic() if not self.runs else float("-inf")
         err_since = 0
         self.idle_since = self.idle_since or int(time.time())
         last_why = ""
@@ -934,9 +957,13 @@ class Worker:
             self.watch_runs(now)
             if not self.end:
                 self.end = self.end_of()
-            if now - last_beat >= self.BEAT:
+            ttl = num("TASKQ_STALE_BEAT", proto.STALE_BEAT)
+            interval = min(self.BEAT, ttl / 4)
+            if any(r.lease_unknown for r in self.runs.values()):
+                interval = min(interval, self.POLL)
+            if time.monotonic() - last_beat >= interval:
                 self.beat(now)
-                last_beat = now
+                last_beat = time.monotonic()
             for pname, f in self.hooks("tick"):
                 self.guard(pname, "tick", f, self)
             head = self.head_now()

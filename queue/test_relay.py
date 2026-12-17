@@ -320,11 +320,12 @@ def test_plan():
         ("failed", None, None, "beat", True),
         ("failed", None, "paused", "beat", True),
         ("done", None, "paused", "drop release", False),
-        ("done", None, "down", "beat drop", False),
-        ("done", None, "ready", "archive beat drop", False),
+        ("done", None, "down", "beat", False),
+        ("done", None, "ready", "archive beat", False),
+        (None, None, "ready", "archive beat", False),
         ("done", "running", "ready", "beat", False),
         ("done", "done", "ready", "drop release", False),
-        ("done", "failed", "ready", "beat drop", True),
+        ("done", "failed", "ready", "beat", True),
     ]:
         jobs = ([fj(fetch)] if fetch else []) + ([hjob("relay_archive", K, archive, id=9)] if archive else [])
         done = mtask(K, "done", spec=dict(archive=bool(backup)))
@@ -1372,16 +1373,18 @@ def test_place():
         TN.wb(os.path.join(src, w), b"n")
     syncs, real_sync = [], SO.C.fsync_paths
 
-    def spy_sync(ps):
+    def spy_sync(ps, **kw):
+        ps = list(ps)
         syncs.append((len(seen), [os.path.relpath(p, D) for p in ps]))
-        real_sync(ps)
+        real_sync(ps, **kw)
     with patched(SO.C, fsync_paths=spy_sync), spy_replace(D) as seen:
         SO.place(src, D, written, sp)
     assert seen == ["preds/m/frag_0/c1.dat", "preds/m/note.txt", "preds/m/frag_0/MANIFEST.json", "preds/m/frag_0/DONE"], seen
     ok("fetch: MANIFEST.json moves before done markers and after regular files")
-    assert [n for n, _ in syncs] == [2, 4], syncs
-    assert {"preds/m/frag_0/c1.dat", "preds/m/note.txt", "preds/m/frag_0", "preds/m", "preds", "."} <= set(syncs[0][1]), syncs
-    assert "preds/m/frag_0" in syncs[1][1], syncs
+    assert [n for n, _ in syncs] == [2, 2, 4], syncs
+    assert {"preds/m/frag_0/c1.dat", "preds/m/note.txt", os.path.relpath(os.path.join(src, written[0]), D)} <= set(syncs[0][1]), syncs
+    assert {"preds/m/frag_0", "preds/m", "preds", "."} <= set(syncs[1][1]), syncs
+    assert "preds/m/frag_0" in syncs[2][1], syncs
     ok("fetch: data files and their dirs are flushed to disk before the first marker moves in, the markers' dirs after "
        "(after a power cut a marker never points at missing data)")
 
@@ -1397,6 +1400,24 @@ def test_place():
     assert os.readlink(os.path.join(D, "o/f0/sub/in.dat")) == "../../../prepared/D1/a.dat" and os.readlink(os.path.join(D, "o/f0/last")) == "x.dat"
     assert open(os.path.join(D, "o/f0/sub/in.dat"), "rb").read() == b"in"
     ok("fetch: done items are placed in reverse with the first last; output symlinks are written relative and placed after regular files, before markers")
+
+    src, D = os.path.join(T, "place4_src"), os.path.join(T, "place4_dst")
+    result, marker = "o/f0/result.dat", "o/f0/DONE"
+    sp = dict(key="o/0", out="o/f0", done=["DONE"], fetch=dict(extra=[]))
+    TN.wb(os.path.join(src, result), b"complete")
+    links = [(marker, result)]
+
+    def fail_sync(*_):
+        raise OSError(5, "writeback failed")
+
+    with patched(SO.C.os, fsync=fail_sync), raises(OSError):
+        SO.place(src, D, [result], sp, links=links)
+    assert not os.path.lexists(os.path.join(D, marker))
+    TN.wb(os.path.join(src, result), b"complete")
+    SO.place(src, D, [result], sp, links=links)
+    assert os.path.islink(os.path.join(D, marker))
+    ok("fetch: linked done marker only becomes visible after data writeback succeeds")
+
 
 
 # ---------------- 3. end to end ----------------

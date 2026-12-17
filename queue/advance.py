@@ -51,7 +51,7 @@ def plan(s):
     STORED = None
     hub = M.hub()
     mq = (s.get("taskq") or {}).get(hub)
-    if not mq:
+    if not mq or mq.get("unreadable_rows"):
         return [], {}
     flow = E.registered_flow(mq["tasks"])
     stuck = {}
@@ -67,7 +67,9 @@ def plan(s):
     uncertain = inst.keys() - miss.keys()
     reruns = {}  # instance id -> done files to delete
     cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.external
-            and (queued.get(i.id) or {}).get("state") in (None, proto.S_DONE)]
+            and (queued.get(i.id) or {}).get("state") in (None, proto.S_DONE)
+            and not (queued.get(i.id) or {}).get("worker")
+            and not (queued.get(i.id) or {}).get("claim_token")]
     if cand:
         files = {i.id: done_files(i) for i in cand}
         try:
@@ -161,9 +163,10 @@ def add_steps(steps):
     return taskq.add_tasks(tasks, preflight=True, partial=True)[2]
 
 
-def run(s, dry=False, tq=None, store=None, say=None):
+def run(s, dry=False, tq=None, store=None, say=None, *, invalidated=None):
     """Called by health.py -> (list of what was done ("would ..." when only looking), stuck {problem id: explanation});
-    say: a list that receives the lines for people (taskq plan prints them)."""
+    say: a list that receives the lines for people (taskq plan prints them). invalidated receives task keys whose
+    previously observed result marker may no longer be current, including after an ambiguous deletion."""
     store = store or RM.store_op
     todo, stuck = plan(s)
     live = cfg.auto("advance") and not dry
@@ -174,6 +177,8 @@ def run(s, dry=False, tq=None, store=None, say=None):
             if live:
                 try:
                     pats = t["files"]
+                    if invalidated is not None:
+                        invalidated.add(t["id"])
                     store("rm", dict(pats=pats))
                     left = store("probe", dict(pats=pats))
                     if any(left.get(p, {}).get("n") != 0 for p in pats):

@@ -686,11 +686,15 @@ def one_pass(a):
             if pid in P:
                 P[pid]["msg"] += f"; {why}"
     lap("revive")
+    invalidated, done = set(), []
     with pass_step(stuck, "advance"):  # queue downstream steps first so this pass can send them
         import advance
-        done, st = advance.run(s, dry=a.dry_run, say=after)
+        done, st = advance.run(s, dry=a.dry_run, say=after, invalidated=invalidated)
         stuck.update(st)
-        if done and not a.dry_run:
+    if (done or invalidated) and not a.dry_run:
+        with pass_step(stuck, "advance-refresh"):
+            if invalidated:
+                s["taskq"][M.hub()] = None
             refresh_queue(s)
     lap("advance")
     with pass_step(stuck, "intent"):

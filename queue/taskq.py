@@ -584,12 +584,16 @@ def _claim(a, pick):
     busy_ahead = 0  # ahead of us and just stopped (log updated in the last 15 minutes, unclaimed)
     try:  # outside the lock: reading every task's files takes long, and claims are checked again under the lock below
         checked = {t["key"]: t for t in read_tasks()}
+        if bad_lines():
+            return _err("cannot claim from an incomplete queue", PAUSED), None
         F = facts(list(checked.values()))
     except DiskError as e:  # check the disk first: an unreadable disk is the likely cause of the failure
         print(e, file=sys.stderr)
         return PAUSED, None
     with Lock():
         tasks = read_tasks()  # a task added meanwhile has no facts yet: claimed next time
+        if bad_lines():
+            return _err("cannot claim from an incomplete queue", PAUSED), None
         for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"])):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a replacement with the same key needs its own file checks
@@ -720,7 +724,7 @@ def _edit_leases(keys, effect, *, tries=None):
 
 
 def cmd_beat(a):
-    lost = []
+    lost, unknown = [], []
 
     def beat(key, lease):
         if owns(lease, a):
@@ -733,12 +737,16 @@ def cmd_beat(a):
                 ST().claim_put(key, changed)
         elif lease is not None or _no_claim(key):  # unreadable records are not lost
             lost.append(key)
+        else:
+            unknown.append(key)
 
     if rc := _edit_leases(a.keys, beat):
         return rc
     if a.strict and lost:
         print("\n".join(lost))
         return LOST
+    if a.strict and unknown:
+        return _err("cannot confirm renewal for " + ", ".join(unknown), REFUSED)
     return 0
 
 
@@ -1363,7 +1371,12 @@ def local_status(full=None, *, snapshot=None):
     if _DB is not None:
         with _DB.status_reads() as tasks:
             return _status(tasks, full, snapshot)
-    return _status(read_tasks(), full, snapshot)
+    tasks, bad = ST().read_tasks()
+    _bad[tasks_path()] = bad
+    status = _status(sorted(tasks, key=lambda t: (t["nice"], t["order"])), full, snapshot)
+    if bad:
+        status["unreadable_rows"] = len(bad)
+    return status
 
 
 def _status(tasks, full, snapshot):

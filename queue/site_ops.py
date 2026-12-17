@@ -228,6 +228,8 @@ def local_status():
         status = taskq.public_status()
     except taskq.DiskError as e:
         raise Bad(str(e)) from None
+    if status.get("unreadable_rows"):
+        raise Bad("cannot read a complete task queue")
     status.pop("version")
     return status
 
@@ -539,12 +541,26 @@ def place(src, D, written, sp, links=()):
         group = (done if w in rank else man if w == f"{rout}/{proto.MANIFEST}" else parent
                  if os.path.dirname(w) == par and any(fnmatch.fnmatch(os.path.basename(w), x) for x in o["extra"]) else first)
         group.append(w)
+    marker_links = {w: target for w, target in links if w in rank or w == f"{rout}/{proto.MANIFEST}"}
+    done.extend(w for w in marker_links if w in rank)
+    if f"{rout}/{proto.MANIFEST}" in marker_links:
+        man.append(f"{rout}/{proto.MANIFEST}")
     done.sort(key=lambda w: -rank[w])
 
     def mv(w):
         p = os.path.join(D, w)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         os.replace(os.path.join(src, w), p)
+
+    def put_link(rel, to):
+        p = os.path.join(D, rel)
+        C.atomic_link(os.path.relpath(os.path.join(D, to), os.path.dirname(p)), p)
+
+    def publish(w):
+        if w in marker_links:
+            put_link(w, marker_links[w])
+        else:
+            mv(w)
 
     moved = list(first)
     for w in first:
@@ -554,10 +570,13 @@ def place(src, D, written, sp, links=()):
             mv(w)
             moved.append(w)
     for rel, to in links:
-        p = os.path.join(D, rel)
-        C.atomic_link(os.path.relpath(os.path.join(D, to), os.path.dirname(p)), p)
+        if rel not in marker_links:
+            put_link(rel, to)
     markers = man + done
-    W.commit_markers(D, (os.path.join(D, w) for w in moved), moved + [r for r, _ in links] + markers, markers, mv)
+    # Flush marker bodies in staging before moving their names into view.
+    data = [os.path.join(D, w) for w in moved]
+    data.extend(os.path.join(src, w) for w in markers if w not in marker_links)
+    W.commit_markers(D, data, moved + [r for r, _ in links] + markers, markers, publish)
 
 
 def op_pull(A):

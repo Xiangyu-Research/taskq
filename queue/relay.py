@@ -248,9 +248,9 @@ def plan(s, name, rs, st, now=None):
     L, keys = RM.conf(name)["label"], ST.keys_of(st, name)
     mine = [t for t in (mtq or {}).get("tasks", []) if t.get("worker") == name]
     acts, stuck = [], {}
-    if not mtq or not mtq.get("enabled"):
+    if not mtq or not mtq.get("enabled") or mtq.get("unreadable_rows"):
         return [], {}
-    if rs is None:
+    if rs is None or (rs.get("taskq") or {}).get("unreadable_rows"):
         acts = [dict(op="beat", key=t["key"]) for t in mine if t["state"] != "done"]
         last = (st.get("last_ok") or {}).get(name, 0)
         if acts and now - last > proto.SITE_FRESH:
@@ -299,15 +299,15 @@ def plan(s, name, rs, st, now=None):
         if failed(ft):
             complaint(FETCH, ft, key)
             return [beat]
-        if k:
-            steps.append(act("drop", key))
         archived = at is not None and at["state"] == "done"
-        if ft is not None and not archived and S.archive_of(t.get("spec") or {}):
+        if not archived and S.archive_of(t.get("spec") or {}):
             if failed(at):
                 complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
                 return [beat]
             if not C.backup_down():
                 return [beat] + ([] if C.backup_down(s.get("ok")) else [act(ARCHIVE.op, key)])
+        if k:
+            steps.append(act("drop", key))
         return [act("release", key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)"))]
 
     def assigned(t, key, k, a, steps):
@@ -927,7 +927,8 @@ def run_all(s, dry=False, times=None):
         times[part] = round(t - t0[0], 1)
         t0[0] = t
     s["unread"] = [n for n in M.executors() if not M.paused(n)]
-    if not s["ok"].get(M.hub()) or not s.get("taskq", {}).get(taskq.queue_host()):
+    hub_queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
+    if not s["ok"].get(M.hub()) or not hub_queue or hub_queue.get("unreadable_rows"):
         return events, stuck
     drains = {}
     try:

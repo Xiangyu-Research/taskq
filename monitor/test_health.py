@@ -474,7 +474,7 @@ rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d":
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
 sys.modules["relay"] = rl
 adv = types.ModuleType("advance")
-adv.run = lambda s, dry=False, say=None: 1 / 0
+adv.run = lambda s, dry=False, say=None, invalidated=None: 1 / 0
 sys.modules["advance"] = adv
 sys.argv = ["health.py"]
 H.main()

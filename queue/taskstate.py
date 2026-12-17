@@ -69,7 +69,7 @@ def ranks(queue):
 
 def queue_readable(queue):
     """A complete queue can be empty; missing observations are not an empty queue."""
-    return isinstance(queue, dict) and isinstance(queue.get("tasks"), list)
+    return isinstance(queue, dict) and isinstance(queue.get("tasks"), list) and not queue.get("unreadable_rows")
 
 
 def claim_site(task):
