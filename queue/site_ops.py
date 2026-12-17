@@ -73,9 +73,37 @@ def absent(D, files, copy=False):
     return [r for r, n, m in files if not present(r, n, m)]
 
 
+def check_workspace_manifest(D, manifest):
+    """Refuse unexpected entries in a never-to-be-overwritten workspace copy; never delete them."""
+    out = rel_ok(manifest["out"], 2)
+    top = os.path.join(D, out)
+    members = {rel_ok(path) for path in manifest["members"]}
+    if any(not C.under(path, out) or path == out for path in members):
+        raise Bad(f"workspace inventory names members outside {out}")
+    if not os.path.lexists(top):
+        return
+    if not os.path.isdir(top) or os.path.islink(top):
+        raise Bad(f"workspace copy {out} is not a regular directory")
+    unexpected = []
+    for path, info in C.walk_files(top, skip=(proto.WS_DIR,)):
+        rel = os.path.relpath(path, D)
+        if rel not in members or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            unexpected.append(rel)
+            if len(unexpected) == 5:
+                break
+    if unexpected:
+        raise Bad(f"workspace copy contains unexpected entries: {', '.join(unexpected)}; keeping the copy for inspection")
+
+
 def op_have(A):
-    """files [[relative path, bytes, mtime ns]] → the ones not there yet (absent)."""
-    return absent(sub(root(), "data"), A["files"], A.get("copy"))
+    """Which expected files are absent, optionally after checking the workspace's existing inventory."""
+    R = root()
+    D = sub(R, "data")
+    if (manifest := A.get("workspace_manifest")) is None:
+        return absent(D, A["files"], A.get("copy"))
+    with lock(R):
+        check_workspace_manifest(D, manifest)
+        return dict(missing=absent(D, A["files"], A.get("copy")), workspace_checked=True)
 
 
 def op_place(A):
@@ -84,9 +112,11 @@ def op_place(A):
     R = root()
     D = sub(R, "data")
     with lock(R):
+        if (manifest := A.get("workspace_manifest")) is not None:
+            check_workspace_manifest(D, manifest)
         for rel, b in A["texts"].items():
             C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
-        return dict(missing=absent(D, A["files"], A.get("copy")))
+        return dict(missing=absent(D, A["files"], A.get("copy")), **({"workspace_checked": True} if manifest is not None else {}))
 
 
 def op_ws_links(A):

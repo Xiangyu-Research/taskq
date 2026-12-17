@@ -271,7 +271,7 @@ def test_writer_waits_for_active_reader():
     assert not R.output_readers(key, ["shared/input"], {})
     report = {"views": [], "files": [], "texts": {}, "outs": ["shared/input/new-output"], "cleanup": []}
     with (patch.object(R, "lookup", return_value={"key": key}),
-          patch.object(R, "cancelled", create=True), patch.object(R, "unwanted", return_value=False),
+          patch.object(R, "unwanted", return_value=False),
           patch.object(R, "check_claim"), patch.object(R.taskq, "assignment_block", return_value=None),
           patch.object(R, "target_lock", return_value=nullcontext(True)),
           patch.object(R.ST, "load_state", return_value={"keys": {name: staged}}),
@@ -281,7 +281,30 @@ def test_writer_waits_for_active_reader():
         assert hold.call_args.args[:3] == (name, key, [reader]) and op.call_count == 1
     ok("a writer is held before even checking remote input copies when one active task reads its output range")
 
+def test_workspace_place_rejects_retired_files():
+    root = fixture.tmpdir()
+    data = os.path.join(root, "data")
+    out = "work/isolated"
+    os.makedirs(os.path.join(data, out))
+    retired = os.path.join(data, out, "former-input.txt")
+    with open(retired, "w") as f:
+        f.write("fixture")
+    link = os.path.join(data, out, "renamed-link")
+    os.symlink("former-input.txt", link)
+    request = dict(files=[], texts={}, copy=True, workspace_manifest=dict(out=out, members=[]))
+    for op in ("have", "place"):
+        rc, result, err = fixture.site_op(op, root, request, cwd=REPO)
+        assert rc != 0 and result is None and "unexpected entries" in err
+    assert os.path.isfile(retired) and os.path.islink(link)
+    stale = os.path.join(data, out, "former-input.txt")
+    os.unlink(link)
+    os.unlink(stale)
+    rc, result, err = fixture.site_op("place", root, request, cwd=REPO)
+    assert rc == 0 and result["workspace_checked"] and result["missing"] == [], err
+    ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
+
 
 if __name__ == "__main__":
     main()
     test_writer_waits_for_active_reader()
+    test_workspace_place_rejects_retired_files()

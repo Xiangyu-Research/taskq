@@ -135,7 +135,15 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                 hold(name, key, readers, say, why=f"its output overlaps inputs still reserved by {', '.join(readers[:3])} on {label}")
                 return None
             request = dict(files=want, copy=bool(real.get("ws")))
+            if add and real.get("ws"):
+                out = outs[0]
+                members = {p for p in (*src, *ex["texts"], *(x[0] for x in ex.get("links") or ())) if p != out and C.under(p, out)}
+                request["workspace_manifest"] = dict(out=out, members=sorted(members))
             miss = meta_op(name, "have", request, len(want))
+            if "workspace_manifest" in request:
+                if not isinstance(miss, dict) or not miss.get("workspace_checked"):
+                    raise RelayError("executor did not confirm the workspace inventory; update its bundle before staging")
+                miss = miss["missing"]
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
             users = in_use(name, key, miss, bool(real.get("ws"))) if miss else []
             if users:
@@ -148,7 +156,10 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                     raise RelayError(f"{len(bad)} files were not transferred (will retry): {bad[:3]}")
             if cancelled():  # stopped or released while its data was moving (which can take hours)
                 return None
-            left = meta_op(name, "place", dict(texts=ex["texts"], **request), len(want) + len(ex["texts"]))["missing"]
+            reply = meta_op(name, "place", dict(texts=ex["texts"], **request), len(want) + len(ex["texts"]))
+            if "workspace_manifest" in request and not reply.get("workspace_checked"):
+                raise RelayError("executor did not confirm the workspace inventory; update its bundle before staging")
+            left = reply["missing"]
             if left:
                 raise RelayError(f"{len(left)} input files of {key} are not over there after the transfer (will retry): {left[:3]}")
             if ex.get("links"):
