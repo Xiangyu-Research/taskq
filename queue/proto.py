@@ -953,6 +953,7 @@ HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "retr
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
+REPATH_PENDING = "repath_pending"  # SQLite meta entry tracking incomplete workspace migration
 LAST = "last"  # under the state dir: <name>.json, the last recorded value of common.changed
 DB_COMPACT = (0.5, 64 << 20)  # the daily upkeep pass compacts the database (VACUUM) when free pages are over this share and this many bytes
 STAGE_LOCK = "stage_{}.lock"  # under the hub's relay state dir, per executor: one input transfer (have → push → place) at a time

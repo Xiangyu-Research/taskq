@@ -7,6 +7,7 @@ from collections import Counter
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +19,7 @@ import qstore  # noqa: E402
 import ws  # noqa: E402
 
 EXAMPLES = 3
+PENDING = P.REPATH_PENDING
 
 
 class Mover:
@@ -228,58 +230,87 @@ def write(db, rows):
             db.execute(f"UPDATE {t} SET {', '.join(f'{c}=?' for c in vals)} WHERE {col}=?", (*vals.values(), rid))
 
 
-def links(top, mv, apply):
-    """Absolute symlinks under the dir top pointing under OLD -> [(link, new target)], re-pointed when apply; relative ones untouched."""
+def links(top, mv):
+    """Read planned absolute-link replacements; a failed directory read is not an empty directory."""
     out = []
-
-    def go(d):
-        try:
-            it = os.scandir(d)
-        except OSError:
-            return
-        with it:
-            for e in it:
-                if e.is_symlink():
-                    t = os.readlink(e.path)
-                    t2 = mv.path(t) if t.startswith("/") else None
-                    if t2:
-                        out.append((e.path, t2))
-                        if apply:
-                            C.atomic_link(t2, e.path)
-                elif e.is_dir(follow_symlinks=False):
-                    go(e.path)
-    go(top)
+    todo = [top]
+    while todo:
+        with os.scandir(todo.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    old = os.readlink(entry.path)
+                    if target := mv.path(old):
+                        out.append((entry.path, old, target))
+                elif entry.is_dir(follow_symlinks=False):
+                    todo.append(entry.path)
     return out
 
 
+def read_linked(path):
+    with open(path, encoding="utf-8") as f:
+        value = json.load(f)
+    if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
+        raise ValueError(f"{path}: expected a list of workspace paths")
+    return value
+
+
 def files(wss, mv, apply):
-    """The workspaces' own records and links -> dict(linked=[files], links=[(link, target)], named=[(pipeline file, line)], missing)."""
+    """Plan every file change before committing; fall back to OLD only in previews."""
     res = dict(linked=[], links=[], named=[], missing=[])
-    seen = set()
-    for o, d in wss:
-        d = d if os.path.isdir(d) else o
+    seen, scanned = set(), set()
+    for old, new in wss:
+        d = new if apply or os.path.isdir(new) else old
         if not os.path.isdir(d):
+            if apply and old != new:
+                raise FileNotFoundError(f"{new}: a queued workspace has not moved to its destination")
+            if os.path.lexists(d):
+                raise OSError(f"{d}: expected a readable workspace directory")
             res["missing"].append(d)
             continue
+        if d in scanned:
+            continue
+        scanned.add(d)
         f = os.path.join(d, P.WS_LINKED)
         try:
-            got = json.load(open(f))
-        except (OSError, ValueError):
-            got = None
-        if isinstance(got, list):
-            new, n = walk(got, mv.path)
-            if n:
-                res["linked"].append(f)
-                if apply:
-                    C.atomic_write(f, json.dumps(sorted(new)))
+            got = read_linked(f)
+        except FileNotFoundError:
+            if os.path.lexists(f):
+                raise
+        else:
+            new_items, count = walk(got, mv.path)
+            if count:
+                res["linked"].append((f, got, sorted(new_items)))
+        pipeline = os.path.join(d, P.WS_FILE)
         try:
-            text = open(os.path.join(d, P.WS_FILE), encoding="utf-8").read().splitlines()
-        except OSError:
+            with open(pipeline, encoding="utf-8") as file:
+                text = file.read().splitlines()
+        except FileNotFoundError:
+            if os.path.lexists(pipeline):
+                raise
             text = []
-        res["named"] += [(os.path.join(d, P.WS_FILE), i) for i, ln in enumerate(text, 1) if mv.old + "/" in ln or ln.rstrip().endswith(mv.old)]
-        res["links"] += [x for x in links(d, mv, apply) if x[0] not in seen]
+        res["named"] += [(pipeline, i) for i, line in enumerate(text, 1) if mv.old + "/" in line or line.rstrip().endswith(mv.old)]
+        res["links"] += [x for x in links(d, mv) if x[0] not in seen]
         seen.update(x[0] for x in res["links"])
     return res
+
+
+def apply_files(plan):
+    touched = set()
+    for path, old, new in plan["linked"]:
+        current = read_linked(path)
+        if current != new:
+            if current != old:
+                raise OSError(f"{path}: changed since migration was planned")
+            C.atomic_write(path, json.dumps(new))
+        touched.add(os.path.dirname(path))
+    for path, old, new in plan["links"]:
+        current = os.readlink(path)
+        if current != new:
+            if current != old:
+                raise OSError(f"{path}: changed since migration was planned")
+            C.atomic_link(new, path)
+        touched.add(os.path.dirname(path))
+    C.fsync_paths(touched)
 
 
 def main(argv):
@@ -306,26 +337,49 @@ def main(argv):
             return P.EXIT["pass_busy"]
     db = D.connect(ro=not a.apply)
     if db is None:
+        if lock is not None:
+            lock.close()
         print(f"taskq self repath: no hub database at {D.path()} (run it on the hub)", file=sys.stderr)
         return P.EXIT["no_queue"]
+    pending = planned_files = False
     try:
         with D.tx(db) if a.apply else contextlib.nullcontext():
-            p = plan(db, mv, cfg.state(P.JOBS))
-            if p["blockers"]:
-                print(f"taskq self repath: refused, nothing changed: resolve blockers under {old} before retrying:\n  "
-                      + "\n  ".join(p["blockers"]), file=sys.stderr)
-                return P.EXIT["refused"]
-            if a.apply:
-                write(db, p["rows"])
+            previous = D.get_meta(db, PENDING)
+            if previous:
+                if [old, new] != previous.get("move"):
+                    raise OSError("finish the earlier recorded repath before starting a different move")
+                p, f, pending = dict(rows={}), previous["files"], True
+            else:
+                p = plan(db, mv, cfg.state(P.JOBS))
+                if p["blockers"]:
+                    raise ValueError("resolve blockers before retrying:\n  " + "\n  ".join(p["blockers"]))
+                f = files(p["wss"], mv, a.apply)
+                if a.apply:
+                    if f["linked"] or f["links"]:
+                        D.set_meta(db, PENDING, dict(move=[old, new], files=f))
+                        planned_files = True
+                    write(db, p["rows"])
+        pending = pending or planned_files
+        if a.apply and pending:
+            apply_files(f)
+            with D.tx(db):
+                db.execute("DELETE FROM meta WHERE k=?", (PENDING,))
+        elif pending:
+            print("a database migration has pending filesystem work; repeat this repath with --apply")
+    except (OSError, ValueError, sqlite3.Error) as e:
+        hint = "filesystem work is pending; repeat this repath with --apply" if pending else "nothing changed"
+        print(f"taskq self repath: refused, {hint}: {e}", file=sys.stderr)
+        return P.EXIT["refused"]
     finally:
         db.close()
-    f = files(p["wss"], mv, a.apply)
+        if lock is not None:
+            lock.close()
     say = print
     say(f"taskq self repath {old} {new}: " + ("changed" if a.apply else "would change (nothing changed; add --apply)"))
     for t, rs in sorted(p["rows"].items()):
         say(f"  hub database {t}: {len(rs)} rows" + "".join(f"\n    {rid} -> {next(iter(v.values()))[:160]}" for rid, v in rs[:EXAMPLES]))
-    say(f"  workspace link records ({P.WS_LINKED}): {len(f['linked'])}" + "".join(f"\n    {x}" for x in f["linked"][:EXAMPLES]))
-    say(f"  links in workspaces re-pointed: {len(f['links'])}" + "".join(f"\n    {x} -> {t}" for x, t in f["links"][:EXAMPLES]))
+    say(f"  workspace link records ({P.WS_LINKED}): {len(f['linked'])}" + "".join(f"\n    {path}" for path, _, _ in f["linked"][:EXAMPLES]))
+    say(f"  links in workspaces re-pointed: {len(f['links'])}" + "".join(f"\n    {path} -> {dst}" for path, _, dst in f["links"][:EXAMPLES]))
     if not p["rows"] and not f["linked"] and not f["links"]:
         say("  nothing to change")
     if f["missing"]:

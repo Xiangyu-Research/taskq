@@ -680,6 +680,10 @@ def one_pass(a):
         return 1
     import events
     db = PR.open_db(write=not a.dry_run)
+    if not a.dry_run and db is not None and PR.D.get_meta(db, proto.REPATH_PENDING):
+        print("taskq hub pass: a workspace migration is incomplete; finish the recorded taskq self repath --apply before scheduling",
+              file=sys.stderr)
+        return proto.EXIT["refused"]
     can_write = not a.dry_run and db is not None and PR.D.writable(db)
     if can_write:
         C.changed("load_error", None)

@@ -148,7 +148,46 @@ ok("an occupied destination marker refuses changes even when there is no queued 
 with D.tx(d):
     d.execute("DELETE FROM mark WHERE kind='stopped' AND name=?", (alias,))
 
+saved_subdir = W2 + ".not-moved"
+os.rename(W2, saved_subdir)
 rc, out = run(OLD, NEW, "--apply")
+ok("a partially moved queued workspace is rejected before any database edit",
+   rc == P.EXIT["refused"] and "has not moved" in out and keys("task") == before[0])
+os.rename(saved_subdir, W2)
+linked = os.path.join(W2, P.WS_LINKED)
+original_linked = open(linked, encoding="utf-8").read()
+with open(linked, "w") as f:
+    f.write("{")
+rc, out = run(OLD, NEW, "--apply")
+ok("invalid linked-workspace metadata is not reported as an empty scan",
+   rc == P.EXIT["refused"] and "nothing changed" in out and keys("task") == before[0])
+with open(linked, "w") as f:
+    f.write(original_linked)
+interrupt = """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1))
+import repath
+with patch.object(repath.C, "atomic_link", side_effect=OSError("isolated write hardware failure")):
+    sys.exit(repath.main(sys.argv[1:]))
+"""
+r = subprocess.run([sys.executable, "-c", interrupt, HERE, OLD, NEW, "--apply"], capture_output=True, text=True, env=CLI)
+ok("a partial write leaves a restartable journal, never reports migration success",
+   r.returncode == P.EXIT["refused"] and "pending" in r.stderr and keys("task") == sorted([N1, N2]) and D.get_meta(db(), P.REPATH_PENDING))
+r = subprocess.run([TQ, "internal", "pass"], capture_output=True, text=True, env=CLI)
+ok("a normal scheduling pass refuses to start while workspaces await journal replay",
+   r.returncode == P.EXIT["refused"] and "workspace migration is incomplete" in r.stderr, r.stdout + r.stderr)
+abs_link = os.path.join(W2, "sub", "abs.txt")
+saved_target = os.readlink(abs_link)
+os.unlink(abs_link)
+os.symlink("manual-change.txt", abs_link)
+rc, out = run(OLD, NEW, "--apply")
+ok("retry does not overwrite a file independently changed while migration was pending", rc == P.EXIT["refused"]
+   and "changed since migration was planned" in out and os.readlink(abs_link) == "manual-change.txt" and D.get_meta(db(), P.REPATH_PENDING))
+os.unlink(abs_link)
+os.symlink(saved_target, abs_link)
+rc, out = run(OLD, NEW, "--apply")
+ok("the same migration replays pending file edits and clears its journal", rc == 0 and D.get_meta(db(), P.REPATH_PENDING) is None, out)
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
    rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == f"{P.ABS}/{W2.lstrip('/')}")

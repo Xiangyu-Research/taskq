@@ -213,12 +213,13 @@ rc, out, err = hub()
 ok("without a document: usage on stderr, exit 2", rc == 2 and not out and "usage: taskq hub get" in err and "summary" in err)
 rc, out, err = hub("--help")
 ok("--help lists every document", rc == 0 and all(n in out for n in P.API_DOCS))
-_here = taskq.here
-taskq.here = lambda: "site-res"
+_machines = taskq.cfg.mtab()
+_here = _machines.whoami
+_machines.whoami = lambda: "site-res"
 try:
     rc, out, err = hub("summary")
 finally:
-    taskq.here = _here
+    _machines.whoami = _here
 ok("not on the hub: nothing on stdout, says where it runs and that its host's taskq runs it in the hub's container, exit 2",
    rc == 2 and not out and "runs on the hub (" in err and "hub's container" in err, err)
 
