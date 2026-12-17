@@ -232,6 +232,21 @@ g = H.gather(remote=False)
 ok("gather(remote=False): a resident executor on the hub's machine (ssh=None) is not probed: its agent is reached over the network",
    "loc" in H.M.probed() and [c for c in calls if c[0] == "run_on"] == [("run_on", "hub")] and set(g["jobs"]) == {"hub"})
 del H.M.MACHINES["loc"]
+with patch.object(H, "run_on", side_effect=lambda name, script: (0, "BOOT|2026-10-01 08:00:00")
+                  if name == H.M.hub() else (124, "private fixture detail")):
+    _failed = H.gather()
+    ok("gather's health alert carries the timeout classification but not raw output",
+       _failed["why"][PH] == "health probe timed out" and "private fixture detail" not in H.check(_failed)[f"down:{PH}"]["msg"])
+with patch.object(H, "run_on", side_effect=lambda name, script: (0, "BOOT|2026-10-01 08:00:00")
+                  if name == H.M.hub() else (0, "banner containing BOOT| but not the marker")):
+    _failed = H.gather()
+    ok("health outcomes distinguish successful marker and missing protocol fragment",
+       _failed["ok"][H.M.hub()] and _failed["why"][PH] == "no health probe response marker")
+with patch.dict(H.M.MACHINES[PH], ssh=None, agent=True), patch.object(H, "run_on",
+        side_effect=lambda name, script: (0, "BOOT|2026-10-01 08:00:00") if name == H.M.hub() else (255, "private fixture connection")):
+    _failed = H.gather()
+    ok("failed agent-only probe retains a generic connection reason, not ssh None",
+       _failed["why"][PH] == "health probe connection unavailable" and "ssh None" not in H.check(_failed)[f"down:{PH}"]["msg"])
 H.run_on, H.RM.store_op = saved[:2]
 
 # Really run collect on the store: code/current under the store root (~/demo_root in the temp HOME) is a hand-built bundle
@@ -565,11 +580,31 @@ ok("one posted with --push is pushed (its data's push overrides the rule for pos
    len(_out) == 1 and "look now" in _out[0][1] and "board waiting" not in _out[0][1])
 PR.clear(_wdb, "board"), PR.clear(_wdb, "ring")
 
+# A delivery decision may cross a quiet-hours boundary after observation.
+def _clock_alert(pid, level="normal"):
+    return {pid: H.problem("clock fixture", level=level)}
+
+_cross, _cross2, _urgent = "fixture:clock1", "fixture:clock2", "fixture:clock3"
+_begin = datetime(2026, 12, 17, 22, 59)
+_sleep = datetime(2026, 12, 17, 23, 5)
+_wake = datetime(2026, 12, 18, 8, 5)
+sent.clear()
+H.update(_clock_alert(_cross), _begin, _wdb, notify_clock=lambda: _sleep)
+ok("a pass that reaches quiet hours before delivery defers a normal notification and keeps observation time",
+   not sent and current()[_cross]["first"] == "2026-12-17 22:59")
+H.update(_clock_alert(_cross) | _clock_alert(_cross2), _sleep, _wdb, notify_clock=lambda: _wake)
+ok("a pass that reaches daylight before delivery sends deferred notices without changing first seen",
+   len(sent) == 1 and current()[_cross]["first"] == "2026-12-17 22:59" and current()[_cross2]["notified"])
+sent.clear()
+H.update(_clock_alert(_urgent, "urgent"), _sleep, _wdb, notify_clock=lambda: _sleep)
+ok("an urgent alert can still be sent across the quiet boundary", len(sent) == 1 and "urgent" in sent[0][0])
+
+
 # ---------------- relay / advance errors do not stop the pass ----------------
 import types  # noqa: E402
 got = {}
 relay_calls = []
-H.gather, H.update = (lambda **kwargs: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None: got.update(P))
+H.gather, H.update = (lambda **kwargs: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None, **kwargs: got.update(P))
 rl = types.ModuleType("relay")
 rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
@@ -692,6 +727,11 @@ ok("--progress: observation only: gathers with the GPU probe, hands what it read
 sys.modules["relay"] = None
 _real_gather, H.gather = H.gather, lambda observe=False, **kwargs: 1 / 0
 pushed.clear()
+ok("observation exceptions are nonzero and never push", H.main(["--progress"]) == 1 and not pushed)
+with patch.object(H.C, "format_problem", return_value="test incompatible format"):
+    ok("observation refusing an incompatible format never pushes", H.main(["--progress"]) == 1 and not pushed)
+with patch.object(H, "LOAD_ERROR", ValueError("local fixture")):
+    ok("observation unable to load configuration never pushes", H.main(["--progress"]) == 1 and not pushed)
 rc_a, rc_b = H.main([]), H.main([])
 ok("a crash inside a pass: exit 1, pushed once (the same error is not pushed again)",
    (rc_a, rc_b) == (1, 1) and len(pushed) == 1 and "crashed" in pushed[0] and "ZeroDivisionError" in pushed[0])
@@ -701,6 +741,10 @@ H.gather = lambda observe=False, **kwargs: 1 / 0
 H.main([])
 ok("the next good pass clears the crash mark (a new crash is pushed again)", len(pushed) == 2, pushed)
 H.gather = _real_gather
+with patch.object(H, "update", side_effect=RuntimeError("late fixture")):
+    ok("a late scheduling failure warns that effects might already have occurred",
+       H.main([]) == 1 and "some work may have completed" in pushed[-1] and "nothing was checked" not in pushed[-1])
+
 H.push, _PU.push, H.datetime = _real_push, _real_pu_push, _real_dt
 
 # ---------------- plain wording (plain.py): labels, task key -> experiment name + task short name ----------------

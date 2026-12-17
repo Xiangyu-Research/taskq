@@ -87,7 +87,19 @@ def gpus_of(lines):
 
 
 def probe_ok(rc, out):
-    return rc == 0 and "BOOT|" in out
+    return rc == 0 and any(line.startswith("BOOT|") for line in out.splitlines())
+
+
+def probe_failure(rc, output):
+    """Fixed diagnostic categories only; never forward remote stderr or commands."""
+    if rc == 0:
+        return "no health probe response marker"
+    detail = output.lower()
+    if rc in (proto.EXIT["timeout"], 124) or "timed out" in detail:
+        return "health probe timed out"
+    if rc == 255 or "connection refused" in detail or "no route" in detail:
+        return "health probe connection unavailable"
+    return "health probe failed"
 
 
 def disk_free(probe):
@@ -185,6 +197,8 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
         results = pool.map(run_on, probes, probes.values())
     for name, (rc, out) in zip(probes, results):
         s["ok"][name] = probe_ok(rc, out)
+        if not s["ok"][name]:
+            s["why"][name] = probe_failure(rc, out)
         lines = out.splitlines() if s["ok"][name] else []
         probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
         if worker_jobs and M.resident(name):
@@ -343,7 +357,7 @@ def check(s):
 
     for name, ok in s["ok"].items():
         if not ok and not M.paused(name):
-            add(alert_id("down", name), f"{L(name)} unreachable ({(s.get('why') or {}).get(name) or 'ssh ' + str(M.MACHINES[name]['ssh'])})",
+            add(alert_id("down", name), f"{L(name)} unreachable ({(s.get('why') or {}).get(name) or 'health probe unavailable'})",
                 after=30)
     for name, d in (s.get("src") or {}).items():  # storage stuck, unreadable task files (spec.collect's stuck)
         missing = [k for k in d.get("stuck") or () if k != "@seglogs"]
@@ -426,7 +440,7 @@ def cause_line(ids, cur):
     return text if len(ids) == 1 else f"{text} (+{len(ids) - 1} more with the same cause; taskq problems lists them)"
 
 
-def update(P, now, db, dry=False, unseen=(), can_write=None):
+def update(P, now, db, dry=False, unseen=(), can_write=None, notify_clock=None):
     """Compare with the last state and push what became active, one line per cause (proto.ALERT_RULES; plain.py wording; one
     message per pass). A cause already pushed is pushed again only when its active problems double or get worse; a pass
     without any of them ends it. A problem stays listed as it was until PROBLEM_GONE_PASSES passes in a row miss it, and while
@@ -473,12 +487,13 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
     for pid, p in cur.items():
         p["members"] = len(groups.get(p["cause"], ())) or 1
     causes, msgs = {c: v for c, v in causes.items() if c in groups}, []
+    silent = quiet(notify_clock() if notify_clock is not None else now)
     for c, listed in sorted(groups.items()):
         ids = [k for k in listed if k not in frozen and not cur[k].get("absent")]
         fresh = [k for k in ids if not cur[k].get("notified")]
         if not fresh:
             continue
-        if quiet(now) and not any(cur[k]["level"] == "urgent" for k in fresh):
+        if silent and not any(cur[k]["level"] == "urgent" for k in fresh):
             continue
         lvl = max(RANK.get(cur[k]["level"], 1) for k in ids)
         prev = causes.get(c)
@@ -610,8 +625,12 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.dry_run:
         os.environ["TASKQ_DRY"] = "1"
+    a.phase = "preflight"
     if LOAD_ERROR is not None:
-        load_failed(LOAD_ERROR, dry=a.dry_run)
+        if a.progress:
+            print(f"Observation pass could not load its configuration: {type(LOAD_ERROR).__name__}: {LOAD_ERROR}", file=sys.stderr)
+        else:
+            load_failed(LOAD_ERROR, dry=a.dry_run)
         return 1
     try:
         lock = nullcontext() if a.dry_run else pass_lock()
@@ -622,7 +641,14 @@ def main(argv=None):
     except Exception as e:  # noqa: BLE001  a crash must not end scheduling silently: push it (once per distinct error)
         import traceback
         traceback.print_exc()
-        broken(f"A scheduling pass crashed, so nothing was checked, sent or fetched: {type(e).__name__}: {e}"[:600], "crash_error", a.dry_run)
+        if a.progress:
+            print(f"Observation pass failed: {type(e).__name__}: {e}", file=sys.stderr)
+        elif a.housekeep:
+            broken(f"Hub maintenance failed: {type(e).__name__}: {e}"[:600], "crash_error")
+        else:
+            effect = (" some work may have completed; check task and transfer state before retrying."
+                      if a.phase == "actions" else " no task dispatch or transfer was started.")
+            broken(f"A scheduling pass crashed;{effect} {type(e).__name__}: {e}"[:600], "crash_error", a.dry_run)
         return 1
 
 
@@ -659,7 +685,7 @@ def web_front():
     return None
 
 
-def format_refused(dry):
+def format_refused(dry, observe=False):
     """The hub state is not in this code's on-disk format (common.format_problem; a new hub, with no database yet, is stamped)
     or its database is in an older schema (db.behind)
     -> True after saying so: a pass does nothing until taskq self migrate has run (pushed once per message, outside quiet
@@ -671,7 +697,10 @@ def format_refused(dry):
     if dry:
         print(f"note: {why}; this plan reads state in another format", file=sys.stderr)
         return False
-    broken(f"Scheduling stopped: {why}. Nothing is checked, sent or fetched until then.", "format_refused")
+    if observe:
+        print(f"Observation pass cannot read incompatible state: {why}", file=sys.stderr)
+    else:
+        broken(f"Scheduling stopped: {why}. Nothing is checked, sent or fetched until then.", "format_refused")
     return True
 
 
@@ -750,7 +779,7 @@ def one_pass(a):
         t = time.time()
         steps[name] = round(t - lap0, 1)
         lap0 = t
-    if format_refused(a.dry_run):  # before anything opens the database (a real pass's first open migrates its schema)
+    if format_refused(a.dry_run, observe=a.progress):  # before anything opens the database (a real pass's first open migrates its schema)
         return 1
     import events
     db = PR.open_db(write=not a.dry_run)
@@ -788,6 +817,7 @@ def one_pass(a):
     lap("gather")
     P = check(s)
     messages, after, intent_lines = [], [], []
+    a.phase = "actions"
     with pass_step(stuck, "revive"):
         revived, still = revive_agents(s, dry=a.dry_run)
         messages.extend(revived.values())
@@ -846,7 +876,7 @@ def one_pass(a):
     if not a.dry_run and not can_write:
         P[alert_id("db", M.hub())] = problem(f"cannot write the hub database {PR.D.path()} (on a network disk, or created by a newer "
                                              "taskq): every pass will push these problems again", level="urgent")
-    update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write)
+    update(P, s["now"], db, dry=a.dry_run, unseen=unseen(s), can_write=can_write, notify_clock=datetime.now)
     lap("push")
     if can_write:
         try:
