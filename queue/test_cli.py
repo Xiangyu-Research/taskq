@@ -161,7 +161,9 @@ class Routing(unittest.TestCase):
         """taskq wait: exit codes from proto.WAIT_EXIT; reads only."""
         from proto import WAIT_EXIT as W
         before = tree(TQ)
-        r = taskq("wait", "D1/V/0", "--until", "done", "--timeout", "1", "--every", "0.2")
+        # Allow the first real snapshot to complete even when another fixture is CPU-bound.
+        # Exact deadline semantics are covered with the fake clock in monitor/test_wait.py.
+        r = taskq("wait", "D1/V/0", "--until", "done", "--timeout", "5", "--every", "0.2")
         self.assertEqual(r.returncode, W["timeout"], r.stderr)
         self.assertIn("D1/V/0: pending", r.stdout)
         self.assertEqual(taskq("wait", "NOPE/X/0").returncode, W["gone"])
