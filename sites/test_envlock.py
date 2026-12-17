@@ -453,6 +453,29 @@ ok("conda: platform and tools", st["platform"] == dict(glibc_floor="2.34", pip_p
                                                          implementation=None, abi=None, conda_subdir="linux-64")
    and st["tools"] == dict(micromamba="2.10.0", pip=None), st["platform"])
 ok("conda: the lock is one the build accepts", raises(EV.load_lock, "stats", "default") is None)
+path = Path(M.lock_path("stats"))
+before = path.read_bytes()
+original_solve = lk.conda_solve
+try:
+    for key_to_omit in ("md5", "sha256"):
+        lk.conda_solve = lambda sp, floor: [{k: v for k, v in e.items() if k != key_to_omit}
+                                             for e in original_solve(sp, floor)]
+        _, rebuilt = lk.lock("stats")
+        ok("conda: a solver record with only one digest gets both: " + key_to_omit,
+           len(rebuilt["conda"]) > 0 and all(e["md5"] and e["sha256"] for e in rebuilt["conda"])
+           and EV.load_lock("stats", "default") == rebuilt)
+    snapshot = path.read_bytes()
+    lk.conda_solve = lambda sp, floor: [dict(e, md5="0" * 32) for e in original_solve(sp, floor)]
+    msg = raises(lk.lock, "stats") or ""
+    ok("conda: inconsistent digests do not replace the previous valid lock", "md5 mismatch" in msg
+       and path.read_bytes() == snapshot, msg)
+    lk.conda_solve = lambda sp, floor: [dict(e, fn="bad/name") for e in original_solve(sp, floor)]
+    ok("conda: output rejected by the build-time validator cannot replace the prior lock",
+       "bad sha256, fn or size" in (raises(lk.lock, "stats") or "") and path.read_bytes() == snapshot)
+finally:
+    lk.conda_solve = original_solve
+    path.write_bytes(before)
+
 
 # ---------- hashes ----------
 yml = open(os.path.join(SPECS, "base.yml"), "rb").read()

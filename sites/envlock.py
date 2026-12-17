@@ -602,11 +602,20 @@ class Locker:
                                conda_subdir=CONDA_SUBDIR if out["micromamba"] else None)
         items = EV.lock_items(out)
         self.log(f"  fetching {len(items)} files to {self.wh}")
+        for package in out["conda"]:
+            if not package.get("sha256") and not package.get("md5"):
+                raise LockError(f"{package['fn']}: solver returned no package digest")
         self.fetch_all(items)
+        for package in out["conda"]:
+            digest = file_md5(self.local_wheel(package))
+            if package.get("md5") and package["md5"] != digest:
+                raise LockError(f"{package['fn']}: md5 mismatch")
+            package["md5"] = digest
         out["tools"] = dict(micromamba=out["micromamba"]["version"] if out["micromamba"] else None,
                             pip=self.version([self.python(pye), "-m", "pip", "--version"]) if steps else None)
         out["created"] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
         p = M.lock_path(env, variant)
+        EV.validate_lock(env, variant, out, os.path.basename(p))
         C.atomic_write(p, lock_text(out))
         return p, out
 

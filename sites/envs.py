@@ -109,6 +109,18 @@ def load_lock(env, v, *, yml=None):
     lk = M.read_lock(p)
     if lk is None:
         raise EnvError(f"cannot read {fn}")
+    validate_lock(env, v, lk, fn)
+    why = M.lock_stale(env, v, lock=lk, yml=yml)
+    if why:
+        raise EnvError(why)
+    return lk
+
+
+def validate_lock(env, v, lk, fn):
+    """Validate serialized fields before either consuming or publishing the lock."""
+    if not isinstance(lk, dict) or (lk.get("base") is not None and
+                                   (not isinstance(lk["base"], dict) or not lk["base"].get("name"))):
+        raise EnvError(f"{fn}: invalid lock structure")
     if lk.get("format") != proto.LOCK_FORMAT or lk.get("name") != env or lk.get("variant") != v:
         raise EnvError(f"{fn}: format is not {proto.LOCK_FORMAT}, or name / variant do not match")
     if any(lk.get(k) is not None and not isinstance(lk[k], list) for k in ("pip", "conda")):
@@ -130,10 +142,6 @@ def load_lock(env, v, *, yml=None):
                        f"packages only without it")
     if lk.get("micromamba") and not lk["micromamba"]["fn"].endswith(".tar.bz2"):
         raise EnvError(f"{fn}: micromamba must be a .tar.bz2 package")
-    why = M.lock_stale(env, v, lock=lk, yml=yml)
-    if why:
-        raise EnvError(why)
-    return lk
 
 
 def lock_items(lk):
