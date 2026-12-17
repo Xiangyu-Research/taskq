@@ -130,7 +130,8 @@ def events(key):
 def hub_jobs(key):
     """The hub's jobs for this key (queue/jobs.py dicts), oldest first."""
     import jobs
-    return [j for j in jobs.jobs(cfg.state(proto.JOBS)) if j.get("key") == key]
+    from relay_flow import task_transfer_job
+    return [j for j in jobs.jobs(cfg.state(proto.JOBS)) if task_transfer_job(j, key)]
 
 
 def collect(key, data, now=None):

@@ -200,6 +200,43 @@ class Jobs(unittest.TestCase):
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
         self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
 
+    def test_relay_retry_history_survives_prune_in_same_generation(self):
+        from relay_flow import History, STAGE, Phase
+        key, site = "fixture/wait", "site-res"
+        name = f"{STAGE.step}:{key}"
+        started = time.time()
+        def failure(token):
+            jid = J.start(self.d, name, "exit 1", step=STAGE.step, to=site, key=key, claim_token=token)
+            wait_state(self.d, jid, "failed")
+            return jid
+
+        old = [failure("first") for _ in range(len(P.XFER_WAITS) + 1)]
+        after = time.time() + P.JOB_KEEP + 10
+        J.prune(self.d, now=after)
+        rows = J.jobs(self.d)
+        self.assertEqual([j["id"] for j in rows], old)
+        history = History(rows, {key: {"claim_token": "first"}}, site, started - 1)
+        self.assertIs(history.status(STAGE, key, started, after)[0], Phase.STUCK)
+        self.assertIs(History(rows, {key: {"claim_token": "next"}}, site, started - 1)
+                      .status(STAGE, key, started, after)[0], Phase.START)
+        self.assertIs(History(rows, {key: {"claim_token": "first"}}, site, after)
+                      .status(STAGE, key, started, after)[0], Phase.START)
+        newer = failure("second")
+        J.prune(self.d, now=after)
+        self.assertEqual([j["id"] for j in J.jobs(self.d)], [newer])
+        stopped = J.start(self.d, "relay_fetch:fixture/stop", "sleep 10", step="relay_fetch", to=site, key="fixture/stop", claim_token="third")
+        J.stop(self.d, str(stopped))
+        wait_state(self.d, stopped, "stopped")
+        J.prune(self.d, now=after)
+        self.assertEqual(J.get(self.d, stopped)["state"], "stopped")
+        from relay_flow import FETCH
+        stop_key = "fixture/stop"
+        history = History(J.jobs(self.d), {stop_key: {"claim_token": "third"}}, site, started - 1)
+        self.assertIs(history.status(FETCH, stop_key, started, after)[0], Phase.STUCK)
+        self.assertTrue(J.remove(self.d, stopped))
+        history = History(J.jobs(self.d), {stop_key: {"claim_token": "third"}}, site, started - 1)
+        self.assertIs(history.status(FETCH, stop_key, started, after)[0], Phase.START)
+
     def test_start_refuses_unreadable_job_state(self):
         name = "fixture-worker"
         meta, pid = (J.path(self.d, 1, field) for field in ("meta", "pid"))

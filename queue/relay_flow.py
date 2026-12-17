@@ -56,6 +56,10 @@ ARCHIVE = Transfer("archive", "archive", "archiving {key} to the backup machine"
                    "back up this task's store results to the backup machine and verify", "started the {doing} ({job})")
 TRANSFERS = {op.op: op for op in (STAGE, RESTAGE, FETCH, ARCHIVE)}
 
+def task_transfer_job(job, key):
+    """Use explicit transfer identity rather than guessing ownership from a shared key string."""
+    return job.get("key") == key and job.get("step") in proto.TASK_TRANSFER_STEPS
+
 
 def failed(job):
     return job is not None and job["state"] in ("failed", "stopped")

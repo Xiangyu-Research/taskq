@@ -798,6 +798,7 @@ SWITCHES = dict(
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
 
+TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch", "relay_archive"))
 ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup

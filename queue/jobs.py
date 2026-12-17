@@ -338,15 +338,35 @@ def remove(d, jid, *, expected=None, now=None):
     return True
 
 
+def transfer_retry_records(rows):
+    """Keep the bounded failure evidence of a site's newest observed task transfer generation."""
+    latest, count, keep = {}, {}, set()
+    budget = len(P.XFER_WAITS) + 1
+    for job in reversed(rows):
+        if job.get("step") not in P.TASK_TRANSFER_STEPS or job["state"] == "lost":
+            continue
+        placement = job.get("placement")
+        key = (job["name"], job.get("to"), bool(placement))
+        gen = (job.get("claim_token"), placement)
+        newest = latest.setdefault(key, (gen, job["state"]))
+        if newest[0] == gen and newest[1] in ("failed", "stopped") and job["state"] in ("failed", "stopped"):
+            n = count.get(key, 0)
+            if n < budget:
+                keep.add(job["id"])
+                count[key] = n + 1
+    return keep
+
+
 def prune(d, now=None):
-    """Remove jobs ended more than proto.JOB_KEEP ago, except the newest of a name when it failed."""
+    """Remove old ended jobs unless they document a recent transfer's retry decision or the newest failure of other work."""
     now = now or time.time()
     js = jobs(d, now)
     newest = {j["name"]: j["id"] for j in js}
+    keep = transfer_retry_records(js)
     for j in js:
         if j["state"] == "running" or now - (j["ended"] or j["started"]) <= P.JOB_KEEP:
             continue
-        if j["state"] == "failed" and newest[j["name"]] == j["id"]:
+        if j["id"] in keep or (j.get("step") not in P.TASK_TRANSFER_STEPS and j["state"] == "failed" and newest[j["name"]] == j["id"]):
             continue
         remove(d, j["id"], expected=j, now=now)
 

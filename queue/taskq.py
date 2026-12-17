@@ -986,9 +986,11 @@ def cmd_retry(a):
     import jobs
     if _DB is None:
         events.add_many(rows)
+    from relay_flow import task_transfer_job
     d = cfg.state(proto.JOBS)
     for j in jobs.jobs(d):
-        if j.get("key") in keys and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"]):
+        key = j.get("key")
+        if key in keys and task_transfer_job(j, key) and j["state"] in ("failed", "stopped") and jobs.remove(d, j["id"], expected=j):
             print(f"{j['key']}: removed failed hub job {j['id']} ({j['name']}); the next pass starts it again")
     for s, ks in sorted(sites.items()):
         if cfg.mtab().is_exec(s):

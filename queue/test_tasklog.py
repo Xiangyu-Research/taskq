@@ -73,6 +73,9 @@ EV.add("note", "other task", key=KEY + "/x")
 JD = cfg.state(proto.JOBS)
 J1 = jobs.start(JD, f"relay_fetch:{KEY}", "exit 3", step="relay_fetch", key=KEY, to="site-res", label="fetch from site-res")
 jobs.start(JD, "relay_fetch:demo/b/0", "true", step="relay_fetch", key="demo/b/0", to="site-res", label="fetch from site-res")
+JBackup = jobs.start(JD, "backup:fixture", "exit 1", step="backup", key=KEY)
+JEnv = jobs.start(JD, "env_build:fixture", "exit 1", step="env_build", key=KEY)
+JLegacy = jobs.start(JD, "key-only:fixture", "exit 1", key=KEY)
 t0 = time.time()
 while any(j["state"] == "running" for j in jobs.jobs(JD)) and time.time() - t0 < 10:
     time.sleep(0.05)
@@ -127,5 +130,10 @@ ok("taskq show --log text (data dir from TASKQ_DATA)", p.returncode == 0 and "8 
    p.stdout + p.stderr)
 p = subprocess.run([sys.executable, tq, "log", "demo/none", "--data", os.path.join(T, "nope")], capture_output=True, text=True, env=env)
 ok("--data missing -> exit 2", p.returncode == 2, p.returncode)
+
+p = subprocess.run([sys.executable, tq, "retry", KEY], capture_output=True, text=True, env=dict(env, TASKQ_MACHINE="hub"))
+remaining = {j["id"] for j in jobs.jobs(JD)}
+ok("retry removes only the named task's transfer failure, not backup, build, or untyped records sharing the key",
+   p.returncode == 0 and J1 not in remaining and {JBackup, JEnv, JLegacy} <= remaining, (p.stdout, p.stderr, remaining))
 
 fixture.finish()
