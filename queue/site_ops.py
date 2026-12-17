@@ -330,6 +330,7 @@ def op_status(A):
     out_used = outputs_used(data, sp)
     return dict(taskq=st, tasks=col.get("tasks"), tails=live_logs(data, st["tasks"]),
                 seglogs=col.get("seglogs") or [], sched_raw=raw, resources=resources, free=free, dev=os.stat(R).st_dev,
+                overrides_digest=C.observed_controls(os.path.join(R, proto.ROOT["overrides"])),
                 envs_st=envs_st, now=int(time.time()), out_used=sum(out_used.values()), out_by_task=out_used,
                 envs_ok={n: d["ok"] for n, d in envs_st.items() if d["ok"] and d["active"] and not d["building"]
                          and d["failed"].split()[:1] != [d["ok"]]},

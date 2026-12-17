@@ -1128,8 +1128,8 @@ def cleanup(name, rs):
 def push_switches(name, rs, dry, now=False, run=None):
     """Bring machine name's copy of its switches up to date: switches.site_doc → ROOT["overrides"] (read by consumers/drain.py),
     and stop the resident workers a drain "on" covers that still run (SIGTERM: they release their tasks and
-    exit 0; a Slurm worker stops on reading the file). Writes only what differs from what was last written there (meta
-    switches_pushed:<machine>). rs: this pass's remote state (its worker jobs), or None
+    exit 0; a Slurm worker stops on reading the file). Compare with actual controls when the remote version reports them;
+    older versions compare to the last acknowledged write. rs: this pass's remote state (worker jobs and observed controls), or None
     (now=True: right after this pass drained it; a machine not reachable now, relay_remote.unreachable, is left to the next pass).
     → (lines, {problem id: alert}); dry: the lines only."""
     m = RM.conf(name)
@@ -1141,7 +1141,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
     kill = [w for w in ws if (switches.drained(name, w["name"]) or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
-    write = doc != was
+    write = (rs["overrides_digest"] != C.controls_digest(doc)) if rs is not None and "overrides_digest" in rs else doc != was
     if not write and not kill:
         return [], {}
     what = (["switches" if doc else "no switches"] if write else []) + [f"stop {w['id']}" for w in kill]

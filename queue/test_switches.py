@@ -173,6 +173,24 @@ msgs, stuck = relay.push_switches("site-res", dict(jobs=[dict(wj, state="stopped
 ok("push again, nothing changed and the worker stopped: nothing sent", sent == [] and msgs == [], sent)
 
 
+# A new status reading wins over an old successful acknowledgment, including when the expected state is empty.
+rs = dict(jobs=[], overrides_digest=relay.C.controls_digest({}))
+msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
+ok("lost remote controls are resent even if the previous write was acknowledged", bool(sent and msgs and not stuck), (sent, msgs, stuck))
+sent.clear()
+SW.drop("drain", "site-res/gpu0")
+SW.mark_pushed("site-res", {"doc": {}})
+rs["overrides_digest"] = relay.C.controls_digest(doc)
+msgs, stuck = relay.push_switches("site-res", rs, dry=False, run=run)
+ok("a restored older remote override is cleared even when the Hub remembers an empty document",
+   bool(sent and json.loads(sent[-1][1]) == {} and msgs and not stuck), (sent, msgs, stuck))
+sent.clear()
+rs["overrides_digest"] = relay.C.controls_digest({})
+ok("once observed controls agree, the relay does not write them again",
+   relay.push_switches("site-res", rs, dry=False, run=run) == ([], {}) and not sent)
+SW.put("drain", "site-res/gpu0", "on", why_="someone needs the card")
+
+
 def fail(c, i=None):
     return 1, "", "Permission denied"
 

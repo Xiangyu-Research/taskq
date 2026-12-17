@@ -11,6 +11,27 @@ def _proto():
     return proto
 
 
+def controls_digest(doc):
+    """A canonical marker for worker controls, independent of JSON formatting."""
+    import hashlib
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def observed_controls(path):
+    """Missing controls mean an empty document; unknown/corrupt controls must be reconciled."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 20)
+            if len(data) == 1 << 20:
+                return None
+        doc = json.loads(data)
+        return controls_digest(doc) if isinstance(doc, dict) else None
+    except FileNotFoundError:
+        return controls_digest({})
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def _cfg():
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

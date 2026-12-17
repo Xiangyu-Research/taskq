@@ -55,6 +55,11 @@ ok("private_dir: another account's dir -> False, left as it is", other and stat.
 # atomic_write with a mode; flock: held -> None at once (wait=False), or waiting() said before waiting
 kp = os.path.join(T, "keys", "k")
 C.atomic_write(kp, "secret", mode=0o600)
+control = os.path.join(T, "fixture-controls.json")
+ok("missing worker controls have a readable empty digest, but corrupt controls are unknown",
+   C.observed_controls(control) == C.controls_digest({}) and C.observed_controls(kp) is None)
+C.atomic_write(control, '{"z": {}, "a": 1}')
+ok("control matching does not depend on how JSON was written", C.observed_controls(control) == C.controls_digest({"a": 1, "z": {}}))
 from contextlib import contextmanager  # noqa: E402
 @contextmanager
 def refuse_write():
