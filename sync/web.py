@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -71,6 +72,16 @@ def answer(status, o):
 
 def refusal(kind, text):
     return answer(P.API_ERRORS[kind], dict(zip(P.API_ERROR, (P.API_VERSION, dict(kind=kind, text=text)))))
+
+
+def build_failure(log, name, category):
+    """Correlate a safe response and a typed local diagnostic without raw stderr."""
+    ref = secrets.token_hex(6)
+    try:
+        log(f"hub API: {name}: failure {ref}: {category}")
+    except Exception:  # completion of the document slot does not depend on logging
+        pass
+    return refusal("failed", f"{name} could not be made. Check the Hub log with reference {ref}.")
 
 
 def accepts_gzip(header):
@@ -268,11 +279,7 @@ class Documents:
         return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), at - now
 
     def build_error(self, name, error):
-        try:
-            self.log(f"hub API: {name}: unexpected build error ({type(error).__name__}): {error}")
-        except Exception:  # an unavailable log must not leave a slot permanently building
-            pass
-        return refusal("failed", f"{name} could not be made")
+        return build_failure(self.log, name, f"unexpected build error ({type(error).__name__})")
 
     def safe_make(self, repo, name, params, deadline):
         try:
@@ -315,8 +322,7 @@ class Documents:
                 self.log(f"hub API: {name} not made within {P.API_TIMEOUT} s")
                 return timeout(), made
             except OSError as e:
-                self.log(f"hub API: {name}: {e}")
-                return refusal("failed", f"{name} could not be made: {e}"), made
+                return build_failure(self.log, name, f"start failed ({type(e).__name__}, errno {e.errno})"), made
         finally:
             self.room.release()
         return outcome(r, name, self.log), made
@@ -330,16 +336,24 @@ def outcome(r, name, log):
     except ValueError:
         o = None
     if isinstance(o, dict) and o.get("version") != P.API_VERSION:
-        log(f"hub API: {name}: version {o.get('version')!r} does not match {P.API_VERSION}")
+        actual = o.get("version")
+        log(f"hub API: {name}: version mismatch: expected {P.API_VERSION}, "
+            f"received {actual if type(actual) is int else 'an invalid version field'}")
         return refusal("failed", f"{name} was returned by an incompatible hub API version")
     if r.returncode == 0 and isinstance(o, dict) and "error" not in o:
         return answer(200, line)
     e = o.get("error") if isinstance(o, dict) else None
-    if r.returncode and isinstance(e, dict) and e.get("kind") in P.API_ERRORS and isinstance(e.get("text"), str):
-        return refusal(e["kind"], e["text"])
-    last = (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:300]
-    log(f"hub API: {name}: exit {r.returncode}: {last}")
-    return refusal("failed", f"{name} could not be made (exit {r.returncode}): {last}")
+    if r.returncode and isinstance(e, dict) and isinstance(e.get("kind"), str) and e["kind"] in P.API_ERRORS:
+        code = P.API_ERRORS[e["kind"]]
+        if code < 500 and isinstance(e.get("text"), str):
+            return refusal(e["kind"], e["text"])
+        if e["kind"] == "timeout":
+            return refusal("timeout", f"{name} did not finish within the Hub deadline")
+    last = (r.stderr.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
+    category = next((kind for kind in ("ValueError", "OSError", "PermissionError", "FileNotFoundError",
+                                       "RuntimeError", "TimeoutError") if last.startswith(kind + ":")),
+                    "no output" if not last else "unclassified error")
+    return build_failure(log, name, f"command exit {r.returncode} ({category})")
 
 
 def read_front(d):

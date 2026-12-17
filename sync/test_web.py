@@ -185,9 +185,19 @@ ok("a refusal the command prints is passed on with its kind's status, and kept l
    kind(g) == (404, "not_found") and body(g) == dict(version=P.API_VERSION, error=dict(kind="not_found", text="no such thing"))
    and tuple(body(g)) == P.API_ERROR and docs.get("gone", [])[0] is g and runs() == "se" and kind(docs.get("bad", [])[0]) == (400, "bad_request"))
 c = docs.get("crash", [])[0]
-ok("a command that fails without such an object: failed, with its exit code and last error line, and a line in the log",
-   kind(c) == (500, "failed") and "exit 1" in body(c)["error"]["text"] and "ValueError: boom" in body(c)["error"]["text"]
-   and any("crash" in x and "ValueError: boom" in x for x in logs), (body(c), logs))
+ref = body(c)["error"]["text"].rsplit(" ", 1)[-1].rstrip(".")
+ok("command failures expose only a reference and keep a sanitized, correlated Hub diagnostic",
+   kind(c) == (500, "failed") and len(ref) == 12
+   and "boom" not in body(c)["error"]["text"] and all("boom" not in x for x in logs)
+   and any(ref in x and "command exit 1 (ValueError)" in x for x in logs), (body(c), logs))
+with patch.object(web.subprocess, "run", side_effect=OSError(13, "internal marker", "/fixture/private/path")):
+    unseen = docs.get("private-fixture", [])[0]
+ok("spawn errors neither send nor log filesystem and exception details from the process",
+   kind(unseen) == (500, "failed") and b"/fixture/private/path" not in unseen.raw and b"internal marker" not in unseen.raw
+   and any("errno 13" in line and "internal marker" not in line and "/fixture/private/path" not in line for line in logs))
+encoded = json.dumps(dict(version=P.API_VERSION, error=dict(kind="failed", text="private fixture reference"))).encode()
+out = web.outcome(subprocess.CompletedProcess([], 1, encoded, b""), "fixture-structured", logs.append)
+ok("typed child 500 responses cannot disclose raw internal text", kind(out) == (500, "failed") and b"private fixture" not in out.raw)
 runs()
 ok("a failure is not kept: asked again, it is made again", docs.get("crash", [])[0] is not c and runs() == "se")
 with patch.dict(os.environ, FAKE_API_VERSION=str(P.API_VERSION + 1)):
