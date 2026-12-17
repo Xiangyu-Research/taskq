@@ -320,8 +320,7 @@ def plan(s, name, rs, st, now=None):
             if failed(at):
                 complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
                 return [beat]
-            if not C.backup_down():
-                return [beat] + ([] if C.backup_down(s.get("ok")) else [act(ARCHIVE.op, key)])
+            return [beat] + ([] if C.backup_down(s.get("ok")) else [act(ARCHIVE.op, key)])
         if k:
             steps.append(act("drop", key))
         return [act("release", key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)"))]
