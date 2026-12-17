@@ -598,7 +598,7 @@ def check_raw(r):
     if not raw:
         return
     try:
-        got = RM.store_op("probe", dict(pats=raw))
+        got = RM.store_op("probe", dict(pats=raw, inputs=True))
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot connect to the store to check raw data: {e}")
         return
@@ -668,6 +668,7 @@ def preflight_by_key(specs, ref="origin/main"):
                 words = cmd.split()
             for w in words:
                 w = w.split("=", 1)[1] if "=" in w else w
+                w = w.removeprefix("{repo}/")
                 w = os.path.normpath(w) if w and not w.startswith(("-", "/", "~")) and "{" not in w and "$" not in w else ""
                 if not w or w.startswith(".."):
                     continue
@@ -713,10 +714,11 @@ def run(only=None, quick=False):
     """-> Report."""
     r = Report()
     groups = [x for x in GROUPS if (not only or x in only) and not (quick and x in SLOW and not only)]
-    ok_exps = None
+    ok_exps, blocked = None, []
     for x in groups:
         if x in NEED_EXPS and (ok_exps is False or PLUGIN_ERR is not None):
-            r.note(x, "cannot read the experiment tables, skipping")
+            r.note(x, "blocked: cannot read the experiment tables")
+            blocked.append(x)
             continue
         try:
             got = CHECKS[x](r)
@@ -725,6 +727,8 @@ def run(only=None, quick=False):
         except Exception as e:  # noqa: BLE001
             r.bad(x, f"the check of this group failed: {type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
         r.counts.setdefault(x, 0)
+    if blocked and PLUGIN_ERR is not None and "plugins" not in groups:
+        r.bad(blocked[0], f"blocked checks ({', '.join(blocked)}): plugin loading failed: {PLUGIN_ERR}")
     return r
 
 

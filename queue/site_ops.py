@@ -477,7 +477,13 @@ def op_probe(A):
     res = {}
     identify = set(A.get("identify") or ())
     for pat in A["pats"]:
-        if pat in identify:
+        if A.get("inputs"):
+            try:
+                rows = C.input_inventory(D, rel_ok(pat))
+                res[pat] = dict(n=len(rows), newest=max(st.st_mtime for _, st in rows))
+            except OSError as e:
+                res[pat] = dict(n=0, reason=str(e))
+        elif pat in identify:
             got = matches(D, pat)
             before = marker_identity(D, got)
             latest = newest(got)

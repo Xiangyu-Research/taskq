@@ -3,7 +3,6 @@ sent as is and results come back at the same paths. Inputs are the spec's inputs
 dir becomes a view. A recipe's pick (recipes.py PICK) sends only the listed files of the input dirs they fall under; its verify
 (recipes.py VERIFY) checks fetched results on the store. An absolute input outside the store data dir goes under abs/<path> over
 there, and the param becomes {data}/abs/<path>."""
-import stat
 import hashlib
 import json
 import os
@@ -80,11 +79,9 @@ def _inputs(spec, root):
             base, sub, pre = root, os.path.normpath(i.strip("/")), ""
         if any(ch in sub for ch in "*?["):
             try:
-                hits = [p for p in C.source_glob(base, sub) if stat.S_ISREG(os.stat(p).st_mode)]
+                hits = [p for p, _ in C.input_inventory(base, sub)]
             except OSError as e:
                 raise RelayError(f"cannot expand {i}: {e}") from None
-            if not hits:
-                raise RelayError(f"no file on the store matches {i}")
             files += [(pre + os.path.relpath(p, base), os.path.realpath(p)) for p in hits]
             continue
         mine = [r for r in picked or () if not pre and C.under(r, sub) and r != sub]

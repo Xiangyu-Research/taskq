@@ -49,10 +49,7 @@ def entries(data, inp):
     if rel == ".." or rel.startswith("../"):
         return [], [f"{inp} is not inside the data dir"]
     try:
-        hits = C.source_glob(data, rel) if glob.has_magic(rel) else [inp]
-        if not hits:
-            return [], [f"{rel} (no matches)"]
-        return [(os.path.relpath(p, data), p) for h in hits for p, _ in C.source_files(h)], []
+        return [(os.path.relpath(path, data), path) for path, _ in C.input_inventory(data, rel)], []
     except OSError as e:
         return [], [f"{rel} (unreadable: {e})"]
 
@@ -76,7 +73,7 @@ def usable(p, size, mtime_ns):
         st = os.lstat(p)
     except OSError:
         return None
-    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o222
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o222 or not st.st_mode & 0o400
             or st.st_size != size or st.st_mtime_ns != mtime_ns):
         return None
     return st
@@ -272,7 +269,7 @@ def put_copy(src, dst, size, mtime_ns):
             got = os.fstat(fo.fileno()).st_size
             if got != size:
                 raise OSError(f"{src}: size {got}, expected {size}")
-            os.fchmod(fo.fileno(), stat.S_IMODE(os.fstat(fi.fileno()).st_mode) & ~0o222)
+            os.fchmod(fo.fileno(), (stat.S_IMODE(os.fstat(fi.fileno()).st_mode) & ~0o222) | 0o400)
             os.utime(fo.fileno(), ns=(mtime_ns, mtime_ns))
             os.fsync(fo.fileno())
     C.atomic_put(dst, make)

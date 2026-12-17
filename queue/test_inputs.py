@@ -332,6 +332,17 @@ if os.getuid() == 0:
 else:
     print("SKIP: another account's job dir (needs root to make files of another account)")
 
+copy_source = os.path.join(T, "mode-original")
+copy_target = os.path.join(T, "mode-local")
+with open(copy_source, "wb") as f:
+    f.write(b"fixture")
+st = os.stat(copy_source)
+I.put_copy(copy_source, copy_target, st.st_size, st.st_mtime_ns)
+ok("a new local copy is readable by its owner and only read-only modes can be used",
+   mode(copy_target) & 0o400 and not mode(copy_target) & 0o222 and I.usable(copy_target, st.st_size, st.st_mtime_ns) is not None)
+os.chmod(copy_target, 0o040)
+ok("a stale cached copy without an owner-read bit is not published", I.usable(copy_target, st.st_size, st.st_mtime_ns) is None)
+
 # run_task.sh: missing inputs → exit 4 without running the command; all present → the command reads from TASK_INPUTS_ROOT; with a staging dir (TASKQ_STAGE_ROOT) and local_inputs → read the local view
 RT = os.path.join(HERE, "run_task.sh")
 OUT = os.path.join(DATA, "jobs", "t")

@@ -303,8 +303,23 @@ def test_workspace_place_rejects_retired_files():
     assert rc == 0 and result["workspace_checked"] and result["missing"] == [], err
     ok("a workspace staging operation refuses unlisted old files and links without deleting them, and succeeds once clean")
 
+def test_raw_preflight_uses_file_members():
+    root = fixture.tmpdir()
+    data = os.path.join(root, "data")
+    os.makedirs(os.path.join(data, "in", "empty"))
+    os.makedirs(os.path.join(data, "in", "only-dir"))
+    with open(os.path.join(data, "in", "file.txt"), "w") as f:
+        f.write("fixture")
+    with open(os.path.join(data, "in", "only-dir", "hidden.txt"), "w") as f:
+        f.write("nested")
+    pats = ["in/*", "in/empty", "in/only-*", "in/only-dir"]
+    rc, result, err = fixture.site_op("probe", root, dict(data=data, pats=pats, inputs=True), cwd=REPO)
+    assert rc == 0 and [result[p]["n"] for p in pats] == [1, 0, 0, 1], (result, err)
+    ok("raw checks count only file glob matches and require explicit directories to have files")
+
 
 if __name__ == "__main__":
     main()
     test_writer_waits_for_active_reader()
     test_workspace_place_rejects_retired_files()
+    test_raw_preflight_uses_file_members()

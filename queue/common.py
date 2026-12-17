@@ -100,6 +100,27 @@ def source_glob(root, pattern):
     return sorted(paths)
 
 
+def input_inventory(root, rel):
+    """An explicit input file or nonempty directory, or regular-file matches of a component glob."""
+    import glob
+    import stat
+    if glob.has_magic(rel):
+        found = []
+        for path in source_glob(root, rel):
+            st = os.stat(path)
+            if stat.S_ISREG(st.st_mode):
+                if not os.access(path, os.R_OK):
+                    raise PermissionError(f"cannot read {path}")
+                found.append((path, st))
+    else:
+        found = list(source_files(os.path.join(root, rel)))
+    if not found:
+        if glob.has_magic(rel):
+            raise FileNotFoundError(f"no file on the store matches {rel} (no matches)")
+        raise FileNotFoundError(f"input {rel} is empty")
+    return found
+
+
 def open_log(path, flags):
     """Opener shared by log readers. Never follow a log link or block opening a pipe."""
     import stat

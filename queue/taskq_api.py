@@ -40,14 +40,11 @@ def expand(root, rel):
     """One input under the data dir -> (files, view dir or None): every file in a dir goes in and the whole dir becomes a view; a
     single file is not a view."""
     p = os.path.join(root, rel)
-    if os.path.isdir(p):
-        fs = walk(p)
-        if not fs:
-            raise RelayError(f"input {rel} is empty")
-        return [(f"{rel}/{f}", os.path.realpath(os.path.join(p, f))) for f in fs], rel
-    if os.path.isfile(p):
-        return [(rel, os.path.realpath(p))], None
-    raise RelayError(f"no input {rel} on the hub")
+    try:
+        chosen = C.input_inventory(root, rel)
+    except OSError as e:
+        raise RelayError(f"no input {rel} on the hub: {e}") from None
+    return [(os.path.relpath(path, root), os.path.realpath(path)) for path, _ in chosen], rel if os.path.isdir(p) else None
 
 
 def sha256(p):

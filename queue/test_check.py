@@ -53,6 +53,14 @@ ok("fixed config: exit 0, every --quick group checked, no ERROR", rc == 0 and "E
 ok("--quick: does not run inputs, raw, bundle", not any(g in out for g in ("inputs ", "raw ", "bundle ")))
 rc, out, err = run("--only", "inputs")
 ok("inputs: every step with inputs_cmd really runs once (in an empty data dir) and lists inputs", rc == 0 and "inputs" in out and "ERROR [" not in err)
+from unittest.mock import patch
+with patch.object(C, "PLUGIN_ERR", RuntimeError("fixture plugin unavailable")):
+    blocked = C.run(["tasks", "inputs"])
+    ok("selected dependent checks fail if plugins block their execution",
+       len(blocked.problems) == 1 and "blocked checks" in blocked.problems[0][1] and "fixture plugin unavailable" in blocked.problems[0][1])
+    all_selected = C.run(["plugins", "tasks"])
+    ok("the full prerequisite check does not count the same blocked group twice",
+       sum("fixture plugin unavailable" in error for _, error in all_selected.problems) == 1)
 rc, out, err = run("--only", "project")
 ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("project") and "machines" not in out)
 workflow = os.path.expanduser("~/.taskq/workflows/workflow.json")
@@ -428,6 +436,11 @@ ok(f"preflight: an unfilled {{name}}, a file the bundle leaves out (with why) an
    len(got) == 3 and "{cfg} in its cmd is not filled in" in got[0] and "data/big.npy in its cmd is left out of the bundle (over bundle_max_mb)" in got[1]
    and "notshipped.py in its cmd is not in the bundle" in got[2])
 ok("preflight: a spec using only shipped files passes", C.preflight([dict(key="k2", cmd="python3 scripts/run.py", inputs_cmd="ls {data}")]) == [])
+repo_alias = C.preflight([dict(key="typed", cmd="python3 {repo}/notshipped.py --cfg={repo}/data/big.npy",
+                              inputs_cmd="python3 {repo}/notshipped.py {data}/big.npy")])
+ok("known repository-root file aliases are checked in commands and inputs commands without checking data-root paths",
+   len(repo_alias) == 3 and any("notshipped.py in its inputs_cmd" in msg for msg in repo_alias) and
+   any("data/big.npy in its cmd" in msg for msg in repo_alias), repo_alias)
 B.rules = lambda ref: (_ for _ in ()).throw(RuntimeError("no git"))
 ok("preflight: its own error refuses nothing", C.preflight([dict(key="k3", cmd="python3 notshipped.py {nope}")]) == [])
 shallow = [dict(key="short", out="one"), dict(key="secondary", out="two/main", fetch=dict(also=["one"])),
