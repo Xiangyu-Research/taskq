@@ -542,6 +542,15 @@ def place(src, D, written, sp, links=()):
                  if os.path.dirname(w) == par and any(fnmatch.fnmatch(os.path.basename(w), x) for x in o["extra"]) else first)
         group.append(w)
     marker_links = {w: target for w, target in links if w in rank or w == f"{rout}/{proto.MANIFEST}"}
+    targets = dict(links)
+    for marker, target in marker_links.items():
+        seen = {marker}
+        while target in targets and target not in seen:
+            seen.add(target)
+            target = targets[target]
+        if target in seen or not (os.path.exists(os.path.join(src, target))
+                                  or os.path.exists(os.path.join(D, target))):
+            raise Bad(f"completion link {marker} has no available result target: {target}")
     done.extend(w for w in marker_links if w in rank)
     if f"{rout}/{proto.MANIFEST}" in marker_links:
         man.append(f"{rout}/{proto.MANIFEST}")
@@ -631,6 +640,13 @@ def fetch(T, frm, src, inbox, want):
                 del want[rel]
             else:
                 os.unlink(path)
+    for rel in want:
+        path = os.path.join(inbox, rel)
+        if os.path.isdir(path):
+            # Previous attempts can leave now-empty directories where the new
+            # inventory expects files. Never discard cached files or follow links.
+            for root, _, _ in os.walk(path, topdown=False, followlinks=False):
+                os.rmdir(root)
     if want:
         bad = T.pull(frm, src, inbox, [(r, *v) for r, v in want.items()])
         if bad:
@@ -708,7 +724,7 @@ def pull_ws(A, D, sp, S, T):
             raise Bad(f"{sp['key']}: {proto.WS_SENT} changed while fetching; retry the merge")
         try:
             W.apply(ws, inbox, p, dev, frm, local, logs=[os.path.join(logd, n) for n in sorted(logs)],
-                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]])
+                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=[item[0] for item in o["done"]], sent=have)
         except W.Unsent as e:
             raise Bad(str(e)) from None
     return dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)), links=sum(1 for r in p["take"] if isinstance(dev[r], str)),

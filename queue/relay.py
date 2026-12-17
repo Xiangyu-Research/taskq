@@ -725,7 +725,7 @@ def execute(name, acts, s, run_add=None, stuck=None):
         if token := tokens.get(k):
             meta["claim_token"] = token
             args += " --token " + shlex.quote(token)
-        cmd = f"python3 {shlex.quote(cfg.local('queue', 'relay.py'))} {args}"
+        cmd = f"python3 -u {shlex.quote(cfg.local('queue', 'relay.py'))} {args}"
         try:
             return f"{M.hub()} job {raw_add(step, k, cmd, name, lab, **meta)}"
         except jobs.Busy:

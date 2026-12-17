@@ -12,6 +12,8 @@ from unittest.mock import patch
 import io
 import json
 import os
+import shlex
+import types
 import re
 import shutil
 import signal
@@ -912,6 +914,40 @@ def test_hub_jobs():
     ok("real hub jobs: a failed fetch → start again; running → wait, starting it again says it was running already; "
        "lost (killed with its wrapper) → left out, start again; stopped by hand → alert, no retry")
 
+    # Check the real job log before exit, using the interpreter flags selected by execute().
+    # This local stand-in starts no transfer and waits on a test-only release file.
+    progress_key = "fixture/live-progress"
+    gate = os.path.join(d, "fixture-progress-release")
+    script = f"from pathlib import Path; import time\nprint('waiting for local fixture')\nwhile not Path({gate!r}).exists(): time.sleep(0.02)"
+    live = []
+
+    def start_fixture(step, key, cmd, site, label, **meta):
+        prefix = shlex.split(cmd)[:2]
+        live.append(relay.refill.add(step, key, shlex.join([*prefix, "-c", script]), site, label, **meta))
+        return live[-1]
+
+    relay.execute(NAME, [dict(op="fetch", key=progress_key)], S0([mtask(progress_key)]), run_add=start_fixture)
+    jid = live[0]
+    log = J.path(d, jid, "log")
+    try:
+        until = time.monotonic() + 5
+        visible = False
+        while time.monotonic() < until:
+            try:
+                with open(log) as f:
+                    visible = "waiting for local fixture" in f.read()
+            except FileNotFoundError:
+                pass
+            if visible:
+                break
+            time.sleep(0.02)
+        assert visible and J.get(d, jid)["state"] == "running"
+        ok("relay job progress is readable before a waiting job exits")
+    finally:
+        with open(gate, "w"):
+            pass
+        ended(jid)
+
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out):
         assert relay.main(["jobs"]) == 0
@@ -1406,6 +1442,10 @@ def test_place():
     sp = dict(key="o/0", out="o/f0", done=["DONE"], fetch=dict(extra=[]))
     TN.wb(os.path.join(src, result), b"complete")
     links = [(marker, result)]
+    with raises(SO.Bad):
+        SO.place(src, D, [result], sp, links=[(marker, "o/f0/absent.dat")])
+    assert not os.path.lexists(os.path.join(D, result))
+    ok("fetch: a missing completion-link target is refused before placement")
 
     def fail_sync(*_):
         raise OSError(5, "writeback failed")
@@ -1417,6 +1457,25 @@ def test_place():
     SO.place(src, D, [result], sp, links=links)
     assert os.path.islink(os.path.join(D, marker))
     ok("fetch: linked done marker only becomes visible after data writeback succeeds")
+
+
+    cache = os.path.join(T, "shape-change-cache")
+    TN.wb(os.path.join(cache, "turn", "nested", "old"), b"old")
+    kept = os.path.join(cache, "kept")
+    TN.wb(kept, b"kept")
+    st = os.stat(kept)
+
+    def transfer(_frm, _src, inbox, files):
+        assert files == [("turn", 3, st.st_mtime_ns)], files
+        with open(os.path.join(inbox, "turn"), "wb") as f:
+            f.write(b"new")
+        os.utime(os.path.join(inbox, "turn"), ns=(st.st_mtime_ns, st.st_mtime_ns))
+        return []
+
+    SO.fetch(types.SimpleNamespace(pull=transfer), "fixture", "/fixture", cache,
+             {"turn": [3, st.st_mtime_ns], "kept": [4, st.st_mtime_ns]})
+    assert os.stat(kept).st_ino == st.st_ino and open(os.path.join(cache, "turn"), "rb").read() == b"new"
+    ok("fetch: stale inbox directories can become files without retransferring valid cache entries")
 
 
 

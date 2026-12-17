@@ -401,6 +401,27 @@ if _n and sys.argv and sys.argv[0].endswith("site_ops.py"):
 '''
 
 
+def test_replay_writeback(tmp):
+    ws = os.path.join(tmp, "replay")
+    inbox = os.path.join(tmp, "replay.in")
+    fixture.write(os.path.join(ws, "left/done.dat"), "new")
+    fixture.write(os.path.join(inbox, "right/next.dat"), "later")
+    left = W.entry(os.path.join(ws, "left/done.dat"), ws)
+    right = W.entry(os.path.join(inbox, "right/next.dat"), inbox)
+    before = {"left/done.dat": [1, 0], "remove/previous.dat": [1, 0]}
+    dev = {"left/done.dat": left, "right/next.dat": right}
+    local = {"left/done.dat": left, "right/next.dat": None}
+    p = W.plan(before, dev, local)
+    assert p["take"] == ["right/next.dat"] and not p["gone"]
+    with patch.object(W.C, "fsync_paths", wraps=W.C.fsync_paths) as sync:
+        W.apply(ws, inbox, p, dev, "site-res", local, done=["finish"], sent=before)
+        synced = [items.args[0] for items in sync.call_args_list]
+    assert {os.path.join(ws, "left", "done.dat"), os.path.join(ws, "right", "next.dat")} <= set(synced[0]), synced
+    assert {os.path.join(ws, name) for name in ("left", "right", "remove")} <= set(synced[1]), synced
+    assert os.path.isfile(os.path.join(ws, "finish"))
+    ok("workspace replay flushes completed subtrees and previous removals before publishing")
+
+
 def test_halfway(tmp):
     g = Rig(tmp, "half", True)
     g.send({f"f{i}.txt": "old" for i in range(4)})
@@ -446,6 +467,7 @@ def main():
         test_shape(tmp)
         test_changed_instance(tmp)
         test_fetch(tmp)
+        test_replay_writeback(tmp)
         test_halfway(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

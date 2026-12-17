@@ -186,7 +186,7 @@ def commit_markers(root, moved, touched, markers, place, extra=()):
     C.fsync_paths(dirs_up(root, markers))
 
 
-def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
+def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=(), sent=None):
     """Put plan p in place in the workspace dir ws: taken files from inbox/<rel> (same filesystem: renamed), links as relative links,
     changed-on-both-sides files and links beside their local version; deletions (and the dirs they empty); part logs (paths under
     inbox's sibling log dir, copied into each of log_dirs); flush all that; then the done markers (rels to ws, in order, the first
@@ -274,6 +274,23 @@ def apply(ws, inbox, p, dev, frm, local, logs=(), log_dirs=(), done=()):
             C.atomic_copy(lp, q)
             moved.append(q)
     rels = p["take"] + [beside(r, frm) for r in p["both"]] + p["gone"]
+    if sent is not None:
+        # A prior interrupted attempt may have applied some of this generation
+        # already. Those files and directory edits still need writeback.
+        for rel in sorted(sent.keys() | dev.keys()):
+            old, new = sent.get(rel), dev.get(rel)
+            if same(old, new):
+                continue
+            for dest in (rel, beside(rel, frm)) if new is not None else (rel,):
+                if via_link(ws, dest):
+                    continue
+                q = os.path.join(ws, dest)
+                actual = entry(q, ws)
+                if (dest == rel and new is None and actual is None) or same(actual, new):
+                    rels.append(dest)
+                    if isinstance(new, list) and new != ["dir", 0]:
+                        moved.append(q)
+    moved = sorted(set(moved))
     commit_markers(ws, moved, rels, tuple(reversed(tuple(done))), lambda rel: C.atomic_write(os.path.join(ws, rel), ""), log_dirs)
     try:
         os.remove(os.path.join(ws, P.WS_SENT))
