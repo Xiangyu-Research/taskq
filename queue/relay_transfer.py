@@ -127,7 +127,13 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
         with target_lock(name, say, who=key, give_up=cancelled) as held:
             if not held:
                 return None
-            check_overlap(name, key, views + placed + outs)
+            staged = ST.keys_of(ST.load_state("keys"), name)
+            check_overlap(name, key, views + placed + outs, staged)
+            readers = output_readers(key, outs, staged)
+            if readers:
+                label = RM.conf(name)["label"]
+                hold(name, key, readers, say, why=f"its output overlaps inputs still reserved by {', '.join(readers[:3])} on {label}")
+                return None
             request = dict(files=want, copy=bool(real.get("ws")))
             miss = meta_op(name, "have", request, len(want))
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
@@ -341,8 +347,8 @@ def holds(st, name):
     return ((st or {}).get("in_use") or {}).get(name) or {}
 
 
-def hold(name, key, users, say=print):
-    why = f"files it needs changed on the store while {', '.join(users[:3])} on {RM.conf(name)['label']} still reads the old ones; sent once they finish"
+def hold(name, key, users, say=print, *, why=None):
+    why = why or f"files it needs changed on the store while {', '.join(users[:3])} on {RM.conf(name)['label']} still reads the old ones; sent once they finish"
     ST.update_state(lambda st: st.setdefault("in_use", {}).setdefault(name, {}).update({key: dict(by=users, why=why, since=time.time())}), "in_use")
     say(f"{key}: {why}")
 
@@ -358,10 +364,10 @@ def unhold(st, name, key):
             st.pop("in_use")
 
 
-def check_overlap(name, key, paths):
+def check_overlap(name, key, paths, keys=None):
     """Under target_lock: protect the previous owner's outputs until its transfer record is retired.
     A done marker on the executor does not imply the store has received its results."""
-    keys = ST.keys_of(ST.load_state("keys"), name)
+    keys = ST.keys_of(ST.load_state("keys"), name) if keys is None else keys
     hit = []
     for r, k in keys.items():
         if r == key:
@@ -372,6 +378,21 @@ def check_overlap(name, key, paths):
             hit.append(r)
     if hit:
         raise RelayError(f"paths for {key} overlap outputs of {', '.join(hit)} on {RM.conf(name)['label']}, not staging")
+
+
+def output_readers(key, outputs, staged):
+    """Check both ancestry directions before exposing a writer, even when all its inputs are warm."""
+    if not outputs:
+        return []
+    readers = []
+    for other, placement in staged.items():
+        if other == key:
+            continue
+        paths = ST.inputs_of(placement)
+        ancestors = ST.ancestors(paths)
+        if any(ST.overlaps(path, paths, ancestors) for path in outputs):
+            readers.append(other)
+    return sorted(readers)
 
 
 def layout(ex):

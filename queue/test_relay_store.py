@@ -257,6 +257,31 @@ def pull_listing(tmp):
     assert got == sorted(good), got
     ok("pull: a clean listing is fetched and placed (out, the fetch.extra file next to it)")
 
+def test_writer_waits_for_active_reader():
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    import relay_transfer as R
+
+    key, reader, name = "fixture/write", "fixture/read", "site-res"
+    placement = dict(key=reader, views=["shared/input"], placed=["file/list.txt"], outs=["unrelated/output"])
+    staged = {reader: placement}
+    for path in ("shared", "shared/input", "shared/input/nested", "file/list.txt"):
+        assert R.output_readers(key, [path], staged) == [reader]
+    assert not R.output_readers(key, ["shared/input-sibling", "file/list.txt-bak"], staged)
+    assert not R.output_readers(key, ["shared/input"], {})
+    report = {"views": [], "files": [], "texts": {}, "outs": ["shared/input/new-output"], "cleanup": []}
+    with (patch.object(R, "lookup", return_value={"key": key}),
+          patch.object(R, "cancelled", create=True), patch.object(R, "unwanted", return_value=False),
+          patch.object(R, "check_claim"), patch.object(R.taskq, "assignment_block", return_value=None),
+          patch.object(R, "target_lock", return_value=nullcontext(True)),
+          patch.object(R.ST, "load_state", return_value={"keys": {name: staged}}),
+          patch.object(R.ST, "update_state"),
+          patch.object(R, "meta_op", side_effect=[report]) as op, patch.object(R, "hold") as hold):
+        assert R.stage(name, key, nice=1, say=lambda x: None) is None
+        assert hold.call_args.args[:3] == (name, key, [reader]) and op.call_count == 1
+    ok("a writer is held before even checking remote input copies when one active task reads its output range")
+
 
 if __name__ == "__main__":
     main()
+    test_writer_waits_for_active_reader()
