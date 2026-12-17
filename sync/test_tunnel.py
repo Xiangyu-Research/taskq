@@ -49,7 +49,7 @@ os.makedirs(HOME)
 FAKE = os.path.join(T, "fake_ssh")
 with open(FAKE, "w") as f:
     f.write('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\nshift\n[ -n "$TUNNEL_TEST_SSH_SLEEP" ] && sleep "$TUNNEL_TEST_SSH_SLEEP"\n'
-            'if [[ -e "$HOME/no_receipt" && "$*" == *results.tsv* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
+            'if [[ -e "$HOME/no_receipt" && "$*" == *results.v2.jsonl* ]]; then echo ===; exit; fi\ncd "$HOME" && exec bash -c "$*"\n')
 os.chmod(FAKE, 0o755)
 os.makedirs(os.path.join(T, "bin"))
 with open(os.path.join(T, "bin", "curl"), "w") as f:
@@ -639,18 +639,15 @@ ok("failed pull never reaches the next machine and leaves no staging files", r.r
    and (remote_dst / "top.json").read_bytes() == old and not list(stage.iterdir()), r.stdout + r.stderr)
 
 
-wd, fbin = os.path.join(T, "wd"), os.path.join(T, "fbin")
+wd = os.path.join(T, "wd")
 os.makedirs(wd)
-os.makedirs(fbin)
-with open(os.path.join(fbin, "pgrep"), "w") as f:
-    f.write(f'#!/bin/bash\n[ -n "$FINISH" ] && touch {wd}/done\nexit 1\n')
-os.chmod(os.path.join(fbin, "pgrep"), 0o755)
 cmd = subprocess.run([sys.executable, "-c", f"import tunnel; print(tunnel.status_cmd({wd!r}))"], cwd=HERE, env=ENV,
                      capture_output=True, text=True).stdout.strip()
-st = lambda **e: subprocess.run(["bash", "-c", cmd], env=dict(ENV, PATH=fbin + ":" + ENV["PATH"], **e),  # noqa: E731
-                                capture_output=True, text=True).stdout.split("\n")[0]
-ok("status: process gone, no done → dead", st() == "dead")
-ok("status: done written just before exiting, after the done check but before the process check → done, not dead", st(FINISH="1") == "done")
+st = lambda: subprocess.run(["bash", "-c", cmd], env=ENV,  # noqa: E731
+                            capture_output=True, text=True).stdout.split("\n")[0]
+ok("status: unconfirmed launch is starting, not dead", st() == "@@TQ_TUNNEL_STATUS starting")
+open(os.path.join(wd, "done"), "w").close()
+ok("status: durable completion takes precedence over missing launch telemetry", st() == "@@TQ_TUNNEL_STATUS done")
 
 sys.path.insert(0, HERE)
 import tunnel  # noqa: E402
@@ -669,7 +666,7 @@ os.makedirs(wdp)
 with open(os.path.join(wdp, "log"), "w") as f:
     f.write("at node1: download\ncomplete\nfailed a/x: test\n")
 st = subprocess.run(["bash", "-c", tunnel.status_cmd(wdp)], env=ENV, capture_output=True, text=True).stdout.splitlines()
-ok("transfer status reads back the remote 'at' line", st[-1] == "at node1: download")
+ok("transfer status reads back the remote 'at' line", st[-1] == "@@TQ_TUNNEL_PROGRESS at node1: download")
 planp = os.path.join(T, "proto_plan.json")
 with open(planp, "w") as f:
     json.dump(dict(root=T, base="http://127.0.0.1:1", files=[["a/x", 1, 1, 420]], npar=1, chunk=1 << 20), f)

@@ -708,61 +708,185 @@ def take_lock(name, background=False):
             yield
 
 
+CONTROL_MARK = "@@TQ_TUNNEL "
+STATUS_MARK = "@@TQ_TUNNEL_STATUS "
+PROGRESS_MARK = "@@TQ_TUNNEL_PROGRESS "
+
+
+def control_reply(text):
+    rows = [line[len(CONTROL_MARK):] for line in text.splitlines() if line.startswith(CONTROL_MARK)]
+    if len(rows) != 1 or "\ufffd" in rows[0]:
+        raise RuntimeError("the remote helper did not return one valid control reply")
+    try:
+        return json.loads(rows[0])
+    except ValueError:
+        raise RuntimeError("the remote helper returned an invalid control reply") from None
+
+
+def transfer_state(text):
+    rows = [line[len(STATUS_MARK):] for line in text.splitlines() if line.startswith(STATUS_MARK)]
+    progress = [line[len(PROGRESS_MARK):] for line in text.splitlines() if line.startswith(PROGRESS_MARK)]
+    if len(rows) != 1 or rows[0] not in ("done", "run", "dead", "starting", "unknown"):
+        raise RuntimeError("the remote transfer status was not confirmed")
+    return rows[0], progress[-1] if progress else ""
+
+
+REMOTE_IDENTITY = """import json, os, socket, sys
+def boot():
+ try:
+  with open(BOOT_PATH) as f: return f.read().strip()
+ except OSError: return None
+def started(pid):
+ try:
+  with open('/proc/%d/stat' % pid) as f: return f.read().rpartition(') ')[2].split()[19]
+ except (FileNotFoundError, ProcessLookupError): return None
+"""
+
+
+def remote_identity_source():
+    import proto
+    return f"BOOT_PATH = {proto.BOOT_ID!r}\n" + REMOTE_IDENTITY
+
+
+def receipt_rows(rows, planned):
+    """Never accept a duplicate, unknown or unverified acknowledgement."""
+    if not isinstance(rows, list):
+        raise RuntimeError("invalid file acknowledgement")
+    expected = {row[0] for row in planned}
+    received = {}
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+                or row[0] not in expected or row[0] in received or not isinstance(row[1], str)
+                or row[1] != "=" and re.fullmatch(r"[0-9a-f]{32}", row[1]) is None):
+            raise RuntimeError("invalid, unexpected or repeated file acknowledgement")
+        received[row[0]] = row[1]
+    return received
+
+
 def status_cmd(wd):
-    """The remote transfer: done / run / dead, plus the last "at ..." line. Check done again after the process is gone (exiting right after writing done is not dead)."""
-    return (f"cd {wd} && if [ -e done ]; then echo done; elif pgrep -f '[b]ash {wd}/run.sh' > /dev/null; then echo run; "
-            f"elif [ -e done ]; then echo done; else echo dead; fi; grep '^at ' log 2> /dev/null | tail -1")
+    """Use the exact child process recorded by this work directory, not a path pattern."""
+    status = remote_identity_source() + f"""
+wd = sys.argv[1]
+done = os.path.join(wd, 'done')
+state = 'starting'
+if os.path.exists(done): state = 'done'
+else:
+ try:
+  with open(os.path.join(wd, 'launch.json')) as f: row = json.load(f)
+  if not row.get('boot') or row['boot'] != boot() or row.get('host') != socket.gethostname():
+   state = 'unknown'
+  else:
+   state = 'run' if row.get('start') and row['start'] == started(row['pid']) else 'dead'
+ except FileNotFoundError: pass
+ except (KeyError, TypeError, ValueError, IndexError, OSError): state = 'unknown'
+ if os.path.exists(done): state = 'done'
+print({STATUS_MARK!r} + state)
+try:
+ with open(os.path.join(wd, 'log'), 'rb') as f:
+  f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
+  at = [line for line in f.read().decode('utf-8', 'replace').splitlines() if line.startswith('at ')]
+  if at: print({PROGRESS_MARK!r} + at[-1])
+except OSError: pass
+"""
+    return f"python3 -c {shlex.quote(status)} {shlex.quote(wd)}"
 
 
 def run_remote(name, mode, plan, serve, total):
-    """Create the work dir on the other side, put the script and plan there, run in the background, wait for done; return
-    results there (relpath → md5). Work dir: under the root's tmp when the machine has a root, else under that account's tmp dir."""
+    """Run a transfer under its own remote tmp directory, tracked by exact path and allocation identity."""
     import proto
     m = machines().machine(name)
     base = m["root"].rstrip("/") + "/" + proto.ROOT["tmp"] if m.get("root") else proto.path("tmp", "tunnel", expand=False)
-    script = "xfer.py"
-    wd = ssh(name, f"d={base}/{secrets.token_hex(6)} && mkdir -p {base} && mkdir -m 700 $d && cd $d && pwd").strip()
-    ssh(name, f"cat > {wd}/{script}", input=_SOURCE)
-    ssh(name, f"cat > {wd}/plan.json", input=json.dumps(plan))
-    ssh(name, f"cat > {wd}/run.sh", input=f"cd {wd}\npython3 {script} {mode} plan.json >> log 2>&1\ntouch done\n")
-    serve.ensure()
-    round_start, t0 = serve.moved, time.monotonic()
-    if plan.get("round"):
-        transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
-    ssh(name, f"nohup bash {wd}/run.sh > /dev/null 2>&1 < /dev/null &")
-    seen, where, wait = time.time(), "", 2
+    seed = secrets.token_hex(6)
+    make = ("import json, os, sys\n"
+            "base=os.path.realpath(sys.argv[1]); os.makedirs(base, exist_ok=True)\n"
+            "wd=os.path.join(base, sys.argv[2]); os.mkdir(wd, 0o700); st=os.stat(wd)\n"
+            f"print({CONTROL_MARK!r}+json.dumps([base,wd,st.st_dev,st.st_ino]))")
+    picked = control_reply(ssh(name, f"python3 -c {shlex.quote(make)} {core().q(base)} {seed}"))
+    if not isinstance(picked, list) or len(picked) != 4:
+        raise RuntimeError("the remote work directory was not confirmed")
+    parent, wd, dev, ino = picked
+    if (not isinstance(parent, str) or not isinstance(wd, str) or not os.path.isabs(parent)
+            or wd != os.path.join(parent, seed) or any(type(n) is not int for n in (dev, ino))):
+        raise RuntimeError("the remote work directory did not match this transfer")
+    path = lambda leaf: shlex.quote(os.path.join(wd, leaf))  # noqa: E731
+    launched, finished = False, False
     try:
+        script = "xfer.py"
+        ssh(name, f"cat > {path(script)}", input=_SOURCE)
+        ssh(name, f"cat > {path('plan.json')}", input=json.dumps(dict(plan, receipt_format=2)))
+        record = remote_identity_source() + """
+pid = int(sys.argv[1])
+with open('launch.tmp', 'w') as f:
+ json.dump(dict(pid=pid, host=socket.gethostname(), boot=boot(), start=started(pid)), f)
+os.replace('launch.tmp','launch.json')
+"""
+        ssh(name, f"cat > {path('run.sh')}", input=(
+            f"cd {shlex.quote(wd)} || exit 1\n"
+            f"python3 -c {shlex.quote(record)} \"$$\" || exit 1\n"
+            f"python3 {script} {shlex.quote(mode)} plan.json >> log 2>&1\ntouch done\n"))
+        serve.ensure()
+        round_start, t0 = serve.moved, time.monotonic()
+        if plan.get("round"):
+            transfer_event(proto.XFER_ROUND.format(round=plan["round"], moved=round_start))
+        launched = True
+        ssh(name, f"nohup bash {path('run.sh')} > /dev/null 2>&1 < /dev/null &")
+        seen, where, wait = time.time(), "", 2
         while True:
             time.sleep(min(wait, POLL))
             wait *= 2
             try:
-                st = ssh(name, status_cmd(wd)).split("\n")
-                seen = time.time()
+                state, progress = transfer_state(ssh(name, status_cmd(wd)))
+                if state not in ("starting", "unknown"):
+                    seen = time.time()
             except RuntimeError:
-                st = [""]
-            serve.ensure()  # restart the shared server if it died; curl and uploads there retry
+                state, progress = "", ""
+            serve.ensure()
             serve.poll()
-            if len(st) > 1 and st[1] and st[1] != where:
-                where = st[1]
+            if progress and progress != where:
+                where = progress
                 log(f"remote {where}")
-            if st[0] == "done":
+            if state == "done":
+                finished = True
                 break
-            if st[0] == "dead":
-                raise RuntimeError("the transfer process on the other side is gone without writing done: " + ssh(name, f"tail -5 {wd}/log", check=False))
+            if state == "dead":
+                finished = True
+                raise RuntimeError("the transfer process on the other side is gone without writing done: " +
+                                   ssh(name, f"tail -5 -- {path('log')}", check=False))
             if time.time() - seen > STALL:
                 raise RuntimeError(f"cannot reach {name} for {STALL // 60} minutes")
             if time.time() - serve.last > STALL:
                 raise RuntimeError(f"no data through the tunnel for {STALL // 60} minutes")
-            if wait < POLL:
-                continue
-            transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
-        out = ssh(name, f"cat {wd}/results.tsv 2> /dev/null || true; echo ===; grep '^failed' {wd}/log || true")
-        res, fails = out.split("===\n", 1)
-        for ln in fails.splitlines():
-            log(ln)
-        return dict(ln.split("\t", 1) for ln in res.splitlines() if "\t" in ln)
+            if wait >= POLL:
+                transfer_event(round_progress(serve.moved, round_start, total, time.monotonic() - t0))
+        read = ("import json, os, sys\n"
+                "def read(name, prefix=''):\n"
+                " try:\n"
+                "  with open(os.path.join(sys.argv[1],name),encoding='utf-8') as f:\n"
+                "   return [l.rstrip('\\n') for l in f if l.startswith(prefix)]\n"
+                " except FileNotFoundError: return []\n"
+                f"print({CONTROL_MARK!r}+json.dumps([read('results.v2.jsonl'), read('log', 'failed')]))")
+        try:
+            result = control_reply(ssh(name, f"python3 -c {shlex.quote(read)} {shlex.quote(wd)}"))
+            if (not isinstance(result, list) or len(result) != 2
+                    or any(not isinstance(values, list) or any(not isinstance(v, str) for v in values) for values in result)):
+                return {}
+            rows, failures = result
+        except RuntimeError:
+            return {}
+        for line in failures:
+            log(line)
+        try:
+            return receipt_rows([json.loads(line) for line in rows], plan.get("files") or [])
+        except (ValueError, RuntimeError):
+            return {}
     finally:
-        ssh(name, f"rm -rf {wd}", check=False)
+        if not launched or finished:
+            cleanup = ("import os, shutil, stat, sys\n"
+                       "wd,base,dev,ino=sys.argv[1:]\n"
+                       "st=os.lstat(wd)\n"
+                       "if (os.path.dirname(wd)==base and stat.S_ISDIR(st.st_mode) "
+                       "and (st.st_dev,st.st_ino)==(int(dev),int(ino))): shutil.rmtree(wd)")
+            ssh(name, f"python3 -c {shlex.quote(cleanup)} {shlex.quote(wd)} {shlex.quote(parent)} {dev} {ino}", check=False)
 
 
 def home_path(p):
@@ -1051,8 +1175,9 @@ def remote(name, fn, top, *args, timeout=300, force_remote=False):
     """Run the same operation locally, or send its source with JSON arguments over one ssh command."""
     if not force_remote and local(name):
         return fn(home_path(top), *args)
-    code = remote_source(fn) + f"import json, sys\nprint(json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n"
-    return json.loads(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
+    code = remote_source(fn) + (f"import json, sys\nprint({CONTROL_MARK!r} + "
+                                f"json.dumps({fn.__name__}(sys.argv[1], *json.load(sys.stdin))))\n")
+    return control_reply(ssh(name, f"python3 -c {shlex.quote(code)} {core().q(top)}", input=json.dumps(args), timeout=timeout))
 
 
 def listing(name, path, rels=None, *, force_remote=False):
@@ -1376,9 +1501,10 @@ def copy_batch(plan, copy_one):
 
 def remote_fetch(plan):
     """Download the plan's files. One already there with the same size and mtime is not read ("=" in results.tsv); any other is
-    put in place only when its size and MD5 match what the server sent (its MD5 in results.tsv)."""
+    put in place only when its size and MD5 match what the server sent. New plans use JSON file receipts."""
     root = home_path(plan["root"])
     lock = threading.Lock()
+    structured = plan.get("receipt_format") == 2
     bad = os.environ.get("TUNNEL_TEST_BADMD5")
 
     def curl(rel, query, output=None):
@@ -1429,10 +1555,10 @@ def remote_fetch(plan):
             finally:
                 clear_part(part)
         with lock:
-            out.write(f"{rel}\t{digest}\n")
+            out.write((json.dumps([rel, digest]) if structured else f"{rel}\t{digest}") + "\n")
             out.flush()
 
-    with open("results.tsv", "a") as out:
+    with open("results.v2.jsonl" if structured else "results.tsv", "a", encoding="utf-8") as out:
         copy_batch(plan, one)
 
 

@@ -37,7 +37,7 @@ mode=\$(cat "$T/fail" 2> /dev/null)
 [[ \$mode == error ]] && export TUNNEL_TEST_BADMD5=\$(cat "$T/badrel")
 if [[ \$mode == silent && \$* =~ nohup\ bash\ ([^ ]+)/run\.sh ]]; then
     wd=\${BASH_REMATCH[1]}
-    cd "\$HOME" && cd "\$wd" && python3 -c 'import json; [print(f[0] + "\\t=") for f in json.load(open("plan.json"))["files"]]' > results.tsv && touch done
+    cd "\$HOME" && cd "\$wd" && python3 -c 'import json; [print(json.dumps([f[0], "="])) for f in json.load(open("plan.json"))["files"]]' > results.v2.jsonl && touch done
     exit 0
 fi
 cd "\$HOME" && exec bash -c "\$*"
