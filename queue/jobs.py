@@ -102,13 +102,17 @@ def get(d, jid, now=None):
         return None
     rc, pids, stop = read_json(path(d, jid, "rc")), read_json(path(d, jid, "pid")) or {}, read_json(path(d, jid, "stop"))
     j = dict(meta, rc=None, ended=None, pid=(pids.get("main") or [None])[0], stop=(stop or {}).get("t"))
+    if not isinstance(rc, dict):
+        if alive(pids.get("main")) or alive(pids.get("wrapper")) or (
+                not pids and (now or time.time()) - meta.get("started", 0) < STARTING):
+            return dict(j, state="running")
+        # The wrapper can finish and publish its final state while we check PID liveness.
+        rc = read_json(path(d, jid, "rc"))
+        stop = read_json(path(d, jid, "stop"))
+        j["stop"] = (stop or {}).get("t")
     if isinstance(rc, dict):
         j.update(rc=rc.get("rc"), ended=rc.get("ended"))
         j["state"] = "done" if j["rc"] == 0 and not stop else "stopped" if stop else "failed"
-    elif alive(pids.get("main")) or alive(pids.get("wrapper")):
-        j["state"] = "running"
-    elif not pids and (now or time.time()) - meta.get("started", 0) < STARTING:
-        j["state"] = "running"
     else:
         j["state"] = "lost"
     return j
@@ -288,10 +292,10 @@ def stop_all(d, which):
     return j, pids, left
 
 
-def remove(d, jid):
-    """Remove an ended job's files → True; a running one stays (False)."""
-    j = get(d, jid)
-    if not j or j["state"] == "running":
+def remove(d, jid, *, expected=None, now=None):
+    """Remove an ended job, or retain it if automatic pruning observed an earlier state."""
+    j = get(d, jid, now)
+    if not j or j["state"] == "running" or (expected is not None and j != expected):
         return False
     for what in F:
         try:
@@ -311,7 +315,7 @@ def prune(d, now=None):
             continue
         if j["state"] == "failed" and newest[j["name"]] == j["id"]:
             continue
-        remove(d, j["id"])
+        remove(d, j["id"], expected=j, now=now)
 
 
 def tail(d, jid, n=50):

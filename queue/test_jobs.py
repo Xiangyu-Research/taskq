@@ -200,6 +200,26 @@ class Jobs(unittest.TestCase):
         self.assertEqual([j["id"] for j in J.jobs(self.d)], [ids[2]])
         self.assertEqual(J.start(self.d, "d", "true"), ids[-1] + 1)
 
+    def test_late_terminal_record_is_not_lost_or_pruned(self):
+        now = time.time()
+        for jid, rc, stop, state in ((1, 0, None, "done"), (2, 2, None, "failed"), (3, 2, {"t": now}, "stopped")):
+            J.write_json(J.path(self.d, jid, "meta"), dict(id=jid, name=f"fixture-{jid}", started=now - P.JOB_KEEP - 20))
+            old = J.get(self.d, jid, now)
+            self.assertEqual(old["state"], "lost")
+
+            def finish(_):
+                if stop:
+                    J.write_json(J.path(self.d, jid, "stop"), stop)
+                J.write_json(J.path(self.d, jid, "rc"), dict(rc=rc, ended=now))
+                return False
+
+            with patch.object(J, "alive", side_effect=finish):
+                j = J.get(self.d, jid, now)
+            self.assertEqual((j["state"], j["ended"]), (state, now))
+            with patch.object(J, "jobs", return_value=[old]):
+                J.prune(self.d, now)
+            self.assertEqual(J.get(self.d, jid, now), j)
+
     def test_wake_when_it_ends(self):
         w = os.path.join(self.d, "wake")
         i = J.start(self.d, "w", "sleep 0.3", wake=w)
