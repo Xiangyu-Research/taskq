@@ -249,13 +249,15 @@ class DbStore(Records):
         self.p = path or D.path()
         self._local = threading.local()
 
-    def conn(self):
+    def conn(self, *, timeout=None):
         c = getattr(self._local, "c", None)
         if c is None:
             import db as D
-            c = D.connect(create=True, p=self.p)
+            c = D.connect(create=True, p=self.p, **({"timeout": timeout} if timeout is not None else {}))
             if c is None:
                 raise SystemExit(f"cannot open the hub database {self.p}")
+            if timeout is not None:
+                c.execute("PRAGMA busy_timeout=30000")
             self._local.c = c
         return c
 

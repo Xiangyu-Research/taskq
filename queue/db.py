@@ -116,7 +116,7 @@ def _upgraded_copy(p, q, v):
         dst.close()
 
 
-def connect(create=False, ro=False, p=None):
+def connect(create=False, ro=False, p=None, timeout=30):
     """-> sqlite3 connection (autocommit; use tx() to write); None when the database is absent (and create is False) or on a network filesystem.
     create=True creates it and applies pending migrations (in a private copy under TASKQ_DRY: dry_path)."""
     p = p or path()
@@ -130,14 +130,14 @@ def connect(create=False, ro=False, p=None):
     if on_netfs(d):
         return None
     if ro:
-        db = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
+        db = sqlite3.connect(Path(p).absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout, isolation_level=None)
     else:
-        db = sqlite3.connect(p, timeout=30, isolation_level=None)
-    db.execute("PRAGMA busy_timeout=30000")
+        db = sqlite3.connect(p, timeout=timeout, isolation_level=None)
+    db.execute(f"PRAGMA busy_timeout={max(0, int(1000 * timeout))}")
     v = user_version(db)
     if v > VERSION and not ro:
         db.close()
-        return connect(ro=True, p=p)
+        return connect(ro=True, p=p, timeout=timeout)
     if v < VERSION:
         if not create or ro:
             db.close()
@@ -238,15 +238,17 @@ class tx:
 
 def writable(db):
     """Read-only connection (mode=ro, or a database newer than this code) -> False."""
+    db.execute("SAVEPOINT taskq_writable")
     try:
-        db.execute("BEGIN IMMEDIATE")
         db.execute(f"PRAGMA user_version={user_version(db)}")
-        db.execute("ROLLBACK")
         return True
     except sqlite3.OperationalError:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
         return False
+    finally:
+        # Only undo the probe; a caller may already be in a transaction.
+        if db.in_transaction:
+            db.execute("ROLLBACK TO taskq_writable")
+            db.execute("RELEASE taskq_writable")
 
 
 @lru_cache(maxsize=1)

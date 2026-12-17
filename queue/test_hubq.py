@@ -205,6 +205,22 @@ with patch.object(taskq, "_DB", retry_store), patch.object(taskq, "here", return
        rc != 0 and "fetch still running" in err
        and retry_store.claim("release/first") and retry_store.claim("release/busy")
        and not retry_store.get("released", "release/first"))
+holder = sqlite3.connect(retry_store.p, isolation_level=None)
+holder.execute("BEGIN IMMEDIATE")
+budget_start = time.monotonic()
+try:
+    with patch.object(taskq, "LOCK_WAIT", 0.04):
+        with taskq._db_lock(retry_store, 1):
+            raise AssertionError("body executed after an expired SQLite lock wait")
+except SystemExit as e:
+    ok("Hub honors a short lock deadline and preserves the default connection timeout",
+       "cannot acquire the queue lock" in str(e) and time.monotonic() - budget_start < 1
+       and retry_store.conn().execute("PRAGMA busy_timeout").fetchone() == (30000,))
+finally:
+    holder.rollback()
+    holder.close()
+with taskq._db_lock(retry_store, 10):
+    ok("a subsequent lock still succeeds using the same connection", retry_store.conn().in_transaction)
 retry_store.conn().close()
 
 

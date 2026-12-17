@@ -63,6 +63,12 @@ db = D.connect(create=True)
 ok("create=True: made and migrated", db is not None and db.execute("PRAGMA user_version").fetchone()[0] == D.VERSION
    and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal" and D.writable(db))
 ok("read-only connection is not writable", not D.writable(D.connect(ro=True)))
+with D.tx(db):
+    db.execute("CREATE TABLE nested_probe(id)")
+    ok("writable probe leaves the caller's pending SQLite transaction intact", D.writable(db) and db.in_transaction)
+ok("caller can commit independently after the writable probe",
+   db.execute("SELECT name FROM sqlite_master WHERE name='nested_probe'").fetchone() == ("nested_probe",))
+db.execute("DROP TABLE nested_probe")
 _cw = D.connect_write()
 ok("connect_write: a writable connection; schema_version reads the file's schema", _cw is not None and D.writable(_cw)
    and D.schema_version(D.path()) == D.VERSION)

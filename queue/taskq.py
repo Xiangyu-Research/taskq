@@ -240,18 +240,31 @@ def _commit(key, expected):
 
 
 @contextmanager
-def _db_lock(store, tries):
+def _db_lock(store, tries, *, timeout=None):
     """Wait for the hub transaction using the queue lock deadline. Never retry the caller's edits."""
-    end = time.monotonic() + tries * LOCK_WAIT
+    import db
+    budget = tries * LOCK_WAIT if timeout is None else max(0, timeout)
+    deadline = time.monotonic() + budget
     with ExitStack() as stack:
         while True:
+            remaining = max(0, deadline - time.monotonic())
             try:
-                stack.enter_context(store.tx())
+                conn = store.conn(timeout=remaining)
+                before = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                conn.execute(f"PRAGMA busy_timeout={max(0, int(1000 * (deadline - time.monotonic())))}")
+                try:
+                    stack.enter_context(db.tx(conn))
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout={before}")
+                if budget and time.monotonic() >= deadline:
+                    raise SystemExit("cannot acquire the queue lock (deadline expired)")
                 break
             except sqlite3.OperationalError as e:
-                if "locked" not in str(e) or time.monotonic() >= end:
+                code = getattr(e, "sqlite_errorcode", None)
+                if (code is None or code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or not budget or time.monotonic() >= deadline):
                     raise SystemExit(f"cannot acquire the queue lock ({e})") from None
-                time.sleep(LOCK_WAIT)
+                time.sleep(min(LOCK_WAIT, max(0, deadline - time.monotonic())))
         yield
 
 
@@ -716,10 +729,12 @@ class _RefusedLeaseEdit(Exception):
     """Carry an exit code out of a SQLite transaction so a rejected batch rolls back."""
 
 
-def _edit_leases(keys, effect, *, tries=None):
+def _edit_leases(keys, effect, *, tries=None, timeout=None):
     """Every effect sees its lease under the lock; SQLite batches commit only if all effects accept."""
+    lock = (_db_lock(_DB, 0, timeout=timeout) if _DB is not None and timeout is not None else
+            Lock() if tries is None else Lock(tries=tries))
     try:
-        with Lock() if tries is None else Lock(tries=tries):
+        with lock:
             if why := ST().check_keys(keys):
                 return _err(why, REFUSED)
             for key in keys:
@@ -777,8 +792,8 @@ def unwanted(key, worker):
 
 
 def cmd_release(a):
-    tries = max(1, int(a.lock_wait / LOCK_WAIT)) if a.lock_wait else None
-    return _edit_leases(a.keys, lambda key, lease: _release(a, key, lease), tries=tries)
+    tries = max(1, int(a.lock_wait / LOCK_WAIT)) if a.lock_wait is not None else None
+    return _edit_leases(a.keys, lambda key, lease: _release(a, key, lease), tries=tries, timeout=a.lock_wait)
 
 
 def _finish_lease(key, worker, why):
