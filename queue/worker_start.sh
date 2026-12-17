@@ -1,6 +1,6 @@
 #!/bin/bash
 set -uo pipefail
-# TASKQ_WORKER_PREFLIGHT_V1
+# taskq-worker-preflight-v1
 _pref=${1:-}
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # real path: entered through code/current, stay pinned to the bundle it started with
 if [[ $_pref == --prepared ]]; then

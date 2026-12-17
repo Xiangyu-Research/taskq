@@ -1065,7 +1065,7 @@ def shell_lines(s, data, repo=REPO):
              f"{V['out']}={shlex.quote(os.path.join(data, e['out']))}", f"{V['safe']}={shlex.quote(safe(e['key']))}",
              f"{V['inputs']}=(" + " ".join(shlex.quote(os.path.join(data, x)) for x in e["inputs"]) + ")",
              f"TASK_INPUT_MANIFEST={shlex.quote(s.get('input_manifest') or '')}",
-             f"TASK_ENV_PINS={shlex.quote(json.dumps(s.get('env_pins') or {})) if s.get('env_pins') else ''}",
+             f"{V['env_pins']}={shlex.quote(json.dumps(s.get('env_pins') or {})) if s.get('env_pins') else ''}",
              f"TASK_DYNAMIC_INPUTS={int(bool(s.get('inputs_cmd')))}",
              f"{V['local']}={int(bool(e['res'].get('local_inputs')))}", f"{V['ws']}={int(bool(s.get('ws')))}",
              f"{V['quiet']}={shlex.quote(str(s.get('quiet_min') or ''))}"]

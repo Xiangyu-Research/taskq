@@ -925,7 +925,7 @@ class Worker:
         launch = ["bash", launcher]
         try:
             with open(launcher) as f:
-                probe_aware = any(s.strip() == "# TASKQ_WORKER_PREFLIGHT_V1" for s in f)
+                probe_aware = any(s.strip() == "# taskq-worker-preflight-v1" for s in f)
         except OSError:
             probe_aware = False
         if probe_aware:

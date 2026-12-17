@@ -729,6 +729,12 @@ HANDOFF_TASK = ("pid", "key", "token", "started", "outdir", "safe", "jtag", "sta
 # job's OOM kill count when the run started (absent from an older worker: counted from the handoff); quiet: its stall limit in seconds
 # (absent: the worker's STALL_MAX)
 ENV["TASKQ_HANDOFF"] = ("run", "tasks handed by the old consumer to the new one on a bundle switch (JSON, fields in HANDOFF_TOP / HANDOFF_TASK)")
+ENV["TASKQ_WORKER_ORIGIN"] = ("run", "1 when the launcher has saved the pre-activation environment")
+for _base in ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME", "_OLD_VIRTUAL_PATH",
+              "_OLD_VIRTUAL_PYTHONHOME", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL"):
+    ENV["TASKQ_WORKER_ORIGIN_" + _base] = ("run", "optional original worker-launch environment value, restored at handoff")
+ENV["TASKQ_PREFLIGHT_FD"] = ("run", "private descriptor for the candidate launcher to return its checked environment")
+ENV["TASKQ_CHECKED_WORKER_PY"] = ("run", "the interpreter selected by the Worker launcher preflight; consumed at exec")
 ENV["TASKQ_ALLOC_END"] = ("run", "worker allocation end in epoch seconds for next; 0 for unknown, unset for no limit")
 ENV["TASKQ_SESSION_FD"] = ("run", "private pipe from the new training session to its worker; closed before running the task")
 ENV["TASKQ_LAUNCH_FD"] = ("run", "private unlinked file containing the worker lease to recheck immediately before running")
@@ -797,7 +803,7 @@ RUN_ENV = dict(
 RUN_VARS = {k: v[0] for k, v in RUN_ENV.items()}
 # shell variables spec.py shell prints for run_task.sh to evaluate (role -> name); the worker reads out, safe and quiet (the spec's
 # quiet_min, empty when unset) from it too
-SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
+SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", env_pins="TASK_ENV_PINS", cmd="TASK_CMD", out="TASK_OUT", safe="TASK_SAFE",
                   inputs="TASK_INPUTS", local="TASK_LOCAL", ws="TASK_WS", quiet="TASK_QUIET")
 
 
