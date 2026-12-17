@@ -209,8 +209,8 @@ import os
 import sys
 
 core = sys.argv[1]
-for folder in ('queue', 'sites', 'monitor', 'sync'):
-    sys.path.insert(0, os.path.join(core, folder))
+for subdir in ('queue', 'sites', 'monitor', 'sync'):
+    sys.path.insert(0, os.path.join(core, subdir))
 import cfg
 cfg.use_config()
 import mtab

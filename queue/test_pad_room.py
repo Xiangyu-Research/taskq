@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from testdata import fixture  # noqa: E402
@@ -117,7 +118,6 @@ def paired_pad():
         time.sleep(0.05)
 
 
-from concurrent.futures import ThreadPoolExecutor
 th = threading.Thread(target=paired_pad)
 th.start()
 with ThreadPoolExecutor(2) as pool:

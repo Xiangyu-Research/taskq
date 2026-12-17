@@ -12,6 +12,9 @@ import fixture  # noqa: E402
 fixture.use()
 import wait as W  # noqa: E402
 import taskq  # noqa: E402
+import jobs as JB  # noqa: E402
+import relay_store as ST  # noqa: E402
+import taskstate as TS  # noqa: E402
 
 spawn = subprocess.Popen
 
@@ -63,9 +66,6 @@ fixture.ok("an explicit slow interval remains unchanged and the deadline is hono
 fixture.ok("long individual waits use finite bounded platform timer chunks",
            timing_every(2 * W.TIMER_CHUNK, 2 * W.TIMER_CHUNK) == [W.TIMER_CHUNK, W.TIMER_CHUNK])
 
-import jobs as JB
-import relay_store as ST
-import taskstate as TS
 
 key = "completion-fixture"
 site = "site-res"

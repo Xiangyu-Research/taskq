@@ -4,6 +4,7 @@ fixed config, a fake hub queue, what relay read and database; no machines."""
 import os
 import sys
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -320,7 +321,6 @@ ok("a missing site timestamp and a malformed scheduler row are separate unknowns
    and health["tasks"][RUN]["word"] == SU.P.TASK_WORDS["unobserved"]
    and "time is missing" in site_alerts["siteview:site-res"]
    and "job counts are unavailable" in site_alerts["siteview:site-slurm"])
-from contextlib import nullcontext
 with patch.object(SU.HS, "_db", return_value=nullcontext(type("DisplayDB", (), {"execute": lambda self, query: [
         ("site-res", '{"time":123,"tasks":{}}'), ("site-slurm", "{not a snapshot") ]})())):
     decoded, rejected = SU.HS.view_sites()

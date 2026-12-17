@@ -214,7 +214,6 @@ with patch.object(A.RM, "store_op", lambda op, payload: {} if op == "probe" else
     ok("a partial store response also holds completion and cleanup", "compare_all" not in A.STORED
        and not [t for t in deferred if t["op"] == "temp" or t["id"] == "compare_all"])
 ok("all downstream done: delete infer's temp files", tp and tp[0]["pats"] == [inf.outputs[0] + "/*/*.prob"])
-from unittest.mock import patch
 later = dict(fetch_task, key="lprob/t0_f0")
 _pending = dict(keys={"site-res": {later["key"]: dict(claim_token="fixture-current", fetch_status="pending")}})
 with patch.object(A.ST, "load_state", return_value=_pending):

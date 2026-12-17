@@ -772,7 +772,7 @@ class Worker:
                 f.write(arg)
                 f.flush()
                 f.seek(0)
-                json.dump(dict(worker=self.W, token=tok), permit)
+                json.dump(dict(worker=self.W, token=tok, control_worker_id=getattr(self, "control_worker_id", None)), permit)
                 permit.flush()
                 permit.seek(0)
                 rd, wr = os.pipe()

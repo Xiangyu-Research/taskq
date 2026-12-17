@@ -134,7 +134,7 @@ sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1:2] == ["done
 fresh_queue 't/u base'
 touch "$T/unreadable"
 FAKE_DONE5=$T/unreadable SLURM_JOB_ID=900209 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$T/core/queue/worker_start.sh" > "$T/w5.out" 2>&1
-check "exit code 5: release, no failure, this job does not reclaim at once" '[[ $(grep -c "t/u: disk unreadable, cannot tell whether training finished; releasing" $T/w5.out) == 1 && -z $(ls $TASKQ_DIR/claims) && ! -e $TASKQ_DIR/failtail/t__u ]] && ! grep -q t/u $T/train.log'
+check "exit code 5: release, no failure, this job does not reclaim at once" '[[ $(grep -c "t/u: input or result check could not complete; releasing" $T/w5.out) == 1 && -z $(ls $TASKQ_DIR/claims) && ! -e $TASKQ_DIR/failtail/t__u ]] && ! grep -q t/u $T/train.log'
 rm -f "$T/unreadable"
 reset
 touch "$T/badspec"

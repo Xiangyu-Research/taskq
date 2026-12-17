@@ -763,8 +763,8 @@ def durable_result_receipt(path, record):
 
 
 def flush_result_receipt(path):
-    folder = os.path.dirname(path)
-    C.fsync_paths([path, folder, os.path.dirname(folder)])
+    parent = os.path.dirname(path)
+    C.fsync_paths([path, parent, os.path.dirname(parent)])
 
 
 def read_result_receipt(path):

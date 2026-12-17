@@ -168,9 +168,8 @@ os.makedirs(STOP_BIN)
 with open(os.path.join(STOP_BIN, "curl"), "w") as f:
     f.write("""#!/bin/bash
 cfg=$(cat)
-out=$(sed -n 's/^output = "\\(.*\\)"$/\\1/p' <<< "$cfg")
-if [[ "$out" == */a/x.bin.tunnelpart ]]; then
-  head -c 1000000 /dev/zero > "$out"
+if [[ "$cfg" == *'/a/x.bin?r='* ]]; then
+  head -c 1000000 /dev/zero
   echo "$PPID $$" > STOP_PIDS
   exec sleep 60
 fi
@@ -193,11 +192,13 @@ time.sleep(0.5)
 for d_ in os.listdir(RWD):
     shutil.rmtree(os.path.join(RWD, d_))
 ino = {f: os.stat(os.path.join(dst, f)).st_ino for f in rest}
+parts = list((Path(dst) / "a").glob(".tq-*.tunnelpart"))
 ok("copied halfway: the file being sent is only a .tunnelpart, the files at their own names are complete",
-   not os.path.exists(os.path.join(dst, "a/x.bin")) and os.path.getsize(os.path.join(dst, "a/x.bin.tunnelpart")) == 1_000_000 and same(src, dst, rest))
+   not os.path.exists(os.path.join(dst, "a/x.bin")) and len(parts) == 1 and parts[0].stat().st_size == 1_000_000 and same(src, dst, rest))
 r = run("push", HOST, src, "st/pushed", lst)
-ok("copied halfway, run again: completed, no .tunnelpart left, the files already there not sent again (same inode)",
-   r.returncode == 0 and same(src, dst, FILES) and not any(p_.endswith(".tunnelpart") for p_ in tree(dst))
+ok("copied halfway, run again: completed, the earlier transfer’s private partial is untouched, the files already there not sent again (same inode)",
+   r.returncode == 0 and same(src, dst, FILES) and list(Path(dst).rglob("*.tunnelpart")) == parts
+   and parts[0].stat().st_size == 1_000_000
    and all(os.stat(os.path.join(dst, f)).st_ino == ino[f] for f in rest))
 
 # pull: "the other side" → hub, in chunks (1 MB each, so the 2.5 MB file takes 3)
@@ -405,13 +406,13 @@ bk = os.path.join(HOME, "st", "bk")
 bdst = os.path.join(bk, "BT")
 moved = {bsrc: bdst, bws: os.path.join(bk, "WS")}
 MIRROR = ("import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import proto, tunnel; "
-          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
+          "proto.BACKUP_LIST = int(sys.argv[3]); print('@@MIRROR ' + json.dumps(tunnel.mirror(*sys.argv[4:7], **json.loads(sys.argv[7]))))")
 
 
 def mirror(src=bsrc, dst=bdst, n=1000, env=ENV, host=HOST, **options):
     r = subprocess.run([sys.executable, "-c", MIRROR, HERE, os.path.join(os.path.dirname(HERE), "queue"), str(n), host, src, dst,
                         json.dumps(dict(moved=moved, **options))], capture_output=True, text=True, env=env)
-    return r, (json.loads(r.stdout.rsplit("@@", 1)[1]) if "@@" in r.stdout else None)
+    return r, (json.loads(r.stdout.rsplit("@@MIRROR ", 1)[1]) if "@@MIRROR " in r.stdout else None)
 
 
 def links(root):
@@ -873,14 +874,15 @@ ok("local push: all match, hard-linked on the same disk (a source symlink follow
    and os.stat(os.path.join(ldst, "link.pth")).st_ino == os.stat(os.path.join(lsrc, "top.pth")).st_ino
    and not os.path.islink(os.path.join(ldst, "link.pth")) and not any(p.endswith(".tunnelpart") for p in tree(ldst)))
 lcp = os.path.join(T, "lcopied")
-with patch.object(tunnel.os, "link", side_effect=OSError("test: another disk")), patch.object(tunnel, "md5_of", wraps=tunnel.md5_of) as md5:
+with patch.object(tunnel.os, "link", side_effect=OSError("test: another disk")), patch.object(tunnel, "md5_of", wraps=tunnel.md5_of) as md5, \
+        patch.object(tunnel, "digest_at", wraps=tunnel.digest_at) as digest:
     bad = tunnel.push("hub", lsrc, lcp, list(FILES))
 md5s = [c.args[0] for c in md5.call_args_list]
 ok("local push where a hard link fails (another disk): copied, MD5 of the copy compared with the source's, mode and mtime set",
    not bad and same(lsrc, lcp, FILES) and os.stat(os.path.join(lcp, "a/x.bin")).st_ino != os.stat(os.path.join(lsrc, "a/x.bin")).st_ino
    and os.stat(os.path.join(lcp, "a/b/y.bin")).st_mode & 0o777 == 0o600
    and os.path.join(lsrc, "a/x.bin") in md5s
-   and any(p.startswith(os.path.join(lcp, "a/x.bin.")) and p.endswith(".tunnelpart") for p in md5s))
+   and len(digest.call_args_list) == len(FILES) and all(c.args[1].endswith(".tunnelpart") for c in digest.call_args_list))
 lnl = os.path.join(T, "lnolink")
 assert not tunnel.push("hub", lsrc, lnl, list(FILES))
 assert os.path.samefile(os.path.join(lsrc, "a/x.bin"), os.path.join(lnl, "a/x.bin"))
@@ -917,7 +919,15 @@ ok("local copy after a half-copy: completed", not bad and same(lsrc, lpull, ["a/
 
 events, real_fsync, real_replace = [], tunnel.os.fsync, tunnel.os.replace
 tunnel.os.fsync = lambda fd: (events.append(("sync", os.readlink(f"/proc/self/fd/{fd}"))), real_fsync(fd))[1]
-tunnel.os.replace = lambda a, b: (events.append(("move", os.path.realpath(a))), real_replace(a, b))[1]
+
+
+def track_replace(a, b, **kwargs):
+    parent = os.readlink(f"/proc/self/fd/{kwargs['src_dir_fd']}") if "src_dir_fd" in kwargs else ""
+    events.append(("move", os.path.realpath(os.path.join(parent, a))))
+    return real_replace(a, b, **kwargs)
+
+
+tunnel.os.replace = track_replace
 try:
     shutil.rmtree(lpull)
     bad = tunnel.pull("hub", lsrc, lpull, LITEMS)

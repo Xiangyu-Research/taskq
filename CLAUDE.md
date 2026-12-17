@@ -75,7 +75,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `example/` | `test_example.py` |
 | `queue/taskq.py`, `queue/qstore.py` | `test_taskq.py`, `test_hubq.py`, `test_races.py`, `test_worker.sh`, `test_hubapi.py`, `test_ws.py` |
 | `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_stall.sh`, `test_worker_stop.sh` |
-| `queue/run_task.sh`, `queue/inputs.py` | `test_run_task.sh`, `test_inputs.py` |
+| `queue/run_task.sh`, `queue/inputs.py` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_inputs.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
 | `queue/spec.py`, `queue/recipes.py` | `test_spec.py` |
 | `queue/experiments.py` | `test_experiments_cli.py`, `test_example.py` |
@@ -92,9 +92,9 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/migrate.py` | `test_migrate.py`, `test_hubq.py` |
 | `sites/executors.py` | `test_executors.py`, `test_adapters.py` |
 | `sites/resident.py`, `sites/slurm.py`, `sites/remote.py`, `queue/setup.sh` | `test_adapters.py`, `test_executors.py`, `test_bundle_paths.py`, `test_e2e.py` (the Slurm chain), `test_switches.py` (resident plans) |
-| `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py` |
+| `sites/envs.py`, `sites/envs_cli.py` | `test_envs.py`, `test_pinned_task_env.py` |
 | `sites/machine_name.py` | `test_adapters.py`, `test_relay.py`, `test_db.py` |
-| `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py`, `test_agent_lifecycle.py` |
+| `sync/agent.py`, `sync/agent_box.py`, `sync/xssh` | `test_agent.py`, `test_agent_lifecycle.py`, `test_agent_clock.py`, `test_registry.py` |
 | `sync/web.py`, `sync/ui/` | `test_web.py` |
 | `monitor/health.py`, `monitor/problems.py`, `monitor/plain.py`, `monitor/push.py` | `test_health.py`, `test_probe.py`, `test_db.py` |
 | `monitor/summary.py`, `monitor/views.py`, `queue/taskstate.py` | `test_summary.py`, `test_overview.py` |
@@ -102,7 +102,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `monitor/hubrun.py`, `deploy/hub/` | `test_hubrun.py`, `test_hubloop.py` |
 | `monitor/hubloop.py` | `test_hubloop.py`, `test_hubrun.py` |
 | frozen interfaces in `queue/taskq.py`, `queue/consume.py`, `queue/spec.py`, `queue/proto.py` (worker calls and exit codes, `status --json`, `collect --json`, bundle switch handoff, launcher path) | `test_compat.py` (pinned field names, and an old commit's worker and queue against the current ones; that part is skipped in a shallow clone) |
-| commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
+| commands sent over ssh: `queue/common.py`, `queue/relay_remote.py`, `monitor/health.py`, `sync/tunnel.py` | `test_remote_transport.py`, `test_tunnel_control.py`, `test_real_ssh.py` with `TQTEST_SSH_HOST` set (a real sshd; CI's `ssh` job starts one) |
 | anything crossing modules (send, transfer, finish, fetch in one pass) | `test_e2e.py` (resident, separate store and fake Slurm layouts) |
 <!-- /tests -->
 

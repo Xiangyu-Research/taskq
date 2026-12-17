@@ -3055,12 +3055,11 @@ def test_worker_start_authorization():
     def run(rs, actions=(), refreshed=None, state=current, master=None):
         calls.clear()
         starts.clear()
-        state_read = lambda *a: state
         with patched(relay, push_switches=lambda *a: ([], {}), job_fate=lambda *a: ([], {}), stall_events=lambda *a: None,
                      execute=lambda *a, **kwargs: [], remote_status=lambda n: (calls.append(n), refreshed)[1],
                      topup=lambda n, body: ([["started"]] if body["taskq"]["tasks"][0]["state"] == "free" else [], "", {}),
                      submit=lambda n, workers: (starts.extend(workers) or [], {}), log=lambda *a: None), \
-                patched(ST, load_state=state_read), \
+                patched(ST, load_state=lambda *a: state), \
                 patched(relay.taskq, stopped_info=lambda k: None,
                         claim_info=lambda k: dict(assigned=NAME, token="good")):
             return relay.finish(S0([master or mt]), NAME, dict(rs=rs, acts=list(actions), stuck={}, notes=[], st=state), [], "", False)

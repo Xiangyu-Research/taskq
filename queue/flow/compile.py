@@ -10,7 +10,6 @@ wildcards, so what reads them waits too."""
 from collections import deque
 import fnmatch
 import glob as G
-import itertools
 import os
 import sys
 

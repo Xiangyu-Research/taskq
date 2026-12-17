@@ -210,7 +210,7 @@ async function test(browser) {
   transfers = [];
   history.unshift({id:7,step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
   await p.waitForSelector(".transfers .empty",{timeout:9000});
-  assert.match(await text(".transfers"), /No active transfers[\s\S]*Next [0-9]/);
+  assert.match(await text(".transfers"), /No active transfers[\s\S]*Earliest next run [0-9]/);
   assert.match(await text(".history"),/Job #7[\s\S]*Completed[\s\S]*20s[\s\S]*Job #6/);
   assert.match(await text(".history pre"),/job 6/);
   assert.equal(requests.filter(n => n === "transfer_log").length,1);
@@ -273,7 +273,7 @@ async function test(browser) {
   hang = false;
   deny = "task";
   await p.click(".refresh");
-  await p.waitForSelector("#banner", {state:"visible"});
+  await p.locator("#banner").filter({hasText:"Sign in again"}).waitFor();
   assert.match(await text("#banner"), /Sign in again/);
   assert.equal(await p.title(), "taskq · Signed out");
   assert.doesNotMatch(await text("#view"), /train\/small|diagnostics|Latest progress/);

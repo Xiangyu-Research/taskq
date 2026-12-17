@@ -23,9 +23,9 @@ def user_key(name):
         return explicit
     text = name.casefold()
     labels = {n for n, m in M.MACHINES.items() if (m.get("label") or "").casefold() == text}
-    folded_keys = {n for n in M.MACHINES if n.casefold() == text}
-    if labels and folded_keys and len(labels | folded_keys) > 1:
-        choices = ", ".join("key:" + n for n in sorted(labels | folded_keys))
+    matching_keys = {n for n in M.MACHINES if n.casefold() == text}
+    if labels and matching_keys and len(labels | matching_keys) > 1:
+        choices = ", ".join("key:" + n for n in sorted(labels | matching_keys))
         raise ValueError(f"{name!r} is both a label and a machine key; choose {choices} explicitly")
     return key(name)
 

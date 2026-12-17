@@ -242,8 +242,8 @@ def _prepare(name, env, v, store, drop, owner=None):
          f'O="$SD/{proto.ENV_BUILD_OWNER}"', f'OWNER={shlex.quote(owner or "")}',
          f'exec 8>> "$SD/{proto.ENV_BUILD_GATE}"',
          f'flock -n 8 || {{ echo "another environment build holds this machine" >&2; exit {proto.EXIT["job_busy"]}; }}',
-         f'owns() {{ if [[ -n "$OWNER" ]]; then [[ "$(cat "$O" 2>/dev/null || true)" == "$OWNER" ]]; '
-         f'else [[ ! -e "$O" ]]; fi; }}',
+         'owns() { if [[ -n "$OWNER" ]]; then [[ "$(cat "$O" 2>/dev/null || true)" == "$OWNER" ]]; '
+         'else [[ ! -e "$O" ]]; fi; }',
          f'owns || {{ echo "the environment build reservation changed" >&2; exit {proto.EXIT["job_busy"]}; }}',
          f'exec > >(tee -a "$SD/$N{MK["log"]}" 8>&-) 2>&1', f'echo "== $(date "+%F %T") building $N ({v}, $H) on $(hostname -s)"',
          f"MB={mb} MF={mf}",

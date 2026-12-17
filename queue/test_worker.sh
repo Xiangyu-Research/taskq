@@ -88,7 +88,7 @@ fresh_queue 't/a base'
 rm -f "$T/pad.start" "$T/pad.released" "$T/pad.ready"
 echo 33000 > "$T/pad.mib"
 echo stale > "$T/pad.ready"
-( while [[ ! -e $T/pad.start ]]; do sleep 0.2; done; sleep 1; echo 1 > "$T/pad.ready"; date +%s.%N > "$T/pad.released" ) &
+( while [[ ! -e $T/pad.start ]]; do sleep 0.2; done; sleep 1; date +%s.%N > "$T/pad.released"; python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime)' "$T/pad.start" > "$T/pad.ready" ) &
 padpid=$!
 SLURM_JOB_ID=900108 TASKQ_GPU_PAD_BASE=$T/pad timeout 60 bash "$HERE/worker_start.sh" > "$T/w2c2.out" 2>&1
 kill $padpid 2> /dev/null

@@ -10,6 +10,7 @@
 import json
 import os
 import sys
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Q = os.path.join(os.path.dirname(HERE), "queue")
@@ -84,7 +85,6 @@ rc, out = why(k2)
 ok("not queued: reports known absence without guessing about dependencies", rc == 0 and "not queued yet" in out
    and "shows the last known state" in out and "upstream steps" not in out, out)
 
-from unittest.mock import patch
 
 with patch.object(taskq, "display_status", side_effect=taskq.DiskError("unreadable fixture storage")):
     for key in (k0, "nope/x/0"):

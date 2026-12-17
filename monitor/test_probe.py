@@ -24,19 +24,21 @@ def run(script):
 health.GPU_PROBE = "true"
 r, lines = run(health.probe_script(dict(disk=[T, 50, 10], gpu_log=True), observe=True))
 assert health.probe_ok(r.returncode, r.stdout), (r.returncode, r.stdout)
-assert lines["DISK"].strip().isdigit() and "GPULOG" in lines and "JOBS" not in lines, r.stdout
+assert lines["DISK"].strip().isdigit() and "GPULOG" not in lines and "GPULOGAGE" not in lines and "JOBS" not in lines, r.stdout
 up = subprocess.run(["uptime", "-s"], capture_output=True, text=True).stdout.strip()
 assert lines["BOOT"] == up, (lines["BOOT"], up)
-print("PASS:real run: reachable, boot time (uptime -s only), disk free and GPU log lines present; no JOBS line without a jobs command")
+print("PASS:real run: reachable, boot time (uptime -s only), disk free, no reading for an absent GPU log directory; no JOBS line without a jobs command")
 import time  # noqa: E402
 st = os.path.join(T, "mroot", "state")
 os.makedirs(os.path.join(st, "gpu_usage"))
+r, lines = run(health.probe_script(dict(disk=None, gpu_log=True, root="~/mroot"), observe=True))
+assert lines["GPULOG"] == "" and lines["GPULOGAGE"] == "missing", r.stdout
 with open(os.path.join(st, "gpu_usage", time.strftime("gpu_%Y-%m.csv")), "w") as f:
     f.write("time,gpu\n2026-01-02 03:04:05,0\n")
 script = health.probe_script(dict(disk=None, gpu_log=True, root="~/mroot"), observe=True)
 assert "~/mroot/state/" in script and "'~" not in script, script
 r, lines = run(script)
-assert lines["GPULOG"] == "2026-01-02 03:04:05", r.stdout
+assert lines["GPULOG"] == "2026-01-02 03:04:05" and int(lines["GPULOGAGE"]) >= 0, r.stdout
 script = health.probe_script(dict(disk=None, gpu_log=True, root=None), observe=True)
 for base, stamp in [(".local/state/taskq", "old"), (".taskq/state", "new")]:
     logs = os.path.join(T, base, "gpu_usage")

@@ -471,7 +471,7 @@ def pinned_activation(name, primary, pins):
     if not isinstance(pins, dict) or not pins:
         raise ValueError("no pinned managed environments")
     configured = machine(name)["envs"] or {}
-    folder = os.path.expanduser(env_root(name))
+    env_dir = os.path.expanduser(env_root(name))
     state = os.path.expanduser(os.path.join(machine(name)["root"], proto.ROOT["envs_ok"]))
     primary_path = None
     for env, digest in pins.items():
@@ -479,7 +479,7 @@ def pinned_activation(name, primary, pins):
                 or not (is_spec(configured.get(env)) or proto.is_ws_env(env))
                 or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
             raise ValueError("invalid pinned managed environment")
-        prefix = os.path.join(folder, f"{env}-{digest[:12]}")
+        prefix = os.path.join(env_dir, f"{env}-{digest[:12]}")
         try:
             for path in (os.path.join(state, env + proto.ENV_MARK["ok"]), os.path.join(prefix, ".built")):
                 with open(path) as f:

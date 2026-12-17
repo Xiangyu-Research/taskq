@@ -848,12 +848,19 @@ def _edit_leases(keys, effect, *, tries=None, timeout=None):
 def cmd_launch_check(a):
     """Return success only when this worker's exact lease is still eligible to start."""
     from types import SimpleNamespace
+    # Bundled executors keep the consumer plugins inside the worker archive.
+    archive = os.path.join(HERE, "worker.pyz")
+    if os.path.isfile(archive) and archive not in sys.path:
+        sys.path.insert(1, archive)
     from consumers import drain
     try:
         data = json.load(sys.stdin)
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("worker", "token")):
             return _err("invalid start permit", REFUSED)
-        identity = SimpleNamespace(**{k: data[k] for k in ("worker", "token")})
+        control = data.get("control_worker_id")
+        if control is not None and not isinstance(control, str):
+            return _err("invalid worker identifier", REFUSED)
+        identity = SimpleNamespace(worker=data["worker"], token=data["token"])
         if S.bad_key(a.key):
             return _err("invalid task name", REFUSED)
         with Lock():
@@ -862,7 +869,7 @@ def cmd_launch_check(a):
             if not owns(lease, identity) or lease.get("assigned"):
                 return _err("the original execution lease is unavailable", LOST)
             stop = store.get("stopped", a.key) if store.db else store.get("stopped", a.key, strict=True)
-            if stop is not None or format_problem() or drain.entry(SimpleNamespace(W=identity.worker, qdir=TQ)):
+            if stop is not None or format_problem() or drain.entry(SimpleNamespace(W=identity.worker, qdir=TQ, control_worker_id=control)):
                 return _err("the task or executor was stopped or drained during preparation", REFUSED)
             if not known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
                 return _err("the worker lease could not be confirmed for launch", REFUSED)

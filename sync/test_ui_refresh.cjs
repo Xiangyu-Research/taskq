@@ -27,7 +27,7 @@ function reply(data, {status = 200, etag = null} = {}) {
 }
 let response;
 const context = vm.createContext({
-  URLSearchParams, document,
+  AbortController, URLSearchParams, document,
   fetch: (url, opts) => { requests.push({url, opts}); return response; },
   setTimeout: fn => { timers.add(fn); return fn; },
   clearTimeout: fn => timers.delete(fn),

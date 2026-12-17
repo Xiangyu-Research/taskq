@@ -185,6 +185,7 @@ os.chmod(os.path.join(W1, "train.py"), 0o644)
 
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import envlock  # noqa: E402
+from envs import ws_env  # noqa: E402
 locked = []
 
 
@@ -550,7 +551,6 @@ tasks = [t for t in taskq.read_tasks() if t["key"] == old1]
 did, stuck = advance.run(snap())
 ok("a missing plan cannot silently adopt new commands", not did and "self migrate" in str(stuck))
 ok("a migration preview is read-only", ws.freeze_existing(tasks, db, dry=True) == ([old], {}) and ws.saved(old) is None)
-from envs import ws_env
 write(os.path.join(old, "environment.yml"), 'python: "3.12"\n')
 migrating_env = ws_env(old, "environment.yml", lock=False)
 write(M.spec_path(migrating_env), 'python: "3.12"\n')

@@ -387,7 +387,6 @@ def check(s):
         add(alert_id("web", M.hub()), "The front proxy addresses in the machine table (ui_proxy) could not be handed to the hub's file "
             f"server; the Web console will not serve an unsynchronized project or proxy policy: {s['front_err']}")
     # --- hub queue (on the hub) ---
-    hub = M.hub()
     for name, why in (s.get("collect") or {}).items():
         add(alert_id("collect", name), f"Collecting job status on {L(name)} failed: {why}", after=30)
     queue_problems(s, P)

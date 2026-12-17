@@ -126,8 +126,8 @@ for mode, ext in (("files", ""), ("db", ".db")):
     assert rc == 0, out
     token = out.splitlines()[2]
 
-    def gate(tok):
-        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(worker="gate-worker", token=tok)))):
+    def gate(tok, control=None):
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(worker="gate-worker", token=tok, control_worker_id=control)))):
             return tq(q, "launch-check", "--", key)[0]
 
     ok("the final launch gate allows only the original active lease",
@@ -142,6 +142,10 @@ for mode, ext in (("files", ""), ("db", ".db")):
         json.dump({"drain": {"gate-worker": {"value": "soft"}}}, f)
     with patch.dict(os.environ, {"TASKQ_ROOT": root}):
         ok("the final launch gate respects a drain that arrives during preparation", gate(token) == proto.EXIT["refused"])
+        with open(override_path, "w") as f:
+            json.dump({"drain": {"site-gpu": {"value": "soft"}}}, f)
+        ok("a logical Slurm drain also applies at launch without blocking unrelated workers",
+           gate(token, "site-gpu") == proto.EXIT["refused"] and gate(token, "site-cpu") == 0)
 
 # ---- 2. half-made claim ----
 H = ("files", os.path.join(T, "q2"))
@@ -518,7 +522,12 @@ try:
     assert tq(private, "set-nice", "--nice", "2", key)[0] == 0
 finally:
     os.umask(prev_umask)
-mode = lambda path: stat.S_IMODE(os.stat(path).st_mode)
+
+
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
 claim = files._cd(key)
 ok("new queue, claim, and stop directories are owner-only even under a permissive process umask",
    all(mode(path) == 0o700 for path in (private_root, os.path.dirname(claim), claim, files.path(proto.QUEUE["stopped"]))))

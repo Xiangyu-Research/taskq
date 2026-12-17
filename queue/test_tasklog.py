@@ -18,6 +18,7 @@ os.environ.pop("TASKQ_DATA", None)
 os.environ["TASKQ_STATE"] = os.path.join(T, "state")
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
+import taskq  # noqa: E402
 import tasklog as L  # noqa: E402
 
 ok = fixture.ok
@@ -122,7 +123,6 @@ p = subprocess.run([sys.executable, tq, "log", KEY, "--data", D, "--json"], capt
 j = json.loads(p.stdout) if p.returncode == 0 else {}
 ok("taskq log --json", p.returncode == 0 and len(j.get("attempts", [])) == 8 and j["data"] == D, p.stderr[-300:])
 import hubstate  # noqa: E402
-import taskq
 claim_token = "synthetic-current-log-fixture"
 with taskq.Lock():
     taskq.write_tasks([dict(key=KEY, order=1, nice=0, added="fixture", recipe="toy", params={})])

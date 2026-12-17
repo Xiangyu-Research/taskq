@@ -9,8 +9,11 @@
 """
 import json
 import os
+import shlex
+import sqlite3
 import sys
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +23,7 @@ import fixture  # noqa: E402
 
 fixture.use()
 os.environ.update(TASKQ_QSTORE="db", TASKQ_MACHINE="hub", HOME=fixture.tmpdir())
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sync"))
 sys.path.insert(0, Q)
 sys.path.insert(0, HERE)
 import db as D  # noqa: E402
@@ -31,6 +35,9 @@ import proto as P  # noqa: E402
 import show as W  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
+import backup  # noqa: E402
+import summary as SU  # noqa: E402
+import tunnel  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
 
@@ -264,16 +271,13 @@ ok("transfer monitoring separates current-round average from cumulative sent byt
 done = HA.moving(NEW_LOG + "\n" + at(41, P.XFER_DONE + "fixture complete" + P.XFER_DONE_BYTES.format(moved=5_001_000_000)))
 ok("new completed-transfer logs report exact measured bytes, not planned capacity",
    done["sent"] == 5_001_000_000 and done["batches"] == 1)
-import tunnel
-import time
-from datetime import timezone
 old_zone = os.environ.get("TZ")
-fold = datetime(2026,11,1,5,45,tzinfo=timezone.utc).timestamp()
+before_rollback = datetime(2026,11,1,5,45,tzinfo=timezone.utc).timestamp()
 samples = [
-    (fold-600,P.XFER_START.format(files=10,gb=2.0,where="fixture")),
-    (fold-400,P.XFER_ROUND.format(round=1,moved=8)),
-    (fold,P.XFER_MOVED.format(moved=.2,total=2,rate=1)),
-    (fold+1800,P.XFER_MOVED.format(moved=.5,total=2,rate=1)),
+    (before_rollback-600,P.XFER_START.format(files=10,gb=2.0,where="fixture")),
+    (before_rollback-400,P.XFER_ROUND.format(round=1,moved=8)),
+    (before_rollback,P.XFER_MOVED.format(moved=.2,total=2,rate=1)),
+    (before_rollback+1800,P.XFER_MOVED.format(moved=.5,total=2,rate=1)),
 ]
 try:
     os.environ["TZ"] = "EST5EDT,M3.2.0/2,M11.1.0/2"
@@ -285,14 +289,16 @@ try:
         time.tzset()
         q = HA.moving(emitted)
         different.append((q["clocked"],q["last"],q["speed"],q["average"],q["sent"]))
-    ok("absolute transfer samples survive UTC+8 switches and DST fold without changing rates or totals",
-       different == [(True, int(fold+1800), 166666, 227272, 500000008)] * 3, different)
+    ok("absolute transfer samples survive UTC+8 switches and DST rollback without changing rates or totals",
+       different == [(True, int(before_rollback+1800), 166666, 227272, 500000008)] * 3, different)
     old = "\n".join(ln for ln in emitted.splitlines() if not ln.startswith(P.XFER_CLOCK))
     ok("old transfer logs remain readable but do not claim a proven timing basis",
        not HA.moving(old)["clocked"] and P.XFER_CLOCK not in HA.recent_log(emitted.encode()))
 finally:
-    if old_zone is None: os.environ.pop("TZ",None)
-    else: os.environ["TZ"] = old_zone
+    if old_zone is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = old_zone
     time.tzset()
 
 fake_job(1, P.BACKUP, "site-slurm", LOG)
@@ -338,7 +344,6 @@ ok("log previews are bounded in bytes and lines", HA.recent_log(b"abc\n" * 100) 
 empty = HA.transfers(NOW, os.path.join(JD, "nope"))
 ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"] == [])
 
-from unittest.mock import patch
 valid_id = next(r["record"] for r in history if r["id"] == 7)
 ok("history and log carry the same opaque generation and an actually empty log succeeds",
    log["record"] == valid_id and len(valid_id) == 24 and HA.transfer_log(NOW, "4", JD)["log"] == "")
@@ -386,7 +391,6 @@ J.write_json(J.path(JD,11,"meta"),new)
 ok("a lost backup remains visible in history but does not establish the next backup due date",
    next(row for row in HA.transfers(NOW,JD)["backups"] if row["machine"] == "site-slurm") == old_backup
    and any(r["id"] == 11 and r["state"] == "lost" for r in HA.transfers(NOW,JD)["history"]))
-import backup
 with patch.object(backup, "targets", return_value=[]):
     now_archived = HA.transfers(NOW, JD)
     ok("a removed backup target may appear in retained history but has no scheduled card",
@@ -394,8 +398,6 @@ with patch.object(backup, "targets", return_value=[]):
 
 # Actual Hub launcher + unbuffered interpreter: the first line must be visible
 # while a separate local gate still keeps the process running.
-import shlex
-import time
 stream_dir = fixture.tmpdir()
 stream_script, gate = [os.path.join(stream_dir, n) for n in ("fixture.py","release")]
 with open(stream_script,"w") as f:
@@ -421,9 +423,6 @@ finally:
 
 
 
-import sqlite3
-from unittest.mock import patch
-import summary as SU
 for exc in (sqlite3.OperationalError("fixture private path plus lock"), OSError("fixture private path"), taskq.DiskError("fixture data")):
     with patch.object(SU, "read_local", side_effect=exc):
         rc, stdout, stderr = hub("tasks")
@@ -441,7 +440,6 @@ with patch.object(SU, "read_local", side_effect=AssertionError("fixture programm
         raise AssertionError("masked programming error")
 
 # A split hub renders from local queue rows and the most recent successful store check.
-from unittest.mock import patch  # noqa: E402
 import relay_remote as RM  # noqa: E402
 import wait as W  # noqa: E402
 q = taskq.local_status()

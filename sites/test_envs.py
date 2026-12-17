@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -368,7 +369,6 @@ M.MACHINES.update(SAVE_M)
 
 # ---------- lock files: offline builds ----------
 import base64  # noqa: E402
-import tempfile
 import zipfile  # noqa: E402
 import relay_remote as RM  # noqa: E402
 

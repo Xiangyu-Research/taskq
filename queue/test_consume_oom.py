@@ -7,6 +7,8 @@ fails, turns the failure reason into one the hub classes as out of memory (autom
 import json
 import os
 import sys
+from subprocess import TimeoutExpired
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from testdata import fixture  # noqa: E402
@@ -77,7 +79,6 @@ r.quiet = 7200
 h = json.loads(json.dumps(w.handoff()))
 ok("the handoff carries each run's own stall limit; without it the worker's limit applies",
    h["tasks"][0]["quiet"] == 7200 and w.limit(r) == 7200 and w.limit(C.Run(3, "a/c", ooms=0)) == 1800)
-from unittest.mock import patch  # noqa: E402
 
 # Renewal failures may recover. Re-exec must not grant a fresh lease window.
 w.POLL, w.TERM_WAIT, w.slots = 1, 1, 3
@@ -117,8 +118,6 @@ with patch.dict(os.environ, {"TASKQ_STALE_BEAT": "60"}), patch.object(C.time, "m
        .3 < legacy_probe.call_args.kwargs["timeout"] <= 5 and r.lease_seen == 115 and not r.lease_unknown)
     w.POLL = 1
 
-from unittest.mock import Mock
-from subprocess import TimeoutExpired
 timing = 200
 late_task = C.Run(4567, "next/fixture", token="known")
 late_task.lease_seen = timing - 52

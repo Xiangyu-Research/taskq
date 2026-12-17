@@ -40,8 +40,8 @@ class Layout(unittest.TestCase):
             'MACHINES = {"demo": dict(roles=("hub","store"), scheduler="resident", root="~/exec", data="~/store")}\n')
         store = self.home / "store"
         executor = self.home / "exec" / P.ROOT["data"]
-        for folder in (store / P.TASK_LOGS, store / P.WORKER_LOGS, executor / P.WORKER_LOGS):
-            folder.mkdir(parents=True)
+        for log_dir in (store / P.TASK_LOGS, store / P.WORKER_LOGS, executor / P.WORKER_LOGS):
+            log_dir.mkdir(parents=True)
         self.cli("self", "layout", "--apply")
         link = self.base / P.WORKER_LOGS
         self.assertTrue(link.samefile(executor / P.WORKER_LOGS))

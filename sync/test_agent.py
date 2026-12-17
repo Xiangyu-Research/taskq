@@ -74,7 +74,7 @@ ok = fixture.ok
 
 
 def x(*args, inp=None, timeout=60, binary=False):
-    return subprocess.run([XSSH, "-o", "BatchMode=yes", *args], input=inp, capture_output=True, text=not binary, env=ENV, timeout=timeout)
+    return subprocess.run([XSSH, *args], input=inp, capture_output=True, text=not binary, env=ENV, timeout=timeout)
 
 
 def box(*args):
@@ -294,6 +294,9 @@ def main():
        all(os.path.isfile(p) for p in (INST, CONF, LOCK, LOG)) and os.stat(CONF).st_mode & 0o077 == 0 and LOG in r.stdout)
     os.unlink(os.path.join(HOME, "used_ssh"))  # install itself uses ssh (the bootstrap); nothing after it may
 
+    r = x("-o", "BatchMode=yes", HOST, "echo should-not-run")
+    ok("SSH options on an agent destination fail without running the command",
+       r.returncode == 255 and not r.stdout and "SSH options" in r.stderr, repr(r))
     r = x(HOST, "echo out; echo err >&2; exit 7")
     ok("command runs through the agent: stdout, stderr, exit code", (r.stdout, r.stderr, r.returncode) == ("out\n", "err\n", 7), repr(r))
     ok("the real ssh is not used for an agent machine", not os.path.exists(os.path.join(HOME, "used_ssh")))

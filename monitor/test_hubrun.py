@@ -16,6 +16,8 @@ import re
 import signal
 import sys
 import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -208,7 +210,6 @@ with patch.object(HR.cfg, "project_dir", return_value=different_project), patch.
     ok("rewritten clock bytes cannot borrow a prior valid ownership record", started == ["echo new-project"] and b_switch["clock_paused"], started)
 
 # Supervised setup is polled off a monotonic deadline; a failed child is not immediately restarted.
-from types import SimpleNamespace
 mono = [0.0]
 child_status = [None]
 signals = []
@@ -253,7 +254,6 @@ HR.reap(keep={kid})
 ok("reap: a child the loop waits for itself is left to it", os.waitpid(kid, os.WNOHANG)[0] == kid)
 
 # ---- 3 ----
-from contextlib import nullcontext
 real_locks = HR.update_locks
 HR.update_locks = nullcontext  # timing tests below replace all process calls
 codes, execs, shut, polls, at_exec, setup_gates = [], [], [], [], [], []
@@ -318,7 +318,6 @@ def fake_execv(exe, argv):
 jd = HR.cfg.state(P.JOBS)
 jid = JB.start(jd, "relay_fetch:k1", "sleep 60", step="relay_fetch", key="k1", to="site-res", label="fetch k1")
 real_start_setup = HR.start_setup
-from types import SimpleNamespace
 HR.start_setup = lambda: SimpleNamespace(pid=2 ** 22 + 19, poll=fake_setup, wait=lambda timeout: 0)
 HR.Loop, HR.subprocess.run, HR.time = FakeLoop, fake_run, Clock(130)
 HR.loads = lambda: False

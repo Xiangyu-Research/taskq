@@ -53,7 +53,6 @@ ok("fixed config: exit 0, every --quick group checked, no ERROR", rc == 0 and "E
 ok("--quick: does not run inputs, raw, bundle", not any(g in out for g in ("inputs ", "raw ", "bundle ")))
 rc, out, err = run("--only", "inputs")
 ok("inputs: every step with inputs_cmd really runs once (in an empty data dir) and lists inputs", rc == 0 and "inputs" in out and "ERROR [" not in err)
-from unittest.mock import patch
 with patch.object(C, "PLUGIN_ERR", RuntimeError("fixture plugin unavailable")):
     blocked = C.run(["tasks", "inputs"])
     ok("selected dependent checks fail if plugins block their execution",
