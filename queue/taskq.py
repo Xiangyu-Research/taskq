@@ -115,46 +115,77 @@ class Lock:
         self.dir_id = None
         self.done = threading.Event()
 
+    @contextmanager
+    def registration(self):
+        """One permanent, short mutex for creating or recycling the owner directory."""
+        fd = os.open(self.d + ".registration", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
     def __enter__(self):
         os.makedirs(TQ, mode=0o700, exist_ok=True)
         for _ in range(self.tries):
             try:
-                os.mkdir(self.d, mode=0o700)
-            except FileExistsError:
-                try:
-                    old = self._ident(self.d)
-                    age = time.time() - old[1] / 1e9
-                    if age > {"alive": LOCK_MAX, "remote": LOCK_REMOTE}.get(self._holder(), LOCK_DEAD):
-                        with self.fence():
-                            if self._ident(self.d) != old:
-                                continue
-                            stale = f"{self.d}.stale{os.getpid()}"
-                            os.rename(self.d, stale)
-                            if self._ident(stale) != old:  # an older client took over after our check
-                                if not os.path.lexists(self.d):
-                                    os.rename(stale, self.d)
-                            else:
-                                shutil.rmtree(stale, ignore_errors=True)
-                                continue
-                except OSError:
-                    pass
-                time.sleep(LOCK_WAIT)
-                continue
-            me = f"{socket.gethostname()}\t{os.getpid()}\t{os.urandom(6).hex()}\n"
-            try:
-                with open(os.path.join(self.d, proto.LOCK_OWNER), "w") as f:
-                    f.write(me)
-                self.me = me
-                threading.Thread(target=self._keep, daemon=True).start()
-            except OSError:
-                try:  # could not write owner: remember the dir itself, on exit remove only if still ours
-                    st = os.stat(self.d)
-                    self.dir_id = (st.st_ino, st.st_mtime_ns)
-                except OSError:
-                    pass
-            Lock.held = self
-            return self
+                with self.registration():
+                    if self._register():
+                        Lock.held = self
+                        return self
+            except BlockingIOError:
+                pass
+            time.sleep(LOCK_WAIT)
         raise SystemExit("cannot acquire the queue lock")
+
+    def _register(self):
+        try:
+            os.mkdir(self.d, mode=0o700)
+        except FileExistsError:
+            try:
+                old = self._ident(self.d)
+                age = time.time() - old[1] / 1e9
+                if age > {"alive": LOCK_MAX, "remote": LOCK_REMOTE}.get(self._holder(), LOCK_DEAD):
+                    with self.fence():
+                        if self._ident(self.d) != old:
+                            return False
+                        stale = f"{self.d}.stale{os.getpid()}"
+                        os.rename(self.d, stale)
+                        if self._ident(stale) != old:  # an older client took over after our check
+                            if not os.path.lexists(self.d):
+                                os.rename(stale, self.d)
+                        else:
+                            shutil.rmtree(stale, ignore_errors=True)
+            except OSError:
+                pass
+            return False
+        me = f"{socket.gethostname()}\t{os.getpid()}\t{os.urandom(6).hex()}\n"
+        fd = os.open(self.d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            visible = os.stat(self.d)
+            if (st.st_dev, st.st_ino) != (visible.st_dev, visible.st_ino):
+                return False
+            try:
+                def open_owner(_path, flags):
+                    return os.open(proto.LOCK_OWNER, flags | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                with open(os.path.join(self.d, proto.LOCK_OWNER), "w", opener=open_owner) as f:
+                    f.write(me)
+            except FileExistsError:
+                return False  # another registration did not belong to our mkdir
+            except OSError:
+                st = os.fstat(fd)
+                self.dir_id = (st.st_ino, st.st_mtime_ns)
+            else:
+                self.me = me
+            if not self.mine():
+                self.me = self.dir_id = None
+                return False
+            if self.me is not None:
+                threading.Thread(target=self._keep, daemon=True).start()
+            return True
+        finally:
+            os.close(fd)
 
     @contextmanager
     def fence(self):

@@ -78,6 +78,47 @@ def _lock_race(base):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_registration_serializes_stale_recycling():
+    import threading
+    from unittest.mock import patch
+
+    base = fixture.tmpdir()
+    a, b = taskq.Lock(tries=4), taskq.Lock(tries=1)
+    a.d = b.d = os.path.join(base, "lock")
+    ready, finish = threading.Event(), threading.Event()
+    result = []
+
+    def delayed_registration(path, *args, **kwargs):
+        if path == os.path.join(a.d, "owner") and args and args[0] == "w":
+            ready.set()
+            assert finish.wait(5)
+        return open(path, *args, **kwargs)
+
+    def first():
+        try:
+            with a:
+                result.append(a.mine())
+        except BaseException as e:
+            result.append(e)
+
+    with patch.object(taskq, "open", delayed_registration, create=True):
+        thread = threading.Thread(target=first)
+        thread.start()
+        try:
+            assert ready.wait(5)
+            previous = time.time() - 1000
+            os.utime(a.d, (previous, previous))
+            try:
+                with b:
+                    raise AssertionError("second worker recycled a lock being registered")
+            except SystemExit:
+                assert os.path.isdir(a.d) and not os.path.exists(os.path.join(a.d, "owner"))
+        finally:
+            finish.set()
+            thread.join(5)
+    assert result == [True] and not os.path.exists(a.d), result
+
+
 def test_lock_noowner():
     """Lock taken but owner not written (disk full etc.): on exit delete only the dir we created; do not delete one that was
     taken over and recreated by someone else."""
@@ -206,7 +247,7 @@ def test_db_race():
     assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND name='{k0.replace('/', '__')}'"), (waited, rc, out)
 
 
-TESTS = dict(lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)
+TESTS = dict(registration=test_registration_serializes_stale_recycling, lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(TESTS)
