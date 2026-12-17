@@ -439,6 +439,8 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 | `TASK_PART` | the worker | the part number in the part log name (`1`; unset: `1`) |
 | `TASK_CPUS` | the worker | cores for this task: the worker's cores divided by its slots |
 | `TASKQ_STAGE_ROOT` | the `slurm` consumer plugin | node-local staging root: with `res.local_inputs` the inputs are copied there |
+| `TASK_INPUT_MANIFEST` | TaskQ | internal path to the Store-resolved input manifest |
+| `TASK_DYNAMIC_INPUTS` | TaskQ | internal marker requiring that manifest |
 | `TASK_INPUTS_ROOT` | `run_task.sh` | where the command reads its inputs, at the same relative paths as in the data dir: the data dir, or the node-local copy |
 | `TASKQ_DATA`, `TASKQ_LIB` | `run_task.sh` | the data dir; the core's `queue/` (the core's `bin/` comes first on `PATH`) |
 | `TASKQ_PROGRESS` | `run_task.sh` | where the task's command may write its progress: `<out>/PROGRESS.json` |

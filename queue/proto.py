@@ -766,6 +766,8 @@ RUN_ENV = dict(
                                   "the worker is gone"),
     part=("TASK_PART", "run", "the part number in the part log name (the worker sets 1); unset = 1"),
     cpus=("TASK_CPUS", "run", "cores for this task: the worker's cores divided by its slots (the worker sets it)"),
+    input_manifest=("TASK_INPUT_MANIFEST", "run", "internal path to the Store-resolved input manifest"),
+    dynamic_inputs=("TASK_DYNAMIC_INPUTS", "run", "internal marker requiring the Store-resolved input manifest"),
     inputs_root=("TASK_INPUTS_ROOT", "run", "where the task's command reads its inputs, at the same relative paths as in the data dir: "
                                             "the data dir, or a node-local copy (res.local_inputs with TASKQ_STAGE_ROOT); run_task.sh sets it"),
     test_gpu=("WORKER_TEST_GPU", "test", "replaces the GPU records the gpu_share plugin reads: average utilisation, records, MiB used, MiB total"),

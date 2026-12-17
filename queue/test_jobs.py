@@ -282,8 +282,11 @@ class Jobs(unittest.TestCase):
 
     def test_wake_when_it_ends(self):
         w = os.path.join(self.d, "wake")
-        i = J.start(self.d, "w", "sleep 0.3", wake=w)
+        release = os.path.join(self.d, "release")
+        i = J.start(self.d, "w", "while [ ! -f release ]; do sleep 0.05; done", wake=w, cwd=self.d)
         self.assertFalse(os.path.isdir(w) and os.listdir(w))
+        with open(release, "w"):
+            pass
         wait_state(self.d, i, "done")
         t0 = time.time()
         while not (os.path.isdir(w) and os.listdir(w)) and time.time() - t0 < 5:
