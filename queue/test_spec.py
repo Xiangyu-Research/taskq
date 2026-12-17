@@ -205,6 +205,33 @@ os.utime(pf, (t1 + 300, t1 + 300))
 resume = S.collect([cs], gr)["tasks"]["guest/c"]
 ok("resume at 40%, gain 20% in 300 sec, remaining 600 sec", abs(S.progress_of(resume)["eta"].timestamp() - t1 - 900) < 2)
 ok("progress predating the current claim gives no ETA", S.progress_of(dict(resume, since=t1+301))["eta"] is None)
+old_tz = os.environ.get("TZ")
+from datetime import timezone
+fold = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc).timestamp()
+try:
+    os.environ["TZ"] = "EST5EDT,M3.2.0/2,M11.1.0/2"
+    time.tzset()
+    absolute = [[fold, 10], [fold + 1800, 20], [fold + 3600, 30]]
+    wall = [[time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at)), e] for at, e in absolute]
+    series = dict(end=wall[-1][0], tl=wall, tl_epoch=absolute, epochs_done=30, total=50)
+    outcomes = []
+    for zone in ("UTC0", "Etc/GMT-8", "EST5EDT,M3.2.0/2,M11.1.0/2"):
+        os.environ["TZ"] = zone
+        time.tzset()
+        p = S.progress_of(dict(runs=[series], since=fold+90))
+        outcomes.append((p["eta"].timestamp(), p["last"].timestamp()))
+        ok("resume cutoff compares absolute point times in " + zone,
+           S.progress_of(dict(runs=[series], since=fold+1900))["eta"] is None)
+    ok("new progress carries absolute sample time and keeps the legacy human timeline; DST and Hub zone do not change ETA",
+       outcomes == [(fold+7200, fold+3600)] * 3 and series["tl"][1][0] < series["tl"][0][0]
+       and resume["runs"][-1]["tl_epoch"][-1][0] >= t1 + 299)
+finally:
+    if old_tz is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = old_tz
+    time.tzset()
+
 for _d in ("gone/a", "other/b"):
     os.makedirs(os.path.join(gr, _d))
     open(os.path.join(gr, _d, proto.PROGRESS_FILE), "w").write('{"done": 1, "total": 5}')

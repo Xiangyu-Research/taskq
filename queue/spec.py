@@ -588,12 +588,37 @@ def facts(items, root):
     return out
 
 
-def eta_at(runs, nep, since=None):
-    """Extrapolate the current stage only, excluding progress before a resume."""
-    last = max(runs, key=lambda r: r["end"] or "") if runs else {}
-    pts = [(datetime.strptime(t, "%Y-%m-%d %H:%M:%S"), e) for t, e in last.get("tl") or []]
+def run_points(run):
+    """Absolute progress observations; retain legacy plug-in timestamps as local."""
+    if "tl_epoch" in run:
+        return [(t, e) for t, e in good_points(run["tl_epoch"])
+                if type(t) in (int, float) and type(e) in (int, float)
+                and 0 < t < 100_000_000_000 and 0 <= e < float("inf")]
+    points = []
+    for pair in run.get("tl") or ():
+        try:
+            t, e = pair
+            at = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").timestamp()
+            if type(e) in (int, float) and 0 <= e < float("inf"):
+                points.append((at, e))
+        except (ValueError, TypeError, OSError, OverflowError):
+            continue
+    return points
+
+
+def last_run_points(runs):
+    """Never order a proven absolute clock against an unlabelled wall clock."""
+    absolute = [(p[-1][0], p) for run in runs if "tl_epoch" in run and (p := run_points(run))]
+    if absolute:
+        return max(absolute, key=lambda x: x[0])[1]
+    return run_points(max(runs, key=lambda r: r.get("end") or "")) if runs else []
+
+
+def eta_at(runs, nep, since=None, *, points=None):
+    """Extrapolate in absolute seconds, then localize only the returned display time."""
+    pts = last_run_points(runs) if points is None else points
     if since:
-        pts = [(t, e) for t, e in pts if t.timestamp() >= int(since)]
+        pts = [(t, e) for t, e in pts if t >= int(since)]
     if not pts or not nep:
         return None
     a, first = pts[0]
@@ -601,8 +626,8 @@ def eta_at(runs, nep, since=None):
     if done >= nep or done <= first or b <= a:
         return None
     try:
-        return b + (b - a) * ((nep - done) / (done - first))
-    except OverflowError:
+        return datetime.fromtimestamp(b + (b - a) * ((nep - done) / (done - first)))
+    except (OSError, ValueError, OverflowError):
         return None
 
 
@@ -625,13 +650,17 @@ def progress_of(f):
     runs = f.get("runs") or []
     out["total"] = total = total_of(f)
     out["epochs"] = max([r.get("epochs_done") or 0 for r in runs] or [0])
-    tl = max(runs, key=lambda r: r.get("end") or "").get("tl") if runs else None
-    out["last"] = datetime.strptime(tl[-1][0], "%Y-%m-%d %H:%M:%S") if tl else None
+    points = last_run_points(runs)
+    if points:
+        try:
+            out["last"] = datetime.fromtimestamp(points[-1][0])
+        except (OSError, ValueError, OverflowError):
+            pass
     if f.get("final"):
         out["frac"] = 1.0
     elif total:
         out["frac"] = min(out["epochs"] / total, 1.0)
-        out["eta"] = eta_at(runs, total, f.get("since"))
+        out["eta"] = eta_at(runs, total, f.get("since"), points=points)
     return out
 
 
@@ -658,7 +687,7 @@ def progress_json(fd, seen=None):
     if started:
         pts = [[started, initial], [mt, done]]
     tl = [[time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a)), n] for a, n in pts]
-    return dict(start=None, end=tl[-1][0], epochs_done=done, total=total, tl=tl, phase=phase), dict(stage=identity, points=pts)
+    return dict(start=None, end=tl[-1][0], epochs_done=done, total=total, tl=tl, tl_epoch=pts, phase=phase), dict(stage=identity, points=pts)
 
 
 def progress_points(seen, mt, done):
