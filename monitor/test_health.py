@@ -125,6 +125,14 @@ ok("the probe script: the GPU lines and GPU usage logs only when observing (a pr
 summary = H.probe_script(H.M.machine("hub"), gpu="summary")
 ok("GPU overview counts cards without running process-command diagnostics",
    H.GPU_SUMMARY in summary and "query-compute-apps" not in summary and "ps -o args" not in summary)
+with open(os.path.join(fakebin, "df"), "w") as f:
+    f.write('#!/bin/sh\n[ "$#" -eq 4 ] && [ "$4" = "/fixture/one path" ] || exit 3\nprintf "Avail\\n0\\n"\n')
+os.chmod(os.path.join(fakebin, "df"), 0o700)
+disk_probe = H.probe_script(dict(H.M.machine("hub"), disk=("/fixture/one path", 40, 15)))
+disk_result = subprocess.run(["bash", "-s"], input=disk_probe, capture_output=True, text=True,
+                             env=dict(os.environ, PATH=fakebin + ":" + os.environ["PATH"]))
+ok("disk probe passes a space-containing path as a single argument and records a valid zero",
+   disk_result.returncode == 0 and "DISK|0" in disk_result.stdout)
 calls, scripts = [], {}
 saved = (H.run_on, H.RM.store_op, H.taskq.local_status)
 H.taskq.local_status = lambda full=None: dict(enabled=True, tasks=[])  # hub queue
@@ -320,9 +328,25 @@ P = H.check(s)
 ok("site-res disk under 15 GB -> urgent", P[f"disk:{PH}"]["level"] == "urgent")
 s["probe"][PH]["DISK"] = str(int(30e9))
 ok("site-res disk under 40 GB -> notice", H.check(s)[f"disk:{PH}"]["level"] == "normal")
+s["probe"][PH]["DISK"] = "-1"
+ok("negative free space still raises the urgent disk warning", H.check(s)[f"disk:{PH}"]["level"] == "urgent")
+s["probe"][PH]["DISK"] = ""
+missing = H.unseen(s)
+ok("a failed disk reading preserves only the prior disk problem",
+   ("disk", PH) in missing and H.unread_from(f"disk:{PH}", {}, missing)
+   and not H.unread_from(f"site:{PH}:fail:fixture", {}, missing))
+s["probe"][PH]["DISK"] = "40000000000"
+ok("a valid reading ends disk uncertainty", ("disk", PH) not in H.unseen(s))
 s["gpulog"] = {PH: dict(last=ts(NOW - timedelta(minutes=30)), at=int(NOW.timestamp()))}
 P = H.check(s)
 ok("GPU records stopped (as the last progress pass saw them) -> reported", f"gpulog:{PH}" in P)
+s["gpulog"][PH] = dict(last="still local text", age="601", at=int(NOW.timestamp()))
+ok("GPU logging age computed on its own host does not depend on the Hub timezone", f"gpulog:{PH}" in H.check(s))
+s["gpulog"][PH]["age"] = "90"
+ok("an idle host with a fresh GPU log needs no warning", f"gpulog:{PH}" not in H.check(s))
+s["gpulog"][PH]["age"] = None
+ok("a missing GPU probe preserves the previous log warning only", ("gpulog", PH) in H.unseen(s))
+
 
 s = snap()
 s["probe"][PH]["BOOT"] = ts(NOW - timedelta(hours=2))
@@ -541,7 +565,7 @@ rc = H.main([])
 ok("another pass holds the lock: this one exits pass_busy (hub run tries again), nothing gathered, nothing pushed",
    rc == H.proto.EXIT["pass_busy"] and not gathered and not got and not pushed)
 H.main(["-n"])
-ok("taskq plan (dry run) does not need the pass lock", gathered == [False])
+ok("taskq plan (dry run) observes lightweight log timestamps without the pass lock", gathered == [True])
 fcntl.flock(_lk, fcntl.LOCK_UN)
 _lk.close()
 H.main([])

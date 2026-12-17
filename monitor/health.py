@@ -88,6 +88,14 @@ def probe_ok(rc, out):
     return rc == 0 and "BOOT|" in out
 
 
+def disk_free(probe):
+    raw = probe.get("DISK", "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def jobs_of(probe):
     """The JOBS| line of a probe (the machine's worker jobs as queue/jobs.py dicts) → list, or None when it is not readable."""
     try:
@@ -103,7 +111,9 @@ def probe_script(m, observe=False, jobs=None, *, gpu=None):
     gpu = observe if gpu is None else gpu
     lines = ['echo "BOOT|$(uptime -s)"'] + ([GPU_SUMMARY if gpu == "summary" else GPU_PROBE] if gpu else []) + ([f'echo "JOBS|$({jobs} 2>/dev/null)"'] if jobs else [])
     if m["disk"]:
-        lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
+        lines.append(f"if available=$(df -B1 --output=avail -- {R.q(m['disk'][0])} 2>/dev/null); then")
+        lines.append(r"""  echo "DISK|$(tail -1 <<< "$available" | tr -d ' ')" """.rstrip())
+        lines.append("fi")
     if m["gpu_log"] and observe:
         # Match cfg.machine_state on the probed machine. Only that machine can see its old log directory.
         state = f"{m['root'].rstrip('/')}/{proto.ROOT['state']}" if m.get("root") else (cfg.project_conf() or {}).get("state")
@@ -112,7 +122,14 @@ def probe_script(m, observe=False, jobs=None, *, gpu=None):
         if not state:
             old = os.path.join(proto.LEGACY_DIRS["state"], proto.GPU_LOG_SUB)
             lines.append(f'[ -d "$logs" ] || logs={R.q(old)}')
-        lines.append(f'echo "GPULOG|$(tail -1 "$logs/$(date +{proto.GPU_LOG_FILE})" 2>/dev/null | cut -d, -f1)"')
+        fmt = proto.GPU_LOG_FILE
+        lines.extend([
+            f'gpu_log="$logs/$(date +{fmt})"',
+            f'[[ -f "$gpu_log" ]] || gpu_log="$logs/$(date -d yesterday +{fmt})"',
+            r"""if [[ -f "$gpu_log" ]] && row=$(tail -1 "$gpu_log" 2>/dev/null) && modified=$(stat -c %Y -- "$gpu_log" 2>/dev/null); then""",
+            r"""  echo "GPULOG|${row%%,*}"; echo "GPULOGAGE|$(($(date +%s)-modified))" """.rstrip(),
+            r"""elif [[ -d "$logs" && -r "$logs" && ! -e "$gpu_log" ]]; then echo 'GPULOG|'; echo 'GPULOGAGE|missing'; fi""",
+        ])
     return "\n".join(lines) + "\n"
 
 
@@ -172,7 +189,8 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
             s["probe"][name] = probe
             s["gpus"][name] = gpus_of(lines)
             if "GPULOG" in probe:
-                s.setdefault("gpulog", {})[name] = dict(last=probe["GPULOG"], at=int(s["now"].timestamp()))
+                s.setdefault("gpulog", {})[name] = dict(last=probe["GPULOG"], at=int(s["now"].timestamp()),
+                                                          age=probe.get("GPULOGAGE"))
     specs = spec.task_specs(queue)
     st = M.store()  # each task's job status on the store (spec.collect, runs there); executor ones are read by relay status
     s["collect"] = {}  # collection failures: {store: reason} (unreachable, bundle unusable, storage stuck; not treated as machine down)
@@ -306,18 +324,26 @@ def check(s):
     # --- disk, GPU log, reboot ---
     for name, pr in s["probe"].items():
         m = M.machine(name)
-        if m["disk"] and pr.get("DISK", "").strip().isdigit():
-            free, warn, urgent = int(pr["DISK"]) / 1e9, m["disk"][1], m["disk"][2]
+        disk = disk_free(pr)
+        if m["disk"] and disk is not None:
+            free, warn, urgent = disk / 1e9, m["disk"][1], m["disk"][2]
             if free < warn:
                 add(alert_id("disk", name), f"{L(name)} {m['disk'][0]} has only {free:.0f} GB left", level="urgent" if urgent and free < urgent else "normal",
                     data=dict(path=m["disk"][0], free_gb=free))
         g = (s.get("gpulog") or {}).get(name)
         if m["gpu_log"] and g:
+            age = g.get("age")
+            if "age" not in g:
+                # Older snapshots and static readers carry the local-format timestamp only.
+                try:
+                    age = (datetime.fromtimestamp(g["at"]) - datetime.strptime(g["last"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+                except (ValueError, TypeError):
+                    age = None
             try:
-                age = datetime.fromtimestamp(g["at"]) - datetime.strptime(g["last"], "%Y-%m-%d %H:%M:%S")
+                old = int(age) > 600
             except (ValueError, TypeError):
-                age = None
-            if age is None or age > timedelta(minutes=10):
+                old = age == "missing"
+            if old:
                 add(alert_id("gpulog", name), f"GPU usage logging on {L(name)} stopped (last row {g['last'] or 'none'})")
         boot = pr.get("BOOT", "").strip()
         try:
@@ -453,14 +479,20 @@ def unread_from(pid, p, unseen):
         return False
     parts = proto.alert_parts(pid)
     m = parts.get("machine") or (p.get("data") or {}).get("machine")
-    return m in unseen and not (proto.alert_type(pid) == "site" and parts.get("sub") == "down")
+    return (m in unseen or (proto.alert_type(pid), m) in unseen) and not (proto.alert_type(pid) == "site" and parts.get("sub") == "down")
 
 
 def unseen(s):
     """Machines this pass could not read: the probe failed, or the relay could not read its status (s["unread"]); paused ones
     are left out (their problems go)."""
-    return {n for n in [*(k for k, ok in (s.get("ok") or {}).items() if not ok), *(s.get("unread") or ())]
-            if n in M.MACHINES and not M.paused(n)}
+    machines = {n for n in [*(k for k, ok in (s.get("ok") or {}).items() if not ok), *(s.get("unread") or ())]
+                if n in M.MACHINES and not M.paused(n)}
+    disks = {("disk", n) for n, probe in (s.get("probe") or {}).items()
+             if n in M.MACHINES and not M.paused(n) and M.machine(n)["disk"] and disk_free(probe) is None}
+    logs = {("gpulog", n) for n in (s.get("probe") or {})
+            if n in M.MACHINES and not M.paused(n) and M.machine(n)["gpu_log"] and
+            (s.get("gpulog", {}).get(n) or {}).get("age") is None}
+    return machines | disks | logs
 
 
 def from_step(v):
@@ -671,8 +703,7 @@ def one_pass(a):
             import relay
             relay.update_code(stuck)
     lap("code")
-    s = gather(worker_jobs=False)
-    s["gpulog"] = PR.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
+    s = gather(observe=True, gpu=False, worker_jobs=False)
     s["loop_alerts"] = loop_alerts()
     if not a.dry_run:
         s["front_err"] = web_front()
