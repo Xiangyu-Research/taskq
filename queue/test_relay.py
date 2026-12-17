@@ -750,6 +750,15 @@ def test_assign():
         out, why, _ = run([mtask(K), mtask(K2, "free", None, nice=3, inputs=["prepared/nowhere"])], {NAME: (RS(rtask(K, "claimed", "1")), st)})
         assert out == {NAME: []} and "input not on the store: prepared/nowhere" in why[NAME], (out, why)
         ok("assignment: claim only while fewer than ready are reserved over there (including not yet staged); do not assign when full, out of room or inputs are missing on the store; record the reason in why")
+        mt = {"tasks": [mtask(K)]}
+        def pending_for(st_, rs_):
+            return relay.site_for(NAME, rs_, st_, mt, states={}, drains={}).pending_inputs
+
+        assert pending_for({}, RS()) == {"prepared/D1_x"}
+        assert pending_for(dict(keys={NAME: {K: record(K, accepted=False)}}), RS(rtask(K, "free"))) == {"prepared/D1_x"}
+        assert pending_for(keymap(K), RS(rtask(K, "free"))) == set()
+        assert not relay.site_for(NAME, RS(), {}, {"tasks": [mtask(K, "free", None)]}, states={}, drains={}).pending_inputs
+        ok("reservations follow an unfinished Hub claim until executor acceptance or cancellation; a partial record is not ready")
         full = [mtask(K), mtask(K5), mtask(K0, "free", None, nice=-100, order=5)] + [dict(t, nice=t["nice"] + 3) for t in cands]
         out, _, _ = run(full, {NAME: (RS(rtask(K, "free")), st)})
         assert out == {NAME: [("drop", K), ("release", K), ("take", K0)]}, out

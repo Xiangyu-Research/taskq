@@ -183,6 +183,28 @@ for name in ("site-res", "site-slurm"):
     got, res = pick([candidate, later], sites)
     ok("planned replacement does not spend an unconfirmed disk release on its own or another executor",
        got == {"swap/new": "site-res"} and "no room" in res["why"]["swap/independent"], (got, res))
+# A lower-priority larger idle job may be the first one that can actually finance an urgent replacement.
+shared = (("fixture", "swap-choice"), 40.0)
+for first in (1, 20):
+    candidates = {"gpu": [dict(key="swap/first", nice=100, out=first), dict(key="swap/next", nice=90, out=20)]}
+    gpu = site("site-res", dict(gpu=0), root=shared, keep=10, reserved=30, idle=candidates)
+    got, res = pick([ctq("swap/urgent", nice=0, out_gb=10), ctq("swap/later", nice=5, out_gb=1)], [gpu])
+    ok("urgent GPU job searches ordered idle candidates for the first feasible swap", got == {"swap/urgent": "site-res"}
+       and gpu.swaps[0][0]["key"] == ("swap/first" if first == 20 else "swap/next"), (got, res, gpu.swaps))
+
+# Pending input bytes are not in free space yet; wait on the whole shared disk, never on a distinct disk.
+shared, independent = (("fixture", "staging"), 100.0), (("fixture", "independent"), 100.0)
+new = [ctq("swap/shared-wait", place=["site-slurm"], inputs=["fresh"], out_gb=10),
+       ctq("swap/independent-go", place=["site-slurm2"], inputs=["fresh"], out_gb=10)]
+for pending, free, size, fits in ((True, 100.0, 60, False), (True, 70.0, 60, False), (True, 200.0, 60, True),
+                                  (True, 100.0, None, False), (False, 50.0, 60, True), (False, 100.0, 60, True)):
+    root = (shared[0], free)
+    group = [site("site-res", dict(gpu=1), root=root, keep=20, reserved=10, pending_inputs=["pending"] if pending else []),
+             site("site-slurm", dict(gpu=1), root=root, keep=20), site("site-slurm2", dict(gpu=1), root=independent, keep=20)]
+    got, res = pick(new, group, sizes={"fresh": 5, "pending": size})
+    ok("zero/partial staging stays reserved on the physical disk without blocking independently budgeted tasks",
+       got.get("swap/independent-go") == "site-slurm2" and bool(got.get("swap/shared-wait")) == fits, (got, res))
+
 got, _ = pick([ctq("n/1", nice=-1), ctq("n/2", nice=-1, order=2)], [site("site-res", dict(gpu=0))])
 ok("a full queue also blocks negative nice", got == {})
 got, _ = pick([ctq("u/a", nice=-1), ctq("n/a", order=2)], [site("site-res", dict(gpu=1))])

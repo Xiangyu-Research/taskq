@@ -576,9 +576,12 @@ def site_for(name, rs, st, mtq, ws=None, states=None, drains=None):
     if states is None:
         states = EV.site_states(name, rs)
     envs = M.ready_envs(name, states) | {k for k, d in (ws or {}).items() if d["state"] == proto.ENV_STATE["ok"]}
-    site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, {p for k in keys.values() for p in k.get("inputs") or []},
+    ready_inputs = {p for k in keys.values() if k.get("accepted") is not False for p in k.get("inputs") or []}
+    pending = {p for t in mine if remote(t) is None or keys.get(t["key"], {}).get("accepted") is False
+               for p in spec[t["key"]].get("inputs") or ()} - ready_inputs
+    site = refill.Site(name, {k: R.ready(name) - have[k] for k in kinds}, ready_inputs,
                        envs, (rootk, root_gb), c["budget"][1], block=block, idle=idle_by, busy=bool(on), reserved=sum(reserved.values()),
-                       drained=drained, ws=ws)
+                       drained=drained, ws=ws, pending_inputs=pending)
     return site
 
 
@@ -630,6 +633,8 @@ def assign(s, ctxs, stuck=None, placed=None):
             continue
         sites[n] = site_for(n, c["rs"], c["st"], mtq, c.get("ws"), c.get("envs"), c.get("drains"))
     need = {p for t in tasks for p in t["spec"].get("inputs") or [] if any(p not in x.ready for x in sites.values())}
+    if tasks:
+        need.update(p for site in sites.values() for p in site.pending_inputs)
     try:
         sizes = refill.data_sizes(need, lambda pats: RM.store_op("probe", dict(pats=pats, size=True)))
     except RuntimeError as e:

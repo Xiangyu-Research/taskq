@@ -175,10 +175,11 @@ class Site:
     executor may take: one not ready is built there (builds) before a task needing it is sent, unless its build failed."""
 
     def __init__(self, name, room, ready=(), envs=(), root=(None, 0.0), keep=0, block=None, idle=None, busy=False, drained=None,
-                 ws=None, reserved=0):
+                 ws=None, reserved=0, pending_inputs=()):
         self.name, self.room, self.ready, self.envs = name, dict(room), set(ready), set(envs)
         self.ws, self.builds = dict(ws or {}), set()
         self.root, self.keep, self.busy, self.reserved = root, keep, busy, reserved
+        self.pending_inputs, self.staging_inputs, self.pending_disk = set(pending_inputs), False, False
         self.block, self.idle = block, {k: list(v) for k, v in (idle or {}).items()}
         self.drained = dict(drained or {})
         self.take, self.swaps = [], []
@@ -210,19 +211,25 @@ class Site:
         ws, issue = environment(self.name, sp, self.envs)
         if issue:
             return Why("env", issue)
-        swap = None
+        swaps = []
         if self.room[k] <= 0:
-            swap = next((x for x in self.idle.get(k, []) if x["nice"] > t["nice"]), None)
-            if swap is None:
+            swaps = [x for x in self.idle.get(k, []) if x["nice"] > t["nice"]]
+            if not swaps:
                 return Why("full", "full")
         send = [p for p in sp.get("inputs") or [] if p not in self.ready]
         if any(sizes.get(p) is None for p in send):
             return Why("input", f"input not on the store: {next(p for p in send if sizes.get(p) is None)}")
         gb, out = sum(sizes[p] for p in send), out_gb(sp)
+        if self.staging_inputs and gb + out > 0:
+            return Why("disk", "waiting for pending input transfers on this disk before reserving more space")
+        left = self.root[1] - planned.get(self.root[0], 0.0) - out - gb
+        swap = next((x for x in swaps if left + x["out"] >= self.keep), None)
         back = swap["out"] if swap else 0.0
-        left = self.root[1] - planned.get(self.root[0], 0.0) + back - out - gb
+        left += back
+        if swaps and swap is None:
+            left += max(x["out"] for x in swaps)  # report the best attainable remaining space
         if left < self.keep:
-            return Why("disk" if self.busy else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left:.0f} GB left, "
+            return Why("disk" if self.busy or self.pending_disk else "noroom", f"no room (after {gb:.0f} GB input and {out:.0f} GB output, {left:.0f} GB left, "
                                   f"need to keep {self.keep:.0f} GB)")
         why = self.block(t["key"], sp) if self.block else None
         if why:
@@ -267,9 +274,13 @@ def choose(tasks, sites, held=None, sizes=None, only=None):
     for disk, group in disks.items():
         free = min(s.root[1] for s in group)
         keep = max(s.keep for s in group)
-        planned[disk] = sum(s.reserved for s in group)
+        # A pending copy may span passes. Until it is accepted remotely, charge its full
+        # input size (even if the free-space snapshot already reflects a partial write).
+        reserve = [sizes.get(p) for s in group for p in s.pending_inputs]
+        planned[disk] = sum(s.reserved for s in group) + sum(x for x in reserve if x is not None)
+        staging_inputs = any(x is None for x in reserve)
         for site in group:
-            site.root, site.keep = (disk, free), keep
+            site.root, site.keep, site.staging_inputs, site.pending_disk = (disk, free), keep, staging_inputs, bool(reserve)
 
     routes, unavailable = {}, {}
 

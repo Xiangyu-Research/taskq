@@ -580,6 +580,8 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    an eligible worker that is not drained, an active environment, a free slot (ready unclaimed below the
    machine's `ready`; when full it may swap out one without progress; all priorities need capacity), one job there may run as long as the spec's `hours` (its executor type's `job_hours`: on Slurm the longest qos time limit; skipped when the spec is `resumable` or has `resume`; with none left the reason says so, and `taskq move` there is refused), inputs present on the store, fits (after inputs + `out_gb` at least the second `budget` item remains on the root's disk), and its queue has not refused the spec with the bundle it uses now. Input sizes are measured on the store
    (`site_ops probe`). Executors on one disk share the reserve. Each task reserves its remaining estimated output, floored at zero.
+   Inputs still staging remain reserved until the executor accepts the task or its claim is cancelled. Partial transfers still
+   count at their full estimated size, and an unmeasurable pending input delays new disk-consuming placements on that disk.
    Extra bytes written by one task never raise the free space available to others.
 4. **Do** (`finish`): carry it out, then top up workers: on a resident executor start a worker whose job is not running and
    not waiting out a failure, when a ready unclaimed task of its kind is there; on a Slurm machine submit jobs by the rules above.
