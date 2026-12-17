@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,12 +68,16 @@ def unreachable(name):
         return "paused"
     if name == M.whoami():
         return None
-    if m.get("agent"):
-        import subprocess
-        down = subprocess.run([C.XSSH, "--machine", name, "-O", "check"], capture_output=True, timeout=30).returncode
-        return "its agent has not called lately" if down else None
-    if m.get("ssh_master") and m.get("ssh"):
-        return None if C.master_up(m["ssh"]) else "its persistent ssh connection is down"
+    try:
+        if m.get("agent"):
+            down = subprocess.run([C.XSSH, "--machine", name, "-O", "check"], capture_output=True, timeout=30).returncode
+            return "its agent has not called lately" if down else None
+        if m.get("ssh_master") and m.get("ssh"):
+            return None if C.master_up(m["ssh"]) else "its persistent ssh connection is down"
+    except subprocess.TimeoutExpired:
+        return "its connectivity check timed out"
+    except OSError:
+        return "its connectivity check could not start"
     return None
 
 

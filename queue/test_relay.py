@@ -1152,6 +1152,31 @@ def test_status_after_cleanup():
     ok("cleanup: lost fresh status leaves historical status alone and allows only safe lease renewal")
 
 
+def test_observe_after_probe_error():
+    first, second = "site-res", "site-slurm"
+    snapshot = S0([mtask("fixture/first", worker=first), mtask("fixture/second", worker=second)])
+    seen, published = [], []
+    for failure in (subprocess.TimeoutExpired("fixture", 30), OSError("fixture unavailable")):
+        seen.clear()
+        published.clear()
+
+        def transport(name, op, args, **opts):
+            seen.append(name)
+            return {}
+
+        original = relay.M.machine
+        with (patched(relay.M, executors=lambda: [first, second],
+                     machine=lambda name: dict(original(name), agent=name == first, ssh_master=False),
+                     whoami=lambda: "hub"),
+              patch.object(RM.subprocess, "run", side_effect=failure),
+              patched(RM, op=transport),
+              patched(relay, parse_sched=lambda n, row: row, write_status=lambda n, rs, st: published.append(n)),
+              patched(ST, load_state=lambda *fields: {})):
+            labels = relay.observe(snapshot)
+        assert seen == [second] and published == [second] and len(labels) == 1, (seen, published, labels)
+    ok("an unavailable connectivity probe does not stop the next executor's observations")
+
+
 def test_log_site():
     import events
     key, other = "case/a", "case/ab"
@@ -2872,6 +2897,7 @@ if __name__ == "__main__":
     test_fresh_site()
     test_status_after_cleanup()
     test_remote_edit_unconfirmed()
+    test_observe_after_probe_error()
     test_paused()
     test_windows()
     test_stranded()
