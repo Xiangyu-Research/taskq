@@ -63,9 +63,9 @@ def glibc_floor():
 
 def pip_platforms(floor):
     """glibc cap → pip's --platform ladder (high to low: every manylinux_2_X, then the old names and linux_x86_64)."""
-    major, minor = (int(x) for x in floor.split("."))
-    if major != 2 or minor < 17:
-        raise LockError(f"unknown glibc cap {floor} (must be 2.17 or later)")
+    m = re.fullmatch(r"2\.([0-9]{2})", floor)
+    if not m or (minor := int(m[1])) < 17:
+        raise LockError(f"invalid glibc cap {floor!r} (expected version from 2.17 to 2.99)")
     return ([f"manylinux_2_{i}_x86_64" for i in range(minor, 16, -1)]
             + ["manylinux2014_x86_64", "manylinux_2_12_x86_64", "manylinux2010_x86_64", "manylinux_2_5_x86_64",
                "manylinux1_x86_64", "linux_x86_64"])
@@ -108,6 +108,28 @@ def run_cmd(cmd, env=None, timeout=3600):
     e = dict(os.environ, **(env or {}))
     r = subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=timeout, stdin=subprocess.DEVNULL)
     return r.returncode, r.stdout, r.stderr
+
+
+def read_pip_report(path):
+    """Read pip's generated result without exposing a malformed report to the lock writer."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        raise LockError("pip returned an unreadable JSON resolution report") from None
+    if not isinstance(report, dict) or not isinstance(report.get("install"), list):
+        raise LockError("pip returned a resolution report without an install list")
+    for rec in report["install"]:
+        md, di = (rec.get("metadata"), rec.get("download_info")) if isinstance(rec, dict) else (None, None)
+        if not (isinstance(md, dict) and isinstance(di, dict)
+                and all(isinstance(md.get(k), str) and md[k] for k in ("name", "version"))
+                and isinstance(di.get("url"), str) and di["url"]):
+            raise LockError("pip returned an incomplete package in its resolution report")
+        ai = di.get("archive_info")
+        if "archive_info" in di and (not isinstance(ai, dict)
+                                     or ai.get("hashes") is not None and not isinstance(ai["hashes"], dict)):
+            raise LockError("pip returned invalid package digests in its resolution report")
+    return report["install"]
 
 
 def tail(txt, n=12):
@@ -361,11 +383,20 @@ class Locker:
             d = json.loads(out)
         except ValueError:
             raise LockError(f"micromamba could not solve: {tail(out + err)}") from None
+        if not isinstance(d, dict):
+            raise LockError("micromamba returned an invalid resolution report")
         if rc or not d.get("success"):
             raise LockError(f"micromamba could not solve: {d.get('message') or d.get('error') or tail(err)}")
+        action = d.get("actions") or {}
+        packages = action.get("LINK") if isinstance(action, dict) else False
+        if packages is None:
+            packages = []
+        if not isinstance(packages, list) or any(not isinstance(x, dict) or
+                not all(isinstance(x.get(k), str) and x[k] for k in ("name", "version", "url", "fn")) for x in packages):
+            raise LockError("micromamba returned incomplete package records")
         return [dict(name=x["name"], version=x["version"], build=x.get("build_string") or x.get("build"), channel=x.get("channel"),
                      subdir=x.get("subdir"), url=x["url"], fn=x["fn"], size=x.get("size"), md5=x.get("md5"), sha256=x.get("sha256"))
-                for x in (d.get("actions") or {}).get("LINK") or []]
+                for x in packages]
 
     # ---------- pip ----------
     def pip_base(self, py, rv):
@@ -400,7 +431,10 @@ class Locker:
                                                          "--no-binary", ":all:", "--report", rpt, "--index-url", index, req])
         if rc or not os.path.isfile(rpt):
             raise LockError(f"{req}: no wheel usable with glibc <= {floor}, and no usable source package: {tail(err)}")
-        it = json.load(open(rpt, encoding="utf-8"))["install"][0]
+        candidates = read_pip_report(rpt)
+        if len(candidates) != 1:
+            raise LockError("pip did not resolve exactly one source package")
+        it = candidates[0]
         di = it["download_info"]
         url = di["url"]
         sh, _ = self.fetch(url, ((di.get("archive_info") or {}).get("hashes") or {}).get("sha256"))
@@ -444,7 +478,7 @@ class Locker:
             cmd += ["--index-url", index, "--find-links", fl] + (["--no-deps"] if no_deps else []) + list(reqs)
             rc, out, err = self.run(cmd)
             if rc == 0 and os.path.isfile(rpt):
-                return self.entries(json.load(open(rpt, encoding="utf-8")))
+                return self.entries({"install": read_pip_report(rpt)})
             miss = re.findall(r"No matching distribution found for (\S[^\n]*)", err)
             if not miss:
                 raise LockError(f"pip could not resolve: {tail(out + err)}")
@@ -481,6 +515,9 @@ class Locker:
     def fill(self, pkgs, have, full):
         """{torch_mm}, {abi}, {cp} → filled from the resolved torch and Python versions (same algorithm as envs.py builds)."""
         need = placeholders(pkgs)
+        unknown = need - {"torch_mm", "abi", "cp"}
+        if unknown:
+            raise LockError("unknown package placeholder(s): " + ", ".join(sorted(unknown)))
         if not need:
             return list(pkgs)
         val = {"cp": cp(full)}
@@ -558,6 +595,7 @@ class Locker:
     def lock(self, env, variant="default"):
         sp, yml = EV.read_spec(env)
         floor = glibc_floor()
+        pip_platforms(floor)
         tv = sp.get("torch") or {}
         if not sp.get("base") and variant not in (tv or {"default": 1}):
             raise LockError(f"{env}.yml has no variant {variant} (have: {', '.join(tv) or 'default'})")
@@ -643,7 +681,7 @@ def spec_names():
     return sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(M.SPECS, "*.yml")))
 
 
-def targets():
+def targets(errors=None):
     """--all: [(name, variant)], base envs first. Not a venv: default plus the variants the table entries use; venv:
     default plus the entry's variants, and every variant of the base env when pip uses {torch_mm} / {abi}. Both also lock
     again every variant that already has a lock (a venv follows its base's variant wherever that lock exists)."""
@@ -674,8 +712,13 @@ def targets():
         vs[n] = v
         return v
     for n in names:
-        of(n)
-    return [(n, v) for n in sorted(names, key=lambda x: (depth[x], x)) for v in sorted(vs[n], key=lambda x: (x != "default", x))]
+        try:
+            of(n)
+        except (LockError, EV.EnvError) as e:
+            if errors is None:
+                raise
+            errors[n] = str(e)
+    return [(n, v) for n in sorted(vs, key=lambda x: (depth[x], x)) for v in sorted(vs[n], key=lambda x: (x != "default", x))]
 
 
 def next_step(done):
@@ -704,15 +747,23 @@ def main(argv):
     if bool(a.name) == a.all:
         ap.error("give a name, or --all")
     try:
-        lk = Locker(build_sdist=a.build_sdist)
-        todo = targets() if a.all else [(a.name, a.variant)]
-    except (LockError, EV.EnvError) as e:
+        pip_platforms(glibc_floor())
+    except LockError as e:
         print(f"taskq env lock: {e}", file=sys.stderr)
         return 2
-    bad, done = 0, []
+    lk = Locker(build_sdist=a.build_sdist)
+    errors = {}
+    todo = targets(errors) if a.all else [(a.name, a.variant)]
+    for n, e in errors.items():
+        print(f"FAILED\t{n}\t{e}", file=sys.stderr)
+    bad, done = len(errors), []
     for n, v in todo:
         try:
             p, d = lk.lock(n, v)
+        except subprocess.TimeoutExpired as e:
+            print(f"FAILED\t{n}.{v}\tenvironment resolver timed out after {e.timeout:g}s", file=sys.stderr)
+            bad += 1
+            continue
         except (LockError, EV.EnvError) as e:
             print(f"FAILED\t{n}.{v}\t{e}", file=sys.stderr)
             bad += 1

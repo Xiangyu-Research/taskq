@@ -554,6 +554,54 @@ ok("taskq env lock: one line per lock: file, what it is (Python version / conda 
    and rows[0][0].endswith("base.default.lock.json"), out)
 ok("taskq env lock: exit 0, and 1 with FAILED on stderr when a lock fails", rc == (0, 0, 0, 1) and "FAILED\tbad.default\t" in err)
 
+# A bad input in one spec must not prevent an unrelated target from finishing.
+for n in ("batch-timeout", "batch-report", "zz-batch-good"):
+    spec(n, 'python: "3.11"\n')
+spec("batch-unknown", 'base: base\npip: ["https://fixture.invalid/{unknown}.whl"]\n')
+spec("batch-invalid", "something: bad\n")
+broken_pip = Path(d) / "broken-pip.json"
+broken_pip.write_text('{"install": [{}]}')
+snapshots = {}
+for n in ("batch-timeout", "batch-report", "batch-unknown"):
+    prev = Path(M.lock_path(n))
+    prev.write_text("previous fixture lock")
+    snapshots[n] = prev.read_bytes()
+
+
+class BatchFixtureLocker:
+    def __init__(self, **kw):
+        pass
+
+    def lock(self, n, v):
+        if n == "batch-timeout":
+            raise subprocess.TimeoutExpired(["fixture", "opaque-argument"], 1)
+        if n == "batch-report":
+            L.read_pip_report(broken_pip)
+        return lk.lock(n, v)
+
+
+L.Locker = BatchFixtureLocker
+try:
+    rc, out, err = fixture.capture(lambda: L.main(["lock", "--all"]))
+    ok("batch lock reports timeout, malformed report, unknown placeholder and invalid spec, and finishes later targets",
+       rc == 1 and "zz-batch-good.default.lock.json" in out
+       and "FAILED\tbatch-invalid\t" in err
+       and "FAILED\tbatch-timeout.default\tenvironment resolver timed out" in err and "opaque-argument" not in err
+       and "FAILED\tbatch-report.default\tpip returned an incomplete package" in err
+       and "FAILED\tbatch-unknown.default\tunknown package placeholder(s): unknown" in err, err)
+    ok("failed batch items keep their existing lock", all(Path(M.lock_path(n)).read_bytes() == b for n, b in snapshots.items()))
+    original_floor = L.glibc_floor
+    try:
+        L.glibc_floor = lambda: "not-a-glibc-version"
+        rc, out, err = fixture.capture(lambda: L.main(["lock", "--all"]))
+        ok("invalid global glibc cap aborts before starting targets", rc == 2 and not out and "invalid glibc cap" in err, err)
+    finally:
+        L.glibc_floor = original_floor
+finally:
+    L.Locker = _Locker
+    for n in ("batch-timeout", "batch-report", "batch-unknown", "batch-invalid", "zz-batch-good"):
+        unspec(n)
+
 # ---------- which variant a machine uses, --all ----------
 SAVE = {k: dict(v) for k, v in M.MACHINES.items()}
 M.MACHINES["tl"] = dict(label="t", hostname=r"tl-host", ssh="fake-tl", scheduler="resident", root="/r",
