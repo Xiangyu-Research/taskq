@@ -299,7 +299,9 @@ def plan(s, name, rs, st, now=None):
         if failed(ft):
             complaint(FETCH, ft, key)
             return [beat]
-        archived = at is not None and at["state"] == "done"
+        token = t.get("claim_token")
+        archived = (at is not None and at["state"] == "done"
+                    or bool(token and k and k.get("claim_token") == k.get("archived_token") == token))
         if not archived and S.archive_of(t.get("spec") or {}):
             if failed(at):
                 complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
@@ -1264,8 +1266,7 @@ def transfer_cmd(ap, op, a):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     try:
         if op is ARCHIVE:
-            RT.check_claim(None, a.key, a.token)
-            RT.archive(a.key)
+            RT.archive(a.key, token=a.token)
         elif op is FETCH:
             RT.fetch(a.name, a.key, token=a.token)
         else:

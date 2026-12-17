@@ -421,9 +421,24 @@ def fetch(name, key, say=print, token=None):
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
 
 
-def archive(key, say=print):
-    """Back up this task's results on the store to the backup machine and verify (site_ops archive → archive_task.sh)."""
+def archive(key, say=print, *, token=None):
+    """Back up and verify; remember the exact staged assignment independently of short job history."""
+    ci = (taskq.claim_info(key) or {}) if token else {}
+    name = ci.get("worker")
+    check_claim(name, key, token)
+    k = ST.keys_of(ST.load_state("keys"), name).get(key) if token and name else None
+    placement = (k.get("claim_token"), k.get("staged")) if k is not None else None
     RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=proto.MOVE_TIMEOUT, say=say)
+    if placement is not None and placement[0] == token:
+        check_claim(name, key, token)
+
+        def receipt(st):
+            row = ST.keys_of(st, name).get(key)
+            if row is None or (row.get("claim_token"), row.get("staged")) != placement:
+                raise RelayError(f"{key}: placement changed while archiving")
+            row["archived_token"] = token
+
+        ST.update_state(receipt, "keys")
     say(f"{key} archived")
 
 

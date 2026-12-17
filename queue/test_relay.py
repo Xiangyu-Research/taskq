@@ -339,6 +339,36 @@ def test_plan():
             assert (", archived" if archive else "not archived") in acts[-1]["why"]
     ok("store done: release after fetch and optional archive, retaining the claim while busy or on failure")
 
+    rec = dict(claim_token="current", staged=1000)
+    state = dict(keys={NAME: {K: rec}})
+    snapshot = S0([mtask(K, "done", claim_token="current", spec=dict(archive=True))])
+    attempts = []
+
+    def archive_store(op, args, **opts):
+        assert op == "archive" and args["spec"]["key"] == K
+        attempts.append(op)
+        if len(attempts) == 1:
+            raise OSError("backup fixture unavailable")
+
+    sp = dict(key=K)
+    with (patched(RT.ST, load_state=lambda *fields: state, update_state=lambda fn, *fields: fn(state)),
+          patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME)),
+          patched(RT, lookup=lambda _: sp),
+          patched(RT.S, sendable=lambda spec: spec),
+          patched(RT.RM, store_op=archive_store)):
+        with raises(OSError):
+            RT.archive(K, token="current", say=lambda _: None)
+        assert "archived_token" not in rec
+        RT.archive(K, token="current", say=lambda _: None)
+    assert rec["archived_token"] == "current"
+    with patched(relay.C, backup_down=lambda *_: False):
+        acts, _ = relay.plan(snapshot, NAME, RS(), state)
+        assert ops(acts) == [("drop", K), ("release", K)], acts
+        snapshot["taskq"][Q]["tasks"][0]["claim_token"] = "replacement"
+        acts, _ = relay.plan(snapshot, NAME, RS(), state)
+        assert ops(acts) == [("archive", K), ("beat", K)], acts
+    ok("archive: verified result survives job trimming; failed verification and older generations cannot authorize cleanup")
+
     import events
     quiet = dict(retries=lambda k, site, now=None: [], failures=lambda site, since: {})
     with patched(relay.events, **quiet):
