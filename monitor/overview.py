@@ -98,6 +98,15 @@ def build(s, relay=None, *, progress_only=False):
 
     # Keep machine and relay separate even if both use the same label.
     srcs = s.get("src") or {}
+    incomplete = {}
+    missing_sources = frozenset(s.get("collect") or ())
+    if progress_only:
+        for name, observed in srcs.items():
+            if name in missing_sources:
+                continue
+            for key in set(observed.get("stuck") or ()) | set(observed.get("errors") or ()):
+                if key != "@seglogs":
+                    incomplete.setdefault(key, set()).add(name)
     sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
     sources.extend(dict(r, label=r.get("label") or name, kind="relay") for name, r in relay.items())
     db = H.PR.open_db(write=False)
@@ -117,8 +126,13 @@ def build(s, relay=None, *, progress_only=False):
         pg = S.progress_of(current)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         if progress_only:
-            tasks.append(dict(key=key, state=(x or {}).get("state"), progress=pg["frac"], site=words[key]["where"] or src.get("name"),
-                              data=dict(epochs=epochs if current else None, total=total, word=words[key]["word"])))
+            state = (x or {}).get("state")
+            # Claims use their exact current placement, never keep historical progress
+            # across the unknown observation of a different generation.
+            suspect = (missing_sources | incomplete.get(key, set())) if state != proto.S_CLAIMED else ()
+            tasks.append(dict(key=key, state=state, progress=pg["frac"], site=words[key]["where"] or src.get("name"),
+                              data=dict(epochs=epochs if current else None, total=total, word=words[key]["word"]),
+                              **({"unknown_sources": suspect} if suspect else {})))
             continue
         sp = (x or {}).get("spec") or t["spec"]
         fields = sp or x or {}

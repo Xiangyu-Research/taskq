@@ -114,6 +114,44 @@ ok("queue switch off: queued tasks keep their queue state and rank, the switch s
 import health as H  # noqa: E402
 ok("progress snapshot: the hub queue not read -> nothing written", H.progress_snapshot(dict(s, taskq={"hub": None}), None) == 0)
 
+# Record the display observations exactly as the monitor pass does, in an
+# isolated database with explicit successive sample times.
+_exp_db = H.PR.open_db()
+R = O.M.store()
+secondary = keys[4]
+
+
+def _save_progress(src, at, collect=None, task=None):
+    state = dict(s, src=src, collect=collect or {})
+    if task:
+        state["taskq"] = {"hub": dict(enabled=True, tasks=[task])}
+    return O.events.snapshot(_exp_db, O.build(state, relay={}, progress_only=True), t=at)
+
+
+def _xp(task):
+    return _exp_db.execute("SELECT t,state,progress,site FROM progress WHERE key=? ORDER BY t", (task,)).fetchall()
+
+
+w0 = prog(epochs=200)
+w1 = prog(epochs=300)
+_save_progress({R: dict(tasks={C: w0, secondary: w0})}, 100)
+_save_progress({R: dict(tasks={secondary: w1}, stuck=[C])}, 101)
+ok("unknown per-task file read retains last progress while an unrelated task still advances",
+   [r[2] for r in _xp(C)] == [.2] and [r[2] for r in _xp(secondary)] == [.2, .3])
+_save_progress({}, 102, collect={R: "fixture collect unavailable"})
+_save_progress({R: dict(tasks={C: w0, secondary: w1}, errors={"@seglogs": "partial index"})}, 103)
+ok("a complete collect outage and then recovery produce no extra progress gap",
+   [r[0] for r in _xp(C)] == [100] and [r[0] for r in _xp(secondary)] == [100, 101])
+_save_progress({R: dict(tasks={secondary: w1}, errors={"@seglogs": "index only"})}, 104)
+ok("log-index issues do not stop a successful task scan from observing a removed file",
+   [r[2] for r in _xp(C)] == [.2, None])
+_save_progress({R: dict(tasks={C: w0, secondary: w1})}, 105)
+_save_progress({}, 106, collect={R: "fixture collect unavailable"},
+               task=dict(key=C, state=proto.S_CLAIMED, assigned="site-res", nice=0))
+ok("an actual claim transition during an unreadable pass records the new state without historical progress",
+   _xp(C)[-1][1:3] == (proto.S_CLAIMED, None))
+
+
 # the store's machine is also an executor: relay's record of its root has the same label as the store read directly
 _lab = (O.M.MACHINES["hub"] or {}).get("label", "hub")
 o = O.build(s, relay=dict(relay, **{_lab: dict(name="hub", time=NOW.timestamp(), tasks={}, seglogs=[])}))

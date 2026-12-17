@@ -428,8 +428,19 @@ def snapshot(db, tasks, t=None):
         "SELECT p.key,p.state,p.progress,p.site,p.data FROM json_each(?) k "
         "JOIN progress p ON p.rowid=(SELECT rowid FROM progress WHERE key=k.value ORDER BY t DESC LIMIT 1)",
         (keys,))}
-    rows = [(t, x["key"], x.get("state"), x.get("progress"), x.get("site"), json.dumps(x.get("data"), ensure_ascii=False))
-            for x in tasks if last.get(x["key"]) != (x.get("state"), x.get("progress"), x.get("site"), word(x.get("data")))]
+    rows = []
+    for x in tasks:
+        previous = last.get(x["key"])
+        current = (x.get("state"), x.get("progress"), x.get("site"), word(x.get("data")))
+        if previous == current:
+            continue
+        if (previous is not None and previous[1] is not None and previous[2] in x.get("unknown_sources", ())
+                and previous[0] == current[0] and previous[3] == current[3]
+                and (current[1] is None or current[2] != previous[2] and current[1] <= previous[1])):
+            # A failed source read cannot remove its previous observation. Do
+            # publish proven state changes and stronger independent evidence.
+            continue
+        rows.append((t, x["key"], *current[:3], json.dumps(x.get("data"), ensure_ascii=False)))
     with D.tx(db):
         db.executemany("INSERT OR REPLACE INTO progress(t, key, state, progress, site, data) VALUES(?, ?, ?, ?, ?, ?)", rows)
     return len(rows)
