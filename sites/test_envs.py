@@ -804,6 +804,31 @@ ok("failed check on this machine: .failed is one line in proto.ENV_FAILED_FMT (h
 ok("failed build: the packages stay in this machine's pkgs, hard links of the wheelhouse's (same machine)",
    os.path.samefile(f"{LD}/root/{proto.ROOT['pkgs']}/{rel}", f"{WH}/{rel}"))
 open(f"{LD}/specs/tiny.check.py", "w").write(SAVE_CHECK)
+# A cache entry with valid size and modification time but different content must not be reused forever.
+cached = f"{LD}/root/{proto.ROOT['pkgs']}/{rel}"
+source = f"{WH}/{rel}"
+source_id = os.stat(source)
+good = open(source, "rb").read()
+tmp_cache = cached + ".substitute"
+with open(tmp_cache, "wb") as f:
+    f.write(bytes([good[0] ^ 1]) + good[1:])
+os.replace(tmp_cache, cached)
+os.utime(cached, ns=(source_id.st_atime_ns, source_id.st_mtime_ns))
+rc, out = E.build("toff", "tiny")
+ok("a rejected executor cache entry with unchanged metadata is discarded but its source stays intact",
+   rc == 1 and "does not match its sha256" in out and not os.path.exists(cached)
+   and open(source, "rb").read() == good, (rc, out))
+rc, out = E.build("toff", "tiny")
+ok("the next ordinary build retransfers the discarded package and succeeds", rc == 0
+   and E.states("toff")["tiny"] == "ok", (rc, out))
+# Replacing just the cleanup command leaves the complete generated build and publish path in use.
+script = E.build_script("toff", "tiny", store=WH, drop=True)
+script = script.replace('xargs -r -d', 'false -r -d')
+proc = subprocess.run(["bash"], input=script, capture_output=True, text=True)
+ok("post-publication package cleanup failure warns without changing the successful environment",
+   proc.returncode == 0 and "could not remove some cached packages" in proc.stderr + proc.stdout
+   and E.states("toff")["tiny"] == "ok" and not os.path.exists(f"{LD}/root/state/envs/tiny.failed"),
+   (proc.returncode, proc.stderr + proc.stdout))
 hb = "0" * 64  # content does not match the hash in the lock
 os.makedirs(f"{WH}/00", exist_ok=True)
 shutil.copy(whl, f"{WH}/00/{hb}")
@@ -814,6 +839,8 @@ st = E.states("toff")["tiny"]
 ok("package hash mismatch → the build stops at that package's sha256 check, nothing built or installed, the old env stays in use",
    rc == 1 and f"package {wpk['fn']} does not match its sha256" in out and st == proto.ENV_STATE["failed"]
    and not glob.glob(f"{LD}/root/envs/tiny-{E.vhash('tiny', 'default')[:12]}") and os.path.isfile(f"{LD}/root/envs/tiny/.activate"), (rc, st, out))
+ok("a damaged source wheelhouse entry is not removed by the executor's verification",
+   os.path.isfile(f"{WH}/00/{hb}") and not os.path.exists(f"{LD}/root/{proto.ROOT['pkgs']}/00/{hb}"))
 restore(PX)
 del M.MACHINES["toff"]
 

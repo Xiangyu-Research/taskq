@@ -261,7 +261,10 @@ def _prepare(name, env, v, store, drop, owner=None):
          '  s="$BL/${h:0:2}/$h"\n'
          '  if [[ ! -f $s ]]; then echo "missing package $fn ($s)"; exit 1; fi\n'
          '  c=$(sha256sum < "$s")\n'
-         '  if [[ ${c%% *} != "$h" ]]; then echo "package $fn does not match its sha256 ($s)"; exit 1; fi\n'
+         '  if [[ ${c%% *} != "$h" ]]; then\n'
+         '    echo "package $fn does not match its sha256 ($s)"\n'
+         + ('    rm -f -- "$s" || echo "could not discard the invalid executor package $fn" >&2\n' if drop else "")
+         + '    exit 1\n  fi\n'
          '  ln -f "$s" "$T/$k/$fn" 2>/dev/null || ln -sf "$s" "$T/$k/$fn"\n'
          '  echo "$s" >> "$T/used"\n'
          '  if [[ $k == pkgs ]]; then echo "file://$T/pkgs/$fn#$md5" >> "$T/explicit.txt"; fi\n'
@@ -295,7 +298,7 @@ def _prepare(name, env, v, store, drop, owner=None):
           f'echo "$H" > "$SD/$N{MK["ok"]}.tmp.$$"', f'mv -f "$SD/$N{MK["ok"]}.tmp.$$" "$SD/$N{MK["ok"]}"',
           'echo "== $(date "+%F %T") $N built and checked"']
     if drop:
-        L += ['xargs -r -d "\\n" rm -f < "$T/used"']
+        L += ['xargs -r -d "\\n" rm -f -- < "$T/used" || echo "warning: could not remove some cached packages" >&2']
     return "\n".join(L) + "\n", lk, h
 
 
