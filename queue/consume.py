@@ -84,8 +84,17 @@ def procs():
     return ((p, _pst(st)) for p, st in C.proc_scan())
 
 
+def session_state(sid):
+    if not sid:
+        return False
+    try:
+        return any(int(st[3]) == sid and st[0] != "Z" for _, st in C.proc_scan(strict=True))
+    except (OSError, ValueError):
+        return None
+
+
 def session_alive(sid):
-    return bool(sid) and any(st[3] == sid and st[0] != "Z" for _, st in procs())
+    return session_state(sid) is not False
 
 
 def tree(pid):
@@ -814,14 +823,16 @@ class Worker:
             self.sid_of(r)
             if not ended or r.sid_fd is not None:
                 continue
-            if not session_alive(r.sid):
+            live = session_state(r.sid)
+            if live is False:
                 self.close_run(r, now)
-            elif not r.stalled:
+            elif live and not r.stalled:
                 self.detach(r, now)
         for r in self.following():
             if not self.alive(r):
                 self.close_run(r, now)
-            elif r.stalled and now - r.stalled >= self.STOP_WAIT:
+            elif r.stalled and now - r.stalled >= self.STOP_WAIT and (
+                    not self.ended(r) or session_state(r.sid) is True):
                 self.stop_tree(r, signal.SIGKILL)
 
     def close_run(self, r, now):

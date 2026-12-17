@@ -174,6 +174,18 @@ with patch.object(w, "tq", side_effect=[1, C.X["lost"]]) as calls, patch.object(
        not w.record_exit("release", "fixture/key", "--failed", "fixture", token="fixture")
        and [c.args[0] for c in calls.call_args_list] == ["release", "beat"] and excl.called)
 
+pending_session = C.Run(9913, "fixture/scan-unavailable", sid=9913, token="fixture")
+w.runs = {pending_session.pid: pending_session}
+with (patch.object(C.C, "proc_scan", side_effect=OSError("fixture proc unavailable")),
+      patch.object(w, "ended", return_value=True), patch.object(w, "sid_of"),
+      patch.object(w, "close_run") as close, patch.object(w, "detach") as detach):
+    w.reap(1000)
+    ok("unavailable process observation is not proof of exit; keep the slot and lease",
+       C.session_state(9913) is None and w.alive(pending_session) and not close.called and not detach.called)
+    with patch.object(C.C, "proc_scan", return_value=iter([])):
+        w.reap(1000)
+        ok("a readable empty process result can settle the exiting wrapper", close.called)
+
 from types import SimpleNamespace  # noqa: E402
 del w.tq  # restore the normal subprocess command path
 w.FAIL_WINDOW = 3600

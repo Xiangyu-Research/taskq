@@ -295,27 +295,44 @@ def rel_under(r, depth=1):
     return n
 
 
-def proc_stat(pid):
-    """The fields of /proc/<pid>/stat after the command name, as strings: [0] state, [1] parent pid, [2] process group, [3] session,
-    [19] start time in clock ticks since boot; None when there is no such process."""
+def proc_stat(pid, *, strict=False):
+    """A process stat row, or None if no such process; strict distinguishes other failures."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             _, sep, rest = f.read().rpartition(")")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
     except OSError:
+        if strict:
+            raise
         return None
     r = rest.split()
-    return r if sep and len(r) > 19 else None
+    if sep and len(r) > 19:
+        return r
+    if strict:
+        raise ValueError("incomplete process status")
+    return None
 
 
-def proc_scan():
-    """Every process in /proc -> (pid, proc_stat fields) one by one; zombies included."""
+def proc_scan(*, strict=False):
+    """Every readable process in /proc; strict reports incomplete scans of this account."""
     try:
         names = os.listdir("/proc")
     except OSError:
+        if strict:
+            raise
         return
     for n in names:
         if n.isdigit():
-            st = proc_stat(n)
+            try:
+                st = proc_stat(n, strict=True) if strict else proc_stat(n)
+            except PermissionError:
+                try:
+                    if os.stat(f"/proc/{n}").st_uid != os.geteuid():
+                        continue  # a hidden process from another account cannot be this worker's session
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                raise
             if st:
                 yield int(n), st
 
