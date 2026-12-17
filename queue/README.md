@@ -545,7 +545,10 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
      the hub checks they are all there and adds the task to that queue);
    - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
    - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
-     backup machine; release only after success);
+     backup machine; release only after success unless the selected backup was explicitly paused). A newly fetched result
+     carries an acknowledgement of its exact placement and file listing, written by the Store after durable publication.
+     Lost replies replay that receipt rather than republishing the same result. A legacy Store that cannot acknowledge the
+     generation must update its bundle before the executor's copy is dropped;
    - failed there: keep the claim and follow the retry policy (see "Failures" below): `forget` there once its wait has passed, or report
      it; `forget` at once when `taskq retry` was asked after the failure ended (`EV_RETRY_CLEAR` later than the failure record's time;
      not counted as an automatic retry); a failure record there that the hub queue does not have yet and that no such `taskq retry`
@@ -987,7 +990,10 @@ env's standalone Python (the newest release that has the asked version) also run
 newest conda-forge package) solves it, capped at `glibc_floor`. Executors build offline: the hub pushes the locked files into that root's
 `pkgs/` (`<first two>/<sha256>`), and the build checks each file's sha256 before it unpacks the standalone Python and runs its
 `pip install --no-index --require-hashes`, makes a venv on the base env, or runs `micromamba create --offline`; once the env is built
-and checked, the packages it used are removed from `pkgs/` (a failed build keeps them for the next try).
+and checked, the packages it used are removed from `pkgs/` (a failed build keeps them for the next try, except for a cached
+package confirmed to have a wrong checksum). Foreground and queued builds share an executor-wide reservation before package
+transfer. An unconfirmed transfer or build termination leaves that reservation in place: confirm the former owner is no longer
+writing before manually recovering an interrupted reservation. A cleanup warning after publication does not invalidate the environment.
 A pip package with no usable wheel is an error unless `--build-sdist` is given: building a wheel from its source package runs the
 package's setup code on the hub. Only pure-Python (`none-any`) wheels built that way are kept (`wheelhouse/built/`), and later locks
 use them without the flag.

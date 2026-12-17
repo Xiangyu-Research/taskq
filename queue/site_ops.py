@@ -756,6 +756,26 @@ def place(src, D, written, sp, links=()):
     W.commit_markers(D, data, moved + [r for r, _ in links] + markers, markers, publish)
 
 
+def durable_result_receipt(path, record):
+    """Acknowledge only after both the receipt's body and its directory entry are durable."""
+    C.atomic_write(path, json.dumps(record), mode=0o600)
+    flush_result_receipt(path)
+
+
+def flush_result_receipt(path):
+    folder = os.path.dirname(path)
+    C.fsync_paths([path, folder, os.path.dirname(folder)])
+
+
+def read_result_receipt(path):
+    check_inbox(path)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def op_pull(A):
     """frm: executor; spec; items [[relative path, bytes, mtime ns]], links [[relative path, target relative to the data dir]]:
     outputs listed by list over there → fetch into .relay_in/<safe key> under the store data dir (skip files from a previous
@@ -776,8 +796,41 @@ def op_pull(A):
     off = [r for r in want if not S.owns(o, r)]
     if off:
         raise Bad(f"files listed for {sp['key']} are not its results: {off[:3]}")
+    token = A.get("token")
+    signature = proto.result_receipt(token, A["frm"], sp, A["items"], A["links"]) if token else None
+    # Keep one receipt per task and Store, rather than one permanent file per attempt.
+    receipt_id = hashlib.sha256(json.dumps([D, sp["key"]]).encode()).hexdigest()
+    if os.environ.get("TASKQ_ROOT"):
+        receipt_dir = os.path.join(root(), proto.ROOT["state"], "result-receipts")
+    else:
+        receipt_dir = os.path.join(D, ".relay-receipts")
+    receipt_path = os.path.join(receipt_dir, receipt_id + ".json")
+    paths = [os.path.join(D, r) for r in (want.keys() | dict(links).keys())]
+
+    def already_published():
+        record = read_result_receipt(receipt_path)
+        if not isinstance(record, dict) or not isinstance(record.get("result"), dict):
+            return None
+        if record["result"].get("receipt") != signature:
+            return None
+        try:
+            if marker_identity(D, paths) != record.get("observed"):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        # A crash or fsync error may leave a readable but unconfirmed receipt.
+        flush_result_receipt(receipt_path)
+        return record["result"]
+
+    if signature:
+        with result_lock(D):
+            if result := already_published():
+                return result
     troot = reach(A["frm"])
-    inbox = os.path.join(D, proto.RELAY_INBOX, proto.safe(sp["key"]))
+    name = proto.safe(sp["key"])
+    if token:
+        name += "." + hashlib.sha256(token.encode()).hexdigest()
+    inbox = os.path.join(D, proto.RELAY_INBOX, name)
     out = inbox + ".real"
     check_inbox(out)
     fetch(T, A["frm"], f"{troot}/{proto.ROOT['data']}", inbox, want)
@@ -786,11 +839,22 @@ def op_pull(A):
     written = task_call(N.import_, sp, inbox, out, D, links=[r for r, _ in links])
     if set(written) != set(want):
         raise Bad(f"{sp['key']}: fetched inventory differs from the executor listing, not publishing")
+    result = dict(files=len(written), links=len(links))
     with result_lock(D):
-        place(out, D, written, sp, links)
+        if signature and (committed := already_published()):
+            result = committed
+        else:
+            place(out, D, written, sp, links)
+            if signature:
+                check_inbox(receipt_path)
+                # Removing staging links can change the ctime of the published inode.
+                for d in (inbox, out):
+                    shutil.rmtree(d, ignore_errors=True)
+                result["receipt"] = signature
+                durable_result_receipt(receipt_path, dict(result=result, observed=marker_identity(D, paths)))
     for d in (inbox, out):
         shutil.rmtree(d, ignore_errors=True)
-    return dict(files=len(written), links=len(links))
+    return result
 
 
 def check_inbox(inbox):
@@ -838,7 +902,7 @@ def pull_ws(A, D, sp, S, T):
     def digest(contents):
         return hashlib.sha256(json.dumps(contents, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    signature = digest([token, frm, sp, sorted(A["items"]), sorted(A["links"])]) if token else None
+    signature = proto.result_receipt(token, frm, sp, A["items"], A["links"]) if token else None
     receipt_path = os.path.join(ws, proto.WS_RECEIPT)
 
     def identities():
@@ -853,10 +917,11 @@ def pull_ws(A, D, sp, S, T):
                     last = json.load(f)
                 if (last.get("digest") == signature and (sent is None or last.get("sent") == digest(sent))
                         and last.get("markers") == identities()):
+                    flush_result_receipt(receipt_path)
                     if sent is not None:
                         os.unlink(os.path.join(ws, proto.WS_SENT))
                     shutil.rmtree(os.path.join(ws, proto.WS_IN), ignore_errors=True)
-                    return last["result"]
+                    return dict(last["result"], receipt=signature)
             except (FileNotFoundError, ValueError, AttributeError, KeyError):
                 pass
     if sent is None:
@@ -921,9 +986,11 @@ def pull_ws(A, D, sp, S, T):
                   links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
                   deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
 
+    if signature:
+        result["receipt"] = signature
+
     def receipt():
-        C.atomic_write(receipt_path, json.dumps(dict(digest=signature, sent=digest(sent), markers=identities(), result=result)), mode=0o600)
-        C.fsync_paths([receipt_path, os.path.dirname(receipt_path)])
+        durable_result_receipt(receipt_path, dict(digest=signature, sent=digest(sent), markers=identities(), result=result))
 
     with result_lock(D), lock(root()):
         if W.read_sent(ws) != sent:

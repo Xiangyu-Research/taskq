@@ -50,6 +50,16 @@ def fetch_receipt(name, key, token, staged, *, confirmed=False):
     update_state(set_receipt, "keys")
 
 
+def orphan_receipt(name, key, placement, proof=None):
+    """An orphan receipt is keyed to its exact placement, independently of job-history retention."""
+    def update(st):
+        row = keys_of(st, name).get(key)
+        if placement_id(name, key, row) != placement:
+            raise RelayError(f"{key}: the orphan placement changed before its receipt")
+        row["orphan_receipt"] = dict(placement=placement, proof=proof)
+    update_state(update, "keys")
+
+
 def uncertain_results(tasks, jobs, placements):
     """A visible Store marker is not a confirmed result when this placement's fetch is pending."""
     queue = {t["key"]: t for t in tasks}

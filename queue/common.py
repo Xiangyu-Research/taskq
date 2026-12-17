@@ -586,6 +586,13 @@ def format_problem(path=None, fresh=False):
             "(an older bundle or checkout cannot run on it)")
 
 
+def backup_paused():
+    """Whether the selected archive destination was explicitly paused by the operator."""
+    M = _cfg().mtab()
+    selected = next((b for b in M.backups() if b != M.hub()), None)
+    return selected is not None and bool(M.paused(selected))
+
+
 def backup_down(ok=None):
     """A backup machine (role backup in machines.py) is paused (taskq pause) or unreachable this pass (ok: the snapshot's
     s["ok"]) -> the reason; usable -> None. When unreachable, do not queue archives so queued ones do not all fail and stick."""

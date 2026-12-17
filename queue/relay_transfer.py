@@ -516,22 +516,34 @@ def fetch(name, key, say=print, token=None, *, placement=None):
             raise RelayError(f"{key}: results belong to a previous claim")
         if record:
             ST.fetch_receipt(name, key, *record)
-    try:
-        with contextlib.ExitStack() as guard:
-            if placement:
-                guard.enter_context(target_lock(name))
-                current = ST.keys_of(ST.load_state("keys"), name).get(key)
-                if ST.placement_id(name, key, current) != placement or taskq.claim_info(key) is not None:
-                    raise RelayError(f"{key}: the orphan placement changed while listing results")
+    with contextlib.ExitStack() as guard:
+        if placement:
+            guard.enter_context(target_lock(name))
+            current = ST.keys_of(ST.load_state("keys"), name).get(key)
+            if ST.placement_id(name, key, current) != placement or taskq.claim_info(key) is not None:
+                raise RelayError(f"{key}: the orphan placement changed while listing results")
+            ST.orphan_receipt(name, key, placement)
+        try:
             r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token or placement),
                             timeout=proto.MOVE_TIMEOUT, say=say)
-    except RuntimeError as e:
-        raise RelayError(f"could not fetch {key} to the store: {e}") from None
-    if (not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("files", "links"))
-            or not isinstance(r.get("deleted", []), list) or not isinstance(r.get("conflicts", []), list)
-            or any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[1], str)
-                   for pair in r.get("conflicts", []))):
-        raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
+        except RuntimeError as e:
+            raise RelayError(f"could not fetch {key} to the store: {e}") from None
+        if (not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("files", "links"))
+                or not isinstance(r.get("deleted", []), list) or not isinstance(r.get("conflicts", []), list)
+                or any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[1], str)
+                       for pair in r.get("conflicts", []))):
+            raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
+        proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"]) if token or placement else None
+        if proof and r.get("receipt") != proof:
+            raise RelayError(f"{key}: the Store did not confirm the exact result inventory and generation; update its bundle before retrying")
+        if placement:
+            if S.archive_of(real) and not C.backup_paused():
+                backed_up = RM.store_op("archive", dict(spec=S.sendable(real)), timeout=proto.MOVE_TIMEOUT, say=say)
+                if backed_up is not True:
+                    raise RelayError(f"{key}: the Store did not confirm the backup before orphan cleanup")
+            if taskq.claim_info(key) is not None:
+                raise RelayError(f"{key}: the task was reassigned before its orphan receipt; retaining the executor copy")
+            ST.orphan_receipt(name, key, placement, proof)
     if record:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, *record, confirmed=True)
@@ -551,7 +563,8 @@ def archive(key, say=print, *, token=None):
     check_claim(name, key, token)
     k = ST.keys_of(ST.load_state("keys"), name).get(key) if token and name else None
     placement = (k.get("claim_token"), k.get("staged")) if k is not None else None
-    RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=proto.MOVE_TIMEOUT, say=say)
+    if RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=proto.MOVE_TIMEOUT, say=say) is not True:
+        raise RelayError(f"{key}: the Store did not confirm the backup")
     if placement is not None and placement[0] == token:
         check_claim(name, key, token)
 

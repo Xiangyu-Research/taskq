@@ -353,6 +353,15 @@ def test_plan():
             assert (", archived" if archive else "not archived") in acts[-1]["why"]
     ok("store done: release after fetch and optional archive, retaining the claim while busy or on failure")
 
+    required = S0([mtask(K, "done", claim_token="current", spec=dict(archive=True))])
+    with patched(relay.C, backup_paused=lambda: False, backup_down=lambda *_: "backup temporarily unreachable"):
+        acts, _ = relay.plan(required, NAME, RS(), st)
+        assert ops(acts) == [("beat", K)], acts
+    with patched(relay.C, backup_paused=lambda: True, backup_down=lambda *_: "backup explicitly paused"):
+        acts, _ = relay.plan(required, NAME, RS(), st)
+        assert ops(acts) == [("drop", K), ("release", K)], acts
+    ok("only an explicit backup pause waives the archive; an unreachable destination retains executor results")
+
     rec = dict(claim_token="current", staged=1000)
     state = dict(keys={NAME: {K: rec}})
     snapshot = S0([mtask(K, "done", claim_token="current", spec=dict(archive=True))])
@@ -363,6 +372,7 @@ def test_plan():
         attempts.append(op)
         if len(attempts) == 1:
             raise OSError("backup fixture unavailable")
+        return True
 
     sp = dict(key=K)
     with (patched(RT.ST, load_state=lambda *fields: state, update_state=lambda fn, *fields: fn(state)),
@@ -396,7 +406,8 @@ def test_plan():
     from contextlib import nullcontext
     local = dict(key=K, out="fixture-data")
     receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10)}})
-    consume = iter(({}, {"files": 1, "links": 0}))
+    consume = iter(({}, {"files": 1, "links": 0}, {"files": 1, "links": 0,
+                    "receipt": proto.result_receipt("current", NAME, local, [], {})}))
     with (patched(RT.ST, load_state=lambda *fields: receipt, update_state=lambda fn, *fields: fn(receipt)),
           patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME), Lock=nullcontext),
           patched(RT, lookup=lambda _: local),
@@ -406,9 +417,37 @@ def test_plan():
         with raises(RT.RelayError):
             RT.fetch(NAME, K, token="current", say=lambda _: None)
         assert receipt["keys"][NAME][K]["fetch_status"] == "pending"
+        with raises(RT.RelayError):
+            RT.fetch(NAME, K, token="current", say=lambda _: None)
+        assert receipt["keys"][NAME][K]["fetch_status"] == "pending"
         RT.fetch(NAME, K, token="current", say=lambda _: None)
         assert receipt["keys"][NAME][K]["fetch_status"] == "confirmed"
     ok("fetch leaves a pending receipt after a malformed acknowledgement and confirms only a validated reply")
+
+    orphan_spec = dict(local, archive=True)
+    orphan = dict(keys={NAME: {K: dict(claim_token="old", staged=10)}})
+    identifier = ST.placement_id(NAME, K, orphan["keys"][NAME][K])
+    proof = proto.result_receipt(identifier, NAME, orphan_spec, [], [])
+    calls = []
+
+    def orphan_store(op, *args, **kw):
+        calls.append(op)
+        if op == "pull":
+            return dict(files=1, links=0, receipt=proof)
+        return calls.count("archive") > 1
+
+    with (patched(RT.ST, load_state=lambda *fields: orphan, update_state=lambda fn, *fields: fn(orphan)),
+          patched(RT.taskq, claim_info=lambda _: None, Lock=nullcontext), patched(RT, lookup=lambda _: orphan_spec,
+          target_lock=lambda *a, **kw: nullcontext(True)), patched(RT.C, backup_paused=lambda: False),
+          patched(RT.S, outputs=lambda _: dict(outs=["fixture-data"]), sendable=lambda s: s),
+          patched(RT.RM, op=lambda *a, **kw: dict(done=True, bad=[], items=[], links=[]), store_op=orphan_store)):
+        with raises(RT.RelayError):
+            RT.fetch(NAME, K, placement=identifier, say=lambda _: None)
+        assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=None)
+        RT.fetch(NAME, K, placement=identifier, say=lambda _: None)
+        assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=proof)
+        assert calls == ["pull", "archive", "pull", "archive"], calls
+    ok("an orphan result is never released on Store publication alone when backup confirmation is required")
 
     import events
     quiet = dict(retries=lambda k, site, now=None, **kwargs: [], failures=lambda site, since: {})
@@ -685,7 +724,7 @@ def test_plan():
             ([fj("done", id=9)], [("fetch", K)]),  # unbound history is not proof
             ([dict(fj("done", id=9), placement="older")], [("fetch", K)]),
             ([dict(fj("done", id=9), placement=placed_id, to=None)], [("fetch", K)]),
-            ([dict(fj("done", id=9), placement=placed_id)], [] if mt else [("drop", K)]),
+            ([dict(fj("done", id=9), placement=placed_id)], [("fetch", K)]),
         ]:
             acts, stuck = relay.plan(S0(mt, jobs), NAME, RS(rtask(A, "done")), sst)
             assert ops(acts) == expected and not stuck, (mt, jobs, acts, stuck)
@@ -695,6 +734,15 @@ def test_plan():
         assert ops(acts) == [] and not stuck, (mt, acts, stuck)
     acts, stuck = relay.plan(S0([mtask(K, "done", "other")]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [("drop", K)] and not stuck, (acts, stuck)
+    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    assert ops(acts) == [("fetch", K)], acts
+    sst["keys"][NAME][K]["orphan_receipt"] = dict(placement="older", proof="fixture")
+    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    assert ops(acts) == [("fetch", K)], acts
+    sst["keys"][NAME][K]["orphan_receipt"] = dict(placement=placed_id, proof="fixture")
+    acts, stuck = relay.plan(S0([], []), NAME, RS(rtask(A, "done")), sst)
+    assert ops(acts) == [("drop", K)] and acts[0]["placement"] == (
+        sst["keys"][NAME][K].get("claim_token"), sst["keys"][NAME][K]["staged"]), acts
     acts, stuck = relay.plan(S0([mtask(K, "claimed", "other")], [dict(fj("done", id=9, ended=time.time() - proto.FETCH_LATE - 60), placement=placed_id)]), NAME, RS(rtask(A, "done")), sst)
     assert ops(acts) == [] and "still does not see it as done" in stuck[f"relayfetch:{K}"]["msg"], (acts, stuck)
     ok("finished over there but no longer assigned to it in the hub queue (released, reassigned or removed): fetch first, drop only once the "
@@ -2013,6 +2061,26 @@ def test_e2e():
             RT.fetch(NAME, "D999_zz/tr/0", say=lambda m: None)
     ok("fetch of a key gone from the hub queue and the experiment table: fetched by the recipe and params it was sent with; no staging record either → Gone")
 
+    static = S.outputs(sp)
+    listed = RT.RM.op(NAME, "list", dict(static, out=sp["out"], key=sp["key"], inputs=ST.files_of(
+        ST.keys_of(ST.load_state("keys"), NAME)[sp["key"]])))
+    request = dict(frm=NAME, spec=sp, items=listed["items"], links=listed["links"], token="result-fixture-a")
+    first = RT.RM.store_op("pull", request)
+    want = proto.result_receipt(request["token"], NAME, sp, listed["items"], listed["links"])
+    marker = os.path.join(out, "final.ckpt")
+    first_stat = os.stat(marker)
+    assert first["receipt"] == want and RT.RM.store_op("pull", request) == first
+    assert (os.stat(marker).st_ino, os.stat(marker).st_ctime_ns) == (first_stat.st_ino, first_stat.st_ctime_ns)
+    ok("a new process replays the durable Store receipt instead of publishing this inventory twice")
+    os.remove(marker)
+    assert RT.RM.store_op("pull", request) == first and open(marker, "rb").read() == b"ck"
+    ok("a receipt whose observed output no longer exists makes a regular fetch publish anew")
+    next_request = dict(request, token="result-fixture-b")
+    second = RT.RM.store_op("pull", next_request)
+    assert second["receipt"] != first["receipt"] and second["receipt"] == proto.result_receipt(
+        next_request["token"], NAME, sp, listed["items"], listed["links"])
+    ok("the same result listing for another placement receives independent durable confirmation")
+
     relay.write_status(NAME, relay.remote_status(NAME), ST.load_state())
     st = HS.sites()[NAME]
     assert sp["key"] in st["tasks"] and st["tasks"][sp["key"]]["final"], st
@@ -2425,14 +2493,16 @@ def test_env_remote():
     EV = relay.EV
     with mpatch(NAME, envs={"base": ("spec", "cu128")}):
         h = EV.vhash("base", "cu128")
-        r = EV.mark(NAME, "base", h, "reserve", need=1)
+        assert EV.mark(NAME, "base", h, "reserve", need=1).get("owner_required")
+        owner = "e" * 32
+        r = EV.mark(NAME, "base", h, "reserve", need=1, owner=owner)
         sd = os.path.join(RROOT, proto.ROOT["envs_ok"])
         assert r["ok"] and open(os.path.join(sd, "base.building")).read().split()[0] == h, r
         rs = relay.remote_status(NAME)
         assert rs["envs_st"]["base"]["building"].startswith(h) and not rs["envs_st"]["base"]["active"] and rs["now"] > 0, rs["envs_st"]
-        EV.mark(NAME, "base", h, "clear")
+        EV.mark(NAME, "base", h, "clear", owner=owner)
         assert not os.path.exists(os.path.join(sd, "base.building"))
-        r = EV.mark(NAME, "base", h, "reserve", need=10 ** 18)
+        r = EV.mark(NAME, "base", h, "reserve", need=10 ** 18, owner=owner)
         fl = open(os.path.join(sd, "base.failed")).read().split()
         assert not r["ok"] and fl[0] == h and fl[2] == "nospace" and not os.path.exists(os.path.join(sd, "base.building")), (r, fl)
         rs = relay.remote_status(NAME)

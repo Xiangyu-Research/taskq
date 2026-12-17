@@ -199,6 +199,16 @@ ABS = "abs"                   # a path outside the store data dir sits under <da
 SAFE = "__"
 
 
+def result_receipt(token, site, spec, items, links):
+    """Stable identity for this generation, result specification and listed inventory."""
+    import hashlib
+    import json
+
+    fields = [token, site, spec, sorted(items), sorted(links)]
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def safe(key):
     """key -> filename (claim records, stops, part logs)."""
     return key.replace("/", SAFE)

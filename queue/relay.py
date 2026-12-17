@@ -278,22 +278,17 @@ def plan(s, name, rs, st, now=None):
     def act(op, key, **data):
         return dict(op=op, key=key, **data)
 
-    def fetched(steps, key, since, kept, placement=None):
-        if placement:
-            phase, job = history.status(FETCH, key, since, now, placement)
-            if phase is Phase.STUCK:
-                complaint(FETCH, job, key, kept)
-        else:
-            phase, job = transfer(FETCH, key, since, kept)
+    def fetched(steps, key, since, kept):
+        phase, job = transfer(FETCH, key, since, kept)
         if phase is Phase.START:
-            steps.append(act(FETCH.op, key, **({"placement_id": placement} if placement else {})))
+            steps.append(act(FETCH.op, key))
         elif phase is Phase.DONE:
             return job
         return None
 
     def late(key, ft):
         if now - ft["ended"] > proto.FETCH_LATE:
-            stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched and archived successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
+            stuck[alert_id("relayfetch", key)] = alert(f"{key} on {L} was fetched successfully ({M.hub()} job {ft['id']}), but {M.hub()} still does not see it as done;"
                                                        f" check the result dir on {M.hub()}", machine=name, step="late", job=ft["id"])
 
     def placed_done(t, k, since, steps):
@@ -319,7 +314,7 @@ def plan(s, name, rs, st, now=None):
             return [beat]
         archived = (at is not None and at["state"] == "done"
                     or bool(token and k and k.get("claim_token") == k.get("archived_token") == token))
-        if not archived and S.archive_of(t.get("spec") or {}):
+        if not archived and S.archive_of(t.get("spec") or {}) and not C.backup_paused():
             if failed(at):
                 complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
                 return [beat]
@@ -429,12 +424,22 @@ def plan(s, name, rs, st, now=None):
                 if not placement:
                     stuck[alert_id("site", name, "orphan", key)] = alert(f"{key} on {L} has no verifiable placement; retaining its results")
                     return
-                ft = fetched(steps, key, k["staged"], f"its results stay on {L}", placement)
-                if ft:
-                    if m is None:
-                        steps.append(act("drop", key))
-                    else:
-                        late(key, ft)
+                receipt = k.get("orphan_receipt") or {}
+                confirmed = receipt.get("placement") == placement and bool(receipt.get("proof"))
+                phase, job = history.status(FETCH, key, k["staged"], now, placement)
+                if phase is Phase.WAIT:
+                    return
+                if confirmed and m is None:
+                    steps.append(act("drop", key, placement=(k.get("claim_token"), k["staged"])))
+                elif confirmed and job is not None and phase is Phase.DONE:
+                    late(key, job)
+                elif not confirmed and phase in (Phase.START, Phase.DONE):
+                    steps.append(act(FETCH.op, key, placement_id=placement))
+                elif phase is Phase.STUCK:
+                    complaint(FETCH, job, key, f"its results stay on {L}")
+        elif ast == "done" and (receipt := k.get("orphan_receipt")) and not receipt.get("proof"):
+            stuck[alert_id("site", name, "orphan", key)] = alert(
+                f"{key} on {L} has a pending receipt but a newer queue state; retaining its results")
         elif m is None or m["state"] == "done" or m.get("worker") and m["worker"] != name:
             steps.append(act("drop", key))
         elif ast != "stopped":
