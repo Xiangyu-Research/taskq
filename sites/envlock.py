@@ -616,6 +616,9 @@ class Locker:
         out["created"] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
         p = M.lock_path(env, variant)
         EV.validate_lock(env, variant, out, os.path.basename(p))
+        why = M.lock_stale(env, variant, lock=out, yml=yml)
+        if why:
+            raise LockError(why)
         C.atomic_write(p, lock_text(out))
         return p, out
 

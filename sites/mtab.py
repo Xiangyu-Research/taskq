@@ -313,7 +313,15 @@ def lock_variants(env):
     return sorted(out)
 
 
-def lock_stale(env, variant="default", _depth=0, *, lock=None, yml=None):
+MAX_BASE_CHAIN = 64
+ENV_LABEL = re.compile(r"[A-Za-z0-9._+!-]+")
+
+
+def base_label(x):
+    return isinstance(x, str) and x not in (".", "..") and bool(ENV_LABEL.fullmatch(x))
+
+
+def lock_stale(env, variant="default", *, lock=None, yml=None, _seen=()):
     """Why this variant's lock no longer describes what it was made from → str; None when it does (or there is no lock): the
     spec changed after locking (spec_sha256), or for a venv the base's lock is not the one it was locked on (its base entry's
     lock_sha256) or is itself stale. Building from a stale lock would build the old env under the new hash."""
@@ -325,15 +333,22 @@ def lock_stale(env, variant="default", _depth=0, *, lock=None, yml=None):
     if yml is None or d.get("spec_sha256") != hashlib.sha256(yml).hexdigest():
         return f"{fn} is from an older {env}.yml ({env}.yml changed after locking); {again}"
     b = d.get("base")
-    if isinstance(b, dict) and b.get("name") and _depth < 5:
-        bv = b.get("variant") or variant
-        bl = read_lock(lock_path(b["name"], bv))
-        if bl is None or hashlib.sha256(lock_bytes(bl)).hexdigest() != b.get("lock_sha256"):
-            return f"{fn} was locked on another lock of its base {b['name']} ({b['name']} was locked again since); {again}"
-        why = lock_stale(b["name"], bv, _depth + 1, lock=bl)
-        if why:
-            return f"{fn}: its base's lock is stale ({why})"
-    return None
+    if b is None:
+        return None
+    bv = b.get("variant") or variant
+    bn = b.get("name")
+    if not (base_label(bn) and base_label(bv)):
+        return f"{fn} has an invalid base name or variant; {again}"
+    chain = (*_seen, (env, variant))
+    if (bn, bv) in chain:
+        return f"{fn} has a cycle in its base lock chain; {again}"
+    if len(chain) >= MAX_BASE_CHAIN:
+        return f"{fn} exceeds the {MAX_BASE_CHAIN}-environment base lock limit; {again}"
+    bl = read_lock(lock_path(bn, bv))
+    if bl is None or hashlib.sha256(lock_bytes(bl)).hexdigest() != b.get("lock_sha256"):
+        return f"{fn} was locked on another lock of its base {bn} ({bn} was locked again since); {again}"
+    why = lock_stale(bn, bv, lock=bl, _seen=chain)
+    return f"{fn}: its base's lock is stale ({why})" if why else None
 
 
 def locked_hash(yml, lock):
@@ -341,7 +356,7 @@ def locked_hash(yml, lock):
     return hashlib.sha256(yml + lock_bytes(lock)).hexdigest()
 
 
-def spec_hash(env, variant="default", _depth=0):
+def spec_hash(env, variant="default", _seen=()):
     """What env is built from, as a sha256 (.ok records it, readiness compares it): the bytes of <env>.yml + the canonical
     bytes of this variant's lock. Without a lock nothing pins the rest, so the variant counts too (unless default) and, for a
     venv (base in the spec), the hashes of its base (default and every locked variant). A venv with a stale lock (lock_stale)
@@ -351,31 +366,50 @@ def spec_hash(env, variant="default", _depth=0):
     if yml is None:
         return None
     lk = read_lock(lock_path(env, variant))
-    b = _base_in(yml.decode("utf-8", "replace"))
+    chain = (*_seen, (env, variant))
+    if len(chain) > MAX_BASE_CHAIN or (env, variant) in _seen:
+        return None
     if lk is not None:
-        if not b or _depth >= 5 or not lock_stale(env, variant, lock=lk, yml=yml):
+        why = lock_stale(env, variant, lock=lk, yml=yml)
+        if not why:
             return locked_hash(yml, lk)
         h = hashlib.sha256(yml + lock_bytes(lk))
-        variants = [(lk.get("base") or {}).get("variant") or variant]
+        base = lk.get("base") or {}
+        b = base.get("name")
+        variants = [base.get("variant") or variant]
+        if b:
+            h.update(b"\0stale base")
     else:
         h = hashlib.sha256(yml)
         if variant != "default":
             h.update(f"\0variant {variant}".encode())
-        variants = ["default"] + [x for x in lock_variants(b) if x != "default"] if b and _depth < 5 else []
-    for bv in variants:
-        h.update(f"\0base {b} {bv} {spec_hash(b, bv, _depth + 1)}".encode())
+        b = _base_in(yml)
+        variants = ["default"] + [x for x in lock_variants(b) if x != "default"] if b else []
+    if base_label(b):
+        for bv in variants:
+            if base_label(bv):
+                h.update(f"\0base {b} {bv} {spec_hash(b, bv, chain)}".encode())
     return h.hexdigest()
 
 
-def _base_in(text):
-    m = re.search(r"""^base:[ \t]*["']?([^\s"'#]+)""", text, re.M)
-    return m.group(1) if m else None
+def _base_in(yml):
+    try:
+        import yaml  # Optional on executors: valid locks already carry their structured base.
+    except ImportError:
+        m = re.search(r"""^base:[ \t]*["']?([^\s"'#]+)""", yml.decode("utf-8", "replace"), re.M)
+        return m.group(1) if m and base_label(m.group(1)) else None
+    try:
+        obj = yaml.safe_load(yml)
+    except yaml.YAMLError:
+        return None
+    b = obj.get("base") if isinstance(obj, dict) else None
+    return b if base_label(b) else None
 
 
 def spec_base(env):
     """The spec's base (which env a venv builds on); none → None."""
     yml = _spec_bytes(env)
-    return _base_in(yml.decode("utf-8", "replace")) if yml is not None else None
+    return _base_in(yml) if yml is not None else None
 
 
 def spec_variant(name, env, _seen=()):

@@ -70,6 +70,8 @@ def read_spec(env):
         raise EnvError(f"{env}.yml: a conda env needs channels and has no torch / pip / pip_no_deps (put those in a Python env)")
     if "conda" not in sp and "channels" in sp:
         raise EnvError(f"{env}.yml: channels is only for a conda env")
+    if "base" in sp and not M.base_label(sp["base"]):
+        raise EnvError(f"{env}.yml: base must be a spec environment name")
     if "base" in sp and "torch" in sp:
         raise EnvError(f"{env}.yml: with base (a venv) there can be no torch (it comes from the base)")
     return sp, yml

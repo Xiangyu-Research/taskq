@@ -665,6 +665,38 @@ ok("check: stale locks of venvs whose base was locked again are reported too",
    len(r.problems) == 2 and "ext.cu128.lock.json was locked on another lock" in r.problems[0] and "layer.default.lock.json" in r.problems[1],
    r.problems)
 
+# Structured bases and depth are exercised with local locks only.
+chain = [f"fixture-depth-{i}" for i in range(8)]
+for i, n in enumerate(chain):
+    if i:
+        parent = chain[i - 1]
+        spec(n, '{ "base": "' + parent + '" }\n')
+        b = dict(name=parent, variant="default", lock_sha256=L.lock_digest(M.lock_path(parent)))
+        lock = dict(base=b, pip=[])
+    else:
+        spec(n, 'python: "3.11"\n')
+        lock = dict(python=dict(fn="fixture-python.tar.gz", sha256="0" * 64, size=0))
+    lock.update(format=L.P.LOCK_FORMAT, name=n, variant="default",
+                spec_sha256=sha(Path(M.spec_path(n)).read_bytes()))
+    Path(M.lock_path(n)).write_text(json.dumps(lock))
+
+leaf = chain[-1]
+old_hash = M.spec_hash(leaf)
+ok("inline YAML base and a chain longer than five are usable without changing a valid lock hash",
+   M.spec_base(leaf) == chain[-2] and EV.load_lock(leaf, "default") == lock
+   and old_hash == sha(Path(M.spec_path(leaf)).read_bytes() + M.lock_bytes(lock)))
+with open(M.spec_path(chain[0]), "a") as f:
+    f.write("# root changed\n")
+ok("a deep ancestor becoming stale changes the leaf's readiness hash",
+   "older " + chain[0] + ".yml" in (load_err(leaf) or "") and M.spec_hash(leaf) != old_hash)
+unlinkable = dict(lock, base=dict(name=leaf, variant="default", lock_sha256="0" * 64))
+ok("a cyclic base lock is refused explicitly", "cycle" in (M.lock_stale(leaf, lock=unlinkable) or ""))
+ok("a deliberately overlong lock traversal is not considered ready",
+   "base lock limit" in (M.lock_stale(leaf, lock=lock, _seen=tuple((f"gen{i}", "default")
+                                                         for i in range(M.MAX_BASE_CHAIN))) or ""))
+for n in chain:
+    unspec(n)
+
 # ---------- real lock (--real): Python 3.12 + six, and a conda env with zlib ----------
 if "--real" in sys.argv:
     rd = fixture.tmpdir(prefix="envlock-real.")
