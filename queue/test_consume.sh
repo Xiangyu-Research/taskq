@@ -325,7 +325,7 @@ def out_of(cmd, timeout=60, any_rc=False, **kw):
     return "TASK_OUT=/d/out\nTASK_SAFE=t__x\n"
 consume.subprocess.Popen, consume.out_of = popen, out_of
 w = consume.Worker.__new__(consume.Worker)
-w.plugins, w.hook_err, w.task_cpus, w.tok, w.runs, w.changed = [], {}, 1, {}, {}, 0
+w.plugins, w.hook_err, w.task_cpus, w.runs, w.changed = [], {}, 1, {}, 0
 args = ["--spec", json.dumps(dict(key="t/x", vars={"TOKEN": "s3cr3t"}))]
 w.start("t/x\n" + " ".join(shlex.quote(a) for a in args) + "\ntok1", "job-1")
 w.sid_of(w.runs[4242])
@@ -335,7 +335,7 @@ assert cmd == ["bash", consume.RUN_TASK, "--stdin"] and json.loads(data) == args
 assert mode == 0o600 and nlink == 0, (oct(mode), nlink)  # readable only by this account, no name in any directory
 assert "s3cr3t" not in " ".join(calls["shell"][0]) and json.loads(calls["shell"][1]) == args, calls["shell"]
 assert said == ["started t/x (pid 4242)"], said
-assert (w.runs[4242].outdir, w.runs[4242].safe, w.tok["t/x"]) == ("/d/out", "t__x", "tok1"), vars(w.runs[4242])
+assert (w.runs[4242].outdir, w.runs[4242].safe, w.runs[4242].token) == ("/d/out", "t__x", "tok1"), vars(w.runs[4242])
 print("ok")
 EOT
 check "start: run_task.sh --stdin gets the arguments from a 0600 unlinked file, spec.py shell on stdin, the log line names only the task" \
