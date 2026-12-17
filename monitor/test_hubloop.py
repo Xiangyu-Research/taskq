@@ -606,8 +606,21 @@ def interrupted(change):
 
 pending, pending_beat, _ = new_loop(timers=())
 with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.cfg, "standalone", return_value=False):
+    old_pair = [subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD"], text=True) for d in (OTHER, new_app)]
+    with patch.object(HL, "write_publication", side_effect=OSError("fixture journal write refused")):
+        pending._git()
+    ok("no durable journal means neither real fixture revision is moved",
+       isinstance(pending.git_result, OSError) and not HL.pending_publication()
+       and [subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD"], text=True) for d in (OTHER, new_app)] == old_pair)
     with patch.object(HL.project.Update, "publish", interrupted):
         pending._git()
+    early = HL.Loop({}, lambda: None, lambda _: None, t0, prev={}, timers=("heartbeat",))
+    early.last_success = t0
+    with patch.object(early, "maybe_start") as start, patch.object(HL.threading.Thread, "start") as thread:
+        early.poll(t0 + 1)
+    ok("crash before a heartbeat records partial publication: durable pair blocks scheduling and success heartbeat",
+       early.sync_pending and HL.pending_publication() and early.timers["git"] == 0
+       and not start.called and not thread.called)
     pending.git_done(t0)
     ok("a partial update is distinguished from a network or preflight error",
        isinstance(pending.git_result, HL.project.PublicationError) and pending.sync_pending and pending_beat["git"]["incomplete"], pending.git_result)
@@ -620,9 +633,16 @@ with patch.object(HL.cfg, "project_dir", return_value=new_app), patch.object(HL.
            again.sync_pending and not start.called)
     with patch.object(HL.project, "preflight", wraps=HL.project.preflight) as checks:
         again._git()
-        again.git_done(t0 + 3)
-        ok("recovery verifies both live checkouts before allowing restart",
-           not again.sync_pending and again.restart and checks.call_args.args == (OTHER, new_app), again.git_result)
+        after_both = HL.Loop({}, lambda: None, lambda _: None, t0 + 3, prev={}, timers=("heartbeat",))
+        after_both.last_success = t0
+        with patch.object(after_both, "maybe_start") as start, patch.object(HL.threading.Thread, "start") as thread:
+            after_both.poll(t0 + 4)
+        ok("crash after both moves but before the supervisor accepts them still preserves the journal",
+           after_both.sync_pending and HL.pending_publication() and not start.called and not thread.called)
+        again.git_done(t0 + 5)
+        ok("recovery verifies both live checkouts before allowing restart and clearing the durable pair",
+           not again.sync_pending and again.restart and not HL.pending_publication()
+           and checks.call_args.args == (OTHER, new_app), again.git_result)
 HL.CORE = real_core
 
 # ---- 6 ----

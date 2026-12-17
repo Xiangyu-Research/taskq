@@ -23,6 +23,7 @@ for _d in ("queue", "sites", "sync"):
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
 import project  # noqa: E402
+import common as C  # noqa: E402
 import proto as P  # noqa: E402
 import hubstate as HS  # noqa: E402
 import push as PU  # noqa: E402
@@ -69,24 +70,108 @@ def kill(p, grace=5):
         p.wait()
 
 
-def git_sync(repo=None):
-    """Check the candidate core/project together before either is made visible to a pass."""
+def publication_path():
+    return P.site_file(os.path.join(P.CONFIG_DIR, P.HUB_RUN + ".publication.json"))
+
+
+def pending_publication():
+    try:
+        os.stat(publication_path())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # A journal we cannot read must not silently permit a pass.
+    return True
+
+
+def sync_publication_dir():
+    fd = os.open(os.path.dirname(publication_path()), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_publication(core, app):
+    entry = {label: dict(root=os.path.realpath(change.root), before=change.before, target=change.target)
+             for label, change in (("core", core), ("project", app))}
+    C.write_json(publication_path(), entry, mode=0o600)
+    sync_publication_dir()
+    return entry
+
+
+def read_publication(repo):
+    try:
+        with open(publication_path(), encoding="utf-8") as file:
+            data = json.load(file)
+        if not isinstance(data, dict) or set(data) != {"core", "project"}:
+            raise ValueError("missing revision pair")
+        for label, root in (("core", CORE), ("project", repo)):
+            row = data[label]
+            if not root or row["root"] != os.path.realpath(root):
+                raise ValueError("pending update belongs to another checkout")
+            for k in ("before", "target"):
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", row[k]):
+                    raise ValueError("invalid revision")
+        return data
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError) as err:
+        raise project.PublicationError(f"cannot confirm pending Hub publication: {err}") from None
+
+
+def validate_publication(repo):
+    entry = read_publication(repo)
+    if not entry:
+        return None
+    with project.update_lock(CORE), project.update_lock(repo):
+        if read_publication(repo) != entry or any(project._git(r["root"], "rev-parse", "HEAD") != r["target"]
+                                                for r in entry.values()):
+            raise project.PublicationError("the recorded Hub revision pair is not yet live")
+        project.preflight(CORE, repo, hub=True)
+    return entry
+
+
+def clear_publication(repo, entry):
+    with project.update_lock(CORE), project.update_lock(repo):
+        if read_publication(repo) != entry or any(project._git(r["root"], "rev-parse", "HEAD") != r["target"]
+                                                for r in entry.values()):
+            raise project.PublicationError("the checked Hub revision pair changed before completion")
+        os.unlink(publication_path())
+        sync_publication_dir()
+
+
+def git_sync(repo=None, *, retain=False, cancelling=lambda: False):
+    """Check the candidate core/project together before either is visible to a pass."""
     moved = False
+    pending = read_publication(repo)
     if repo and os.path.exists(os.path.join(repo, ".git")) and not os.path.samefile(repo, CORE):
         with project.prepare(CORE, tries=5) as core, project.prepare(repo) as app:
+            if cancelling():
+                raise RuntimeError("Hub stopped before publishing checkout updates")
             if core.changed or app.changed:
                 project.preflight(core.preview, app.preview, hub=True)
-                app.check()  # recheck the second checkout before publishing the first
+                app.check()  # recheck both before recording and making the first live change
+                core.check()
+                pending = write_publication(core, app)
+            if cancelling():
+                raise RuntimeError("Hub stopped before publishing checkout updates")
             before, after = core.publish()
+            if cancelling():
+                raise project.PublicationError("Hub stopped while publishing checkout updates")
             app.publish()
             moved = app.changed
     else:
+        if cancelling():
+            raise RuntimeError("Hub stopped before publishing checkout updates")
         before, after = project.fast_forward(CORE, tries=5, hub=True, repo=repo)
     if before != after:
         try:
             subprocess.run(["bash", os.path.join(CORE, "skills", "link.sh")], capture_output=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise project.PublicationError(f"taskq was updated but skill linking failed: {e}") from e
+    if pending and not retain:
+        clear_publication(repo, validate_publication(repo))
     return dict(core=before != after, project=moved)
 
 
@@ -168,7 +253,8 @@ class Loop:
         self.spawn_failures, self.spawn_after = 0, 0.0
         self.maintenance_retry = {}
         self.git_fail = self.git_result = None
-        self.sync_pending = bool(((prev or {}).get("git") or {}).get("incomplete"))
+        self.sync_pending = pending_publication() or bool(((prev or {}).get("git") or {}).get("incomplete"))
+        self.git_cancelled, self.checked_publication = False, None
         previous = (prev or {}).get("loop") or {}
         self.git_start = 0.0
         self.carried = list(previous.get("pending_wakes") or ())
@@ -176,6 +262,8 @@ class Loop:
         self.cleanup_after = 0.0
         self.alerts, self.restart = {}, False
         self.timers = {k: v for k, v in ((prev or {}).get("timers") or {}).items() if k in TIMERS}
+        if self.sync_pending:
+            self.timers["git"] = 0
         beat.update(timers=self.timers, last_pass=(prev or {}).get("last_pass"), git=(prev or {}).get("git"))
         self.publish(now)
 
@@ -383,7 +471,8 @@ class Loop:
         healthy = (self.fails == 0 and self.spawn_failures == 0 and self.last_success is not None and now - self.last_success <= P.PASS_EVERY + P.PASS_SLOW
                    and (self.lock_since is None or now - self.lock_since < P.PASS_SLOW)
                    and not (self.proc and now - self.proc["start"] > P.PASS_SLOW))
-        if healthy and not self.sync_pending and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now):
+        if (healthy and self.git is None and not self.sync_pending and not pending_publication()
+                and self.due_timer("heartbeat", P.HEARTBEAT_EVERY, now)):
             self.timers["heartbeat"] = now
             threading.Thread(target=self._heartbeat, daemon=True).start()
         if self.git is not None and not self.git.is_alive():
@@ -393,7 +482,7 @@ class Loop:
             return
         if self.git is None and self.proc is None and self.due_timer("git", P.GIT_EVERY, now):
             self.timers["git"] = self.git_start = now
-            self.git_result = None
+            self.git_result, self.checked_publication = None, None
             self.git = threading.Thread(target=self._git, daemon=True)
             self.git.start()
 
@@ -403,12 +492,19 @@ class Loop:
         except Exception as e:  # noqa: BLE001
             self.log(f"heartbeat failed: {e}")
 
+    def stop_git(self):
+        self.git_cancelled = True
+        if self.git is not None:
+            self.git.join(timeout=2)
+
     def _git(self):
         try:
             repo = None if cfg.standalone() else cfg.project_dir()
-            self.git_result = git_sync(repo)
-            if self.sync_pending:
-                # Even a no-op fetch must validate the actual pair after a partial publication.
+            self.git_result = git_sync(repo, retain=True, cancelling=lambda: self.git_cancelled)
+            if entry := validate_publication(repo):
+                self.checked_publication = (repo, entry)
+            elif self.sync_pending:
+                # Records from an older release can indicate an interruption without the durable pair.
                 project.preflight(CORE, repo, hub=True)
         except Exception as e:  # noqa: BLE001
             self.git_result = e
@@ -418,9 +514,15 @@ class Loop:
             self.timers["git"] = now
         r, pid = self.git_result, P.alert_id("health", "git")
         failed = isinstance(r, Exception) or r is None
+        if not failed and self.checked_publication is not None:
+            try:
+                clear_publication(*self.checked_publication)
+            except (RuntimeError, OSError) as err:
+                r, failed = err, True
+            self.checked_publication = None
         self.beat["git"] = dict(start=round(self.git_start, 3), end=round(now, 3), error=str(r)[-300:] if failed else None)
         if failed:
-            if self.sync_pending or isinstance(r, project.PublicationError):
+            if self.sync_pending or pending_publication() or isinstance(r, project.PublicationError):
                 self.sync_pending = self.beat["git"]["incomplete"] = True
                 self.log("interrupted update; pausing passes until both checkouts have been verified")
             self.log(f"syncing the hub's clones failed: {r}")
@@ -446,7 +548,7 @@ class Loop:
         self.read_wakes(now)
         if self.proc is not None:
             self.check_pass(now)
-        elif not self.restart and not self.sync_pending:  # Git retries can still run while scheduling is paused
+        elif not self.restart and not self.sync_pending and not pending_publication():  # Git can still retry
             self.maybe_start(now)
         self.timers_due(now)
 

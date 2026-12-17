@@ -317,17 +317,23 @@ def locked(me, fd):
             if requested:
                 raise Stop
             if (moved or loop.restart) and loop.proc is None and loop.git is None and not loop.sync_pending and now >= retry_load:
-                if moved:
-                    restart(moved)
-                if loads():
-                    restart("the project clone changed")
-                log("updated checkout does not load; pausing new passes until the next check")
+                try:
+                    with update_locks():
+                        # An earlier successful check is not sufficient: a pass
+                        # may have kept this process alive while the checkout changed.
+                        if loads():
+                            restart(moved or "the project clone changed")
+                        log("updated checkout does not load; pausing new passes until the next check")
+                except (RuntimeError, OSError) as e:
+                    log(f"cannot switch checkout while its update is unsettled: {e}")
                 retry_load = next_step
             time.sleep(1 - time.time() % 1)
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         beat["stopped"] = int(time.time())
+        if loop is not None and loop.git is not None:
+            loop.stop_git()
         try:
             save()
         except OSError as e:
