@@ -880,7 +880,7 @@ class Worker:
             self.exclude(key)
             return
         elif rc == X["run_unreadable"]:
-            say(f"{key}: disk unreadable, cannot tell whether training finished; releasing (not a failure), this job will claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
+            say(f"{key}: input or result check could not complete; releasing (not a training failure), this job can claim it again in {proto.span(proto.UNREADABLE_WAIT)}")
             self.tq("release", key, token=r.token)
             self.later[key] = time.time() + proto.UNREADABLE_WAIT
             return

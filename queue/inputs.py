@@ -147,9 +147,18 @@ def prepare(data, key, root, inputs):
         print(f"missing inputs: {len(miss)} ({'; '.join(miss[:5])}{' …' if len(miss) > 5 else ''})", file=sys.stderr)
         return MISSING
     root = os.path.abspath(root) if root else ""
-    if not root or not private_root(root):
-        print(data)
-        return 0
+    try:
+        view = prepare_view(root, key, found, info) if root and private_root(root) else data
+    except OSError as e:
+        # The input check has finished. A cache error cannot make those inputs
+        # unusable, so start with the original data root instead.
+        print(f"local input staging unavailable: {e}; reading inputs in place", file=sys.stderr)
+        view = data
+    print(view)
+    return 0
+
+
+def prepare_view(root, key, found, info):
     clean_old(root)
     view = os.path.join(root, "views", key)
     shutil.rmtree(view, ignore_errors=True)
@@ -165,8 +174,7 @@ def prepare(data, key, root, inputs):
             os.symlink(src, p)
             todo.append([rel, src, size, mtime_ns, version])
     C.atomic_write(view + ".todo.json", json.dumps(todo))
-    print(view)
-    return 0
+    return view
 
 
 def alive(pid):

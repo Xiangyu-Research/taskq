@@ -362,6 +362,28 @@ if envs_ok:
        and open(os.path.join(OUT, "seen")).read() == '{"a": 2}')
     r = rtask(["in/ds1"], 0, SLURM_JOB_ID="7", TASKQ_STAGE_ROOT=L7)
     ok("run_task.sh: task did not ask for local_inputs → read the data dir", r.returncode == 0 and open(os.path.join(OUT, "root")).read().strip() == DATA)
+
+    blocked = os.path.join(T, "stage-blocked")
+    os.mkdir(blocked, 0o700)
+    open(os.path.join(blocked, "views"), "w").close()
+    r = rtask(["in/ds1"], 1, SLURM_JOB_ID="7", TASKQ_STAGE_ROOT=blocked)
+    ok("run_task.sh: confirmed inputs survive a local staging error", r.returncode == 0
+       and open(os.path.join(OUT, "root")).read().strip() == DATA and os.path.exists(os.path.join(OUT, "DONE")))
+
+    fake = os.path.join(BIN, "python3")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\n"
+                'if [ "${1##*/}" = inputs.py ] && [ "$2" = prepare ]; then exit "$FAKE_INPUT_CHECK"; fi\n'
+                f'exec "{sys.executable}" "$@"\n')
+    os.chmod(fake, 0o755)
+    try:
+        for fake_rc in ("0", "37"):
+            r = rtask(["in/ds1"], 0, FAKE_INPUT_CHECK=fake_rc)
+            ok("run_task.sh: an input checker without a confirmed data root never starts the command",
+               r.returncode == I.proto.EXIT["run_unreadable"] and not os.path.exists(os.path.join(OUT, "seen"))
+               and not os.path.exists(os.path.join(OUT, "DONE")))
+    finally:
+        os.unlink(fake)
 else:
     print("SKIP: run_task.sh checks: the test machine table does not recognize this machine (no stats env)")
 

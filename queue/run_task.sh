@@ -123,7 +123,7 @@ if (( ${#TASK_INPUTS[@]} )); then
     if (( rc == TQ_EXIT_RUN_MISSING )); then
         echo "$(ts) not starting: $(tail -n 1 "$LOG")"
         exit "$TQ_EXIT_RUN_MISSING"
-    elif (( rc == 0 )) && [[ -n $V ]]; then
+    elif (( rc == 0 )) && [[ -n $V && -d $V ]]; then
         TASK_INPUTS_ROOT=$V
         if [[ $V != "$DATA" ]]; then
             ( [[ -z ${TASKQ_SESSION_FD:-} ]] || exec {TASKQ_SESSION_FD}>&-
@@ -132,7 +132,8 @@ if (( ${#TASK_INPUTS[@]} )); then
             echo "$(ts) inputs read from $V (copying to local disk in the background)" | tee -a "$LOG"
         fi
     else
-        echo "$(ts) input check failed (exit $rc), reading $DATA as usual" | tee -a "$LOG"
+        echo "$(ts) not starting: could not verify inputs (checker exit $rc); can retry" | tee -a "$LOG"
+        exit "$TQ_EXIT_RUN_UNREADABLE"
     fi
 fi
 export TASK_INPUTS_ROOT
