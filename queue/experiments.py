@@ -330,6 +330,23 @@ def register_plan(db, plan, dry=False):
     import db as D
     old = D.get_meta(db, PLAN)
     if old is not None:
+        # Recheck input ownership against the stored graph before publishing new consumers. A previously
+        # submitted producer might no longer appear in the experiment table we just compiled.
+        from flow.compile import Outs, norm
+        prior_outputs = Outs()
+        for producer, node in old["nodes"].items():
+            for output in node.get("outputs", ()):
+                prior_outputs.add(norm(output), producer)
+        newly_active = set(old["external"]) - set(plan["external"])
+        for consumer, node in plan["nodes"].items():
+            if consumer in old["nodes"] and consumer not in newly_active:
+                continue
+            deps = set(node.get("deps", ())) | {consumer}
+            for path in node.get("inputs", ()):
+                missing = prior_outputs.match(norm(path)) - deps
+                if missing:
+                    raise spec.SpecError(f"{consumer}: input {path!r} belongs to already registered {min(missing)}, "
+                                         "but this submission lacks its dependency; restore the producer definition before retrying")
         active = (old["nodes"].keys() - set(old["external"])) | (plan["nodes"].keys() - set(plan["external"]))
         n = len(old["nodes"])
         for k, node in plan["nodes"].items():

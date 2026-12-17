@@ -536,4 +536,23 @@ os.unlink(marker)
 rc, out = tq(unknown_queue, "next", "--worker", "worker-2", "--envs", "base,fixture")
 ok("normal reads allow the original task to be claimed after recovery", rc == 0 and out.startswith(owner + "\n"), out)
 
+source_store = taskq.qstore.DbStore(os.path.join(T, "manual-source.db"))
+with patch.object(taskq, "_DB", source_store):
+    planned_key = next(k for k, x in E.tasks().items() if x["exp"] == "t0" and str(x["params"]["frag"]) == "0")
+    args = ["add", "--nice", "0", "--recipe", "command", f"key={planned_key}", "cmd=true", "env=base", "out=fixture/wrong", "done=DIFFERENT"]
+    assert taskq.run(args)[0] == 0
+    before = taskq.read_tasks()
+    rc, out, err = taskq.run(["add", "--exp", "t0", "--only", "frag=0"])
+    ok("first registration refuses a same-key queue task producing different results",
+       rc == taskq.X["spec_refused"] and "different execution definition" in err and E.saved_plan() is None and taskq.read_tasks() == before,
+       (rc, out, err))
+
+    proposal = E.compile_plan([planned_key])["nodes"][planned_key]["spec"]
+    with source_store.tx():
+        source_store.put_tasks([dict(before[0], recipe=proposal["recipe"], params=proposal["params"], spec=proposal)])
+    same = taskq.read_tasks()
+    rc, out, err = taskq.run(["add", "--exp", "t0", "--only", "frag=0"])
+    ok("a queue entry with the same actual execution definition can register without a duplicate task",
+       rc == 0 and taskq.read_tasks() == same and planned_key in E.saved_plan()["nodes"], (rc, out, err))
+
 fixture.finish()

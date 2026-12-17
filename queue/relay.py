@@ -402,7 +402,7 @@ def plan(s, name, rs, st, now=None):
 
     def failed_remote(t, a, key, steps):
         ft = a.get("fail_tail") or {}
-        why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now)
+        why, cls, done = taskq.tail_reason(ft), proto.fail_class(ft), events.retries(key, name, now, added=t.get("added"))
         due = taskq.retry_due(ft, done)
         if due is not None and now >= due:
             steps.append(act("forget", key, why=f"failed on {L} ({cls}); retry {len(done) + 1} of {len(proto.RETRY_WAITS)}"))

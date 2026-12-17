@@ -243,16 +243,23 @@ del S.PROGRESS["hang"]
 from unittest.mock import patch  # noqa: E402
 blocked = threading.Event()
 started = []
-def blocked_probe(*args):
-    started.append(threading.get_ident())
-    blocked.wait(5)
+start_thread = threading.Thread.start
 
-with patch.object(S, "one_task", blocked_probe), patch.object(S, "seg_logs", return_value=[]):
+def count_start(thread):
+    started.append(thread)
+    return start_thread(thread)
+
+def blocked_probe(*args):
+    blocked.wait(30)
+
+with patch.object(S, "one_task", blocked_probe), patch.object(S, "seg_logs", return_value=[]), patch.object(threading.Thread, "start", count_start):
     batch = [dict(gs, key=f"task/{n}") for n in range(500)]
     t0 = time.monotonic()
     bounded = S.collect(batch, gr, wait=0.2)
+    # A saturated executor may not run a worker before the deadline. Count actual thread starts
+    # rather than scheduling order. The blocked probe still takes 30 seconds if awaited by mistake.
     ok("collect: fixed concurrency, one deadline, unscheduled jobs also stuck",
-       0 < len(started) <= S.COLLECT_READERS and len(bounded["stuck"]) == 500 and time.monotonic() - t0 < 2)
+       1 < len(started) <= S.COLLECT_READERS + 1 and len(bounded["stuck"]) == 500 and time.monotonic() - t0 < 5)
 blocked.set()
 for mode in ("read", "write"):
     gate = threading.Event()

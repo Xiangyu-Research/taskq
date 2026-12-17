@@ -372,6 +372,15 @@ for output in ("reports/one", "reports/one/sub", "reports"):
     else:
         raise AssertionError("shared outputs across submissions were accepted")
     ok("registration rejects a shared output without mutating the frozen plan", E.saved_plan() == plan)
+consumer = dict(plan["nodes"]["combine"], id="new-summary", outputs=["unique/new-summary"], deps=[],
+                inputs=["reports/one/ok"])
+try:
+    E.register_plan(db, dict(nodes={"new-summary": consumer}, external=[]))
+except S.SpecError as e:
+    ok("a new batch cannot silently treat an already registered producer's output as raw data",
+       "new-summary" in str(e) and "report/one" in str(e) and E.saved_plan() == plan)
+else:
+    raise AssertionError("cross-batch dependency was omitted")
 fixture.read_tables("")
 root = os.path.join(DATA, "work", "chain")
 touch("work/chain/" + proto.WS_FILE, '[[step]]\ncmd = "a"\n[[step]]\ncmd = "b"\n')

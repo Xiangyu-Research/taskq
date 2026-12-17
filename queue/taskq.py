@@ -469,14 +469,14 @@ def retry_due(tail, done):
     return max([at] + list(done[-1:])) + proto.RETRY_WAITS[len(done)]
 
 
-def retry_at(key, tail, history=None):
+def retry_at(key, tail, history=None, *, added=None):
     """{executor: when the hub runs key again there} for a failure record the relay copied from that executor, when it is retried
     automatically; otherwise {}."""
     m = (tail or {}).get("machine")
     if not m:
         return {}
     import events
-    due = retry_due(tail, events.retries(key, m) if history is None else history.get(key, ()))
+    due = retry_due(tail, events.retries(key, m, added=added) if history is None else history.get(key, ()))
     return {m: due} if due else {}
 
 
@@ -1195,13 +1195,26 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
         keys = [s["key"] for _, s in pairs]
         exists = not dry_run or have_queue()
         if _DB and exists and not any(s.get("ws") for _, s in pairs):
-            tasks = read_tasks(keys=keys)
+            checked_keys = dict.fromkeys((*keys, *plan["nodes"])) if selected else keys
+            tasks = read_tasks(keys=checked_keys)
             orders = dict(_DB.select("key,ord"))
         else:
             tasks = read_tasks() if exists else []
             orders = {t["key"]: t["order"] for t in tasks}
         order = max(orders.values(), default=0)
         have = {t["key"]: t for t in tasks}
+        if selected and _DB:
+            import db as D
+            old = D.get_meta(_DB.conn(), E.PLAN) if exists else None
+            registered = (old or {}).get("nodes", {})
+            for key, node in plan["nodes"].items():
+                if key not in have or key in registered or node.get("scope") != "source":
+                    continue
+                current, proposed = spec_of(have[key]), node.get("spec")
+                if current is None or proposed is None or _differs(S.sendable(current), S.sendable(proposed)):
+                    errors[key] = f"{key}: existing queue entry has a different execution definition; cannot register it as this workflow source"
+            if errors:
+                return X["spec_refused"], messages, errors
         changed = {}
         if update_only:
             for _, s in pairs:
@@ -1550,7 +1563,7 @@ def cmd_show(a):
     if ft:
         on = f" on {ft['machine']}" if ft.get("machine") else ""
         print(f"  failed {ft.get('time')}{on}, job {ft.get('job')}: {ft.get('why') or '?'}")
-        for w, at in sorted(retry_at(t["key"], ft).items()):
+        for w, at in sorted(retry_at(t["key"], ft, added=t.get("added")).items()):
             print(f"  runs again on {w} from {time.strftime('%F %T', time.localtime(at))} (automatic retry; taskq retry {t['key']} for now)")
         if ft["lines"]:
             print(f"  {proto.TASK_LOGS}/{ft.get('log')}, its last {len(ft['lines'])} lines:")
@@ -1625,7 +1638,8 @@ def _status(tasks, full, snapshot):
     history = {}
     if failures:
         import events
-        history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")})
+        history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")},
+                                     added={t["key"]: t.get("added") for t in tasks if t["key"] in failures})
     stalls = recent_stalls([k for k, f in F.items() if not f["done"] and (full is None or k in full)])
     for t in tasks:
         f = F.get(t["key"])

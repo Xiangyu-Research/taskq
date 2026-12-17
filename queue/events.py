@@ -152,15 +152,16 @@ def ahead(s, now=None):
     return now + proto.seconds(s) if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", s.strip()) else when(s, now)
 
 
-def retries(key, site, now=None):
+def retries(key, site, now=None, *, added=None):
     """Times of the automatic retries (proto.EV_RETRY) of key on site within proto.RETRY_KEEP since the last taskq retry
     (EV_RETRY_CLEAR) of it, oldest first; no database -> []."""
-    return retry_times({key: site}, now)[key]
+    return retry_times({key: site}, now, added={key: added})[key]
 
 
-def retry_times(sites, now=None):
+def retry_times(sites, now=None, *, added=None):
     """{task key: executor} → automatic retry times; one connection, exact indexed keys only."""
     out = {k: [] for k in sites}
+    added = added or {}
     if not sites:
         return out
     db = D.connect(ro=True)
@@ -172,8 +173,11 @@ def retry_times(sites, now=None):
         for offset in range(0, len(keys), 500):
             batch = keys[offset:offset + 500]
             sql = (f"SELECT key, site, kind, t FROM log WHERE key IN ({','.join('?' * len(batch))}) "
-                   "AND t>=? AND kind IN (?, ?) ORDER BY key, t, id")
+                   "AND t>=? AND ((kind=? AND source='relay') OR (kind=? AND source='taskq')) ORDER BY key, t, id")
             for key, site, kind, at in db.execute(sql, [*batch, since, proto.EV_RETRY, proto.EV_RETRY_CLEAR]):
+                start = added.get(key)
+                if type(start) in (int, float) and at < start:
+                    continue
                 if kind == proto.EV_RETRY_CLEAR and site in (None, "", sites[key]):
                     out[key].clear()
                 elif kind == proto.EV_RETRY and site == sites[key]:
@@ -188,7 +192,7 @@ def retried(key, site, since):
     if db is None:
         return False
     with closing(db):
-        return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR))
+        return any(r.get("key") == key and r.get("site") in (None, "", site) for r in query(db, since=since, key=key, kind=proto.EV_RETRY_CLEAR, source="taskq"))
 
 
 def _drain_reset(db, site, since):
@@ -217,7 +221,7 @@ def failures(site, since):
         since = _drain_reset(db, site, since)
         out = {}
         by_time = {}
-        for r in query(db, since=since, site=site, kind=proto.EV_FAILED):
+        for r in query(db, since=since, site=site, kind=proto.EV_FAILED, source="relay"):
             if r.get("key"):
                 d = json.loads(r.get("data") or "{}")
                 d = d if isinstance(d, dict) else {}
@@ -375,6 +379,10 @@ def cmd_note(argv):
     try:
         t = when(a.at) if a.at else None
         data = json.loads(a.data) if a.data else None
+        if a.data and not isinstance(data, dict):
+            raise ValueError("--data must be a JSON object")
+        if a.source.casefold() in {"relay", "taskq", "switch"}:
+            raise ValueError(f"{a.source!r} is reserved for internal TaskQ records; use a note source")
     except ValueError as e:
         print(f"taskq note: {e}", file=sys.stderr)
         return 2
@@ -461,7 +469,7 @@ def failed_since(db, since):
     """Failures since then -> [dict(t, key, site)] oldest first: a hub queue task that became failed, or a task that failed on an
     executor (proto.EV_FAILED; the hub keeps its claim, so the hub state never says failed)."""
     rows = [dict(t=c["t"], key=c["key"], site=None) for c in transitions(db, since, (proto.S_FAILED,))]
-    rows += [dict(t=r["t"], key=r["key"], site=r["site"]) for r in query(db, since=since, kind=proto.EV_FAILED) if r.get("key")]
+    rows += [dict(t=r["t"], key=r["key"], site=r["site"]) for r in query(db, since=since, kind=proto.EV_FAILED, source="relay") if r.get("key")]
     return sorted(rows, key=lambda r: r["t"])
 
 

@@ -183,9 +183,9 @@ ok("follow startup sees a consistent empty snapshot, then displays a concurrent 
 now = time.time()
 pairs = {f"bulk/{i}": "here" for i in range(1001)}
 EV.add_many([EV._row("relay", "bulk", kind=proto.EV_RETRY, key=k, site="here", t=now) for k in pairs], db)
-EV.add("relay", "bulk/1", db=db, kind=proto.EV_RETRY_CLEAR, site="here", t=now)
-EV.add("relay", "irrelevant", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/1", site="elsewhere", t=now)
-EV.add("relay", "clear", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/2", t=now)
+EV.add("taskq", "bulk/1", db=db, kind=proto.EV_RETRY_CLEAR, site="here", t=now)
+EV.add("taskq", "irrelevant", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/1", site="elsewhere", t=now)
+EV.add("taskq", "clear", db=db, kind=proto.EV_RETRY_CLEAR, key="bulk/2", t=now)
 queries = []
 reader = D.connect(ro=True)
 reader.set_trace_callback(queries.append)
@@ -194,6 +194,30 @@ with patch.object(D, "connect", return_value=reader) as connect:
 ok("batched retry times use exact keys, the chosen site and one connection for 1001 failures",
    connect.call_count == 1 and len(queries) == 3 and retries["bulk/1"] == [now] and retries["bulk/2"] == []
    and sum(map(len, retries.values())) == 1000)
+
+key, site = "fixture/note-category", "here"
+assert EV.cmd_note(["--key", key, "--site", site, "--kind", proto.EV_RETRY, "normal operator note"]) == 0
+assert EV.cmd_note(["--key", key, "--site", site, "--kind", proto.EV_FAILED, "historical context"]) == 0
+ok("notes can share categories with automation and remain visible without changing retry or failure accounting",
+   len(EV.query(db, key=key, source="note")) == 2 and not EV.retries(key, site) and key not in EV.failures(site, now - 10))
+EV.add("relay", "ordinary retry", db=db, kind=proto.EV_RETRY, key=key, site=site)
+assert EV.cmd_note(["--key", key, "--site", site, "--kind", proto.EV_RETRY_CLEAR, "operator annotation"]) == 0
+ok("only a control-produced reset clears a retry budget", len(EV.retries(key, site)) == 1 and not EV.retried(key, site, now - 10))
+EV.add("taskq", "ordinary taskq reset", db=db, kind=proto.EV_RETRY_CLEAR, key=key, site=site)
+ok("a genuine control reset still applies", not EV.retries(key, site) and EV.retried(key, site, now - 10))
+rc, _, err = fixture.capture(EV.cmd_note, ["--source", "taskq", "annotation"])
+ok("note CLI cannot choose a protected producer", rc == 2 and "reserved" in err)
+rc, _, err = fixture.capture(EV.cmd_note, ["--data", "[1]", "note"])
+ok("note metadata must be an object", rc == 2 and "JSON object" in err)
+
+old_key = "fixture/reused-name"
+for when_ in (now - 4, now - 3, now - 2):
+    EV.add("relay", "prior retry", db=db, kind=proto.EV_RETRY, key=old_key, site=site, t=when_)
+EV.add("relay", "current retry", db=db, kind=proto.EV_RETRY, key=old_key, site=site, t=now)
+EV.add("relay", "retry on another machine", db=db, kind=proto.EV_RETRY, key=old_key, site="elsewhere", t=now + 1)
+ok("retry budget belongs to the current task lifetime and machine; legacy unbounded reader still sees prior entries",
+   EV.retries(old_key, site, now, added=now - 1) == [now] and EV.retry_times({old_key: site}, now, added={old_key: now})[old_key] == [now]
+   and len(EV.retries(old_key, site, now)) == 4)
 
 # concurrent writers
 code = ("import sys; sys.path.insert(0, %r); import events as EV\n"
@@ -209,7 +233,7 @@ r = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "bin", "
 r2 = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "bin", "taskq"), "note", "--uid", "u1", "again"],
                     capture_output=True, text=True, env=os.environ, timeout=60)
 ok("taskq note: written with key and kind (text on both sides of options); same uid ignored", r.returncode == 0 and r2.returncode == 0
-   and [(x["kind"], x["msg"]) for x in EV.query(db, source="note")] == [("fix", "fixed it")])
+   and [(x["kind"], x["msg"]) for x in EV.query(db, source="note", key="demo/c/1")] == [("fix", "fixed it")])
 r = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "bin", "taskq"), "events", "--since", "all", "--key", "demo/c/1",
                     "--json"], capture_output=True, text=True, env=os.environ, timeout=60)
 js = [json.loads(x) for x in r.stdout.splitlines()]
