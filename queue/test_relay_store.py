@@ -151,6 +151,19 @@ def hub_side():
     ok("partial relay updates isolate fields and roll back on undeclared writes")
     k = G.keys_of(G.load_state("keys"), "m")["t/1"]
     assert G.files_of(k) == ["ds/a.bin", "ds/b.bin"] and G.files_of({}) == [] and G.files_of(dict(files="nope")) == []
+    G.update_state(lambda st: st["keys"]["m"]["t/1"].update(claim_token="current", staged=10), "keys")
+    G.fetch_receipt("m", "t/1", "current", 10)
+    assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
+    for token, staged in (("obsolete", 10), ("current", 9)):
+        try:
+            G.fetch_receipt("m", "t/1", token, staged, confirmed=True)
+            raise AssertionError("another placement cannot confirm the result")
+        except G.RelayError:
+            pass
+        assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "pending"
+    G.fetch_receipt("m", "t/1", "current", 10, confirmed=True)
+    assert G.keys_of(G.load_state("keys"), "m")["t/1"]["fetch_status"] == "confirmed"
+    ok("the durable receipt validates the same claim token and staging identity at both transitions")
     G.update_state(lambda st: st["keys"]["m"].pop("t/1"))
     assert HS.files(holder["id"]) == ["ds/a.bin", "ds/b.bin"]
     assert HS.sweep_files() >= 1 and HS.files(holder["id"]) == []

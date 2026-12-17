@@ -40,6 +40,48 @@ def placement_id(site, key, row):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def fetch_receipt(name, key, token, staged, *, confirmed=False):
+    """Record the exact placement before touching the Store, or its committed reply."""
+    def set_receipt(st):
+        row = keys_of(st, name).get(key)
+        if row is None or (row.get("claim_token"), row.get("staged")) != (token, staged):
+            raise RelayError(f"{key}: placement changed while verifying results")
+        row["fetch_status"] = "confirmed" if confirmed else "pending"
+    update_state(set_receipt, "keys")
+
+
+def uncertain_results(tasks, jobs, placements):
+    """A visible Store marker is not a confirmed result when this placement's fetch is pending."""
+    queue = {t["key"]: t for t in tasks}
+    latest, running_orphans, held = {}, set(), set()
+    for j in jobs or ():
+        if j.get("step") != "relay_fetch" or not (key := j.get("key")):
+            continue
+        t = queue.get(key)
+        if t is None:
+            if j.get("state") == "running":
+                running_orphans.add(key)
+            continue
+        site = t.get("assigned") or t.get("worker")
+        if not site or j.get("placement") or j.get("to") != site or j.get("claim_token") != t.get("claim_token"):
+            continue
+        if (t.get("since") or t.get("added") or 0) > (j.get("started") or 0):
+            continue
+        order = (j.get("started") or 0, j.get("id") or 0)
+        if key not in latest or order >= latest[key][0]:
+            latest[key] = order, j.get("state")
+    for key, t in queue.items():
+        site = t.get("assigned") or t.get("worker")
+        token = t.get("claim_token")
+        rec = keys_of(placements, site).get(key) if site else None
+        receipt = rec.get("fetch_status") if token and rec and rec.get("claim_token") == token else None
+        state = latest.get(key, (None, None))[1]
+        if (state == "running" or receipt == "pending" or
+                receipt != "confirmed" and key in latest and state != "done"):
+            held.add(key)
+    return held | running_orphans
+
+
 def cold_of(st, name):
     """Input paths on name no staged task uses → {path relative to R/data: when it went cold}."""
     return (st.get("cold") or {}).get(name) or {}

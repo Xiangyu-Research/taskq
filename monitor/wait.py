@@ -39,7 +39,16 @@ def words():
     q = status["tasks"]
     db = PR.open_db(write=False)
     w = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
-    return {k: TS.WORD_NAME.get(t["word"], t["word"]) for k, t in w.items()}, {t["key"] for t in q}
+    words = {k: TS.WORD_NAME.get(t["word"], t["word"]) for k, t in w.items()}
+    awaiting = [row for row in q if words.get(row["key"]) == "done" and (row.get("assigned") or row.get("worker"))]
+    if awaiting:
+        import cfg
+        import jobs
+        import relay_store as ST
+        for key in ST.uncertain_results(awaiting, jobs.jobs(cfg.state(P.JOBS)), ST.load_state("keys")):
+            if words.get(key) == "done":
+                words[key] = "unobserved"
+    return words, {t["key"] for t in q}
 
 
 def moving(db=None):

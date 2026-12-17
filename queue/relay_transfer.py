@@ -509,10 +509,13 @@ def fetch(name, key, say=print, token=None, *, placement=None):
         raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
+    record = (token, k.get("staged")) if token and k.get("claim_token") == token else None
     with taskq.Lock():
         check_claim(name, key, token)
         if not token and (taskq.claim_info(key) or {}).get("token"):
             raise RelayError(f"{key}: results belong to a previous claim")
+        if record:
+            ST.fetch_receipt(name, key, *record)
     try:
         with contextlib.ExitStack() as guard:
             if placement:
@@ -524,6 +527,14 @@ def fetch(name, key, say=print, token=None, *, placement=None):
                             timeout=proto.MOVE_TIMEOUT, say=say)
     except RuntimeError as e:
         raise RelayError(f"could not fetch {key} to the store: {e}") from None
+    if (not isinstance(r, dict) or any(type(r.get(k)) is not int or r[k] < 0 for k in ("files", "links"))
+            or not isinstance(r.get("deleted", []), list) or not isinstance(r.get("conflicts", []), list)
+            or any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[1], str)
+                   for pair in r.get("conflicts", []))):
+        raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
+    if record:
+        check_claim(name, key, token)
+        ST.fetch_receipt(name, key, *record, confirmed=True)
     if r.get("conflicts"):
         both = [b for _, b in r["conflicts"]]
         msg = (f"{key}: {len(both)} files changed both in the workspace dir and on {RM.conf(name)['label']} since it was sent; the "

@@ -393,6 +393,22 @@ def test_plan():
         acts, _ = relay.plan(S0([t], [failed_fetch]), NAME, RS(), state)
     assert ops(acts) == [("beat", K)], acts
     ok("a done workspace's failed fetch can replay its receipt only after the normal retry delay")
+    from contextlib import nullcontext
+    local = dict(key=K, out="fixture-data")
+    receipt = dict(keys={NAME: {K: dict(claim_token="current", staged=10)}})
+    consume = iter(({}, {"files": 1, "links": 0}))
+    with (patched(RT.ST, load_state=lambda *fields: receipt, update_state=lambda fn, *fields: fn(receipt)),
+          patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME), Lock=nullcontext),
+          patched(RT, lookup=lambda _: local),
+          patched(RT.S, outputs=lambda _: dict(outs=["fixture-data"])),
+          patched(RT.RM, op=lambda *a, **kw: dict(done=True, bad=[], items=[], links={}),
+                  store_op=lambda *a, **kw: next(consume))):
+        with raises(RT.RelayError):
+            RT.fetch(NAME, K, token="current", say=lambda _: None)
+        assert receipt["keys"][NAME][K]["fetch_status"] == "pending"
+        RT.fetch(NAME, K, token="current", say=lambda _: None)
+        assert receipt["keys"][NAME][K]["fetch_status"] == "confirmed"
+    ok("fetch leaves a pending receipt after a malformed acknowledgement and confirms only a validated reply")
 
     import events
     quiet = dict(retries=lambda k, site, now=None, **kwargs: [], failures=lambda site, since: {})

@@ -5,6 +5,7 @@ Delete temporary files only once every known user has finished and been fetched.
 """
 import glob
 import os
+import sqlite3
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
 import common as C  # noqa: E402
 import relay_remote as RM  # noqa: E402
+import relay_store as ST  # noqa: E402
 import experiments as E  # noqa: E402
 import ws  # noqa: E402
 from flow.graph import Graph  # noqa: E402
@@ -33,9 +35,10 @@ def done_items(inst):
     return dict(out=inst.outputs[0], done=proto.done_items(inst.spec["done"]))
 
 
-def fetching(s):
-    """Keys of tasks whose results are being fetched into the store (a relay_fetch hub job running): not done until fetched."""
-    return {j["key"] for j in (s.get("jobs") or {}).get(M.hub()) or [] if j.get("step") == "relay_fetch" and j["state"] == "running"}
+def fetching(s, tasks):
+    """Publication failures protect their dependents and upstream scratch data."""
+    placed = ST.load_state("keys") if any(t.get("assigned") or t.get("worker") for t in tasks) else {}
+    return ST.uncertain_results(tasks, (s.get("jobs") or {}).get(M.hub()), placed)
 
 
 def done_files(i):
@@ -58,13 +61,13 @@ def plan(s):
     g = Graph(flow)
     inst = flow.instances
     queued = {t["key"]: t for t in mq["tasks"]}
-    moving = fetching(s)
     try:
+        moving = fetching(s, mq["tasks"])
         miss = RM.store_op("done", dict(items={k: done_items(i) for k, i in inst.items()})) if inst else {}
-    except RuntimeError as e:
+    except (RuntimeError, OSError, sqlite3.DatabaseError, ValueError) as e:
         return [], {alert_id("advance", "store"): f"cannot check results on the store ({e}), not queueing this pass"}
     done = {k for k, m in miss.items() if not m and k not in moving}
-    uncertain = inst.keys() - miss.keys()
+    uncertain = (inst.keys() - miss.keys()) | (moving & inst.keys())
     reruns = {}  # instance id -> done files to delete
     cand = [i for i in inst.values() if i.step and i.step["rerun"] and i.id in done and i.id not in flow.external
             and (queued.get(i.id) or {}).get("state") in (None, proto.S_DONE)

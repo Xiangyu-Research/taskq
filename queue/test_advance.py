@@ -103,6 +103,19 @@ todo, _ = A.plan(snap(jobs=[fj]))
 ok("infer results still being fetched into the store: not done, eval not queued, infer not queued again", adds(todo) == [])
 todo, _ = A.plan(snap(jobs=[dict(fj, state="done", rc=0)]))
 ok("fetch finished: queued as usual", adds(todo) == ["eval/t0_f0"])
+fetch_task = dict(key="infer/t0_f0", state=proto.S_DONE, worker="site-res", assigned="site-res", since=10, claim_token="fixture-current")
+fetch_job = dict(fj, started=11, ended=12, claim_token="fixture-current", state="failed")
+for state in ("failed", "stopped", "lost", "running"):
+    plan, _ = A.plan(snap(queue=[fetch_task], jobs=[dict(fetch_job, state=state)]))
+    ok("a visible file is not confirmed while its own transfer is " + state,
+       "infer/t0_f0" not in A.STORED and "eval/t0_f0" not in adds(plan))
+plan, _ = A.plan(snap(queue=[fetch_task], jobs=[dict(fetch_job, claim_token="fixture-previous")]))
+ok("a failure from another generation cannot hold a confirmed prerequisite",
+   "infer/t0_f0" in A.STORED and "eval/t0_f0" in adds(plan))
+plan, _ = A.plan(snap(queue=[fetch_task], jobs=[dict(fetch_job, started=13, state="done"), fetch_job]))
+ok("a later exact success wins over older failure, independent of snapshot order",
+   "infer/t0_f0" in A.STORED and "eval/t0_f0" in adds(plan))
+
 finish("eval/t0_f0")
 todo, _ = A.plan(snap())
 ok("eval done -> lprob", adds(todo) == ["lprob/t0_f0"])
@@ -201,6 +214,18 @@ with patch.object(A.RM, "store_op", lambda op, payload: {} if op == "probe" else
     ok("a partial store response also holds completion and cleanup", "compare_all" not in A.STORED
        and not [t for t in deferred if t["op"] == "temp" or t["id"] == "compare_all"])
 ok("all downstream done: delete infer's temp files", tp and tp[0]["pats"] == [inf.outputs[0] + "/*/*.prob"])
+from unittest.mock import patch
+later = dict(fetch_task, key="lprob/t0_f0")
+_pending = dict(keys={"site-res": {later["key"]: dict(claim_token="fixture-current", fetch_status="pending")}})
+with patch.object(A.ST, "load_state", return_value=_pending):
+    unsure = A.plan(snap(queue=[later]))[0]
+ok("unconfirmed receipt still holds upstream temporary files even after job history disappears",
+   later["key"] not in A.STORED and not any(t["id"] == "infer/t0_f0" and t["op"] == "temp" for t in unsure))
+_pending["keys"]["site-res"][later["key"]]["fetch_status"] = "confirmed"
+with patch.object(A.ST, "load_state", return_value=_pending):
+    confirmed = A.plan(snap(queue=[later]))[0]
+ok("recorded success releases upstream protection", any(t["id"] == "infer/t0_f0" and t["op"] == "temp" for t in confirmed))
+
 calls = []
 A.run(snap(), tq=lambda steps: calls.extend(t["id"] for t in steps) or {})
 ok("run: delete *.prob on the store, leave other files (predictions, done)",

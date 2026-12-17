@@ -31,4 +31,29 @@ with patch.object(taskq, "off_hub", return_value=False):
     with patch.object(W, "poll", side_effect=OSError("store busy")):
         fixture.ok("an unavailable store is not 'gone' or 'timed out'", W.main(["slow"]) == W.P.WAIT_EXIT["unreadable"])
 
+import jobs as JB
+import relay_store as ST
+import taskstate as TS
+
+key = "completion-fixture"
+site = "site-res"
+row = dict(key=key, state=W.P.S_DONE, assigned=site, worker=site, since=10, claim_token="current-fixture")
+job = dict(id=1, step="relay_fetch", key=key, to=site, claim_token="current-fixture", started=11, ended=12, state="failed")
+with patch.object(taskq, "display_status", return_value={"tasks": [row]}), patch.object(
+        TS, "compute", return_value={key: {"word": TS.W["done"]}}), patch.object(ST, "load_state", return_value={}):
+    with patch.object(JB, "jobs", return_value=[job]):
+        observation, seen = W.words()
+        fixture.ok("wait uses generation-bound unknown rather than returning success after a failed fetch",
+                   observation[key] == "unobserved" and key in seen and W.verdict("done", observation[key], True) is None)
+    with patch.object(JB, "jobs", return_value=[job, dict(job, id=2, started=13, state="done")]):
+        fixture.ok("wait can succeed once the same generation really completed its fetch",
+                   W.verdict("done", W.words()[0][key], True) == "reached")
+    with patch.object(JB, "jobs", return_value=[dict(job, claim_token="previous-fixture")]):
+        fixture.ok("stale failures from another claim do not mask a present result",
+                   W.verdict("done", W.words()[0][key], True) == "reached")
+    with patch.object(JB, "jobs", return_value=[]), patch.object(ST, "load_state", return_value={
+            "keys": {site: {key: {"claim_token": "current-fixture", "fetch_status": "pending"}}}}):
+        fixture.ok("a durable pending receipt is respected even when job history is absent",
+                   W.verdict("done", W.words()[0][key], True) is None)
+
 fixture.finish()

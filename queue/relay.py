@@ -304,16 +304,18 @@ def plan(s, name, rs, st, now=None):
         if running(ft) or running(at):
             return [beat]
         token = t.get("claim_token")
-        if failed(ft):
-            # A workspace Store may already have committed and lost its reply.
-            # Only retry the matching assignment and respect ordinary retry limits.
-            if token and k and k.get("claim_token") == token and (t.get("spec") or {}).get("ws"):
+        receipt = k.get("fetch_status") if token and k and k.get("claim_token") == token else None
+        if receipt != "confirmed" and (failed(ft) or receipt == "pending"):
+            # A visible marker without publication acknowledgement only protects
+            # the remote result. Recheck exactly this placement on ordinary retry.
+            if token and k and k.get("claim_token") == token:
                 phase, _ = history.status(FETCH, key, since, now)
-                if phase is Phase.START:
+                if phase in (Phase.START, Phase.DONE):
                     return [beat, act(FETCH.op, key)]
                 if phase is Phase.WAIT:
                     return [beat]
-            complaint(FETCH, ft, key)
+            if failed(ft):
+                complaint(FETCH, ft, key)
             return [beat]
         archived = (at is not None and at["state"] == "done"
                     or bool(token and k and k.get("claim_token") == k.get("archived_token") == token))
