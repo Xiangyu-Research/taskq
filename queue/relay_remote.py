@@ -180,6 +180,15 @@ def op(name, what, data=None, timeout=600, say=None):
 
 
 def store_op(what, data, timeout=600, say=None):
-    """Run one site_ops.py store operation on the store machine, with the store's data dir (machines.py data)."""
-    return op(M.store(), what, dict(data, data=M.data()), timeout, say=say)
+    """Run a store operation only while maintenance controls allow access."""
+    import sqlite3
+    import switches
+    name = M.store()
+    try:
+        paused = switches.current_pause(name)
+    except (OSError, sqlite3.Error) as e:
+        raise RuntimeError(f"cannot confirm access to the store: {e}") from e
+    if paused:
+        raise RuntimeError(f"store {name} is paused ({paused})")
+    return op(name, what, dict(data, data=M.data()), timeout, say=say)
 

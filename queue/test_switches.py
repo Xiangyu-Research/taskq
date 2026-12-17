@@ -155,6 +155,19 @@ rs = dict(jobs=[], taskq=dict(tasks=[dict(key="k1", state=proto.S_FREE, spec=dic
 subs, why, _ = resident.resident_plan("site-res", rs)
 ok("resident_plan: only the undrained GPU worker is started", [w["id"] for w in subs] == [ws["gpu1"]["id"]] and "drained" in why, (subs, why))
 import relay  # noqa: E402
+RM = relay.RM
+with patch.object(RM.M, "store", return_value="site-res"), patch.object(RM.M, "data", return_value="/fixture/data"), patch.object(RM, "op", return_value={}) as store_calls:
+    SW.put("pause", "site-res", "on", why_="fixture maintenance")
+    try:
+        RM.store_op("facts", {"items": []})
+    except RuntimeError as e:
+        ok("paused remote store never receives the operation, including queue facts", "fixture maintenance" in str(e) and not store_calls.called)
+    else:
+        ok("paused remote store never receives the operation", False)
+    SW.drop("pause", "site-res")
+    RM.store_op("facts", {"items": []})
+    ok("once remote store maintenance ends, the same operation can proceed", store_calls.call_count == 1)
+
 SW.put("drain", "site-res", "soft")
 subs, why, _ = relay.topup("site-res", rs)
 ok("topup: a drained machine starts nothing", subs == [] and why.startswith("drained"), why)

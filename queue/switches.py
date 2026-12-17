@@ -85,6 +85,21 @@ def paused(machine, now=None):
     return why(r) if r else None
 
 
+def current_pause(machine):
+    """Fresh pause for a remote operation rather than the display cache."""
+    if _off():
+        return None
+    conn = D.connect(ro=True)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(f"SELECT {','.join(COLS)} FROM switch WHERE name='pause' AND target=?", (machine,)).fetchone()
+    finally:
+        conn.close()
+    r = dict(zip(COLS, row)) if row else None
+    return why(r) if r and live(r) else None
+
+
 def drained(machine, worker=None, now=None):
     """The drain switch on machine/worker, else on the whole machine; none → None."""
     return (get("drain", f"{machine}/{worker}", now) if worker else None) or get("drain", machine, now)
