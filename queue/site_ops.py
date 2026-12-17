@@ -414,7 +414,11 @@ def newest(paths):
 
 def result_lock(data):
     """Serialize result publication with conditional completion-marker removal."""
-    path = os.path.join(data, proto.RELAY_INBOX, ".publish.lock")
+    if os.environ.get("TASKQ_ROOT"):
+        suffix = hashlib.sha256(os.fsencode(data)).hexdigest()[:20]
+        path = os.path.join(root(), proto.ROOT["state"], "result-" + suffix + ".lock")
+    else:
+        path = os.path.join(data, ".relay-publish.lock")
     check_inbox(path)
     return C.flock(path)
 
