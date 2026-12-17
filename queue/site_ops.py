@@ -412,15 +412,59 @@ def newest(paths):
     return max((st.st_mtime for top in paths for _, st in C.source_files(top)), default=None)
 
 
+def result_lock(data):
+    """Serialize result publication with conditional completion-marker removal."""
+    path = os.path.join(data, proto.RELAY_INBOX, ".publish.lock")
+    check_inbox(path)
+    return C.flock(path)
+
+
+def marker_identity(D, matches):
+    def identity(st):
+        return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    files = []
+    for path in sorted(matches):
+        info = os.lstat(path)
+        target = None
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = identity(os.stat(path))
+            except FileNotFoundError:
+                pass
+        files.append([os.path.relpath(path, D), identity(info), target])
+    return files
+
+
 def op_probe(A):
-    """pats: globs (relative to the data dir); size: whether to measure size (how much to transfer: symlinks count their
-    target, hard links once) → {glob: dict(n=matches, newest=latest mtime or None, size=bytes or None)}."""
+    """Read file counts and times; optionally capture identities for completion markers."""
     D = store_dir(A)
     res = {}
+    identify = set(A.get("identify") or ())
     for pat in A["pats"]:
-        got = matches(D, pat)
-        res[pat] = dict(n=len(got), newest=newest(got), size=C.du(got, follow=True)[0] if A.get("size") else None)
+        if pat in identify:
+            got = matches(D, pat)
+            before = marker_identity(D, got)
+            latest = newest(got)
+            if before == marker_identity(D, matches(D, pat)):
+                res[pat] = dict(n=len(got), newest=latest, identity=before)
+        else:
+            got = matches(D, pat)
+            res[pat] = dict(n=len(got), newest=newest(got), size=C.du(got, follow=True)[0] if A.get("size") else None)
     return res
+
+
+def op_rm_if(A):
+    """Remove planned completion markers only if their exact Store observations still hold."""
+    D = store_dir(A)
+    expected = A["expected"]
+    if not expected:
+        raise Bad("no completion markers were observed")
+    with result_lock(D):
+        observed = {pat: marker_identity(D, matches(D, pat)) for pat in expected}
+        if observed != expected:
+            raise Bad("completion markers changed; wait for a fresh result snapshot")
+        return op_rm(dict(data=D, pats=list(expected)))
 
 
 def op_rm(A):
@@ -618,7 +662,8 @@ def op_pull(A):
     written = task_call(N.import_, sp, inbox, out, D, links=[r for r, _ in links])
     if set(written) != set(want):
         raise Bad(f"{sp['key']}: fetched inventory differs from the executor listing, not publishing")
-    place(out, D, written, sp, links)
+    with result_lock(D):
+        place(out, D, written, sp, links)
     for d in (inbox, out):
         shutil.rmtree(d, ignore_errors=True)
     return dict(files=len(written), links=len(links))
@@ -719,7 +764,7 @@ def pull_ws(A, D, sp, S, T):
     bad = T.pull(frm, f"{troot}/{proto.ROOT['data']}/{proto.TASK_LOGS}", logd, [(n, *v) for n, v in logs.items()]) if logs else []
     if bad:
         raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-    with lock(root()):
+    with result_lock(D), lock(root()):
         if W.read_sent(ws) != sent:
             raise Bad(f"{sp['key']}: {proto.WS_SENT} changed while fetching; retry the merge")
         try:

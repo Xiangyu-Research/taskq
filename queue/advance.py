@@ -73,12 +73,14 @@ def plan(s):
     if cand:
         files = {i.id: done_files(i) for i in cand}
         try:
-            pr = RM.store_op("probe", dict(pats=sorted({p for i in cand for p in i.inputs + files[i.id]})))
+            markers = sorted({p for i in cand for p in files[i.id]})
+            pr = RM.store_op("probe", dict(pats=sorted({p for i in cand for p in i.inputs + files[i.id]}), identify=markers))
         except RuntimeError as e:
             pr = {}
             NOTES.append(f"cannot check modification times on the store ({e}), holding affected steps this pass")
         for i in cand:
-            if any("newest" not in pr.get(p, {}) for p in i.inputs + files[i.id]):
+            if (any("newest" not in pr.get(p, {}) for p in i.inputs + files[i.id])
+                    or any("identity" not in pr.get(p, {}) for p in files[i.id])):
                 uncertain.add(i.id)
     # A downstream marker cannot certify that an uncertain input is current.
     # Do not resubmit that input either: the next probe may find it complete.
@@ -93,7 +95,7 @@ def plan(s):
         for i in cand:
             if i.id not in held and newest(i.inputs) > newest(files[i.id]) and g.ancestors(i.id) <= done:
                 done.discard(i.id)
-                reruns[i.id] = files[i.id]
+                reruns[i.id] = {p: pr[p]["identity"] for p in files[i.id]}
     if inst:
         STORED = set(done)
 
@@ -119,7 +121,7 @@ def plan(s):
         if k in held or k in done or k in moving or (k in queued and k not in reruns) or not done.issuperset(i.deps):
             continue
         if k in reruns:
-            todo.append(dict(op="rerun", id=k, files=reruns[k]))
+            todo.append(dict(op="rerun", id=k, files=list(reruns[k]), expected=reruns[k]))
         if i.scope == WORKSPACE:
             prev = queued[i.deps[0]]
             root = prev["params"]["ws"]
@@ -179,7 +181,7 @@ def run(s, dry=False, tq=None, store=None, say=None, *, invalidated=None):
                     pats = t["files"]
                     if invalidated is not None:
                         invalidated.add(t["id"])
-                    store("rm", dict(pats=pats))
+                    store("rm_if", dict(expected=t["expected"]))
                     left = store("probe", dict(pats=pats))
                     if any(left.get(p, {}).get("n") != 0 for p in pats):
                         raise RuntimeError("done files still present or not verified")

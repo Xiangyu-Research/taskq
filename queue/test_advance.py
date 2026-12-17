@@ -138,6 +138,27 @@ todo, _ = A.plan(snap(queue=[dict(key="compare_all", state=proto.S_CLAIMED)]))
 ok("running: no redo", not [t for t in todo if t["id"] == "compare_all"])
 todo, _ = A.plan(snap(queue=[dict(key="compare_all", state=proto.S_DONE, worker="executor", claim_token="current")]))
 ok("a done step still assigned to an executor cannot be destructively recomputed", not [t for t in todo if t["id"] == "compare_all"])
+marker = os.path.join(DATA, ca.outputs[0], "compare_all.rec.json")
+original_store = A.RM.store_op
+
+
+def store_with_new_result(op, payload):
+    if op == "rm_if":
+        replacement = marker + ".new"
+        with open(replacement, "w") as f:
+            f.write("newly completed result")
+        os.replace(replacement, marker)
+    return original_store(op, payload)
+
+
+calls, invalidated = [], set()
+did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]),
+                   tq=lambda steps: calls.extend(t["id"] for t in steps) or {}, store=store_with_new_result, invalidated=invalidated)
+ok("a result published after the plan is never deleted or requeued by that stale observation",
+   os.path.isfile(marker) and open(marker).read() == "newly completed result"
+   and invalidated == {"compare_all"} and "compare_all" not in calls
+   and "changed" in stuck.get(proto.alert_id("advance", "rerun", "compare_all"), ""))
+finish("compare_all", age=3600)
 calls, invalidated = [], set()
 did, stuck = A.run(snap(queue=[dict(key="compare_all", state=proto.S_DONE)]), tq=lambda steps: calls.extend(t["id"] for t in steps) or {},
                    invalidated=invalidated)
