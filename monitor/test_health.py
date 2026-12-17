@@ -122,6 +122,9 @@ ok("the probe script: the GPU lines and GPU usage logs only when observing (a pr
    H.GPU_PROBE in H.probe_script(H.M.machine("hub"), observe=True) and H.GPU_PROBE not in H.probe_script(H.M.machine("hub"))
    and "GPULOG" not in H.probe_script(H.M.machine("hub"), observe=True) and "GPULOG" in H.probe_script(H.M.machine(PH), observe=True)
    and "GPULOG" not in H.probe_script(H.M.machine(PH)))
+summary = H.probe_script(H.M.machine("hub"), gpu="summary")
+ok("GPU overview counts cards without running process-command diagnostics",
+   H.GPU_SUMMARY in summary and "query-compute-apps" not in summary and "ps -o args" not in summary)
 calls, scripts = [], {}
 saved = (H.run_on, H.RM.store_op, H.taskq.local_status)
 H.taskq.local_status = lambda full=None: dict(enabled=True, tasks=[])  # hub queue
@@ -171,6 +174,12 @@ ok("gather: only a resident executor's probe asks for its worker jobs (jobs.py l
    "JOBS|" not in scripts["hub"] and H.EX.of(PH).jobs_cmd(PH, "list", "--json") in scripts[PH]
    and f"{H.M.machine(PH)['root']}/{H.proto.ROOT['jobs']}" in scripts[PH], scripts)
 RES_LINE = ["JOBS|"]
+with patch.object(H, "probe_script", wraps=H.probe_script) as build:
+    g = H.gather(observe=True, gpu=False, worker_jobs=False)
+    ok("progress gather keeps GPU usage logs but neither full GPU probe nor resident history",
+       not g["worker_jobs"] and all(call.args[2] is None and call.kwargs["gpu"] is False
+                                    for call in build.call_args_list))
+
 with patch.object(H, "runs_here", return_value=False):
     g = H.gather()
 RES_LINE = ["JOBS|" + json.dumps(RES_JOBS)]
@@ -468,7 +477,7 @@ PR.clear(_wdb, "board"), PR.clear(_wdb, "ring")
 import types  # noqa: E402
 got = {}
 relay_calls = []
-H.gather, H.update = (lambda: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None: got.update(P))
+H.gather, H.update = (lambda **kwargs: (relay_calls.append("gather"), snap())[1]), (lambda P, now, db, dry=False, unseen=(), can_write=None: got.update(P))
 rl = types.ModuleType("relay")
 rl.update_code = lambda stuck: (relay_calls.append("code"), stuck.update({"c:d": "e"}))
 rl.run_all = lambda s, dry=False, times=None: (relay_calls.append(dry), ([], {"x:y": "z"}))[1]
@@ -501,7 +510,7 @@ ok("relay.py import failed: relay:code and relay:error reported, the pass still 
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
 gathered, pushed = [], []
-H.gather = lambda observe=False: gathered.append(observe) or snap()
+H.gather = lambda observe=False, **kwargs: gathered.append(observe) or snap()
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
 import push as _PU  # noqa: E402
 _real_pu_push, _PU.push = _PU.push, lambda msg, **kw: pushed.append(msg)
@@ -568,14 +577,14 @@ _db = PR.open_db(write=False)
 ok("--progress: observation only: gathers with the GPU probe, hands what it read to relay.observe, records GPU logs; pushes and reports nothing",
    rc == 0 and gathered == [True] and len(_obs) == 1 and not got and not pushed and PR.D.get_meta(_db, "gpulog") == {})
 sys.modules["relay"] = None
-_real_gather, H.gather = H.gather, lambda observe=False: 1 / 0
+_real_gather, H.gather = H.gather, lambda observe=False, **kwargs: 1 / 0
 pushed.clear()
 rc_a, rc_b = H.main([]), H.main([])
 ok("a crash inside a pass: exit 1, pushed once (the same error is not pushed again)",
    (rc_a, rc_b) == (1, 1) and len(pushed) == 1 and "crashed" in pushed[0] and "ZeroDivisionError" in pushed[0])
 H.gather = _real_gather
 H.main([])
-H.gather = lambda observe=False: 1 / 0
+H.gather = lambda observe=False, **kwargs: 1 / 0
 H.main([])
 ok("the next good pass clears the crash mark (a new crash is pushed again)", len(pushed) == 2, pushed)
 H.gather = _real_gather

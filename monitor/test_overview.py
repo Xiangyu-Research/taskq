@@ -150,4 +150,11 @@ ok("nested tasks keep their logs and legacy jobs keep their full tag",
    list(parts) == ["t", "t__v"] and [p["job"] for p in parts["t"]] == ["1", "old__job"] and parts["t__v"][0]["job"] == "2")
 ok("a duplicate log is counted once, using the last copy", not parts["t"][0]["trained"])
 
+with patch.object(O.H, "gather", return_value=s) as gather:
+    rc, stdout, stderr = fixture.capture(O.main, ["--json", "--no-remote"])
+    ok("overview CLI requests GPU details without overriding the no-remote flag",
+       rc == 0 and not stderr and gather.call_args.kwargs == dict(remote=False, gpu="summary")
+       and json.loads(stdout)["machines"][0]["gpus"] == s["gpus"]["hub"])
+
+
 fixture.finish()

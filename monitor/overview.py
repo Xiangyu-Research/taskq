@@ -168,7 +168,7 @@ def main(argv):
     ap.add_argument("--json", action="store_true", help="one line of JSON (fields per proto.OVERVIEW_*)")
     ap.add_argument("--no-remote", action="store_true", help="only this machine, do not connect to others")
     a = ap.parse_args(argv)
-    o = build(H.gather(remote=not a.no_remote))
+    o = build(H.gather(remote=not a.no_remote, gpu="summary"))
     if a.json:
         print(json.dumps(o, ensure_ascii=False, separators=(",", ":"), default=str))
     else:

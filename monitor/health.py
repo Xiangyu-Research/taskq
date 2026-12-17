@@ -65,7 +65,8 @@ def load_failed(e, dry=False):
            f"steps are stopped.\n{type(e).__name__}: {e}", "load_error", dry)
 
 
-GPU_PROBE = r"""timeout 20 nvidia-smi --query-gpu=index,uuid,utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU|/'
+GPU_SUMMARY = r"timeout 20 nvidia-smi --query-gpu=index,uuid,utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU|/'"
+GPU_PROBE = GPU_SUMMARY + r"""
 timeout 20 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS=, read u p m; do
   echo "APP|$u|$p|$m|$(ps -o args= -p $p 2>/dev/null | cut -c1-400)"; done"""
 
@@ -96,11 +97,11 @@ def jobs_of(probe):
     return js if isinstance(js, list) else None
 
 
-def probe_script(m, observe=False, jobs=None):
-    """What to check on a probed machine (mtab.probed; per machine-table fields), one "item|value" per line. observe: also its
-    GPUs and its GPU usage log (observations: a progress pass and taskq overview read them, a scheduling pass does not); jobs:
-    the command that lists its worker jobs as JSON (a resident executor)."""
-    lines = ['echo "BOOT|$(uptime -s)"'] + ([GPU_PROBE] if observe else []) + ([f'echo "JOBS|$({jobs} 2>/dev/null)"'] if jobs else [])
+def probe_script(m, observe=False, jobs=None, *, gpu=None):
+    """One item per line. observe adds the GPU log; gpu selects devices (or a card-only summary).
+    jobs, when provided, is the resident executor's worker-history command."""
+    gpu = observe if gpu is None else gpu
+    lines = ['echo "BOOT|$(uptime -s)"'] + ([GPU_SUMMARY if gpu == "summary" else GPU_PROBE] if gpu else []) + ([f'echo "JOBS|$({jobs} 2>/dev/null)"'] if jobs else [])
     if m["disk"]:
         lines.append(f'echo "DISK|$(df -B1 --output=avail {m["disk"][0]} | tail -1 | tr -d \' \')"')
     if m["gpu_log"] and observe:
@@ -139,17 +140,17 @@ def refresh_queue(s, remote=True):
         s["taskq"][hub], s["why"]["taskq"] = None, str(e)
 
 
-def gather(remote=True, observe=False):
-    """State of the machines (read-only). remote=False: only this machine (no network). observe: also GPUs and GPU usage logs
-    (probe_script). Hub jobs and worker jobs are independent snapshots, including when their machine names coincide."""
+def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
+    """Read-only observations. remote=False only probes this machine. observe adds GPU log timestamps.
+    Hub jobs and worker jobs are independent snapshots, including when their machine names coincide."""
     s = dict(now=datetime.now(), ok={}, why={}, probe={}, gpus={}, src={}, taskq={})
     probes = {}
     for name in M.probed():
         if reason := M.paused(name):
             s["ok"][name], s["why"][name] = False, f"paused: {reason}"
         elif remote or runs_here(name):
-            jobs = EX.of(name).jobs_cmd(name, "list", "--json") if M.resident(name) else None
-            probes[name] = probe_script(M.machine(name), observe, jobs)
+            jobs = EX.of(name).jobs_cmd(name, "list", "--json") if worker_jobs and M.resident(name) else None
+            probes[name] = probe_script(M.machine(name), observe, jobs, gpu=gpu)
     hub = M.hub()
     s["jobs"] = {hub: JB.jobs(cfg.state(proto.JOBS)) if runs_here(hub) else None}
     s["worker_jobs"] = {}
@@ -163,7 +164,7 @@ def gather(remote=True, observe=False):
         s["ok"][name] = probe_ok(rc, out)
         lines = out.splitlines() if s["ok"][name] else []
         probe = dict(ln.split("|", 1) for ln in lines if "|" in ln and not ln.startswith(("GPU|", "APP|")))
-        if M.resident(name):
+        if worker_jobs and M.resident(name):
             s["worker_jobs"][name] = jobs_of(probe)
             if name != hub:
                 s["jobs"][name] = s["worker_jobs"][name]
@@ -611,10 +612,10 @@ def housekeep(db):
 
 
 def progress(a, db, can_write):
-    """The progress pass (observation only, while tasks run): progress and ETA rows, GPU use and GPU usage logs, executors that
+    """The progress pass (observation only, while tasks run): progress and ETA rows, last GPU usage log entries, executors that
     run tasks read again (relay.observe). Acts on nothing, pushes nothing."""
     import relay
-    s = gather(observe=True)
+    s = gather(observe=True, gpu=False, worker_jobs=False)
     read = relay.observe(s)
     if can_write:
         progress_snapshot(s, db)
@@ -670,7 +671,7 @@ def one_pass(a):
             import relay
             relay.update_code(stuck)
     lap("code")
-    s = gather()
+    s = gather(worker_jobs=False)
     s["gpulog"] = PR.D.get_meta(db, "gpulog", {}) if db is not None else {}  # as the last progress pass saw them
     s["loop_alerts"] = loop_alerts()
     if not a.dry_run:
