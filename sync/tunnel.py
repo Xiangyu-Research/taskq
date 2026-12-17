@@ -1163,11 +1163,11 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
         return page
 
     batch, replacing = {}, set()
-    size, limit, count = 0, proto.BACKUP_BATCH, proto.BACKUP_FILES
-    if source:
-        staging = proto.path("tmp", "backup")
+    size, throughput_limit, count = 0, proto.BACKUP_BATCH, proto.BACKUP_FILES
+    staging = proto.path("tmp", "backup") if source else None
+    if staging is not None:
         os.makedirs(staging, exist_ok=True)
-        limit = min(limit, shutil.disk_usage(staging).free)
+    space_limit = shutil.disk_usage(staging).free if staging is not None else proto.BACKUP_BATCH
 
     def still_present():
         seen = read(list(batch))
@@ -1181,8 +1181,8 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
             elif seen[r] != batch[r]:
                 raise RuntimeError(f"backup source changed during transfer: {r}")
 
-    def send():
-        nonlocal size, limit, count
+    def send_one():
+        nonlocal size, throughput_limit, count
         if not batch:
             return
         still_present()
@@ -1192,8 +1192,6 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
         started = time.monotonic()
         with tempfile.TemporaryDirectory(dir=staging) if source else nullcontext(src) as here:
             if source:
-                if size > shutil.disk_usage(here).free:
-                    raise RuntimeError(f"not enough free space at {staging} to relay {size} bytes")
                 files = {r: v[:2] for r, v in batch.items()}
                 failed = transfer(source, src, here, files, sending=False, resolution=1, force_remote=True, background=True)
                 still_present()
@@ -1217,8 +1215,9 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
             out["bad"] += [r for r in failed if r in batch]
         elapsed = max(time.monotonic() - started, 1)
         ratio = proto.BACKUP_SECONDS / elapsed
-        if size >= limit or elapsed >= proto.BACKUP_SECONDS or size >= limit // 2:
-            limit = min(proto.BACKUP_BATCH, max(1, int(size * ratio)))
+        effective = min(throughput_limit, space_limit)
+        if size >= effective or elapsed >= proto.BACKUP_SECONDS or size >= effective // 2:
+            throughput_limit = min(proto.BACKUP_BATCH, max(1, int(size * ratio)))
         if len(batch) >= count or elapsed >= proto.BACKUP_SECONDS:
             count = min(proto.BACKUP_FILES, max(1, int(len(batch) * ratio)))
         out["files"] += len(batch)
@@ -1226,6 +1225,28 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
         batch.clear()
         replacing.clear()
         size = 0
+
+    def send():
+        nonlocal batch, size, space_limit
+        if staging is None:
+            send_one()
+            return
+        remaining = batch
+        while remaining:
+            space_limit = shutil.disk_usage(staging).free
+            batch, used = {}, 0
+            for path, row in remaining.items():
+                if used + row[0] > space_limit:
+                    if not batch:
+                        raise RuntimeError(f"not enough free space at {staging} to relay {path} ({row[0]} bytes)")
+                    break
+                batch[path] = row
+                used += row[0]
+            for path in batch:
+                del remaining[path]
+            send_one()
+        batch, size = {}, 0
+        space_limit = shutil.disk_usage(staging).free
 
     def compare(changed):
         nonlocal size
@@ -1249,7 +1270,7 @@ def _mirror(name, src, dst, moved, source, old, current, full, dirty, completed)
                   and had[0] == v[0] and had[1] // MTIME_RES == v[1] // MTIME_RES):
                 out["same"] += 1
             else:
-                if size + v[0] > limit or len(batch) >= min(count, proto.BACKUP_LIST):
+                if size + v[0] > min(throughput_limit, space_limit) or len(batch) >= min(count, proto.BACKUP_LIST):
                     send()
                 batch[r] = v
                 if not source and had is not None:

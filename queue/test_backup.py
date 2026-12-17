@@ -241,6 +241,46 @@ ok("matched local copies never remove a different copy's temporary file",
    list(target.glob("*" + tunnel.PART_SUFFIX)) == [foreign_part])
 foreign_part.unlink()
 
+from types import SimpleNamespace  # noqa: E402
+
+def simulate_relay_space(caps, files):
+    source_site = "site-res"
+    pulled = []
+    caps = iter(caps)
+    cap = 0
+    def usage(_):
+        nonlocal cap
+        cap = next(caps, cap)
+        return SimpleNamespace(free=cap)
+    def inventory(name, fun, top, rels, *args, **kwargs):
+        if name != source_site:
+            return [], {}
+        return [], {k: v for k, v in files.items() if rels is None or k in rels}
+    def transfer(name, src, dst, files, *, sending, **kwargs):
+        if not sending:
+            pulled.append(tuple(files))
+            assert sum(row[0] for row in files.values()) <= cap
+        return []
+    with patch.object(tunnel, "remote", side_effect=inventory), patch.object(tunnel, "transfer", side_effect=transfer), \
+            patch.object(tunnel.shutil, "disk_usage", side_effect=usage), patch.object(tunnel.time, "monotonic", return_value=10):
+        result = tunnel._mirror(BK, "/fixture/source", "/fixture/backup", {}, source_site, None, None, True, None, set())
+    return result, pulled
+
+mb = 10**6
+dataset = {k: [200 * mb, 1, 2, 0o600] for k in ("a", "b", "c")}
+for caps in ([300 * mb], [500 * mb, 250 * mb]):
+    result, copied = simulate_relay_space(caps, dataset)
+    ok("backup sizes follow current staging space despite throughput adaptation and a sudden space drop",
+       result["files"] == 3 and not result["bad"] and copied == [("a",), ("b",), ("c",)], copied)
+try:
+    simulate_relay_space([100 * mb], dataset)
+except RuntimeError as e:
+    ok("a single file larger than the staging disk is identified without a transfer", "a (200000000 bytes)" in str(e))
+else:
+    raise AssertionError("an oversize file was silently accepted")
+result, copied = simulate_relay_space([0], {"zero": [0, 1, 2, 0o600]})
+ok("a zero-length file needs no staging bytes", result["files"] == 1 and copied == [("zero",)])
+
 dest = Path(T, "archive")
 left, right = (Path(T, n, "runs") for n in ("a", "b"))
 for d in (left, right):
