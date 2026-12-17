@@ -80,10 +80,15 @@ def claim_site(task):
     return None
 
 
-def claim_snapshot(task, sites):
+def stale_observation(site, now):
+    seen = (site or {}).get("time") if isinstance(site, dict) else None
+    return isinstance(seen, (int, float)) and now.timestamp() - seen >= P.SITE_FRESH
+
+
+def claim_snapshot(task, sites, now=None):
     """Read only the assigned executor's matching generation. Two legacy rows may both lack tokens."""
     site = sites.get(claim_site(task))
-    if not isinstance(site, dict):
+    if not isinstance(site, dict) or now is not None and stale_observation(site, now):
         return None
     snapshot = (site.get("tasks") or {}).get(task["key"])
     if snapshot and snapshot.get("claim_token") == task.get("claim_token"):
@@ -108,10 +113,14 @@ def compute(queue, sites, stored, now, definitions=None):
                         step=sp.get("step") or sp.get("recipe") or "?", title=WS.title(sp), group=None, word=word,
                         where=(x.get("assigned") or x.get("host")) if word == RUNNING else None, since=None, frac=None, eta=None,
                         last=None, epochs=None, total=None)
-        if not claim_site(x):
+        assigned = claim_site(x)
+        if not assigned:
             continue
-        f = claim_snapshot(x, sites)
         row = tasks[k]
+        if stale_observation(sites.get(assigned), now):
+            row["word"] = W["unobserved"]
+            continue
+        f = claim_snapshot(x, sites, now)
         row["word"] = SITE_WORDS.get(f.get("state"), READY) if f else SENDING
         if row["word"] == RUNNING:
             pg = S.progress_of(f)

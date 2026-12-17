@@ -28,14 +28,14 @@ M = H.M
 
 
 def relay_sources(now_ts, st):
-    """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {label: dict(name, time, tasks, seglogs)}
+    """Executor progress recorded by relay.py on each pass (hubstate.sites) -> {machine: dict(name, label, time, tasks, seglogs)}
     (within proto.SITE_FRESH)."""
     out = {}
     for name, r in st.items():
         if not isinstance(r, dict) or now_ts - (r.get("time") or 0) >= proto.SITE_FRESH:
             continue
         tasks = {k: dict(f, metrics={}, resumable=None) for k, f in (r.get("tasks") or {}).items()}
-        out[r.get("label") or name] = dict(name=name, time=r.get("time"), tasks=tasks, seglogs=r.get("seglogs") or [])
+        out[name] = dict(name=name, label=r.get("label") or name, time=r.get("time"), tasks=tasks, seglogs=r.get("seglogs") or [])
     return out
 
 
@@ -95,7 +95,7 @@ def build(s, relay=None, *, progress_only=False):
     # Keep machine and relay separate even if both use the same label.
     srcs = s.get("src") or {}
     sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
-    sources.extend(dict(r, label=lab, kind="relay") for lab, r in relay.items())
+    sources.extend(dict(r, label=r.get("label") or name, kind="relay") for name, r in relay.items())
     db = H.PR.open_db(write=False)
     definitions = S.all_tasks(queue)
     words = TS.compute(queue, sites, events.stored(db), now, definitions)
@@ -108,7 +108,7 @@ def build(s, relay=None, *, progress_only=False):
         x = qt.get(key)
         src, f = best_copy(sources, key)
         # The best historical copy need not be the worker running this claim.
-        current = TS.claim_snapshot(x, sites) if TS.claim_site(x) else f
+        current = TS.claim_snapshot(x, sites, now) if TS.claim_site(x) else f
         pg = S.progress_of(current)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         if progress_only:

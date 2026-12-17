@@ -273,6 +273,19 @@ ok("problems with nothing to do say so", V.problems(dict(S, attention=[])) == ["
 
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)
+for age in (SU.P.SITE_FRESH - 1, SU.P.SITE_FRESH, SU.P.SITE_FRESH + 1, 0):
+    sample = dict(d, relay={**relay, "site-res": dict(relay["site-res"], time=NOW.timestamp() - age)})
+    result = SU.build(sample, NOW)
+    task = result["tasks"][RUN]
+    stale = age >= SU.P.SITE_FRESH
+    machine = next(m for m in result["machines"] if m["name"] == "site-res")
+    ok(f"summary distinguishes ownership and unknown liveness at every freshness boundary ({age})",
+       task["where"] == "site-res" and machine["stale"] == stale
+       and (task["word"] == SU.P.TASK_WORDS["unobserved"]) == stale
+       and (not stale or (task["frac"] is None and task["eta"] is None
+                          and all(t["key"] != RUN for t in result["soon"] + machine["running"]))))
+
+
 t0 = time.time()
 events.snapshot(db, [dict(key="a", state="claimed"), dict(key="b", state="done"), dict(key="c", state="free")], t=t0 - 3 * 86400)
 events.snapshot(db, [dict(key="a", state="done"), dict(key="b", state="done", progress=1.0), dict(key="c", state="failed"),

@@ -166,6 +166,8 @@ def forecast(tasks, queue, plan, runs, moves, now, durations, typical_runs=None)
             ends[k] = links[where].reserve(links[where].gap(0, duration))
         else:
             choices = []
+            if w == P.TASK_WORDS["unobserved"]:
+                continue
             live = w in (RUNNING, OVERDUE)
             candidates = ({where: refill.eligible(where, sp)[0]} if live and where in workers
                           else refill.static_options(sp, options))
@@ -222,6 +224,9 @@ def finish(tasks, runs, now, data=None):
             continue
         if w in (TS.FAILED, TS.MISSING, TS.STOPPED, TS.BAD):
             stuck += 1
+            continue
+        if w == P.TASK_WORDS["unobserved"]:
+            unknown += 1
             continue
         live = w in (RUNNING, OVERDUE)
         if live and t["eta"] and t["eta"].timestamp() > t0:

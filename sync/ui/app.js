@@ -234,9 +234,10 @@
       d.machines.length ? d.machines.map(m => {
         const run = m.running.length, warn = m.stale || m.paused;
         const status = m.stale ? "Stale" : m.paused ? "Paused" : run ? "Running" : "Idle";
-        const detail = m.jobs ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
+        const detail = m.stale ? "Slot availability unknown" :
+          m.jobs ? `${plural(m.jobs.running, "job")} · ${m.jobs.queued} queued` :
           m.scheduler === "slurm" ? "Job report unavailable" : m.slots != null ? `${Math.max(0, m.slots-run)} of ${m.slots} slots free` : "No slot count";
-        const extras = ["ready","sending","back"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`);
+        const extras = ["ready","sending","back","unobserved"].filter(w => m.count[w]).map(w => `${m.count[w]} ${said(w)}`);
         return h("article", {class:"machine"},
           h("a", {href:link("machine",{name:m.name}), title:m.read ? "Last read " + full(m.read) : "No report yet"},
             h("div", null, h("strong", null, m.label), h("small", null, detail)),

@@ -555,7 +555,7 @@ SUMMARY_DIRS = 12  # most rows workspace steps take in taskq status's Progress (
 # snapshot); in this order on the screen
 TASK_WORDS = dict(overdue="overdue", running="running", sending="being sent", ready="ready",
                   back="done, coming back", failed="failed", missing="missing inputs", stopped="stopped", bad="spec unreadable",
-                  pending="pending", not_queued="not queued yet", done="done")
+                  pending="pending", not_queued="not queued yet", done="done", unobserved="last observation expired")
 TOTAL_INFO = "num_epochs"  # key in INFO for "total rounds" (used when runs have no total; overview total, progress, eta)
 
 # ---------------- alerts (problem ids in health.py; plain.py explains them by kind) ----------------

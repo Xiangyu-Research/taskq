@@ -95,6 +95,18 @@ T = {t["key"]: t for t in O.build(s, relay=relay)["tasks"]}
 ok("the same executor snapshot supplies status and progress even if the database is older",
    T[A]["word"] == O.TS.RUNNING and T[A]["since"] == 123.0 and T[B]["since"] is None)
 
+same_label = {
+    "site-res": dict(time=NOW.timestamp(), label="Shared", tasks={"extra/key": prog(epochs=3), C: prog(epochs=5)}),
+    "site-slurm": dict(time=NOW.timestamp(), label="Shared", tasks={C: prog(epochs=9)}),
+}
+for ordering in (same_label, dict(reversed(tuple(same_label.items())))):
+    sources = O.relay_sources(NOW.timestamp(), ordering)
+    rows = {t["key"]: t for t in O.build(s, relay=sources)["tasks"]}
+    ok("same display label retains independent relay sources and their best historical copies",
+       len(sources) == 2 and rows["extra/key"]["copy"]["source"] == "site-res"
+       and rows[C]["copy"]["source"] == "site-slurm"
+       and rows[C]["copy"]["where"] == "Shared")
+
 _off = O.build(dict(s, taskq={"hub": dict(s["taskq"]["hub"], enabled=False)}), relay=relay)
 T = {t["key"]: t for t in _off["tasks"]}
 ok("queue switch off: queued tasks keep their queue state and rank, the switch shows in queue.enabled",
@@ -143,6 +155,14 @@ for token, expected in [("old", None), (None, None), ("new", 0.1)]:
        full["copy"]["epochs"] == 200 and full["progress"] == expected and row["progress"] == expected
        and row["site"] == "site-res" and row["data"]["epochs"] == (100 if expected else None)
        and full["word"] == (O.TS.RUNNING if expected else O.TS.SENDING), (full, row))
+for age in (O.proto.SITE_FRESH - 1, O.proto.SITE_FRESH, O.proto.SITE_FRESH + 1, 0):
+    boundary = {"site-res": dict(name="site-res", label="site-res", time=NOW.timestamp() - age, tasks={A: record})}
+    full = next(t for t in O.build(s, relay=boundary)["tasks"] if t["key"] == A)
+    row = next(t for t in O.build(s, relay=boundary, progress_only=True) if t["key"] == A)
+    fresh = age < O.proto.SITE_FRESH
+    ok(f"the exact freshness boundary is consistent in both overview and progress output ({age})",
+       full["where"] == row["site"] == "site-res" and (full["progress"] is not None) == fresh
+       and full["word"] == row["data"]["word"] == (O.TS.RUNNING if fresh else O.proto.TASK_WORDS["unobserved"]))
 logs = [dict(name=n) for n in ("t__1_part1.log", "t__v__2_part1.log", "t__old__job_part3.log", "other__2_part1.log")]
 duplicate = dict(name=logs[0]["name"], trained=False)
 parts = O.part_index([dict(seglogs=logs), dict(seglogs=[duplicate])], {"t", "t__v"})
