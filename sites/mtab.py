@@ -2,7 +2,7 @@
 """The machine table: the project's machines.py holds data only (MACHINES, one entry per physical machine; fields in
 queue/schema.py), and this module says how to use it. Core code imports mtab as M, never machines directly.
 
-Roles: hub (hub queue, scheduling passes, no tasks), store (data dir, operated through site_ops.py), backup (archives),
+Roles: hub (hub queue, scheduling passes, no tasks), store (data dir, operated through site_ops.py), backup (directory backups),
 executor (has root and scheduler, an executor type in sites/executors.py: resident workers or Slurm jobs). Worker names
 (gpu<card>, cpu) and ids (<machine>-<name>) come from the executor type.
 
@@ -12,7 +12,7 @@ Commands:
                                  when it cannot, 4 when the machine is unknown
   mtab.py get <name|.> <field>   field value (defaults filled in); tuples and lists joined by spaces; on this machine
                                  the path fields expand ~ (EXPAND); also code (<root>/code/current) and core (the
-                                 scheduler code's root), archive (the store's destination on this backup machine).
+                                 scheduler code's root).
                                  Exit 4 when the machine is unknown, 1 when the field is unknown
   mtab.py names [role|scheduler] machine names, one per line (names resident, names exec, names hub)
   mtab.py backups                machines with the backup role, one per line
@@ -514,11 +514,6 @@ EXPAND = ("repo", "root", "data", "code", "core", "backup")  # fields mtab get e
 
 
 def _value(name, field):
-    if field == "archive":
-        root = machine(name)["backup"]
-        if not root or os.path.normpath(root) == "/":
-            raise FieldError(f"{name} needs a backup directory other than /")
-        return os.path.join(root, schema.backup_rel(backup_host(), expand(data())))
     if field in ("code", "core"):  # computed: the bundle's current, this machine's scheduler code root (core())
         v = code(name) if field == "code" else core(name)
     else:

@@ -16,9 +16,9 @@ import mtab as M  # noqa: E402
 import experiments as E  # noqa: E402
 
 # Display names of core steps; experiment-table steps use their label, else their name
-STEPS = {"train": "training", "archive": "archive", "relay_fetch": "fetch results", "relay_stage": "stage data", "relay_archive": "archive",
+STEPS = {"train": "training", "relay_fetch": "fetch results", "relay_stage": "stage data",
          proto.ENV_BUILD: "build env"}
-QUIET = ["train", "archive"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
+QUIET = ["train"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
 PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
 cfg.extend(globals(), "labels")
 _tasks = _plan = _steps = _model = None
@@ -155,7 +155,7 @@ def problem(pid, p):
             return f"Collecting job status on {M.label(part[1])} failed; results are unknown this pass and no task is released"
         if kind == "disk":
             what = f"{M.label(part[1])} {d['path']} has only {d['free_gb']:.0f} GB left"
-            return f"{what}; if the disk fills, jobs and archiving fail"
+            return f"{what}; if the disk fills, jobs and backups fail"
         if kind == "gpulog":
             return f"GPU usage logging on {M.label(part[1])} stopped (does not affect jobs)"
         if kind == "boot":
@@ -196,7 +196,7 @@ def problem(pid, p):
                     return f"There is an unrecognized task in the {site} queue"
                 return f"{site} is running {key_name(key)}, but the hub queue has not assigned it there; it may be training twice"
         if kind == "relayadd":
-            what = dict(relay_stage="stage data", relay_fetch="fetch", relay_archive="archive").get(d.get("step"), "next step")
+            what = dict(relay_stage="stage data", relay_fetch="fetch").get(d.get("step"), "next step")
             return f"Could not queue the {what} for {key_name(d.get('key', ''))} on {M.label(M.hub())}; {M.label(part[1])} will wait, the next pass retries"
         if kind == "topup":
             return f"Submitting more jobs to {M.label(part[1])} failed; its queue will slowly drain"

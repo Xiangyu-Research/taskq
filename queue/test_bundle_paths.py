@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Where the core sits and paths in commands: commands sent to executors and the store (taskq.py there, site_ops.py ops, the
 sbatch and worker_start.sh for Slurm jobs, the resident worker's job) use only the bundle's fixed location proto.BUNDLE_CORE and
-no ..; the hub's jobs (relay.py stage / fetch / archive) use the core's absolute path with the same filenames.
+no ..; the hub's jobs (relay.py stage / fetch) use the core's absolute path with the same filenames.
 Run once per install layout:
   embedded (<repo>/scripts/taskq, this layout built from a symlink), a standalone checkout (the repo is the core), and the core
   outside the repo (TASKQ_REPO points elsewhere).
@@ -69,11 +69,10 @@ def child():
         assert ".." not in text, (what, text)
 
     hubq = []
-    acts = [dict(op="stage", key="k/1", nice=0), dict(op="fetch", key="k/2"), dict(op="archive", key="k/3")]
+    acts = [dict(op="stage", key="k/1", nice=0), dict(op="fetch", key="k/2")]
     relay.execute("site-res", acts, {}, run_add=lambda *a, **kw: hubq.append(a[2]) or 1)
     rp = cfg.local("queue", "relay.py")
-    assert len(hubq) == 3 and f"python3 -u {rp} stage site-res" in hubq[0] and f"python3 -u {rp} fetch site-res" in hubq[1] \
-        and f"python3 -u {rp} archive " in hubq[2], hubq
+    assert len(hubq) == 2 and f"python3 -u {rp} stage site-res" in hubq[0] and f"python3 -u {rp} fetch site-res" in hubq[1], hubq
     assert os.path.isabs(rp) and os.path.isfile(rp) and ".." not in rp, rp
     print(f"PASS:{cfg.CORE_REL}: commands sent to executors and the store (taskq.py, site_ops.py, job submission, resident worker) use only {BC}/... and no ..; "
           "hub jobs use the core's absolute path")

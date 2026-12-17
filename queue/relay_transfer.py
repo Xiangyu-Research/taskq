@@ -1,5 +1,5 @@
-"""Relay: stage data from the store to an executor, fetch finished results back to the store, archive them to the backup
-machine, and drop a remote task and its results. The hub only coordinates: everything that reads or writes data runs on the
+"""Relay: stage data from the store to an executor, fetch finished results back to the store,
+and drop a remote task and its results. The hub only coordinates: everything that reads or writes data runs on the
 store or the executor (relay_remote.op / store_op, queue/site_ops.py), and data moves directly between them, never through the
 hub's disk. Inputs are plain files at the store data dir's relative paths under R/data, shared by path between the tasks
 on one executor; a file counts as there when it has the store's size and mtime."""
@@ -485,7 +485,7 @@ def _resend(name, say):
     say(r[1] or "nothing to replace")
 
 
-# ---------------- fetch and archive (queued in the hub's IO group; data moves between the store and the executor) ----------------
+# ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------
 def fetch(name, key, say=print, token=None, *, placement=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
@@ -546,10 +546,6 @@ def fetch(name, key, say=print, token=None, *, placement=None):
         if proof and r.get("receipt") != proof:
             raise RelayError(f"{key}: the Store did not confirm the exact result inventory and generation; update its bundle before retrying")
         if placement:
-            if S.archive_of(real) and not C.backup_paused():
-                backed_up = RM.store_op("archive", dict(spec=S.sendable(real)), timeout=proto.MOVE_TIMEOUT, say=say)
-                if backed_up is not True:
-                    raise RelayError(f"{key}: the Store did not confirm the backup before orphan cleanup")
             if taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the task was reassigned before its orphan receipt; retaining the executor copy")
             ST.orphan_receipt(name, key, placement, proof)
@@ -563,28 +559,6 @@ def fetch(name, key, say=print, token=None, *, placement=None):
         say(msg)
         events.add("relay", msg, key=key, site=name)
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
-
-
-def archive(key, say=print, *, token=None):
-    """Back up and verify; remember the exact staged assignment independently of short job history."""
-    ci = (taskq.claim_info(key) or {}) if token else {}
-    name = ci.get("worker")
-    check_claim(name, key, token)
-    k = ST.keys_of(ST.load_state("keys"), name).get(key) if token and name else None
-    placement = (k.get("claim_token"), k.get("staged")) if k is not None else None
-    if RM.store_op("archive", dict(spec=S.sendable(lookup(key))), timeout=proto.MOVE_TIMEOUT, say=say) is not True:
-        raise RelayError(f"{key}: the Store did not confirm the backup")
-    if placement is not None and placement[0] == token:
-        check_claim(name, key, token)
-
-        def receipt(st):
-            row = ST.keys_of(st, name).get(key)
-            if row is None or (row.get("claim_token"), row.get("staged")) != placement:
-                raise RelayError(f"{key}: placement changed while archiving")
-            row["archived_token"] = token
-
-        ST.update_state(receipt, "keys")
-    say(f"{key} archived")
 
 
 # ---------------- drop the remote task ----------------

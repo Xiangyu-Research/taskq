@@ -1,5 +1,5 @@
 """Test recipe toy: same shape as a training recipe in a real domain plugin (params, result dir, done marker, progress, fetch,
-archive, pick, verify, trained); the command is testdata/bin/toy_train.sh. Fields in queue/schema.py's RECIPE_FIELDS.
+pick, verify, trained); the command is testdata/bin/toy_train.sh. Fields in queue/schema.py's RECIPE_FIELDS.
   pick_toy         training: the files of prepared/<ds>/ this run needs (the dir stays the view)
   check_toy        training fetch: the validation set (check/) matches the part's val split
   check_toy_infer  inference fetch (testdata/bin/infer_task.sh; inputs listed by the step's inputs_cmd): outputs match MANIFEST"""
@@ -28,7 +28,6 @@ RECIPES = {
         metrics={},
         inputs=["prepared/{ds}"],
         fetch=dict(exclude=["latest.ckpt"], extra=["*.json"]),
-        archive=True,
         pick="toy",
         verify="toy",
         trained=[": Epoch time:"],

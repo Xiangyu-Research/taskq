@@ -480,11 +480,11 @@ check("next: a task without env is claimed by a worker with no env ready", rc ==
 
 for done in ("[]", '["DONE"]'):
     rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/csv", "cmd=true",
-                     "env=base,stats", "out=toy/csv", "done=" + done, "archive=false", "device=cpu")
+                     "env=base,stats", "out=toy/csv", "done=" + done, "device=cpu")
     check("add: a runnable command must declare at least one done marker", (rc == 0) == (done != "[]"))
 rc, out, _ = tq3("show", "--json", "toy/csv")
-check("show: archive=false is false, comma-separated envs are separate requirements",
-      rc == 0 and json.loads(out.split("@@JSON ")[1])["archive"] is False)
+check("show: a new command has no task backup policy",
+      rc == 0 and "archive" not in json.loads(out.split("@@JSON ")[1]))
 rc, out, _ = tq3("next", "--worker", "717", "--envs", "base,stats", "--device", "cpu")
 check("next: a worker with both envs claims the command", rc == 0 and out.startswith("toy/csv\n"))
 

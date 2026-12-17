@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
-                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, ws_patch, collect, facts, archive,
+                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, ws_patch, collect, facts,
                                 backup, push
 """
 import base64
@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -617,7 +616,7 @@ def op_rm(A):
     return dict(n=n, bytes=freed, dirs=left)
 
 
-# ---------------- machines with files to send (store data, hub wheelhouse): push to executors, fetch, archive ----------------
+# ---------------- machines with files to send (store data, hub wheelhouse): push to executors, fetch, backup ----------------
 def core_path(*parts):
     return os.path.join(os.path.dirname(HERE), *parts)
 
@@ -1079,17 +1078,6 @@ def op_facts(A):
     return S.facts([dict(it, spec=S.at_store(it["spec"])) for it in A["items"]], store_dir(A))
 
 
-def op_archive(A):
-    """spec, dry: back up this task's store results to the backup machine and verify (archive_task.sh) → True; failure → Bad.
-    Output goes to stderr."""
-    p = subprocess.run(["bash", os.path.join(HERE, "archive_task.sh"), "--spec", "-"] + (["--dry-run"] if A.get("dry") else []),
-                       input=json.dumps(A["spec"]), text=True,  # on stdin: a spec (tokens in vars) never goes on a command line
-                       env=dict(os.environ, TASKQ_DATA=store_dir(A)), stdout=sys.stderr)
-    if p.returncode:
-        raise Bad(f"archive failed (archive_task.sh exit code {p.returncode})")
-    return True
-
-
 def backup_sources(_, paths):
     """Sent to the source before copying any of the batch."""
     import os
@@ -1181,7 +1169,7 @@ OPS = {k[3:]: v for k, v in globals().items() if k.startswith("op_")}
 def main(argv):
     if len(argv) != 1 or argv[0] not in OPS:
         sys.exit("usage: site_ops.py <" + "|".join(sorted(OPS)) + "> (args are JSON on stdin)")
-    out, sys.stdout = sys.stdout, sys.stderr  # progress (tunnel, archive) goes to stderr; stdout carries only the result line
+    out, sys.stdout = sys.stdout, sys.stderr  # progress (tunnel, backup) goes to stderr; stdout carries only the result line
     try:
         res = OPS[argv[0]](json.load(sys.stdin))
     except Bad as e:

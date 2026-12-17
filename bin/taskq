@@ -252,7 +252,7 @@ SECTIONS = {
     "scheduling": {
         "plan": Cmd("dry run of one scheduling pass: problems it would find, what it would queue downstream, which tasks it would send",
                     lambda argv, prog: health(["-n", *[x for x in argv if x not in ("-n", "--dry-run")]], prog)),
-        "jobs": Cmd("the hub's jobs (stage, fetch, archive, env build) or an executor's worker jobs ([<machine>] [--all]; "
+        "jobs": Cmd("the hub's jobs (stage, fetch, backup, env build) or an executor's worker jobs ([<machine>] [--all]; "
                     "log <id> [<machine>]: one job's output; stop <id>: stop one of the hub's jobs and every process it started)", sub("relay")),
         "problems": Cmd("what needs you (the same list as taskq status, with ids; [--all]: also info problems and those not reported yet; [--json]); "
                         "post <name> [--push] [--at T] [text...]: post one by hand, listed until clear <name>...",
@@ -351,7 +351,6 @@ SECTIONS = {
         "internal": Group("steps the scheduler runs itself", {
             "stage": Cmd("transfer data, add to the executor queue", sub("relay")),
             "fetch": Cmd("fetch finished tasks (into the store)", sub("relay")),
-            "archive": Cmd("back up finished results from the store to the backup machine", sub("relay")),
             "backup": Cmd("copy backup_paths to a backup machine (<machine> [--full])",
                           py("backup", "run")),
             "pass": Cmd("one scheduling pass (taskq hub run starts these; --progress, --housekeep)",

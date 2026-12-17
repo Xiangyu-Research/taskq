@@ -13,7 +13,7 @@ Commands:
                                       ["<recipe>", "k=v", ...]) or a resolved spec (a JSON object); run_task.sh and the worker pass
                                       them so, as a spec (tokens in vars) must not appear on a command line
   spec.py resolve <recipe> k=v...     the resolved spec (JSON, one line)
-  spec.py outputs <key>|--spec <JSON> [--sh]  this task's outputs (outputs(), JSON); --sh: shell statements for archive_task.sh
+  spec.py outputs <key>|--spec <JSON> [--sh]  this task's outputs (outputs(), JSON); --sh: shell output
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
                                      {"version": ..., "tasks", "seglogs"[, "stuck", "errors"]}
@@ -109,7 +109,8 @@ def resolve(recipe, params, exp=None):
     if recipe not in R.RECIPES:
         raise SpecError(f"unknown recipe {recipe} (have: {', '.join(R.RECIPES)})")
     r = R.RECIPES[recipe]
-    odd = sorted(set(r) - set(schema.RECIPE_FIELDS) - set(schema.RECIPE_KEYS))
+    # Older project plugins may still declare the retired field during a rolling update.
+    odd = sorted(set(r) - {"archive"} - set(schema.RECIPE_FIELDS) - set(schema.RECIPE_KEYS))
     if odd:
         raise SpecError(f"unknown field {', '.join(odd)} in recipe {recipe} (see RECIPE_FIELDS in queue/schema.py)")
     fields = list(schema.RECIPE_FIELDS)
@@ -313,8 +314,6 @@ def _check_run(s):
         s[k] = n
     if s.get("resumable") is not None:
         s["resumable"] = _switch("resumable", s["resumable"])
-    if "archive" in s:
-        s["archive"] = archive_of(s)
     if "env" in s:
         names = envs_of(s)
         s["env"] = names[0] if isinstance(s["env"], str) and len(names) == 1 else names
@@ -325,12 +324,6 @@ def _switch(name, value):
     if result is None:
         raise SpecError(f"{name} must be true or false: {value!r}")
     return result
-
-
-def archive_of(s):
-    """Older stored specs may hold archive options rather than a switch."""
-    value = s.get("archive")
-    return bool(value) if value is None or isinstance(value, dict) else _switch("archive", value)
 
 
 def kind_of(s):
@@ -444,19 +437,17 @@ def at_store(s):
 
 
 def outputs(s):
-    """A task's outputs; out, done, fetch, archive and the part log are interpreted only here (fetch, place, done checks and
-    archiving all use it):
-      outs     dirs to fetch and back up (relative to the data dir): out, plus fetch.also
+    """A task's outputs for placement, completion checks and fetching:
+      outs     dirs to fetch (relative to the data dir): out, plus fetch.also
       done     done markers (relative to out): every item is required; a | separated item is an alternative, one suffices
       exclude  files not to fetch (filenames)
-      extra    files next to out to fetch and back up too (wildcards, e.g. *.json)
-      archive  whether to back up to the backup machine after fetching to the store (archive_task.sh)
+      extra    files next to out to fetch too (wildcards, e.g. *.json)
       workspace  present for workspace steps: list every file so only real deletions propagate
       logs     part log filename prefix (relative to the data dir)"""
     f = s.get("fetch") or {}
     out = dict(outs=schema.output_dirs(s),
                done=P.done_items(s.get("done")), exclude=list(f.get("exclude") or []), extra=list(f.get("extra") or []),
-               archive=archive_of(s), logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
+               logs=f"{P.TASK_LOGS}/{safe(s['key'])}{SAFE}" if s.get("key") else None)
     if s.get("ws"):
         out["workspace"] = True
     return out
@@ -1002,7 +993,7 @@ def seg_logs(root, specs=()):
 
 # ---------------- looking up tasks ----------------
 SENT_REQUIRED = frozenset(("key", "cmd", "out", "done", "inputs", "res", "vars"))
-SENT_DROP = ("place", "step_place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
+SENT_DROP = ("archive", "place", "step_place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
 
 
 def sendable(s):
@@ -1160,7 +1151,7 @@ def _main(cmd, args):
             return 0
         test = " && ".join("{ " + " || ".join("test -e " + shlex.quote(a) for a in item) + "; }" for item in o["done"])
         print("\n".join([f"KEY={shlex.quote(s['key'])}", f"OUTS=({' '.join(shlex.quote(x) for x in o['outs'])})", f"EXTRA=({' '.join(shlex.quote(x) for x in o['extra'])})",
-                         f"TEST={shlex.quote(test or 'true')}", f"ARCHIVE={int(o['archive'])}", f"LOGS={shlex.quote(o['logs'] or '')}"]))
+                         f"TEST={shlex.quote(test or 'true')}", f"LOGS={shlex.quote(o['logs'] or '')}"]))
     elif cmd == "resolve":
         print(json.dumps(s, ensure_ascii=False, separators=(",", ":")))
     elif cmd == "shell":

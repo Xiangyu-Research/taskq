@@ -1,5 +1,5 @@
 """Training recipes: how one training run (or another task) runs, which env and data it needs, where results go, what counts as
-done, and how to fetch and archive them.
+done, and how to fetch them.
 Scheduling follows only recipe fields and knows no specific model. Fields, defaults and descriptions are in queue/schema.py's
 RECIPE_FIELDS (a recipe that omits a field takes the default); resolving is in queue/spec.py's resolve. Each recipe also has:
   params     params and defaults (REQUIRED = must be given). A default may use {another param} (e.g. model). A field puts a

@@ -60,6 +60,9 @@ step = dict(s, key="next", step="run", recipe="command", exp=None, res={}, out="
 node = dict(scope="each", rule="run", id="next", exp="a", inputs=step["inputs"], outputs=["n", "more"],
             deps=["f/a"], step=dict(rerun=True), spec=step)
 plan = dict(nodes={"f/a": source, "next": node}, external=["f/a"])
+legacy = dict(node, spec=dict(step, archive=True))
+E.register_plan(db, dict(nodes={"next": legacy}, external=[]))
+ok("a legacy flag cannot mask an execution change", not E._same_work(legacy, dict(node, spec=dict(step, cmd="different"))))
 original = json.loads(json.dumps(plan))
 E.register_plan(db, plan)
 D.get_meta(db, E.PLAN)["nodes"].clear()
@@ -108,9 +111,11 @@ for change in (dict(spec=dict(expanded["spec"], cmd="another command")), dict(ou
         raise AssertionError(f"accepted a conflicting summary: {change}")
 legacy = D.get_meta(db, E.PLAN)
 legacy["nodes"].update({k: dict(node, id=k, outputs=[o], deps=[]) for k, o in (("wide", "w"), ("narrow", "w/sub"))})
+wide = legacy["nodes"]["wide"]
+legacy["nodes"]["wide"] = dict(wide, spec=dict(wide["spec"], archive=False))
 D.set_meta(db, E.PLAN, legacy)
-E.register_plan(db, dict(nodes={"fresh": dict(node, id="fresh", outputs=["z"], deps=[])}, external=[]))
-ok("an old overlap between registered steps does not block an unrelated submission", "fresh" in D.get_meta(db, E.PLAN)["nodes"])
+E.register_plan(db, dict(nodes={"wide": wide, "fresh": dict(node, id="fresh", outputs=["z"], deps=[])}, external=[]))
+ok("retiring a legacy field does not reactivate an old overlap", "fresh" in D.get_meta(db, E.PLAN)["nodes"])
 try:
     E.register_plan(db, dict(nodes={"inside": dict(node, id="inside", outputs=["w/sub/x"], deps=[])}, external=[]))
 except spec.SpecError:

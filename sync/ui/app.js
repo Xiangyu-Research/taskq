@@ -688,7 +688,7 @@
   function route(x, d, right) {
     const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
     const site = x.to || x.channel;
-    const direction = x.step === "relay_fetch" ? "from " : x.step === "relay_archive" ? "associated with " : "→ ";
+    const direction = x.step === "relay_fetch" ? "from " : "→ ";
     return h("span", {class:"route"}, h("strong",null,name), site ? [" ",direction,d.labels[site] || site] : null,
       h("small",null,right));
   }

@@ -29,8 +29,7 @@ class Transfer(NamedTuple):
         return "relaystage" if self.verb == "stage" else "relayfetch"
 
     def arguments(self, parser):
-        if self.verb != "archive":
-            parser.add_argument("name")
+        parser.add_argument("name")
         parser.add_argument("key")
         if self.verb == "stage":
             parser.add_argument("--nice", type=int)
@@ -41,8 +40,6 @@ class Transfer(NamedTuple):
 
     def command(self, site, key, action):
         arg = shlex.quote(key)
-        if self.op == "archive":
-            return f"archive {arg}"
         suffix = " --no-add" if self.op == "restage" else f" --nice {int(action['nice'])}" if self.op == "stage" else ""
         return f"{self.verb} {site} {arg}{suffix}"
 
@@ -52,9 +49,7 @@ STAGE = Transfer("stage", "stage", "staging {key} to {label}", "staging for {key
 RESTAGE = Transfer("restage", STAGE.verb, "restaging missing inputs for {key} to {label}", "restage of missing inputs for {key} to {label}")
 FETCH = Transfer("fetch", "fetch", "fetching {key} from {label}", "fetch of {key} from {label}",
                  "fetch a finished task, verify it and put it in the store data dir", "{key} is done on {label}; started its fetch ({job})")
-ARCHIVE = Transfer("archive", "archive", "archiving {key} to the backup machine", "archive of {key} from {label}",
-                   "back up this task's store results to the backup machine and verify", "started the {doing} ({job})")
-TRANSFERS = {op.op: op for op in (STAGE, RESTAGE, FETCH, ARCHIVE)}
+TRANSFERS = {op.op: op for op in (STAGE, RESTAGE, FETCH)}
 
 def task_transfer_job(job, key):
     """Use explicit transfer identity rather than guessing ownership from a shared key string."""

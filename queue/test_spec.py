@@ -73,7 +73,7 @@ ok("command recipe: a task sets any field, its command included", S.resolve("com
 c = S.resolve("command", {"key": "misc/a", "cmd": "python x.py --out {data}/misc/a", "env": "base", "out": "misc/a",
                           "done": ["model.pt"], "inputs": ["other/stuff"]})
 ok("command: task supplies key, cmd, out and done", c["key"] == "misc/a" and c["done"] == ["model.pt"]
-   and c["inputs"] == ["other/stuff"] and "{data}" in c["cmd"] and c["archive"] is False)
+   and c["inputs"] == ["other/stuff"] and "{data}" in c["cmd"] and "archive" not in c)
 ok("command: a param that names no field -> error", raises(lambda: S.resolve("command", {"key": "misc/a", "cmd": "true", "env": "base",
                                                                                          "out": "misc/a", "done": "D", "extra": "1"})))
 ok("command: missing cmd is an error", raises(lambda: S.resolve("command", {"key": "a", "env": "x", "out": "a", "done": "x"})))
@@ -84,16 +84,19 @@ g = S.resolve("command", dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16
 ok("spec: inputs and resume become lists, device alone selects GPU", g["inputs"] == ["guest/in"]
    and g["device"] == "gpu" and g["res"] == {"mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
 g0 = S.resolve("command", G)
+ok("a new task cannot request an individual backup", raises(lambda: S.resolve("command", dict(G, archive=True))))
+RCP.RECIPES["legacy"] = dict(RCP.RECIPES["command"], archive=True)
+ok("a pre-upgrade plugin can load without carrying its old backup flag into new tasks", "archive" not in S.resolve("legacy", G))
+del RCP.RECIPES["legacy"]
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
-   g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and g0["archive"] is False
+   g0["pick"] is None and g0["verify"] is None and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and "archive" not in g0
    and g0["place"] is None and g0["inputs"] == [])
-for flag, want in (("false", False), ("TRUE", True), ("0", False), ("1", True)):
-    p = S.parse_kv([f"archive={flag}", "env=base, alt"])
-    sent = S.sendable(S.resolve("command", {**G, **p}))
-    ok(f"archive={flag} is a boolean on submission and reading older specs",
-       sent["archive"] is want and S.outputs({**sent, **p})["archive"] is want)
-    ok("comma-separated env names reach the worker in order",
-       sent["env"] == ["base", "alt"] and S.envs_of(S.from_sent({**sent, **p})) == ["base", "alt"])
+p = S.parse_kv(["env=base, alt"])
+sent = S.sendable(S.resolve("command", {**G, **p}))
+ok("comma-separated env names reach the worker in order",
+   sent["env"] == ["base", "alt"] and S.envs_of(S.from_sent({**sent, **p})) == ["base", "alt"])
+ok("legacy backup flags stay out of worker specs and output inventories",
+   "archive" not in S.sendable(dict(sent, archive=True)) and "archive" not in S.outputs(dict(sent, archive=True)))
 invalid = {
     "key": ("..", "a/../b", "--help", "-x/y", "a\nb", "a b", "a//b", "/a", "a/", "./a"),
     "res": [dict(gpus=n) for n in (2, "2", -1, 1.5)] + [dict(gpu=1), dict(cpus="many"), dict(mem="lots"),
@@ -103,7 +106,6 @@ invalid = {
     "out": ("/abs/x", "../x", "a/../../x", "a/./b", "a\nb", "/etc"),
     "done": ([], ["../DONE"], ["/DONE"], ["ok|../x"]),
     "env": (["base", 7], [" "], "base,,alt"),
-    "archive": ("maybe", 2),
     "fetch": (dict(extra=["sub/*.json"]), dict(also=["../x"]), dict(exclude="x")),
     "out_gb": ("big", -1, "inf"),
     "hours": ("nan", "inf", "0", -1, "long"),
@@ -418,14 +420,14 @@ ok("kv_args -> parse_kv round-trips (lists as JSON)", S.parse_kv(args[1:]) == {"
 args = S.kv_args("command", {"key": "{ds}_r25", "tag": "[draft", "e": ""})
 ok("a value starting with { or [ that is not JSON stays text", S.parse_kv(args[1:]) == {"key": "{ds}_r25", "tag": "[draft", "e": ""})
 
-# ---------------- outputs (out, done, fetch, archive are interpreted only here) ----------------
+# ---------------- outputs (out, done, fetch are interpreted only here) ----------------
 o = S.outputs(dict(key="a/b/0", out="/res/a//b/", done="x|y", fetch=dict(also=["pred/a/"], exclude=["big.pth"], extra=["*.json"]),
                    archive=dict(drop=["*"])))
-ok("outputs: out and also normalised to relative paths, string done becomes one item, | splits alternatives, archive is a switch, part log prefix",
-   o == dict(outs=["res/a/b", "pred/a"], done=[["x", "y"]], exclude=["big.pth"], extra=["*.json"], archive=True,
+ok("outputs: out and also normalised to relative paths, string done becomes one item, | splits alternatives, part log prefix",
+   o == dict(outs=["res/a/b", "pred/a"], done=[["x", "y"]], exclude=["big.pth"], extra=["*.json"],
              logs="logs/tasks/a__b__0__"))
 o2 = S.outputs(dict(out="r", done=[], archive=None))
-ok("outputs: no fetch, empty done, no archive, no key", o2 == dict(outs=["r"], done=[], exclude=[], extra=[], archive=False, logs=None))
+ok("outputs: no fetch, empty done, no archive, no key", o2 == dict(outs=["r"], done=[], exclude=[], extra=[], logs=None))
 o3 = S.outputs(dict(out="r", done=["a", "b|c"]))
 ok("done_with: every item required, one alternative in an item suffices", S.done_with(o3, {"a", "c"}.__contains__) and not S.done_with(o3, {"b", "c"}.__contains__))
 ok("done_missing: lists missing items (original form)", S.done_missing(o3, {"a"}.__contains__) == ["b|c"])
@@ -457,12 +459,12 @@ ok("progress_of: before the first epoch 0.0 (total known); done -> 1.0 and no ET
    and S.progress_of(dict(final=True, runs=[dict(epochs_done=40, total=40, end="x", tl=_tl)]))["eta"] is None
    and S.progress_of(dict(final=False, runs=[dict(epochs_done=3, end=None)]))["frac"] is None
    and S.progress_of(None) == dict(frac=None, eta=None, last=None, epochs=0, total=None))
-_os = dict(S.sendable(S.resolve("command", dict(G, archive=True, fetch=dict(extra=["*.json"])))))
+_os = dict(S.sendable(S.resolve("command", dict(G, fetch=dict(extra=["*.json"])))))
 _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "outputs", "--spec", json.dumps(_os), "--sh"], capture_output=True, text=True)
 _sh = _r.stdout.splitlines()
-ok("spec.py outputs --spec <JSON> --sh: KEY, OUTS, EXTRA, TEST, ARCHIVE for archive_task.sh",
+ok("spec.py outputs --spec <JSON> --sh: KEY, OUTS, EXTRA, TEST",
    _r.returncode == 0 and "KEY=guest/x" in _sh and "OUTS=(guest/x)" in _sh and "EXTRA=('*.json')" in _sh
-   and "ARCHIVE=1" in _sh and any(x.startswith("TEST=") and "DONE" in x for x in _sh))
+   and not any(x.startswith("ARCHIVE=") for x in _sh) and any(x.startswith("TEST=") and "DONE" in x for x in _sh))
 _r = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "outputs", "--spec", json.dumps(_os)], capture_output=True, text=True)
 ok("spec.py outputs --spec <JSON>: JSON same as outputs()", _r.returncode == 0 and json.loads(_r.stdout) == S.outputs(_os))
 # --stdin: the arguments (a JSON list) or the spec (a JSON object) on stdin instead of the command line

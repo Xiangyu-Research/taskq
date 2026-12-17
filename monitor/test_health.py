@@ -808,7 +808,7 @@ _f, _l1 = PL.key_name(MEN0), H.M.machine(PH)["label"]
 _lh = H.M.machine("hub")["label"]
 want = {"unread:hub": f"2 tasks on {_lh} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue",
         f"tqblocked:{_ki}": f"{PL.key_name(_ki)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own",
-        f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and archiving fail",
+        f"disk:{PH}": f"{_l1} /mnt/disk1 has only 10 GB left; if the disk fills, jobs and backups fail",
         f"site:{PH}:fail:{MEN0}": f"{_f} failed on {_l1} (CUDA out of memory) after 3 automatic retries; fix the cause, then retry or move it",
         f"site:{PH}:drained": f"{_l1} was drained automatically after several different tasks failed there; check it, then taskq drain {PH} --clear",
         f"site:{PH}:fail:{_ki}": f"No training started for {PL.key_name(_ki)} on {_l1}",
@@ -838,7 +838,7 @@ ok("plain: step names come from core STEPS, else the table step's label, else th
    PL.step_name("lprob") == PL.table_steps()["lprob"]["label"] != "lprob" and PL.step_name("relay_fetch") == "fetch results"
    and PL.step_name(H.proto.ENV_BUILD) == "build env")
 ok("plain: core QUIET plus table steps with quiet are not listed (-> None)",
-   PL.QUIET == ["train", "archive"] and PL.quiet("infer") and not PL.quiet("eval") and PL.label(f"infer:{_e['id']}") is None)
+   PL.QUIET == ["train"] and PL.quiet("infer") and not PL.quiet("eval") and PL.label(f"infer:{_e['id']}") is None)
 ok("plain: a final experiment-table step (no second half) -> All experiments; other no-second-half labels -> Other",
    PL.label("compare_all") == ("All experiments", PL.step_name("compare_all"), None) and PL.label("nope") == ("Other", "nope", None))
 ok("plain: analysis titles come from plugin PLAN_TITLES: <id> or <id>_... only",

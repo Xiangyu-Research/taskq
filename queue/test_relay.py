@@ -327,72 +327,20 @@ def test_plan():
         assert ops(acts) == [("beat", K)] + ([("fetch", K)] if fetch else []), (worker, fields, acts)
     ok("done marker exists and the worker still claims it (the command is still writing results) → only beat, no fetch")
     ok("done marker with an expired claim (worker died without releasing) → fetch as usual; old heartbeat but the log is still being written → still claimed")
-    for fetch, archive, backup, moves, error in [
-        (None, None, None, "drop release", False),
-        ("done", None, None, "drop release", False),
-        ("running", None, None, "beat", False),
-        ("failed", None, None, "beat", True),
-        ("failed", None, "paused", "beat", True),
-        ("done", None, "paused", "beat", False),
-        ("done", None, "down", "beat", False),
-        ("done", None, "ready", "archive beat", False),
-        (None, None, "ready", "archive beat", False),
-        (None, None, "paused", "beat", False),
-        ("done", "done", "paused", "drop release", False),
-        ("done", "running", "ready", "beat", False),
-        ("done", "done", "ready", "drop release", False),
-        ("done", "failed", "ready", "beat", True),
+    for fetch, moves, error in [
+        (None, "drop release", False),
+        ("done", "drop release", False),
+        ("running", "beat", False),
+        ("failed", "beat", True),
     ]:
-        jobs = ([fj(fetch)] if fetch else []) + ([hjob("relay_archive", K, archive, id=9)] if archive else [])
-        done = mtask(K, "done", spec=dict(archive=bool(backup)))
-        with patched(relay.C, backup_down=lambda ok=None: backup == "paused" or backup == "down" and ok is not None):
-            acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), st)
-        assert ops(acts) == [(op, K) for op in moves.split()], (fetch, archive, backup, acts)
+        jobs = [fj(fetch)] if fetch else []
+        done = mtask(K, "done", spec=dict(archive=True))
+        acts, stuck = relay.plan(S0([done], jobs), NAME, RS(rtask(A, "done")), st)
+        assert ops(acts) == [(op, K) for op in moves.split()], (fetch, acts)
         assert set(stuck) == ({f"relayfetch:{K}"} if error else set()), stuck
-        if moves.endswith("release"):
-            assert (", archived" if archive else "not archived") in acts[-1]["why"]
-    ok("store done: release after fetch and optional archive, retaining the claim while busy or on failure")
+    ok("legacy task flags cannot trigger a backup or bypass an active or failed fetch")
 
-    required = S0([mtask(K, "done", claim_token="current", spec=dict(archive=True))])
-    with patched(relay.C, backup_paused=lambda: False, backup_down=lambda *_: "backup temporarily unreachable"):
-        acts, _ = relay.plan(required, NAME, RS(), st)
-        assert ops(acts) == [("beat", K)], acts
-    with patched(relay.C, backup_paused=lambda: True, backup_down=lambda *_: "backup explicitly paused"):
-        acts, _ = relay.plan(required, NAME, RS(), st)
-        assert ops(acts) == [("drop", K), ("release", K)], acts
-    ok("only an explicit backup pause waives the archive; an unreachable destination retains executor results")
-
-    rec = dict(claim_token="current", staged=1000)
-    state = dict(keys={NAME: {K: rec}})
-    snapshot = S0([mtask(K, "done", claim_token="current", spec=dict(archive=True))])
-    attempts = []
-
-    def archive_store(op, args, **opts):
-        assert op == "archive" and args["spec"]["key"] == K
-        attempts.append(op)
-        if len(attempts) == 1:
-            raise OSError("backup fixture unavailable")
-        return True
-
-    sp = dict(key=K)
-    with (patched(RT.ST, load_state=lambda *fields: state, update_state=lambda fn, *fields: fn(state)),
-          patched(RT.taskq, claim_info=lambda _: dict(token="current", worker=NAME)),
-          patched(RT, lookup=lambda _: sp),
-          patched(RT.S, sendable=lambda spec: spec),
-          patched(RT.RM, store_op=archive_store)):
-        with raises(OSError):
-            RT.archive(K, token="current", say=lambda _: None)
-        assert "archived_token" not in rec
-        RT.archive(K, token="current", say=lambda _: None)
-    assert rec["archived_token"] == "current"
-    with patched(relay.C, backup_down=lambda *_: False):
-        acts, _ = relay.plan(snapshot, NAME, RS(), state)
-        assert ops(acts) == [("drop", K), ("release", K)], acts
-        snapshot["taskq"][Q]["tasks"][0]["claim_token"] = "replacement"
-        acts, _ = relay.plan(snapshot, NAME, RS(), state)
-        assert ops(acts) == [("archive", K), ("beat", K)], acts
-    ok("archive: verified result survives job trimming; failed verification and older generations cannot authorize cleanup")
-
+    state = dict(keys={NAME: {K: dict(claim_token="current", staged=1000)}})
     t = mtask(K, "done", claim_token="current", spec=dict(ws="/fixture/workspace"))
     failed_fetch = hjob("relay_fetch", K, "failed", ended=time.time() - proto.XFER_WAITS[0] - 5)
     failed_fetch["claim_token"] = "current"
@@ -432,13 +380,12 @@ def test_plan():
 
     def orphan_store(op, *args, **kw):
         calls.append(op)
-        if op == "pull":
-            return dict(files=1, links=0, receipt=proof)
-        return calls.count("archive") > 1
+        assert op == "pull"
+        return dict(files=1, links=0, receipt=proof if len(calls) > 1 else "wrong")
 
     with (patched(RT.ST, load_state=lambda *fields: orphan, update_state=lambda fn, *fields: fn(orphan)),
           patched(RT.taskq, claim_info=lambda _: None, Lock=nullcontext), patched(RT, lookup=lambda _: orphan_spec,
-          target_lock=lambda *a, **kw: nullcontext(True)), patched(RT.C, backup_paused=lambda: False),
+          target_lock=lambda *a, **kw: nullcontext(True)),
           patched(RT.S, outputs=lambda _: dict(outs=["fixture-data"]), sendable=lambda s: s),
           patched(RT.RM, op=lambda *a, **kw: dict(done=True, bad=[], items=[], links=[]), store_op=orphan_store)):
         with raises(RT.RelayError):
@@ -446,8 +393,8 @@ def test_plan():
         assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=None)
         RT.fetch(NAME, K, placement=identifier, say=lambda _: None)
         assert orphan["keys"][NAME][K]["orphan_receipt"] == dict(placement=identifier, proof=proof)
-        assert calls == ["pull", "archive", "pull", "archive"], calls
-    ok("an orphan result is never released on Store publication alone when backup confirmation is required")
+        assert calls == ["pull", "pull"], calls
+    ok("an orphan needs the exact Store receipt and never schedules another copy")
 
     import events
     quiet = dict(retries=lambda k, site, now=None, **kwargs: [], failures=lambda site, since: {})

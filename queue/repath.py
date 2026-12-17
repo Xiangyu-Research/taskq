@@ -65,7 +65,7 @@ def rewrite_definition(value, paths, identities):
     if not isinstance(value, dict):
         return value, 0
     out, changed = dict(value), 0
-    for name in ("ws", "out", "inputs", "extra", "also", "archive", "repo", "state"):
+    for name in ("ws", "out", "inputs", "extra", "also", "repo", "state"):
         if name in value:
             out[name], count = walk(value[name], paths)
             changed += count

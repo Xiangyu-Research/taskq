@@ -380,6 +380,10 @@ def register_plan(db, plan, dry=False):
         touched = set()
         for k, node in plan["nodes"].items():
             was = old["nodes"].get(k)
+            # Old plans carry this retired field even for tasks that used the default.
+            # Ignore it before deciding which outputs need a fresh conflict check.
+            if was and isinstance(was.get("spec"), dict):
+                was["spec"].pop("archive", None)
             if was == node:
                 continue
             if was is not None and not _same_work(was, node):

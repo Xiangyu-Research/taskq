@@ -4,7 +4,7 @@ physical machine:
                used to run store operations
   site-res     resident executor: GPU 1, GPU 0 (60 minutes of quiet after someone else used it), plus
                one CPU worker
-  site-slurm   Slurm executor, also the archive backup
+  site-slurm   Slurm executor, also the backup destination
   site-slurm2  another Slurm account (GPU jobs only; same hostname as site-slurm, told apart by TASKQ_MACHINE)
 ssh names (fake-...), env names, dirs and job options are made up. Envs are hand-made venvs under testdata/venv (fake
 bin/activate: only records the venv name in DEMO_ACTIVE_VENV).

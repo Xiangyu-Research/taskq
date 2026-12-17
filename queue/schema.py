@@ -25,11 +25,11 @@ MACHINE_FIELDS = {
     "gpu_log": ("bool", False, "start GPU use records at boot (monitor/gpu_log.sh)"),
     "env_job": ("str?", None, "slurm: srun args for building envs on a compute node (required to build envs there)"),
     # roles
-    "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (archives and backup_paths are copied to backup)"),
+    "roles": ("roles", (), "hub (hub queue, scheduling passes), store (home of results, data dir in data), backup (backup_paths are copied to backup)"),
     "repo": ("str?", None, "hub: the project clone its timed commands use"),
     "container": ("str?", None, "hub: the docker container it runs in on its host; on another machine of that host (both without ssh) taskq runs the hub's commands there (docker exec)"),
     "data": ("str?", None, "store: data dir (home of results)"),
-    "backup": ("str?", None, "backup: destination root for archives and scheduled backups"),
+    "backup": ("str?", None, "backup: destination root for scheduled backups"),
     "backup_host": ("str?", None, "store: machine owning the mounted data directory (default: the store itself)"),
     "backup_paths": ("strs", (), "backup: machine:/absolute/path goes under <backup>/machine/absolute/path"),
     "transfer": ("pair?", None, "store: file service (public address, listen address:port)"),
@@ -159,7 +159,7 @@ RECIPE_FIELDS = {
     "key": ("str", REQUIRED, "task name (queue, claims, ledger all use it; must be unique): parts separated by /, none empty, . or ..; no spaces; not starting with -"),
     "env": ("strs", REQUIRED, "env name (each machine's envs; several comma-separated or a list)"),
     "cmd": ("str", REQUIRED, "command run with bash in the project root in the bundle; a rerun continues from the last run (after release another worker continues from the checkpoint)"),
-    "out": ("str", REQUIRED, "output dir (relative to the data dir): fetch, archive and ledger all look here"),
+    "out": ("str", REQUIRED, "output dir (relative to the data dir): fetch and ledger all look here"),
     "done": ("strs", REQUIRED, "done markers: files under out, every item required; 'a|b' needs one"),
     "vars": ("dict", {}, "env vars set before running (names: letters, digits and _, not starting with a digit)"),
     "log": ("str?", "*.log", "logs under out (glob): how long since the last update judges whether someone is working"),
@@ -172,7 +172,6 @@ RECIPE_FIELDS = {
     "inputs_cmd": _INPUTS_CMD,
     "fetch": ("dict", {"exclude": [], "extra": []}, "fetch to the store: exclude (not fetched), extra (next to out, fetched too, e.g. *.json), "
                                                     "also (other dirs to fetch, relative to the data dir)"),
-    "archive": ("bool", False, "back up to the backup machine after fetching, and verify"),
     "verify": _VERIFY,
     "pick": ("str?", None, "recipes.py PICK function listing the files of the input dirs to send (relative to the data dir); those "
                            "dirs stay views; None = every file"),
@@ -325,7 +324,7 @@ def wrong_types(d, table):
 
 
 def backup_rel(name, path):
-    """One destination layout for both task archives and directory backups."""
+    """Destination layout for directory backups."""
     if not re.fullmatch(r"[\w-][\w.-]*", name):
         raise ValueError(f"invalid backup machine name {name!r}")
     p = "/" + os.path.normpath(path).lstrip("/")

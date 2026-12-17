@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for common.py: remote command time limits, private dirs, atomic writes with a mode, locks, backup_down, relative paths,
+"""Tests for common.py: remote command time limits, private dirs, atomic writes with a mode, locks, relative paths,
 /proc fields, nvidia-smi rows. Temp files, no machines.
     python3 queue/test_common.py
 """
 import os
 import sys
-import time
 from pathlib import Path
 
 from testdata import fixture  # noqa: E402
@@ -124,24 +123,6 @@ ok("du: follow links once, including a cycle; deduplicate across calls and overl
    C.du([tree, hidden, outside], follow=True, seen=charged) == (size, size) and len(charged) == 3)
 ok("du: a direct file link needs follow, a missing path is ignored",
    C.du([tree / "link", tree / "absent"]) == (0, 0) and C.du([tree / "link"], follow=True) == (size, size))
-
-# backup_down: backup paused or unreachable this time -> reason (relay.py then does not queue archives)
-fixture.use()
-import cfg  # noqa: E402
-cfg.use_config()
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sites"))
-import mtab as M  # noqa: E402
-import switches as SW  # noqa: E402
-bk = next(b for b in M.backups() if b != M.hub())
-SW.put("pause", bk, "on", why_="maintenance")
-ok("backup_down: backup paused (taskq pause without an end) -> reason", C.backup_down() == f"{bk} is paused (maintenance)")
-SW.put("pause", bk, "on", until=946684800, why_="maintenance", now=946684000)
-ok("backup_down: the pause has ended -> not paused", C.backup_down() is None)
-SW.put("pause", bk, "on", until=time.time() + 3600, why_="maintenance")
-ok("backup_down: the pause has not ended -> reason", C.backup_down().startswith(f"{bk} is paused (maintenance, until "))
-SW.drop("pause", bk)
-ok("backup_down: unreachable this time -> reason; usable -> None", C.backup_down({bk: False}) == f"{bk} is unreachable this time"
-   and C.backup_down({bk: True}) is None and C.backup_down() is None)
 
 # rel_under: strict relative paths (.. checked before normalising)
 for bad, depth in (("a/..", 1), ("a/b/../c", 1), ("a/b/../c/d", 2), ("..", 1), ("/a", 1), ("/a/b", 2), ("", 1), (".", 1), ("./", 1),

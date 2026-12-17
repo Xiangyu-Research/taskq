@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Jobs: commands a machine runs detached from whoever started them, each with its own record in a jobs dir. They replace a
-process supervisor: the hub runs its transfers, fetches, archives and env builds as jobs in its state dir, and a resident
+process supervisor: the hub runs its transfers, fetches, backups and env builds as jobs in its state dir, and a resident
 executor runs each worker as a job in <root>/proto.ROOT["jobs"].
 
 A job N has flat files in the dir (names in proto.JOB_FILES): N.json (id, name, cmd, cwd, started and the caller's fields, written

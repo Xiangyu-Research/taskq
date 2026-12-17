@@ -100,7 +100,7 @@ ROOT = dict(
 # where the scheduler core sits inside a bundle (relative to the bundle root): queued Slurm jobs and worker commands find the launcher there
 BUNDLE_CORE = "scripts/taskq"
 BUNDLE_DOCS = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".ipynb", ".html", ".tex", ".bib", ".docx", ".pptx", ".xlsx")  # left out of the bundle by design: taskq check does not look for code naming them
-JOBS = "jobs"  # the hub's jobs dir in its state dir (transfers, fetches, archives, env builds; queue/jobs.py)
+JOBS = "jobs"  # the hub's jobs dir in its state dir (transfers, fetches, backups, env builds; queue/jobs.py)
 JOB_FILES = dict(meta=".json", pid=".pid", log=".log", stop=".stop", rc=".rc")  # one job's files in a jobs dir: <id><suffix>
 JOB_NEXT = ".next"  # a jobs dir's id counter
 JOB_LOCK = ".lock"  # a jobs dir's lock (ids, one running job per name)
@@ -119,7 +119,7 @@ SNAPSHOT_KEEP = 3        # self migrate keeps this many snapshots (the newest)
 
 
 TMP = ".tmp"            # suffix of half-written files (common.tmp_of: <name>.<pid>.tmp), renamed when done
-OUT_GB = 10             # GB reserved for a task's outputs (archive, results) when choosing an executor and the spec has no out_gb (refill.choose)
+OUT_GB = 10             # GB reserved for a task's outputs when choosing an executor and the spec has no out_gb (refill.choose)
 
 
 # ---------------- queue dirs (the hub queue and executors use the same layout, taskq.py) ----------------
@@ -267,7 +267,7 @@ META_TIMEOUT = 10 * 60       # a staging's file lists, checks and small writes (
                              # the data itself may take days; its tunnel, sync/tunnel.py, stops after an hour without progress)
 META_PER_FILE = 0.05         # seconds added to META_TIMEOUT per input file
 META_MAX = 2 * 3600          # the most META_TIMEOUT grows to
-MOVE_TIMEOUT = 3 * 86400     # max run time for one data push, fetch, archive or backup (the tunnel stops after STALL seconds without progress)
+MOVE_TIMEOUT = 3 * 86400     # max run time for one data push, fetch or backup (the tunnel stops after STALL seconds without progress)
 STAGE_HOLD = 3600            # a staging (or cleanup) holding an executor's staging lock this long is reported (site:<machine>:stagelock) until it lets go
 STAGE_POLL = 30              # a staging waiting for that lock asks this often whether the hub queue still wants its task (stopped or removed: it gives up)
 RETRY_KEEP = 3 * 86400       # automatic retries further apart than this count from zero again
@@ -307,7 +307,7 @@ def fail_class(tail):
     return next((c for c, rx in FAIL_CLASSES if re.search(rx, text)), "error")
 # hub side
 SITE_FRESH = 2 * 3600        # executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported
-FETCH_LATE = 3600            # a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported
+FETCH_LATE = 3600            # a fetch that succeeded this long ago while the hub still does not see the task done is reported
 SITE_STATUS_TIMEOUT = 90     # reading an executor's status: skip it this pass when its storage hangs this long
 SPEC_MAX = 120 * 1024        # bytes: most a sent spec holds (workers pass it on stdin; it still fits in one command-line argument, Linux allows 128 KB, for run_task.sh --spec <JSON> by hand)
 PASS_SLOW = 10 * 60          # a pass longer than this is reported: events waited behind it
@@ -827,7 +827,7 @@ SWITCHES = dict(
 SWITCH_FIELDS = ("name", "target", "value", "t", "until", "why", "by")  # taskq switches --json rows
 SWITCH_TOP = ("version", "switches")
 
-TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch", "relay_archive"))
+TASK_TRANSFER_STEPS = frozenset(("relay_stage", "relay_fetch"))
 ENV_BUILD = "env_build"    # step of the hub job taskq site env starts (named env_build:<machine>, one per machine at a time; sites/envs_cli.py)
 BACKUP = "backup"          # step of the hub job that copies a backup machine's backup_paths there (named backup:<machine>; queue/backup.py)
 BACKUP_LIST = 20000        # files and links per listing of the backup machine during a backup
@@ -1134,7 +1134,7 @@ HUB_COMMANDS = {
     **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
                              "add", "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
-                             "internal stage", "internal fetch", "internal archive", "internal backup", "internal pass")},
+                             "internal stage", "internal fetch", "internal backup", "internal pass")},
 }
 HUB_RAISES = {"intents": ("--drop",), "self repath": ("--apply",)}
 HUB_ACTIONS = {"jobs": ("stop",), "problems": ("post", "clear")}  # only the first argument selects a subcommand

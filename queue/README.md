@@ -11,7 +11,7 @@ each part runs, where files live, and how to add things.
                         taskq internal pass (monitor/health.py)
                         ├─ check every machine, push problems (monitor/plain.py, push.py), record them in the hub database (queue/db.py, events.py)
                         ├─ queue/advance.py   downstream steps: look at the store for finished work, add the next step to the hub queue
-                        └─ queue/relay.py   send tasks, transfer data, top up workers, fetch, archive
+                        └─ queue/relay.py   send tasks, transfer data, top up workers, fetch
                                │   refill.choose: pick an executor for each unclaimed task
                                │   relay_remote.op / store_op: run an operation of queue/site_ops.py on that machine
            hub queue (queue/taskq.py, under the hub's state dir)
@@ -20,10 +20,10 @@ each part runs, where files live, and how to add things.
    store (role store)      executor (resident)           executor (Slurm)
    data dir = home of results  root R: code/ queue/      root R: same
    site_ops: probe, export,    data/ pkgs/ state/        sites/slurm.py submits worker jobs
-   pull, collect, archive      worker (consume.py)       a worker (consume.py) runs in the job
+   pull, collect, backup       worker (consume.py)       a worker (consume.py) runs in the job
         │                      resident, run as a job          │
         └── data moves directly between the store and executors (sync/tunnel.py, or a local copy on the same machine), never through the hub's disk ──┘
-   backup machine (role backup): results to archive and its backup_paths are copied there from the store (queue/archive_task.sh, queue/backup.py)
+   backup machine (role backup): scheduled copies of backup_paths from the store (queue/backup.py)
 ```
 
 - The hub claims tasks from the hub queue on behalf of each executor (the queue records which executor got it), sends the inputs there
@@ -66,7 +66,7 @@ that determined the cache key.
 ### Machine table
 
 `MACHINES = {name: dict(...)}`, one entry per physical machine. Roles `roles`: `hub` (hub queue, scheduling), `store` (home of
-results), `backup` (archives and backups, under its `backup` dir). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
+results), `backup` (scheduled directory backups under its `backup` dir). An entry with `root` and `scheduler` is an executor; `scheduler` names its executor type (built in:
 resident, slurm; see "Executor types"):
 
 - `scheduler="resident"`: write `workers=[dict(...), ...]`, one resident worker per entry (fields in WORKER_FIELDS). The resident type names workers
@@ -127,7 +127,7 @@ force; `proto.SWITCHES` lists the kinds:
 |---|---|---|
 | `queue` (`taskq queue off`) | none | the hub queue's master switch: nothing is assigned or sent; running tasks keep running; alerts `tqoff` with the reason |
 | `drain` (`taskq drain`) | machine or machine/worker | `on`: stop those workers now (resident: SIGTERM to the worker's job; any worker: `consumers/drain.py`), release their tasks, start none; `soft`: running tasks finish, nothing new is claimed. A drained machine is sent no tasks and a drained Slurm executor submits no jobs |
-| `pause` (`taskq pause`) | machine | no connections or sends; a paused backup machine makes results that need archiving be released directly, and its backups wait |
+| `pause` (`taskq pause`) | machine | no connections or sends. Scheduled backups involving a paused machine wait |
 
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
@@ -193,7 +193,7 @@ pushed again unless its level rose. Pushes go by cause (`proto.ALERT_RULES`: a c
 cause are one line in one push per pass ("+N more with the same cause"), pushed again only when their number doubles or their level
 rises, and `taskq status` lists them as one item. Each push is one event (`taskq events --source notify`, kind `proto.EV_PUSH`:
 the problem names and the first line of the text). `taskq problems --json` gives each problem's `cause`, `push` and `members`. A failed
-job is reported by its owner (a transfer, fetch or archive by that step, a resident worker by the pass that would restart it), naming
+job is reported by its owner (a transfer, fetch or backup by that step, a resident worker by the pass that would restart it), naming
 `taskq jobs log <id> [<machine>]`; a failed env build shows in that machine's env problem. A problem
 can also be posted by hand (`taskq problems post <name> [--push] [--at T] [text...]`, `monitor/problems.py`): `posted:<name>`, kept
 by every pass until `taskq problems clear <name>`, listed from `--at` on, and not pushed unless posted with `--push` (the problem's data
@@ -216,7 +216,7 @@ Wake files, in `<state>/wake/` (each a reason, logged and given to the pass as `
 - **commands**: a command that may change the queue (a `change` of `proto.HUB_COMMANDS`, not a dry run, not run by a pass:
   `TASKQ_PASS`), run on the hub, writes one when it ends (`cmd.<command>.<nonce>`, `hubstate.poke`); so does `taskq hub poke`
   (`poke.<nonce>`).
-- **hub jobs**: a hub job started by a pass (a transfer, fetch or archive: `refill.add`) writes one when it
+- **hub jobs**: a hub job started by a pass (a transfer, fetch or backup: `refill.add`) writes one when it
   ends (`job.<id>.<nonce>`, `jobs.py`).
 - A wake of kind `git` (`git.<nonce>`: a command waiting for the hub's clone, "Commands on the hub") makes no pass: it makes the git
   step due now.
@@ -287,7 +287,7 @@ table). This file and `../README.md` refer to them by name.
 | `STALE_BEAT` | 20 min | a claim whose heartbeat has not been renewed for this long is stale |
 | `FRESH_LOG` | 15 min | a part log updated within this long counts as still running (not claimed) |
 | `SITE_FRESH` | 2 h | executor state recorded by relay counts as current for this long; a machine with claimed tasks unreadable this long is reported |
-| `FETCH_LATE` | 1 h | a fetch/archive that succeeded this long ago while the hub still does not see the task done is reported |
+| `FETCH_LATE` | 1 h | a fetch that succeeded this long ago while the hub still does not see the task done is reported |
 | `PROGRESS_KEEP` | 6 h | PROGRESS_CACHE keeps points this recent |
 | `AGENT_SKEW` | 5 min | an agent's signed request may differ from the hub's clock by this much (sync/agent_box.py) |
 | `API_CACHE` | 10 s | seconds an answer also serves later requests for the same document and parameters |
@@ -348,7 +348,7 @@ automatic retries count again;
 the next pass clears a failure that ended before that event in the queue of the executor holding the task, without waiting for
 `RETRY_WAITS` and whatever its class. `taskq retry worker <machine>/<worker>` does the same for a resident worker whose restarts are
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
-also removes that key's failed hub jobs, so the next pass queues its staging, fetch or archive again.
+also removes that key's failed hub jobs, so the next pass queues its staging or fetch again.
 
 Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `problems post` / `clear`) refuse to run inside a task's command when what they would write is the
@@ -386,7 +386,7 @@ the pin to its target is lifted, and the task goes wherever it can like any othe
 ### Jobs
 
 A job is a command a machine runs detached, with its own record in a jobs dir (`queue/jobs.py`): the hub runs its transfers,
-fetches, archives, backups and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
+fetches, backups and env builds as jobs in `<state>/jobs`, named `<step>:<key>`, and a resident executor runs each
 worker as a job in `R/state/jobs`, named by its worker id. At most one job of a name runs at a time. The command waits until its
 pid record is published; an earlier stop request cancels startup. A job ends done, failed or
 stopped; one whose processes are gone without an exit code (a reboot) is lost, and its owner starts it again (a worker once there is
@@ -416,8 +416,8 @@ machine's queue, starts `queue/run_task.sh`, collects exit codes, sends heartbea
 from the spec, sets env vars and runs the command at the project root inside the bundle, writing output to the part log; the training
 command must resume from its checkpoint (after a release another worker continues from it). A spec may hold tokens in `vars`, so it
 never goes on a command line, which any user of the node can list: the worker starts `run_task.sh --stdin` with the task's arguments
-on stdin (from a file only its account can read, already unlinked), `run_task.sh` hands them to `spec.py` on stdin, the store's
-`archive_task.sh` gets the spec the same way, and the worker log records only the task name. Training never outlives its task: the
+on stdin (from a file only its account can read, already unlinked), `run_task.sh` hands them to `spec.py` on stdin.
+The worker log records only the task name. Training never outlives its task: the
 command runs in its own session, whatever it leaves there when it exits is stopped, and a watcher stops the training once the worker
 that started `run_task.sh` is gone (killed) or `run_task.sh` itself was killed, so a killed worker never leaves training on the GPU
 for a new worker to stack another task onto. Stops the worker sends itself (`taskq stop`, its own stop signal,
@@ -544,8 +544,7 @@ There is one entry point for sending tasks: each pass calls `run_all` in `queue/
    - not yet in its queue -> `stage` (start `taskq internal stage` as a hub job: the store sends the input files not there yet, then
      the hub checks they are all there and adds the task to that queue);
    - queued or training there -> `beat` (renew the hub queue claim); finished there -> `fetch` (fetch to the store and verify);
-   - present on the store -> `drop` (remove the task and results there); if it needs archiving, `archive` first (store backs up to the
-     backup machine; release only after success unless the selected backup was explicitly paused). A newly fetched result
+   - verified on the store -> release the claim and drop the executor's copy. A newly fetched result
      carries an acknowledgement of its exact placement and file listing, written by the Store after durable publication.
      Lost replies replay that receipt rather than republishing the same result. A legacy Store that cannot acknowledge the
      generation must update its bundle before the executor's copy is dropped;
@@ -739,7 +738,7 @@ bundle has no `ws_patch` yet refuses, and the command says to try again once it 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
 operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`, `ws_patch`;
-for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `archive`, `backup`; and `push` for sending files.
+for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `backup`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
 
@@ -760,14 +759,12 @@ for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `arch
 - **fetch** (`fetch` -> the store's `pull`): that side lists outputs (`list`, same rule as "done") and fetches them to `.relay_in/<key>` under
   the store data dir, verifies them, moves them into place, and writes marker files (`MANIFEST.json`, top-level files) last. Done is judged
   by actual files on disk; while a copy, fetch or transfer is running it is not done and the source is not cleaned up.
-- **archive**: tasks with `archive=True` are backed up from the store to the backup machine by `queue/archive_task.sh` after the fetch:
-  the outputs go through the same transfer as inputs (marker files last) to `<backup>/<machine>/<absolute data path>` there, then one
-  listing of the backup checks the size and mtime of every file. An unreadable subtree stops the archive before transfer.
 - **backups** (`queue/backup.py`). On a backup machine set `backup_paths` to a list like
   `["store1:/data/results", "lab1:/data/results", "lab1:/scratch/results"]`, using names from the machine table.
   Each goes under `<backup>/<machine>/<absolute path without leading slash>`. Bare paths are rejected.
-  When a container is the store, set its `backup_host` to the machine sharing that mount so archives and backups
-  use the same destination. Move an existing backup directory intact to that path before switching writers.
+  To include fetched results, list their parent data directory in `backup_paths`. A fetch completes independently
+  of the backup schedule. Until the next successful copy, the store may hold the only copy of new results.
+  When a container is the store, set its `backup_host` to the machine sharing that mount.
   The store validates sources and destinations before copying. Missing, nested, conflicting or unsafe roots fail the job.
   A paused or unreachable machine delays the batch. Remote sources transfer in batches through the store.
   The hub runs a job per target every `BACKUP_EVERY`. A source scan still runs each time. An index on the store lets
@@ -800,7 +797,7 @@ is stopped and replaced.
 #### Agents
 
 Every command the hub runs on another machine (reading status, adding tasks, starting workers, submitting Slurm jobs, starting and
-polling transfers, archive backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
+polling transfers, scheduled backups) goes through `sync/xssh`, an ssh stand-in that takes a machine name where ssh takes a host
 (`xssh <machine> <command>`; `--machine <machine>` and plain ssh names work too; `taskq check`
 reports a machine name that is also another machine's ssh name). For a machine with `agent=True` in the machine table it goes to
 that machine's resident agent (`sync/agent.py`) instead of ssh; for every other machine it runs the real ssh at the machine's `ssh`.
@@ -1016,7 +1013,7 @@ any other.
 The on-disk format has a version, `proto.FORMAT`. Each place records the version its state is in, one line in a stamp file: the hub state
 dir (`format`) and each executor and store root (`state/format`); no stamp is format 0. Code runs only on state in its own format: on
 another, a scheduling pass does nothing but say (and push once) that `taskq self migrate` is needed, `taskq internal
-stage/fetch/archive` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
+stage/fetch` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
 The separate `taskq self migrate --tasks` command imports an existing hub queue without changing the format.

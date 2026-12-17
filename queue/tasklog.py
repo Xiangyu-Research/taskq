@@ -12,7 +12,7 @@ to read.
 Data dir: --data, else cfg.data_dir(). On the hub, parts trained on executors appear only after the fetch (the fetch brings
 this task's part logs). Before fetch, show --log includes the last executor snapshot in text mode.
 The fixed JSON and --data forms always describe the specified data directory.
-The event log (hub database) and the hub's jobs (stage, fetch, archive; queue/jobs.py) exist only on the hub; elsewhere they
+The event log (hub database) and the hub's jobs (stage, fetch, backup; queue/jobs.py) exist only on the hub; elsewhere they
 are empty.
 --json: one JSON line, fields in proto's TASKLOG_*.
 """

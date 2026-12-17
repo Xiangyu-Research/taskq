@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Relay for executors: the hub claims tasks for an executor, stages their inputs, adds them to its queue, fetches results back
-to the store and archives them (queue/README.md "Sending tasks: relay -> refill.choose", "Data: inputs, cleanup, fetching").
+to the store (queue/README.md "Sending tasks: relay -> refill.choose", "Data: inputs, cleanup, fetching").
 Every scheduling pass calls run_all, the only entry point for sending tasks. Data moves in relay_transfer.py, remote commands and
 the root layout are in relay_remote.py, hub-side bookkeeping and remote cleanup in relay_store.py.
 
     taskq plan                                     what a pass would do now (its dry run), sending included
     taskq internal stage <name> <key> --nice N [--no-add]   stage inputs and add to the remote queue (--no-add: only stage, clear the missing-input marker)
     taskq internal fetch <name> <key>              fetch a finished task, verify it and put it in the store data dir
-    taskq internal archive <key>                   back up this task's store results to the backup machine and verify
     taskq site bundle <name> [--commit C]          build a bundle, push it and switch current
     taskq site status <name>                       remote queue (taskq.queue_text), disk, code and jobs
-    taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, archive, env build) or an executor's workers
+    taskq jobs [<machine>] [--all]                 the hub's jobs (stage, fetch, backup, env build) or an executor's workers
     taskq jobs log <id> [<machine>]                the end of one job's output
     taskq jobs stop <id>                           stop one of the hub's jobs and every process it started
     taskq site resend <name>                       replace staged tasks' specs in the remote queue with the hub's current ones
@@ -52,7 +51,7 @@ import relay_remote as RM  # noqa: E402
 import relay_store as ST  # noqa: E402
 import hubstate as HS  # noqa: E402
 import relay_transfer as RT  # noqa: E402
-from relay_flow import ARCHIVE, FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, failed  # noqa: E402
+from relay_flow import FETCH, RESTAGE, STAGE, TRANSFERS, History, Phase, failed  # noqa: E402
 import switches  # noqa: E402
 import events  # noqa: E402
 import ws  # noqa: E402
@@ -242,7 +241,7 @@ def transfer_failure(op, job, name, label, key, kept):
 
 def plan(s, name, rs, st, now=None):
     """→ (actions, stuck {problem id: text}). rs: remote state (None = unreachable); st: load_state().
-    An action is dict(op=beat|release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|archive|failtail|drain, key, ...);
+    An action is dict(op=beat|release|stage|restage|fetch|drop|rstop|rresume|rnice|forget|failtail|drain, key, ...);
     failtail copies a failure record over there into the hub queue (taskq show) and logs it; drain (key: the machine) drains it
     automatically (auto_drain)."""
     now = now or time.time()
@@ -294,9 +293,9 @@ def plan(s, name, rs, st, now=None):
     def placed_done(t, k, since, steps):
         """Only the store's done marker authorizes dropping the remote results."""
         key = t["key"]
-        ft, at = (history.last(op, key, since) for op in (FETCH, ARCHIVE))
+        ft = history.last(FETCH, key, since)
         beat = act("beat", key)
-        if running(ft) or running(at):
+        if running(ft):
             return [beat]
         token = t.get("claim_token")
         receipt = k.get("fetch_status") if token and k and k.get("claim_token") == token else None
@@ -312,16 +311,9 @@ def plan(s, name, rs, st, now=None):
             if failed(ft):
                 complaint(FETCH, ft, key)
             return [beat]
-        archived = (at is not None and at["state"] == "done"
-                    or bool(token and k and k.get("claim_token") == k.get("archived_token") == token))
-        if not archived and S.archive_of(t.get("spec") or {}) and not C.backup_paused():
-            if failed(at):
-                complaint(ARCHIVE, at, key, f"it is on {M.hub()} and the claim is kept")
-                return [beat]
-            return [beat] + ([] if C.backup_down(s.get("ok")) else [act(ARCHIVE.op, key)])
         if k:
             steps.append(act("drop", key))
-        return [act("release", key, why=f"done, it is on {M.hub()}" + (", archived" if archived else " (not archived)"))]
+        return [act("release", key, why=f"done, it is on {M.hub()}")]
 
     def assigned(t, key, k, a, steps):
         since, tstate = t.get("since") or 0, t["state"]
@@ -777,7 +769,7 @@ class _SiteUnconfirmed(RuntimeError):
 
 def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     """Run actions → [messages]. A failing step is reported in the messages and later ones still run. Failing to start a hub job
-    (stage, fetch, archive) goes to stuck; the next pass retries and the alert disappears once it succeeds."""
+    (stage, fetch) goes to stuck; the next pass retries and the alert disappears once it succeeds."""
     L, msgs = RM.conf(name)["label"], []
     stuck = {} if stuck is None else stuck
     raw_add = run_add or refill.add
@@ -1396,7 +1388,7 @@ def main(argv):
     if argv[:1] == ["jobs"]:
         return jobs_main(f"{ap.prog} jobs", argv[1:])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for op in (STAGE, FETCH, ARCHIVE):
+    for op in (STAGE, FETCH):
         op.arguments(sub.add_parser(op.op, help=op.help))
     for name, text in [
         ("bundle", "push the wanted bundle and switch current (an executor, or a store/hub with a root)"),
@@ -1418,7 +1410,7 @@ def main(argv):
         return status_cmd(ap.prog, a.name)
     if a.cmd == "bundle" and a.name in code_only():
         return bundle_cmd(ap.prog, a.name, lambda: bundle(a.name, RM.current_bundle(a.name), claims=[]))
-    if op is not ARCHIVE and not M.is_exec(a.name):
+    if not M.is_exec(a.name):
         print(f"{ap.prog} {a.cmd}: no executor {a.name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return 2 if op is STAGE else proto.EXIT["gone"]
     if op:
@@ -1436,9 +1428,7 @@ def transfer_cmd(ap, op, a):
             ap.error("--nice is required (or use --no-add)")
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     try:
-        if op is ARCHIVE:
-            RT.archive(a.key, token=a.token)
-        elif op is FETCH:
+        if op is FETCH:
             RT.fetch(a.name, a.key, token=a.token, placement=a.placement)
         else:
             RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
@@ -1446,10 +1436,7 @@ def transfer_cmd(ap, op, a):
         if op is STAGE:
             print(f"relay.py {a.cmd} {a.name} {a.key}: {type(e).__name__}: {e}", file=sys.stderr)
             return 1
-        if op is ARCHIVE and isinstance(e, (OSError, subprocess.SubprocessError)):
-            raise  # archive has historically not rewritten these
-        target = a.key if op is ARCHIVE else a.name
-        print(f"{ap.prog} {a.cmd} {target}: {e}", file=sys.stderr)
+        print(f"{ap.prog} {a.cmd} {a.name}: {e}", file=sys.stderr)
         return proto.EXIT["gone"] if isinstance(e, RT.Gone) else 1
     return 0
 
@@ -1495,7 +1482,7 @@ def job_lines(js, now):
 
 
 def jobs_main(prog, argv):
-    """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, archive, env build) or a resident executor's worker
+    """taskq jobs [<machine>] [--all]: the hub's jobs (stage, fetch, backup, env build) or a resident executor's worker
     jobs, oldest first: running, failed and lost ones and those ended in the last hour (--all: every job kept).
     taskq jobs log <id> [<machine>] [-n N]: the end of that job's output.
     taskq jobs stop <id>: stop one of the hub's jobs and every process it started (TERM, then KILL to what is left after

@@ -1,6 +1,6 @@
 # The hub in a container
 
-`taskq-hub` runs `taskq hub run` as its main process: the hub's jobs (transfers, fetches, archives, env builds), its clock (the
+`taskq-hub` runs `taskq hub run` as its main process: the hub's jobs (transfers, fetches, backups, env builds), its clock (the
 timed commands `taskq site setup` gives it, with `@reboot` once per start of the container) and the file server on the machine
 table's `transfer` bind (the hub API, the web console, agents' mailboxes, transfers).
 

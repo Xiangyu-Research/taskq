@@ -8,10 +8,9 @@ A file already at the target with the source's size and mtime is skipped without
 machine run one at a time; different machines share one file server process.
 
   taskq copy [-n] [-u] [--exclude PAT]... [--only PAT]... SRC DST   a file or a tree by relative path (taskq copy --help)
-  tunnel.py push [--archive] <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
+  tunnel.py push <machine> <source dir here> <target dir there> <list>   list: one path relative to the source dir
   tunnel.py pull <machine> <source dir there> <target dir here> <list>   list: one "relpath<TAB>bytes<TAB>mtime_ns" per line
-  tunnel.py check [--archive] <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
---archive: use an independent copy and always contact an agent-backed destination, even when it has no ssh name.
+  tunnel.py check <machine> <dir here> <dir there> <list>   print the listed files whose size or mtime differ there (exit 1)
 mirror (store operation backup) copies a whole tree the same way, symlinks as symlinks, and deletes nothing at the target.
 """
 import fcntl
@@ -1896,9 +1895,6 @@ def main(argv):
         plan = json.load(open(a[0]))
         (remote_fetch if cmd == "_fetch" else remote_send)(plan)
         return 0
-    archive = cmd in ("push", "check") and a[:1] == ["--archive"]
-    if archive:
-        a = a[1:]
     if cmd in ("push", "pull", "check") and len(a) == 4:
         M = machines()
         from proto import EXIT
@@ -1908,8 +1904,7 @@ def main(argv):
         except KeyError:
             print(f"{prog}: no {a[0]} in the machine table", file=sys.stderr)
             return EXIT["gone"]
-        force_remote = archive and bool(m.get("agent"))
-        if not m.get("ssh") and not m.get("root") and not force_remote:
+        if not m.get("ssh") and not m.get("root"):
             print(f"{prog}: {a[0]} has no ssh, cannot transfer", file=sys.stderr)
             return 2
         try:
@@ -1919,10 +1914,10 @@ def main(argv):
             return 2
         try:
             if cmd == "push":
-                return 1 if push(a[0], a[1], a[2], lines, link=not archive, force_remote=force_remote) else 0
+                return 1 if push(a[0], a[1], a[2], lines) else 0
             if cmd == "pull":
                 return 1 if pull(a[0], a[1], a[2], [ln.split("\t") for ln in lines]) else 0
-            diff = check(a[0], a[1], a[2], lines, force_remote=force_remote)
+            diff = check(a[0], a[1], a[2], lines)
         except RuntimeError as e:
             print(f"{prog}: {e}", file=sys.stderr)
             return 1

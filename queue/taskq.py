@@ -1009,7 +1009,7 @@ def _clear_failures(key):
 
 def cmd_retry(a):
     """Let failed or skipped tasks run again: remove their skip lines and failure record here, and on the hub also remove the key's
-    failed hub jobs (stage, fetch, archive: the next pass starts them again) and log an EV_RETRY_CLEAR event: the next pass clears a
+    failed hub jobs (stage, fetch: the next pass starts them again) and log an EV_RETRY_CLEAR event: the next pass clears a
     failure that ended before it in the queue of the executor each one is assigned to."""
     if a.keys[:1] == ["worker"]:
         return _retry_workers(a.keys[1:])
@@ -1290,7 +1290,7 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
 
 
 def _differs(a, b):
-    drop = ("exp", "params", "names", "recipe")
+    drop = ("exp", "params", "names", "recipe", "archive")
     return a is None or {k: v for k, v in a.items() if k not in drop} != {k: v for k, v in b.items() if k not in drop}
 
 

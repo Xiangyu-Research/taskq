@@ -124,7 +124,7 @@ def rtq(name, args, timeout=180, input=None, *, identify_bundle=False):
 
 
 def run_lines(argv, input, timeout, say):
-    """Run a command → (exit code, stdout, stderr); pass stderr to say line by line (long transfers and archives show progress
+    """Run a command → (exit code, stdout, stderr); pass stderr to say line by line (long transfers and backups show progress
     while running). Timeout → 124. stdin, stdout and stderr each get their own thread (communicate also reads stderr and drops
     lines when competing with the line-by-line reader)."""
     import subprocess

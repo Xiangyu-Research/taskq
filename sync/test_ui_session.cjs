@@ -213,9 +213,8 @@ function seed(f) {
   const jobs = [{...nextJob,id:9},stageJob];
   assert.equal(f.retainedHistory(jobs,1,new Set([stageJob.record]),siteLabels).length,2);
   assert.equal(f.retainedHistory(jobs,1,new Set(["trimmed"]),siteLabels).length,1);
-  const fetchJob = {...stageJob,step:"relay_fetch"}, archiveJob = {...stageJob,step:"relay_archive"};
+  const fetchJob = {...stageJob,step:"relay_fetch"};
   assert.match(f.route(fetchJob,siteLabels,"job").textContent,/from First/);
-  assert.match(f.route(archiveJob,siteLabels,"job").textContent,/associated with First/);
   const blocked = {...stageJob,channel:"one",waiting:"staging",total:null,sent:0};
   const holder = {...stageJob,id:7,channel:"one",waiting:null,total:100};
   assert.doesNotMatch(f.transfer(blocked,{...siteLabels,transfers:[blocked,holder]},true).textContent,/#7/);

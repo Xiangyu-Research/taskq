@@ -165,27 +165,10 @@ for items in (["site-res:/a", "site-res:/a/b"], ["hub:/x", "/srv/hub"], ["site-r
 
 # Simulate source and destination nodes under the fixture directory without network or a home-directory fallback.
 tunnel = site_ops.mods()[3]
-# The task archive uses the same explicit routing for data, markers and verification.
-source, target, manifest = Path(T, "source"), Path(T, "target"), Path(T, "files")
+source, target = Path(T, "source"), Path(T, "target")
 source.mkdir()
+target.mkdir()
 (source / "result").write_text("ok")
-manifest.write_text("result\n")
-args = ["--archive", BK, str(source), str(target), str(manifest)]
-with patch.dict(M.MACHINES[BK], ssh=None, root=None, agent=True):
-    with patch.object(tunnel, "transfer", return_value=[]) as move:
-        rc = tunnel.main(["push", *args])
-        ok("archive: agent-only backup uses remote transfer, not a local link",
-           rc == 0 and move.call_args.kwargs["force_remote"] and not move.call_args.kwargs["link"])
-    with patch.object(tunnel, "remote", return_value=tunnel.scan(str(source), ["result"])) as read:
-        rc = tunnel.main(["check", *args])
-        ok("archive: verify reads the remote backup, never falling back to this filesystem",
-           rc == 0 and read.call_args.kwargs["force_remote"] and not target.exists())
-with patch.dict(M.MACHINES[BK], ssh=None, root=str(target), agent=False):
-    target.mkdir()
-    os.link(source / "result", target / "result")
-    rc = tunnel.main(["push", *args])
-    ok("archive with shared storage: even a preexisting hard link becomes an independent copy",
-       rc == 0 and not os.path.samefile(source / "result", target / "result") and (target / "result").read_text() == "ok")
 import threading  # noqa: E402
 
 first, foreground, second = (threading.Event() for _ in range(3))
@@ -208,7 +191,7 @@ def synchronized_copy(*args, **kwargs):
         active.remove(tag)
 
 def transfer_log(message):
-    if threading.current_thread().name == "foreground-archive" and "waiting for it" in message:
+    if threading.current_thread().name == "foreground-fetch" and "waiting for it" in message:
         foreground.set()
 
 def copy_under_lock(background):
@@ -219,7 +202,7 @@ def copy_under_lock(background):
         errors.append(e)
 
 threads = [threading.Thread(target=copy_under_lock, name=tag, args=(background,)) for tag, background in
-           [("first-backup", True), ("foreground-archive", False), ("next-backup", True)]]
+           [("first-backup", True), ("foreground-fetch", False), ("next-backup", True)]]
 foreign_part = target / ("result" + tunnel.PART_SUFFIX)
 foreign_part.write_text("different copy's partial")
 with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "local_copy", side_effect=synchronized_copy), \
@@ -235,8 +218,8 @@ with patch.object(tunnel, "local", return_value=True), patch.object(tunnel, "loc
         for thread in threads:
             if thread.ident:
                 thread.join(8)
-ok("shared filesystem copies use the transfer lock and prioritize queued foreground archive over the next batch",
-   order == ["first-backup", "foreground-archive", "next-backup"] and not errors, (order, errors))
+ok("shared filesystem copies use the transfer lock and prioritize queued foreground fetch over the next batch",
+   order == ["first-backup", "foreground-fetch", "next-backup"] and not errors, (order, errors))
 ok("matched local copies never remove a different copy's temporary file",
    foreign_part.read_text() == "different copy's partial" and (target / "result").read_text() == "ok" and
    list(target.glob("*" + tunnel.PART_SUFFIX)) == [foreign_part])
