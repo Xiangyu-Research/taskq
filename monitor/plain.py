@@ -104,7 +104,7 @@ def plan_of(who):
     global _plan
     if _plan is None:
         _plan = plan_items()
-    k = next((k for k in _plan if who == k or who.startswith(k + "_")), None)
+    k = who if who in _plan else max((k for k in _plan if who.startswith(k + "_")), key=len, default=None)
     return f"{k} {_plan[k]}" if k else None
 
 

@@ -270,15 +270,13 @@ def build(d, now):
             when = views.when(at, now.timestamp()) if at else "never"
             attention.append(dict(id="stale:store", text=f"Store results last checked: {when}", since=None, more=[]))
     for p in d["problems"]:
-        c = p.get("cause") or p["id"]
-        if c in by_cause:
-            by_cause[c]["more"].append(p["id"])
-            continue
-        by_cause[c] = dict(id=p["id"], text=p["plain"] or p["msg"], since=p.get("first"), more=[])
-        attention.append(by_cause[c])
-    for a in attention:
-        if a["more"]:
-            a["text"] += f" (+{len(a['more'])} more with the same cause)"
+        by_cause.setdefault(p.get("cause") or p["id"], []).append(p)
+    for entries in by_cause.values():
+        p, *others = sorted(entries, key=lambda x: proto.alert_order(x["id"], x.get("level"), x.get("first")))
+        text = p["plain"] or p["msg"]
+        if others:
+            text += f" (+{len(others)} more with the same cause)"
+        attention.append(dict(id=p["id"], text=text, since=p.get("first"), more=[x["id"] for x in others]))
     for n in M.executors():
         r = relay.get(n) if isinstance(relay.get(n), dict) else {}
         age = now.timestamp() - (r.get("time") or 0)

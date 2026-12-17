@@ -42,7 +42,7 @@ def word(doc, w):
     return dict(doc["words"]).get(w, w)
 
 
-def attention_lines(doc, ids=False):
+def attention_lines(doc, ids=False, details=None):
     """The "Needs you" section of taskq status and taskq problems; ids=True adds each item's id and since
     when."""
     out = []
@@ -50,8 +50,16 @@ def attention_lines(doc, ids=False):
         out.append(f"  ! {a['text']}")
         if ids:
             more = a.get("more") or []
-            out.append(f"      {a['id']}" + (f" and {len(more)} more ({', '.join(more[:3])}{', ...' if len(more) > 3 else ''})" if more else "")
-                       + (f" (since {when(a['since'], doc['now'])})" if a.get("since") else ""))
+            preview = (f" and {len(more)} more ({', '.join(more[:3])}{', ...' if len(more) > 3 else ''})"
+                       if more and details is None else "")
+            since = f" (since {when(a['since'], doc['now'])})" if a.get("since") else ""
+            out.append(f"      {a['id']}{preview}{since}")
+            if details is not None:
+                for pid in more:
+                    row = details.get(pid) or {}
+                    out.append(f"      {pid}" + (f": {row.get('plain') or row.get('msg')}" if row else ""))
+            elif len(more) > 3:
+                out.append("      taskq problems --all lists the remaining IDs")
     return ["", "Needs you"] + out if out else []
 
 
@@ -67,7 +75,7 @@ def task_line(doc, t, where=False):
         bits.append(f"done ~{when(t['eta'], now)}")
     elif t["since"] and t["word"] in ACTIVE and not t["frac"]:
         bits.append(f"for {ago(now - t['since'])}")
-    w = f"{label(doc, t['where']):<7}" if where and t["where"] else (" " * 7 if where else "")
+    w = f"{label(doc, t['where']):<6} " if where and t["where"] else (" " * 7 if where else "")
     return f"    {w}{t['key']:<58} {'  '.join(bits)}".rstrip()
 
 
@@ -88,7 +96,7 @@ def machine_head(doc, m):
         bits.append(f"coming back {c('back')}")
     if m["paused"]:
         bits.append(f"paused: {m['paused']}")
-    return f"  {m['label']:<7}" + ", ".join(bits)
+    return f"  {m['label']:<6} " + ", ".join(bits)
 
 
 def summary(doc):
@@ -117,7 +125,7 @@ def summary(doc):
     hours = doc["window"] // 3600
     if doc["soon"]:
         out += ["", f"Due in the next {hours} hours ({len(doc['soon'])})"]
-        out += [f"  {when(t['eta'], now):<12} {label(doc, t['where']):<7} {t['key']}" for t in doc["soon"]]
+        out += [f"  {when(t['eta'], now):<12} {label(doc, t['where']):<6}  {t['key']}" for t in doc["soon"]]
     out += ["", "Progress (done / all)"]
     out += progress(doc, lone_steps([(s["step"], s["count"], s["total"]) for s in doc["steps"]]))
     out += ["", f"Last {hours} hours: {doc['done']} done, {doc['failed']} failed", finish_line(doc)]
@@ -126,36 +134,41 @@ def summary(doc):
 
 
 def days(sec):
+    if sec < 3600:
+        return f"{max(1, round(sec / 60))} min" if sec > 0 else "now"
     return f"{sec / 86400:.0f} days" if sec >= 2 * 86400 else f"{sec / 3600:.0f} hours"
 
 
 def finish_line(doc):
     """API_SUMMARY's finish -> one line: when every task left is expected done, and what that leaves out."""
     f, now = doc["finish"], doc["now"]
-    out = []
-    if f["unknown"]:
-        out.append(f"{f['unknown']} whose step has no finished run yet")
-    if f["stuck"]:
-        out.append(f"{f['stuck']} failed, stopped or missing inputs")
-    but = f" (not counting {' and '.join(out)})" if out else ""
-    if not f["tasks"]:
-        return f"Finish: nothing left to run{but}"
-    if f["eta"] is None:
-        return f"Finish: {f['tasks']} tasks left, but nothing ran in the last {days(f['over'])}, so no estimate{but}"
-    return (f"Finish: {f['tasks']} tasks left, all done in about {days(f['eta'] - now)} (around {when(f['eta'], now)}) at the last "
-            f"{days(f['over'])}' pace of {f['pace'] / 3600:.0f} running task-hours a day{but}")
+    n, unknown, blocked = f["tasks"], f["unknown"], f["stuck"]
+    if not (n or unknown or blocked):
+        return "Finish: nothing left to run"
+    counts = [f"{n} covered by the planning model"] if n else []
+    if unknown:
+        counts.append(f"{unknown} not estimated")
+    if blocked:
+        counts.append(f"{blocked} blocked")
+    estimate = ("no finish time available" if f["eta"] is None or not n else
+                f"covered work estimated in {days(f['eta'] - now)} (around {when(f['eta'], now)})")
+    history = (f"; observed {f['pace'] / 3600:.0f} running task-hours/day over {days(f['over'])}"
+               if f["pace"] else "")
+    return f"Finish: {', '.join(counts)}; {estimate}{history}"
 
 
 def lone_steps(rows):
     """Progress rows -> the same, with the steps of one task that is done or not queued yet in one "other steps" row at the end
     (when there are several); rows of workspace dirs (ending in "/") stay."""
-    lone = [r for r in rows if r[2] == 1 and not r[0].endswith("/") and set(r[1]) <= {"done", "not_queued"}]
-    if len(lone) < 2:
-        return rows
-    c = Counter()
-    for r in lone:
-        c.update(r[1])
-    return [r for r in rows if r not in lone] + [(f"other steps ({len(lone)})", dict(c), len(lone))]
+    rest, counts, n = [], Counter(), 0
+    for row in rows:
+        name, count, total = row
+        if total == 1 and not name.endswith("/") and set(count) <= {"done", "not_queued"}:
+            n += 1
+            counts.update(count)
+        else:
+            rest.append(row)
+    return rest + [(f"other steps ({n})", dict(counts), n)] if n > 1 else rows
 
 
 def progress(doc, rows):
@@ -164,7 +177,7 @@ def progress(doc, rows):
     out = []
     for name, count, total in rows:
         c = count.get
-        extra = [f"{c(x)} {word(doc, x)}" for x in (*ACTIVE, "failed", "missing", *LEFT, "not_queued") if c(x)]
+        extra = [f"{c(x)} {word(doc, x)}" for x in P.TASK_WORDS if x != "done" and c(x)]
         out.append((f"  {name:<{w}} {c('done', 0):>4} / {total:<5}" + ("  " + ", ".join(extra) if extra else "")).rstrip())
     return out
 
@@ -225,10 +238,10 @@ def doc_list():
     return [f"  {n:{w}}{' '.join(f'{k}=<value>' for k in needs)}{' ' if needs else ''}{text}" for n, (needs, takes, text) in P.API_DOCS.items()]
 
 
-def problems(doc):
+def problems(doc, details=None):
     """API_SUMMARY -> the lines of taskq problems: what needs someone, with ids."""
     heading = [f"as of the pass at {stamp(doc['checked'])}"]
     available = doc.get("queue_ok", False)
     if not available:
         heading += ["", "Hub queue unavailable; this list may be incomplete."]
-    return heading + (attention_lines(doc, ids=True) or (["", "Nothing needs you"] if available else []))
+    return heading + (attention_lines(doc, ids=True, details=details) or (["", "Nothing needs you"] if available else []))

@@ -429,13 +429,13 @@ def check(s):
 
 
 # ---------------- push and state ----------------
-RANK = {"info": 0, "normal": 1, "urgent": 2}  # problem levels, least to most severe
+RANK = proto.ALERT_RANK  # problem levels, least to most severe
 LEVEL = {v: k for k, v in RANK.items()}
 
 
 def cause_line(ids, cur):
     """One push line for problems with the same cause: the worst, oldest one's wording, and how many more share it."""
-    ids = sorted(ids, key=lambda k: (-RANK.get(cur[k]["level"], 1), cur[k]["first"], k))
+    ids = sorted(ids, key=lambda k: proto.alert_order(k, cur[k]["level"], cur[k].get("first")))
     text = PL.problem(ids[0], cur[ids[0]])
     return text if len(ids) == 1 else f"{text} (+{len(ids) - 1} more with the same cause; taskq problems lists them)"
 

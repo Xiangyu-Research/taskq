@@ -117,6 +117,17 @@ with patch("refill.destinations", return_value=([], {"site-res": 1.0})):
 with patch("refill.destinations", return_value=([], {})):
     ok("a genuinely unmatched placement is described as such", "placement and worker kind" in why(k0)[1])
 
+long_key = "/".join(["research-data"] * 25)
+event = dict(t=1, source="relay", kind="failed", key=long_key, site="site-res",
+             msg=long_key + ": transfer failed because the file is unavailable\nextra details " * 20)
+preview = W.event_preview(event, long_key)
+ok("a long task path cannot crowd out the human reason or event category",
+   len(preview) == 240 and preview.endswith("…") and "relay/failed" in preview and
+   "transfer failed because the file is unavailable" in preview and long_key not in preview)
+sample = W.gather(k0)
+sample["events"] = [preview]
+ok("a truncated event preview points to the full history command", "full events: taskq events --key" in W.show(sample))
+
 # ---- 5 ----
 rc, out = why(k0, "--spec")
 ok("--spec: the run_task.sh line and the spec's fields", rc == 0 and out.startswith(f"{k0}: nice") and "run_task.sh" in out and "  cmd " in out, out)

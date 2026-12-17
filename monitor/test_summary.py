@@ -119,7 +119,7 @@ ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its q
    "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
-ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and "1 running, 1 overdue, 1 failed" in x
+ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
                                                              for x in txt.splitlines()), txt)
 _one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"not_queued": 1}),
                                                      ("a4", {"failed": 1}), ("a5", {"running": 1}), ("ws/", {"done": 1}))]
@@ -212,13 +212,17 @@ ok("finish: nothing ran within SUMMARY_PACE -> no estimate; nothing left -> none
 _S = HA.summary(NOW, dict(d, runs=[run(RUN, -DAY, -DAY + 10 * H), run(FREE, -DAY, None)]))
 ok("summary: the finish estimate with its eta in seconds, and a line under the last hours",
    tuple(_S["finish"]) == TS.P.API_FINISH and isinstance(_S["finish"]["eta"], int)
-   and "Finish: " in V.summary(_S) and "Finish: nothing left to run" in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0))), _S["finish"])
+   and "Finish: " in V.summary(_S) and "Finish: nothing left to run" in V.finish_line(dict(_S, finish=dict(_S["finish"], tasks=0, unknown=0, stuck=0))), _S["finish"])
 _f = dict(eta=int(t0 + 13 * DAY), work=0, pace=160 * H, over=7 * DAY, tasks=117, unknown=2, stuck=3)
-ok("finish line: how many are left, in about how many days, around when, at what pace, and what it leaves out",
-   V.finish_line(dict(now=t0, finish=_f)) == f"Finish: 117 tasks left, all done in about 13 days (around {V.when(t0 + 13 * DAY, t0)}) at the "
-   "last 7 days' pace of 160 running task-hours a day (not counting 2 whose step has no finished run yet and 3 failed, stopped or missing inputs)"
-   and V.finish_line(dict(now=t0, finish=dict(_f, eta=None, unknown=0, stuck=0)))
-   == "Finish: 117 tasks left, but nothing ran in the last 7 days, so no estimate", V.finish_line(dict(now=t0, finish=_f)))
+_line = V.finish_line(dict(now=t0, finish=_f))
+ok("finish forecast distinguishes covered, not estimated, blocked, and observed throughput",
+   all(x in _line for x in ("117 covered", "2 not estimated", "3 blocked", "covered work estimated", "160 running task-hours/day"))
+   and "all done" not in _line, _line)
+for changes, words in [(dict(tasks=0, unknown=8, stuck=0, eta=None, pace=0), ("8 not estimated", "no finish time")),
+                       (dict(tasks=0, unknown=0, stuck=2, eta=None, pace=0), ("2 blocked", "no finish time")),
+                       (dict(eta=int(t0+20*60), pace=0), ("estimated in 20 min", "117 covered"))]:
+    line = V.finish_line(dict(now=t0, finish=dict(_f, **changes)))
+    ok("forecast text preserves scope and sub-hour precision", all(w in line for w in words) and "nothing left" not in line, line)
 ok("nothing wrong -> running normally", V.summary(HA.summary(NOW, o2)).splitlines()[0].endswith("running normally"))
 ok("unreadable hub queue is said at the top", V.summary(HA.summary(NOW, dict(d, queue=None))).splitlines()[0].endswith("hub queue unreadable"))
 
@@ -326,6 +330,37 @@ ok("a corrupt stored row is identified without discarding valid rows from other 
 isolated = SU.build(dict(d, relay=dict(broken_sites, **{"site-res": relay["site-res"]})), NOW)
 ok("an unreadable scheduler row does not hide valid task activity from a healthy site",
    any(t["key"] == RUN for m in isolated["machines"] if m["name"] == "site-res" for t in m["running"]))
+
+for amount in (1, 4, 5, 20):
+    population = [dict(probs[0], id=f"same:{i:02}", cause="fixture-same", level="urgent" if i == amount-1 else "normal",
+                       plain=f"failure notice {i}") for i in range(amount)]
+    built = HA.summary(NOW, dict(d, problems=population + [probs[1]]))
+    reversed_built = HA.summary(NOW, dict(d, problems=list(reversed(population)) + [probs[1]]))
+    rep = next(x for x in built["attention"] if x["id"].startswith("same:"))
+    rev = next(x for x in reversed_built["attention"] if x["id"].startswith("same:"))
+    all_lines = V.problems(built, details={x["id"]: x for x in population})
+    ok(f"{amount} grouped items retain representative ordering and full IDs without duplicates",
+       rep == rev and rep["id"] == f"same:{amount-1:02}" and len(rep["more"]) == amount - 1
+       and all(sum(x["id"] in line for line in all_lines) == 1 for x in population)
+       and (amount <= 4 or "lists the remaining IDs" in "\n".join(V.problems(built))))
+
+nonfinal = {w: 1 for w in V.P.TASK_WORDS if w != "done"}
+all_words = V.progress(S, [("fixture all statuses", dict(done=1, **nonfinal), len(nonfinal) + 1)])[0]
+ok("progress emits every nonzero unfinished category exactly once",
+   all(f"1 {V.word(S,w)}" in all_words for w in nonfinal) and "1 /  " not in all_words)
+big = [(f"step-{i}", {"done": 1}, 1) for i in range(5000)]
+tail = [("dir/", {"done": 1}, 1), ("error", {"failed": 1}, 1)]
+ok("single task steps aggregate in one pass while preserving ordered non-eligible rows",
+   V.lone_steps(big[:2500] + tail[:1] + big[2500:] + tail[1:]) == tail + [("other steps (5000)", {"done": 5000}, 5000)])
+
+for machine_label in ("short", "seven77", "long-label-10", "中文机器测试名字"):
+    doc = dict(S, labels={"fixture-machine": machine_label})
+    task = dict(visible, key="fixture-task", where="fixture-machine")
+    listing = V.task_line(doc, task, where=True)
+    machine = dict(S["machines"][0], label=machine_label)
+    ok("always leave whitespace after machine label " + machine_label,
+       machine_label in listing and listing.split(machine_label, 1)[1].startswith(" ")
+       and V.machine_head(doc, machine).split(machine_label, 1)[1].startswith(" "))
 
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)

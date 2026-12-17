@@ -130,7 +130,7 @@ def cmd_problems(argv):
     import views
     from datetime import datetime
     doc = hubapi.summary(datetime.now())
-    out = views.problems(doc)
+    out = views.problems(doc, details={r["id"]: r for r in rows} if a.all else None)
     if a.all:
         seen = {i for x in doc["attention"] for i in [x["id"], *x["more"]]}
         rest = [r for r in rows if r["id"] not in seen]

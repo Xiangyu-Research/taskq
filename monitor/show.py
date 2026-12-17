@@ -15,6 +15,7 @@ the experiment table.
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 from datetime import datetime
@@ -46,6 +47,16 @@ def queue_view(key, *, strict=False):
         return [], False
     ok = TS.queue_readable(snapshot)
     return ((snapshot or {}).get("tasks") or []) if ok else [], ok
+
+
+def event_preview(event, key, limit=240):
+    """The detail page already names the task; keep room for actual event context."""
+    import events
+    msg = " ".join(event["msg"].split())
+    if len(key) > 48 and key in msg:
+        msg = msg.replace(key, "this task", 1)
+    line = events.fmt(dict(event, key=None, msg=msg))
+    return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
 def gather(key, q=None, rows=None, *, queue_ok=True):
@@ -112,7 +123,7 @@ def gather(key, q=None, rows=None, *, queue_ok=True):
     if out.get("fail_tail"):
         out["failure_class"] = P.fail_class(out["fail_tail"])
     recent = events.query(db, key=key, limit=10) if db else []
-    out["events"] = [events.fmt(d).splitlines()[0][:240] for d in recent]
+    out["events"] = [event_preview(d, key) for d in recent]
     out["timeline"] = [dict(at=int(d["t"]), source=d["source"], kind=d.get("kind"), level=d.get("level"),
                             site=d.get("site"), message=d["msg"][:4096]) for d in recent]
     if not queue_ok and word == "not_queued":
@@ -201,6 +212,8 @@ def show(o):
     if o["events"]:
         lines.append("  recent events:")
         lines += [f"    {e}" for e in o["events"]]
+        if any(e.endswith("…") for e in o["events"]):
+            lines.append(f"    full events: taskq events --key {shlex.quote(o['key'])}")
     if o.get("next"):
         lines.append(f"  next: {o['next']}")
     return "\n".join(lines)

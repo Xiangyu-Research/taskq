@@ -605,6 +605,13 @@ ALERT_RULES = dict(
 )
 
 
+ALERT_RANK = {"info": 0, "normal": 1, "urgent": 2}
+
+
+def alert_order(pid, level, first):
+    """The stable representative for both notification and status."""
+    return -ALERT_RANK.get(level, 1), str(first or "9999"), pid
+
 def alert_id(kind, *args):
     """A problem's id: its type (a key of ALERTS, such as posted or site), then its parts, joined by ':'."""
     return ":".join([kind] + [str(a) for a in args if a not in (None, "")])

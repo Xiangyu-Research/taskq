@@ -748,6 +748,15 @@ with patch.object(H, "update", side_effect=RuntimeError("late fixture")):
 H.push, _PU.push, H.datetime = _real_push, _real_pu_push, _real_dt
 
 # ---------------- plain wording (plain.py): labels, task key -> experiment name + task short name ----------------
+with patch("plain._plan", {"A": "general", "A_B": "specific", "AB": "not a match"}):
+    import plain as _PL_MATCH
+    ok("analysis titles prefer an exact or longest underscore-delimited ID",
+       _PL_MATCH.plan_of("A_B") == "A_B specific" and _PL_MATCH.plan_of("A_B_run") == "A_B specific"
+       and _PL_MATCH.plan_of("A_BB") == "A general" and _PL_MATCH.plan_of("ABX") is None)
+with patch("plain._plan", {"A_B": "specific", "A": "general"}):
+    ok("reversing plugin declaration order cannot change the analysis label",
+       _PL_MATCH.plan_of("A_B_run") == "A_B specific")
+
 import plain as PL  # noqa: E402
 import experiments as EX  # noqa: E402
 _k, _t = next(iter(EX.tasks().items()))
