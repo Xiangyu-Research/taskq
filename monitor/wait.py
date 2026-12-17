@@ -6,7 +6,8 @@
 Each task's word is the one taskq status shows (queue/taskstate.py, as of the last pass for executors). --until (default
 settled): running = running, overdue, coming back or done; done; failed = failed or spec unreadable; settled = done, failed, spec
 unreadable or stopped (a task stopped by a `taskq move` under way has not settled: the move resumes it). A task that settles in another word ends its wait early. Prints a line whenever a word changes. Checks every
---every seconds (default 60), doubling up to 10 minutes. --timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):
+--every seconds (default 60), doubling up to 10 minutes unless a longer initial interval is explicitly chosen.
+--timeout (default 24h): 90s, 30m, 6h, 2d. Exit codes (proto.WAIT_EXIT):
 0 every task reached, 1 some settled in another word, 4 a key not known or removed from the queue without results, 5 cannot read, 124 timed out.
 """
 import argparse
@@ -22,6 +23,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 sys.path.insert(0, HERE)
 import proto as P  # noqa: E402
+
+
+class WaitUsage(ValueError):
+    """The bounded probe is running on a machine other than the Hub."""
+
+
+# Keep OS timer conversions in a well-supported range even for long waits.
+TIMER_CHUNK = 24 * 3600
 
 
 def words():
@@ -60,6 +69,8 @@ def moving(db=None):
 def snapshot():
     """Read queue, stop ownership and move generation in the same SQLite snapshot."""
     import taskq
+    if taskq.off_hub("wait"):
+        raise WaitUsage()
     store = taskq.ST()
     db = store.conn() if store.db and store.exists() else None
     if db is not None:
@@ -77,7 +88,13 @@ def poll(end):
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--snapshot"], start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        output, err = p.communicate(timeout=max(0, end - time.monotonic()))
+        while True:
+            try:
+                output, err = p.communicate(timeout=max(0, min(TIMER_CHUNK, end - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= end:
+                    raise
     except BaseException:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -88,6 +105,8 @@ def poll(end):
         except subprocess.TimeoutExpired:
             pass
         raise
+    if p.returncode == P.WAIT_EXIT["usage"]:
+        raise WaitUsage(err.strip())
     if p.returncode:
         raise OSError(err.strip().splitlines()[-1] if err.strip() else "cannot read queue")
     return json.loads(output)
@@ -116,10 +135,8 @@ def main(argv):
         a.keys = list(dict.fromkeys(a.keys))
     except SystemExit as e:
         return P.WAIT_EXIT["usage"] if e.code else 0
-    import taskq
-    if taskq.off_hub("wait"):
-        return P.WAIT_EXIT["usage"]
-    # Zero means one immediate check, not an unlimited wait.
+    # Start the deadline before the first project/plugin import in the child.
+    # Zero means one immediate bounded check, not an unlimited wait.
     end, step, last, seen, out = time.monotonic() + (a.timeout or P.SITE_STATUS_TIMEOUT), a.every, {}, set(), {}
     while time.monotonic() < end:
         try:
@@ -127,8 +144,11 @@ def main(argv):
         except subprocess.TimeoutExpired:
             break
         except (OSError, ValueError) as e:
-            print(f"taskq wait: {e}", file=sys.stderr)
-            return P.WAIT_EXIT["unreadable"]
+            if time.monotonic() >= end:
+                break
+            if str(e):
+                print(f"taskq wait: {e}", file=sys.stderr)
+            return P.WAIT_EXIT["usage" if isinstance(e, WaitUsage) else "unreadable"]
         if time.monotonic() >= end:
             break
         seen |= set(queued) & set(a.keys)
@@ -146,7 +166,9 @@ def main(argv):
             break
         if not a.timeout:
             break
-        time.sleep(max(0.0, min(step, end - time.monotonic())))
+        wake = min(end, time.monotonic() + step)
+        while (remaining := wake - time.monotonic()) > 0:
+            time.sleep(min(TIMER_CHUNK, remaining))
         step = min(step * 2, max(P.WAIT_POLL[1], a.every))
     if len(out) < len(a.keys):
         print(f"taskq wait: timed out; still waiting on {', '.join(k for k in a.keys if k not in out)}", file=sys.stderr)
@@ -159,6 +181,9 @@ def main(argv):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--snapshot"]:
-        print(json.dumps(snapshot()))
+        try:
+            print(json.dumps(snapshot()))
+        except WaitUsage:
+            sys.exit(P.WAIT_EXIT["usage"])
     else:
         sys.exit(main(sys.argv[1:]))

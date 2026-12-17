@@ -370,7 +370,10 @@ def seconds(x):
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", str(x).strip())
     if not m:
         raise ValueError(f"not a duration: {x} (90s, 30m, 6h, 2d)")
-    return float(m.group(1)) * dict(s=1, m=60, h=3600, d=86400)[m.group(2) or "s"]
+    value = float(m.group(1)) * dict(s=1, m=60, h=3600, d=86400)[m.group(2) or "s"]
+    if value >= float("inf"):
+        raise ValueError("duration is too long to represent")
+    return value
 
 
 def hours(sec):

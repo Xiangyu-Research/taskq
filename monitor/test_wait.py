@@ -28,8 +28,40 @@ with patch.object(taskq, "off_hub", return_value=False):
     with patch.object(W, "poll", return_value=({"slow": "done"}, ["slow"], [])), \
             patch.object(time, "monotonic", side_effect=[0, 0, 2]):
         fixture.ok("a late success cannot override timeout", W.main(["slow", "--timeout", "1"]) == W.P.WAIT_EXIT["timeout"])
+    with patch.object(W, "poll", side_effect=OSError("late fixture")), \
+            patch.object(time, "monotonic", side_effect=[0, 0, 2]):
+        fixture.ok("a late failure cannot override timeout", W.main(["slow", "--timeout", "1"]) == W.P.WAIT_EXIT["timeout"])
+    with patch.object(W, "poll", side_effect=W.WaitUsage("fixture non-Hub")):
+        fixture.ok("a bounded probe identifies off-Hub use without labelling it unreadable",
+                   W.main(["slow"]) == W.P.WAIT_EXIT["usage"])
+    with patch.object(W, "poll", return_value=({"slow": "pending"}, ["slow"], [])) as probe, \
+            patch.object(time, "sleep") as asleep:
+        fixture.ok("zero timeout only probes once, and never sleeps", W.main(["slow", "--timeout", "0"]) == W.P.WAIT_EXIT["timeout"]
+                   and probe.call_count == 1 and not asleep.called)
+    with patch.object(W, "poll") as probe:
+        fixture.ok("overflowing decimal or unit-converted durations are usage errors before probing",
+                   W.main(["slow", "--timeout", "9" * 310 + "d"]) == W.P.WAIT_EXIT["usage"]
+                   and W.main(["slow", "--every", "9" * 308 + "d"]) == W.P.WAIT_EXIT["usage"] and not probe.called)
     with patch.object(W, "poll", side_effect=OSError("store busy")):
         fixture.ok("an unavailable store is not 'gone' or 'timed out'", W.main(["slow"]) == W.P.WAIT_EXIT["unreadable"])
+
+def timing_every(every, timeout):
+    clock, slept = [0], []
+    def sleep(delta):
+        slept.append(delta)
+        clock[0] += delta
+    with patch.object(W, "poll", return_value=({"slow": "pending"}, ["slow"], [])), \
+            patch.object(time, "monotonic", side_effect=lambda: clock[0]), patch.object(time, "sleep", side_effect=sleep):
+        assert W.main(["slow", "--every", str(every), "--timeout", str(timeout)]) == W.P.WAIT_EXIT["timeout"]
+    return slept
+
+
+fixture.ok("only remaining time is slept; default intervals double and cap at ten minutes",
+           timing_every(60, 2000) == [60, 120, 240, 480, 600, 500])
+fixture.ok("an explicit slow interval remains unchanged and the deadline is honored",
+           timing_every(900, 1000) == [900, 100])
+fixture.ok("long individual waits use finite bounded platform timer chunks",
+           timing_every(2 * W.TIMER_CHUNK, 2 * W.TIMER_CHUNK) == [W.TIMER_CHUNK, W.TIMER_CHUNK])
 
 import jobs as JB
 import relay_store as ST
