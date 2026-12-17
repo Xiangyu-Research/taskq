@@ -203,6 +203,31 @@ check "worker_start: a spec worker env is activated through its .activate" '[[ $
 rm -r "$T/wsroot/envs/wenv"
 TASKQ_CONFIG=$T/wscfg TASKQ_MACHINE=ws bash "$T/ws/queue/worker_start.sh" > "$T/ws3.out" 2>&1; rc=$?
 check "worker_start: that env not built yet, logs !!, worker still starts" '[[ $rc == 0 ]] && grep -q "!! activating the worker env failed" $T/ws3.out && grep -q "worker start in None" $T/ws3.out'
+# Exercise three real launcher handoffs; the stub only prints env state and execs the selected launcher.
+for v in a b; do
+    mkdir -p "$T/$v/bin" "$T/cfg-$v"
+    printf 'export PATH="%s/bin:$PATH"\n' "$T/$v" > "$T/$v/bin/activate"
+    printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s", worker_env="v", envs={"v": ("venv", "%s")})}\n' "$T/wsroot" "$T/$v" > "$T/cfg-$v/machines.py"
+done
+mkdir -p "$T/cfg-none"
+printf 'MACHINES = {"ws": dict(hostname=r".*", ssh="fake-ws", scheduler="resident", root="%s")}\n' "$T/wsroot" > "$T/cfg-none/machines.py"
+cat > "$T/ws/queue/consume.py" <<'PY2'
+import os
+targets = os.environ.pop("WS_NEXT", "").split(":")
+print(os.environ["PATH"], flush=True)
+if targets[0]:
+    target = targets.pop(0)
+    os.environ.update(TASKQ_CONFIG=target, TASKQ_HANDOFF="{}", WS_NEXT=":".join(targets))
+    os.execvpe("bash", ["bash", os.environ["WS_LAUNCHER"]], os.environ)
+PY2
+first_path=$PATH
+TASKQ_CONFIG="$T/cfg-a" TASKQ_MACHINE=ws WS_NEXT="$T/cfg-b:$T/cfg-none:$T/cfg-a" WS_LAUNCHER="$T/ws/queue/worker_start.sh" \
+    bash "$T/ws/queue/worker_start.sh" > "$T/ws-chain.out" 2>&1
+rc=$?
+expected=$(printf '%s\n' "$T/a/bin:$first_path" "$T/b/bin:$first_path" "$first_path" "$T/a/bin:$first_path")
+check "worker_start: A to B to no env to A restores the cold launch PATH without layering" \
+      '[[ $rc == 0 && $(cat "$T/ws-chain.out") == "$expected" ]]'
+
 fi
 
 # gpu_stats / pad_now read real files (fake nvidia-smi): these two functions in consume.py's plugins consumers/gpu_share.py and gpu_pad.py

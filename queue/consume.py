@@ -168,6 +168,22 @@ def hook(p, name):
     return getattr(p, name, None)
 
 
+def worker_base_env(env):
+    """Restore the recorded cold-launch context, including for a rollback to an older launcher."""
+    out = dict(env)
+    prefix = "TASKQ_WORKER_ORIGIN_"
+    if out.get("TASKQ_WORKER_ORIGIN") != "1" or not out.get(prefix + "PATH"):
+        return out  # do not invent an origin for a legacy worker still supervising users' jobs
+    keys = ("PATH", "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "PYTHONHOME", "_OLD_VIRTUAL_PATH",
+            "_OLD_VIRTUAL_PYTHONHOME", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL")
+    for key in keys:
+        if prefix + key in out:
+            out[key] = out[prefix + key]
+        else:
+            out.pop(key, None)
+    return out
+
+
 class Run:
     """A run_task.sh and the training it started."""
 
@@ -883,7 +899,7 @@ class Worker:
         if not core:
             return False
         name = os.path.basename(target)
-        env = dict(os.environ)
+        env = worker_base_env(os.environ)
         ok, why = self.selftest(core)
         if not ok:
             say(f"new bundle {name} failed its selftest ({why}); staying on {self.commit}")

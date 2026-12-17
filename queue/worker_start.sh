@@ -1,5 +1,20 @@
 #!/bin/bash
 set -uo pipefail
+# Keep the launcher's original environment, not the one layered onto the previous bundle.
+_worker_env_keys=(PATH VIRTUAL_ENV VIRTUAL_ENV_PROMPT PYTHONHOME _OLD_VIRTUAL_PATH _OLD_VIRTUAL_PYTHONHOME CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL)
+if [[ ${TASKQ_WORKER_ORIGIN:-} == 1 && -n ${TASKQ_WORKER_ORIGIN_PATH:-} && -n ${TASKQ_HANDOFF:-} ]]; then
+    for _key in "${_worker_env_keys[@]}"; do
+        _original=TASKQ_WORKER_ORIGIN_$_key
+        if [[ -v $_original ]]; then export "$_key=${!_original}"; else unset "$_key"; fi
+    done
+else
+    export TASKQ_WORKER_ORIGIN=1
+    for _key in "${_worker_env_keys[@]}"; do
+        _original=TASKQ_WORKER_ORIGIN_$_key
+        if [[ -v $_key ]]; then export "$_original=${!_key}"; else unset "$_original"; fi
+    done
+fi
+unset _worker_env_keys _key _original
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # real path: entered through code/current, stay pinned to the bundle it started with
 eval "$(python3 "$HERE/proto.py" sh)"; [[ -n ${TQ_SAFE:-} ]] || { echo "cannot read $HERE/proto.py" >&2; exit 1; }
 CORE=$(cd "$HERE/.." && pwd)
