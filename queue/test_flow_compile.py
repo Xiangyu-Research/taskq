@@ -44,6 +44,17 @@ inst = F.instances
 G = Graph(F)
 EXPS, FINAL = E.load()
 TASKS = E.tasks()
+axis = "fragment"
+entry = dict(id="names-check", recipe="toy", each={axis: [1, 2]},
+             group_after=[dict(name="check", cmd="true", env="stats", out="fixture/names-check", done="DONE")])
+for name in ("id", "exp", "data", "repo", f"{axis}_list", 1):
+    try:
+        E.check_experiment("fixture", dict(entry, names={name: "custom"}))
+    except S.SpecError as e:
+        ok("names" in str(e) and entry["id"] in str(e), f"invalid name {name!r} is attributed to the experiment")
+    else:
+        ok(False, f"reserved template name {name!r} was accepted")
+E.check_experiment("fixture", dict(entry, names={"custom": "still allowed"}))
 
 # ---- 1. instance ids ----
 ok(not F.errors, f"testdata's experiment table has compile errors: {F.errors}")

@@ -66,6 +66,11 @@ def check_experiment(path, e):
     if errors:
         raise spec.SpecError(f"{where}: {'; '.join(errors)}")
     each = e.get("each") or {}
+    for name in e.get("names") or {}:
+        if not isinstance(name, str):
+            raise spec.SpecError(f"{where}: names keys must be strings")
+        if name in (*spec.BUILTIN, "id", "exp") or (e.get("group_after") and name.endswith("_list") and name[:-5] in each):
+            raise spec.SpecError(f"{where}: names.{name} would replace a reserved template name")
     for st in e.get("after") or []:
         only = st.get("only") if isinstance(st, dict) else None
         if only is None:
