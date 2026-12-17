@@ -22,6 +22,7 @@ os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 os.environ["TASKQ_STATE"] = fixture.tmpdir()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "queue"))
 import health as H  # noqa: E402
+_observe_health = H.gather
 import cfg  # noqa: E402
 import switches as SW  # noqa: E402
 import jobs as JB  # noqa: E402
@@ -252,6 +253,26 @@ H.taskq.local_status = saved[2]
 
 # ---------------- problems, and problems posted by hand: the hub database (monitor/problems.py) ----------------
 import problems as PR  # noqa: E402
+report = H.check(snap(src={PH: dict(stuck=["@seglogs", "task-a"], errors={"@seglogs": "fixture index", "task-b": "fixture task"})}))
+ok("a separate log index failure never inflates the unreadable task count",
+   report[f"unread:{PH}"]["data"]["keys"] == ["task-a"] and report[f"readerr:{PH}"]["data"]["n"] == 1
+   and f"logindex:{PH}" in report)
+report = H.check(snap(src={PH: dict(stuck=["@seglogs"])}))
+ok("only the failed log index is reported when every task is readable",
+   f"logindex:{PH}" in report and f"unread:{PH}" not in report and f"readerr:{PH}" not in report)
+obs = snap(taskq={H.M.hub(): dict(enabled=True, tasks=[dict(state="claimed")])})
+report = H.check(obs)
+assert H.running(obs) == 1
+with patch.object(H.taskq, "local_status", side_effect=H.taskq.DiskError("fixture second read timed out")):
+    H.refresh_queue(obs)
+H.queue_problems(obs, report)
+ok("a failed later refresh replaces the initially healthy queue observation and retains unknown running count",
+   H.running(obs) is None and "fixture second read timed out" in report[f"taskq:{H.M.hub()}"]["msg"])
+with patch.object(H.taskq, "local_status", return_value=dict(enabled=True, tasks=[])):
+    H.refresh_queue(obs)
+H.queue_problems(obs, report)
+ok("a later known-empty observation clears the read error and is distinguished from unknown",
+   H.running(obs) == 0 and f"taskq:{H.M.hub()}" not in report and not obs.get("why", {}).get("taskq"))
 _wdb = PR.open_db()
 
 
@@ -543,7 +564,7 @@ ok("relay.py import failed: relay:code and relay:error reported, the pass still 
 # ---------------- one pass at a time (pass lock), slow passes, the hub loop's alerts, due times, modes ----------------
 import fcntl  # noqa: E402
 gathered, pushed = [], []
-H.gather = lambda observe=False, **kwargs: gathered.append(observe) or snap()
+H.gather = lambda observe=False, **kwargs: gathered.append(observe) or snap(taskq={H.M.hub(): dict(enabled=True, tasks=[])})
 _real_push, H.push = H.push, lambda msg, **kw: pushed.append(msg)
 import push as _PU  # noqa: E402
 _real_pu_push, _PU.push = _PU.push, lambda msg, **kw: pushed.append(msg)
@@ -584,6 +605,27 @@ ok("lock free: the pass runs, takes the lock (its pid in the lock file), records
    and {"gather", "advance", "feed", "push"} <= set(PR.D.get_meta(_db, "pass_steps") or {})
    and open(os.path.join(H.HDIR, H.proto.PASS + ".lock")).read().split()[0] == str(os.getpid())
    and PR.D.get_meta(_db, "pass_running") == 0)
+# Both follow-up reads happen after an initially good scan; health and progress
+# must reflect the last available authoritative view rather than the first scan.
+def queue_edit(s, dry=False, say=None, invalidated=None):
+    invalidated.add("edited")
+    return [], {}
+
+
+_editdb = PR.open_db()
+with PR.D.tx(_editdb):
+    PR.D.set_meta(_editdb, "pass_running", 7)
+_queue_alert = "taskq:" + H.M.hub()
+with patch.object(adv, "run", queue_edit), patch.object(H.taskq, "local_status", side_effect=OSError("temporary read failure")):
+    got.clear()
+    H.main([])
+ok("pass reports the late queue failure and preserves the previous running count",
+   _queue_alert in got and PR.D.get_meta(_db, "pass_running") == 7)
+with patch.object(adv, "run", queue_edit), patch.object(H.taskq, "local_status", return_value=dict(enabled=True, tasks=[])):
+    got.clear()
+    H.main([])
+ok("a passing late queue refresh clears the alert and records a genuinely empty queue",
+   _queue_alert not in got and PR.D.get_meta(_db, "pass_running") == 0)
 _wdb = PR.open_db()
 with PR.D.tx(_wdb):
     PR.D.set_meta(_wdb, "pass_took", H.proto.PASS_SLOW + 300)
@@ -797,13 +839,16 @@ with open(_fake_ssh, "w") as f:
     f.write('#!/bin/bash\n[[ $1 == -O && -f "$0.up" ]]\n')
 os.chmod(_fake_ssh, 0o755)
 with (patch.dict(os.environ, TASKQ_REAL_SSH=_fake_ssh), patch.object(_ab, "start", return_value=0) as start,
-      patch.object(_ab, "ages", return_value={PH: 0.0}), patch("events.add") as logged):
+      patch.object(_ab, "ages", return_value={PH: 3600.0, "site-slurm": 3600.0}) as ages, patch("events.add") as logged):
     agents = dict(agents={PH: 3600.0, "site-slurm": 3600.0, "hub": 10.0, "site-slurm2": None})
     auto("revive", False)
     ok("revive_agents: switch off does nothing", H.revive_agents(agents) == ({}, {}) and not start.called)
     auto("revive", True)
     ev, still = H.revive_agents(agents, dry=True)
     ok("dry only announces the restart", not start.called and list(ev) == [PH] and "will be started again" in ev[PH])
+    def refreshed():
+        return {PH: 0.0 if start.called else 3600.0, "site-slurm": 3600.0}
+    ages.side_effect = refreshed
     ev, still = H.revive_agents(agents)
     ok("only the silent agent is restarted and logged; a down SSH master is left alone",
        start.call_count == 1 and start.call_args.args == (PH,) and list(ev) == [PH] and "started again automatically" in ev[PH]
@@ -816,6 +861,53 @@ with (patch.dict(os.environ, TASKQ_REAL_SSH=_fake_ssh), patch.object(_ab, "start
     with patch.object(H.M, "paused", return_value="maintenance"):
         H.revive_agents(dict(agents={PH: 3600.0}))
     ok("paused machines are left alone", start.call_count == 2)
+
+# Probe decisions are based on configuration, not on having a usable directory listing.
+with (patch.dict(H.M.MACHINES[PH], agent=True), patch.dict(H.M.MACHINES[H.M.hub()], ui_proxy=None),
+      patch.object(H.M, "probed", return_value=[]), patch.object(H.JB, "jobs", return_value=[]),
+      patch.object(H, "runs_here", return_value=True), patch.object(H.taskq, "local_status", return_value=dict(tasks=[])),
+      patch.object(_ab, "ages", return_value={}), patch.object(_ab, "turns", return_value={}),
+      patch.object(H.RM, "store_op", return_value={}), patch.object(H, "server_down", return_value="fixture service unavailable") as check_server,
+      patch.object(_ab, "start") as never):
+    s = _observe_health()
+    ok("configured agents require service probes even when their observations disappear",
+       check_server.called and s["agents_err"] == "fixture service unavailable" and ("agent", PH) in H.unseen(s)
+       and H.unread_from(f"agent:{PH}", {}, H.unseen(s)))
+    ok("an explicit callback outage prevents automatic restarts before spending any budget",
+       H.revive_agents(dict(agents={PH: 3600}, agents_err=s["agents_err"])) == ({}, {}) and not never.called)
+
+names = [PH, "site-slurm", "site-slurm2"]
+pretend = dict(agents=dict.fromkeys(names, 3600))
+mono = [100.0]
+outcomes = []
+ready_names = set()
+
+
+def attempted(name, *, timeout):
+    outcomes.append((name, timeout))
+    mono[0] += timeout
+    if name == PH:
+        raise subprocess.TimeoutExpired("fixture no network", timeout)
+    ready_names.add(name)
+    return 0
+
+
+def live_ages():
+    return {n: (0 if n in ready_names else 3600) for n in names}
+
+
+with (patch.object(H.time, "monotonic", side_effect=lambda: mono[0]),
+      patch.object(_ab, "no_bootstrap", return_value=None), patch.object(_ab, "start", side_effect=attempted),
+      patch.object(_ab, "ages", side_effect=live_ages), patch.object(H, "REVIVE_BUDGET", 11),
+      patch.object(H.cfg, "state", return_value=os.path.join(fixture.tmpdir(), "revive.cursor")), patch("events.add")):
+    ev, still = H.revive_agents(pretend)
+    ok("a timed-out agent cannot block the second; total bootstrap stays under the shared deadline",
+       list(ev) == ["site-slurm"] and "timed out" in still.get(PH, "") and mono[0] == 111
+       and [n for n, _ in outcomes] == [PH, "site-slurm"], (ev, still, outcomes))
+    ev, _ = H.revive_agents(pretend)
+    ok("budget-deferred machines get the next first turn and already recovered agents are not restarted",
+       outcomes[2][0] == "site-slurm2" and "site-slurm2" in ev
+       and [n for n, _ in outcomes].count("site-slurm") == 1, outcomes)
 
 # ---------------- push channel: server, access token, detail ----------------
 import push as PU  # noqa: E402

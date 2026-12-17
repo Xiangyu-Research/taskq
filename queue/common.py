@@ -477,10 +477,10 @@ def real_ssh_argv():
     return [os.environ.get("TASKQ_REAL_SSH") or "ssh", *SSH_OPTS]
 
 
-def master_up(to):
+def master_up(to, timeout=30):
     """Whether the persistent ssh connection (ssh_master) to ssh name to is up: the real ssh's -O check, which never signs in."""
     import subprocess
-    return subprocess.run(real_ssh_argv()[:1] + ["-O", "check", to], capture_output=True, timeout=30).returncode == 0
+    return subprocess.run(real_ssh_argv()[:1] + ["-O", "check", to], capture_output=True, timeout=timeout).returncode == 0
 
 
 def remote_timeout(cmd, timeout):

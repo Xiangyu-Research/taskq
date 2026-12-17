@@ -565,7 +565,7 @@ REBOOT_RESIDENT = (f"; its workers start again when there is work for them, and 
                    f"their claims go stale ({STALE_BEAT // 60} minutes without a heartbeat)")  # boot alert of a resident executor, after "<machine> rebooted at <time>"
 # id = kind:<args>…, args joined with ":" in the order below; a problem with the same id is pushed once
 ALERTS = dict(
-    down=("machine",), unread=("machine",), readerr=("machine",), collect=("machine",), code=("machine",), taskq=("machine",),
+    down=("machine",), unread=("machine",), readerr=("machine",), logindex=("machine",), collect=("machine",), code=("machine",), taskq=("machine",),
     tqoff=("machine",), tqblocked=("key",), tqroom=("key",),
     disk=("machine",), gpulog=("machine",), boot=("machine", "time"),
     site=("machine", "sub", "key"), topup=("machine", "qos", "kind"), advance=("step", "who"),

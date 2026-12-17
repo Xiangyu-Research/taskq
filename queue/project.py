@@ -224,7 +224,7 @@ for name in ('hubrun', 'health'):
         raise SystemExit('missing entry point: ' + name)
     if getattr(mod, 'LOAD_ERROR', None) is not None:
         raise SystemExit('startup imports failed for ' + name)
-print('TASKQ_PREFLIGHT_OK')
+print('taskq-preflight-ok')
 """
 
 
@@ -257,7 +257,7 @@ def preflight(core, repo=None, *, hub=False):
                     child_env["TASKQ_CONFIG"] = os.environ["TASKQ_CONFIG"]
             r = subprocess.run([sys.executable, "-B", "-c", _CHECK_HUB_IMPORTS, core], cwd=core, env=child_env,
                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-            if r.returncode or (r.stdout.strip().splitlines() or [None])[-1] != "TASKQ_PREFLIGHT_OK":
+            if r.returncode or (r.stdout.strip().splitlines() or [None])[-1] != "taskq-preflight-ok":
                 raise RuntimeError(f"hub entry point preflight failed: {(r.stderr or r.stdout).strip()[-300:]}")
     except (OSError, SyntaxError, subprocess.TimeoutExpired, ValueError) as e:
         raise RuntimeError(f"preflight failed: {e}") from e

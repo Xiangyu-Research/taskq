@@ -10,6 +10,8 @@ woken and every PASS_EVERY, one at a time.
 import argparse
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -151,10 +153,14 @@ def runs_here(name):
 # ---------------- collect ----------------
 def refresh_queue(s, remote=True):
     hub = M.hub()
+    why = s.setdefault("why", {})
     try:
-        s["taskq"][hub] = taskq.local_status() if remote else taskq.display_status()
-    except taskq.DiskError as e:  # store unreachable or its bundle unusable: send nothing this pass (relay still swaps the bundle)
-        s["taskq"][hub], s["why"]["taskq"] = None, str(e)
+        s.setdefault("taskq", {})[hub] = taskq.local_status() if remote else taskq.display_status()
+    except (taskq.DiskError, OSError, sqlite3.DatabaseError) as e:
+        s["taskq"][hub] = None
+        why["taskq"] = str(e) if isinstance(e, taskq.DiskError) else f"local queue read failed ({type(e).__name__})"
+    else:
+        why.pop("taskq", None)
 
 
 def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
@@ -203,8 +209,10 @@ def gather(remote=True, observe=False, *, gpu=None, worker_jobs=True):
         # server answers (only taskq hub run starts it): the agents call it, and the web console (sync/web.py) is on it
         sys.path.insert(0, os.path.join(CORE, "sync"))
         import agent_box
+        configured = {n for n in M.MACHINES if M.machine(n).get("agent")}
         s["agents"], s["agent_turns"] = agent_box.ages(), agent_box.turns()
-        if s["agents"] or M.machine(M.hub()).get("ui_proxy"):
+        s["agents_unknown"] = configured - set(s["agents"])
+        if configured or M.machine(M.hub()).get("ui_proxy"):
             s["agents_err"] = server_down()
     return s
 
@@ -225,40 +233,72 @@ def server_down():
             "other": f"{bind} is taken by a process that is not this account's file server"}[who]
 
 
+REVIVE_BUDGET = 25
+REVIVE_HOST_BUDGET = 8
+
+
 def revive_agents(s, dry=False):
-    """Agents that stopped calling (revive in .taskq.toml's [auto]): start them again the way taskq site agent start does (real ssh),
-    only when that ssh can be opened safely (agent_box.no_bootstrap). Agents that never called (not installed) are left alone.
-    -> ({machine: restart message}, {machine: why it still fails})."""
-    if not cfg.auto("revive"):
+    """Bounded per-pass bootstrap; never restart by inference from an unavailable callback service."""
+    if not cfg.auto("revive") or s.get("agents_err"):
         return {}, {}
     sys.path.insert(0, os.path.join(CORE, "sync"))
     import agent_box
     messages, still = {}, {}
-    for name, a in (s.get("agents") or {}).items():
-        if a is None or a <= proto.AGENT_REVIVE or M.paused(name):
-            continue
-        why = agent_box.no_bootstrap(name)
-        if why:
-            still[name] = f"not started again automatically: {why}"
-            continue
-        if dry:
-            messages[name] = f"{L(name)} agent has not called for {int(a // 60)} minutes: it will be started again over ssh"
-            continue
-        t0 = time.time()
-        rc = agent_box.start(name)
-        back = False
-        for _ in range(60 if rc == 0 else 0):
-            b = agent_box.ages().get(name)
-            if b is not None and b < time.time() - t0 + 1:
-                back = True
-                break
-            time.sleep(1)
-        if back:
-            messages[name] = f"{L(name)} agent had not called for {int(a // 60)} minutes; started again automatically"
-            import events as EV
-            EV.add("health", messages[name], kind="revive", site=name)
-        else:
-            still[name] = f"starting it again over ssh failed (exit {rc})" if rc else "started again over ssh but it has not called within 60s"
+    old = {n: a for n, a in (s.get("agents") or {}).items() if a is not None and a > proto.AGENT_REVIVE and not M.paused(n)}
+    cursor = cfg.state("agent-revive.cursor")
+    try:
+        with open(cursor, encoding="utf-8") as f:
+            last = f.read().strip()
+    except OSError:
+        last = ""
+    names = sorted(old, key=lambda n: (n <= last, n))
+    expiry = time.monotonic() + REVIVE_BUDGET
+    attempted = None
+    for name in names:
+        remaining = expiry - time.monotonic()
+        if remaining <= 0:
+            break
+        end = min(expiry, time.monotonic() + REVIVE_HOST_BUDGET)
+        attempted = name
+        a = old[name]
+        try:
+            # Never boot an uninstalled or newly recovered agent, nor a later-paused machine.
+            recent = agent_box.ages().get(name) if not dry else a
+            if recent is None or recent <= proto.AGENT_REVIVE or M.paused(name):
+                continue
+            budget = end - time.monotonic()
+            if budget <= 0:
+                continue
+            if why := agent_box.no_bootstrap(name, timeout=budget):
+                still[name] = f"not started again automatically: {why}"
+                continue
+            if dry:
+                messages[name] = f"{L(name)} agent has not called for {int(a // 60)} minutes: it will be started again over ssh"
+                continue
+            budget = end - time.monotonic()
+            if budget <= 0 or M.paused(name):
+                continue
+            at = time.monotonic()
+            rc = agent_box.start(name, timeout=budget)
+            if rc:
+                still[name] = f"starting it again over ssh failed (exit {rc})"
+                continue
+            seen = agent_box.ages().get(name)
+            if seen is not None and seen <= time.monotonic() - at + 1:
+                messages[name] = f"{L(name)} agent had not called for {int(a // 60)} minutes; started again automatically"
+                import events as EV
+                EV.add("health", messages[name], kind="revive", site=name)
+            else:
+                still[name] = "restart requested; waiting for a fresh callback on the next pass"
+        except subprocess.TimeoutExpired:
+            still[name] = "automatic restart timed out; other machines are still checked"
+        except (OSError, RuntimeError, agent_box.NoBootstrap):
+            still[name] = "automatic restart could not be started; other machines are still checked"
+    if attempted and not dry:
+        try:
+            C.atomic_write(cursor, attempted + "\n")
+        except OSError:
+            pass  # A missing rotation hint cannot make pending observations look successful.
     return messages, still
 
 
@@ -275,6 +315,24 @@ def problem(msg, level="normal", kind="state", after=0, data=None):
     return p
 
 
+def queue_problems(s, out):
+    """Report the final observation after edits and preserve unknown versus explicitly paused."""
+    import taskstate
+    hub = M.hub()
+    current = (s.get("taskq") or {}).get(hub)
+    unread, disabled = alert_id("taskq", hub), alert_id("tqoff", hub)
+    out.pop(unread, None)
+    out.pop(disabled, None)
+    if hub in (s.get("taskq") or {}) and not taskstate.queue_readable(current):
+        detail = (s.get("why") or {}).get("taskq")
+        out[unread] = problem(f"{L(hub)} cannot read the hub queue ({taskq.tasks_path()})" + (f": {detail}" if detail else ""))
+    elif current and not current.get("enabled"):
+        sw = switches.queue_off()
+        off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
+               "its queue switch in the hub database is off")
+        out[disabled] = problem(f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
+
+
 def check(s):
     """-> {problem id: dict(msg, level=urgent|normal|info, kind=event|state, after=minutes before reporting, data=structured facts (optional))}."""
     now, P = s["now"], {}
@@ -288,14 +346,19 @@ def check(s):
             add(alert_id("down", name), f"{L(name)} unreachable ({(s.get('why') or {}).get(name) or 'ssh ' + str(M.MACHINES[name]['ssh'])})",
                 after=30)
     for name, d in (s.get("src") or {}).items():  # storage stuck, unreadable task files (spec.collect's stuck)
-        if d.get("stuck"):
-            add(alert_id("unread", name), f"{L(name)}: files of {len(d['stuck'])} tasks are unreadable (its storage is probably stuck), "
-                f"not assigning or releasing them yet: {', '.join(d['stuck'][:5])}{' ...' if len(d['stuck']) > 5 else ''}",
-                after=60, data=dict(n=len(d["stuck"]), keys=d["stuck"]))
-        if d.get("errors"):
-            er = sorted(d["errors"].items())
+        missing = [k for k in d.get("stuck") or () if k != "@seglogs"]
+        errors = d.get("errors") or {}
+        if missing:
+            add(alert_id("unread", name), f"{L(name)}: files of {len(missing)} tasks are unreadable (its storage is probably stuck), "
+                f"not assigning or releasing them yet: {', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''}",
+                after=60, data=dict(n=len(missing), keys=missing))
+        er = sorted((k, v) for k, v in errors.items() if k != "@seglogs")
+        if er:
             add(alert_id("readerr", name), f"{L(name)}: reading status of {len(er)} tasks failed, not assigning or releasing them yet: "
                 f"{'; '.join(f'{k} ({v})' for k, v in er[:3])}{' ...' if len(er) > 3 else ''}", after=60, data=dict(n=len(er)))
+        if "@seglogs" in (d.get("stuck") or ()) or "@seglogs" in errors:
+            add(alert_id("logindex", name), f"{L(name)}: part logs could not be indexed; history may be incomplete "
+                "(not evidence that any individual task is unreadable)", after=30)
     for name, a in (s.get("agents") or {}).items():
         if (a is None or a > proto.AGENT_DOWN) and not M.paused(name):
             add(alert_id("agent", name), f"The agent on {L(name)} has not called the hub {'yet' if a is None else f'for {int(a // 60)} minutes'} "
@@ -311,16 +374,9 @@ def check(s):
             f"server, so the hub API and web console still answer to the ones it had: {s['front_err']}")
     # --- hub queue (on the hub) ---
     hub = M.hub()
-    ctq = s.get("taskq", {}).get(hub)
     for name, why in (s.get("collect") or {}).items():
         add(alert_id("collect", name), f"Collecting job status on {L(name)} failed: {why}", after=30)
-    if hub in s.get("taskq", {}) and ctq is None:
-        add(alert_id("taskq", hub), f"{L(hub)} cannot read the hub queue ({taskq.tasks_path()}){(': ' + s['why']['taskq']) if s.get('why', {}).get('taskq') else ''}")
-    elif ctq and not ctq.get("enabled"):
-        sw = switches.queue_off()
-        off = (f"taskq queue off: {switches.why(sw)}; taskq queue --clear turns it back on" if sw else
-               "its queue switch in the hub database is off")
-        add(alert_id("tqoff", hub), f"The hub queue on {L(hub)} is off ({off}); no tasks are sent to executors", after=60)
+    queue_problems(s, P)
     # --- disk, GPU log, reboot ---
     for name, pr in s["probe"].items():
         m = M.machine(name)
@@ -475,11 +531,16 @@ def progress_snapshot(s, db):
 def unread_from(pid, p, unseen):
     """Whether problem pid (body p) was found by reading a machine in unseen (proto.READ_ALERTS), other than the one saying that
     machine cannot be read."""
-    if not unseen or proto.alert_type(pid) not in proto.READ_ALERTS:
+    if not unseen:
         return False
+    kind = proto.alert_type(pid)
     parts = proto.alert_parts(pid)
     m = parts.get("machine") or (p.get("data") or {}).get("machine")
-    return (m in unseen or (proto.alert_type(pid), m) in unseen) and not (proto.alert_type(pid) == "site" and parts.get("sub") == "down")
+    if kind == "agent":
+        return (kind, m) in unseen
+    if kind not in proto.READ_ALERTS:
+        return False
+    return (m in unseen or (kind, m) in unseen) and not (proto.alert_type(pid) == "site" and parts.get("sub") == "down")
 
 
 def unseen(s):
@@ -492,7 +553,8 @@ def unseen(s):
     logs = {("gpulog", n) for n in (s.get("probe") or {})
             if n in M.MACHINES and not M.paused(n) and M.machine(n)["gpu_log"] and
             (s.get("gpulog", {}).get(n) or {}).get("age") is None}
-    return machines | disks | logs
+    agents = {("agent", n) for n in s.get("agents_unknown") or () if n in M.MACHINES and not M.paused(n)}
+    return machines | disks | logs | agents
 
 
 def from_step(v):
@@ -604,8 +666,10 @@ def format_refused(dry):
 
 
 def running(s):
-    """How many tasks of the hub queue run somewhere (claimed): the hub loop's progress timer runs while there are any."""
-    return sum(t.get("state") == proto.S_CLAIMED for t in ((s.get("taskq") or {}).get(taskq.queue_host()) or {}).get("tasks", []))
+    """Claimed task count, or None when it cannot be observed."""
+    import taskstate
+    q = (s.get("taskq") or {}).get(taskq.queue_host())
+    return sum(t.get("state") == proto.S_CLAIMED for t in q["tasks"]) if taskstate.queue_readable(q) else None
 
 
 def loop_alerts():
@@ -743,6 +807,7 @@ def one_pass(a):
         if edited:
             refresh_queue(s)
     lap("intents")
+    queue_problems(s, P)
     relay_t = {}
     with pass_step(stuck, "relay"):
         import relay
@@ -786,7 +851,8 @@ def one_pass(a):
                     PR.D.set_meta(db, "store_status", saved)
                 PR.D.set_meta(db, "pass_took", round(time.time() - t0))
                 PR.D.set_meta(db, "pass_steps", steps)
-                PR.D.set_meta(db, "pass_running", running(s))
+                if (current_running := running(s)) is not None:
+                    PR.D.set_meta(db, "pass_running", current_running)
             C.changed("crash_error", None)
         except Exception as e:  # noqa: BLE001  locked by a reader right now: next pass
             print(f"pass time not recorded: {e}", file=sys.stderr)

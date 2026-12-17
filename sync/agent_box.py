@@ -581,7 +581,7 @@ class NoBootstrap(Exception):
     """The real ssh cannot put that machine's agent there or start it now (no_bootstrap says why)."""
 
 
-def no_bootstrap(name):
+def no_bootstrap(name, timeout=30):
     """Why the real ssh cannot put that machine's agent there or start it now, None when it can: the machine has no ssh (it shares
     the hub's files but not its processes), or has ssh_master and that persistent connection is down (opening another would
     sign in again, and repeated sign-ins can lock the account)."""
@@ -590,7 +590,7 @@ def no_bootstrap(name):
         return (f"{name} has no ssh and is reached only through its agent, so its agent cannot be put there or started from here; "
                 f"on {name} its crontab line starts it every minute (agent.py ensure {name})")
     import common as C
-    if ent.get("ssh_master") and not C.master_up(ent["ssh"]):
+    if ent.get("ssh_master") and not C.master_up(ent["ssh"], timeout=timeout):
         return (f"its persistent ssh connection ({ent['ssh']}) is down, and opening another would sign in again (repeated sign-ins "
                 f"can lock the account): open it on this machine first, then try again")
     return None
@@ -599,19 +599,23 @@ def no_bootstrap(name):
 def on(name, script, inp, timeout=120):
     """Run a bash line on that machine over the real ssh to put its agent there or start it (bootstrap only); NoBootstrap when
     no_bootstrap says it cannot."""
-    why = no_bootstrap(name)
+    deadline = time.monotonic() + timeout
+    why = no_bootstrap(name, timeout=min(30, timeout))
     if why:
         raise NoBootstrap(why)
     import common as C
     cmd = [*C.real_ssh_argv(), tunnel().machines().machine(name)["ssh"], f"bash -c {shlex.quote(script)}"]
-    return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=left)
 
 
-def bootstrap(name, **kwargs):
+def bootstrap(name, *, timeout=120, **kwargs):
     """Send both locations. Only the target account knows which files already exist."""
     script = f"py=$(command -v python3) || {{ echo 'no python3 on PATH' >&2; exit 1; }}; exec \"$py\" -c {shlex.quote(BOOT)}"
     paths = {k: A.file_paths(k, name) for k in ("code", "config", "log")}
-    return on(name, script, json.dumps(dict(machine=name, paths=paths, **kwargs)))
+    return on(name, script, json.dumps(dict(machine=name, paths=paths, **kwargs)), timeout=timeout)
 
 
 def install(name, cron=True):
@@ -650,9 +654,9 @@ def install(name, cron=True):
     return 1
 
 
-def start(name):
+def start(name, timeout=120):
     try:
-        r = bootstrap(name)
+        r = bootstrap(name, timeout=timeout)
     except NoBootstrap as e:
         print(f"{name}: {e}", file=sys.stderr)
         return 2
