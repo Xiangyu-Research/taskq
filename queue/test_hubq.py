@@ -145,6 +145,19 @@ ok("a claim made but never written, an hour old: the same state in both", a == b
 ok("... and the next take replaces it in the database", tq(HD, "take", "--worker", "siteZ", key)[0] == 0
    and status(HD)["tasks"][0]["worker"] == "siteZ")
 
+def ordered_priorities(world):
+    return [(t["key"], t["nice"], t["order"]) for t in status(world)["tasks"]]
+
+
+for world in (H, HD):
+    before = ordered_priorities(world)
+    for value in (str(-(1 << 63) - 1), str(1 << 63)):
+        added = tq(world, "add", "--nice", value, "--recipe", "toy", "ds=D141_delta", "variant=V_save", "frag=0")
+        preview = tq(world, "nice", "-n", "--nice", value, key)
+        edited = tq(world, "nice", "--nice", value, key)
+        ok("add, preview, and edit reject an out-of-range priority before changing either backend",
+           all(r[0] for r in (added, preview, edited)) and ordered_priorities(world) == before)
+
 import qstore  # noqa: E402
 import events  # noqa: E402
 

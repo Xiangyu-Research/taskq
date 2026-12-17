@@ -78,7 +78,7 @@ def read_tasks(*, keys=None):
     store = ST()
     out, bad = store.read_tasks(keys=keys)
     _bad[store.where()] = bad
-    return sorted(out, key=lambda t: (t["nice"], t["order"]))
+    return sorted(out, key=lambda t: (t["nice"], t["order"], t["key"]))
 
 
 def write_tasks(tasks):
@@ -88,7 +88,7 @@ def write_tasks(tasks):
     if reason := bad_lines():
         raise SystemExit(reason)
     ST().write_tasks([{k: t.get(k) for k in proto.TASK_FIELDS if k != "spec" or t.get("spec")}
-                      for t in sorted(tasks, key=lambda t: (t["nice"], t["order"]))])
+                      for t in sorted(tasks, key=lambda t: (t["nice"], t["order"], t["key"]))])
 
 
 class Lock:
@@ -617,7 +617,7 @@ def _claim(a, pick):
         tasks = read_tasks()  # a task added meanwhile has no facts yet: claimed next time
         if bad_lines():
             return _err("cannot claim from an incomplete queue", PAUSED), None
-        for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"])):
+        for t in sorted((t for t in tasks if t["key"] in F), key=lambda t: (t["nice"], not has_progress(t, F[t["key"]]), t["order"], t["key"])):
             if t["key"] in a.exclude or checked[t["key"]] != t:
                 continue  # a replacement with the same key needs its own file checks
             st, _ = state(t, F[t["key"]])
@@ -1015,6 +1015,13 @@ def _resolve_new(t):
     return E.resolve_task(t["recipe"], t["params"], t.get("exp"))
 
 
+def _valid_nice(n):
+    return type(n) is int and -(1 << 63) <= n < (1 << 63)
+
+
+NICE_RANGE = "nice must be a signed 64-bit integer"
+
+
 def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run=False):
     """Add tasks (exp, recipe, params, nice and optional sent spec) -> (exit code, messages, errors by key).
     Resolve and preflight once outside the lock. Advance (partial) keeps valid tasks when others are bad.
@@ -1022,6 +1029,8 @@ def add_tasks(new, *, preflight=False, update_only=False, partial=False, dry_run
     messages, errors, pairs = [], {}, []
     for t in new:
         try:
+            if not _valid_nice(t.get("nice")):
+                raise S.SpecError(NICE_RANGE)
             pairs.append((t, _resolve_new(t)))
         except S.SpecError as e:
             if not (partial or update_only):
@@ -1231,6 +1240,8 @@ def cmd_set(a):
 def cmd_set_nice(a):
     """Change nice in this queue (on the hub, the next pass follows it in the queue of the executor each task is assigned to: its
     rnice). -n: only print what would change."""
+    if not _valid_nice(a.nice):
+        return _err(NICE_RANGE, 2)
     keys = set(a.keys)
     with Lock():
         if _DB:
@@ -1429,7 +1440,7 @@ def local_status(full=None, *, snapshot=None):
             return _status(tasks, full, snapshot)
     tasks, bad = ST().read_tasks()
     _bad[tasks_path()] = bad
-    status = _status(sorted(tasks, key=lambda t: (t["nice"], t["order"])), full, snapshot)
+    status = _status(sorted(tasks, key=lambda t: (t["nice"], t["order"], t["key"])), full, snapshot)
     if bad:
         status["unreadable_rows"] = len(bad)
     return status
