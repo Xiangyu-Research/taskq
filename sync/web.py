@@ -232,9 +232,12 @@ class Documents:
                 self.cond.wait(left)
         finally:
             s.users -= 1
-        if alt:
-            return alt[0], time.monotonic() - alt[1]
-        return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), time.monotonic() - now
+        at = time.monotonic()
+        if alt and at - alt[1] < P.API_STALE:
+            return alt[0], at - alt[1]
+        if s.done > done:
+            return s.last[0], at - (s.made if s.last[1] else now)
+        return refusal("timeout", f"{name} was not made within {P.API_TIMEOUT} s"), at - now
 
     def build_error(self, name, error):
         try:
@@ -298,6 +301,9 @@ def outcome(r, name, log):
         o = json.loads(line)
     except ValueError:
         o = None
+    if isinstance(o, dict) and o.get("version") != P.API_VERSION:
+        log(f"hub API: {name}: version {o.get('version')!r} does not match {P.API_VERSION}")
+        return refusal("failed", f"{name} was returned by an incompatible hub API version")
     if r.returncode == 0 and isinstance(o, dict) and "error" not in o:
         return answer(200, line)
     e = o.get("error") if isinstance(o, dict) else None

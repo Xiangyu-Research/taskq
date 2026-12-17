@@ -78,6 +78,7 @@ with open(LIVEF, "w") as f:
     json.dump(dict(repo=LP, origin=None, t=0), f)
 with open(FAKE, "w") as f:
     f.write('''import json, os, sys, time
+version = int(os.environ.get("FAKE_API_VERSION", %r))
 a = sys.argv[1:]
 if a[0] == "--no-project":
     a[:1] = ["--project", None]
@@ -87,7 +88,7 @@ def mark(c):
     with open(%r, "a") as f:
         f.write(c)
 def err(kind, text):
-    print(json.dumps(dict(version=1, error=dict(kind=kind, text=text))))
+    print(json.dumps(dict(version=version, error=dict(kind=kind, text=text))))
 mark("s")
 time.sleep(float(p.get("t", os.environ.get("FAKE_DELAY") or 0)))
 code = 0
@@ -97,7 +98,7 @@ if name == "flaky" and os.environ.get("FAKE_FAIL"):
 elif name in ("echo", "slow", "big", "flaky"):
     print("a line before the document")
     sys.stdout.flush()
-    sys.stdout.buffer.write(json.dumps(dict(version=1, argv=a[4:], live=a[1], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
+    sys.stdout.buffer.write(json.dumps(dict(version=version, argv=a[4:], live=a[1], cwd=os.getcwd(), project=[k for k in %r if k in os.environ],
                                             pad="x" * (5000 if name == "big" else 0)), ensure_ascii=False).encode() + b"\\n")
 elif name == "gone":
     err("not_found", "no such thing")
@@ -120,7 +121,7 @@ elif name == "text":
     print("not json")
 mark("e")
 sys.exit(code)
-''' % (RUNS, web.project.ENV_VARS))
+''' % (P.API_VERSION, RUNS, web.project.ENV_VARS))
 CMD = [sys.executable, FAKE]
 def runs(reset=True):
     try:
@@ -189,6 +190,13 @@ ok("a command that fails without such an object: failed, with its exit code and 
    and any("crash" in x and "ValueError: boom" in x for x in logs), (body(c), logs))
 runs()
 ok("a failure is not kept: asked again, it is made again", docs.get("crash", [])[0] is not c and runs() == "se")
+with patch.dict(os.environ, FAKE_API_VERSION=str(P.API_VERSION + 1)):
+    for name in ("echo", "gone"):
+        got = docs.get(name, [("i", "wrong-version")])[0]
+        ok("a response from another API version cannot be served as a document or refusal", kind(got) == (500, "failed"))
+ok("version mismatch is not cached; the same request recovers when the CLI version matches",
+   docs.get("echo", [("i", "wrong-version")])[0].status == 200)
+runs()
 ok("failed too: exit 2 without an object (a usage message is not a bad request), an object with exit 0, a kind that is not one, "
    "output that is not JSON", [kind(docs.get(n, [])[0]) for n in ("usage", "liar", "odd", "text")] == [(500, "failed")] * 4)
 def log_unavailable(_):
@@ -287,6 +295,20 @@ settle(st, FK)
 ok("a failure with a document to stand in: the stand-in at once, and the failure is not kept",
    got is good and took < 1.2 and st.slots[FK].answer is good and st.slots[FK].last[0].status == 500, took)
 del os.environ["FAKE_FAIL"]
+for reply, code in ((None, 503), (web.refusal("failed", "fixture"), 500), (web.answer(200, {"version": P.API_VERSION}), 200)):
+    simulated = web.Documents(D, CMD, live=LIVEF)
+    slot = web.Slot()
+    now = float(P.API_STALE) - 0.1
+    slot.made, slot.answer, slot.building = 0, good, True
+    clock = [now]
+    def after_expiry(_):
+        clock[0] += max(1, P.API_WAIT + 0.1)
+        if reply:
+            simulated.finish(slot, reply, clock[0])
+    with simulated.cond, patch.object(simulated.cond, "wait", side_effect=after_expiry), patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+        value, age = simulated.wait(slot, "fixture-stale", [], now)
+    ok("a value expiring while the request waits cannot be returned, with failed, pending or valid refresh",
+       value.status == code and value is not good and age >= 0)
 gone = st.get("gone", [])[0]
 st.slots[("gone", ())].made -= P.API_CACHE
 os.environ["FAKE_DELAY"] = "1.0"
