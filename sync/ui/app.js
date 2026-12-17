@@ -1,9 +1,9 @@
 "use strict";
 (() => {
-  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, PAGE = 200;
+  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
-  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, scroll: {}};
+  const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {}};
 
   function h(tag, props, ...kids) {
     const e = document.createElement(tag);
@@ -93,7 +93,8 @@
       }
     }
     if (o && o.error) throw new Refused(o.error.kind, o.error.text);
-    if (!r.ok || !o) throw new Refused("failed", `the hub answered ${r.status}${r.statusText ? " " + r.statusText : ""}`);
+    if (!r.ok) throw new Refused("failed", `the hub answered ${r.status}${r.statusText ? " " + r.statusText : ""}`);
+    if (!o || typeof o !== "object") throw new Refused("document", "the hub response could not be read");
     const v = name ? o.version : o.api;
     if (v !== SPEAKS) throw new Refused("version", `the hub speaks API ${v} and this page API ${SPEAKS}`);
     o.age = age;
@@ -341,16 +342,20 @@
       async secondary() {
         if (fetching) return;
         fetching = true;
-        let d;
-        try { d = await get("transfers"); } catch { /* Still show the queue. */ }
-        fetching = false;
-        if (this !== S.view) return;
-        if (d) {
-          S.docs.transfers = d;
-          d = {...d,now:d.now + d.age};
+        try {
+          const read = await get("transfers");
+          if (this !== S.view) return;
+          if (!Array.isArray(read.transfers) || !Number.isFinite(read.now)) throw new Refused("document", "invalid transfer readings");
+          const d = {...read, now:read.now + read.age};
+          transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Transfers"), count(d.transfers.length), jump("#transfers","View all")),
+            ...(d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]), ...backupStatus(d));
+          S.docs.transfers = read;
+        } catch {
+          if (this === S.view && !S.docs.transfers)
+            transfers.replaceChildren(h("h2", null, "Transfers"), empty("Transfer status unavailable"));
+        } finally {
+          fetching = false;
         }
-        transfers.replaceChildren(h("div", {class:"section-title"}, h("h2", null, "Transfers"), d ? count(d.transfers.length) : null, jump("#transfers","View all")),
-          ...(!d ? [empty("Transfer status unavailable")] : d.transfers.length ? d.transfers.slice(0,3).map(x => transfer(x, d, true)) : [empty("No active transfers")]), ...backupStatus(d));
       },
     };
   }
@@ -684,12 +689,28 @@
   const docId = ([name, params]) => name + (params ? "?" + new URLSearchParams(params) : "");
 
   function paint(view, d) {
-    // The reading may be several minutes old. Count down from the hub clock even with a skewed browser clock.
-    const now = d.now + d.age;
+    const arrays = {
+      overview: ["machines", "steps", "attention"], machine: ["machines"],
+      tasks: ["tasks"], transfers: ["transfers"],
+    };
+    if (!Number.isFinite(d.now) || !(arrays[view.name] || []).every(k => Array.isArray(d[k]))
+        || (view.name === "task" && !(d.task?.key || (d.task === null && d.why && typeof d.why === "object")))) {
+      throw new Refused("document", "the hub response could not be displayed");
+    }
+    // Only advance the reading and global legend after a successful draw.
+    const now = d.now + d.age, before = {...legend}, title = document.title;
+    try {
+      learn(d);
+      view.paint({...d, now});
+    } catch (e) {
+      Object.assign(legend, before);
+      document.title = title;
+      const err = new Refused("document", "the hub response could not be displayed");
+      err.partial = true;
+      throw err;
+    }
     view.minute = Math.floor(now / 60);
-    learn(d);
     stamp(d);
-    view.paint({...d, now});
   }
 
   function go() {
@@ -697,6 +718,7 @@
     S.view = VIEWS[name](params);
     S.view.name = name;
     S.error = null;
+    S.noRetry = false;
     for (const a of document.querySelectorAll(".tabs a")) {
       const on = a.dataset.view === name || (name === "machine" && a.dataset.view === "overview") || (name === "task" && a.dataset.view === "tasks");
       on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
@@ -704,10 +726,18 @@
     const view = $("view");
     view.replaceChildren(S.view.root);
 
-    const had = S.docs[docId(S.view.need())];
+    const id = docId(S.view.need());
+    let had = S.docs[id];
     $("updated").replaceChildren();
     view.setAttribute("aria-label", name[0].toUpperCase() + name.slice(1));
-    if (had) paint(S.view,had);
+    if (had) {
+      try {
+        paint(S.view, had);
+      } catch {
+        delete S.docs[id];
+        had = null;
+      }
+    }
     view.setAttribute("aria-busy", had ? "false" : "true");
     if (!had) S.view.root.prepend(h("p", {class: "muted loading"}, "Reading the hub…"));
     window.scrollTo(0, had && S.scroll[location.hash] || 0);
@@ -716,24 +746,23 @@
   }
 
   async function reload() {
+    const view = S.view, need = view.need(), id = docId(need);
+    if (S.pending?.view === view && S.pending.id === id) return;
     clearTimeout(S.timer);
     S.timer = null;
-    const view = S.view, need = view.need(), id = docId(need), seq = ++S.seq;
+    const seq = ++S.seq;
+    S.pending = {view, id};
     $("view").setAttribute("aria-busy", "true");
     $("refresh").disabled = true;
-    view.secondary?.();
+    if (S.error) $("banner-act").disabled = true;
     let again = true;
     try {
+      view.secondary?.();
       const d = await get(...need);
       if (seq !== S.seq) return;
-      if (view.name === "task" && S.detail && S.detail !== id) delete S.docs[S.detail];
-      if (view.name === "task") S.detail = id;
       const changed = d !== S.docs[id];
-      S.docs[id] = d;
-      S.error = null;
-      view.root.querySelector(":scope > .loading")?.remove();
       const now = d.now + d.age;
-      if (changed || (view.name === "overview" && view.minute !== Math.floor(now/60))) paint(view,d);
+      if (changed || (view.name === "overview" && view.minute !== Math.floor(now / 60))) paint(view, d);
       else {
         view.advance?.(now);
         for (const el of view.root.querySelectorAll("[data-clock]")) {
@@ -741,14 +770,24 @@
         }
         stamp(d);
       }
+      if (view.name === "task" && S.detail && S.detail !== id) delete S.docs[S.detail];
+      if (view.name === "task") S.detail = id;
+      S.docs[id] = d;
+      S.error = null;
     } catch (e) {
       if (seq !== S.seq) return;
-      view.root.querySelector(":scope > .loading")?.remove();
       if (e.kind === "not_found") delete S.docs[id];
+      if (e.partial && S.docs[id]) {
+        try { paint(view, S.docs[id]); } catch { delete S.docs[id]; }
+      }
       S.error = view.refused && view.refused(e) ? null : e;
-      again = !["signed_out", "version", "not_found"].includes(e.kind);
+      again = !NO_RETRY.has(e.kind);
     }
+    S.pending = null;
+    S.noRetry = !again;
+    view.root.querySelector(":scope > .loading")?.remove();
     $("refresh").disabled = false;
+    $("banner-act").disabled = false;
     $("view").setAttribute("aria-busy", "false");
     banner();
     if (again) S.timer = setTimeout(tick, EVERY);
@@ -762,7 +801,7 @@
   $("refresh").replaceChildren(icon("refresh"));
   $("refresh").onclick = reload;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !$("refresh").disabled && !["signed_out","version"].includes(S.error?.kind)) reload();
+    if (!document.hidden && !$("refresh").disabled && !S.noRetry) reload();
   });
 
   function banner() {
@@ -780,6 +819,10 @@
       $("banner-text").textContent = `This page is out of date: ${e.message}.`;
       act.textContent = "Reload";
       act.onclick = () => location.reload();
+    } else if (e.kind === "bad_request") {
+      $("banner-text").textContent = "This link could not be read. Return to the task list and choose a task.";
+      act.textContent = "Open task list";
+      act.onclick = () => { location.hash = "#tasks"; };
     } else {
       $("banner-text").textContent = had ? `Could not refresh: ${e.message}. Showing what the hub said at ${when(had.now, had.now)}.` : `Could not read the hub: ${e.message}.`;
       act.textContent = "Try again";
