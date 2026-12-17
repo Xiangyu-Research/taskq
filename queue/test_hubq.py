@@ -472,4 +472,20 @@ with patch.object(taskq, "_DB", new):
     ok("explicit submission activates only its own branch", not rc and len(taskq.read_tasks()) == 2 and
        "infer/t0_f1" not in E.registered_flow(taskq.read_tasks()).external, err)
 
+fate_store = taskq.qstore.DbStore(os.path.join(T, "fate-fixture.db"))
+with patch.object(taskq, "_DB", fate_store):
+    assert taskq.run(toy(0))[0] == 0
+    task = taskq.read_tasks()[0]
+    key, added = task["key"], task["added"]
+    assert taskq.run(["take", "--worker", "site-A", key])[0] == 0
+    original = taskq.claim_info(key)["token"]
+    ok("ordinary reassignment condition rejects a stop for a different site, generation, or token",
+       not taskq.stop_if_assignment(key, "site-B", original, added, "other site") and
+       not taskq.stop_if_assignment(key, "site-A", original, added + 1, "other generation") and
+       not taskq.stop_if_assignment(key, "site-A", "another-claim", added, "other claim") and taskq.stopped_info(key) is None)
+    ok("same-generation Slurm cutoff publishes the stop once without replacing a stop record",
+       taskq.stop_if_assignment(key, "site-A", original, added, "normal worker time limit") and
+       not taskq.stop_if_assignment(key, "site-A", original, added, "a replay") and
+       (taskq.stopped_info(key) or "").endswith("normal worker time limit"))
+
 fixture.finish()

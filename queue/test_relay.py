@@ -2783,7 +2783,7 @@ def test_job_fate():
     row → a problem until a job starts; a task whose runs are cut JOB_CUTS times is stopped, with a problem until resumed."""
     import slurm as SL
     K, OTHER = "exp/cut", "exp/fine"
-    s = S0([mtask(K), mtask(OTHER)])
+    s = S0([mtask(K, assigned=NAME, added=1, claim_token="fixture-1"), mtask(OTHER)])
     evs, runs, stopped, cmds = [], [], {}, []
     me = "1000"
 
@@ -2793,20 +2793,24 @@ def test_job_fate():
             return 0, f"UID|{me}\n" + "".join(f"{r}\n" for r in rows)
         return run
 
-    def tq_run(a):
-        runs.append(a)
-        stopped[a[-1]] = "2026-12-11 10:00:00 " + a[a.index("--why") + 1]
-        return 0, f"stopped: {a[-1]}", ""
+    def stop_assignment(key, site, token, added, why):
+        assert (site, token, added) == (NAME, "fixture-1", 1)
+        runs.append(["stop", "--why", why, "--", key])
+        stopped[key] = "2026-12-11 10:00:00 " + why
+        return True
 
     def job(i, state="RUNNING"):
         return [str(i), SL.jobname(), state, "0:00", "long", "n1"]
 
     def one(rs, rows=(), dry=False, now=None, name=NAME):
+        for t in ((rs or {}).get("taskq") or {}).get("tasks") or []:
+            if t["key"] == K and t.get("worker"):
+                view.setdefault(K, {}).update(worker=t["worker"], claim_token="fixture-1")
         return relay.job_fate(s, name, rs, ST.load_state(), dry, now=now, run=sacct(rows))
     view = {}
     ST.update_state(lambda x: x.pop("jobfate", None))
     try:
-        with patched(relay.events, add=lambda *a, **kw: evs.append((a, kw))), patched(relay.taskq, run=tq_run, stopped_info=stopped.get), \
+        with patched(relay.events, add=lambda *a, **kw: evs.append((a, kw))), patched(relay.taskq, stop_if_assignment=stop_assignment, stopped_info=stopped.get), \
                 patched(relay, site_view=lambda n, rs, st: view):
             pend = [job(i, "PENDING") for i in (501, 502, 503)]
             lines, p = one(RS(squeue=pend + [["500", "bash", "RUNNING", "1:00", "long", "n1"]]))
@@ -2889,6 +2893,15 @@ def test_job_fate():
             one(RS(squeue=[job(504)]))
             ok("job_fate: a time limit on a run the worker took late in the job (under JOB_LIMIT_FULL of its run time) only counts "
                "towards JOB_CUTS; one that had the job stops it at once")
+
+            one(RS(rtask(K, "claimed", worker="777"), squeue=[job(777), job(504)]))
+            previous_len = len(runs)
+            current = s["taskq"][Q]["tasks"][0]
+            current.update(claim_token="fixture-new", added=2)
+            one(RS(squeue=[job(504)]), [f"777|{tl}"])
+            assert len(runs) == previous_len and K not in ((ST.load_state()["jobfate"][NAME]).get("cuts") or {})
+            ok("late terminal history never carries a prior generation's cutoff into a replacement")
+            current.update(claim_token="fixture-1", added=1)
 
             cmds.clear()
             one(RS(squeue=[job(801), job(504)]))

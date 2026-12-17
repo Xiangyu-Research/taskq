@@ -22,6 +22,7 @@ import json
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1193,6 +1194,21 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
         except Exception as e:  # noqa: BLE001
             return [f"{L}: reading how its worker jobs ended failed: {type(e).__name__}: {e}"[:300]], fate_problems(name, rec)
         streak, cuts, view = rec.get("streak") or {}, rec.get("cuts") or {}, site_view(name, rs, st)
+        running_jobs = {str(row[0]) for row in rs.get("squeue") or () if len(row) > 2 and row[2] == "RUNNING"}
+        def generation(task):
+            task = task or {}
+            token, added = task.get("claim_token"), task.get("added")
+            return [token, added] if token and isinstance(added, (int, float)) and task.get("assigned") == name else None
+        for jid, seen in r["known"].items():
+            if jid not in running_jobs:
+                continue
+            placements = seen.setdefault("placements", {})
+            for k in seen.get("keys") or ():
+                remote, current = view.get(k) or {}, generation(hub.get(k))
+                if (current and remote.get("claim_token") == current[0] and str(remote.get("worker")) == jid
+                        and remote.get("claim_confirmed") is not False):
+                    # Once a job has been attributed, later observations cannot rebind its evidence to a replacement.
+                    placements.setdefault(k, current)
         for e in r["ends"]:
             events.add("relay", f"{L} worker job {e['job']} {e['why']}" + (f" (it was running {', '.join(e['keys'])})" if e["keys"] else ""),
                        kind=proto.EV_JOB_END, site=name, data=e)
@@ -1205,18 +1221,27 @@ def job_fate(s, name, rs, st, dry, now=None, run=None):
                     continue  # no evidence it used a full, longest allocation
                 if e["cut"] != "cancel" and (view.get(k) or {}).get("resumable"):
                     continue
-                c = cuts.setdefault(k, dict(n=0))
+                origin = ((old.get("known") or {}).get(e["job"], {}).get("placements") or {}).get(k)
+                if not origin or origin != generation(hub.get(k)):
+                    continue  # historical report only; never infer a live assignment from a key alone
+                if (cuts.get(k) or {}).get("origin") != origin:
+                    cuts[k] = dict(n=0, origin=origin)
+                c = cuts[k]
                 c.update(n=c["n"] + 1, why=e["why"], job=e["job"], t=now, limit=e["cut"] == "limit" and k not in e.get("late", ()) and not ((hub.get(k) or {}).get("spec") or {}).get("resumable"))
         if r["running"]:
             streak = {}
         for k, c in list(cuts.items()):
-            if k not in hub or hub[k]["state"] == "done" or c.get("stopped") and not cut_stopped(k, c):
+            if not c.get("origin") or c["origin"] != generation(hub.get(k)) or hub[k]["state"] == "done" or c.get("stopped") and not cut_stopped(k, c):
                 cuts.pop(k)
             elif (c["n"] >= proto.JOB_CUTS or c.get("limit")) and not c.get("stopped"):
                 c["reason"] = proto.JOB_LIMIT_WHY if c.get("limit") else proto.JOB_CUT_WHY
-                rc, out, err = taskq.run(["stop", "--why", c["reason"], "--", k])
-                if rc:
-                    lines.append(f"could not stop {k}: {cut_words(c, L)}: {RM.err_tail(out + err, 150)}")
+                try:
+                    stopped = taskq.stop_if_assignment(k, name, *c["origin"], c["reason"])
+                except (sqlite3.Error, OSError, RuntimeError, SystemExit) as e:
+                    lines.append(f"could not stop {k}: {cut_words(c, L)}: {str(e)[:150]}")
+                    continue
+                if not stopped:
+                    cuts.pop(k)
                     continue
                 c["stopped"] = now
                 events.add("relay", f"stopped {k}: {cut_words(c, L)}; taskq resume {k} lets it run again", key=k, site=name)

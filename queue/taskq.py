@@ -1420,6 +1420,20 @@ def cmd_remove(a, guard=None):
     return 0
 
 
+def stop_if_assignment(key, site, token, added, why):
+    """Stop only the same task generation and assignment within the queue write fence."""
+    if not token or not isinstance(added, (int, float)):
+        return False
+    with Lock(), queue_publish_fence():
+        task, claim = find_task(key), claim_info(key)
+        if not task or task.get("added") != added or not claim or claim.get("assigned") != site or claim.get("token") != token:
+            return False
+        if stopped_info(key) is not None:
+            return False
+        ST().put("stopped", key, f"{time.strftime('%F %T')}\t{why}\n")
+        return True
+
+
 def cmd_stop(a):
     with Lock():
         by = {k for k, in _DB.select("key", a.keys)} if _DB else {t["key"] for t in read_tasks()}
