@@ -779,6 +779,32 @@ def _edit_leases(keys, effect, *, tries=None, timeout=None):
     return 0
 
 
+def cmd_launch_check(a):
+    """Return success only when this worker's exact lease is still eligible to start."""
+    from types import SimpleNamespace
+    from consumers import drain
+    try:
+        data = json.load(sys.stdin)
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("worker", "token")):
+            return _err("invalid start permit", REFUSED)
+        identity = SimpleNamespace(**{k: data[k] for k in ("worker", "token")})
+        if S.bad_key(a.key):
+            return _err("invalid task name", REFUSED)
+        with Lock():
+            store = ST()
+            lease = claim_info(a.key)
+            if not owns(lease, identity) or lease.get("assigned"):
+                return _err("the original execution lease is unavailable", LOST)
+            stop = store.get("stopped", a.key) if store.db else store.get("stopped", a.key, strict=True)
+            if stop is not None or format_problem() or drain.entry(SimpleNamespace(W=identity.worker, qdir=TQ)):
+                return _err("the task or executor was stopped or drained during preparation", REFUSED)
+            if not known_local_claim(lease) or not proto.claim_alive(lease, None, time.time(), stale=STALE_BEAT, fresh=FRESH_LOG):
+                return _err("the worker lease could not be confirmed for launch", REFUSED)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        return _err(f"cannot check the queue before launching: {e}", REFUSED)
+    return 0
+
+
 def cmd_beat(a):
     lost, unknown = [], []
 
@@ -1635,6 +1661,7 @@ def _parser(alias):
             p.add_argument("keys", nargs="+")
         else:
             p.add_argument("key")
+    route("launch-check", cmd_launch_check).add_argument("key")
     sub.choices["beat"].add_argument("--idle-since", type=float, help=argparse.SUPPRESS)
     sub.choices["beat"].add_argument("--strict", action="store_true", help=f"some claims are no longer ours: print those keys and exit {LOST}")
     p = sub.choices["release"]

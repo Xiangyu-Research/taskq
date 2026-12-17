@@ -114,6 +114,35 @@ kinds = {k for (k,) in c.execute("SELECT DISTINCT kind FROM mark")}
 c.close()
 ok("the database keeps them as rows of the queue tables", {"stopped", "released", "failtail"} <= kinds and "failures" not in kinds, kinds)
 
+# The final worker gate uses exactly the current claim and control records.
+import io  # noqa: E402
+for mode, ext in (("files", ""), ("db", ".db")):
+    q = (mode, os.path.join(T, "launch-gate-" + mode + ext))
+    tq(q, *toy(0))
+    st = status(q)["tasks"][0]
+    key = st["key"]
+    env = st["spec"]["env"]
+    rc, out = tq(q, "next", "--worker", "gate-worker", "--envs", ",".join(env) if isinstance(env, list) else env)
+    assert rc == 0, out
+    token = out.splitlines()[2]
+
+    def gate(tok):
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(worker="gate-worker", token=tok)))):
+            return tq(q, "launch-check", "--", key)[0]
+
+    ok("the final launch gate allows only the original active lease",
+       gate(token) == 0 and gate("older-fixture-token") == proto.EXIT["lost"])
+    tq(q, "stop", key)
+    ok("a stop persisted under the queue lock is checked before launch", gate(token) == proto.EXIT["refused"])
+    tq(q, "resume", key)
+    root = os.path.join(T, "drained-" + mode)
+    override_path = os.path.join(root, proto.ROOT["overrides"])
+    os.makedirs(os.path.dirname(override_path), exist_ok=True)
+    with open(override_path, "w") as f:
+        json.dump({"drain": {"gate-worker": {"value": "soft"}}}, f)
+    with patch.dict(os.environ, {"TASKQ_ROOT": root}):
+        ok("the final launch gate respects a drain that arrives during preparation", gate(token) == proto.EXIT["refused"])
+
 # ---- 2. half-made claim ----
 H = ("files", os.path.join(T, "q2"))
 HD = ("db", os.path.join(T, "q2.db"))

@@ -696,15 +696,19 @@ class Worker:
             # run_task.sh (and spec.py from it) get the arguments on stdin, from a file only this account can read that is already
             # unlinked: the spec (tokens in vars) never goes on a command line, which every user of the node can read
             arg = json.dumps(shlex.split(args), ensure_ascii=False)
-            with tempfile.TemporaryFile("w+", encoding="utf-8") as f:
+            with tempfile.TemporaryFile("w+", encoding="utf-8") as f, tempfile.TemporaryFile("w+", encoding="utf-8") as permit:
                 f.write(arg)
                 f.flush()
                 f.seek(0)
+                json.dump(dict(worker=self.W, token=tok), permit)
+                permit.flush()
+                permit.seek(0)
                 rd, wr = os.pipe()
                 try:
                     os.set_blocking(rd, False)
                     env["TASKQ_SESSION_FD"] = str(wr)
-                    proc = subprocess.Popen(["bash", RUN_TASK, "--stdin"], stdin=f, env=env, pass_fds=(wr,))
+                    env["TASKQ_LAUNCH_FD"] = str(permit.fileno())
+                    proc = subprocess.Popen(["bash", RUN_TASK, "--stdin"], stdin=f, env=env, pass_fds=(wr, permit.fileno()))
                 except BaseException:
                     os.close(rd)
                     raise

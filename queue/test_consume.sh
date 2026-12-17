@@ -315,7 +315,9 @@ consume.say = said.append
 class Proc:
     pid = 4242
 def popen(cmd, stdin=None, env=None, pass_fds=()):
-    assert pass_fds == (int(env["TASKQ_SESSION_FD"]),)
+    assert pass_fds == (int(env["TASKQ_SESSION_FD"]), int(env["TASKQ_LAUNCH_FD"]))
+    assert json.loads(os.read(pass_fds[1], 4096)) == {"worker": "fixture-worker", "token": "tok1"}
+    assert stat.S_IMODE(os.fstat(pass_fds[1]).st_mode) == 0o600
     os.write(pass_fds[0], b"9001\n")
     st = os.fstat(stdin.fileno())
     calls["popen"] = (cmd, stdin.read(), stat.S_IMODE(st.st_mode), st.st_nlink, env.get("TASK_KEY"))
@@ -326,6 +328,7 @@ def out_of(cmd, timeout=60, any_rc=False, **kw):
 consume.subprocess.Popen, consume.out_of = popen, out_of
 w = consume.Worker.__new__(consume.Worker)
 w.plugins, w.hook_err, w.task_cpus, w.runs, w.changed = [], {}, 1, {}, 0
+w.W = "fixture-worker"
 args = ["--spec", json.dumps(dict(key="t/x", vars={"TOKEN": "s3cr3t"}))]
 w.start("t/x\n" + " ".join(shlex.quote(a) for a in args) + "\ntok1", "job-1")
 w.sid_of(w.runs[4242])

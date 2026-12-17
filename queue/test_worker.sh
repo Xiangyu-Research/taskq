@@ -130,6 +130,44 @@ rm -f "$TASKQ_DATA/in/nothere"
 rm -rf "$TASKQ_DIR/inputs"
 fi
 
+# 2d3. Stopping during input preparation must prevent the not-yet-started task.
+if want 2d3; then
+fresh_queue 't/a base'
+mkdir -p "$TASKQ_DATA/in" "$T/launch-bin"
+: > "$TASKQ_DATA/in/present"
+python3 - "$TASKQ_DIR/tasks.jsonl" <<'PYTEST'
+import json, sys
+p = sys.argv[1]
+row = json.load(open(p))
+row["params"]["inputs"] = ["in/present"]
+with open(p, "w") as f:
+    json.dump(row, f)
+    f.write("\n")
+PYTEST
+cat > "$T/launch-bin/python3" <<'SH'
+#!/usr/bin/env bash
+if [[ ${1:-} == */inputs.py && ${2:-} == prepare ]]; then
+    : > "$FIXTURE_LAUNCH_SYNC/preparing"
+    for (( i=0; i<100; i++ )); do
+        [[ -e $FIXTURE_LAUNCH_SYNC/continue ]] && break
+        sleep 0.1
+    done
+fi
+exec "$FIXTURE_LAUNCH_PYTHON" "$@"
+SH
+chmod 0700 "$T/launch-bin/python3"
+FIXTURE_LAUNCH_SYNC="$T" FIXTURE_LAUNCH_PYTHON="$(command -v python3)" PATH="$T/launch-bin:$PATH" \
+    SLURM_JOB_ID=900112 TASKQ_IDLE_MAX=3 TASKQ_CONFIG=$(slots_cfg 1) timeout 30 bash "$HERE/worker_start.sh" > "$T/launch.out" 2>&1 &
+wpid=$!
+waitfor 12 '[[ -f $T/preparing ]]'
+check "the fake worker reached input preparation before the stop request" '[[ -f $T/preparing ]]'
+python3 "$HERE/taskq.py" stop t/a
+: > "$T/continue"
+wait "$wpid"
+check "a persisted stop during input preparation prevents the user command and preserves the stop mark" \
+    '! grep -q "^start .* t/a" $T/train.log && [[ -e $TASKQ_DIR/stopped/t__a && ! -e $TASKQ_DIR/failtail/t__a && ! -e $TASKQ_DIR/claims/t__a ]]'
+fi
+
 # 2f. idle and busy tasks finish normally
 if want 2f; then
 fresh_queue 't/a base' 't/b base'

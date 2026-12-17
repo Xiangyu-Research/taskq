@@ -22,6 +22,13 @@ set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARGS_JSON=  # this task's arguments as a JSON list: spec.py gets them on stdin, never on its command line
 if [[ ${1:-} == --stdin ]]; then IFS= read -r -d '' ARGS_JSON; exec < /dev/null; fi  # read first; nothing after reads this stdin
+LAUNCH_CLAIM=
+if [[ -n ${TASKQ_LAUNCH_FD:-} ]]; then
+    IFS= read -r -d '' LAUNCH_CLAIM <&"$TASKQ_LAUNCH_FD"
+    exec {TASKQ_LAUNCH_FD}<&-
+    unset TASKQ_LAUNCH_FD
+    [[ -n $LAUNCH_CLAIM ]] || LAUNCH_CLAIM='{}'  # an empty permit must fail closed
+fi
 eval "$(python3 "$HERE/proto.py" sh)"; [[ -n ${TQ_SAFE:-} ]] || { echo "cannot read $HERE/proto.py" >&2; exit 2; }  # shared names and exit codes TQ_*
 CORE=$(cd "$HERE/.." && pwd)  # scheduler core root; the user's repo root REPO (TASKQ_REPO, else like cfg.py)
 if [[ $CORE == */scripts/taskq && -f $CORE/VERSION && -f $CORE/../../.taskq.toml ]]; then
@@ -138,6 +145,11 @@ if (( ${#TASK_INPUTS[@]} )); then
 fi
 export TASK_INPUTS_ROOT
 trap '[[ -n $CPID ]] && kill "$CPID" 2> /dev/null; [[ -n $WPID ]] && kill "$WPID" 2> /dev/null' EXIT
+if [[ -n $LAUNCH_CLAIM ]] && ! python3 "$HERE/taskq.py" launch-check -- "$TASK_KEY" <<< "$LAUNCH_CLAIM" >> "$LOG" 2>&1; then
+    echo "$(ts) not starting: the queue did not confirm this task can still start" | tee -a "$LOG"
+    exit "$TQ_EXIT_RUN_UNREADABLE"
+fi
+unset LAUNCH_CLAIM
 # own process group so a stop takes the whole group; the task's command gets its vars and task_vars (task_env, only in this subshell), the core's library (TASKQ_LIB), commands (bin/ first on PATH), its progress file (TASKQ_PROGRESS) and its key (TASKQ_TASK)
 ( task_env; eval "$ACT" && cd "$RUN_DIR" || exit 1
   export TASKQ_LIB=$HERE TASKQ_PROGRESS="$TASK_OUT/$TQ_PROGRESS_FILE" TASKQ_TASK="$TASK_KEY" PATH="$CORE/bin:$PATH"
