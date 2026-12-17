@@ -125,7 +125,7 @@ class Pad:
         self.log = logger
         self.chunks = {d: [] for d in backend.device_ids()}
         self.devices = list(self.chunks)
-        self.start = time.time()
+        self.start = time.monotonic()
         self.last_heartbeat = {d: 0.0 for d in self.devices}
         self.next_try = {d: 0.0 for d in self.devices}
         self.skip_total = set()
@@ -236,10 +236,12 @@ class Pad:
         if self.c.dry_run:
             self.log(f"dry-run dev {dev}: used={used} target={target}, would add {target - used}MiB")
             return used
-        while used < target:
-            if time.time() < self.next_try[dev]:
+        while used < target and not self.stopped:
+            if time.monotonic() < self.next_try[dev]:
                 return used
             mib = self.c.chunk_mib
+            if used + mib > self.c.high_mib:
+                return used  # Prefer one chunk below target/floor over an immediate release cycle.
             if total - used - mib < self.c.min_free_mib:
                 self.log(f"dev {dev}: adding {mib}MiB would leave less than min_free={self.c.min_free_mib}MiB; stopping")
                 return used
@@ -247,7 +249,7 @@ class Pad:
                 self.chunks[dev].append((self.b.alloc(dev, mib), mib))
             except Exception as e:
                 self.log(f"dev {dev}: failed to allocate {mib}MiB ({e}); retrying in 60 seconds")
-                self.next_try[dev] = time.time() + 60
+                self.next_try[dev] = time.monotonic() + 60
                 return used
             used += mib
             self.log(f"dev {dev}: added {mib}MiB, pad={self.b.pad_mib(dev)}MiB")
@@ -256,8 +258,10 @@ class Pad:
     def _release(self, dev, limit, reason="", used=None, keep_limit=False):
         chunks = self.chunks[dev]
         if not chunks:
+            if limit <= 0 and self.b.pad_mib(dev):
+                self.b.empty_cache(dev)
             return used
-        if used is None:
+        if used is None and limit > 0:
             try:
                 used = self.b.mem(dev)[0]
             except Exception:
@@ -283,11 +287,14 @@ class Pad:
         if self.parent_gone():
             self.log("parent or supervisor exited; releasing and exiting")
             return False
-        now = time.time()
+        now = time.monotonic()
         st = self._start_mtime()
         if st > self.seen_start:
             ready = True
+            baseline = {}
             for dev in self.devices:
+                if self.stopped:
+                    return False
                 try:
                     used = self.b.mem(dev)[0]
                     floor = self.c.floor_mib
@@ -298,19 +305,25 @@ class Pad:
                     if self.b.pad_mib(dev) > sum(mib for _, mib in self.chunks[dev]):
                         self.b.empty_cache(dev)
                     after = self.b.mem(dev)[0]
-                    if self.b.pad_mib(dev) and (not self.chunks[dev] or after - floor >= self.chunks[dev][-1][1]):
+                    pad = self.b.pad_mib(dev)
+                    if pad and (not self.chunks[dev] or after - floor >= self.chunks[dev][-1][1]):
                         ready = False
+                    baseline[dev] = max(0, after - pad)
                 except Exception as e:
                     self.log(f"dev {dev}: cannot confirm room for training ({e}); retrying")
                     ready = False
-                self.changed[dev] = now
-                self.wait_new[dev] = (self.train_ref[dev], now)
             if not ready:
                 self._write_mib()
                 return True  # do not consume the request or refill while waiting
+            now = time.monotonic()
+            for dev, train in baseline.items():
+                self.wait_new[dev] = (train, now)
+                self.changed[dev] = now
             self.seen_start = st
             self._write_ready()
         for dev in self.devices:
+            if self.stopped:
+                return False
             self._step_dev(dev, now)
         self._write_mib()
         return True
@@ -323,14 +336,21 @@ class Pad:
                 self._steps += 1
                 if self.c.iterations and self._steps >= self.c.iterations:
                     break
-                if self.c.interval > 0:
-                    time.sleep(self.c.interval)
+                end = time.monotonic() + self.c.interval
+                while not self.stopped and (left := end - time.monotonic()) > 0:
+                    time.sleep(min(left, 0.25))
         except KeyboardInterrupt:
             pass
         finally:
             for dev in self.devices:
-                self._release(dev, 0, reason="exit")
-            self._write_mib()
+                try:
+                    self._release(dev, 0, reason="exit")
+                except Exception as e:
+                    self.log(f"dev {dev}: pad exit cleanup could not confirm release ({e})")
+            try:
+                self._write_mib()
+            except Exception as e:
+                self.log(f"cannot confirm GPU pad memory at exit ({e})")
             self.log("finished")
 
 

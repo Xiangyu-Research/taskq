@@ -131,7 +131,7 @@ def tick(seconds, *, training=None, start=False):
 
 
 now = 1000.0
-with patch.object(G.time, "time", lambda: now):
+with patch.object(G.time, "monotonic", lambda: now):
     b, p, logs = pad_of(FakeBackend(training=0), settle=100)
     p.changed[0] = now
     b.training[0] = 5000
@@ -218,6 +218,31 @@ with patch.object(G.time, "time", lambda: now):
            "afresh, a .start link is no signal)", open(victim).read() == "keep" and p.seen_start == seen and b.live[0] == lv
            and not os.path.lexists(f"{base}.mib.{os.getpid()}.tmp") and os.path.isfile(base + ".mib") and not os.path.islink(base + ".mib"))
 
+# Older training can grow before the request, without counting as a new job.
+with tempfile.TemporaryDirectory() as d, patch.object(G.time, "monotonic", lambda: now):
+    base = os.path.join(d, "pad")
+    now = 10_000.0
+    b, p, _ = pad_of(base=base, settle=100)
+    p.changed[0], p.train_ref[0] = 0, 9000
+    p.step()
+    open(base + ".start", "w").close()
+    tick(10, training=12000, start=True)
+    low = b.live[0]
+    tick(200)
+    ok("pre-request growth in the old training does not end the new job's wait window",
+       p.wait_new[0][0] == 12000 and b.live[0] == low)
+    tick(100, training=16000)
+    tick(110)
+    ok("growth after confirmation and settling allows the pad to refill", filled(b.used()))
+
+for fallback in (False, True):
+    b, p, _ = pad_of(FakeBackend(fallback=fallback), step=True, target_mib=55000, high_mib=55000)
+    stable_live, old_calls = b.live[0], b.empty_calls
+    for _ in range(4):
+        p.step()
+    ok("target equal to high remains stable despite whole chunks and fallback margin",
+       b.live[0] == stable_live and b.empty_calls == old_calls and 55000 - 1024 < b.used() <= 55000)
+
 b, p, _ = pad_of(FakeBackend(fallback=True), step=True)
 ok("mem_get_info fallback adds 1500MiB to the target", filled(b.used(), 56500))
 
@@ -254,6 +279,37 @@ ok("handles each GPU separately", at_floor(b.used(0)) and filled(b.used(1)))
 b, p, _ = pad_of(iterations=2)
 p.run()
 ok("iterations=2 runs two steps then releases", p._steps == 2 and b.live[0] == 0)
+
+with tempfile.TemporaryDirectory() as t:
+    b, p, logs = pad_of(FakeBackend(devices=2), base=os.path.join(t, "stop"), interval=60)
+    original_alloc = b.alloc
+
+    def stop_after_first(dev, mib):
+        out = original_alloc(dev, mib)
+        p.stop_now()
+        return out
+
+    with patch.object(b, "alloc", side_effect=stop_after_first) as alloc, patch.object(G.time, "sleep") as pause:
+        p.run()
+        ok("a stop after the first allocation does not allocate on another GPU or wait the normal interval",
+           alloc.call_count == 1 and not pause.called and b.live == {0: 0, 1: 0}, (alloc.call_count, b.live))
+
+with tempfile.TemporaryDirectory() as t:
+    base = os.path.join(t, "pad")
+    b, p, logs = pad_of(FakeBackend(devices=2), step=True, base=base)
+    p.stop_now()
+    original_clear = b.empty_cache
+
+    def clear_other(dev):
+        if dev == 0:
+            raise RuntimeError("fixture release failed")
+        original_clear(dev)
+
+    with patch.object(b, "mem", side_effect=RuntimeError("should not probe on exit")) as probe, patch.object(b, "empty_cache", side_effect=clear_other):
+        p.run()
+    with open(base + ".mib") as f:
+        ok("full shutdown skips GPU reads, cleans other devices and never reports a false zero", not probe.called
+           and int(f.read()) == b.cache[0] > 0 and b.pad_mib(1) == 0 and any("cleanup could not confirm" in x for x in logs))
 
 ok("no CUDA_VISIBLE_DEVICES with several GPUs is refused", not G.visible_devices_ok(None, 2) and not G.visible_devices_ok("", 2))
 ok("CUDA_VISIBLE_DEVICES set, or one GPU, is allowed", G.visible_devices_ok("0", 2) and G.visible_devices_ok(None, 1))
