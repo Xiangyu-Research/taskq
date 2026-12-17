@@ -705,7 +705,7 @@ def to_patch(path, sent, names=()):
     if names:
         pick = set()
         for n in names:
-            rels = [os.path.relpath(os.path.realpath(c), path) for c in ([n] if os.path.isabs(n) else [n, os.path.join(path, n)])
+            rels = [os.path.relpath(os.path.realpath(c), path) for c in ([n] if os.path.isabs(n) else [os.path.join(path, n), n])
                     if os.path.exists(c)]
             rel = next((r for r in rels if r != ".." and not r.startswith("../")), None)
             hit = {r for r in now if rel in (".", r) or r.startswith(f"{rel}/")} if rel else set()

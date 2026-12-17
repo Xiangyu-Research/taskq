@@ -453,6 +453,20 @@ with patch.object(taskq, "facts", replace_after_check):
 # Exercise the public experiment submission path with a fresh hub and one selected source.
 new = taskq.qstore.DbStore(os.path.join(T, "submitted.db"))
 with patch.object(taskq, "_DB", new):
+    assert not new.exists()
+    usage_cases = [
+        (["add", "--exp", "t0", "frag=0"], "use --only"),
+        (["add", "--exp", "t0", "--recipe", "toy"], "exactly one"),
+        (["add", "--exp", "t0", "--spec-stdin"], "exactly one"),
+        (["add", "--recipe", "toy", "--only", "frag=0"], "--only is for --exp"),
+        (["add", "--exp", "t0", "--only", ""], "--only needs"),
+        (["submit", "--exp", ""], "nonempty experiment"),
+        (["submit", "--exp="], "nonempty experiment"),
+    ]
+    for args, hint in usage_cases:
+        rc, out, err = taskq.run(args)
+        ok("usage without selection or mutation: " + repr(args),
+           rc == 2 and hint in err and not out and not new.exists(), err)
     submit = ["submit", "--exp", "t0", "--only", "frag=0", "--nice", "17"]
     rc, out, err = taskq.run(submit + ["-n"])
     ok("preview leaves no queue or plan", not rc and "would add" in out and not new.exists(), err)

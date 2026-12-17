@@ -472,7 +472,7 @@ def main(argv):
     p.add_argument("key")
     p.add_argument("--to", required=True, metavar="EXECUTOR")
     p.add_argument("--restart", action="store_true", help="start over there even though it is half-done elsewhere")
-    p = sub.add_parser("intents", help="operations under way")
+    p = sub.add_parser("intents", help="operations under way", allow_abbrev=False)
     p.add_argument("--all", action="store_true", help="also finished ones")
     p.add_argument("--json", action="store_true")
     p.add_argument("--drop", type=int, metavar="ID", help="give one up (a stop it made is undone)")

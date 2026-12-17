@@ -363,7 +363,7 @@ def apply_files(plan):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="taskq self repath", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="taskq self repath", description=__doc__.split("\n")[0], allow_abbrev=False)
     ap.add_argument("old", help="the dir the tree was at (absolute)")
     ap.add_argument("new", help="the dir it is at now (absolute)")
     ap.add_argument("--apply", action="store_true", help="change them (default: only list what would change)")

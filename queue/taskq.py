@@ -1303,10 +1303,30 @@ def _err(msg, rc):
     return rc
 
 
+def add_usage(a):
+    """Validate source and filter shape before accessing queue, workflow or stdin."""
+    recipe = getattr(a, "recipe", None)
+    if a.exp is not None and not a.exp.strip():
+        return "--exp requires a nonempty experiment name"
+    if recipe is not None and not recipe.strip():
+        return "--recipe requires a nonempty recipe name"
+    if sum((a.exp is not None, recipe is not None, a.spec_stdin)) != 1:
+        return "give exactly one task source: --exp, --recipe or --spec-stdin"
+    if getattr(a, "args", ()) and recipe is None:
+        return "positional parameters are for --recipe; use --only PARAM=VALUE with --exp"
+    if a.only and a.exp is None:
+        return "--only is for --exp"
+    try:
+        only_of(a.only)
+    except S.SpecError as e:
+        return str(e)
+    return None
+
+
 def cmd_add(a):
     import experiments as E
     try:
-        if a.exp:
+        if a.exp is not None:
             e = E.experiment(a.exp)
             if e is None:
                 return _err(f"no {a.exp} in the experiment table (have: {', '.join(x['id'] for x in E.load()[0])})", GONE)
@@ -1340,10 +1360,8 @@ def cmd_add(a):
             if not all(isinstance(x, dict) for x in got):
                 raise S.SpecError("spec must be a JSON object or a list of objects")
             new = [dict(exp=None, recipe=x.get("recipe"), params=x.get("params") or {}, spec=x) for x in got]
-        elif a.recipe:
-            new = [dict(exp=None, recipe=a.recipe, params=S.parse_kv(a.args))]
         else:
-            return _err("pass --exp, --recipe or --spec-stdin", 2)
+            new = [dict(exp=None, recipe=a.recipe, params=S.parse_kv(a.args))]
         if a.nice is None:
             return _err("pass --nice", 2)
         preflight = not a.spec_stdin and not a.update_only and not cfg.on_executor() and here() == queue_host()
@@ -1860,6 +1878,8 @@ def main(argv):
     a, extra = ap.parse_known_args(argv)  # parse first: --help and usage errors never touch the queue
     if extra:  # usage lists only this subcommand's arguments
         sub.choices[a.cmd].error(f"unrecognized arguments: {' '.join(extra)}")
+    if a.invoke is cmd_add and (usage := add_usage(a)):
+        return _err(usage, 2)
     if submit and a.file:
         active = cfg.workflow_file()
         if not active or os.path.realpath(a.file) != os.path.realpath(active):

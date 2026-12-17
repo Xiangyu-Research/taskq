@@ -111,7 +111,8 @@ class Cmd:
         return any(a in HELP for a in scan)
 
     def help(self, prog):
-        out = f"usage: {prog} {self.usage}".rstrip() + f"\n\n{self.summary}"
+        usage = "[options]" if self.usage is None else self.usage
+        out = f"usage: {prog} {usage}".rstrip() + f"\n\n{self.summary}"
         return out + (f"\n\n{self.doc.strip()}" if self.doc else "")
 
 
@@ -140,7 +141,7 @@ def sub(mod, alias=None):
 
 
 def cmd_submit(argv, prog):
-    module = "taskq" if any(x == "--exp" or x.startswith("--exp=") for x in argv) else "ws"
+    module = "taskq" if proto.given(argv, ("--exp",)) else "ws"
     return call(module, ["submit", *argv], "taskq")
 
 
@@ -416,15 +417,31 @@ def ident(path):
     return f"{st.st_dev}:{st.st_ino}"
 
 
-def real_paths(node, rest):
-    """rest with each argument naming an existing file or dir as its real path, the values of node.takes
-    left as they are -> (rest, {real path: ident})."""
-    out, seen, value = [], {}, False
+def real_paths(node, rest, *, workspace=False):
+    """Pin path positionals only, keeping options, their values and '--' intact."""
+    out, seen, value, literal, root = [], {}, False, False, None
     for x in rest:
-        if not value and os.path.exists(x):
-            x = os.path.realpath(x)
-            seen[x] = ident(x)
-        value = x in node.takes
+        if value:
+            value = False
+        elif not literal and x == "--":
+            literal = True
+        elif not literal and len(x) > 1 and x.startswith("-"):
+            value = x in node.takes
+        else:
+            # Patch file names are workspace-relative before considering cwd names.
+            candidate = os.path.join(root, x) if workspace and root is not None else x
+            if workspace and root is not None and not os.path.isabs(x) and not os.path.exists(candidate):
+                local = os.path.realpath(x)
+                if os.path.exists(local) and os.path.commonpath((root, local)) == root:
+                    candidate = local
+            if os.path.exists(candidate):
+                x = os.path.realpath(candidate)
+                if not workspace or root is None or os.path.commonpath((root, x)) == root:
+                    seen[x] = ident(x)
+                else:
+                    x = candidate
+            if workspace and root is None:
+                root = os.path.realpath(x)
         out.append(x)
     return out, seen
 
@@ -595,7 +612,7 @@ def main(argv):
         if why:
             print(f"{prog}: {why}", file=sys.stderr)
             return USAGE
-        rest, seen = real_paths(node, rest)
+        rest, seen = real_paths(node, rest, workspace=prog == "taskq patch")
     cmd = prog[len("taskq "):]
     kind = proto.hub_command(cmd, rest) if proto else None
     if kind == "read":
@@ -624,6 +641,14 @@ def main(argv):
     if hub:
         os.execvp(hub[0], hub)
     if not has_config():
+        if len(rest) == 1 and rest[0] in HELP:
+            # Prefer the real parser. A command whose module cannot import before
+            # setup still has a static help page and does not need to do any work.
+            try:
+                return node.fn(rest, prog)
+            except (ImportError, LookupError, OSError, RuntimeError, ValueError):
+                print(node.help(prog))
+                return OK
         say(f"no project found or configured machines.py missing. Set up {proto.path('config', 'machines.py')} "
             "or pass --project DIR for a legacy project")
         return USAGE
@@ -632,7 +657,8 @@ def main(argv):
     except (FileNotFoundError, NotADirectoryError) as e:  # data dir absent (not created, disk not mounted): say which one, no traceback
         say(f"cannot read {e.filename}: {e.strerror} (data dir not created, or disk not mounted?)")
         rc = proto.EXIT["done_unreadable"]
-    poke(cmd, rest, kind)
+    if rc != USAGE:  # usage errors never started a queue mutation; partial work still wakes the Hub
+        poke(cmd, rest, kind)
     return rc
 
 

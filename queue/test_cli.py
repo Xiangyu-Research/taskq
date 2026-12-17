@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -96,6 +97,23 @@ class Help(unittest.TestCase):
                 self.assertIn(" ".join(["taskq", *path]), out.splitlines()[0], path)
             self.assertEqual(help_text("-h")[:2], (0, out), path)
         self.assertEqual(tree(T), before, "--help changes no files")
+
+    def test_help_before_setup_has_no_side_effects(self):
+        setup = Path(T, "before-setup")
+        home, cwd = setup / "home", setup / "empty-project"
+        home.mkdir(parents=True)
+        cwd.mkdir()
+        env = dict(CLEAN, HOME=str(home), TMPDIR=TMP, PYTHONDONTWRITEBYTECODE="1")
+        before = tree(str(setup))
+        for path in (("add",), ("submit",), ("patch",), ("intents",), ("self", "repath"), ("site", "env"), ("status",)):
+            for flag in ("--help", "-h"):
+                r = taskq(*path, flag, cwd=str(cwd), env=env)
+                self.assertEqual(r.returncode, 0, (path, r.stderr))
+                self.assertIn(" ".join(("taskq", *path)), r.stdout.splitlines()[0])
+        r = taskq("add", "--exp", "missing", cwd=str(cwd), env=env)
+        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+        self.assertIn("machines.py missing", r.stderr)
+        self.assertEqual(tree(str(setup)), before)
 
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
@@ -395,6 +413,28 @@ class HubCommands(unittest.TestCase):
                 node = (node.cmds if isinstance(node, m.Group) else node).get(w)
                 self.assertIsNotNone(node, f"HUB_COMMANDS names {words}, which bin/taskq does not have")
 
+    def test_post_parse_routing_reserves_usage_and_never_wakes(self):
+        import proto
+        wake = Path(HOME, ".taskq", "hub", "state", proto.WAKE)
+        for args in (("nice", "D1/V/1"), ("nice", "--nice", "2", "--unknown", "D1/V/1"),
+                     ("submit", "--exp", ""), ("submit", "--exp=")):
+            before = set(wake.glob("cmd.*"))
+            r = taskq(*args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertEqual(before, set(wake.glob("cmd.*")))
+
+    def test_mutation_switches_are_exact_and_respect_delimiter(self):
+        import proto
+        for name, flag in (("intents", "--drop"), ("self repath", "--apply")):
+            self.assertEqual(proto.hub_command(name, [flag]), "change")
+            self.assertEqual(proto.hub_command(name, ["--", flag]), "read")
+        self.assertEqual(proto.hub_command("intents", ["--drop=fixture"]), "change")
+        # Misspelled options are ordinary parser errors, not implicit aliases.
+        for args in (("intents", "--dro"), ("self", "repath", "/fixture-before", "/fixture-after", "--appl")):
+            result = taskq(*args)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("unrecognized arguments", result.stderr)
+
     def test_reach_reloads_project(self):
         # Run the actual command after reach swaps a stale project file for the new one.
         repo = os.path.join(T, "delayed")
@@ -490,6 +530,26 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         r = taskq("submit", real, "-n", env=dict(ENV, TASKQ_SEEN=json.dumps({real: "0:0"})))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn(f"taskq submit: the hub does not see {real}: in its container that path is another dir", r.stderr)
+
+    def test_patch_positionals_are_not_options_and_resolve_inside_workspace(self):
+        m = cli()
+        with tempfile.TemporaryDirectory(dir=T) as cwd:
+            from pathlib import Path
+            p = Path(cwd)
+            root = p / "workspace"
+            root.mkdir()
+            for n in ("sample.txt", "--dry-run", "--literal.txt"):
+                (p / n).write_text("local")
+                (root / n).write_text("workspace")
+            orig = os.getcwd()
+            try:
+                os.chdir(cwd)
+                args, seen = m.real_paths(m.TREE["patch"], ["workspace", "--dry-run", "sample.txt", "--", "--literal.txt"], workspace=True)
+            finally:
+                os.chdir(orig)
+            self.assertEqual(args, [str(root), "--dry-run", str(root / "sample.txt"), "--", str(root / "--literal.txt")])
+            self.assertEqual(set(seen), {str(root), str(root / "sample.txt"), str(root / "--literal.txt")})
+
 
 
 class Project(unittest.TestCase):
