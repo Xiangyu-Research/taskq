@@ -10,8 +10,50 @@ DEST=${TASKQ_HOME:-$HOME/.taskq/core}
 if [[ -z ${TASKQ_HOME:-} && ! -L $DEST && ! -f $DEST/bin/taskq && -f $HOME/.local/share/taskq/bin/taskq ]]; then
     DEST=$HOME/.local/share/taskq
 fi
+DEST=$(python3 -c 'import os,sys;print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$DEST")
 ORIGIN=${TASKQ_ORIGIN:-git@github.com:Xiangyu-Research/taskq.git}
 BIN=$HOME/.local/bin
+mkdir -p "$BIN"
+entry() {
+    python3 - "$BIN" "$DEST/bin/taskq" "$HOME" "$1" <<'PYENTRY'
+import fcntl, os, sys, tempfile
+bin_dir, target, home, action = sys.argv[1:]
+path = os.path.join(bin_dir, "taskq")
+mark = os.path.join(bin_dir, ".taskq-install-target")
+fd = os.open(bin_dir, os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+recorded = None
+if os.path.isfile(mark) and not os.path.islink(mark):
+    with open(mark, encoding="utf-8") as f:
+        recorded = f.read().strip()
+elif os.path.lexists(mark):
+    sys.exit(f"install.sh: not replacing the installer record {mark}")
+known = {os.path.join(home, p, "bin", "taskq") for p in (".taskq/core", ".local/share/taskq")
+         if not os.path.islink(os.path.join(home, p))}
+if os.path.lexists(path):
+    if not os.path.islink(path):
+        sys.exit(f"install.sh: not replacing your existing command {path}")
+    current = os.path.abspath(os.path.join(bin_dir, os.readlink(path)))
+    if current not in known and current != recorded and current != target:
+        sys.exit(f"install.sh: not replacing your existing link {path}")
+else:
+    current = None
+if action == "publish":
+    with tempfile.TemporaryDirectory(prefix=".taskq-link-", dir=bin_dir) as work:
+        if current is None:  # never replace a new command created outside the installer
+            os.symlink(target, path)
+        elif current != target:
+            tmp = os.path.join(work, "link")
+            os.symlink(target, tmp)
+            os.replace(tmp, path)
+        if recorded != target:
+            tmp = os.path.join(work, "record")
+            with open(tmp, "x", encoding="utf-8") as f:
+                f.write(target + "\n")
+            os.replace(tmp, mark)
+PYENTRY
+}
+entry check
 if [[ -d $DEST/.git ]]; then
     python3 "$DEST/bin/taskq" self update || echo "install.sh: update failed, staying on the old version" >&2
 else
@@ -47,8 +89,7 @@ PY
         sleep $((i * 5))
     done
 fi
-mkdir -p "$BIN"
-ln -sfn "$DEST/bin/taskq" "$BIN/taskq"
+entry publish
 bash "$DEST/skills/link.sh" || echo "install.sh: some Claude Code skills were not linked" >&2
 echo "taskq $(python3 "$BIN/taskq" self version) -> $BIN/taskq"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "($BIN is not on PATH)" ;; esac

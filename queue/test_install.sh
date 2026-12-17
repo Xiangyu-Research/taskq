@@ -89,6 +89,41 @@ for outcome in fail success; do
 done
 echo "PASS: a competing installation survives either result of this clone, only private staging is discarded"
 
+# Install into fresh temporary homes, never taking over another command.
+base_home=$HOME
+for kind in file directory external; do
+    export HOME="$T/entry-$kind" TASKQ_HOME="$T/core-$kind"
+    mkdir -p "$HOME/.local/bin"
+    entry="$HOME/.local/bin/taskq"
+    case $kind in
+        file) printf "my command\n" > "$entry"; chmod 0750 "$entry" ;;
+        directory) mkdir "$entry"; touch "$entry/keep" ;;
+        external) touch "$T/external"; ln -s "$T/external" "$entry" ;;
+    esac
+    if bash "$CORE/install.sh" > "$T/conflict.out" 2>&1; then exit 1; fi
+    grep -q "not replacing your existing" "$T/conflict.out"
+    [[ ! -e $TASKQ_HOME ]]
+    case $kind in
+        file) grep -qx "my command" "$entry"; [[ $(stat -c %a "$entry") == 750 ]] ;;
+        directory) [[ $(ls "$entry") == keep ]] ;;
+        external) [[ $(readlink "$entry") == "$T/external" && -f "$T/external" ]] ;;
+    esac
+done
+echo "PASS: existing files, directories and external links are not overwritten"
+
+export HOME="$T/path home" TASKQ_HOME='~/nested TaskQ'
+mkdir -p "$HOME"
+(cd "$T" && bash "$CORE/install.sh" > "$T/out")
+[[ $(readlink "$HOME/.local/bin/taskq") == "$HOME/nested TaskQ/bin/taskq" && ! -e "$T/~" ]]
+first=$(stat -c %i "$HOME/.local/bin/taskq")
+(cd "$T" && bash "$CORE/install.sh" > "$T/out")
+[[ $(stat -c %i "$HOME/.local/bin/taskq") == "$first" ]]
+export TASKQ_HOME="relative path"
+(cd "$T" && bash "$CORE/install.sh" > "$T/out")
+[[ $(readlink "$HOME/.local/bin/taskq") == "$T/relative path/bin/taskq" && -f "$HOME/.local/bin/taskq" ]]
+echo "PASS: install paths expand tilde and relative paths, and a repeat preserves the existing link"
+export HOME=$base_home
+
 # Run the container command through its real CLI, without booting the service.
 ln -s "$hub" "$T/bin/taskq"
 export TASKQ_HOME="$CORE" TASKQ_MACHINE=hub HUB_PROJECT_ORIGIN="local:group/demo.git"
