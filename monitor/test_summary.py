@@ -137,6 +137,13 @@ lst = V.listing(TD, TD["tasks"], "every task")
 ok("listing: grouped by state in screen order, overdue first, with each task's machine",
    lst.index("overdue (1)") < lst.index("running (1)") < lst.index("done (2)") and any(x.startswith("    res    " + RUN) for x in lst.splitlines()), lst)
 ok("listing of nothing says so", V.listing(TD, [], "x").endswith("no such task"))
+unknown = dict(TD, queue_ok=False)
+view, rc = V.status(lambda _: unknown, words=("not-in-the-observed-table",))
+ok("unreadable queue listing stays incomplete even when there is no matching record",
+   rc == 1 and "may be incomplete" in view and "no such task" not in view)
+seen = [dict(TD["tasks"][0], word="not_queued")]
+ok("unconfirmed state for a catalogued task is labelled as such", "queue state unconfirmed" in V.listing(unknown, seen, "x"))
+
 o2 = dict(d, problems=[], relay={n: dict(r, time=NOW.timestamp()) for n, r in relay.items()},
           queue=dict(queue, tasks=[t for t in queue["tasks"] if t["key"] != LATE]))
 H = 3600

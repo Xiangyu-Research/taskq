@@ -37,6 +37,8 @@ def label(doc, n):
 
 
 def word(doc, w):
+    if w == "not_queued" and not doc.get("queue_ok", True):
+        return "queue state unconfirmed"
     return dict(doc["words"]).get(w, w)
 
 
@@ -179,12 +181,17 @@ def listing(doc, tasks, title, counted=False):
     """API_TASKS and some of its tasks -> them grouped by where they are, each group by machine then key. counted=True: first
     their counts (groups)."""
     out = [f"taskq  {stamp(doc['now'])}   {title}, as of the pass at {stamp(doc['checked'])}"]
+    seen_queue = doc.get("queue_ok", True)
+    if not seen_queue:
+        out += ["", "Hub queue unavailable; this list may be incomplete."]
     out += groups(doc, tasks) if counted and tasks else []
-    for w, text in doc["words"]:
+    for w, _ in doc["words"]:
         g = sorted((t for t in tasks if t["word"] == w), key=lambda t: (label(doc, t["where"]), t["key"]))
         if g:
-            out += ["", f"{text} ({len(g)})"] + [task_line(doc, t, where=True) for t in g]
-    return "\n".join(out) if len(out) > 1 else out[0] + "\n\nno such task"
+            out += ["", f"{word(doc, w)} ({len(g)})"] + [task_line(doc, t, where=True) for t in g]
+    if not tasks:
+        out += ["", "no such task" if seen_queue else "no matching task in the available records"]
+    return "\n".join(out)
 
 
 def status(get, every=False, words=()):

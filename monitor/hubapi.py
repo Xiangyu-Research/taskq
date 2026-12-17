@@ -15,6 +15,7 @@ parameter), or 5 (failed: queue temporarily unreadable).
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -121,15 +122,16 @@ def task(now, key, d=None):
     import summary as SU
     import show
     d = SU.read_local(now, (key,), history=False) if d is None else d
+    queue_ok = SU.TS.queue_readable(d["queue"])
     q = (d["queue"] or {}).get("tasks") or []
     rows = SU.task_rows(d, now)
-    o = show.gather(key, q, rows)
+    o = show.gather(key, q, rows, queue_ok=queue_ok)
     if o is None:
-        if not SU.TS.queue_readable(d["queue"]):
+        if not queue_ok:
             raise Refused("failed", "hub queue unavailable; cannot confirm whether this task exists, please retry")
         raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
     t = rows.get(key)
-    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=SU.TS.queue_readable(d["queue"]), key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
+    return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=queue_ok, key=key, task=rower(d)(t) if t else None, why=o, page=show.show(o)))
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
@@ -247,7 +249,13 @@ def get(name, params=None, now=None):
     for k in needs:
         if not params.get(k):
             raise Refused("bad_request", f"{name} needs {k}=<value>")
-    return DOCS[name](now or datetime.now(), **params)
+    import taskq
+    try:
+        return DOCS[name](now or datetime.now(), **params)
+    except (sqlite3.ProgrammingError, sqlite3.IntegrityError):
+        raise
+    except (taskq.DiskError, OSError, sqlite3.DatabaseError):
+        raise Refused("failed", f"hub data for {name} is temporarily unreadable; please retry") from None
 
 
 def refusal(kind, text):

@@ -81,7 +81,8 @@ I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
 taskq.run(["release", "--worker", "site-res", k2])
 taskq.run(["rm", k2])
 rc, out = why(k2)
-ok("not queued: says so, and what it waits for", rc == 0 and "not queued yet" in out and "upstream steps are not done yet" in out, out)
+ok("not queued: reports known absence without guessing about dependencies", rc == 0 and "not queued yet" in out
+   and "shows the last known state" in out and "upstream steps" not in out, out)
 
 # ---- 5 ----
 rc, out = why(k0, "--spec")

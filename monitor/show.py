@@ -34,7 +34,19 @@ def hm(t):
     return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "?"
 
 
-def gather(key, q=None, rows=None):
+def queue_view(key):
+    """Read the hub queue once; a failed observation isn't an empty queue."""
+    import taskq
+    import taskstate as TS
+    try:
+        snapshot = taskq.display_status((key,))
+    except taskq.DiskError:
+        return [], False
+    ok = TS.queue_readable(snapshot)
+    return ((snapshot or {}).get("tasks") or []) if ok else [], ok
+
+
+def gather(key, q=None, rows=None, *, queue_ok=True):
     """-> dict with every part taskq show prints, or None when the key is unknown (neither in the hub queue nor the experiment table).
     q: the hub queue's tasks when already read (taskq.local_status, with every field for key); rows: taskstate.compute of q when
     already made."""
@@ -46,7 +58,8 @@ def gather(key, q=None, rows=None):
     import switches
     import taskq
     import taskstate as TS
-    q = taskq.display_status((key,)).get("tasks") or [] if q is None else q
+    if q is None:
+        q, queue_ok = queue_view(key)
     x = next((t for t in q if t["key"] == key), None)
     db = PR.open_db(write=False)
     if rows is None:
@@ -90,14 +103,19 @@ def gather(key, q=None, rows=None):
     out["events"] = [events.fmt(d).splitlines()[0][:240] for d in recent]
     out["timeline"] = [dict(at=int(d["t"]), source=d["source"], kind=d.get("kind"), level=d.get("level"),
                             site=d.get("site"), message=d["msg"][:4096]) for d in recent]
-    out["next"] = suggest(out)
+    if not queue_ok and word == "not_queued":
+        out["text"] = "hub queue unavailable; task state is not confirmed"
+    out["next"] = suggest(out, queue_ok=queue_ok)
     return out
 
 
-def suggest(o):
+def suggest(o, *, queue_ok=True):
     k, w = o["key"], o["word"]
     if not o["queued"]:
-        return None if w == "done" else "its upstream steps are not done yet (taskq status --all)"
+        if w == "done":
+            return None
+        return ("taskq status --all shows the last known state" if queue_ok else
+                "retry when the hub queue is available; it is not possible to confirm whether the task is queued")
     if any(s["name"] == "queue" for s in o["switches"]):
         return "the hub queue is off: taskq queue --clear"
     if w == "stopped" or o.get("stopped"):
@@ -197,8 +215,12 @@ def main(argv):
         return taskq.main(["show", a.key, *(["--json"] if a.json else [])])
     if taskq.off_hub("show"):
         return P.EXIT["no_queue"]
-    o = gather(a.key)
+    q, observed = queue_view(a.key)
+    o = gather(a.key, q, queue_ok=observed)
     if o is None:
+        if not observed:
+            print(f"{a.key}: hub queue unavailable; cannot confirm whether this task exists", file=sys.stderr)
+            return P.EXIT["api_read"]
         print(f"{a.key}: neither in the hub queue nor in the experiment table", file=sys.stderr)
         return taskq.GONE
     if a.json:

@@ -138,7 +138,8 @@ try:
 finally:
     taskq.local_status = _ls
 ok("an unreadable hub queue: the task document is still made (queue_ok false), the queue is not read again",
-   _tp["queue_ok"] is False and tuple(_tp) == P.API_TASK_PAGE and _tp["key"] == RUN)
+   _tp["queue_ok"] is False and tuple(_tp) == P.API_TASK_PAGE and _tp["key"] == RUN
+   and "upstream steps" not in _tp["page"] and "not possible to confirm" in _tp["why"]["next"])
 
 t = HA.tasks(NOW, d)
 T = {x["key"]: x for x in t["tasks"]}
@@ -302,6 +303,25 @@ ok("log previews are bounded in bytes and lines", HA.recent_log(b"abc\n" * 100) 
    and HA.recent_log(b"x" * 100000) == "x" * HA.LOG_PREVIEW)
 empty = HA.transfers(NOW, os.path.join(JD, "nope"))
 ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"] == [])
+
+import sqlite3
+from unittest.mock import patch
+import summary as SU
+for exc in (sqlite3.OperationalError("fixture private path plus lock"), OSError("fixture private path"), taskq.DiskError("fixture data")):
+    with patch.object(SU, "read_local", side_effect=exc):
+        rc, stdout, stderr = hub("tasks")
+    doc = json.loads(stdout)
+    ok("CLI turns a read failure into one JSON line with exit 5 and no raw filesystem detail",
+       rc == P.EXIT["api_read"] and len(stdout.splitlines()) == 1 and not stderr
+       and doc["version"] == P.API_VERSION and doc["error"]["kind"] == "failed"
+       and "fixture" not in stdout, (rc, stdout, stderr))
+with patch.object(SU, "read_local", side_effect=AssertionError("fixture programming bug")):
+    try:
+        HA.get("tasks")
+    except AssertionError as e:
+        ok("programming errors are not masked as storage failures", "programming bug" in str(e))
+    else:
+        raise AssertionError("masked programming error")
 
 # A split hub renders from local queue rows and the most recent successful store check.
 from unittest.mock import patch  # noqa: E402
