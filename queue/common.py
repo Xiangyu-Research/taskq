@@ -208,15 +208,19 @@ def flock(path, wait=True, waiting=None):
         os.makedirs(d, exist_ok=True)
     f = open(path, "a+")
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        if not wait:
-            f.close()
-            return None
-        if waiting:
-            waiting()
-        fcntl.flock(f, fcntl.LOCK_EX)
-    return f
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                f.close()
+                return None
+            if waiting:
+                waiting()
+            fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+    except BaseException:
+        f.close()
+        raise
 
 
 def pass_lock_path():

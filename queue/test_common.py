@@ -87,6 +87,23 @@ got = C.flock(lp, waiting=lambda: said.append(1))
 ok("flock: held elsewhere -> waiting() once, then held when the other lets go", got is not None and said == [1])
 got.close()
 
+from unittest.mock import patch  # noqa: E402
+import errno  # noqa: E402
+import fcntl  # noqa: E402
+seen = []
+def unavailable(f, _flags):
+    seen.append(f)
+    raise OSError(errno.ENOTSUP, "fixture filesystem does not implement locks")
+with patch.object(fcntl, "flock", side_effect=unavailable):
+    for wait in (False, True):
+        try:
+            C.flock(lp, wait=wait, waiting=lambda: seen.append("busy"))
+        except OSError as e:
+            ok("filesystem lock errors retain their reason and close the failed handle",
+               e.errno == errno.ENOTSUP and seen[-1].closed)
+        else:
+            raise AssertionError("filesystem error appeared to be contention")
+
 # du uses allocated blocks. Hard links are charged to the first file encountered, before descending.
 tree = Path(T) / "du"
 hidden = tree / "code" / "nested"
@@ -157,7 +174,6 @@ finally:
     os.environ["PATH"] = path0
 
 # Two aliases of a directory are both legitimate views; an ancestor loop or a failed subtree is not.
-from unittest.mock import patch  # noqa: E402
 src = Path(T) / "inventory"
 (src / "sub").mkdir(parents=True)
 (src / "sub" / "item.txt").write_text("input")

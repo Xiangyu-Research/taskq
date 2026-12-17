@@ -9,6 +9,7 @@ import fcntl
 from contextlib import contextmanager, ExitStack, nullcontext
 from functools import lru_cache
 import json
+import math
 import os
 import re
 import shlex
@@ -103,14 +104,15 @@ class Lock:
     queue stops it from writing what it read back then."""
     held = None  # the lock this process holds
 
-    def __new__(cls, tries=600):
+    def __new__(cls, tries=600, *, timeout=None):
         if _DB is not None:
-            return _db_lock(_DB, tries)
+            return _db_lock(_DB, tries, timeout=timeout)
         return super().__new__(cls)
 
-    def __init__(self, tries=600):
+    def __init__(self, tries=600, *, timeout=None):
         self.d = os.path.join(TQ, Q["lock"])
         self.tries = tries
+        self.timeout = timeout
         self.me = None
         self.dir_id = None
         self.done = threading.Event()
@@ -127,7 +129,8 @@ class Lock:
 
     def __enter__(self):
         os.makedirs(TQ, mode=0o700, exist_ok=True)
-        for _ in range(self.tries):
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        for attempt in range(self.tries):
             try:
                 with self.registration():
                     if self._register():
@@ -135,7 +138,14 @@ class Lock:
                         return self
             except BlockingIOError:
                 pass
-            time.sleep(LOCK_WAIT)
+            if attempt + 1 == self.tries:
+                break
+            delay = LOCK_WAIT if deadline is None else min(LOCK_WAIT, deadline - time.monotonic())
+            if delay <= 0:
+                break
+            time.sleep(delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
         raise SystemExit("cannot acquire the queue lock")
 
     def _register(self):
@@ -156,7 +166,7 @@ class Lock:
                                 os.rename(stale, self.d)
                         else:
                             shutil.rmtree(stale, ignore_errors=True)
-            except OSError:
+            except (BlockingIOError, FileNotFoundError):
                 pass
             return False
         me = f"{socket.gethostname()}\t{os.getpid()}\t{os.urandom(6).hex()}\n"
@@ -818,8 +828,7 @@ class _RefusedLeaseEdit(Exception):
 
 def _edit_leases(keys, effect, *, tries=None, timeout=None):
     """Every effect sees its lease under the lock; SQLite batches commit only if all effects accept."""
-    lock = (_db_lock(_DB, 0, timeout=timeout) if _DB is not None and timeout is not None else
-            Lock() if tries is None else Lock(tries=tries))
+    lock = Lock() if tries is None else Lock(tries=tries, timeout=timeout)
     try:
         with lock:
             if why := ST().check_keys(keys):
@@ -907,7 +916,9 @@ def unwanted(key, worker):
 
 
 def cmd_release(a):
-    tries = max(1, int(a.lock_wait / LOCK_WAIT)) if a.lock_wait is not None else None
+    if a.lock_wait is not None and (not math.isfinite(a.lock_wait) or a.lock_wait < 0):
+        return _err("--lock-wait must be a finite, nonnegative number of seconds", 2)
+    tries = math.ceil(min(a.lock_wait, sys.maxsize * LOCK_WAIT) / LOCK_WAIT) + 1 if a.lock_wait is not None else None
     return _edit_leases(a.keys, lambda key, lease: _release(a, key, lease), tries=tries, timeout=a.lock_wait)
 
 

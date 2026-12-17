@@ -119,6 +119,19 @@ def test_registration_serializes_stale_recycling():
     assert result == [True] and not os.path.exists(a.d), result
 
 
+def test_zero_lock_budget_is_one_immediate_attempt():
+    from unittest.mock import patch
+    base = fixture.tmpdir()
+    a, b = taskq.Lock(tries=3), taskq.Lock(tries=1, timeout=0)
+    a.d = b.d = os.path.join(base, "lock")
+    with a.registration(), patch.object(taskq.time, "sleep") as sleep:
+        try:
+            with b:
+                raise AssertionError("contending lock acquired")
+        except SystemExit:
+            assert not sleep.called
+
+
 def test_lock_noowner():
     """Lock taken but owner not written (disk full etc.): on exit delete only the dir we created; do not delete one that was
     taken over and recreated by someone else."""
@@ -247,7 +260,7 @@ def test_db_race():
     assert waited and rc == 0 and rows(f"SELECT body FROM mark WHERE kind='stopped' AND name='{k0.replace('/', '__')}'"), (waited, rc, out)
 
 
-TESTS = dict(registration=test_registration_serializes_stale_recycling, lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)
+TESTS = dict(zero_timeout=test_zero_lock_budget_is_one_immediate_attempt, registration=test_registration_serializes_stale_recycling, lock=test_lock, lock_noowner=test_lock_noowner, gc_stage=test_gc_stage, db_race=test_db_race)
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(TESTS)
