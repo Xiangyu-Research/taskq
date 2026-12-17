@@ -76,6 +76,14 @@ ok(set(lp.deps) == {t0["key"], "infer/t0_f0", "eval/t0_f0"}, f"lprob: order + in
 ens = inst["ens/t0"]
 ok(ens.deps == [f"infer/t0_f{k}" for k in range(5)], f"experiment-level inputs expand over each value and follow each part's inference: {ens.deps}")
 ok(len([p for p in ens.inputs if p.startswith("preds/")]) == 5, "ens inputs expand to 5 parts")
+axes = {"region": ["north west", "east", "east"], "seed": [1, 2]}
+detail = S.list_names(axes)
+ok(FC.expand_inputs(["preds/{region}/{seed}", "preds/{region}/{seed}"], detail, axes)
+   == ["preds/north west/1", "preds/north west/2", "preds/east/1", "preds/east/2"],
+   "aggregate input paths preserve spaces, axis order and unique paths")
+ok(FC.expand_inputs(["preds/{region}/{seed}"], {"region": "same area", "seed": 1}, axes)
+   == ["preds/same area/1"] and S.fill("{region_list:q}", detail) == "'north west east east'",
+   "shared parameters and command list quoting retain existing behavior")
 ok(set(inst["paired/t3b"].deps) == {"ens/t0", "oof/t3b"}, f"across experiments: paired/t3b follows ens/t0: {inst['paired/t3b'].deps}")
 ok(set(inst["t18cmp/t18b"].deps) == {"ens/t18", "ens/t18b"}, f"across experiments: t18cmp: {inst['t18cmp/t18b'].deps}")
 ca = inst["compare_all"]

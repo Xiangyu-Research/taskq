@@ -25,16 +25,14 @@ def norm(p):
     return os.path.normpath(str(p).strip().strip("/"))
 
 
-def expand_inputs(paths, names, each=()):
-    """Input templates -> paths relative to the data dir; at experiment level, a {<param>} (an each param missing from names) expands over every value in <param>_list."""
+def expand_inputs(paths, names, each=None):
+    """Expand aggregate paths over their original axis values, not the command template strings."""
     out = []
+    axes = each or {}
     for p in paths:
-        ks = [k for k in each if "{" + k + "}" in p and k not in names]
-        if ks:
-            out += [S.fill(p, dict(names, **dict(zip(ks, vs)))) for vs in itertools.product(*(names.get(f"{k}_list", "").split() for k in ks))]
-        else:
-            out.append(S.fill(p, names))
-    return [norm(p) for p in out]
+        specific = {k: axes[k] for k in axes if "{" + k + "}" in p and k not in names}
+        out.extend(norm(S.fill(p, {**names, **values})) for values in S.combinations(specific))
+    return list(dict.fromkeys(out))
 
 
 def glob_hits(pat, path):
