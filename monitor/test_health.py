@@ -492,8 +492,46 @@ run({}, dU + timedelta(minutes=30)), run({}, dU + timedelta(minutes=35))
 ok("read again and not found for PROBLEM_GONE_PASSES passes: gone", not [k for k in current() if k in SF])
 _s = dict(ok={"hub": True, PH: False}, unread=["site-slurm"])
 ok("machines a pass could not read: its probe failed or the relay could not read its status; paused ones left out",
-   H.unseen(_s) == {PH, "site-slurm"} and (pause(PH), H.unseen(_s))[1] == {"site-slurm"})
+   (H.unseen(_s) & {PH, "site-slurm"}) == {PH, "site-slurm"}
+   and (pause(PH), H.unseen(_s) & {PH, "site-slurm"})[1] == {"site-slurm"})
 pause(PH, False)
+_store = H.M.store()
+_lost = H.unseen(snap(src={}, collect={_store: "collection timed out"}))
+_read = f"readerr:{_store}"
+_pending = f"site:{PH}:switches"
+_freeze_start = dU + timedelta(minutes=40)
+_flash = dict(msg="status read failed", level="normal", kind="state", after=0)
+_pending_body = dict(msg="unconfirmed switch error", level="normal", kind="state", after=60)
+run({_read: _flash, _pending: _pending_body}, _freeze_start)
+run({_pending: _pending_body}, _freeze_start + timedelta(minutes=4))
+_freeze_pre = current()[_read]["absent"]
+sent.clear()
+for minutes in (80, 85):
+    H.update({}, _freeze_start + timedelta(minutes=minutes), _wdb, unseen=_lost | {PH})
+ok("unknown collection freezes a previous absence and does not activate a delayed stale warning",
+   current()[_read]["absent"] == _freeze_pre == 1 and not current()[_pending]["active"] and not sent)
+run({}, _freeze_start + timedelta(minutes=90))
+ok("the next authoritative negative scan can retire previously absent alerts and counts as the first miss for previously seen alerts",
+   _read not in current() and current()[_pending]["absent"] == 1)
+run({}, _freeze_start + timedelta(minutes=95))
+ok("two authoritative misses retire a previously frozen alert", _pending not in current())
+with patch.object(H.M, "paused", side_effect=lambda n: "paused" if n == _store else None):
+    ok("a deliberately paused Store does not retain an unreadable observation",
+       not H.unread_from(_read, {}, H.unseen(snap(src={}, collect={_store: "maintenance"}))))
+
+def _group_task(label):
+    pid = f"site:{PH}:fail:{label}"
+    return {pid: dict(msg=f"{label} failed", level="normal", kind="state", after=0,
+                      data=dict(key=label))}
+_group_start = _freeze_start + timedelta(hours=5)
+g1, g2, g3 = (_group_task(label) for label in ("replace-a", "replace-b", "replace-c"))
+ok("one newly confirmed task failure establishes a one-item notification baseline", len(run(g1, _group_start)) == 1)
+ok("one failure replacing another does not double concurrently confirmed failures",
+   run(g2, _group_start + timedelta(minutes=5)) == [] and current()[next(iter(g1))]["absent"] == 1)
+_dup_report = run(g2 | g3, _group_start + timedelta(minutes=10))
+ok("two confirmed failures actually double the baseline and the stale first task does not appear",
+   len(_dup_report) == 1 and "replace-b" in _dup_report[0][1] and "same cause" in _dup_report[0][1]
+   and "replace-a" not in _dup_report[0][1])
 ROOM = {f"tqroom:k{i}": dict(msg=f"k{i}: no room", level="normal", kind="state", after=0, data=dict(key=f"k{i}", places=["b", "a"]))
         for i in range(192)}
 d5 = datetime(2026, 10, 21, 14, 0)

@@ -434,8 +434,9 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
     but not pushed again. In quiet hours only urgent ones are pushed; the rest go with a pass when they end. can_write: db can
     be written (probed when None)."""
     old = PR.problems(db)[0] if db else {}
+    frozen = {pid for pid, o in old.items() if pid not in P and unread_from(pid, o, unseen)}
     for pid, o in old.items():  # posted by hand (taskq problems post): kept until cleared
-        if proto.alert_type(pid) == "posted" or pid not in P and unread_from(pid, o, unseen):
+        if proto.alert_type(pid) == "posted":
             P.setdefault(pid, {k: o[k] for k in ("msg", "level", "kind", "after", "data", "posted", "generation") if k in o})
     stamp = now.strftime("%Y-%m-%d %H:%M")
     keep = (now - timedelta(seconds=proto.PROBLEM_KEEP)).strftime("%Y-%m-%d %H:%M")
@@ -457,6 +458,10 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
     for pid, o in old.items():
         if pid in cur:
             continue
+        if pid in frozen:
+            # Unknown is neither recovery nor fresh corroboration of a delayed alert.
+            cur[pid] = dict(o, cause=o.get("cause") or proto.alert_cause(pid, o.get("data")))
+            continue
         n = o.get("absent", 0) + 1
         if n < proto.PROBLEM_GONE_PASSES:
             cur[pid] = dict(o, absent=n, cause=o.get("cause") or proto.alert_cause(pid, o.get("data")))
@@ -468,8 +473,9 @@ def update(P, now, db, dry=False, unseen=(), can_write=None):
     for pid, p in cur.items():
         p["members"] = len(groups.get(p["cause"], ())) or 1
     causes, msgs = {c: v for c, v in causes.items() if c in groups}, []
-    for c, ids in sorted(groups.items()):
-        fresh = [k for k in ids if not cur[k].get("notified") and not cur[k].get("absent")]
+    for c, listed in sorted(groups.items()):
+        ids = [k for k in listed if k not in frozen and not cur[k].get("absent")]
+        fresh = [k for k in ids if not cur[k].get("notified")]
         if not fresh:
             continue
         if quiet(now) and not any(cur[k]["level"] == "urgent" for k in fresh):
@@ -536,7 +542,7 @@ def unread_from(pid, p, unseen):
     kind = proto.alert_type(pid)
     parts = proto.alert_parts(pid)
     m = parts.get("machine") or (p.get("data") or {}).get("machine")
-    if kind == "agent":
+    if kind in ("agent", "unread", "readerr", "logindex"):
         return (kind, m) in unseen
     if kind not in proto.READ_ALERTS:
         return False
@@ -554,7 +560,11 @@ def unseen(s):
             if n in M.MACHINES and not M.paused(n) and M.machine(n)["gpu_log"] and
             (s.get("gpulog", {}).get(n) or {}).get("age") is None}
     agents = {("agent", n) for n in s.get("agents_unknown") or () if n in M.MACHINES and not M.paused(n)}
-    return machines | disks | logs | agents
+    store = M.store()
+    task_reads = {(kind, store) for kind in ("unread", "readerr", "logindex")
+                  if not M.paused(store) and (store in machines or store in (s.get("collect") or {})
+                                              or store not in (s.get("src") or {}))}
+    return machines | disks | logs | agents | task_reads
 
 
 def from_step(v):
