@@ -170,9 +170,9 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if cancelled():
                 return None
             if add:
-                r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([submitted]))
+                r = RM.rtq(name, f"add --nice {int(nice)} --spec-stdin", input=json.dumps([submitted]), identify_bundle=True)
                 if r is not None and r[0] == proto.EXIT["spec_refused"]:
-                    refuse(name, key, RM.err_tail(r[1]), say)
+                    refuse(name, key, RM.err_tail(r[1]), say, bundle=r[2])
                     return None
             else:  # restage: clear the missing-input marker so the task can claim again
                 r = RM.rtq(name, f"input-ok -- {shlex.quote(key)}")
@@ -284,17 +284,25 @@ def refused(st, name):
 
 def keep_refused(st, name, bundle):
     """Forget the executor's refusals made with a bundle other than the one now in use (it reads specs anew)."""
-    if refused(st, name):
+    if bundle and refused(st, name):
         st["refused"][name] = {k: r for k, r in st["refused"][name].items() if r.get("bundle") == bundle}
 
 
-def refuse(name, key, err, say=print):
-    """The executor's queue refused key's spec (its bundle cannot read it): record it with the bundle in use there; the relay
-    hands the task back and does not send it there again until that executor switches bundles."""
-    bid = RM.current_bundle(name)
-    ST.update_state(lambda st: (keep_refused(st, name, bid), st.setdefault("refused", {}).setdefault(name, {}).update(
-        {key: dict(bundle=bid, err=err, since=time.time())})), "refused")
-    say(f"the {RM.conf(name)['label']} queue (bundle {bid}) refused the spec for {key}: {err}; handed back until it switches bundles")
+def refuse(name, key, err, say=print, *, bundle=None):
+    """Record a refusal against evidence from the executing bundle, not a later symlink."""
+    if not bundle:
+        raise RelayError(f"{key}: spec refused by an unknown bundle; retry after reading the executor")
+    active = RM.current_bundle(name)
+    err = proto.log_line(err)
+    if active != bundle:
+        say(f"{key}: an earlier bundle refused the spec; do not mark the current bundle as refusing it")
+        return
+
+    def record(st):
+        st.setdefault("refused", {}).setdefault(name, {})[key] = dict(bundle=bundle, err=err, since=time.time())
+
+    ST.update_state(record, "refused")
+    say(f"the {RM.conf(name)['label']} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
 def waiting(key, path, ex, say=print):

@@ -111,10 +111,17 @@ def code_dir(name):
     return f"{R.q(root(name))}/{proto.ROOT['current']}"
 
 
-def rtq(name, args, timeout=180, input=None):
-    """Remote taskq.py <args> (input: stdin) → (exit code, output); None when unreachable."""
-    rc, out, err = rsh(name, f"{prefix(name)} python3 {cfg.bundle_rel('queue', 'taskq.py')} {args}", input=input, timeout=timeout)
-    return None if rc in (proto.EXIT["timeout"], 255) else (rc, (out + err).strip())
+def rtq(name, args, timeout=180, input=None, *, identify_bundle=False):
+    """Remote taskq.py; optionally return the actual working bundle with this result."""
+    guard = 'printf "@@BUNDLE %s\n" "$(basename -- "$(pwd -P)")"' if identify_bundle else None
+    rc, out, err = rsh(name, f"{prefix(name, guard)} python3 {cfg.bundle_rel('queue', 'taskq.py')} {args}", input=input, timeout=timeout)
+    if rc in (proto.EXIT["timeout"], 255):
+        return None
+    if not identify_bundle:
+        return rc, (out + err).strip()
+    first, _, rest = out.partition("\n")
+    actual = re.fullmatch(r"@@BUNDLE ([0-9a-f]{16,64})", first)
+    return rc, ((rest if actual else out) + err).strip(), actual.group(1) if actual else None
 
 
 def run_lines(argv, input, timeout, say):

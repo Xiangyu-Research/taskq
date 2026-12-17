@@ -1089,10 +1089,35 @@ def test_refused():
     ok("assign: an executor does not take a task its queue refused while it runs the same bundle")
 
     st2 = dict(refused={NAME: {K: dict(bundle="b1"), K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}})
+    RT.keep_refused(st2, NAME, None)
+    assert set(st2["refused"][NAME]) == {K, K2}
     RT.keep_refused(st2, NAME, "b2")
     RT.keep_refused({}, NAME, "b2")
     assert st2["refused"] == {NAME: {K2: dict(bundle="b2")}, "other": {K: dict(bundle="b1")}}, st2
     ok("a bundle switch forgets that executor's refusals made with other bundles")
+
+
+def test_refusal_bundle_evidence():
+    key, old, active = "fixture/refusal", "a" * 16, "b" * 16
+    state = dict(refused={NAME: {"fixture/current": dict(bundle=active)}})
+    seen = []
+
+    def rejected(_site, cmd, **kwargs):
+        seen.append(cmd)
+        return proto.EXIT["spec_refused"], f"@@BUNDLE {old}\n", "unsupported shape"
+
+    with patched(RM, rsh=rejected):
+        rc, err, actual = RM.rtq(NAME, "add --spec-stdin", identify_bundle=True)
+    assert rc == proto.EXIT["spec_refused"] and err == "unsupported shape" and actual == old and "pwd -P" in seen[0]
+    with patched(RM, current_bundle=lambda _: active), patched(ST, update_state=lambda fn, *fields: fn(state)):
+        RT.refuse(NAME, key, err, say=lambda _: None, bundle=actual)
+        assert state["refused"][NAME] == {"fixture/current": dict(bundle=active)}
+        with raises(RT.RelayError):
+            RT.refuse(NAME, key, err, say=lambda _: None, bundle=None)
+    with patched(RM, current_bundle=lambda _: old), patched(ST, update_state=lambda fn, *fields: fn(state)):
+        RT.refuse(NAME, key, err, say=lambda _: None, bundle=actual)
+    assert state["refused"][NAME][key]["bundle"] == old and "fixture/current" in state["refused"][NAME]
+    ok("a refusal is attributed to the physical bundle that produced it, without poisoning new-bundle eligibility")
 
 
 def test_claim_round():
@@ -3001,6 +3026,7 @@ if __name__ == "__main__":
     test_plan_task_error()
     test_hub_jobs()
     test_refused()
+    test_refusal_bundle_evidence()
     test_assign()
     test_resident_worker()
     test_slurm_topup_ready()
