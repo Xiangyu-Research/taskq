@@ -11,6 +11,7 @@ What it runs each HUB_STEP, how it stops and the hub loop it holds: queue/README
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import subprocess
@@ -23,11 +24,12 @@ for _d in ("queue", "sites", "sync"):
     sys.path.insert(0, os.path.join(CORE, _d))
 import agent as A  # noqa: E402  sync/agent.py: the clock
 import cfg  # noqa: E402
+import common as C  # noqa: E402
 import proto as P  # noqa: E402
 import hubloop as HL  # noqa: E402
 
 SETUP_TIMEOUT = 900
-HEARTBEAT = ("pid", "started", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers", "git")
+HEARTBEAT = ("pid", "identity", "started", "stopped", "step", "setup", "boot", "server", "code", "loop", "last_pass", "timers", "git")
 
 
 class Stop(BaseException):
@@ -41,6 +43,17 @@ def log(msg):
 
 def paths():
     return cfg.hub_run_path(), cfg.state(P.HUB_RUN + ".lock")
+
+
+def account_lock_path():
+    """The live project and clock belong to the account, independent of TASKQ_STATE."""
+    return os.path.join(os.path.expanduser(P.BASE_DIR), P.HUB_RUN + ".account.lock")
+
+
+def _run_lock(path):
+    """The caller holds this descriptor for the lifetime of the process."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
 
 def boot():
@@ -162,20 +175,50 @@ def stopping(me, bind):
     log("stopped")
 
 
+def process_identity(pid):
+    """Identity for a live process on this boot, not just a reusable numeric PID."""
+    row = C.proc_stat(pid)
+    boot_id = A.boot_id()
+    if not row or row[0] in ("Z", "X") or not boot_id:
+        return None
+    return f"{boot_id}/{row[19]}"
+
+
+def holds_hub_lock(pid, lock_path):
+    fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return os.read(fd, 64).strip() == str(pid).encode()
+        return False
+    finally:
+        os.close(fd)
+
+
 def check():
-    beat_path, _ = paths()
+    beat_path, lock_path = paths()
     try:
         with open(beat_path) as f:
             b = json.load(f)
-        os.kill(b["pid"], 0)
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        pid, step = b["pid"], b["step"]
+        if type(pid) is not int or pid <= 0 or b.get("stopped"):
+            raise ValueError("hub run stopped or has no valid PID")
+        if type(step) not in (int, float) or not math.isfinite(step):
+            raise ValueError("hub run has not completed a valid first step")
+        late = time.time() - step
+        if late < -5:
+            raise ValueError("hub run step is ahead of the local clock")
+        identity = process_identity(pid)
+        if not identity or b.get("identity") != identity or not holds_hub_lock(pid, lock_path):
+            raise ValueError("the recorded process does not hold the hub lock")
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
         print(f"taskq hub run is not up here ({e})", file=sys.stderr)
         return 1
-    late = time.time() - b["step"]
     if late > P.HUB_LATE:
-        print(f"taskq hub run (pid {b['pid']}) last stepped {late:.0f} s ago", file=sys.stderr)
+        print(f"taskq hub run (pid {pid}) last stepped {late:.0f} s ago", file=sys.stderr)
         return 1
-    print(f"taskq hub run up (pid {b['pid']}): file server {b['server'] or 'not here'}")
+    print(f"taskq hub run up (pid {pid}): file server {b.get('server') or 'not here'}")
     return 0
 
 
@@ -194,13 +237,23 @@ def run():
         print(f"taskq hub run: runs with the project {cfg.REPO}, but {me}'s repo in the machine table is {repo} (the clone its "
               f"timed commands use and keep up to date): run it with --project {repo}", file=sys.stderr)
         return 1
-    lock_path = paths()[1]
-    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    account = _run_lock(account_lock_path())
     try:
-        return locked(me, fd)
+        try:
+            fcntl.flock(account, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            who = os.read(account, 32).decode(errors="replace").strip() or "unknown"
+            print(f"taskq hub run: another project is using this account's Hub lock (pid {who})", file=sys.stderr)
+            return 1
+        os.ftruncate(account, 0)
+        os.write(account, f"{os.getpid()}\n".encode())
+        fd = _run_lock(paths()[1])  # Keep the older per-state lock, always acquired second.
+        try:
+            return locked(me, fd)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(account)
 
 
 def locked(me, fd):
@@ -223,7 +276,7 @@ def locked(me, fd):
             raise Stop
     bind, fp = transfer(me), code()
     beat = dict.fromkeys(HEARTBEAT)
-    beat.update(pid=os.getpid(), started=int(time.time()), code=fp)
+    beat.update(pid=os.getpid(), identity=process_identity(os.getpid()), started=int(time.time()), code=fp)
     save = lambda: A.write_json(paths()[0], beat, mode=0o644)  # noqa: E731
     try:
         signal.signal(signal.SIGTERM, stop)
@@ -261,6 +314,11 @@ def locked(me, fd):
     except Stop:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        beat["stopped"] = int(time.time())
+        try:
+            save()
+        except OSError as e:
+            log(f"could not record stopped heartbeat: {e}")
         stopping(me, bind)
         return 0
     finally:

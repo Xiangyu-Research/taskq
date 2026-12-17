@@ -61,6 +61,19 @@ rc, _, err = quiet(HR.main, [])
 os.close(held)
 ok("one already up here (its lock): refused, naming its pid", rc == 1 and "another one is up here (pid 4242)" in err, (rc, err))
 
+# Even distinct writable state directories contend before publishing or starting.
+account = HR._run_lock(HR.account_lock_path())
+fcntl.flock(account, fcntl.LOCK_EX)
+os.write(account, b"4247\n")
+other_state = fixture.tmpdir()
+with patch.dict(os.environ, TASKQ_STATE=other_state), patch.object(HR, "locked") as entered:
+    rc, _, err = quiet(HR.main, [])
+    ok("distinct state directories still share one account lock before side effects", rc == 1 and "pid 4247" in err
+       and not entered.called and not os.path.exists(HR.paths()[1]), (rc, err))
+os.close(account)
+with patch.dict(os.environ, TASKQ_STATE=other_state), patch.object(HR, "locked", return_value=0) as entered:
+    ok("a different state can take over after the account holder leaves", HR.run() == 0 and entered.call_count == 1)
+
 # An upgrade can leave an empty new state directory beside the live database and lock.
 with patch.dict(os.environ, HOME=fixture.tmpdir(), TASKQ_STANDALONE="1", TASKQ_STATE="", TASKQ_DB=""), \
         patch.dict(HR.cfg._SETTINGS, clear=True):
@@ -103,7 +116,7 @@ def fake_setup():
 
 def new_beat():
     b = dict.fromkeys(HR.HEARTBEAT)
-    b.update(pid=os.getpid(), started=0)
+    b.update(pid=os.getpid(), identity=HR.process_identity(os.getpid()), started=0)
     return b
 
 
@@ -145,13 +158,27 @@ ok("a hub run after its container started again (pid 1 started anew): @reboot on
 started.clear()
 quiet(HR.step, "hub", beat, None, t0 + 300)
 ok("not again at its next step", started == ["echo tick"], started)
-rc, out, _ = quiet(HR.main, ["--check"])
-ok("--check: up, stepped just now → 0", rc == 0 and f"taskq hub run up (pid {os.getpid()})" in out, (rc, out))
 b = json.load(open(HR.paths()[0]))
-for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.P.HUB_LATE - 5)), ("its pid gone", dict(pid=2 ** 22 + 7))):
-    A.write_json(HR.paths()[0], dict(b, **change))
-    rc, _, err = quiet(HR.main, ["--check"])
-    ok(f"--check: {what} → 1", rc == 1, (rc, err))
+b["step"] = int(time.time())
+fd = os.open(HR.paths()[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0)
+os.write(fd, f"{os.getpid()}\n".encode())
+try:
+    A.write_json(HR.paths()[0], b)
+    rc, out, _ = quiet(HR.main, ["--check"])
+    ok("--check: just stepped and holding the local lock → 0", rc == 0 and f"taskq hub run up (pid {os.getpid()})" in out, (rc, out))
+    for what, change in (("stepped too long ago", dict(step=int(time.time()) - HR.P.HUB_LATE - 5)),
+                         ("its pid gone", dict(pid=2 ** 22 + 7)), ("before first step", dict(step=None)),
+                         ("nonfinite step", dict(step=float("nan"))), ("future step", dict(step=int(time.time()) + 600)),
+                         ("PID reused", dict(identity="another-process")), ("cleanly stopped", dict(stopped=b["step"]))):
+        A.write_json(HR.paths()[0], dict(b, **change))
+        rc, _, err = quiet(HR.main, ["--check"])
+        ok(f"--check: {what} → 1 without traceback", rc == 1 and "Traceback" not in err, (rc, err))
+finally:
+    os.close(fd)
+A.write_json(HR.paths()[0], b)
+ok("--check: a still-live PID without the lock is not a live Hub", quiet(HR.main, ["--check"])[0] == 1)
 os.unlink(HR.paths()[0])
 ok("--check: no hub run here → 1", quiet(HR.main, ["--check"])[0] == 1)
 
