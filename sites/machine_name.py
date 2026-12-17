@@ -10,3 +10,26 @@ def key(name):
         return name
     hits = [n for n, m in M.MACHINES.items() if (m.get("label") or "").casefold() == name.casefold()]
     return hits[0] if len(hits) == 1 else name
+
+
+def user_key(name):
+    """Find a safe CLI target; key:NAME explicitly chooses a configured key."""
+    if not name:
+        return name
+    if name.startswith("key:"):
+        explicit = name.removeprefix("key:")
+        if explicit not in M.MACHINES:
+            raise ValueError(f"no machine key {explicit!r}")
+        return explicit
+    text = name.casefold()
+    labels = {n for n, m in M.MACHINES.items() if (m.get("label") or "").casefold() == text}
+    folded_keys = {n for n in M.MACHINES if n.casefold() == text}
+    if labels and folded_keys and len(labels | folded_keys) > 1:
+        choices = ", ".join("key:" + n for n in sorted(labels | folded_keys))
+        raise ValueError(f"{name!r} is both a label and a machine key; choose {choices} explicitly")
+    return key(name)
+
+
+def cross_kind_conflicts():
+    return [(n, k, m["label"]) for n, m in M.MACHINES.items() if isinstance(m.get("label"), str)
+            for k in M.MACHINES if n != k and k.casefold() == m["label"].casefold()]

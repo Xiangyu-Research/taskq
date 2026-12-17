@@ -105,7 +105,10 @@ def check_backup_paths(r, M, g):
 def check_machines(r):
     M = cfg.mtab()
     import tunnel as TU
+    import machine_name
     g = "machines"
+    for owner, key, label in machine_name.cross_kind_conflicts():
+        r.bad(g, f"{owner}: label {label!r} is also the key of {key}; use a distinct display label")
     for n, m in M.MACHINES.items():
         where = f"MACHINES[{n!r}]"
         fields(r, g, where, m, schema.MACHINE_FIELDS)

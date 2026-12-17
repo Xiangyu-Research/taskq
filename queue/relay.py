@@ -1345,9 +1345,12 @@ def main(argv):
     ]:
         sub.add_parser(name, help=text).add_argument("name")
     a = ap.parse_args(argv)
-    if getattr(a, "name", None):
-        a.name = machine_name.key(a.name)
     op = TRANSFERS.get(a.cmd)
+    if getattr(a, "name", None):
+        try:
+            a.name = machine_name.key(a.name) if op else machine_name.user_key(a.name)
+        except ValueError as e:
+            sub.choices[a.cmd].error(str(e))
     if op and (why := C.format_problem()):
         print(f"{ap.prog} {a.cmd}: not run: {why}", file=sys.stderr)
         return 1
@@ -1458,7 +1461,10 @@ def jobs_main(prog, argv):
         print(f"stopped job {j['id']} ({j['name']}): {len(pids)} processes"
               + (f", {len(left)} of them killed after {jobs.STOP_WAIT} s" if left else ""))
         return 0
-    name = machine_name.key(a.machine) if a.machine else M.hub()
+    try:
+        name = machine_name.user_key(a.machine) if a.machine else M.hub()
+    except ValueError as e:
+        ap.error(str(e))
     if name != M.hub() and not (name in M.MACHINES and M.resident(name)):
         print(f"{prog}: {name} has no jobs (the hub and executors with resident workers do: "
               f"{', '.join([M.hub()] + [n for n in M.MACHINES if M.resident(n)])})", file=sys.stderr)

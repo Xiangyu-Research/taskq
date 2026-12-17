@@ -91,7 +91,10 @@ def main(argv):
         p.error("--variant needs exactly one env")
     if a.dry_run and len(a.env) > 1:
         p.error("-n takes one env at most")
-    a.machine = machine_name.key(a.machine)
+    try:
+        a.machine = machine_name.user_key(a.machine)
+    except ValueError as e:
+        p.error(str(e))
     from proto import EXIT
     say = lambda msg: print(f"{ap.prog} {a.cmd}: {msg}", file=sys.stderr)  # noqa: E731
     try:

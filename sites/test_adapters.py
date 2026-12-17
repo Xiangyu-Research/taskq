@@ -298,6 +298,35 @@ def machine_names():
         assert MN.key("Slurm2") == "Slurm2"
     finally:
         M.MACHINES["hub"]["label"] = old
+    try:
+        M.MACHINES["hub"]["label"] = "Site-Slurm2"
+        for value in ("site-slurm2", "SITE-slurm2", "Site-Slurm2"):
+            try:
+                MN.user_key(value)
+            except ValueError as e:
+                assert "key:hub" in str(e) and "key:site-slurm2" in str(e)
+            else:
+                raise AssertionError("ambiguous display name selected a machine")
+        assert MN.user_key("key:hub") == "hub" and MN.user_key("key:site-slurm2") == "site-slurm2"
+        assert MN.key("site-slurm2") == "site-slurm2"
+        assert ("hub", "site-slurm2", "Site-Slurm2") in MN.cross_kind_conflicts()
+        import contextlib
+        import io
+        import relay
+        from unittest.mock import patch
+        with patch.object(relay, "status_cmd", return_value=0) as observed, contextlib.redirect_stderr(io.StringIO()):
+            try:
+                relay.main(["status", "SITE-SLURM2"])
+            except SystemExit as e:
+                assert e.code == 2 and not observed.called
+            else:
+                raise AssertionError("ambiguous status target went to the relay")
+            assert relay.main(["status", "key:site-slurm2"]) == 0
+            assert observed.call_args.args[-1] == "site-slurm2"
+
+    finally:
+        M.MACHINES["hub"]["label"] = old
+    ok("overlapping labels and keys require explicit CLI selection regardless of case; internal exact keys are unchanged")
     ok("machine_name.key: a key stays, a label (any case) gives the key; an unknown or ambiguous label comes back as typed")
 
 
