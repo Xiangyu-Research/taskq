@@ -514,7 +514,10 @@ def argv_on(name, cmd, timeout=300):
     if how == "here":
         return ["env", *[a for v in _proto().HUB_ONLY_ENV for a in ("-u", v)], "bash", "-c", f"cd ~ && {cmd}"]
     wrapped = remote_timeout(f"bash -c {shlex.quote(cmd)}", timeout)
-    return [XSSH, "--machine", to, wrapped] if how == "agent" else ssh_argv() + [to, wrapped]
+    if how == "agent":
+        return [XSSH, "--machine", to, wrapped]
+    direct = ([os.environ["TASKQ_SSH"], *SSH_OPTS] if os.environ.get("TASKQ_SSH") else real_ssh_argv())
+    return direct + [to, wrapped]
 
 
 def run_on(name, cmd, timeout=120, input=None):

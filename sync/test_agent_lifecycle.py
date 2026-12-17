@@ -166,6 +166,39 @@ sys.exit(A.main(["run", machine]))
     fixture.passed("the real stop CLI waits for the verified fixture instance to drain without sending a signal")
 
 
+def exact_routing():
+    import cfg
+    import common as C
+    M = cfg.mtab()
+    table = {"general": dict(ssh="render.example", agent=True), "account": dict(ssh="render@render.example"),
+             "short": dict(ssh="backup@separate.example", agent=True)}
+    with (patch.object(M, "MACHINES", table), patch.object(M, "store", return_value="store"),
+          patch.object(M, "whoami", return_value="store"),
+          patch.object(B, "agent_machines", return_value=(M, ["general", "short"])),
+          patch.object(B, "real_ssh", return_value=71) as ssh, patch.object(B, "server", side_effect=OSError("service unavailable"))):
+        assert M.by_ssh("render@render.example") == "account" and M.by_ssh("render.example") == "general"
+        assert M.by_ssh("separate.example") == "short" and M.by_ssh("other@separate.example") is None
+        assert B.xssh_main(["render@render.example", "pwd"]) == 71
+        assert ssh.call_args.args[0][-2:] == ["render@render.example", "pwd"]
+        ssh.reset_mock()
+        assert B.xssh_main(["render.example", "pwd"]) == 255 and not ssh.called
+        assert B.xssh_main(["-p", "2022", "render.example", "pwd"]) == 255 and not ssh.called
+        assert B.xssh_main(["--machine"]) == 255 and not ssh.called
+        with patch.object(C, "real_ssh_argv", return_value=["direct-ssh"]), patch.dict(os.environ, {"TASKQ_SSH": ""}):
+            assert C.argv_on("account", "pwd")[:2] == ["direct-ssh", "render@render.example"]
+    fixture.passed("exact SSH destinations and agent options never switch to a different configured transport")
+
+
+def machine_ids():
+    assert all(A.machine_id(n) for n in ("site_01", "render.eu-3", "x" * 64))
+    assert not any(A.machine_id(n) for n in ("", "渲染机器", "render machine", "x" * 65, ".", "..", None))
+    with patch.object(B, "tunnel") as outside, patch.object(B, "bootstrap") as setup:
+        assert B.install("render machine") == B.start("render machine") == 2
+        assert A.main(["ensure", "render machine"]) == 2
+        assert not outside.called and not setup.called
+    fixture.passed("an invalid protocol machine identifier is rejected before local setup or remote work")
+
+
 def initialized_install(tmp):
     name, instance, blob = "fixture", "a" * 32, b"fixture code"
     sha = A.sha256(blob)
@@ -281,5 +314,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cooperative_drain(tmp)
     drain_entrypoint(tmp)
     initialized_install(tmp)
+    machine_ids()
+    exact_routing()
     bounded_output()
 transfer()

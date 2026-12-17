@@ -371,8 +371,8 @@ ok("copy -u: a file newer at DST is skipped", r.returncode == 0 and open(bt).rea
 r = cp("--only", "sub1", f"{HOST}:st/cp/proj/", cpull)
 ok("copy without -u: a file that differs at DST is replaced, newer there or not", r.returncode == 0 and same(cpdst, cpull, ["sub1/b.txt"]))
 
-r = cp(os.path.join(csrc, "top.json"), f"me@{HOST2}:st/cpf")
-ok("copy a file SRC into the dir DST; the other side named by its ssh name (user@ allowed)", r.returncode == 0
+r = cp(os.path.join(csrc, "top.json"), f"{HOST2}:st/cpf")
+ok("copy a file SRC into the dir DST; the other side named by its configured ssh name", r.returncode == 0
    and same(csrc, os.path.join(HOME, "st/cpf"), ["top.json"]) and f"to {HOST2}:st/cpf" in r.stdout)
 r = cp(csrc + "/", f"{HOST}:st/cp3", env=dict(ENV, TUNNEL_TEST_BADMD5="top.json"))
 ok("copy: a file still mismatched after the retries → exit 1, counted in the summary", r.returncode == 1

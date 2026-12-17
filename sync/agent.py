@@ -32,6 +32,7 @@ import http.client
 import json
 import os
 import pwd
+import re
 import select
 import signal
 import socket
@@ -61,6 +62,14 @@ FILES = {"code": ("agent", "agent.py"), "config": ("config", "agent-{}.json"), "
          "lock": ("state", "agent-{}.lock"), "ready": ("state", "agent-{}.ready.json"),
          "drain": ("state", "agent-{}.drain.json"), "tick": ("state", "agent-{}.clock"),
          "log": ("logs", "agent-{}.log"), "clock_log": ("logs", "agent-{}.clock.log")}
+
+
+MACHINE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def machine_id(value):
+    """A protocol identifier, separate from the machine's human-readable label."""
+    return isinstance(value, str) and value not in (".", "..") and MACHINE_ID.fullmatch(value) is not None
 
 
 def sign(key, *parts):
@@ -116,6 +125,8 @@ class Http:
     def __init__(self, url, m, key):
         u = urllib.parse.urlsplit(url)
         self.https, self.host, self.port = u.scheme == "https", u.hostname, u.port
+        if not machine_id(m):
+            raise ValueError("invalid agent machine identifier")
         self.prefix = u.path.rstrip("/") + "/agent/" + m
         self.m, self.key, self.local = m, key, threading.local()
 
@@ -801,6 +812,9 @@ def main(argv):
     if argv == ["path"]:
         print(path("code"))
         return 0
+    if len(argv) >= 2 and argv[0] in ("run", "ready", "ensure", "stop", "cron", "clock") and not machine_id(argv[1]):
+        sys.stderr.write("invalid agent machine identifier\n")
+        return 2
     if len(argv) >= 2 and argv[0] == "run":
         if hold_lock(argv[1]) is None:
             return 0  # another agent for this machine already runs here

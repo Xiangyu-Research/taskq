@@ -57,9 +57,19 @@ def machine(name):
 
 
 def by_ssh(host, among=None):
-    """The machine whose ssh entry is host (with or without user@), among these names (default all); None when none is."""
-    hosts = (host, host.split("@", 1)[-1])
-    return next((n for n in (MACHINES if among is None else among) if MACHINES[n].get("ssh") in hosts), None)
+    """Full configured destination first; a short hostname is usable only when unique."""
+    names = tuple(MACHINES if among is None else among)
+    exact = [n for n in names if MACHINES[n].get("ssh") == host]
+    if len(exact) > 1:
+        raise ValueError(f"{host!r} is the SSH destination of several machines; choose a machine key")
+    if exact:
+        return exact[0]
+    if "@" in host:
+        return None  # an explicit username is never guessed from a hostname
+    short = [n for n in names if (MACHINES[n].get("ssh") or "").rsplit("@", 1)[-1] == host]
+    if len(short) > 1:
+        raise ValueError(f"{host!r} matches several SSH destinations; choose a machine key or the full destination")
+    return short[0] if short else None
 
 
 def label(name):

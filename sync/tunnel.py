@@ -1531,7 +1531,10 @@ def copy_main(argv):
         ap.error("exactly one of SRC and DST is <machine or ssh name>:<path>")
     M = machines()
     host = (rs or rd).group(1)
-    name = host if host in M.MACHINES else M.by_ssh(host)
+    try:
+        name = host if host in M.MACHINES else M.by_ssh(host)
+    except ValueError as e:
+        ap.error(str(e))
     if name is None:
         ap.error(f"{host} is neither a machine nor a machine's ssh name in the machine table")
     spath, dpath = (rs.group(2) if rs else os.path.expanduser(a.src)), (rd.group(2) if rd else os.path.expanduser(a.dst))

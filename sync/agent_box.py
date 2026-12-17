@@ -38,14 +38,15 @@ STALE = float(os.environ.get("TASKQ_AGENT_STALE", P.AGENT_STALE))
 GONE = float(os.environ.get("TASKQ_AGENT_GONE", 30))  # caller's .alive older than this: it gave up (killed), stop the command
 CLAIM = float(os.environ.get("TASKQ_AGENT_CLAIM", 60))  # a command not picked up within this: unreachable
 PAIRS = 4
-NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ID_RE = re.compile(r"[0-9a-f]{24}")
 CODE = os.environ.get("TASKQ_AGENT_CODE") or os.path.join(HERE, "agent.py")  # the variable: tests only
 OPT_ARG = set("BbcDEeFIiJLlmOoPpQRSWw")  # ssh options that take a value
 
 
 def mailbox(d, m=None, *parts):
-    return os.path.join(d, "agent", *([m] if m else []), *parts)
+    if m is not None and not A.machine_id(m):
+        raise ValueError("invalid agent machine identifier")
+    return os.path.join(d, "agent", *([m] if m is not None else []), *parts)
 
 
 def read_key(d, m):
@@ -141,7 +142,7 @@ class Box:
         if n < 0 or n > A.CHUNK + (1 << 20):
             return send(h, 413)
         body = h.rfile.read(n) if n else b""
-        if len(seg) < 4 or not NAME_RE.fullmatch(seg[2]):
+        if len(seg) < 4 or not A.machine_id(seg[2]):
             return send(h, 404)
         m = seg[2]
         key = read_key(self.d, m)
@@ -337,7 +338,7 @@ def server():
 
 def agent_machines():
     M = tunnel().machines()
-    return M, [n for n, entry in M.MACHINES.items() if entry.get("agent")]
+    return M, [n for n, entry in M.MACHINES.items() if entry.get("agent") and A.machine_id(n)]
 
 
 def parse_ssh(argv):
@@ -349,7 +350,9 @@ def parse_ssh(argv):
             i += 1
             break
         if a == "--machine":
-            opts["machine"] = argv[i + 1]
+            opts["machine"] = argv[i + 1] if i + 1 < len(argv) else ""
+            if i + 1 >= len(argv):
+                return opts, None, []
             i += 2
             continue
         j = 1
@@ -381,36 +384,50 @@ def real_ssh(argv):
 def xssh_main(argv):
     p = parse_ssh(argv)
     if p is None:
-        real_ssh(argv)
+        return real_ssh(argv)
     opts, host, words = p
+
+    def refused(reason):
+        sys.stderr.write(f"xssh: {reason}\n")
+        return 255
+
+    # With no project context, a raw SSH destination keeps normal SSH semantics.
     try:
         M, ag = agent_machines()
-        name = opts.get("machine") or (host if host in M.MACHINES else None)
-        mailbox_here = M.whoami() == M.store()  # agents call the file service on the store: only there can their mailbox be used
-        if name is None:
-            name = M.by_ssh(host, ag)
-            if name is None or not mailbox_here:
-                real_ssh(argv)
-        elif name not in M.MACHINES:
-            sys.stderr.write(f"xssh: no {name} in the machine table\n")
-            return 255
-        elif name not in ag or not mailbox_here:
-            to = M.machine(name).get("ssh")
+    except Exception as e:  # noqa: BLE001
+        return refused(e) if host is None else real_ssh(argv)
+    if "machine" in opts:
+        name = opts["machine"]
+    else:
+        try:
+            name = host if host in M.MACHINES else M.by_ssh(host)
+        except ValueError as e:
+            return refused(e)
+    if name is None:
+        return real_ssh(argv)
+    if name not in M.MACHINES:
+        return refused(f"no {name} in the machine table")
+    # From here on the target is configured. Failure cannot send the same command to a different transport.
+    try:
+        entry = M.machine(name)
+        if entry.get("agent") and name not in ag:
+            return refused(f"{name} has an invalid agent identifier")
+        if name not in ag:
+            to = entry.get("ssh")
             if not to:
-                if host is not None:
-                    real_ssh(argv)
-                sys.stderr.write(f"xssh: {name} has no ssh and is reached through its agent, which only the store ({M.store()}) can use\n"
-                                 if name in ag else f"xssh: {name} has neither ssh nor an agent (agent=True in the machine table)\n")
-                return 255
+                return refused(f"{name} has no configured SSH destination")
             pre = argv[:len(argv) - len(words) - (host is not None)]
             k = pre.index("--machine") if "--machine" in pre else len(pre)
-            real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
+            return real_ssh(pre[:k] + pre[k + 2:] + [to] + words)
+        store = M.store()
+        if M.whoami() != store:
+            return refused(f"{name} is reached through its agent, which only the store ({store}) can use")
+        unsupported = set(opts) - {"machine", "O", "n"}
+        if unsupported:
+            return refused("SSH options cannot be applied to an agent; use a configured SSH destination explicitly")
         d = server()
-    except Exception as e:  # noqa: BLE001  no config, not the hub: ssh as before
-        if host is None:
-            sys.stderr.write(f"xssh: {e}\n")
-            return 255
-        real_ssh(argv)
+    except Exception as e:  # noqa: BLE001
+        return refused(e)
     if "O" in opts:  # -O check / exit (an ssh master): the agent stands for it
         a = age(mailbox(d, name, "seen"))
         return 0 if a is not None and a < STALE else 255
@@ -626,6 +643,9 @@ def bootstrap(name, *, timeout=120, **kwargs):
 
 
 def install(name, cron=True):
+    if not A.machine_id(name):
+        print("invalid agent machine identifier", file=sys.stderr)
+        return 2
     M = tunnel().machines()
     if name not in M.MACHINES:
         print(f"{name}: not in the machine table", file=sys.stderr)
@@ -671,6 +691,9 @@ def install(name, cron=True):
 
 
 def start(name, timeout=120):
+    if not A.machine_id(name):
+        print("invalid agent machine identifier", file=sys.stderr)
+        return 2
     try:
         r = bootstrap(name, timeout=timeout)
     except NoBootstrap as e:
