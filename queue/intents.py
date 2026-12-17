@@ -158,7 +158,13 @@ def cmd_rm(a):
         return taskq._err("taskq rm: --only goes with --exp", 2)
     if not a.keys:
         return taskq._err("taskq rm: give keys or --exp", 2)
-    if taskq.here() != taskq.queue_host():
+    hub, me = None, None
+    if taskq.ST().db:
+        try:
+            hub, me = taskq.configured_hub()
+        except LookupError as e:
+            return taskq._err(f"taskq rm: {e}", taskq.REFUSED)
+    if not hub or me != hub:
         if a.dry_run:
             for k in a.keys:
                 print(f"would remove {k} from this machine's queue (unless claimed)")

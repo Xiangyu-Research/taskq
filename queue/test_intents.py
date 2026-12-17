@@ -299,4 +299,18 @@ ok("removing one derived step also blocks stale scheduling-pass inserts",
 tq("add", "--exp", "numbers", "--only", "frag=0")
 ok("rm --exp deactivates a step that has not been queued yet",
    not cli("rm", "--exp", "numbers") and step.id in E.saved_plan()["external"])
+from unittest.mock import patch  # noqa: E402
+
+key = "fixture/hub-role"
+assert tq("add", "--nice", "0", "--recipe", "command", f"key={key}", "cmd=true", "env=base", f"out={key}", "done=OK")[0] == 0
+machines = taskq.cfg.mtab()
+for roles, me, expected in [((), "hub", "none"), (("hub", "site-res"), "hub", "exactly one"), (("hub",), None, "cannot identify")]:
+    table = {n: dict(v, roles=[r for r in v.get("roles", ()) if r != "hub"] + (["hub"] if n in roles else []))
+             for n, v in machines.MACHINES.items()}
+    err = io.StringIO()
+    with patch.object(machines, "MACHINES", table), patch.object(machines, "whoami", return_value=me), contextlib.redirect_stderr(err):
+        rc = cli("rm", key)
+    ok("ambiguous or unrecognized Hub refuses to select Hub removal semantics", rc != 0 and expected in err.getvalue() and key in keys())
+ok("a uniquely confirmed Hub still handles deletion normally", cli("rm", key) == 0 and key not in keys())
+
 fixture.finish()

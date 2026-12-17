@@ -1631,13 +1631,31 @@ def here():
     return os.environ.get("TASKQ_MACHINE") or M.whoami()  # TASKQ_MACHINE for tests only
 
 
+def configured_hub():
+    """A Hub-only write requires a unique configured Hub and a recognized current machine."""
+    machines = cfg.mtab()
+    hub = machines.hub()
+    me = machines.whoami()
+    if not me:
+        raise LookupError("cannot identify this machine in the TaskQ machine table")
+    return hub, me
+
+
 def off_hub(words):
     """taskq <words> runs on the hub: on another machine say so on stderr -> True; on the hub -> False."""
-    hub, me = queue_host(), here()
-    if me == hub:
-        return False
     via = ("; on the hub's host taskq runs it in the hub's container by itself, except with --here or in a task"
            if words in proto.HUB_COMMANDS else "")
+    try:
+        hub, me = configured_hub()
+    except LookupError as e:
+        try:
+            hint = f" ({cfg.mtab().hub()})"
+        except LookupError:
+            hint, via = "", ""
+        print(f"taskq {words}: runs on the hub{hint}; {e}{via}", file=sys.stderr)
+        return True
+    if me == hub:
+        return False
     print(f"taskq {words}: runs on the hub ({hub}); this is {me}{via}", file=sys.stderr)
     return True
 

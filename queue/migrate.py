@@ -170,7 +170,13 @@ def freeze_tasks(apply):
     import taskq
     import ws
     store = taskq.ST()
-    if not store.db or not store.exists() or taskq.here() != taskq.queue_host():
+    if not store.db or not store.exists():
+        raise Stop("run --tasks on the hub with its existing database")
+    try:
+        hub, me = taskq.configured_hub()
+    except LookupError as e:
+        raise Stop(f"run --tasks on the hub with its existing database: {e}") from None
+    if me != hub:
         raise Stop("run --tasks on the hub with its existing database")
     with contextlib.ExitStack() as stack:
         if apply:
