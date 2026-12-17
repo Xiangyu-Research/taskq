@@ -133,6 +133,35 @@ def task(now, key, d=None):
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
+LOG_PREVIEW = 16 * 1024  # bound the response even for a single very long line
+
+
+def read_log(d, jid, limit):
+    import jobs
+    try:
+        with open(jobs.path(d, jid, "log"), "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - limit))
+            return f.read(limit)
+    except OSError:
+        return b""
+
+
+def recent_log(data):
+    return "\n".join(data[-LOG_PREVIEW:].decode("utf-8", "replace").splitlines()[-50:])
+
+
+def transfer_log(now, job, d=None):
+    import cfg
+    import jobs
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", job):
+        raise Refused("bad_request", "job must be a positive job number")
+    d = d or cfg.state(P.JOBS)
+    jid = int(job)
+    j = jobs.get(d, jid)
+    if not j or j.get("step") == P.ENV_BUILD:
+        raise Refused("not_found", f"no transfer job {jid}")
+    return cut(P.API_TRANSFER_LOG, dict(version=P.API_VERSION, now=epoch(now), id=jid, log=recent_log(read_log(d, jid, LOG_PREVIEW))))
 
 
 def moving(text):
@@ -168,22 +197,21 @@ def transfers(now, d=None):
     import cfg
     import jobs
     d = d or cfg.state(P.JOBS)
-    rows, backups = [], {}
+    rows, backups, history = [], {}, []
     for j in jobs.jobs(d):
         if j.get("step") == P.BACKUP and j.get("to"):
             b = backups.setdefault(j["to"], dict(machine=j["to"], success=None))
             if j["state"] == "done":
                 b["success"] = epoch(j.get("ended"))
             b.update(state=j["state"], next=epoch(j["started"] + P.BACKUP_EVERY))
-        if j["state"] != "running" or j.get("step") == P.ENV_BUILD:
+        if j.get("step") == P.ENV_BUILD:
             continue
-        try:
-            with open(jobs.path(d, j["id"], "log"), "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - XFER_LOG))
-                text = f.read().decode("utf-8", "replace")
-        except OSError:
-            text = ""
+        job = dict(id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"), label=j.get("label"), started=epoch(j.get("started")))
+        if j["state"] != "running":
+            history.append(cut(P.API_TRANSFER_HISTORY, dict(job, state=j["state"], ended=epoch(j["ended"]), rc=j["rc"])))
+            continue
+        data = read_log(d, j["id"], XFER_LOG)
+        text = data.decode("utf-8", "replace")
         last = text.rstrip().splitlines()[-1] if text.strip() else ""
         waiting = None
         channel = j.get("to")
@@ -195,12 +223,12 @@ def transfers(now, d=None):
             waiting = "foreground"
         elif m := re.search(r"tunnel transfer of .* (?:to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
             channel = m[1]
-        rows.append(cut(P.API_TRANSFER, dict(moving(text), waiting=waiting, channel=channel, id=j["id"], name=j["name"], step=j.get("step"), to=j.get("to"),
-                                             label=j.get("label"), started=epoch(j.get("started")))))
-    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values())))
+        rows.append(cut(P.API_TRANSFER, dict(job, **moving(text), waiting=waiting, channel=channel, log=recent_log(data))))
+    history.sort(key=lambda j: (j["ended"] or j["started"] or 0, j["id"]), reverse=True)
+    return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values()), history=history))
 
 
-DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers)
+DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, transfer_log=transfer_log)
 
 
 def get(name, params=None, now=None):

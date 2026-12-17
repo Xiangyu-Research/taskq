@@ -459,8 +459,21 @@ ok("tasks", s == 200 and tuple(o) == P.API_TASKS and len(o["tasks"]) > 0 and all
 key = o["tasks"][0]["key"] if s == 200 else "none"
 s, o = doc("task?" + urllib.parse.urlencode(dict(key=key)))
 ok("task: one task by its key", s == 200 and tuple(o) == P.API_TASK_PAGE and o["key"] == key and o["task"]["key"] == key and key in o["page"], (s, o))
+import jobs  # noqa: E402
+jd = os.path.join(env["TASKQ_STATE"], P.JOBS)
+os.makedirs(jd, exist_ok=True)
+for jid, step in ((1, "relay_fetch"), (2, P.ENV_BUILD)):
+    jobs.write_json(jobs.path(jd, jid, "meta"), dict(id=jid, name=step, step=step, started=time.time() - 60))
+    jobs.write_json(jobs.path(jd, jid, "rc"), dict(rc=0, ended=time.time()))
+    with open(jobs.path(jd, jid, "log"), "w") as f:
+        f.write("line one\nline two\n")
 s, o = doc("transfers")
-ok("transfers", s == 200 and tuple(o) == P.API_TRANSFERS and isinstance(o["transfers"], list), (s, o))
+ok("transfers include retained history", s == 200 and tuple(o) == P.API_TRANSFERS and o["transfers"] == []
+   and [j["id"] for j in o["history"]] == [1], (s, o))
+s, o = doc("transfer_log?job=1")
+ok("transfer logs over HTTP", s == 200 and tuple(o) == P.API_TRANSFER_LOG and o["log"] == "line one\nline two", (s, o))
+ok("transfer logs reject invalid ids, env builds and missing jobs",
+   [doc("transfer_log?job=" + job)[0] for job in ("..%2F1", "2", "3")] == [400, 404, 404])
 ok("refusals from the command: a task that is not there, a missing parameter, one it does not take, a document that is not one",
    [(s, o["error"]["kind"]) for s, o in (doc("task?key=no%2Fsuch%2F0"), doc("task"), doc("summary?x=1"), doc("nosuch"))]
    == [(404, "not_found"), (400, "bad_request"), (400, "bad_request"), (404, "not_found")])

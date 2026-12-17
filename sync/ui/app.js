@@ -567,9 +567,22 @@
         b.state !== "running" && b.next > d.now ? clock(h("span"),d.now,at => b.next > at ? [" · Next ",time(b.next,at)] : "") : null)));
   }
 
+  function route(x, d, right) {
+    const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
+    const machine = x.channel || x.to;
+    return h("span", {class:"route"}, h("strong",null,name), machine ? ["→ ",d.labels[machine] || machine] : null,
+      h("small",null,right));
+  }
+
+  function jobLog(id, log, active) {
+    return h("div", {class:"job-log"},
+      h("div", {class:"section-title"}, h("strong",null,"Recent log"), log ? copyButton(log,"Copy log") : null),
+      log ? h("pre", {tabindex:0, "aria-label":"Log for job #" + id}, log) :
+        h("small",null,active ? "Waiting for log output…" : "No log output available"));
+  }
+
   function transfer(x, d, mini) {
     const speed = x.speed == null ? "Measuring…" : size(x.speed) + "/s";
-    const name = x.step ? x.step.replace(/^relay_/, "").replaceAll("_", " ") : x.name;
     const batch = x.total > 0 && x.moved != null;
     const same = d.transfers.filter(y => y.id !== x.id && y.channel && y.channel === x.channel);
     const holder = same.find(y => !y.waiting && y.total != null);
@@ -587,26 +600,70 @@
     const details = [["Total transferred",size(x.sent)],["Batches finished",x.batches],["Current speed",speed],
       ["Batch average",x.average != null ? size(x.average) + "/s" : "—"],
       ["Started",x.started ? time(x.started,d.now) : "—"],["Last reading",x.last ? time(x.last,d.now) : "—"]];
-    return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null},
-      h("div", {class:"route"}, h("strong",null,name), x.channel || x.to ? ["→ ",d.labels[x.channel || x.to] || x.channel || x.to] : null,
-        h("small",null,mini ? speed : "Job #" + x.id)),
+    return h(mini ? "a" : "article", {class:mini ? "transfer mini" : "transfer panel", href:mini ? "#transfers" : null, "data-job":x.id},
+      route(x,d,mini ? speed : "Job #" + x.id),
       !mini ? h("p", {class:"muted"}, x.label || x.name) : null,
       wait ? h("p",{class:"hint"},wait) : batch ? [h("div", {class:"batch"}, "Batch " + (x.batches + 1), h("span",null,size(x.moved) + " / " + size(x.total)),
         h("b",null,pct(x.moved/x.total))), meter(x.moved/x.total)] : h("p",{class:"muted"},"Waiting for batch progress"),
       !wait && batch ? h("small",{class:"batch-eta"},clock(h("span"),d.now,batchEta), queued ? " · " + queued + " waiting" : "") : null,
       mini ? h("small",null,size(x.sent) + " transferred in total") :
-        [facts(details),
-          h("div",{class:"command"},h("code",null,"taskq jobs log " + x.id),copyButton("taskq jobs log " + x.id,"Copy command"))]);
+        [facts(details), jobLog(x.id, x.log, true)]);
+  }
+
+  function historyRow(x, d) {
+    const duration = x.ended && x.started ? x.ended - x.started : null;
+    const result = x.state === "done" ? "Completed" : x.state + (x.rc ? " (exit " + x.rc + ")" : "");
+    const row = h("details", {"data-job":x.id},
+      h("summary",null,
+        h("span", {class:"info"}, route(x,d,"Job #" + x.id), h("small",null,x.label || x.name)),
+        h("span", {class:"result"}, h("strong",null,result),
+          h("small",null,x.ended ? full(x.ended) : x.started ? "Started " + full(x.started) : "",
+            duration != null ? " · " + (duration < 60 ? duration + "s" : span(duration)) : "")),
+        h("span", {class:"log-link"}, "Log")));
+    const output = h("div");
+    row.append(output);
+    async function load() {
+      output.replaceChildren(h("small",null,"Reading log…"));
+      try {
+        const doc = await get("transfer_log", {job:x.id});
+        output.replaceChildren(jobLog(x.id, doc.log, false));
+        const log = output.querySelector("pre");
+        if (log) log.scrollTop = log.scrollHeight;
+      } catch (e) {
+        output.replaceChildren(notice(e.message,btn("secondary","Retry",load)));
+      }
+    }
+    row.ontoggle = () => { if (row.open && !output.hasChildNodes()) load(); };
+    return row;
   }
 
   function Transfers() {
-    const root = h("div", {class:"transfers"});
+    const live = h("div"), history = h("section", {class:"history"});
+    const root = h("div", {class:"transfers"}, live, history);
+    let limit = 50, previous;
+    function showHistory(d) {
+      const jobs = d.history || [], visible = jobs.slice(0,limit);
+      const key = JSON.stringify([d.labels,jobs.length,visible]);
+      if (key === previous) return;
+      previous = key;
+      const open = new Map(Array.from(history.querySelectorAll("details[open]"), el => [el.dataset.job,el]));
+      history.replaceChildren(h("div", {class:"section-title"}, h("h2",null,"Transfer history"), count(jobs.length)),
+        ...(jobs.length ? visible.map(x => open.get(String(x.id)) || historyRow(x,d)) : [empty("No past transfers")]));
+      if (visible.length < jobs.length) history.append(btn("more","Show more",() => { limit += 50; showHistory(d); }));
+    }
     return {
       root, need:() => ["transfers"],
       paint(d) {
         document.title = "taskq · Transfers";
-        root.replaceChildren(d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
+        // Follow new output unless the reader scrolled back to an earlier line.
+        const positions = new Map();
+        for (const log of live.querySelectorAll("pre")) {
+          if (log.scrollTop + log.clientHeight < log.scrollHeight - 1) positions.set(log.closest("article").dataset.job, log.scrollTop);
+        }
+        live.replaceChildren(d.transfers.length ? h("div", {class:"stack"}, d.transfers.map(x => transfer(x,d,false))) :
           h("section", {class:"panel"}, empty("No active transfers")), ...backupStatus(d));
+        for (const log of live.querySelectorAll("pre")) log.scrollTop = positions.get(log.closest("article").dataset.job) ?? log.scrollHeight;
+        showHistory(d);
       },
     };
   }

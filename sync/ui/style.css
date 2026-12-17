@@ -25,7 +25,7 @@ small { display:block; font-size:13px }
 .icon { flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
 .wrap { width:calc(100% - 56px); max-width:1440px; margin:auto }
 header { border-bottom:1px solid var(--edge) }
-.bar,.tabs,.tabs a,#find,.icon-btn,.jump,.chip,.stamp,.section-title,.route,.batch,.command,.search,.toolbar,.filters,.matches { display:flex; align-items:center; gap:8px }
+.bar,.tabs,.tabs a,#find,.icon-btn,.jump,.chip,.stamp,.section-title,.route,.batch,.search,.toolbar,.filters,.matches { display:flex; align-items:center; gap:8px }
 .bar { height:54px; gap:16px }
 .brand { font-size:18px; font-weight:700; margin-right:16px }
 .tabs { align-self:stretch; align-items:stretch; gap:24px }
@@ -54,7 +54,7 @@ summary { padding:6px 0 12px }
 .columns { display:grid; grid-template-columns:minmax(0,2.3fr) minmax(315px,1fr); gap:28px; align-items:start }
 .stack { display:grid; grid-template-columns:minmax(0,1fr); gap:20px; min-width:0 }
 .section-title { min-height:38px; padding-bottom:8px; flex-wrap:wrap; overflow-wrap:anywhere }
-.section-title > .jump,.section-title > button,.route small,.command button,.section-title > small { margin-left:auto }
+.section-title > .jump,.section-title > button,.route small,.section-title > small { margin-left:auto }
 .jump { display:inline-flex; font-size:13px; white-space:nowrap }
 .chip[aria-pressed=true] { background:var(--ink); border-color:var(--ink); color:var(--bg) }
 .run-row,.task-row { display:grid; align-items:center; padding:9px 10px; gap:16px; border-top:1px solid var(--line); position:relative; font-size:13px }
@@ -119,13 +119,28 @@ td .meter { display:inline-block; width:65px; margin-right:10px; vertical-align:
 dt { font-size:13px; margin-bottom:2px }
 dd { font-weight:500; overflow-wrap:anywhere }
 .facts .line { max-width:180px; margin-top:5px }
-.hint,.command,pre { background:var(--wash); margin-top:10px; padding:10px; overflow-wrap:anywhere }
+.hint,pre { background:var(--wash); margin-top:10px; padding:10px; overflow-wrap:anywhere }
 .hint strong { margin-right:10px }
-pre,.command code { font:13px/1.5 ui-monospace,monospace }
+pre { font:13px/1.5 ui-monospace,monospace }
 .transfer.panel { padding-bottom:16px }
 .transfer.panel + .transfer.panel { padding-top:16px; border-top:1px solid var(--edge) }
 .transfer.panel .route { font-size:16px }
 .transfer.panel p { overflow-wrap:anywhere; margin-top:8px }
+.job-log { margin-top:8px }
+.job-log .section-title { min-height:0; padding-bottom:6px }
+.job-log pre { margin:0; max-height:17em; overflow:auto; tab-size:4 }
+.history { margin-top:20px; border-top:1px solid var(--edge); padding-top:14px }
+.history details { border-top:1px solid var(--line) }
+.history summary { display:grid; grid-template-columns:minmax(0,1fr) 210px auto; align-items:center; gap:24px; padding:12px 10px }
+.history summary::-webkit-details-marker { display:none }
+.history summary:hover { background:var(--wash); text-decoration:none }
+.history .info > small { overflow-wrap:anywhere }
+.history .result strong { display:block }
+.history .result strong::first-letter { text-transform:uppercase }
+.history .log-link { font-size:13px; text-decoration:underline; text-underline-offset:3px }
+.history .log-link::after { content:" ▸" }
+.history [open] .log-link::after { content:" ▾" }
+.history details[open] { padding-bottom:12px }
 @media (max-width:1100px) {
   .wrap { width:calc(100% - 36px) }
   .columns { gap:18px }
@@ -178,7 +193,9 @@ pre,.command code { font:13px/1.5 ui-monospace,monospace }
   .timeline li { grid-template-columns:1fr; gap:6px }
   .timeline li div { display:flex; gap:10px; flex-wrap:wrap }
   .timeline small { margin-left:auto }
-  .command,.notice,.banner,.route { flex-wrap:wrap }
+  .notice,.banner,.route { flex-wrap:wrap }
+  .history summary { grid-template-columns:minmax(0,1fr) auto; gap:6px; padding-inline:4px }
+  .history .info { grid-column:1/-1 }
   .machine > a,.mini,.backup-status { padding-inline:4px }
   .metric time,.estimate time { white-space:normal }
   small { font-size:12px }

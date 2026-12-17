@@ -19,7 +19,8 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30 };
+const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30,
+  log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
   const p = await browser.newPage();
@@ -28,6 +29,7 @@ async function test(browser) {
   p.on("pageerror", e => errors.push(e.message));
   p.on("console", msg => { if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text()); });
   let overview = summary, offline = false, unavailable = false, transfers = [transfer], cachedPage = null;
+  const history = [{id:6, step:"relay_fetch", name:"fetch:two", label:"fetch of train/small", to:"two", state:"done", started:now-120, ended:now-30}];
   await p.route("**/*", async r => {
     const url = new URL(r.request().url());
     assert.equal(url.origin, "https://test.invalid");
@@ -49,7 +51,12 @@ async function test(browser) {
       if (browser.browserType() !== webkit && overview === summary && r.request().headers()["if-none-match"] === 'W/"initial"') return r.fulfill({status:304,headers:{Age:"5"}});
       return r.fulfill({json:overview, headers:overview === summary ? {ETag:'W/"initial"'} : {}});
     }
-    if (filename === "transfers") return r.fulfill({json:{...base,transfers,backups}, headers:{ETag:'W/"transfers"'}});
+    if (filename === "transfers") return r.fulfill({json:{...base,transfers,backups,history}, headers:{ETag:'W/"transfers"'}});
+    if (filename === "transfer_log") {
+      const id = Number(url.searchParams.get("job"));
+      if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
+      return r.fulfill({json:{...base,id,log:"job " + id + "\n<em>finished</em>"}});
+    }
     if (filename === "tasks") return r.fulfill({json:{...base,tasks}, headers:{ETag:'W/"tasks"'}});
     assert.equal(filename, "task");
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
@@ -85,6 +92,7 @@ async function test(browser) {
   assert.doesNotMatch(await text(".overview"), /Progress by step/);
   assert.match(await text(".running"), /Verification/);
   assert.match(await text(".mini"), /Batch 4[\s\S]*25%[\s\S]*650 B/);
+  assert.equal(await p.locator(".history,.job-log").count(),0);
   assert.match(await text(".metrics"), /Unfinished\s+2/);
   assert.match(await text(".metrics"), /Est. remaining\s+3 min[\s\S]*1 of 2 estimated/);
   assert.doesNotMatch(await text(".overview"), /Due in|Finish estimate|Queue overview|Completed|\[object /);
@@ -173,15 +181,53 @@ async function test(browser) {
   transfers = [transfer, {id:8, name:"stage:one", step:"relay_stage", to:"one", channel:"one", waiting:"transfer",sent:0}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
-  assert.equal(await p.locator(".command").filter({hasText:"taskq jobs log 7"}).count(),1);
+  await ready();
+  const log = p.locator(".transfer.panel pre");
+  assert.match(await log.innerText(), /transferred <b>50<\/b> bytes/);
+  assert.equal(await log.locator("b").count(),0);
+  assert.ok(await log.evaluate(el => el.scrollTop > 0));
+  assert.doesNotMatch(await text(".transfers"), /taskq jobs log|Copy command/);
+  assert.match(await text(".transfers"), /Waiting for log output/);
+  assert.match(await text(".history"), /Transfer history[\s\S]*Job #6[\s\S]*fetch of train\/small[\s\S]*Completed/);
+  assert.equal(requests.includes("transfer_log"),false);
+  await p.click(".history summary");
+  assert.equal(await text(".history pre"),"job 6\n<em>finished</em>");
+  await log.evaluate(el => { el.scrollTop = 17; });
+  transfers[0] = {...transfer, log:transfer.log + "\nmore output"};
+  await p.click(".refresh");
+  await ready();
+  assert.match(await log.innerText(),/more output/);
+  assert.equal(await log.evaluate(el => el.scrollTop),17);
   assert.match(await text(".transfers"),/Waiting for transfer channel · #7 backup/);
   assert.match(await text(".transfers"),/Est. batch finish .*2 min left/);
   await agePage("transfers",".transfer.panel", /45s left/);
   assert.doesNotMatch(await text(".transfers"),/\[object |undefined|NaN/);
   await fits(320);
   transfers = [];
+  history.unshift({id:7,step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
   await p.waitForSelector(".transfers .empty",{timeout:9000});
   assert.match(await text(".transfers"), /No active transfers[\s\S]*Next [0-9]/);
+  assert.match(await text(".history"),/Job #7[\s\S]*Completed[\s\S]*20s[\s\S]*Job #6/);
+  assert.match(await text(".history pre"),/job 6/);
+  assert.equal(requests.filter(n => n === "transfer_log").length,1);
+  unavailable = true;
+  await p.click(".history summary >> nth=0");
+  await p.waitForSelector(".history .notice");
+  unavailable = false;
+  await p.click(".history .notice button");
+  await p.waitForSelector('.history [data-job="7"] pre');
+  await fits(320);
+  history.push(...Array.from({length:49}, (_, i) => ({...history[1],id:100+i})));
+  await p.click(".refresh");
+  await ready();
+  assert.equal(await p.locator(".history details").count(),50);
+  await p.click(".history .more");
+  assert.equal(await p.locator(".history details").count(),51);
+  assert.equal(await p.locator(".history details[open]").count(),2);
+  history.length = 0;
+  await p.click(".refresh");
+  await ready();
+  assert.match(await text(".history"), /No past transfers/);
   overview = {...summary,queue_ok:false,attention:[{id:"overdue:"+running[0].key,text:"Delayed",more:[]}]};
   await p.click('[data-view="overview"]');
   await p.waitForSelector(".notice");

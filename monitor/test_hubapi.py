@@ -4,7 +4,7 @@
   2. summary and tasks from a fake hub queue, relay record and problems: the fields of proto's tables, times in seconds, words by name;
   3. the command on a temp hub database: one line of JSON, task = taskq show; refusals print an error
      object and exit 2 / 4;
-  4. transfers from a jobs dir: running transfer jobs only, how far and how fast from their logs.
+  4. transfers from a jobs dir: running jobs, progress, retained history and logs.
     python3 monitor/test_hubapi.py
 """
 import json
@@ -272,11 +272,26 @@ ok("sent: the batches finished plus what the one under way moved; batches: how m
 ok("a batch with no progress line yet: nothing moved, its size, no speed",
    (X[3]["moved"], X[3]["total"], X[3]["speed"], X[3]["average"], X[3]["sent"]) == (0, 1_500_000_000, None, None, 0), X[3])
 ok("a job with no log yet: nothing known", all(X[5][k] is None for k in ("moved", "total", "speed", "average", "last")) and X[5]["sent"] == 0, X[5])
+ok("active transfers include recent output even before a progress line is available", b["log"] == LOG.rstrip() and X[5]["log"] == "")
 fake_job(6, "relay_stage", "site-slurm", at(100, "another tunnel transfer to site-slurm is running, waiting for it"))
 waiting = HA.transfers(NOW, JD)
 ok("show a task waiting for a backup on the same machine", waiting["transfers"][-1]["waiting"] == "transfer"
    and waiting["transfers"][-1]["channel"] == "site-slurm" and waiting["backups"][0]["state"] == "running")
-ok("no jobs dir: no transfers", HA.transfers(NOW, os.path.join(JD, "nope"))["transfers"] == [])
+fake_job(7, "relay_stage", "site-res", "failed <file>\n", rc=1)
+fake_job(8, P.ENV_BUILD, "site-res", "building\n", rc=0)
+fake_job(9, P.BACKUP, "site-res", "stopped\n", rc=143)
+J.write_json(J.path(JD, 9, "stop"), dict(t=1_800_000_090))
+J.write_json(J.path(JD, 4, "rc"), dict(rc=0, ended=1_800_000_200))
+history = HA.transfers(NOW, JD)["history"]
+ok("retained transfers sorted by finish time then job number, no env builds or log bodies",
+   all(tuple(r) == P.API_TRANSFER_HISTORY for r in history) and [(r["id"], r["state"], r["rc"]) for r in history]
+   == [(4, "done", 0), (9, "stopped", 143), (7, "failed", 1)], history)
+log = HA.transfer_log(NOW, "7", JD)
+ok("the selected job's recent log", tuple(log) == P.API_TRANSFER_LOG and log["id"] == 7 and log["log"] == "failed <file>")
+ok("log previews are bounded in bytes and lines", HA.recent_log(b"abc\n" * 100) == "\n".join(["abc"] * 50)
+   and HA.recent_log(b"x" * 100000) == "x" * HA.LOG_PREVIEW)
+empty = HA.transfers(NOW, os.path.join(JD, "nope"))
+ok("no jobs dir: no transfers or history", empty["transfers"] == empty["history"] == [])
 
 # A split hub renders from local queue rows and the most recent successful store check.
 from unittest.mock import patch  # noqa: E402

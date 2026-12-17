@@ -884,8 +884,10 @@ its own:
   the last successful store observations. The summary flags missing or stale observations after `SITE_FRESH`.
   Scheduling still checks the store directly. `index` lists the
   documents; `summary` is what `taskq status` prints, `tasks` what `taskq status --all` prints, `task key=<key>` what `taskq show`
-  prints, each as data; `transfers` lists the data transfers the hub runs now (its jobs other than env builds), with how far and
-  how fast each is, read from the progress lines the transfer writes to its job's log. Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
+  prints, each as data. `transfers` lists running transfers with progress, speed and recent log output. Its `history` lists
+  retained transfer jobs in reverse finish order. Both lists exclude environment builds. `transfer_log job=<id>` reads one
+  transfer's recent output. Log previews contain up to 50 lines from the last 16 KiB.
+  Fields are in `proto.py` (`API_*`) and are add-only: a field that changes or goes bumps `API_VERSION`,
   which is in the path and in every document. A request that cannot be answered prints `{version, error: {kind, text}}` and
   exits 2 (`bad_request`), 4 (`not_found`), or 5 (`failed`: the queue could not be read to confirm whether the task exists).
 - **Gateway** (`sync/web.py`, on the file service) serves the documents under `/ui/`. `GET /ui/api/v6/` reports the API
@@ -905,7 +907,8 @@ its own:
   with the same account-scoped `squeue` call that lists jobs. The executor status check gathers these readings.
   Opening the page never probes a machine. Use `/` to search tasks. Search, filters and sort order are in the URL.
   Task details include scheduling decisions and a timeline of recent events. Both transfer views estimate the finish of
-  the current batch using its last progress sample. Later batches have no known total.
+  the current batch using its last progress sample. Later batches have no known total. The Transfers tab displays recent
+  output for each running job. Expand a row in Transfer history to read its log while the hub retains the job (`JOB_KEEP`).
   The visible page checks for updates every five seconds and checks again on returning to the tab. The header also has
   a manual refresh control. A failed refresh keeps the last successful reading with a warning.
   Run `node sync/test_ui.cjs` with Playwright and Chromium installed for browser tests using local fixtures only.
