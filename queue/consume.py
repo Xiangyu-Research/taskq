@@ -388,8 +388,19 @@ class Worker:
         d = n - r.ooms
         return f"; out of memory: {d} process{'es' if d > 1 else ''} of this job killed by the OOM killer since it started"
 
+    def record_exit(self, cmd, key, *args, token=None):
+        """Retry the same settlement only while the queue confirms this lease."""
+        for attempt in range(3):
+            if self.tq(cmd, key, *args, token=token) == 0:
+                return True
+            if attempt == 2 or token is None or self.tq("beat", key, "--strict", token=token, quiet=True) != 0:
+                break
+        self.exclude(key)
+        say(f"{key}: could not confirm {cmd}; not converting it to an ordinary release")
+        return False
+
     def fail(self, key, why, ran, r=None, token=None):
-        self.tq("release", key, "--failed", why + self.oom_note(r), token=r.token if r else token)
+        self.record_exit("release", key, "--failed", why + self.oom_note(r), token=r.token if r else token)
         if ran >= self.EARLY_FAIL:
             return
         self.fail_at.append(time.time())
@@ -854,9 +865,7 @@ class Worker:
             say(f"done {key}")
         elif rc == X["run_missing"]:
             say(f"{key} has missing inputs and did not start; releasing and recording missing inputs (not a failure, not claimed until they are there)")
-            recorded = self.tq("missing", key, "--why", f"job {self.W} checked before start", token=r.token) == 0
-            if not recorded:
-                self.tq("release", key, token=r.token)
+            self.record_exit("missing", key, "--why", f"job {self.W} checked before start", token=r.token)
             self.exclude(key)
             return
         elif rc == X["run_unreadable"]:

@@ -165,6 +165,15 @@ with patch.object(w, "hooks", return_value=[("gpu_pad", lambda _: False)]), \
     ok("a pad veto returns the claim and delays the next attempt without launching",
        not launch.called and release.call_args.args == ("release", "defer") and release.call_args.kwargs["token"] == "worker-token" and "defer" in w.later)
 
+with patch.object(w, "tq", side_effect=[1, 0, 0]) as calls:
+    ok("missing-input settlement retries the same record after confirmed renewal",
+       w.record_exit("missing", "fixture/key", "--why", "input needed", token="fixture")
+       and [c.args[0] for c in calls.call_args_list] == ["missing", "beat", "missing"])
+with patch.object(w, "tq", side_effect=[1, C.X["lost"]]) as calls, patch.object(w, "exclude") as excl:
+    ok("an unconfirmed failure never becomes an ordinary release",
+       not w.record_exit("release", "fixture/key", "--failed", "fixture", token="fixture")
+       and [c.args[0] for c in calls.call_args_list] == ["release", "beat"] and excl.called)
+
 huge = os.path.join(T, "long.log")
 with open(huge, "wb") as f:
     f.seek(1 << 28)
