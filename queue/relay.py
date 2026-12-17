@@ -914,10 +914,7 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
 
 def submit(name, subs):
     """Start workers as topup decided (the executor type's start) → (messages, failures {problem id: text})."""
-    def run(c):
-        r = RM.rsh(name, c)
-        return r[0], r[1] + r[2]
-    return EX.of(name).start(name, subs, run)
+    return EX.of(name).start(name, subs, lambda c: RM.rsh(name, c))
 
 
 def site_view(name, rs, st):

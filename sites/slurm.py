@@ -302,10 +302,19 @@ def plan(name, rs, run):
     workers = M.workers(name, "gpu")
     if not workers:
         return [], f"no QOS with more than {proto.MIN_LEFT // 60} minutes to claim", {}
+    import refill
+    tq = rs.get("taskq")
     st = status(name, run)
     if st is None:
-        return [], "cannot read job counts", {}
-    return slurm_plan(rs["taskq"], st, conf_, workers[0]) + ({},)
+        subs, why = [], "cannot read job counts"
+    else:
+        subs, why = slurm_plan(tq, st, conf_, workers[0])
+    stuck = {}
+    if (why.startswith("cannot read") and tq and not tq.get("paused")
+            and (refill.unclaimed(tq, "gpu", workers[0]) or training(tq))):
+        label = M.machine(name)["label"]
+        stuck[R.kkey("topup", name, "count-probe")] = alert(f"{label}: {why}; worker submission will retry after the next count read")
+    return subs, why, stuck
 
 
 END_FIELDS = "JobID,State,ExitCode,Submit,End,Elapsed,Reason"
@@ -481,11 +490,19 @@ def start_workers(name, subs, run):
     for q, t, n, k in subs:
         ids, err = [], None
         for _ in range(n):
-            rc, out = run(submit_cmd(name, q, t, k))
+            rc, out, *diagnostic = run(submit_cmd(name, q, t, k))
+            info = "\n".join(diagnostic).strip()
             if rc:
-                err = out[-200:]
+                err = (info or out).strip()[-200:]
                 break
-            ids.append(out.strip().splitlines()[-1])
+            ids_found = [line.strip() for line in out.splitlines()
+                         if re.fullmatch(r"[0-9]+(?:;[a-zA-Z0-9_.-]+)?", line.strip())]
+            if len(ids_found) != 1:
+                err = "submission not confirmed: expected one scheduler receipt"
+                if info:
+                    err += ": " + info[-150:]
+                break
+            ids.append(ids_found[0])
         res.append(dict(qos=q, time=t, n=n, kind=k, ids=ids, err=err))
     return res
 

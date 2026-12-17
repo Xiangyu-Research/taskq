@@ -168,9 +168,9 @@ def worker_cmd(name, w):
 
 def start_worker(name, run, w):
     """Start worker w → (ok, output: its job id or why not); one already running counts as started. run: fn(command) → (exit
-    code, output)."""
-    rc, out = run(worker_cmd(name, w))
-    return rc in (0, proto.EXIT["job_busy"]), out.strip()[-200:]
+    code, stdout, stderr), or (exit code, output) for callers without a separate diagnostic stream."""
+    rc, out, *diagnostic = run(worker_cmd(name, w))
+    return rc in (0, proto.EXIT["job_busy"]), (out + "".join(diagnostic)).strip()[-200:]
 
 
 def stop_worker(name, run, w):

@@ -14,7 +14,7 @@ Every type provides (run: fn(command) -> (exit code, output), run on that machin
   plan(name, rs, run)          -> (subs, why none, {problem id: alert}): workers to start this pass, the only place that decides
                                how many (relay.topup); the alerts are for earlier workers that failed
   describe(sub)                -> one sub in words (taskq plan)
-  start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit)
+  start(name, subs, run)       -> (messages, {problem id: alert}): start subs (relay.submit); run returns exit code, stdout and stderr separately
   job_ends(name, rs, known, run, now)
                                -> dict(known, ends, running): the worker jobs that ended since the last pass, how, and which
                                tasks they held (known: what the last call returned, kept by the hub; relay.job_fate); a type

@@ -644,6 +644,14 @@ def main():
         res = SL.start_workers("site-slurm2", [("long", "1", 3, "gpu"), ("normal", "1", 1, "gpu")], fake)
         assert [r["ids"] for r in res] == [[], []] and res[0]["err"] == "QOSMaxSubmitJobPerUserLimit" and len(fake.calls) == 2
         ok("slurm.start_workers: a submit error stops that QOS and moves on to the next")
+        for missing in ("", "no receipt", "4712\n4713"):
+            outputs = iter([(0, "4711;cluster-a\n", "warning"), (0, missing, "check scheduler"),
+                            (0, "4811\n", "")])
+            res = SL.start_workers("site-slurm2", [("long", "1", 5, "gpu"), ("normal", "1", 1, "gpu")],
+                                   lambda _: next(outputs))
+            assert res[0]["ids"] == ["4711;cluster-a"] and "submission not confirmed" in res[0]["err"], res
+            assert res[1]["ids"] == ["4811"] and not res[1]["err"], res
+        ok("slurm.start_workers: receipts come only from stdout; missing or ambiguous success keeps prior IDs and next QOS")
         assert not any(hasattr(SL, f) for f in ("ensure_workers", "jobs", "sbatch_cmd"))
         import refill
         assert "slurm_plan(" in inspect.getsource(SL.plan) and "resident_plan(" in inspect.getsource(RS.plan)

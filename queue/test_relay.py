@@ -196,7 +196,12 @@ def test_slurm_topup_ready():
     assert subs == [] and "full" in why
     subs, why, _ = relay.topup(NAME, dict(taskq=dict(enabled=True, tasks=[])), run=probe(f"QOS|{q}|10|0|0\n"))
     assert subs == [] and "no GPU tasks in the queue" in why
-    assert relay.topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down")) == ([], "cannot read job counts", {})
+    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=lambda n, c: (1, "", "ssh down"))
+    assert not subs and why == "cannot read job counts" and f"topup:{NAME}:count-probe" in alerts
+    subs, why, alerts = relay.topup(NAME, dict(taskq=two), run=probe("QOS|other|10|0|0\n"))
+    assert not subs and "cannot read the job count" in why and f"topup:{NAME}:count-probe" in alerts
+    assert relay.topup(NAME, dict(taskq=two), run=probe(f"QOS|{q}|10|0|0\n"))[2] == {}
+    assert relay.topup(NAME, dict(taskq=dict(tasks=[])), run=probe(""))[2] == {}
     ok("Slurm executor (site-slurm2): with tasks, fill the quota (to build queue time); submit nothing when full, without tasks, or when job counts cannot be read")
     limits = jobs_qos(NAME, gpu={q: ("3-00:00:00", 1)})
     with mpatch(NAME, jobs=limits):
@@ -1551,8 +1556,9 @@ def test_adapters_in_relay():
     rs = relay.parse_sched(NAME, dict(sched_raw="101|w|RUNNING|1:00|long|n1\n"))
     assert rs["jobs"] is None and rs["squeue"] == [["101", "w", "RUNNING", "1:00", "long", "n1"]]
     seen = []
-    with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (seen.append((name, cmd)), (0, "4870\n", ""))[1]):
+    with patched(RM, rsh=lambda name, cmd, input=None, timeout=300: (seen.append((name, cmd)), (0, "4870\n", "scheduler warning" if "sbatch" in cmd else ""))[1]):
         msgs, stuck = relay.submit(NAME, [("long", "1:00:00", 2, "gpu")])
+        assert "4870, 4870" in msgs[0] and "scheduler warning" not in msgs[0]
         assert not stuck and len(seen) == 2 and all(re.search(r"sbatch --parsable -J \S+ --qos=long --time=1:00:00 --chdir=", c) for _, c in seen), seen
         assert all(c.startswith(f"R={relay.R.q(RM.root(NAME))}; ") for _, c in seen), seen
         seen.clear()
