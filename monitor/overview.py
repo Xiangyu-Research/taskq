@@ -89,16 +89,21 @@ def build(s, relay=None, *, progress_only=False):
     queue = list((q or {}).get("tasks") or [])
     qt = {t["key"]: t for t in queue}
     seen = [n for n in M.MACHINES if n in (s.get("ok") or {})]
-    sites = HS.sites() if relay is None else {r.get("name") or lab: r for lab, r in relay.items()}
     if relay is None:
+        sites, _site_errors = HS.view_sites()
         relay = relay_sources(now.timestamp(), sites)
+    else:
+        sites = {r.get("name") or lab: r for lab, r in relay.items()}
+        _site_errors = {}
+
     # Keep machine and relay separate even if both use the same label.
     srcs = s.get("src") or {}
     sources = [dict(srcs[n], name=n, label=M.label(n), kind="machine", time=None) for n in seen if n in srcs]
     sources.extend(dict(r, label=r.get("label") or name, kind="relay") for name, r in relay.items())
     db = H.PR.open_db(write=False)
     definitions = S.all_tasks(queue)
-    words = TS.compute(queue, sites, events.stored(db), now, definitions)
+    claim_sites = HS.site_claim_views(sites, _site_errors)
+    words = TS.compute(queue, claim_sites, events.stored(db), now, definitions)
     if not progress_only:
         rank = TS.ranks(queue)
         index = part_index(sources, {proto.safe(k) for k in words})
@@ -108,7 +113,7 @@ def build(s, relay=None, *, progress_only=False):
         x = qt.get(key)
         src, f = best_copy(sources, key)
         # The best historical copy need not be the worker running this claim.
-        current = TS.claim_snapshot(x, sites, now) if TS.claim_site(x) else f
+        current = TS.claim_snapshot(x, claim_sites, now) if TS.claim_site(x) else f
         pg = S.progress_of(current)
         total, epochs, eta = pg["total"], pg["epochs"], pg["eta"]
         if progress_only:
@@ -134,7 +139,7 @@ def build(s, relay=None, *, progress_only=False):
             word=words[key]["word"], where=words[key]["where"], since=words[key]["since"]))
     if progress_only:
         return tasks
-    machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n),
+    machines = [dict(name=n, label=M.label(n), scheduler=M.MACHINES[n].get("scheduler"), ok=bool(s["ok"].get(n)), why=(s.get("why") or {}).get(n) or _site_errors.get(n),
                      gpus=(s.get("gpus") or {}).get(n, []), jobs=jobs_view((s.get("jobs") or {}).get(n))) for n in seen]
     src_info = [dict(name=r.get("name"), label=r["label"], kind=r["kind"], time=r.get("time")) for r in sources]
     probs, checked = H.PR.problems(db)
@@ -149,8 +154,9 @@ def text(o):
     """For people: one line per machine, one per task."""
     lines = [f"{o['now']}, hub {o['hub']}, hub queue {'enabled' if o['queue']['enabled'] else 'disabled' if o['queue']['readable'] else 'unreadable'}"]
     for m in o["machines"]:
+        health = ("reachable" if m["ok"] else "unreachable") + (f" ({m['why']})" if m.get("why") else "")
         g = ", ".join(f"GPU {x['gpu']} {x['util']}%" for x in m["gpus"]) or "-"
-        lines.append(f"  {m['label']:<10} {'reachable' if m['ok'] else 'unreachable ' + (m['why'] or '')}  {g}")
+        lines.append(f"  {m['label']:<10} {health}  {g}")
     lines.append(f"{'key':<44} {'state':<8} {'progress':>8}  {'where':<10} eta")
     for t in o["tasks"]:
         st = t["word"]

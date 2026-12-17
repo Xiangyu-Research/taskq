@@ -48,7 +48,8 @@ def read_local(now, full=(), *, history=True, snapshot=None):
     if not TS.queue_readable(queue):
         queue = None
     db = PR.open_db(write=False)
-    data = dict(queue=queue, relay=HS.sites(), stored=events.stored(db))
+    relay, site_errors = HS.view_sites()
+    data = dict(queue=queue, relay=relay, site_errors=site_errors, stored=events.stored(db))
     if not history:
         return dict(data, checked=PR.D.get_meta(db, "checked"))
     import experiments
@@ -252,14 +253,17 @@ def build(d, now):
     [dict(id, text, since, more)]; machines: [dict(name, label, paused, read, age, stale, count, slots, jobs,
     held, running)] with held [dict(key, why, since)] and running the task rows; tasks: taskstate.compute."""
     q = d["queue"]
-    relay = d["relay"]
-    tasks = task_rows(d, now)
+    relay, site_errors = HS.site_views(d["relay"], d.get("site_errors"))
+    tasks = task_rows(dict(d, relay=HS.site_claim_views(relay, site_errors)), now)
     by_machine = defaultdict(list)
     for t in tasks.values():
         if t["where"]:
             by_machine[t["where"]].append(t)
     machines = []
     attention, by_cause = [], {}
+    for n, reason in sorted(site_errors.items()):
+        if n in M.MACHINES and not M.paused(n):
+            attention.append(dict(id=f"siteview:{n}", text=f"{M.label(n)}: {reason}", since=None, more=[]))
     if q and "store_at" in q:
         at = q["store_at"]
         if not at or now.timestamp() - at >= P.SITE_FRESH:
@@ -293,8 +297,6 @@ def build(d, now):
                                       text=f"{k} on {M.label(n)}: past its estimated finish ({t['eta']:%m-%d %H:%M}){last}"))
         slots = sum(w.get("slots") or 1 for w in M.workers(n)) if getattr(X.get(M.MACHINES[n].get("scheduler")), "RESIDENT", False) else None
         squeue = r.get("squeue")
-        if squeue is not None:  # older saved snapshots can contain incomplete scheduler rows
-            squeue = [j for j in squeue if isinstance(j, (list, tuple)) and len(j) >= 6 and j[2]]
         jobs = [j[2] for j in squeue or []]
         machines.append(dict(name=n, label=M.label(n), paused=M.paused(n), read=r.get("time"), age=age if r else None,
                              stale=not r or age >= proto.SITE_FRESH,

@@ -76,6 +76,56 @@ def sites():
         return {n: json.loads(b) for n, b in db.execute("SELECT name, body FROM site")} if db else {}
 
 
+def view_sites():
+    """Individual records for status displays, with unknown records kept separate.
+
+    Scheduling readers keep using sites(); a failed display row must not become
+    affirmative executor state.
+    """
+    records, errors = {}, {}
+    with _db() as db:
+        rows = db.execute("SELECT name, body FROM site") if db else ()
+        for name, body in rows:
+            try:
+                records[name] = json.loads(body)
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                errors[name] = "site snapshot cannot be decoded"
+    return site_views(records, errors)
+
+
+def site_views(records, errors=None):
+    """Validate view shapes without disrupting the valid sites in the same scan."""
+    views, opened = {}, dict(errors or {})
+    for name, r in records.items():
+        at = r.get("time") if isinstance(r, dict) else None
+        if not (type(at) in (int, float) and 0 < at < 100_000_000_000):
+            opened[name] = "site snapshot time is missing or invalid"
+            continue
+        r = dict(r)
+        tasks = r.get("tasks")
+        if tasks is not None and (not isinstance(tasks, dict) or any(not isinstance(f, dict) for f in tasks.values())):
+            opened[name] = "site task snapshot is unavailable"
+            continue
+        if (hold := r.get("held")) is not None and (not isinstance(hold, dict) or any(not isinstance(h, dict) for h in hold.values())):
+            r["held"] = {}
+            opened[name] = "site held-task details are unavailable"
+        if (jobs := r.get("squeue")) is not None and (not isinstance(jobs, list) or any(
+                not isinstance(j, (list, tuple)) or len(j) < 6 or not isinstance(j[2], str) or not j[2] for j in jobs)):
+            r["squeue"] = None
+            opened[name] = "site scheduler job counts are unavailable"
+        if (logs := r.get("seglogs")) is not None and (not isinstance(logs, list) or any(
+                not isinstance(x, dict) or not isinstance(x.get("name"), str) for x in logs)):
+            r["seglogs"] = []
+            opened.setdefault(name, "site part-log index is unavailable")
+        views[name] = r
+    return views, opened
+
+
+def site_claim_views(views, errors):
+    """Mark only unavailable task snapshots, not incomplete job/log extras."""
+    return {**{n: {"unavailable": True} for n in errors if n not in views}, **views}
+
+
 def nodes_restricted(name):
     """Remember a Slurm access denial across passes and bundle changes for this executor."""
     with _db() as db:

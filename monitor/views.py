@@ -76,7 +76,7 @@ def machine_head(doc, m):
     c = m["count"].get
     run = sum(c(w, 0) for w in ACTIVE)
     bits = [f"running {run}"]
-    if m["slots"] is not None:
+    if m["slots"] is not None and not m.get("stale"):
         bits.append(f"free {max(0, m['slots'] - run)}/{m['slots']}")
     if m["jobs"] is not None:
         bits.append(f"jobs {m['jobs']['running']} running, {m['jobs']['queued']} queued")
@@ -99,10 +99,21 @@ def summary(doc):
     out = [f"taskq  {stamp(now)}   {head}", f"as of the pass at {stamp(doc['checked'])}"]
     out += attention_lines(doc)
     out += ["", "Machines"]
+    shown = set()
     for m in doc["machines"]:
         out.append(machine_head(doc, m))
-        out += [task_line(doc, t) for t in m["running"]]
+        for t in m["running"]:
+            if t["key"] not in shown:
+                out.append(task_line(doc, t))
+                shown.add(t["key"])
         out += [f"    held: {h['key']} ({h['why']})" for h in m["held"]]
+    other = []
+    for t in doc.get("running") or []:
+        if t["key"] not in shown:
+            other.append(task_line(doc, t, where=True))
+            shown.add(t["key"])
+    if other:
+        out += ["", "Running outside the listed executors", *other]
     hours = doc["window"] // 3600
     if doc["soon"]:
         out += ["", f"Due in the next {hours} hours ({len(doc['soon'])})"]

@@ -52,7 +52,7 @@ queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claime
 relay = {"site-res": dict(time=NOW.timestamp() - 600, label="res", tasks={RUN: train(500), WAIT: dict(state="free", runs=[])}, squeue=None, held={}),
          "site-slurm": dict(time=NOW.timestamp() - 600, label="Slurm",
                             tasks={LATE: train(500, last=NOW - timedelta(hours=10)), BACK: dict(state="done", runs=[])},
-                            squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"], ["3"]],
+                            squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"]],
                             bundle="b2", held={HELD: dict(bundle="b2", err="the spec is missing fields res", since=(NOW - timedelta(hours=3)).timestamp())}),
          "site-slurm2": dict(time=NOW.timestamp() - 5 * 3600, label="Slurm2", tasks={}, squeue=[], held={})}
 probs = [dict(id="site:x", msg="m", plain="something broke", level="normal", kind="site", first=1, active=True, notified=None),
@@ -292,6 +292,40 @@ for attention in ([], S["attention"]):
             ok("text problems retain known alerts but do not claim an unreadable queue is healthy",
                rc == 1 and "list may be incomplete" in text and "Nothing needs you" not in text
                and (not attention or "something broke" in text))
+
+# Local Hub and unidentified jobs still appear in the normal running listing.
+visible = next(t for m in S["machines"] for t in m["running"])
+local_task = dict(visible, key="hub-only-running", where="hub")
+unknown_task = dict(visible, key="unidentified-running", where=None)
+summary_doc = dict(S, running=[visible, local_task, unknown_task])
+section = V.summary(summary_doc).split("Progress (done / all)", 1)[0]
+ok("summary lists each globally running task once, including Hub and unknown owners",
+   section.count(local_task["key"]) == section.count(unknown_task["key"]) == 1
+   and "Running outside the listed executors" in section
+   and "Running outside the listed executors" not in V.summary({k: v for k, v in S.items() if k != "running"}))
+
+broken_sites = {
+    "site-res": dict(tasks=relay["site-res"]["tasks"]),  # historical record missing its timestamp
+    "site-slurm": dict(time=NOW.timestamp(), tasks={}, squeue=[["broken"]]),
+}
+health = SU.build(dict(d, relay=broken_sites), NOW)
+probes = {m["name"]: m for m in health["machines"]}
+site_alerts = {a["id"]: a["text"] for a in health["attention"]}
+ok("a missing site timestamp and a malformed scheduler row are separate unknowns, never an all-clear or zero jobs",
+   probes["site-res"]["read"] is None and probes["site-res"]["stale"] and probes["site-slurm"]["jobs"] is None
+   and health["tasks"][RUN]["word"] == SU.P.TASK_WORDS["unobserved"]
+   and "time is missing" in site_alerts["siteview:site-res"]
+   and "job counts are unavailable" in site_alerts["siteview:site-slurm"])
+from contextlib import nullcontext
+with patch.object(SU.HS, "_db", return_value=nullcontext(type("DisplayDB", (), {"execute": lambda self, query: [
+        ("site-res", '{"time":123,"tasks":{}}'), ("site-slurm", "{not a snapshot") ]})())):
+    decoded, rejected = SU.HS.view_sites()
+ok("a corrupt stored row is identified without discarding valid rows from other sites",
+   "site-res" in decoded and "site-slurm" not in decoded and "cannot be decoded" in rejected["site-slurm"])
+
+isolated = SU.build(dict(d, relay=dict(broken_sites, **{"site-res": relay["site-res"]})), NOW)
+ok("an unreadable scheduler row does not hide valid task activity from a healthy site",
+   any(t["key"] == RUN for m in isolated["machines"] if m["name"] == "site-res" for t in m["running"]))
 
 # events.transitions: changes into done / failed within the window, first records are not changes
 db = D.connect(create=True)

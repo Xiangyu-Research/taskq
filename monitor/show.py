@@ -65,7 +65,7 @@ def gather(key, q=None, rows=None, *, queue_ok=True):
     x = next((t for t in q if t["key"] == key), None)
     db = PR.open_db(write=False)
     if rows is None:
-        rows = TS.compute(q, HS.sites(), events.stored(db) if db else set(), datetime.now())
+        rows = TS.compute(q, HS.site_claim_views(*HS.view_sites()), events.stored(db) if db else set(), datetime.now())
     w = rows.get(key)
     if x is None and w is None:
         return None

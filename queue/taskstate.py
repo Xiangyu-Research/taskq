@@ -81,6 +81,8 @@ def claim_site(task):
 
 
 def stale_observation(site, now):
+    if isinstance(site, dict) and site.get("unavailable"):
+        return True
     seen = (site or {}).get("time") if isinstance(site, dict) else None
     return isinstance(seen, (int, float)) and now.timestamp() - seen >= P.SITE_FRESH
 
