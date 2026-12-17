@@ -12,6 +12,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -300,7 +301,10 @@ def setup_common():
     py = numpy_python()
     os.makedirs(os.path.join(VENV, "bin"))
     for n in ("python3", "python"):
-        os.symlink(py, os.path.join(VENV, "bin", n))
+        # A symlink outside the selected venv loses its pyvenv.cfg and numpy.
+        launcher = os.path.join(VENV, "bin", n)
+        wb(launcher, f'#!/bin/sh\nexec {shlex.quote(py)} "$@"\n')
+        os.chmod(launcher, 0o755)
     wb(os.path.join(VENV, "bin", "activate"), f'export PATH="{VENV}/bin:$PATH"\n')
     toy_env()
     J.start = hub_start
@@ -1326,12 +1330,14 @@ def step_slurm_interrupt(number, cause):
     local = Path(SR, proto.ROOT["data"], out)
     checkpoint = local / "ckpt_02.json"
     fail = Path(SR, proto.ROOT["queue"], proto.QUEUE["failtail"], proto.safe(key))
-    check()  # stage only; topup does not see this observation yet
     if cause == "lost":
+        # Reserve the short job before a pass can refill all available QOS slots.
         cmd = SL.submit_cmd(NAME, "gpu", "00:10:00", "gpu")  # 10 min < MIN_LEFT
         rc, output, err = RM.rsh(NAME, cmd)
         step("a job with a short time limit is submitted by hand", rc == 0 and output.strip().isdigit(), (rc, output, err))
         jid = int(output.strip().splitlines()[-1])
+    check()
+    if cause == "lost":
         slurm_start(jid)
         slurm_wait(jid, 60)
         log, rq = slurm_output(jid), remote_tasks().get(key) or {}
