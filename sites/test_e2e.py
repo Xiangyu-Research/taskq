@@ -1440,9 +1440,9 @@ def setup_store():
     wb(os.path.join(SD, "e2e/d1/a.txt"), SRC_TXT)
     root = os.path.join(SD, "e2e/work")
     toml = ""
-    for folder, mode in (("code", "ro"), ("d1", "ro"), ("r", "rw")):
-        os.makedirs(os.path.join(SD, "e2e", folder), exist_ok=True)
-        toml += f'[[mounts]]\nsource="../{folder}"\ntarget="{folder}"\nmode="{mode}"\n'
+    for workdir, mode in (("code", "ro"), ("d1", "ro"), ("r", "rw")):
+        os.makedirs(os.path.join(SD, "e2e", workdir), exist_ok=True)
+        toml += f'[[mounts]]\nsource="../{workdir}"\ntarget="{workdir}"\nmode="{mode}"\n'
     for cmd in ("python3 code/toy.py --data d1 --out r/s1",
                 "python3 code/total.py r/s1/result.json > r/a.part && echo ok > r/keep.txt",
                 "cat r/a.part r/keep.txt > r/use.txt && rm r/a.part"):

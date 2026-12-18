@@ -111,7 +111,8 @@ AGENT_LITERALS = {"boot id"}
 
 class ProtoAlone(unittest.TestCase):
     def test_dry_run(self):
-        for command in ("add", "submit"):
+        self.assertIsNone(proto.hub_command("add", ["step"]))
+        for command in ("submit",):
             for flag in ("-n", "--dry-run"):
                 self.assertEqual(proto.hub_command(command, ["step", flag]), "read")
                 self.assertEqual(proto.hub_command(command, ["step", "--", flag]), "change")

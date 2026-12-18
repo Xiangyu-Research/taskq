@@ -120,7 +120,8 @@ ok("relay_remote.op: an operation the bundle there lacks -> RuntimeError with si
 for d in ("queue", "data"):  # an executor root as setup leaves it
     os.makedirs(os.path.join(ROOT, proto.ROOT[d]))
 open(os.path.join(ROOT, proto.ROOT["queue"], "tasks.jsonl"), "w").close()
-sp = S.sendable(S.resolve("command", dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
+from testdata.sample import step  # noqa: E402
+sp = S.sendable(step(dict(key="ssh/a", cmd="echo 'hi there' > out.txt", env="base", out="out/ssh", done="out.txt",
                                           device="cpu")))
 r1 = RM.rtq(NAME, "add --nice 0 --spec-stdin", input=json.dumps(sp))
 r2 = RM.rtq(NAME, "status --json")

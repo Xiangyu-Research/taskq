@@ -44,9 +44,9 @@ def submit(count=5, nice=50, steps=1):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for i in range(count):
-            folder = root / f"run-{i}"
-            folder.mkdir()
-            (folder / "pipeline.toml").write_text('[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n' * steps)
+            workdir = root / f"run-{i}"
+            workdir.mkdir()
+            (workdir / "pipeline.toml").write_text('[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n' * steps)
         rc = ws.submit(["--nice", str(nice), str(root)])
         assert rc == 0
     return [t["key"] for t in taskq.read_tasks()]
