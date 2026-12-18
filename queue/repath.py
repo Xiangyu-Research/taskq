@@ -71,6 +71,13 @@ def rewrite_definition(value, paths, identities):
             changed += count
     if isinstance(value.get("key"), str) and (key := identities(value["key"])):
         out["key"], changed = key, changed + 1
+    if isinstance(value.get("mounted"), dict):
+        mounts = []
+        for m in value["mounted"]["mounts"]:
+            src = paths(m["source"])
+            changed += int(src is not None)
+            mounts.append(dict(m, source=src or m["source"]))
+        out["mounted"] = dict(value["mounted"], mounts=mounts)
     for name in ("params", "fetch"):
         if name in value:
             out[name], count = rewrite_definition(value[name], paths, identities)
@@ -125,6 +132,8 @@ class OutputPaths:
             except ws.WsError as e:
                 self.blockers.append(str(e))
                 return
+            if old.get("mounted") or (old.get("params") or {}).get("mounted"):
+                out = ws.mounted_copy((spec or params)["key"])
             self.changed[root] = out
             for item in (params, spec, (spec or {}).get("params")):
                 if item is not None:

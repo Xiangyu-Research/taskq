@@ -54,7 +54,7 @@ The optional `~/.taskq/runtime/settings.json` selects files to include in execut
 
 Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS,
-SPEC_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS, PIPELINE_MOUNT_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
+SPEC_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS and PIPELINE_MOUNT_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
 Fields marked `strs` accept a single string as a one-item list. The loader normalizes both forms before use.
 Changes in the machine table or specs outside the project also invalidate the bundle cache. The bundle uses the same files
 that determined the cache key.
@@ -642,80 +642,11 @@ Repeat `--mount` and `--after` as needed. Optional flags include `--name`, `--en
 `--memory-gb`, `--vram-gb`, `--nice` and `-n`. Only declared files reach the executor.
 The hub keeps the frozen plan and creates bookkeeping under its state directory at staging.
 
-### Whole-workspace pipelines using cmd
-
-`taskq submit DIR` and `taskq submit DIR/pipeline.toml` use the same task keys and markers.
-`taskq submit DIR/trial.toml` takes the containing directory as the workspace and uses `trial.toml@N` as its step token.
-Two files in one directory share data, so only one can be active at a time. Use `taskq patch DIR/trial.toml` for its running step.
-
-Optional `[params]` scalars are shared. Arrays expand into combinations in declaration order. The steps run serially
-for each combination. Use `{seed:q}` for a shell-quoted value. Trailing `gather = true` steps run once with
-`{seed_list}` holding the values separated by spaces. A step's `after` can name earlier steps. The top-level
-`after` waits for other workspaces or named pipeline files.
-
-A workspace is a dir on the hub's disk with a pipeline file `pipeline.toml` at its top: an optional `label` and one `[[step]]` table per
-step, in order, each with its commands (`cmd`, run one after another with bash; the first that exits non-zero fails the step), and
-optionally `env` (none: the commands run in the worker's own shell), `vars`, `device`, `res`, `place`, `out_gb`, `name`, `quiet_min`, `hours` and `resumable` (WS_FIELDS and WS_STEP_FIELDS; `vars` and the last three as
-in a recipe, and `taskq submit` warns at once when `hours` is above every allowed executor's job time limit and the step is not resumable), and an optional top-level `after` (below). A step gets neither `task_vars` nor `task_unset` (they are a project's settings). `taskq submit <dir> [--nice N] [-n]` reads it on
-the hub and queues one step at a time: each step is one task in the hub queue (recipe `ws`, key = the workspace's real path without the
-leading `/`, then `@` and the step number from 1). It starts at the first step whose done marker `.taskq/done/<step>` is missing in the
-workspace, and refuses a workspace with a step in the hub queue that is not done, or with every step done. A step without `out_gb` gets
-the workspace's size with a little headroom. A step's `env` may name an env file in the workspace instead of an env (`env = "environment.yml"`, ending in
-`.yml` / `.yaml`, in the format of the env descriptions below); see Envs from a workspace's env file.
-
-`<dir>` becomes its real path (links resolved) where the command is typed, and when the command runs in the hub's container ("Commands
-on the hub"), the container refuses a dir that is not the same dir there, naming the dirs mounted into it ("the hub does not see ...").
-A dir without a pipeline file is queued in one command: `taskq submit <dir> --cmd "<command>" [--cmd ...] [--gpu] [--env <name>]
-[--hours N] [--place <machine>] [--var NAME=value]` writes a one-step `pipeline.toml` from these flags (`-n`: only shows it), then
-queues it as usual. With `--cmd` it refuses a dir that has a pipeline file and never overwrites it; without `--cmd` these flags are
-refused (the pipeline file says how the steps run). For example `taskq submit . --cmd "python train.py" --gpu --env torch`.
-
-Submission saves all steps and their dependency counts together with the first queued task. The hub sends a copy
-of the workspace to the executor and accepts its completion marker last during fetch. The next step inherits
-the previous step's priority and uses the saved command and environment. Its disk allowance accounts for the
-current size of the directory. Editing the pipeline file cannot change a submitted step. File changes can still
-be sent with `taskq patch` and retain the normal conflict checks.
-
-What a workspace may hold: readable regular files, dirs and links, and no whitespace, control characters, `*`, `?` or `[` in its
-names; its own path has none of these or braces, and it is not the store's data dir or a dir directly in it. `taskq show <key>` prints
-a step's commands; `taskq status` shows "<label>, step i/n" next to it. Its Progress counts
-workspace steps by dir, not by label: rows start one level below the common parent of all workspace dirs, and the row with most
-tasks is split into the level below while the rows stay within `SUMMARY_DIRS` (`queue/taskstate.py`). `taskq status <words>`
-matches labels as well as keys and counts the matches per dir holding their workspaces. Other steps of a single task that is done
-or not queued yet share one "other steps" row at the end; one with a task running, waiting, failed or otherwise unfinished keeps its
-own.
-
-A link inside the workspace can refer to another readable file or dir in the same workspace. The target must exist and cannot
-be a parent of the link or under `.taskq`. The executor recreates the link inside its copy. An external link must point to
-a readable file or dir outside the workspace, away from any ancestor of the workspace, and cannot point to the
-store's data dir or a path directly in it; a hidden path (any part starting with `.`) or one holding the home dir is never sent. What it points to (its real path) goes to that path's own place on the executor,
-`R/data/<exec_rel>` (the same rule as the workspace dir), like any input: once per executor, shared by the tasks there, skipped when
-size and mtime match, and cleaned up through cold (a linked dir is a view). The copy gets a link at the same place pointing there
-(site_ops `ws_links`, after `place`: an executor whose bundle lacks it fails the stage, which is retried). Fetch keeps the links the workspace sent and can bring back a new link within the copy.
-It refuses a result that puts a file or dir where
-a link was sent or would write or delete through a link of the workspace dir. When what a link points to changed on the store while
-another unfinished task on that executor still reads the old version, the stage is held until that task is done (relay state `in_use`;
-`taskq show` says by which task).
-
-`after` lists workspace dirs (relative to this one, or absolute) that must have every step done before any step of this one is sent; a
-link into another workspace (the nearest dir above its target with a pipeline file, recorded in `.taskq/linked.json` when a step is
-queued or staged) adds that workspace the same way. The hub sends no step while one of them has steps left or its last copy is still
-on an executor; `taskq show` and `taskq plan` say "waiting for <dir> (k/n steps done)", or which of its steps failed (the waiting one
-stays held until that is fixed). `taskq submit` refuses an `after` entry that is not another workspace and a cycle through after and
-links.
-
-A workspace fetch includes user files ending in `.tmp`. It waits for an executor bundle that can confirm a complete listing.
-The store checks the sent list and the local versions again before applying downloads or deletions. A concurrent edit stops
-the merge so the next attempt can plan again. A different existing conflict copy must be moved aside first.
-
-`taskq patch <dir> [file...] [-n]` sends the files changed in the workspace since its current step went out (against
-`.taskq/sent.json`, the list its copy was sent with), or only the named files or dirs, into that step's copy: the store pushes them
-under the copy's `.taskq/in`, then the executor's `ws_patch` moves each into place under its lock, except a file whose version in the
-copy is no longer the one sent (the step changed it: kept and named); a file the copy already has in that version is not sent again.
-The sent list then records the new versions, so these files come back without side files, and the task's events record the patch. A
-file deleted in the workspace stays in the copy. The executor rechecks the step and its queue entry under the lock before applying a patch. A step that has finished there is not patched; a running one keeps what it has read
-already (`taskq stop`, then `taskq resume` starts it again); a failed one runs with the new files on `taskq retry`. An executor whose
-bundle has no `ws_patch` yet refuses, and the command says to try again once it has switched bundle.
+Submitting a pipeline.toml file is equivalent to submitting its directory.
+An explicitly named TOML file in the same directory has its own task keys.
+Only one pipeline in a directory may be active at a time.
+The hub freezes the plan at submission and starts at the first incomplete step.
+Keep files stable until staging finishes. Use taskq patch for deliberate changes to a staged copy.
 
 ### Store and site_ops
 

@@ -165,28 +165,6 @@ PIPELINE_RESOURCE_FIELDS = {
     "vram_gb": ("int+", None, "minimum GPU memory in GB"),
 }
 
-WS_FIELDS = {
-    "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
-    "step": ("steps", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
-    "after": ("strs", [], "workspace dirs or pipeline files (relative to this dir, or absolute) that must finish before this pipeline is sent"),
-    "params": ("dict", {}, "template parameters: scalars and arrays, one run of the steps for every combination of array values"),
-}
-WS_STEP_FIELDS = {
-    "cmd": ("strs", REQUIRED, "commands run one after another with bash in the workspace's copy on the executor; the step fails at the first that exits non-zero"),
-    "env": ("strs", [], "env name (one or several: the worker must have all, the first is activated), or an env file in the workspace (.yml / .yaml, an env spec); none = the worker's own shell"),
-    "device": _DEVICE,
-    "vars": ("strmap", {}, "env vars for its commands; values may use {data} (the executor's data dir), as a recipe's vars"),
-    "res": _RES,
-    "place": _PLACE,
-    "out_gb": ("num?", None, "GB the step adds to the workspace's copy; a machine needs room for the copy and this; None = 0"),
-    "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
-    "after": ("strs", [], "prerequisites by name; each must be an earlier step in this pipeline"),
-    "gather": ("bool", False, "run once after all parameter combinations; gather steps must come last"),
-    "progress": SPEC_FIELDS["progress"],
-    **_TIME,
-}
-
-
 def strings(v):
     """One string is one item, including when it contains path separators."""
     return [v] if isinstance(v, str) else list(v or ())
@@ -213,8 +191,6 @@ TABLES = {  # taskq machines fields prints these
     "PIPELINE_MOUNT_FIELDS": "mounted pipeline directories and files",
     "PIPELINE_STEP_FIELDS": "mounted pipeline steps",
     "PIPELINE_RESOURCE_FIELDS": "resources for one step",
-    "WS_FIELDS": "a workspace's pipeline file (default pipeline.toml at the top of the workspace dir)",
-    "WS_STEP_FIELDS": "the steps of a pipeline file ([[step]] tables)",
 }
 
 

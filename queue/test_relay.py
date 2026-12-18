@@ -2418,8 +2418,8 @@ def test_ws_waits():
     already claimed but not yet over there is handed back with the reason."""
     import ws as WS
     a, b = os.path.join(T, "wait_ws", "a"), os.path.join(T, "wait_ws", "b")
-    TN.wb(os.path.join(b, proto.WS_FILE), b'[[step]]\ncmd = "x"\nenv = "e"\n')
-    TN.wb(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncmd = "x"\nenv = "e"\n')
+    TN.wb(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "e"\n')
+    TN.wb(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "e"\n')
     ka = WS.key_of(os.path.realpath(a), 1)
     why = f"waiting for {os.path.realpath(b)} (0/1 steps done; none of its steps is in the hub queue)"
 

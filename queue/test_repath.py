@@ -48,8 +48,8 @@ W = os.path.join(OLD, "proj", "w1")
 os.makedirs(os.path.join(OLD, "inputs"))
 open(os.path.join(OLD, "inputs", "in.txt"), "w").write("x")
 os.makedirs(os.path.join(W, "sub"))
-open(os.path.join(W, P.WS_FILE), "w").write('label = "demo"\n[[step]]\ncmd = "a"\nenv = "e1"\ndevice = "cpu"\n'
-                                           '[[step]]\ncmd = "b"\nenv = "e1"\ndevice = "cpu"\n')
+open(os.path.join(W, P.WS_FILE), "w").write('name = "demo"\n[[mounts]]\nsource="../../inputs"\ntarget="shared"\nmode="ro"\n[[step]]\ncommand = "a"\nenv = "e1"\n'
+                                           '[[step]]\ncommand = "b"\nenv = "e1"\n')
 os.symlink(os.path.join(OLD, "inputs", "in.txt"), os.path.join(W, "sub", "abs.txt"))
 os.symlink("../../../inputs/in.txt", os.path.join(W, "sub", "rel.txt"))
 
@@ -208,7 +208,7 @@ with D.tx(d):
     D.set_meta(d, ws.plan_key(W2), dict(ws.saved(W2), needs={}))
 q = queue()
 ok(f"--apply: the steps' keys and params name NEW ({rc} {out} {sorted(q)})",
-   rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == f"{P.ABS}/{W2.lstrip('/')}")
+   rc == 0 and sorted(q) == [N1, N2] and q[N1]["params"]["ws"] == W2 and q[N1]["params"]["out"] == ws.mounted_copy(N1))
 ok("the frozen plan follows the workspace", ws.saved(W) is None and ws.saved(W2)["steps"][1]["key"] == N2
    and ws.saved(W2)["steps"][1]["params"]["ws"] == W2)
 ok("--apply: progress, stored, mark and intent follow the key; the intent's path too",
@@ -232,7 +232,7 @@ ok(f"run again: nothing to change ({rc} {out.strip()})", rc == 0 and "nothing to
 tree = NEW
 for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.join(TOP, "outside")):
     root = os.path.join(dest, "proj", "w1")
-    expected = ws.exec_rel(root, DATA)
+    expected = ws.mounted_copy(ws.key_of(root, 1))
     os.rename(tree, dest)
     if dest.endswith("second"):
         other = os.path.join(TOP, "unrelated")
@@ -251,8 +251,9 @@ for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.
             for k, p, s in db().execute("SELECT key, params, spec FROM task")]
     plan = ws.saved(root)
     ok(f"repath to {expected}: task, nested params and every frozen step agree",
-       rc == 0 and len(disk) == 2 and all(p["out"] == sp["out"] == sp["params"]["out"] == expected for p, sp in disk)
-       and all(step["out"] == step["params"]["out"] == expected and step["ws"] == root for step in plan["steps"]), out)
+       rc == 0 and len(disk) == 2 and all(p["out"] == sp["out"] == sp["params"]["out"] == ws.mounted_copy(p["key"]) for p, sp in disk)
+       and all(step["out"] == step["params"]["out"] == ws.mounted_copy(step["key"]) and step["ws"] == root
+               and step["params"]["mounted"]["mounts"][0]["source"] == os.path.join(dest, "inputs") for step in plan["steps"]), out)
     tree = dest
 
 rc, out = run(root, os.path.join(DATA, "shallow"))

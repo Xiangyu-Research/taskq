@@ -34,11 +34,6 @@ def pin_options(argv, takes):
     return result
 
 
-def modern(doc):
-    return "mounts" in doc or any(isinstance(s, dict) and "command" in s for s in
-                                  (doc.get("step") if isinstance(doc.get("step"), list) else []))
-
-
 def validate(entry, fields, where):
     import check
     r = check.Report()
@@ -108,8 +103,8 @@ def load(path, data, doc, lock=True, virtual=False):
 
 def command(a):
     import cfg
-    if not a.cmd or len(a.cmd) != 1 or len(a.env or []) > 1 or a.hours is not None or a.place or a.var:
-        raise ws.WsError("directory-free submit requires one --cmd, at most one --env and no --hours/--place/--var")
+    if not a.cmd or len(a.cmd) != 1 or len(a.env or []) > 1:
+        raise ws.WsError("directory-free submit requires one --cmd and at most one --env")
     res = dict(gpu=a.gpu)
     for k in ("memory_gb", "vram_gb"):
         if getattr(a, k) is not None:
@@ -155,8 +150,6 @@ def submit(a, path, doc=None):
     for p in paths:
         ws.validate_identity(p, data)
         source = doc if doc is not None else ws.definition(p)
-        if not modern(source):
-            raise ws.WsError(f"{p}: submit legacy cmd pipelines individually")
         w = load(p, data, source, lock=not a.dry_run, virtual=virtual)
         root = ws.directory(p)
         if root in staged:
@@ -164,8 +157,6 @@ def submit(a, path, doc=None):
         n = len(w["steps"])
         done = ws.done_steps(p, n)
         if len(done) == n:
-            if len(paths) == 1:
-                raise ws.WsError(f"{p}: every step is already done")
             continue
         if done != list(range(1, len(done) + 1)):
             raise ws.WsError(f"{p}: nonconsecutive completion markers")
@@ -173,19 +164,22 @@ def submit(a, path, doc=None):
         sp = ws.with_size(plan["steps"][len(done)], w["bytes"])
         plans[p] = plan
         tasks.append(dict(nice=a.nice, recipe=P.WS_RECIPE, params=sp["params"], exp=None, resolved=sp))
+    if not tasks:
+        print("every pipeline is already done", file=sys.stderr)
+        return P.EXIT["ws_done"]
     if a.dry_run:
-        for plan in plans.values():
-            for step in plan["steps"]:
+        for path, plan in plans.items():
+            start = len(ws.done_steps(path, len(plan["steps"])))
+            for step in plan["steps"][start:]:
                 print("would add " + ws.describe(a.nice, step["params"]))
         return 0
-    if not tasks:
-        raise ws.WsError("every pipeline is already done")
     store = taskq.ST()
     with D.tx(store.conn() if store.db else D.connect(create=True)) as db:
         for task in tasks:
             key = task["params"]["key"]
             if db.execute("SELECT 1 FROM task WHERE key=?", (key,)).fetchone():
-                raise ws.WsError(f"{key} already queued")
+                print(f"{key} already queued", file=sys.stderr)
+                return P.EXIT["refused"]
         rc, msgs, errors = taskq.add_tasks(tasks)
         if not rc:
             for p, plan in plans.items():

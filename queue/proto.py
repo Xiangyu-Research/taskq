@@ -182,7 +182,7 @@ PUSH_TOKEN = CONFIG_DIR + "/ntfy_token"  # file holding an access token, sent as
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # changes at every boot (sync/agent.py keeps a copy for @reboot clock entries, it runs alone)
 
 # ---------------- workspaces (queue/ws.py): a task is a workspace dir; each step runs its commands in a copy of it and the workspace dir comes back ----------------
-WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.WS_FIELDS; its steps schema.WS_STEP_FIELDS)
+WS_FILE = "pipeline.toml"     # the pipeline file at the top of a workspace (schema.PIPELINE_FIELDS)
 WS_DIR = ".taskq"             # taskq's own files inside a workspace (never sent; what comes back under it is merged like any file)
 WS_DONE = ".taskq/done"       # <WS_DONE>/<step>: in the copy, written by the step's command once every command exited 0; in the workspace dir, written last once the step is back
 WS_SENT = ".taskq/sent.json"  # in the workspace dir: what the current step's copy was sent with, {"step", "to", "files": [[rel, size, mtime_ns]], "links": [[rel, target rel to the data dir]]} (rel to the workspace dir)

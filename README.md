@@ -41,8 +41,7 @@ With `command`, keep every result and checkpoint in an `rw` mount. Each step get
 The hub synchronizes writable files, including deletions. Treat shared `ro` inputs as immutable.
 An omitted mount means scratch space. Use explicit `after = ["../prepare"]` above the first table
 for dependencies. A directory-free command submits metadata without writing a local pipeline.
-Pipelines using `cmd` retain their whole-directory merge. Review [workspace semantics](queue/README.md#workspaces)
-before converting existing jobs.
+See [workspace semantics](queue/README.md#workspaces) for details.
 A workspace needs no Git checkout, project file or plugin. Configure the machines once on the account.
 For scheduling, transfers and task configuration see [how taskq works](queue/README.md).
 
@@ -125,7 +124,7 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 
 | command | what it does |
 |---|---|
-| `taskq submit` | Submit a workspace, batch directory or command with mounts. Preview with `-n`. |
+| `taskq submit` | 0 queued or previewed, 2 invalid submission, 3 already queued, 6 every step done |
 | `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: training history, events and jobs. Text output on the Hub includes a recent executor log snapshot unless you specify `--data` |
@@ -253,7 +252,7 @@ Exit codes (`proto.EXIT`):
 |---|---|
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
 | `taskq show`, `stop`, `nice` | 4 not in the queue (several keys: 4 when any is missing) |
-| `taskq submit` | 0 queued (or shown, `-n`); 2 the workspace cannot be queued (the reason on one line: no pipeline file, a field, an env file that is missing or does not lock, a link that cannot be sent, a name, its place, a cycle through `after` and links, a pipeline file there already with `--cmd`, a dir the hub does not see); 3 one of its steps is in the hub queue and not done, or the step to queue is there as done though its done marker is missing; 6 every step is done |
+| `taskq submit` | 0 queued or previewed, 2 invalid submission, 3 already queued, 6 every step done |
 | `taskq patch` | 0 sent (or nothing changed, or shown with `-n`); 1 the executor cannot be reached, a file did not arrive, or the code in use there cannot patch yet (try again once it switches bundle); 2 a named file is not in the workspace, or the hub does not see a path it names; 3 nothing to patch (no step out, the step finished there) or a file was kept because the step changed it over there |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Tasks waiting for it are not checked, and a step instance the experiment table still wants is queued again by the next advance |
 | `taskq status` | 1 queue unreadable |
