@@ -6,7 +6,7 @@ table's `transfer` bind (the hub API, the web console, agents' mailboxes, transf
 
 The image holds the system and the start script only. On first start the hub clones the scheduler into `~/.taskq/core` in the
 home volume. The default command is `taskq --no-project hub run`. It uses the site settings, can schedule workspaces without
-a project and reads `~/.taskq/workflows/workflow.json` when present. It updates only taskq and restarts in place when it changes.
+a project and reads `~/.taskq/runtime/settings.json` when present. It updates only taskq and restarts in place when it changes.
 
 ## Install
 
@@ -22,7 +22,7 @@ keeps its original config mount at `~/.config/taskq`, including when `~/.taskq/c
 
 To keep running a project, keep its `HUB_PROJECT` or `HUB_PROJECT_ORIGIN` setting. The latter alone clones
 `me/myproject.git` into `~/.taskq/projects/myproject`, for example. A project directory with `.taskq.toml` also works without
-Git. To run independently after migrating the workflow and state into the home volume, unset both project settings.
+Git. To run independently after migrating runtime settings and state into the home volume, unset both project settings.
 The hub leaves the old checkout in place and replaces its clock entries on startup.
 
 In the rebuilt image, `docker exec taskq-hub taskq path db` uses the same project selection as the service and health check, including the path inferred from `HUB_PROJECT_ORIGIN`. Use the `taskq` command on `PATH`, not an absolute path to a separate checkout.

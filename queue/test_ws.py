@@ -185,7 +185,6 @@ os.chmod(os.path.join(W1, "train.py"), 0o644)
 
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
 import envlock  # noqa: E402
-from envs import ws_env  # noqa: E402
 locked = []
 
 
@@ -543,33 +542,17 @@ old = workspace("proj/inflight", SMALL + SMALL)
 old1, old2 = (ws.key_of(old, i) for i in (1, 2))
 assert submit(old)[0] == 0
 db = taskq.ST().conn()
+saved = ws.saved(old)
 with taskq.Lock():
     db.execute("DELETE FROM meta WHERE k=?", (ws.plan_key(old),))
-    db.execute("UPDATE task SET spec=NULL WHERE key=?", (old1,))
 mark(old, 1)
-tasks = [t for t in taskq.read_tasks() if t["key"] == old1]
 did, stuck = advance.run(snap())
-ok("a missing plan cannot silently adopt new commands", not did and "self migrate" in str(stuck))
-ok("a migration preview is read-only", ws.freeze_existing(tasks, db, dry=True) == ([old], {}) and ws.saved(old) is None)
-write(os.path.join(old, "environment.yml"), 'python: "3.12"\n')
-migrating_env = ws_env(old, "environment.yml", lock=False)
-write(M.spec_path(migrating_env), 'python: "3.12"\n')
-bad_lock = M.lock_path(migrating_env, "default")
-write(bad_lock, "[]")
-with open(bad_lock, "rb") as f:
-    malformed = f.read()
-write(os.path.join(old, P.WS_FILE), ENVP + SMALL)
-_, refusals = ws.freeze_existing(tasks, db)
-with open(bad_lock, "rb") as f:
-    ok("migration leaves a malformed lock untouched and writes no plan", os.path.basename(bad_lock) in refusals.get(old, "")
-       and ws.saved(old) is None and f.read() == malformed, refusals)
-write(os.path.join(old, P.WS_FILE), SMALL)
-ok("migration refuses an incomplete definition", old in ws.freeze_existing(tasks, db)[1] and ws.saved(old) is None)
-write(os.path.join(old, P.WS_FILE), SMALL + SMALL)
-ok("migration stores one plan and leaves the existing task unchanged", ws.freeze_existing(tasks, db) == ([old], {})
-   and ws.freeze_existing(tasks, db) == ([], {}) and tasks == [t for t in taskq.read_tasks() if t["key"] == old1])
+ok("missing plan fails closed without adopting new commands", not did and "missing submitted plan" in str(stuck), stuck)
+with taskq.Lock():
+    import db as DB
+    DB.set_meta(db, ws.plan_key(old), saved)
 os.remove(os.path.join(old, P.WS_FILE))
-ok("old in-flight work continues after migration without reading the original file", advance.run(snap()) == ([old2], {})
+ok("advancement does not reread the source file", advance.run(snap()) == ([old2], {})
    and ws.commands_of(queue()[old2]["spec"]["cmd"]) == ["a"])
 first = queue()[old1]
 first["spec"]["plan_id"] = "another-version"

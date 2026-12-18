@@ -236,9 +236,8 @@ def test_db_race():
             return c.execute(sql).fetchall()
         finally:
             c.close()
-    for f in ("0", "1"):
-        rc, out = done(tq("add", "--nice", "100", "--recipe", "toy", "ds=D113_delta", "variant=V_save", f"frag={f}"))
-        assert rc == 0, out
+    subprocess.run([sys.executable, "-c", "from testdata.sample import enqueue; enqueue('w/0'); enqueue('w/1')"],
+                   cwd=HERE, env=env, check=True)
     k0, k1 = sorted(r[0] for r in rows("SELECT key FROM task"))
     res = [done(p) for p in [tq("take", "--worker", f"w{i}", k0) for i in range(8)]]
     won = [i for i, (rc, _) in enumerate(res) if rc == 0]

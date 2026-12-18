@@ -8,7 +8,6 @@ import json
 import math
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,96 +77,6 @@ def machines_show(argv):
                 specs={s: spec_json(s) for s in specs})
 
 
-# ---------------- taskq exp steps ----------------
-LEVELS = ("task", "group", "final")
-
-
-def exp_steps(argv):
-    ap = argparse.ArgumentParser(prog="taskq exp steps", description="experiment table steps with commands filled from names (one JSON line, proto.EXP_STEPS_*)")
-    ap.add_argument("--exp", nargs="+", metavar="ID", help="only these experiments (FINAL is not listed)")
-    ap.add_argument("--key", nargs="+", metavar="KEY", help="for per-task steps, only these tasks (experiment-level steps and FINAL are not listed)")
-    ap.add_argument("--level", nargs="+", choices=LEVELS, help="only these levels: task (per task), group (experiment level), final")
-    ap.add_argument("--data", help="{data} in commands (default: this machine's data dir; left as {data} when absent)")
-    ap.add_argument("--done", action="store_true", help="check under --data whether each step is done (all done files under the first output exist)")
-    ap.add_argument("--needs", action="store_true", help="really run steps with inputs_cmd and list the inputs they print")
-    ap.add_argument("--json", action="store_true", help="one JSON line (this is the default)")
-    a = ap.parse_args(argv)
-    import experiments as E
-    import spec as S
-    from flow import compile as FC
-    from flow.model import EACH, GATHER, GLOBAL
-    data = a.data or S.local_data()
-    if (a.done or a.needs) and not data:
-        return _fail("--done and --needs need the data dir: pass --data, or set TASKQ_DATA")
-    data = os.path.abspath(os.path.expanduser(data)) if data else "{data}"
-    if a.done:
-        try:
-            with os.scandir(data) as entries:
-                next(entries, None)
-        except (OSError, ValueError) as e:
-            return _fail(f"cannot read data dir {data}: {e}", proto.EXIT["done_unreadable"])
-    levels = set(a.level or LEVELS)
-    if a.key:
-        levels &= {"task"}
-    level = {EACH: "task", GATHER: "group", GLOBAL: "final"}
-    try:
-        bad = [x for x in a.exp or [] if E.experiment(x) is None]
-        bad += [k for k in a.key or [] if k not in E.tasks()]
-        if bad:
-            return _fail(f"not in the experiment table: {', '.join(bad)}", proto.EXIT["gone"])
-        flow = FC.build()
-    except S.SpecError as err:
-        return _fail(str(err))
-    out = []
-    for i in flow.instances.values():
-        lv = level.get(i.scope)
-        if lv not in levels or (a.exp and i.exp not in a.exp) or (a.key and i.task not in a.key):
-            continue
-        try:
-            out.append(step_row(i, lv, a.done, data))
-        except OSError as e:
-            return _fail(f"cannot read completion markers for {i.id}: {e}", proto.EXIT["done_unreadable"])
-    if a.needs:
-        need_rows(out, [flow.instances[r["id"]] for r in out], data)
-    return dict(version=proto.VERSION, data=data, steps=out, errors=flow.errors)
-
-
-def _fill_data(text, data):
-    """A step's cmd (names filled by flow/compile.py) -> {data} and {repo} expanded too."""
-    import spec as S
-    return S.fill(text, dict(data=data, repo=cfg.REPO), keep=())
-
-
-def step_row(i, lv, done, data):
-    import experiments as E
-    import site_ops as SO
-    st = i.step
-    row = dict(level=lv, exp=i.exp or None, key=i.task or None, id=i.id, name=st["name"], cmd=None, names=E.jsonable(i.names),
-               out=list(i.outputs), inputs=list(i.inputs), done=None, needs=None, error="; ".join(i.errors) or None)
-    try:
-        row["cmd"] = _fill_data(st["cmd"], data)
-    except Exception as e:  # noqa: BLE001
-        row["error"] = row["error"] or f"cannot fill cmd: {e}"
-    if done and i.outputs and not i.errors:
-        row["done"] = not SO.done_missing(data, i.outputs[0], proto.done_items(st["done"]))
-    return row
-
-
-def need_rows(rows, insts, data):
-    """Steps with inputs_cmd: really run once (spec.listed_inputs, {data} = data); needs = the inputs it prints."""
-    import spec as S
-
-    def one(x):
-        r, i = x
-        try:
-            r["needs"] = S.listed_inputs(i.step["inputs_cmd"], data, i.step.get("vars"))
-        except Exception as e:  # noqa: BLE001
-            r["error"] = str(e)
-    with ThreadPoolExecutor(8) as ex:
-        list(ex.map(one, [(r, i) for r, i in zip(rows, insts) if i.step.get("inputs_cmd")]))
-
-
-# ---------------- taskq spec export / import ----------------
 def nonfinite(_):
     raise ValueError("non-finite numbers are not valid spec values")
 
@@ -216,7 +125,7 @@ def spec_relay(argv, which):
         return _fail(f"{type(e).__name__}: {e}")
 
 
-CMDS = {"machines-show": machines_show, "exp-steps": exp_steps,
+CMDS = {"machines-show": machines_show,
         "spec-export": lambda argv: spec_relay(argv, "export"), "spec-import": lambda argv: spec_relay(argv, "import")}
 
 

@@ -18,8 +18,8 @@ VERSION = 1  # included in cross-version command output (status --json, collect 
 # ---------------- account layout (independent of project discovery and machine roles) ----------------
 BASE_DIR = "~/.taskq"
 BASE_PATHS = {name: f"{BASE_DIR}/{name}" for name in (
-    "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "workflows", "executor", "store", "hub", "agent")}
-WORKFLOW_FILE = "workflow.json"
+    "config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "runtime", "executor", "store", "hub", "agent")}
+SETTINGS_FILE = "settings.json"
 HOME_DIR = BASE_PATHS["core"]  # installed scheduler; TASKQ_HOME may name another installation
 CONFIG_DIR = BASE_PATHS["config"]
 STATE_DIR = BASE_PATHS["state"]  # state local to an account, independent of the hub and executor roots
@@ -194,7 +194,7 @@ WS_FROM = ".from-"            # <name>.from-<machine>: the executor's version of
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
 WS_COMMANDS = "commands"  # state metadata for directory-free submissions
 WS_COPIES = "mounted"  # executor-private step copies, distinct from source data
-WS_RECIPE = "ws"              # the recipe of workspace steps (queue/recipes.py)
+WS_RECIPE = "ws"              # the recipe of workspace steps (queue/ws.py)
 ABS = "abs"                   # a path outside the store data dir sits under <data dir>/abs/<path without the leading /> on executors
 
 # ---------------- key -> filename ----------------
@@ -486,7 +486,7 @@ STATUS_DOC = (
         paused="claiming is refused (the on-disk state is not in this code's format)",
         recent_skips="{executor: how many tasks it released as unable to run in the last 24 h}")),
     ("each task", dict(
-        order="position it was added in", nice="priority, lower runs first", key="task id", exp="experiment table entry (null: added by recipe or sheet)",
+        order="position it was added in", nice="priority, lower runs first", key="task id", exp="optional task metadata",
         recipe="recipe name", params="recipe parameters", spec="the resolved spec (null when it cannot be resolved)",
         added="when it entered this queue (seconds)",
         state="free | claimed | stale (claim expired) | busy (its part log moves outside the queue) | input (missing inputs) | stopped | failed | done | bad (spec unreadable)",
@@ -526,16 +526,6 @@ COLLECT_TOP = ("tasks", "seglogs", "stuck", "errors")  # result of spec.collect
 COLLECT_TASK = ("runs", "final", "metrics", "debug", "resumable")  # per task
 SEGLOG_FIELDS = ("name", "first", "trained")
 LOG_HEAD_CODE = r"code (\S+?),"  # how the code commit appears in the first part log line (run_task.sh writes; regex)
-
-# experiments.py list --json / tasks --json: one JSON line, callable objects by name, other objects as {"type": class name, attributes…}
-EXP_LIST_TOP = ("version", "experiments", "final")      # experiments: loaded experiment table entries (schema.EXP_FIELDS, meta flattened, fields, rq); final: FINAL steps
-EXP_TASKS_TOP = ("version", "tasks")
-EXP_TASK_FIELDS = ("key", "exp", "recipe", "params", "each", "short", "label", "names", "spec")  # label: task name in hub job labels
-# cli_json.py (taskq exp steps): each task's steps in flow/compile.py instances (task), experiment level (group), FINAL (final), command filled from names
-EXP_STEPS_TOP = ("version", "data", "steps", "errors")  # errors: problems pushing the experiment table to instances (flow.errors)
-# id: instance id; out: outputs (the first is the main dir); inputs: declared inputs (expanded); done: with --done, whether done files are present under the first output;
-# needs: with --needs, inputs printed by inputs_cmd; null when not asked or absent
-EXP_STEP_FIELDS = ("level", "exp", "key", "id", "name", "cmd", "names", "out", "inputs", "done", "needs", "error")
 
 # cli_json.py (taskq machines show): values the core computes from the machine table
 MSHOW_TOP = ("version", "hub", "machines", "specs")
@@ -695,7 +685,7 @@ ENV = dict(
     TASKQ_QSTORE=("test", "db / files: keep the hub queue in the hub database or in the queue dir whatever qstore.hub_db() would pick (tests only)"),
     TASKQ_CONFIG=("run", "config dir (machines.py, specs/); when unset the project's .taskq.toml config, else CONFIG_DIR (cfg.py)"),
     TASKQ_PLUGINS=("run", "plugin dirs, several separated by :; defaults to project plugins or ~/.taskq/plugins (cfg.py)"),
-    TASKQ_STANDALONE=("run", "1 = ignore project discovery and use only the account's workflow (--no-project)"),
+    TASKQ_STANDALONE=("run", "1 = ignore project discovery and use only the account settings (--no-project)"),
     TASKQ_STATE=("run", "root of the state dir; when unset the state setting in .taskq.toml (cfg.py)"),
     TASKQ_REPO=("run", "the user's repo root; when unset: <repo> if the core is embedded in <repo>/scripts/taskq, otherwise project.py finds the project, else the core itself"),
     TASKQ_PROJECT=("run", "the user's project root (with .taskq.toml, whose settings cfg.py reads); when unset searches upward from the current dir (project.py)"),
@@ -816,7 +806,7 @@ SHELL_VARS = dict(key="TASK_KEY", env="TASK_ENV", env_pins="TASK_ENV_PINS", cmd=
 POSTED_NAME = r"[A-Za-z0-9_-]+"
 ALERTS["posted"] = ("name",)
 AUTO_SWITCHES = {  # the [auto] table of .taskq.toml
-    "advance": "add downstream steps of finished training to the hub queue from the experiment table",
+    "advance": "queue the next frozen step after its predecessor is published",
     "revive": "a pass restarts agents that stopped calling",
 }
 # day-to-day switches (queue/switches.py; table switch in the hub database): name -> (target, values, what it does). A set
@@ -989,7 +979,7 @@ FAIL_TAIL_WIDTH = 300    # each cut to this many characters
 FAIL_TAIL_BYTES = 8000   # all lines together at most this many characters (oldest dropped first)
 FAIL_TAIL_READ = 64 * 1024  # bytes read from the end of the part log
 # queue edits that belong to the hub queue: refused inside a task's command (TASKQ_TASK) when the queue is the executor's own (TASKQ_ROOT)
-HUB_EDITS = ("add", "set", "set-nice", "take", "remove", "stop", "resume", "retry")
+HUB_EDITS = ("add", "set-nice", "take", "remove", "stop", "resume", "retry")
 
 # ---------------- hub database and event log (queue/db.py, queue/events.py) ----------------
 DB = "taskq.db"  # under the state dir
@@ -1023,7 +1013,7 @@ PROBLEMS_TOP = ("version", "checked", "problems")  # taskq problems --json; each
 # monitor/hubapi.py); the file service passes them on over HTTP to the people the front proxy signed in (sync/web.py), for the
 # console page (sync/ui/). A document depends only on its name and parameters, never on who asks, and is read from what the hub
 # has on disk (as of the last pass); making one connects to no machine. Nothing over HTTP changes the hub.
-API_VERSION = 6               # in the path and in every document; fields are add-only, bump only when one changes or goes
+API_VERSION = 7               # in the path and in every document; fields are add-only, bump only when one changes or goes
 # GET UI_PREFIX + API_PATH -> API_HELLO; GET UI_PREFIX + API_PATH + <document>?<parameter>=<value>&... -> that document
 API_PATH = f"api/v{API_VERSION}/"
 API_CACHE = 10                # seconds an answer also serves later requests for the same document and parameters
@@ -1051,7 +1041,6 @@ API_DOCS = dict(
     summary=((), (), "the hub on one screen: what needs someone, each executor, progress by step, what is due (what taskq status prints; API_SUMMARY)"),
     tasks=((), (), "every task: its word, where it is, its progress, its place in the hub queue (what taskq status --all prints; API_TASKS)"),
     task=(("key",), (), "one task: everything that decides where it is and why (what taskq show prints; API_TASK_PAGE)"),
-    workflows=((), (), "submitted experiments, workspaces and single tasks including future stages (API_WORKFLOWS)"),
     jobs=((), (), "retained Hub jobs and executor job observations (API_JOBS)"),
     job=(("job", "record"), (), "one retained Hub job and its bounded log preview (API_JOB_PAGE)"),
     activity=((), ("source", "site", "key"), "scheduler controls, open operations, problems and recent events (API_ACTIVITY)"),
@@ -1100,11 +1089,10 @@ API_TASKS = ("version", "now", "checked", "hub", "labels", "queue_ok", "words", 
 # hub, labels, queue_ok, words: as in API_SUMMARY (queue_ok false: why and page say only what the experiment table and executors
 # show); task: API_TASK (null for a task the listings leave out); why: the object of taskq show --json (its own times are text);
 # page: the text taskq show prints
-API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page", "workflow", "execution", "jobs")
-# workflow: one submitted group with ordered nodes and adjacent dependencies. execution: bounded live log and
+API_TASK_PAGE = ("version", "now", "hub", "labels", "queue_ok", "words", "key", "task", "why", "page", "pipeline", "execution", "jobs")
+# pipeline: one submitted workspace with ordered nodes and adjacent dependencies. execution: bounded live log and
 # declared inputs/outputs/resources. jobs: related retained transfers (null when job records are unavailable).
 API_BASE = ("version", "now", "hub", "labels", "words")
-API_WORKFLOWS = API_BASE + ("checked", "queue_ok", "workflows")
 API_JOBS = API_BASE + ("jobs", "executors")
 API_JOB_PAGE = API_BASE + ("job", "log")
 API_ACTIVITY = API_BASE + ("checked", "switches", "intents", "problems", "events", "sources", "automatic")
@@ -1152,8 +1140,8 @@ HUB_EXEC = ("docker", "exec", "-i")
 HUB_COMMANDS = {
     **{w: "read" for w in ("status", "problems", "show", "log", "progress", "jobs", "site status", "switches", "hub get",
                            "events", "intents", "wait", "self repath")},
-    **{w: "change" for w in ("set", "nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
-                             "add", "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
+    **{w: "change" for w in ("nice", "stop", "resume", "retry", "rm", "move", "drain", "pause",
+                             "submit", "patch", "note", "notify", "plan", "hub poke", "queue", "site bundle",
                              "site resend", "site env", "site agent", "site eta", "site setup", "self migrate",
                              "internal stage", "internal fetch", "internal backup", "internal pass")},
 }
@@ -1174,7 +1162,7 @@ def hub_command(words, rest):
     kind = HUB_COMMANDS.get(words)
     if kind is None or (words in HUB_BARE and not rest) or given(rest, ("-h", "--help")):
         return None
-    if words in ("add", "submit") and given(rest, ("-n", "--dry-run")):
+    if words == "submit" and given(rest, ("-n", "--dry-run")):
         return "read"
     if rest and rest[0] in HUB_ACTIONS.get(words, ()):
         return "change"

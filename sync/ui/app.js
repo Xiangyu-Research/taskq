@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const API = "api/v6/", SPEAKS = 6, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
+  const API = "api/v7/", SPEAKS = 7, EVERY = 5000, REQUEST_MAX = 20000, PAGE = 200, NO_RETRY = new Set(["signed_out", "version", "not_found", "bad_request"]);
   const $ = id => document.getElementById(id);
   const legend = {words: {}, order: [], labels: {}};
   const S = {view: null, docs: {}, error: null, timer: null, seq: 0, pending: null, noRetry: false, scroll: {},
@@ -287,7 +287,7 @@
     const sum = words => words.reduce((a,w) => a + (n[w] || 0), 0);
     const f = d.finish, left = n.all - (n.done || 0);
     const outstanding = legend.order.filter(w => w !== "done");
-    const metric = (title, value, text, words) => h("a", {class:"metric", href:words ? taskList(words) : "#workflows"},
+    const metric = (title, value, text, words) => h("a", {class:"metric", href:taskList(words || outstanding)},
       h("span", {class:"metric-name"}, title), h("strong", null, d.queue_ok ? value : "—"), d.queue_ok ? h("small", null, text) : null);
     const eta = f.eta > d.now;
     const duration = eta ? span(f.eta - d.now) :
@@ -718,7 +718,7 @@
     const back = h("a", {class:"jump", href:S.previous || "#tasks", onclick:e => {
       if (S.previous && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); history.back(); }
     }}, "← ", S.previous === "#" ? "Overview" : S.previous?.startsWith("#machine") ? "Machine" :
-      S.previous?.startsWith("#workflow") ? "Workflow" : S.previous?.startsWith("#job") ? "Jobs" :
+      S.previous?.startsWith("#job") ? "Jobs" :
       S.previous?.startsWith("#activity") ? "Activity" : S.previous?.startsWith("#task?") ? "Previous task" : "Tasks");
     return {
       root, need:() => ["task",{key}],
@@ -728,7 +728,7 @@
         const rows = [];
         if (t) {
           if (t.where) rows.push(["Machine", machineLink(t.where)]);
-          if (t.exp) rows.push(["Experiment", h("a", {href:d.workflow ? flowLink(key) : taskList([],{q:t.exp})},t.exp)]);
+          if (t.exp) rows.push(["Experiment", h("a", {href:taskList([],{q:t.exp})},t.exp)]);
           rows.push(["Stage", t.phase || t.title || t.stage_title || t.step]);
           if (t.frac != null) rows.push(["Progress",progress(t,d.now)]);
           if (t.total) rows.push(["Completed", `${t.epochs} / ${t.total}`]);
@@ -739,7 +739,7 @@
           if (t.nice != null) rows.push(["Priority", t.nice]);
           if (t.note) rows.push(["Note",t.note]);
         }
-        const planned=d.workflow?.nodes.find(n=>n.key===key);
+        const planned=d.pipeline?.nodes.find(n=>n.key===key);
         if (!t && planned) rows.push(["Stage",planned.title || planned.step],["Queue","Not queued"]);
         if (!t?.where && planned?.last_site) rows.push(["Last executor",machineLink(planned.last_site)]);
         const hint=why.next && !(d.execution && /^taskq show .* --log$/.test(why.next)) ? why.next : null;
@@ -750,7 +750,7 @@
             !d.queue_ok ? notice("Hub queue unavailable. Details may be incomplete.") : null,
             rows.length ? facts(rows) : null,
             hint ? h("p",{class:"hint"},h("strong",null,"Operator guidance"),hint) : null),
-          ...(d.workflow ? [contextPanel(d,key)] : []),...executionPanels(d,key),...scheduling(why,t));
+          ...(d.pipeline ? [contextPanel(d,key)] : []),...executionPanels(d,key),...scheduling(why,t));
         if (expanded) root.querySelector("details")?.setAttribute("open","");
       },
       refused(e) {
@@ -984,27 +984,20 @@
     };
   }
 
-  // A workflow includes stages that have not reached the queue. Only the selected
-  // group contributes to its counts. Adjacent groups are included for navigation.
   const heading = (title, subtitle, action) => h("div",{class:"page-heading"},
     h("div",null,h("h1",null,title),subtitle ? h("p",{class:"muted"},subtitle) : null),action);
   const machineLink = name => name ? name===legend.hub ? label(name) : jump(link("machine",{name}),label(name)) : null;
-  const flowLink = key => link("workflow",{key});
   const jobLink = j => link("job",{job:j.id,record:j.record});
   const jobTypes = {relay_stage:"Input staging",relay_fetch:"Result retrieval",env_build:"Environment build",
     backup:"Backup",relay_archive:"Archive",relay_clean:"Cleanup"};
   const jobType = j => jobTypes[j.step] || j.step?.replaceAll("_"," ") || j.name;
   const problemWords = ["failed","bad","missing","stopped"];
   const sumWords = (counts, words) => words.reduce((sum,w) => sum + (counts[w] || 0),0);
-  const flowState = g => !g.total ? "observed" : g.counts.done === g.total ? "done" :
-    sumWords(g.counts,problemWords) ? "blocked" : sumWords(g.counts,active) ? "running" :
-    g.counts.unobserved ? "unknown" : "waiting";
   const glossary = {planned:"planned",observed:"observed only",unknown:"unknown",blocked:"blocked",waiting:"waiting",
     lost:"lost",stopped:"stopped"};
   const sourceLabel = x => x.origin === "advanced" ? "Automatic · TaskQ" :
     x.origin === "submitted" ? x.actor : null;
   const taskRef = k => h("a",{class:"ref",href:taskLink(k)},keyText(k));
-  const groupLink = g => jump(flowLink(g.key),g.name);
   const checkQueue = d => !d.queue_ok ? notice("Hub queue unavailable. Stage states and totals may be incomplete.") : null;
   const tinyTime = t => t ? full(t) + ":" + pad(new Date(t * 1000).getSeconds()) : "—";
 
@@ -1065,21 +1058,6 @@
     const text = values.join(" ").toLowerCase();
     return terms.every(t => text.includes(t));
   };
-  const flowOrder = ["blocked","running","unknown","waiting","done","observed"];
-  function Workflows(params) {
-    return listing("workflows",params,"Workflows",
-      [["kind","All types",xs=>optionsFor(xs,x=>x.kind)],["state","All states",xs=>optionsFor(xs,flowState,said)]],
-      d => [...d.workflows].sort((a,b)=>flowOrder.indexOf(flowState(a))-flowOrder.indexOf(flowState(b)) ||
-        (b.latest || 0)-(a.latest || 0) || compare(a.name,b.name)),
-      (g,f,q) => (!f.kind || f.kind===g.kind) && (!f.state || f.state===flowState(g)) &&
-        includesAll(q,g.name,g.title,g.current,g.kind,g.authors,g.machines.map(label),g.key),
-      g => h("a",{href:flowLink(g.key),class:"catalog-row flow-row"},
-        h("div",null,h("strong",null,keyText(g.name)),g.title ? h("small",null,g.title) : null,h("small",null,g.kind,g.first ? " · " + full(g.first) : "")),
-        state(flowState(g)),h("div",null,g.current.join(", ") || (g.counts.planned ? plural(g.counts.planned,"planned stage") : "—"),
-          h("small",null,g.machines.map(label).join(", "))),
-        g.total ? h("div",{class:"line"},meter((g.counts.done || 0)/g.total), (g.counts.done || 0) + " / " + g.total) : "—"));
-  }
-
   function nodeLink(n, current=false) {
     const title = n.title || n.step || n.key;
     const props = {class:"node" + (current ? " selected" : ""),"data-state":n.word,
@@ -1089,81 +1067,20 @@
       h("small",null,[n.device?.toUpperCase(),label(n.where || n.last_site),n.frac != null ? pct(n.frac) : ""].filter(Boolean).join(" · ")),
       h("small",{class:"node-key"},keyText(n.key)));
   }
-  function workflowData(w) {
-    const index = new Map(w.nodes.map(n=>[n.key,n]));
-    const own = w.nodes.filter(n=>n.own);
-    const deps = n => n.deps.map(k=>index.get(k)).filter(Boolean);
-    const next = key => w.nodes.filter(n=>n.deps.includes(key));
-    const waitingFor = n => deps(n).filter(x=>x.word!=="done");
-    return {index,own,deps,next,waitingFor};
-  }
-
-  function workflowSummary(g) {
-    return h("div",{class:"flow-progress"},meter(g.total ? (g.counts.done || 0)/g.total : 0),
-      h("strong",null,(g.counts.done || 0) + " / " + g.total + " stages done"),
-      Object.entries(g.counts).filter(([k])=>k!=="done").map(([k,v])=>h("span",null,v+" ",state(k))),
-      g.observers ? h("small",null,plural(g.observers,"observed dependency","observed dependencies")+" excluded") : null);
-  }
-  function Workflow(params) {
-    const key=params.get("key"),root=h("div",{class:"stack"});
-    return {root,need:()=>["task",{key}],paint(d){
-      const g=d.workflow,back=jump("#workflows","← Workflows");
-      if (!g) return root.replaceChildren(back,empty("No submitted plan is available for this task."));
-      document.title = "taskq · " + g.name;
-      const {own,waitingFor,deps}=workflowData(g);
-      const lanes=new Map(), joins=[], observed=[];
-      for (const n of own) {
-        if (n.external) { observed.push(n); continue; }
-        if (n.scope==="gather" || n.scope==="global") { joins.push(n); continue; }
-        const id=n.scope==="workspace" ? g.name : n.root || n.key;
-        if (!lanes.has(id)) lanes.set(id,[]);
-        lanes.get(id).push(n);
-      }
-      const lane = nodes => h("div",{class:"lane"},nodes.map((n,i) =>
-        [i && n.deps.includes(nodes[i-1].key) ? h("span",{class:"arrow","aria-hidden":true},"→") : null,
-          nodeLink(n,n.key===key)]));
-      const dependencies = n => {
-        const waiting=waitingFor(n);
-        return h("div",{class:"join"},nodeLink(n,n.key===key),h("div",null,
-          !deps(n).length ? "No prerequisites" : waiting.length ? "Waiting for " + waiting.length + " of " + deps(n).length :
-          "All " + deps(n).length + " prerequisites finished",
-          h("div",{class:"links"},(waiting.length ? waiting : deps(n)).map(x=>taskRef(x.key)))));
-      };
-      const other = g.nodes.filter(n=>!n.own && (n.deps.some(k=>own.some(x=>x.key===k)) || own.some(x=>x.deps.includes(n.key))));
-      const externalDeps = own.filter(n=>n.scope!=="gather" && n.scope!=="global" && deps(n).some(x=>!x.own || x.external || ![...lanes.values()].some(l=>l.includes(x)&&l.includes(n))));
-      root.replaceChildren(back,heading(g.name,[g.kind,g.title].filter(Boolean).join(" · "),state(flowState(g))),checkQueue(d) || "",
-        section("Workflow progress",[workflowSummary(g),facts([["First recorded entry",g.first ? full(g.first) : null],
-          ["Latest entry",g.latest ? full(g.latest) : null],["Recorded submitters",g.authors.join(", ") || "Not recorded"]])]),
-        ...(!lanes.size ? [] : [section("Stages",[...lanes.values()].map(lane))]),
-        ...(externalDeps.length ? [section("Additional dependencies",externalDeps.map(dependencies))] : []),
-        ...(joins.length ? [section("Aggregate stages",joins.map(dependencies))] : []),
-        ...(observed.length ? [section("Observed only",lane(observed))] : []),
-        ...(other.length ? [section("Connected workflows",lane(other))] : []));
-    }};
-  }
-
   function contextPanel(d,key) {
-    const g=d.workflow;
-    if (!g) return null;
-    const {index,own,deps,next,waitingFor}=workflowData(g);
-    const here=index.get(key),before=deps(here),after=next(key);
-    const other = own.filter(n=>n.key!==key && !n.external && n.scope==="gather" && n.word==="planned" &&
-      !after.includes(n) && !deps(n).some(x=>x.scope==="gather" && x.word!=="done"));
-    const group = (title,nodes,fallback) => h("div",null,h("h3",null,title),
-      nodes.length ? nodes.map(n=>nodeLink(n)) : h("p",{class:"muted"},fallback));
-    const origin = sourceLabel(here) || (here.external ? "Observed dependency" :
-      here.word==="planned" ? "Planned · not queued" :
-      d.why.timeline?.some(x=>x.source==="advance" && here.added && x.at>=here.added && x.message.startsWith("queued " + key + " ")) ? "Automatic · TaskQ" :
-      here.requires.length ? "Workflow stage · caller not recorded" : "Submitter not recorded");
-    return section("Workflow",[h("div",{class:"flow-title"},groupLink(g),h("small",null,g.title || g.kind)),
-      workflowSummary(g),h("div",{class:"context-grid"},
-        group("Upstream",before,"No preceding stage"),h("div",null,h("h3",null,"This stage"),nodeLink(here,true),h("p",{class:"origin"},origin),g.authors.length && here.origin!=="submitted" ? h("small",null,"Workflow submitters · "+g.authors.join(", ")) : null),
-        group("Next stages",after,"This branch ends here.")),
-      other.length ? other.map(n=>h("div",{class:"join-note"},"Elsewhere in this workflow · ",taskRef(n.key),
-        waitingFor(n).length ? [" waits for ",waitingFor(n).map((x,i)=>[i ? ", " : "",taskRef(x.key)])] : " · prerequisites finished")) : null,
-      here.external ? notice("This dependency is observed only. The Hub will not queue it automatically.") : null,
-      here.requires.length>before.length ? h("details",null,h("summary",null,"All required stages · " + here.requires.length),
-        h("div",{class:"links"},here.requires.map(taskRef))) : null],jump(flowLink(key),"Full workflow →"));
+    const nodes = d.pipeline.nodes;
+    const steps = nodes.filter(n => n.own);
+    const at = steps.findIndex(n => n.key === key);
+    if (at < 0) return null;
+    const adjacent = (title,items) => items.length ?
+      h("div",null,h("h3",null,title),h("div",{class:"lane"},items.map(n => nodeLink(n)))) : null;
+    const origin = sourceLabel(steps[at]);
+    return section("Pipeline", [
+      h("p",{class:"muted"}, "Step " + (at+1) + " of " + steps.length, origin ? " · " + origin : ""),
+      adjacent("Upstream",nodes.filter(n => !n.own && steps[0].deps.includes(n.key))),
+      h("div",{class:"lane"},steps.map(n => nodeLink(n,n.key===key))),
+      adjacent("Downstream",nodes.filter(n => !n.own && n.deps.includes(steps.at(-1).key)))
+    ]);
   }
 
   function executionPanels(d,key) {
@@ -1316,14 +1233,13 @@
 
   // ---------------- views, refreshing, errors ----------------
   const VIEWS = {overview: Overview, machine: Machine, tasks: Tasks, task: Task, transfers: Transfers,
-    activity:Activity, jobs:Jobs, job:Job, workflows:Workflows, workflow:Workflow, machines:Machines};
+    activity:Activity, jobs:Jobs, job:Job, machines:Machines};
 
   function where() {
     const raw = location.hash.replace(/^#\/?/, ""), i = raw.indexOf("?");
     const path = i < 0 ? raw : raw.slice(0, i), params = new URLSearchParams(i < 0 ? "" : raw.slice(i + 1));
     if (path === "machine" && params.get("name")) return ["machine", params];
-    if (["workflows","activity","jobs","machines"].includes(path)) return [path,params];
-    if (path === "workflow" && params.get("key")) return [path,params];
+    if (["activity","jobs","machines"].includes(path)) return [path,params];
     if (path === "job" && params.get("job") && params.get("record")) return [path,params];
     if (path === "tasks") return ["tasks", params];
     if (path === "transfers") return ["transfers", params];
@@ -1336,7 +1252,7 @@
   function paint(view, d) {
     const arrays = {
       overview: ["machines", "steps", "attention"], machine: ["machines"],
-      tasks: ["tasks"], transfers: ["transfers"], machines:["machines"], workflows:["workflows"],
+      tasks: ["tasks"], transfers: ["transfers"], machines:["machines"],
       jobs:["jobs","executors"], activity:["events","problems","intents","switches"],
     };
     if (!Number.isFinite(d.now) || !(arrays[view.name] || []).every(k => Array.isArray(d[k]))
@@ -1369,7 +1285,7 @@
     S.error = null;
     S.noRetry = false;
     for (const a of document.querySelectorAll(".tabs a")) {
-      const on = a.dataset.view === ({machine:"machines",task:"tasks",job:"jobs",workflow:"workflows"}[name] || name);
+      const on = a.dataset.view === ({machine:"machines",task:"tasks",job:"jobs"}[name] || name);
       on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
     }
     const view = $("view");
@@ -1422,8 +1338,8 @@
         }
         stamp(d);
       }
-      if (["task","workflow","job","activity"].includes(view.name) && S.detail && S.detail !== id) delete S.docs[S.detail];
-      if (["task","workflow","job","activity"].includes(view.name)) S.detail = id;
+      if (["task","job","activity"].includes(view.name) && S.detail && S.detail !== id) delete S.docs[S.detail];
+      if (["task","job","activity"].includes(view.name)) S.detail = id;
       S.docs[id] = d;
       S.error = null;
     } catch (e) {

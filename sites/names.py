@@ -1,7 +1,6 @@
 """Sending a task to an executor: the files it needs are placed at the same relative paths there (plain files), params are
 sent as is and results come back at the same paths. Inputs are the spec's inputs plus what its inputs_cmd prints on the store; a
-dir becomes a view. A recipe's pick (recipes.py PICK) sends only the listed files of the input dirs they fall under; its verify
-(recipes.py VERIFY) checks fetched results on the store. An absolute input outside the store data dir goes under abs/<path> over
+dir becomes a view. An absolute input outside the store data dir goes under abs/<path> over
 there, and the param becomes {data}/abs/<path>."""
 import hashlib
 import json
@@ -14,7 +13,6 @@ CORE = os.path.dirname(HERE)  # root of this scheduler code
 sys.path.insert(0, os.path.join(CORE, "queue"))
 import common as C  # noqa: E402
 import proto as P  # noqa: E402
-import recipes as R  # noqa: E402
 import spec as S  # noqa: E402
 from taskq_api import RelayError, expand, listed_inputs, walk  # noqa: E402
 
@@ -39,35 +37,9 @@ def _sub(v, table):
     return v
 
 
-def _call(spec, what, table, *a):
-    """Call the recipes.py function the spec names in what (verify or pick): its RelayError is re-raised; any other error
-    (unreadable file, etc.) becomes a one-line RelayError, so the hub gets no traceback."""
-    name = spec.get(what)
-    f = table.get(name)
-    if f is None:
-        raise RelayError(f"{spec.get('key')}: {what} {name} is not in recipes.py {what.upper()}")
-    try:
-        return f(*a)
-    except RelayError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise RelayError(f"{spec.get('key')}: {what} {name} failed: {type(e).__name__}: {e}") from None
-
-
-def _picked(spec, root):
-    if not spec.get("pick"):
-        return None
-    out = [os.path.normpath(r) for r in _call(spec, "pick", R.PICK, spec, root)]
-    for r in out:
-        if not os.path.isfile(os.path.join(root, r)):
-            raise RelayError(f"{spec['key']}: no {r} on the store")
-    return out
-
-
 def _inputs(spec, root):
     files, views, table, rels = [], [], [], {}
     roots = (os.path.normpath(root), os.path.realpath(root))
-    picked, used = _picked(spec, root), set()
     for i in dict.fromkeys(list(spec.get("inputs") or []) + listed_inputs(spec, root)):
         if os.path.isabs(i):
             a = os.path.normpath(i)
@@ -84,18 +56,9 @@ def _inputs(spec, root):
                 raise RelayError(f"cannot expand {i}: {e}") from None
             files += [(pre + os.path.relpath(p, base), os.path.realpath(p)) for p in hits]
             continue
-        mine = [r for r in picked or () if not pre and C.under(r, sub) and r != sub]
-        if mine:
-            files += [(r, os.path.realpath(os.path.join(root, r))) for r in mine]
-            views.append(sub)
-            used.update(mine)
-            continue
         fs, v = expand(base, sub)
         files += [(pre + f, p) for f, p in fs]
         views += [pre + v] if v else []
-    left = [r for r in picked or () if r not in used]
-    if left:
-        raise RelayError(f"{spec['key']}: pick {spec['pick']} listed {left[0]}, which is under no input dir")
     table.sort(key=lambda x: -len(x[0]))
     remote = _sub(S.sendable(spec), table) if table else spec
     if table:
@@ -205,8 +168,6 @@ def import_(spec, src, dst, root, links=()):
     miss = S.done_missing(o, lambda a: f"{out}/{a}" in have)
     if miss:
         raise RelayError(f"{spec['key']}: fetched results incomplete: missing {miss}")
-    if spec.get("verify"):
-        _call(spec, "verify", R.VERIFY, spec, src, root)
     written = []
     for rel in got:
         _put(dst, written, rel, os.path.join(src, rel))

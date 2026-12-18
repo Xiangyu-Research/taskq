@@ -53,8 +53,8 @@ def run(cmd, env=None, **kw):
 
 def test_source_files_from_commit():
     files = B.source_files("HEAD")
-    for f in (f"{BQ}/taskq.py", f"{BQ}/worker_start.sh", f"{BQ}/consume.py", STEP, f"{BQ}/testdata/exps/demo/experiments.py",
-              f"{BQ}/testdata/config/machines.py", f"{QR}/testdata/exps/demo/experiments.py"):
+    for f in (f"{BQ}/taskq.py", f"{BQ}/worker_start.sh", f"{BQ}/consume.py", STEP, f"{BQ}/testdata/fixture.py",
+              f"{BQ}/testdata/config/machines.py", f"{QR}/testdata/fixture.py"):
         assert f in files, f
     assert B._wanted("x/a.R", 10) and not B._wanted("x/big.json", B.SMALL_MAX + 1) and not B._wanted("x/__pycache__/a.py", 1)
     assert not any(f.startswith(("papers/", "admin/", "talks/")) for f in files)
@@ -241,7 +241,7 @@ def test_bundle(T):
         if os.path.isfile(os.path.join(CORE, f)):
             assert f"{B.BC}/{f}" in files | packed, f"{f} is not in the bundle (not tracked by git?)"
     for f in (f"{BQ}/site_ops.py", f"{BQ}/schema.py", f"{BQ}/worker_start.sh",
-              f"{BQ}/testdata/bin/toy_train.sh", STEP, f"{BQ}/testdata/exps/demo/experiments.py", B.VERSION, B.PROJECT_FILE):
+              f"{BQ}/testdata/bin/toy_train.sh", STEP, f"{BQ}/testdata/fixture.py", B.VERSION, B.PROJECT_FILE):
         assert f in files, f
     for f, (raw, exe) in src.items():
         if f in packed:
@@ -256,7 +256,7 @@ def test_bundle(T):
     toml = open(os.path.join(path, B.PROJECT_FILE)).read()
     conf = cfg._project().loads(toml)
     assert conf["config"] == B.conf_rel() and conf["plugins"] == [plug] and conf["name"] == "Demo" \
-        and conf["experiments"] == cfg.setting("experiments") and "state" not in conf, toml
+        and "state" not in conf, toml
     assert conf["task_vars"] == cfg.setting("task_vars") == {"site-res": {"DEMO_FAST": "1", "DEMO_FAST_LOADER": "1"}} \
         and conf["task_unset"] == cfg.setting("task_unset"), toml
     ok("bundle contents: worker zipapp with original sources and config, "
@@ -290,14 +290,14 @@ def test_in_bundle(T, bid, path):
     assert got.returncode == 1 and "Traceback" not in got.stderr and "no_such_field" in got.stderr, got
     ok("mtab.py in the bundle: reads the machine table as packaged, recognizes this machine by TASKQ_MACHINE; a missing field is explained with exit 1")
 
-    sp = json.dumps(S.sendable(S.resolve("toy", dict(ds="D999_abcdef", frag="0"))))
+    from testdata.sample import step
+    sp = json.dumps(S.sendable(step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"],inputs=["dataset.json"]))))
     own = {k: v for k, v in bare_env(TASKQ_ROOT=R).items() if k not in ("TASKQ_PROJECT", "TASKQ_REPO")}
     sh = {m: subprocess.run(["python3", os.path.join(cur, BQ, "spec.py"), "shell", "--stdin"], input=sp, capture_output=True, text=True,
                             env=dict(own, TASKQ_MACHINE=m)) for m in ("site-res", NAME)}
     assert all(r.returncode == 0 for r in sh.values()), sh
-    assert "unset DEMO_UNSET" in sh["site-res"].stdout.splitlines() and "|| export DEMO_FAST=1" in sh["site-res"].stdout \
-        and not re.search("DEMO_FAST|DEMO_UNSET", sh[NAME].stdout), sh
-    ok("spec.py shell in the bundle, with only the bundle's .taskq.toml: task_vars and task_unset reach the machine they name, no other")
+    assert all(not re.search("DEMO_FAST|DEMO_UNSET", r.stdout) for r in sh.values())
+    ok("workspace steps do not inherit project-specific variables from an executor")
 
     tq = ["python3", os.path.join(cur, BQ, "taskq.py")]
 
@@ -306,15 +306,15 @@ def test_in_bundle(T, bid, path):
         assert r.returncode == 0, r
         return json.loads(next(ln for ln in r.stdout.splitlines() if ln.startswith(proto.JSON_MARK))[len(proto.JSON_MARK):])
     key = "D999_abcdef/V_save/0"
-    r = run(tq + ["add", "--nice", "0", "--recipe", "toy", "ds=D999_abcdef", "frag=0"], env)
+    r = run(tq + ["add", "--nice", "0", "--spec-stdin"], env, input=sp)
     assert r.returncode == 0 and key in r.stdout, r
     st = status()
     assert st["version"] == proto.VERSION and [t["key"] for t in st["tasks"]] == [key] and st["tasks"][0]["state"] == "free", st
-    assert st["tasks"][0]["spec"]["verify"] == "toy" and st["tasks"][0]["exp"] is None
+    assert st["tasks"][0]["spec"]["recipe"] == "ws" and st["tasks"][0]["exp"] is None
     r = run(tq + ["next", "--worker", "123", "--envs", "base", "--device", "gpu"], env)
     assert r.returncode == 0, r
     lines = r.stdout.strip().split("\n")
-    assert lines[0] == key and lines[1].startswith("toy ") and "ds=D999_abcdef" in lines[1], lines
+    assert lines[0] == key and "--spec" in lines[1] and "D999_abcdef" in lines[1], lines
     assert os.listdir(os.path.join(R, "queue", "claims"))
     assert run(tq + ["next", "--worker", "124", "--envs", "base", "--device", "gpu"], env).returncode == 10
     assert run(tq + ["beat", "--worker", "123", key], env).returncode == 0
@@ -326,7 +326,7 @@ def test_in_bundle(T, bid, path):
     assert run(tq + ["remove", key], env).returncode == 0
     assert not open(os.path.join(R, "queue", "tasks.jsonl")).read().strip()
     assert status()["enabled"] is True
-    ok("taskq.py in the bundle: add (recipe toy from the plugin in .taskq.toml) → status --json → next (0; claiming again gives 10) → beat → stop → release → "
+    ok("taskq.py in the bundle: receive frozen step → status --json → next (0; claiming again gives 10) → beat → stop → release → "
        "resume → remove; the queue is under TASKQ_ROOT/queue/")
 
     ops = os.path.join(cur, BQ, "site_ops.py")
@@ -340,7 +340,7 @@ def test_in_bundle(T, bid, path):
     assert op("states", {})[:2] == (0, {})
     D = os.path.join(T, "store_data")
     os.makedirs(D)
-    sp = S.resolve("toy", dict(ds="D999_abcdef", frag="0"))
+    sp = step(dict(key="D999_abcdef/V_save/0",env="base",cmd="true",out="demo/test",done=["DONE"],inputs=["dataset.json"]))
     o = S.outputs(sp)
     sto = dict(TASKQ_MACHINE="hub")
     rc, got, err = op("done", dict(data=D, items={key: dict(out=sp["out"], done=o["done"])}), **sto)
@@ -352,6 +352,7 @@ def test_in_bundle(T, bid, path):
     assert op("done", dict(data=D, items={key: dict(out=sp["out"], done=o["done"])}), **sto)[:2] == (0, {key: []})
     rc, got, err = op("collect", dict(data=D, specs=[sp]), **sto)
     assert rc == 0 and "tasks" in got, (rc, got, err[-2000:])
+    sp.pop("ws")
     rc, got, err = op("export", dict(data=D, spec=sp), **sto)
     assert rc != 0 and "dataset.json" in err and not re.search(r"ModuleNotFoundError|ImportError", err), err[-2000:]
     ok("site_ops.py in the bundle: executor status (the bundle name is this bundle) and states; store done (checks each done item on disk), collect, "
@@ -408,7 +409,7 @@ def test_scope_and_id(T):
               f"{BQ}/test_relay_bundle.py", STEP, f"{BQ}/testdata/bin/toy_train.sh"):
         assert f not in src, f
     assert not [f for f in src if f.startswith(B.BC + "/") and not f.startswith(f"{BQ}/testdata/") and f not in B.RUNTIME_B], src
-    assert f"{QR}/testdata/exps/demo/experiments.py" in src
+    assert f"{QR}/testdata/fixture.py" in src
     ok("bundle contents: all of RUNTIME is there (bundle_skip ignores them); hub-only files (relay.py, advance.py, relay_transfer.py), docs, tests and "
        "bundle_skip matches are not")
 
@@ -421,7 +422,7 @@ def test_scope_and_id(T):
         return lambda f: f.__setitem__(path, (f[path][0] + "\n# x\n", f[path][1]))
     assert id_with(lambda f: None) == bid
     assert id_with(edit(f"{BQ}/run_task.sh")) != bid
-    assert id_with(edit(f"{QR}/testdata/exps/demo/experiments.py")) != bid
+    assert id_with(edit(f"{QR}/testdata/fixture.py")) != bid
     assert id_with(edit(B.conf_path("machines.py"))) != bid, "config is included as is: a change changes the bundle"
     assert id_with(lambda f: f.__setitem__(f"{BQ}/run_task.sh", (f[f"{BQ}/run_task.sh"][0], False))) != bid
     assert id_with(lambda f: f.__setitem__(B.VERSION, ("0000000\n", False))) == bid, "the core commit is not part of the bundle name"
@@ -458,6 +459,7 @@ def test_worker_in_bundle(T):
     for d in {fake, os.path.join(path, BQ, "testdata")}:  # fake venvs (bin/activate is not code, so not in the bundle) for the bundle's config and for fixture.sh's
         shutil.copytree(os.path.join(fixture.FIX, "venv"), os.path.join(d, "venv"), dirs_exist_ok=True)
     shutil.copy(os.path.join(fixture.FIX, B.PROJECT_FILE), os.path.join(path, BQ, "testdata"))  # TASKQ_PROJECT of fixture.sh there (.toml is not code)
+    shutil.copy(os.path.join(fixture.FIX, "sample.py"), os.path.join(path, BQ, "testdata"))
     fx ='source "$HERE/testdata/fixture.sh"'
     bare = 'PATH=$(python3 "$HERE/testdata/fixture.py" path "$PATH") || exit 1; export PATH'  # no TASKQ_CONFIG or TASKQ_PLUGINS
     procs = {}

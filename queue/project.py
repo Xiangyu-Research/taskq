@@ -4,7 +4,6 @@ machines fields PROJECT_FIELDS; dirs relative to the project root), e.g.
 
     config = "config"
     plugins = ["plugins"]
-    experiments = "exps/*/experiments.py"
 
     [auto]
     advance = false

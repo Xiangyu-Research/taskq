@@ -251,16 +251,6 @@ def plan(db, mv, jobs_dir):
             blockers.append(f"a submitted plan for {path} already exists")
         if path or n:
             rows.setdefault("meta", []).append((rid, dict(k=ws.plan_key(path) if path else k, v=json.dumps(F.pack_plan(plan), ensure_ascii=False))))
-    import db as D
-    experiments = D.get_meta(db, F.PLAN) or {}
-    for key, node in experiments.get("nodes", {}).items():
-        for path in node.get("outputs") or ():
-            outputs.add(key, path)
-        if spec := node.get("spec"):
-            # Use the task key as owner, so a queued copy and its frozen declaration are one owner.
-            outputs.record(key, spec, spec)
-        if rewrite_definition(node.get("spec"), paths, identities.get)[1] or any(walk(node.get(field), paths)[1] for field in ("inputs", "outputs")):
-            blockers.append(f"{key}: its frozen experiment definition would change; update that plan explicitly before moving")
     outputs.check()
     for name, body in db.execute("SELECT name, body FROM relay"):
         b2, n = walk(jload(body), identities.get)

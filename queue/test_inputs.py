@@ -352,16 +352,19 @@ def rtask(inputs, local, *, manifest=None, read_dynamic=False, **e):
     args = ["command", "key=t/one", "env=stats", "out=jobs/t", "done=DONE", f"inputs={json.dumps(inputs)}",
             f"res={json.dumps(dict(local_inputs=local))}",
             'cmd=cat "$TASK_INPUTS_ROOT/in/ds1/dataset.json" > "$TASKQ_DATA/jobs/t/seen"; echo "$TASK_INPUTS_ROOT" > "$TASKQ_DATA/jobs/t/root"; touch "$TASKQ_DATA/jobs/t/DONE"']
+    from testdata.sample import step
+    import spec as S
+    values = S.parse_kv(args[1:])
     if manifest:
-        import spec as S
-        values = S.parse_kv(args[1:])
         if read_dynamic:
             values["cmd"] = 'cat "$TASK_INPUTS_ROOT/in/dynamic.txt" > "$TASKQ_DATA/jobs/t/seen"; touch "$TASKQ_DATA/jobs/t/DONE"'
-        resolved = S.sendable(S.resolve(args[0], values))
+        resolved = S.sendable(step(values))
         resolved["input_manifest"] = manifest
         # The worker must not re-evaluate this producer-side command.
         resolved["inputs_cmd"] = "exit 2"
         args = ["--spec", json.dumps(resolved)]
+    else:
+        args = ["--spec", json.dumps(S.sendable(step(values)))]
     envx = dict(os.environ, TASKQ_DATA=DATA, TASK_JOBTAG="t-1", TMPDIR=TMP, PATH=BIN + ":" + os.environ["PATH"], STAGE_KEEP_GB="0", **e)
     envx.pop("SLURM_JOB_ID", None)
     envx.update(e)

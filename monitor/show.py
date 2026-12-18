@@ -10,7 +10,7 @@ when, stop and missing-input marks, failures that count toward the retry limit a
 last pass sent it to no executor (each executor's reason, from the assignment that pass recorded), switches that touch it (hub
 queue off, pause or drain of the executors it can go to), operations under way on it (taskq intents), its last 10
 events, the last failure's log tail, and one suggested next command. Exit code 4 when the key is neither in the hub queue nor in
-the experiment table.
+the queue.
 """
 import argparse
 import json
@@ -60,7 +60,7 @@ def event_preview(event, key, limit=240):
 
 
 def gather(key, q=None, rows=None, *, queue_ok=True):
-    """-> dict with every part taskq show prints, or None when the key is unknown (neither in the hub queue nor the experiment table).
+    """-> dict with every part taskq show prints, or None when the key is unknown (neither in the hub queue nor the queue).
     q: the hub queue's tasks when already read (taskq.local_status, with every field for key); rows: taskstate.compute of q when
     already made."""
     import events
@@ -250,7 +250,7 @@ def main(argv):
         if not observed:
             print(f"{a.key}: hub queue unavailable; cannot confirm whether this task exists", file=sys.stderr)
             return P.EXIT["api_read"]
-        print(f"{a.key}: neither in the hub queue nor in the experiment table", file=sys.stderr)
+        print(f"{a.key}: not in the hub queue", file=sys.stderr)
         return taskq.GONE
     if a.json:
         print(P.JSON_MARK + json.dumps(dict(version=P.VERSION, why=o), ensure_ascii=False, default=str))

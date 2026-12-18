@@ -1,8 +1,6 @@
 # Example project: settings (fields: taskq machines fields PROJECT_FIELDS); dirs are relative to this dir
 config = "config"
-plugins = ["plugins"]
-experiments = "exps/*/experiments.py"
-bundle = ["bin", "exps", "plugins"]     # project dirs carried in executor bundles
+bundle = ["bin"]
 state = "~/.taskq/example/state/"  # hub queue and records live here, other projects untouched
 name = "Example"
 

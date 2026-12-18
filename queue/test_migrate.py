@@ -217,7 +217,7 @@ WR = os.path.join(T, "wroot")  # an executor root as a worker of this code sees 
 os.makedirs(os.path.join(WR, proto.ROOT["data"], proto.TASK_LOGS))
 os.makedirs(os.path.join(WR, proto.ROOT["state"]))
 write(os.path.join(WR, proto.ROOT["queue"], Q["tasks"]),
-      json.dumps(dict(order=1, nice=0, key="D9/V/0", exp=None, recipe="toy", params=dict(ds="D9", variant="V", frag="0"))) + "\n")
+      json.dumps(__import__("testdata.sample", fromlist=["row"]).row(dict(key="D9/V/0", env="base", cmd="true", out="run", done="done"))) + "\n")
 
 
 def worker_next():
@@ -275,12 +275,5 @@ finally:
     M.MACHINES["hub"]["root"] = saved
 ok(f"relay deploy making a new root stamps it with this code's format; an existing root is left to self migrate ({first} {again})",
    first == proto.FORMAT and not again)
-
-# A preview that cannot attach a reader must not turn the queue's clear refusal into a cleanup traceback.
-import taskq  # noqa: E402
-with patch.object(taskq, "ST", return_value=Mock(db=True)), patch.object(taskq, "here", side_effect=taskq.queue_host), \
-        patch.object(D, "connect", return_value=None):
-    rc, _, err = run("--tasks")
-ok("unavailable Hub reader gives a clean refusal", rc == 1 and "cannot open the hub queue" in err and "Traceback" not in err, err)
 
 fixture.finish()

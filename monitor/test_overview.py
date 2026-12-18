@@ -14,8 +14,6 @@ os.environ["HOME"] = fixture.tmpdir()  # health state (cfg.state) live under the
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "queue"))
 import overview as O  # noqa: E402
 import proto  # noqa: E402
-import spec as S  # noqa: E402
-import experiments as EX  # noqa: E402
 import plain as PL  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 12, 0)
@@ -34,10 +32,9 @@ def prog(final=False, epochs=100, end=NOW, total=1000):
     return dict(final=final, runs=runs, metrics={"a": 0.8} if final else {}, debug={})
 
 
-keys = [t["key"] for t in S.all_tasks()]
+keys = [f"demo/run-{i}@1" for i in range(25)]
 A, B, C = keys[0], keys[1], keys[2]
-_t = EX.tasks()[A]
-_e = EX.experiment(_t["exp"])
+
 seg_first = "job 77_1 @ hub, task=x, part 1, env base, code abc1234, 2026-11-01 10:00:00"
 s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreachable"},
          gpus={"hub": [dict(gpu=0, uuid="u", util=90, mem=1000, apps=[])]},
@@ -46,12 +43,12 @@ s = dict(now=NOW, ok={"hub": True, "site-res": False}, why={"site-res": "unreach
                                   dict(name=proto.safe(A) + "__77_part1.log", first=seg_first, trained=True),
                                   dict(name=proto.safe(A) + "__78_part2.log", first="", trained=False),
                                   dict(name="other.log", first=seg_first)]}},
-         taskq={"hub": dict(enabled=True, tasks=[dict(key=B, state="done", nice=0, assigned=None, note="", worker=None, host=None),
-                                                 dict(key=A, state="claimed", nice=0, assigned="site-res", note="", worker="w1", host="h"),
+         taskq={"hub": dict(enabled=True, tasks=[dict(key=B, spec=dict(key=B, out="b",recipe="ws"), state="done", nice=0, assigned=None, note="", worker=None, host=None),
+                                                 dict(key=A, spec=dict(key=A, out="a",recipe="ws"), state="claimed", nice=0, assigned="site-res", note="", worker="w1", host="h"),
                                                  dict(key="extra/key", state="free", nice=5, assigned=None, note="", worker=None, host=None,
-                                                      spec=dict(key="extra/key", out="extra/out", recipe="r"))])},
+                                                      spec=dict(key="extra/key", out="extra/out", recipe="r"))] + [dict(key=k, nice=8, state="free", spec=dict(key=k, out=k,recipe="ws")) for k in (C, keys[4])])},
          jobs={"hub": [dict(id=1, name=f"relay_fetch:{A}", cmd="f", cwd="/", started=NOW.timestamp() - 600, step="relay_fetch", key=A,
-                            to="site-res", label=f"relay_fetch:{EX.label(_e, _t)}",
+                            to="site-res", label=f"relay_fetch:{A}",
                             state="running", rc=None, ended=None, pid=10, stop=None),
                        dict(id=2, name="hub-cpu", cmd="w", cwd="/", started=NOW.timestamp() - 900, state="failed", rc=1,
                             ended=NOW.timestamp() - 60, pid=11, stop=None)],
@@ -65,7 +62,7 @@ ok("overview v2 has no placeholder owner or checkpoint fields", tuple(o) == prot
 T = {t["key"]: t for t in o["tasks"]}
 ok("each task has the fields in proto.OVERVIEW_TASK", all(tuple(t) == proto.OVERVIEW_TASK for t in o["tasks"]))
 ok("each task has a word from taskstate (as taskq status shows it)", all(t["word"] in proto.TASK_WORDS.values() for t in o["tasks"]))
-ok("all experiment-table tasks are there, plus ones only in the hub queue", set(keys) <= set(T) and "extra/key" in T)
+ok("all submitted tasks are there", set(keys[:3]) <= set(T) and "extra/key" in T)
 ok("the copy with the most rounds wins (executor 300 > store 200)", T[A]["copy"]["where"] == "relay-site-res" and T[A]["copy"]["epochs"] == 300
    and T[A]["copy"]["source"] == "site-res" and tuple(T[A]["copy"]) == proto.OVERVIEW_COPY)
 ok("progress = rounds / total; a running task has eta", abs(T[A]["progress"] - 0.3) < 1e-9 and T[A]["total"] == 1000 and T[A]["eta"])
@@ -84,12 +81,12 @@ ok("machines: unreachable ones carry why and no jobs; hub is not an executor and
    and o["machines"][1]["why"] == "unreachable" and o["machines"][1]["jobs"] is None)
 ok("jobs keep their fields (times in seconds) and carry about: plain.label of the label, a job without one is about its name",
    _J[1]["started"] == NOW.timestamp() - 600 and _J[1]["state"] == "running"
-   and _J[1]["about"] == [PL.exp_name(_e), PL.step_name("relay_fetch"), EX.short(_t) or None]
+   and _J[1]["about"] == [A, PL.step_name("relay_fetch"), None]
    and _J[2]["about"] == ["Other", "hub-cpu", None])
 ok("sources: machines first, executors after", [(x["label"], x["kind"]) for x in o["sources"]][-1] == ("relay-site-res", "relay"))
 ok("problems are empty when there is no health record", o["health"] == dict(checked=None, problems=[]))
 ok("JSON is one line and reads back", "\n" not in line and json.loads(line)["version"] == proto.OVERVIEW_VERSION)
-ok("the text table has every task", all(k in O.text(o) for k in keys))
+ok("the text table has every task", all(k in O.text(o) for k in T))
 relay["relay-site-res"]["tasks"][A].update(state="claimed", since=123.0)
 T = {t["key"]: t for t in O.build(s, relay=relay)["tasks"]}
 ok("the same executor snapshot supplies status and progress even if the database is older",

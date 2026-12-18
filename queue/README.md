@@ -48,17 +48,13 @@ Each account has one machine table in `~/.taskq/config/machines.py`, plugins und
 environment specifications, checks and locks under `~/.taskq/envs/`. The config directory also holds site notes in
 `notes/` and runtime settings such as `live.json`, `ntfy_topic` and `agent-*.json`. An explicit `TASKQ_CONFIG`
 or project config uses its own `specs/`. Existing installations may link `envs/` to `config/specs/`.
-Executor bundles pin the machine table, environment files, recipes and readers. They ignore host plugin overrides.
+Executor bundles pin the machine table, environment files and readers. They ignore host plugin overrides.
 
-The optional `~/.taskq/workflows/workflow.json` contains `version = 1` and an array `tables`. Each table holds a
-group name `rq`, an array `experiments` (EXP_FIELDS) and optional `final` steps (STEP_FIELDS). Its top-level
-`settings` may specify `bundle`, `bundle_skip`, `task_vars` and `task_unset`. Runtime paths are relative to
-the workflow directory. Only explicitly listed runtime files and directories are packaged. The hub loads JSON directly.
-`taskq submit --exp NAME` preserves experiment task keys, priorities and dependencies.
+The optional `~/.taskq/runtime/settings.json` selects files to include in executor bundles.
 
 Fields, types, defaults and meanings are in `queue/schema.py`:
-`taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
-RECIPE_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS, PIPELINE_MOUNT_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
+`taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS,
+SPEC_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS, PIPELINE_MOUNT_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
 Fields marked `strs` accept a single string as a one-item list. The loader normalizes both forms before use.
 Changes in the machine table or specs outside the project also invalidate the bundle cache. The bundle uses the same files
 that determined the cache key.
@@ -86,7 +82,7 @@ side to expand. An executor's `ready` (default 1) is how many unclaimed tasks wi
 ### Project file
 
 `.taskq.toml` at the project root (TOML; fields in PROJECT_FIELDS, dirs relative to the project root): where the config dir, plugins
-and experiment tables are, what executor bundles carry (`bundle`, `bundle_skip`), the main loop `entry` and the `cron`
+are, what executor bundles carry (`bundle`, `bundle_skip`), the main loop `entry` and the `cron`
 entries that call it, the state dir, the push title prefix `name`, the `quiet_hours` (hub time) in which only urgent problems are
 pushed, the `[auto]` table, and env vars for the project's tasks per machine (`task_vars`, `task_unset`). Every command reads it
 again, so a pushed change applies from the next pass.
@@ -138,30 +134,6 @@ A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, bef
 it (`switches.window_drains`): `on`, by `proto.WINDOW_BY`, until the window next starts, so its own end time lifts it; a worker or
 machine with any drain already is left alone, so a drain set by hand is never changed.
 
-### Experiment table
-
-Each file `.taskq.toml`'s `experiments` matches holds `EXPERIMENTS = [dict(...), ...]` (one per experiment, EXP_FIELDS) and may also
-define `FINAL = [steps...]` (steps after all experiments). Steps are the entries in `after`, `group_after` and `FINAL` (STEP_FIELDS).
-
-A step's `place` lists the executors it may run on, in preference order (none = any executor with a worker of its device). The hub records
-this order at submission and checks worker availability each pass. Steps with one name share `place`, `label` (its
-plain name in pushes and progress reports) and `quiet` (left out of progress reports); `taskq check` reports same-named steps that
-disagree. Training tasks go to any executor with a worker of their kind, unless the recipe's `place` (or a task's) limits them.
-
-Names usable in templates: recipe params, `each` values, `names`, and `{data}` (the data dir on the executor). `{name}` puts the value
-in as is (in a command the shell splits it at spaces and reads any shell syntax in it); `{name:q}` puts it in shell-quoted, as one word
-whatever it holds (use it for values that may hold spaces, quotes, `;`, `$` and the like). Instance ids: a per-task step
-is `<step>/<experiment id>_<short>`, an experiment-level one is `<step>/<experiment id>`, and a `FINAL` one is `<step>`. `taskq exp steps`
-lists expanded steps, `taskq dag` shows the order, and `taskq dag --who <file>` tells whose output a file is.
-
-### Recipes
-
-A recipe (`command` in `queue/recipes.py`, plus `RECIPES` in the project's `recipes.py`) is a template for a kind of task: `params` are
-parameters and defaults (`REQUIRED` = must be given, defaults may use `{other param}`); the other fields form the task spec (templates,
-`{param}` replaced by the value; RECIPE_FIELDS). A task param named after a spec field (and not in the recipe's `params`) sets that
-spec field (dicts merge, everything else is replaced); an experiment entry's `params` naming such a field (other than `key`) reach the
-spec the same way. Any other param the recipe does not list is an error.
-
 ### Plugins
 
 Plugins are found by filename under `~/.taskq/plugins/` and its direct subdirectories (overrides are `TASKQ_PLUGINS`, separated by `:`, or a legacy `plugins` list); only these names are read per kind, and they import only
@@ -169,7 +141,6 @@ Plugins are found by filename under `~/.taskq/plugins/` and its direct subdirect
 
 | file | exports | purpose |
 |---|---|---|
-| `recipes.py` | `RECIPES`, `VERIFY`, `PICK` | recipes; `VERIFY[name](spec, src, root)` checks a fetched result on the store before it is moved into place (raises `RelayError`), named by a recipe's or step's `verify`; `PICK[name](spec, root)` lists the files of a task's input dirs to send, named by a recipe's `pick` (`sites/names.py`) |
 | `labels.py` | `PLAN_TITLES` | analysis titles for pushes and progress reports (`monitor/plain.py`; steps use their `label`) |
 | `readers/*.py` | `PROGRESS`, `INFO` | how to read progress and training settings (`queue/spec.py` reads them, standard library only) |
 
@@ -351,10 +322,10 @@ the next pass clears a failure that ended before that event in the queue of the 
 used up: a worker whose job failed is started again by a pass after each wait in `WORKER_WAITS`, then reported. `taskq retry <key>`
 also removes that key's failed hub jobs, so the next pass queues its staging or fetch again.
 
-Commands that edit the hub queue (`add`, `set`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
+Commands that edit the hub queue (`submit`, `nice`, `take`, `rm`, `stop`, `resume`, `retry`, `proto.HUB_EDITS`) or write the hub
 database (`note`, `notify`, `problems post` / `clear`) refuse to run inside a task's command when what they would write is the
 executor's own copy (`TASKQ_TASK` set by `run_task.sh` and `TASKQ_ROOT` pointing at that executor root; `cfg.refuse_in_task`): there
-`taskq add` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
+`taskq submit` would silently go to the executor's queue, where the hub never placed it, and `taskq note` to a database nobody reads. Run them
 on the hub without `TASKQ_ROOT` and `TASKQ_STATE`. The hub's own calls to executor queues (the relay) run outside task
 commands, and a local executor's calls drop `TASKQ_TASK` with the other hub-only variables.
 
@@ -375,10 +346,7 @@ the pin to its target is lifted, and the task goes wherever it can like any othe
 - `taskq rm` of a task in use: stopped at once in the hub queue (the next pass stops it on its executor), removed once released;
   resuming it or replacing it with a new task of the same name cancels the removal. The intent checks the original task and its
   own stop record together. Older intents without those identifiers are dropped and leave the stop for manual review.
-  Unclaimed tasks are removed at once. `taskq rm --exp E [--only PARAM=VALUE...]`
-  selects the experiment's queue entries and the matching step instances from the flow (a shared key suffix alone never matches); `-n`
-  only shows what would be done. Removal also deactivates matching registered steps, including those not queued yet. Frozen
-  definitions remain available; submit the branch explicitly with `taskq add --exp` to reactivate it.
+  Unclaimed tasks are removed at once. Use `-n` for a preview.
 - `taskq move <key> --to <executor> [--restart]`: stops it where it is, resumes it once released, and `refill.choose` sends it only to
   that executor (`intents.only`) until it is assigned there. A task half-done elsewhere is refused without `--restart`; the executor
   must be one the step's `place`, the spec's `place` and its worker kind allow; that executor's skip record for it is cleared.
@@ -603,7 +571,7 @@ pattern its log lines or reason match; none: `error`):
 `proto.EV_RETRY` events count the retries since the last `taskq retry` (`EV_RETRY_CLEAR`); retries further apart than `RETRY_KEEP`
 count from zero again. When `DRAIN_FAILS` different tasks fail on one executor within `DRAIN_WINDOW` (counting `EV_FAILED` events
 since its drain last changed; classes in `proto.DRAIN_SKIP`, `stall` and `oom`, lie in the task and do not count, and the tasks of
-one workspace dir or of one experiment count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
+one workspace dir count once), the hub drains it (`soft`, by `proto.DRAIN_BY`, with the keys as the reason): running tasks finish,
 nothing new goes there, idle workers there claim nothing but exit only by their idle rule (a Slurm job that starts meanwhile keeps its
 place for up to `TASKQ_IDLE_MAX`, so clearing the drain by then loses no queued job), and a pushed problem stands until
 `taskq drain <machine> --clear`. A live task retains its claim even without log or output changes. After `quiet_min`
@@ -625,39 +593,11 @@ released into the hub queue like a swap (the release is a relay event with the r
 Alert when a machine is unreachable for more than `SITE_FRESH`. Tasks assigned to a
 name that is not an executor are reported by `relay.py`.
 
-#### Check on add
+### Advancing a pipeline
 
-`taskq add` on the hub already refuses a spec that could only fail on an executor (`check.preflight`): a `{name}` left unfilled in
-`cmd` or `inputs_cmd` (`{data}` and `{repo}` are filled there), or a repo file named there that the bundle built from `origin/main`
-leaves out (its suffix, size or `bundle_skip`, with the reason) or does not have (not committed and pushed, or outside the bundle's dirs).
-Remote output directories (`out` and `fetch.also`) must be at least two levels below the data directory. `taskq check` also
-verifies that at least one executor satisfies each expanded task's placement, worker, environment, resource and time requirements together.
-
-### After training: advance and flow
-
-`queue/flow/compile.py` derives instances and order from the experiment table: within one task in order (training -> `after`'s first step
--> second ...); an input (wildcards included) that falls in another instance's outputs is ordered after that instance, across experiments;
-inputs that fall in no output are raw data. Checks: unknown names in templates (`cmd` and `inputs_cmd` are filled here too, so a bad name
-shows at once), wildcard outputs, overlapping outputs, an input inside its own outputs, `temp` patterns that leave the output or match a
-done marker, and cycles.
-
-At submission, `experiments.compile_plan` records the selected sources and their consumers. It includes other
-prerequisites as read-only dependencies. A summary can wait for results of another experiment without scheduling
-that experiment. Invalid dependencies block submission. Use `taskq check` to validate the full catalog. Later edits
-to the catalog do not change submitted commands, dependencies, placement or priorities. Use `taskq nice` to
-change a priority and `taskq move` to request a different eligible executor.
-
-`queue/advance.py` evaluates all submitted work in one pass.
-
-1. Check completion on the store. An active fetch keeps the result unavailable.
-2. Apply explicit `rerun` rules. When an input is newer, delete the literal completion files and verify their absence.
-3. Add ready steps in one queue edit. Skip queued tasks and read-only dependencies. A workspace holds its
-   directory until its last copy has been cleaned up.
-4. Delete temporary files only after every consumer has finished and its result has been fetched. A directory
-   must be empty before removal.
-
-`taskq plan` previews the same decisions. Turning off `AUTO["advance"]` previews both workflow and workspace
-advancement without applying it. Worker capacity and available machines are evaluated at dispatch time.
+The hub freezes all steps at submission. It queues the next step only after the previous step has completed
+and its results have reached the store. Failed, stopped or unpublished steps block their successors.
+Use `taskq plan` to preview this decision and `taskq show KEY` to inspect a task.
 
 ### Workspaces
 
@@ -899,7 +839,7 @@ has called lately (`agent=True`), and its persistent ssh connection is up (`ssh_
 
 #### Commands on the hub
 
-The commands that read or change the hub queue (`proto.HUB_COMMANDS`: `status`, `show`, `add`, `set`, `stop`, `rm`, `drain`,
+The commands that read or change the hub queue (`proto.HUB_COMMANDS`: `status`, `show`, `submit`, `stop`, `rm`, `drain`,
 `hub poke`, `site ...` and the like) run on the hub; elsewhere they refuse, saying where the hub is. When the hub runs in a
 docker container on a machine's host (the hub's `container` in the machine table, and neither it nor this machine has `ssh`),
 `taskq` on that host runs such a command in the container instead, as typed: `docker exec -i [-t] -e TASKQ_BY=<user>@<host>
@@ -1062,14 +1002,6 @@ another, a scheduling pass does nothing but say (and push once) that `taskq self
 stage/fetch` refuse, and `taskq worker next` claims nothing (exit code 12, paused; tasks already running keep going); `taskq plan` notes it. Workers
 of older bundles do not read the stamp. A new root made by relay and a new hub (no database yet) are stamped with the current format.
 
-The separate `taskq self migrate --tasks` command imports an existing hub queue without changing the format.
-It compiles the existing table with the queued sources, including ad hoc inputs to global summaries. Run the preview
-first. With `--apply` it takes the pass lock between passes, snapshots the database, checks for concurrent edits
-and records the plan and task specifications in one transaction. Running tasks keep their original rows and claims.
-Their frozen specifications are stored in `mark` until the matching release promotes them. An incomplete claim is
-also preserved. Missing definitions or stale locks for pending workspace steps prevent the import. Fix the inputs
-and repeat the same command. No executor switch, requeue or process stop is involved.
-
 `taskq self migrate` checks the Hub and all configured roots against `proto.FORMAT`. It lists pending database upgrades
 without changing the queue. If a root is unreachable or uses another format, resolve that first with a compatible release.
 With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
@@ -1125,7 +1057,6 @@ Core source:
 |---|---|
 | `bin/taskq` | command line entry (`TREE`) |
 | `queue/` | queue, worker, task specs, scheduling (advance, relay, refill), site_ops, protocol `proto.py`, field tables `schema.py`, checks `check.py` |
-| `queue/flow/` | experiment table -> instances and order |
 | `queue/consumers/` | consumer plugins |
 | `sites/` | machine table (`mtab.py`), executor types (`executors.py`; resident / Slurm: `resident.py`, `slurm.py`), ssh adapter helpers (`remote.py`), env builds (`envs.py`, `envlock.py`) |
 | `sync/` | tunnel transfer |
@@ -1137,8 +1068,7 @@ Where a new field, command, constant, executor difference, scheduling method or 
 
 ### Priorities, progress and forecasts
 
-Experiment stages inherit the experiment priority. Per-task stages follow the submitted source priority.
-An independent FINAL task keeps its own priority. The worker accepts progress written atomically to
+Each step inherits the submitted priority. The worker accepts progress written atomically to
 `TASKQ_PROGRESS`, for example `{"phase":"Analysis","done":12,"total":30}`. A stage can include
 `started` (Unix seconds) and `initial` (completed before this run). With those values the first new
 sample gives the remaining time. Otherwise the rate uses observations from the same stage and claim.

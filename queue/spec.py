@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""A task spec: recipe (queue/recipes.py) + params -> the full spec (key, env, command, output dir, what counts as done, ...).
-Every scheduling script parses and judges through here and builds no paths itself. collect() runs on the machine that holds the data
-(status on an executor, collect on the store; queue/site_ops.py).
+"""Validation and inspection of workspace steps frozen on the hub.
 
-Commands:
-  spec.py shell <recipe> k=v...       shell statements for run_task.sh (TASK_KEY, TASK_ENV, TASK_CMD, TASK_OUT and vars, expanded for
-                                      this machine; then drops .taskq.toml's task_unset for this machine and adds its task_vars not
-                                      yet set, except for a workspace step)
-  spec.py done <recipe> k=v...        exit 0 when done, 1 when not
-  spec.py shell|done --spec <JSON>    same, with a spec already resolved (the hub resolves it when sending; executors do not look up recipes)
-  spec.py shell|done|outputs --stdin [--sh]  same, with the arguments on stdin: one JSON list (["--spec", "<JSON>"] or
-                                      ["<recipe>", "k=v", ...]) or a resolved spec (a JSON object); run_task.sh and the worker pass
-                                      them so, as a spec (tokens in vars) must not appear on a command line
-  spec.py resolve <recipe> k=v...     the resolved spec (JSON, one line)
-  spec.py outputs <key>|--spec <JSON> [--sh]  this task's outputs (outputs(), JSON); --sh: shell output
+  spec.py shell|done|outputs --spec <JSON> [--sh]
+  spec.py shell|done|outputs --stdin [--sh]   read a frozen spec without exposing arguments
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
                                      {"version": ..., "tasks", "seglogs"[, "stuck", "errors"]}
@@ -103,17 +92,15 @@ def fill(v, names, keep=BUILTIN):
 
 
 def resolve(recipe, params, exp=None):
-    """recipe + params -> spec (dict). exp: the experiment id from the experiment table (recorded only)."""
+    """Build a validated workspace spec from a pipeline step."""
     import copy
-    import recipes as R  # only used here (collect() runs on other machines where this file is absent)
-    if recipe not in R.RECIPES:
-        raise SpecError(f"unknown recipe {recipe} (have: {', '.join(R.RECIPES)})")
-    r = R.RECIPES[recipe]
-    # Older project plugins may still declare the retired field during a rolling update.
-    odd = sorted(set(r) - {"archive"} - set(schema.RECIPE_FIELDS) - set(schema.RECIPE_KEYS))
-    if odd:
-        raise SpecError(f"unknown field {', '.join(odd)} in recipe {recipe} (see RECIPE_FIELDS in queue/schema.py)")
-    fields = list(schema.RECIPE_FIELDS)
+    if recipe != P.WS_RECIPE or exp is not None:
+        raise SpecError("only workspace steps can be submitted")
+    required = schema.REQUIRED
+    r = dict(params=dict(key=required, ws=required, step=required, n=required, cmd=required,
+                         env=required, out=required, done=required, label=None, name=None, mounted=None),
+             key="{key}", env="{env}", cmd="{cmd}", out="{out}", done="{done}", ws="{ws}", log=None)
+    fields = list(schema.SPEC_FIELDS)
     over = {k: v for k, v in params.items() if k in fields and k not in r["params"]}
     p = {k: v for k, v in r["params"].items()}
     extra = [k for k in params if k not in p and k not in over]
@@ -123,16 +110,16 @@ def resolve(recipe, params, exp=None):
     if extra:
         raise SpecError(f"recipe {recipe} has no params {', '.join(extra)} (have: {', '.join(p)}; a param named after a field sets it)")
     p.update({k: v for k, v in params.items() if k not in over})
-    missing = [k for k, v in p.items() if v is R.REQUIRED]
+    missing = [k for k, v in p.items() if v is required]
     if missing:
         raise SpecError(f"recipe {recipe} is missing params {', '.join(missing)}")
     p = {k: (str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in p.items()}
     p = fill_params(p)  # a default referring to another param (e.g. model)
     s = {}
     for k in fields:
-        if k not in r and schema.RECIPE_FIELDS[k][1] is schema.REQUIRED:
+        if k not in r and schema.SPEC_FIELDS[k][1] is schema.REQUIRED:
             raise SpecError(f"recipe {recipe} is missing field {k}")
-        v = copy.deepcopy(r[k] if k in r else schema.RECIPE_FIELDS[k][1])
+        v = copy.deepcopy(r[k] if k in r else schema.SPEC_FIELDS[k][1])
         if k in over:
             v = {**v, **over[k]} if isinstance(v, dict) and isinstance(over[k], dict) else over[k]
         s[k] = fill(v, p)
@@ -327,7 +314,7 @@ def _switch(name, value):
 
 
 def kind_of(s):
-    return s.get("device") or schema.RECIPE_FIELDS["device"][1]
+    return s.get("device") or schema.SPEC_FIELDS["device"][1]
 
 
 def places(s, available):
@@ -771,12 +758,7 @@ COLLECT_FIELDS = P.COLLECT_FIELDS
 
 def all_tasks(queue=()):
     """Progress readers and status share submitted sources and any other queued tasks."""
-    import experiments as E
-    plan = E.saved_plan()
-    tasks = ({k: t for k, t in plan["nodes"].items() if not t["step"] and t["exp"]} if plan else dict(E.tasks()))
-    for t in queue:
-        if t.get("spec") or t["key"] not in tasks:
-            tasks[t["key"]] = t
+    tasks = {t["key"]: t for t in queue}
     return [dict(key=k, spec=t.get("spec"), exp=t.get("exp")) for k, t in tasks.items()]
 
 
@@ -1028,15 +1010,10 @@ def check_sent(s):
             raise SpecError("invalid pinned environment versions")
 
 
-def lookup(key, *, catalog=True):
-    """A queued definition always wins. Only an explicit CLI query may fall back to the catalog."""
+def lookup(key):
     import taskq
     if taskq.have_queue() and (t := taskq.find_task(key)):
         return taskq.spec_of(t)
-    if catalog:
-        import experiments as E
-        if t := E.tasks().get(key):
-            return t["spec"]
     return None
 
 
@@ -1124,19 +1101,17 @@ def stdin_args():
 def _main(cmd, args):
     if cmd in ("shell", "done", "outputs") and args[:1] == ["--stdin"]:
         args = stdin_args() + args[1:]
-    if cmd in ("shell", "done", "resolve", "outputs") and not args:
+    if cmd in ("shell", "done", "outputs") and not args:
         raise SpecError(f"{cmd} needs arguments")
     if cmd == "collect":
         return collect_cmd(args)
     if cmd in ("shell", "done", "outputs") and args[:1] == ["--spec"] and len(args) >= 2:
         s = from_sent(args[1])
         args = args[1:]
-    elif cmd in ("shell", "done", "resolve"):
-        s = resolve(args[0], parse_kv(args[1:]))
     elif cmd == "outputs":
         s = lookup(args[0])
         if s is None:
-            print(f"no {args[0]} in the task queue or the experiment table", file=sys.stderr)
+            print(f"no {args[0]} in the task queue", file=sys.stderr)
             return 1
     else:
         print(f"spec.py: unknown command {cmd}", file=sys.stderr)
@@ -1152,8 +1127,6 @@ def _main(cmd, args):
         test = " && ".join("{ " + " || ".join("test -e " + shlex.quote(a) for a in item) + "; }" for item in o["done"])
         print("\n".join([f"KEY={shlex.quote(s['key'])}", f"OUTS=({' '.join(shlex.quote(x) for x in o['outs'])})", f"EXTRA=({' '.join(shlex.quote(x) for x in o['extra'])})",
                          f"TEST={shlex.quote(test or 'true')}", f"LOGS={shlex.quote(o['logs'] or '')}"]))
-    elif cmd == "resolve":
-        print(json.dumps(s, ensure_ascii=False, separators=(",", ":")))
     elif cmd == "shell":
         print(shell_lines(s, data) + "\n" + env_function(s, data))
     elif cmd == "done":

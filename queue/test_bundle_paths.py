@@ -163,7 +163,7 @@ def child_account():
         print("PASS:unreadable and disappearing entries never publish a partial non-Git bundle; recovery reproduces the snapshot")
         return
     root = Path(cfg.REPO)
-    if not cfg.workflow_file():
+    if not cfg.settings_file():
         assert set(B.contents(None)) == B.RUNTIME_B | {B.VERSION, B.PROJECT_FILE, "config/machines.py"}
         print("PASS:without a project or workflow, just the runtime, machine table and bundle metadata")
         return
@@ -173,23 +173,22 @@ def child_account():
     bid, bundle = B.build(None, out=Path.home() / "out", config=external)
     bundle = Path(bundle)
     files = {str(f.relative_to(bundle)) for f in bundle.rglob("*") if f.is_file()}
-    assert files - B.RUNTIME_B == {f"{B.BC}/queue/worker.pyz", B.VERSION, B.PROJECT_FILE, "config/machines.py", "workflow.json", "src/run.py",
+    assert files - B.RUNTIME_B == {f"{B.BC}/queue/worker.pyz", B.VERSION, B.PROJECT_FILE, "config/machines.py", "settings.json", "src/run.py",
                                     "config/specs/base.yml", "config/specs/base.check.py", "config/specs/base.default.lock.json",
-                                    f"{B.BC}/plugins/0/recipes.py", f"{B.BC}/plugins/1/readers/progress.py"}, files - B.RUNTIME_B
-    assert (bundle / "workflow.json").read_bytes() == (root / "workflow.json").read_bytes()
+                                    f"{B.BC}/plugins/0/readers/progress.py"}, files - B.RUNTIME_B
+    assert (bundle / "settings.json").read_bytes() == (root / "settings.json").read_bytes()
     wrong = str(Path.home() / "unrelated")
     env = dict(os.environ, TASKQ_REPO=wrong, TASKQ_PROJECT=wrong, TASKQ_CONFIG=wrong, TASKQ_PLUGINS=wrong,
                TASKQ_STANDALONE="1")
     verify = """import cfg
 import spec
-assert cfg.plugins("recipes")[0].RECIPES == {"old": {}}
 assert "account" in spec.PROGRESS
-assert cfg.workflow_file()
+assert cfg.settings_file()
 assert cfg.mtab().MACHINES == {}
 assert open(cfg.mtab().spec_path("base")).read() == "base"
 assert cfg.setting("task_vars") == {"m": {"X": "1"}}
 """
-    for rel in ("workflows/src/run.py", "plugins/recipes.py", "envs/base.default.lock.json"):
+    for rel in ("runtime/src/run.py", "plugins/p/readers/progress.py", "envs/base.default.lock.json"):
         before = B.bundle_id(B.config_files())
         (Path.home() / ".taskq" / rel).write_text("# changed")
         assert before != B.bundle_id(B.config_files()), rel
@@ -229,11 +228,11 @@ def test_account(home):
     put(".taskq/plugins/p/readers/test_x.py")
     put(".taskq/plugins/p/readers/.discard.py", "not a reader")
     put(".taskq/plugins/p/readers/subdir.py/file.py")
-    put(".taskq/workflows/workflow.json", '{"version":1,"settings":{"bundle":["src"],"task_vars":{"m":{"X":"1"}}},"tables":[]}')
-    src = put(".taskq/workflows/src/run.py")
+    put(".taskq/runtime/settings.json", '{"bundle":["src"],"task_vars":{"m":{"X":"1"}}}')
+    src = put(".taskq/runtime/src/run.py")
     (src.parent / "link.py").symlink_to(home / ".taskq/config/local.py")
-    put(".taskq/workflows/src/.git/config.py")
-    put(".taskq/workflows/private.py")
+    put(".taskq/runtime/src/.git/config.py")
+    put(".taskq/runtime/private.py")
     run(home)
     project = put("project/.taskq.toml", 'config = "config"\nbundle = ["src", "config"]\nbundle_skip = "*/skip.py"\nplugins = []\n').parent
     put("project/config/machines.py", "MACHINES = {}")

@@ -81,8 +81,8 @@ r = fields()
 ok("mtab.py fields: every table with its title, every field with its type, default and meaning", r.returncode == 0
    and all(listed(r.stdout, t) and schema.TABLES[t] in r.stdout for t in schema.TABLES)
    and all(re.search(rf"^  {re.escape(k)} +{re.escape(v[0])} ", r.stdout, re.M) for t in schema.TABLES for k, v in getattr(schema, t).items()))
-r = fields("STEP_FIELDS", "PROJECT_FIELDS")
-ok("mtab.py fields <table...>: only those", r.returncode == 0 and listed(r.stdout, "STEP_FIELDS") and listed(r.stdout, "PROJECT_FIELDS")
+r = fields("SPEC_FIELDS", "PROJECT_FIELDS")
+ok("mtab.py fields <table...>: only those", r.returncode == 0 and listed(r.stdout, "SPEC_FIELDS") and listed(r.stdout, "PROJECT_FIELDS")
    and not listed(r.stdout, "MACHINE_FIELDS"))
 r, r2 = fields("NO_SUCH"), fields("--markdown")
 ok("mtab.py fields with an unknown table (or the removed --markdown) -> exit 2, usage lists the tables",
@@ -103,7 +103,7 @@ ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(prot
 
 # ---------------- exit-code table ----------------
 
-EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq add`": ["spec_refused"], "`taskq submit`": ["spec_refused", "refused", "ws_done"], "`taskq patch`": ["spec_refused", "refused"],
+EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq submit`": ["spec_refused", "refused", "ws_done"], "`taskq patch`": ["spec_refused", "refused"],
              "`taskq rm`": ["refused", "gone"], "`taskq worker next`": ["next_ok", "nothing", "wait", "paused"],
              "`taskq worker beat --strict`": ["lost"], "`queue/run_task.sh`": [k for k in proto.EXIT if k.startswith("run_")],
              "`queue/spec.py done`": [k for k in proto.EXIT if k.startswith("done_")], "`taskq internal pass`": ["pass_busy"],

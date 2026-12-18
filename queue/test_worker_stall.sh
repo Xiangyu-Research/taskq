@@ -37,7 +37,7 @@ check "unstoppable task stops: release, no failure, then the worker exits" '[[ $
 
 # a task's own quiet_min (1 min) replaces the worker's limit (2 s)
 fresh_queue 't/q base'
-python3 -c 'import json, sys; p = sys.argv[1]; ts = [json.loads(ln) for ln in open(p)]; [t["params"].update(quiet_min=1) for t in ts]; open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))' "$TASKQ_DIR/tasks.jsonl"
+python3 -c 'import json, sys; p = sys.argv[1]; ts = [json.loads(ln) for ln in open(p)]; [t["spec"].update(quiet_min=1) for t in ts]; open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))' "$TASKQ_DIR/tasks.jsonl"
 (TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_STALL_MAX=2 FAKE_HANG=t/q exec bash "$HERE/worker_start.sh") > "$T/wq.out" 2>&1 &
 wpid=$!
 waitfor 30 'grep -q "^start .* t/q" $T/train.log'

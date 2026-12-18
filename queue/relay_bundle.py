@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Code bundles for executors: one bundle for all executors, named by content hash.
 It contains the scheduler files executors need (RUNTIME), the core commit, a .taskq.toml pointing at the packaged machine
-table, specs and plugins, and the files the project or account workflow lists (minus bundle_skip).
+table, specs and plugins, and the files the project or account settings lists (minus bundle_skip).
 Nothing is generated per machine: TASKQ_MACHINE and TASKQ_ROOT
 tell it which machine and root to use (cfg.py). A bundle is checked by compiling, bash -n and a secret scan; building is
 content-addressed, and the hub keeps bundles in use plus the newest proto.CODE_KEEP (prune).
@@ -40,7 +40,7 @@ def git_project():
 
 
 def project_ref(ref):
-    """An empty ref means the account workflow or a local project with no Git checkout."""
+    """An empty ref means the account settings or a local project with no Git checkout."""
     return git("rev-parse", "--verify", ref).strip() if git_project() else ""
 
 
@@ -107,7 +107,7 @@ def rules(commit, plugins=None):
 BC = proto.BUNDLE_CORE  # where the core sits in the bundle (fixed, independent of where the local core lives)
 CORE_REF = "HEAD"  # core files come from this commit of the core repo (the installed checkout)
 # Scheduler files executors need (relative to the core root; placed under BC/ in the bundle): worker entry point and loop,
-# task runner, queue, task specs, experiment table, GPU pad, local copies of inputs; the machine table and executor types (workers,
+# task runner, queue, task specs, GPU pad, local copies of inputs; the machine table and executor types (workers,
 # the status op's scheduler read, the jobs resident workers run as); machine-level pieces (clock setup, GPU usage log and summary);
 # bin/taskq (if present) and the taskq log it uses over there; the rest (hub planning, staging, passes, sync) does not go in.
 RUNTIME = (
@@ -115,7 +115,7 @@ RUNTIME = (
     "queue/consume.py", "queue/consumers/__init__.py", "queue/consumers/slurm.py", "queue/consumers/resident.py",
     "queue/consumers/gpu_pad.py", "queue/consumers/gpu_share.py", "queue/consumers/gpu_idle.py",
     "queue/consumers/drain.py",
-    "queue/taskq.py", "queue/qstore.py", "queue/frozen.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py", "queue/recipes.py", "queue/experiments.py",
+    "queue/taskq.py", "queue/qstore.py", "queue/frozen.py", "queue/spec.py", "queue/common.py", "queue/cfg.py", "queue/taskq_api.py",
     "queue/site_ops.py", "queue/schema.py", "queue/inputs.py", "queue/worker.sbatch",
     "queue/setup.sh", "queue/jobs.py", "queue/layout.py", "queue/proto.py", "queue/project.py", "sites/mtab.py",
     "sites/executors.py", "sites/resident.py", "sites/slurm.py", "sites/remote.py",
@@ -350,13 +350,10 @@ def project_file(commit):
 
 
 def plugin_paths():
-    """Yield (bundle dir, required files, external). Only recipes and progress readers run on executors."""
+    """Yield (bundle dir, required files, external). Only progress readers run on executors."""
     for i, d in enumerate(cfg.plugin_dirs()):
         rel = _repo_dir(d)
         files = {}
-        recipe = os.path.join(d, "recipes.py")
-        if os.path.isfile(recipe):
-            files["recipes.py"] = recipe
         files.update(("readers/" + name, path) for name, path in cfg.readers(d))
         if files or rel is not None:
             yield rel or f"{BC}/plugins/{i}", files, rel is None
@@ -379,8 +376,8 @@ def config_files(commit=None):
     if not git_project():
         tops, skip = out.rules
         out.update(_load([e for e in project_entries(None, tops=tops) if _wanted(e[0], e[3], skip)]))
-        if workflow := cfg.workflow_file():
-            add(proto.WORKFLOW_FILE, workflow)
+        if settings := cfg.settings_file():
+            add(proto.SETTINGS_FILE, settings)
     out[PROJECT_FILE] = (project_text(commit, plugins).encode(), False)
     if not config_in_repo():
         machines = os.path.join(cfg.config_dir(), "machines.py")

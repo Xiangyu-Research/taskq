@@ -52,9 +52,8 @@ def read_local(now, full=(), *, history=True, snapshot=None):
     data = dict(queue=queue, relay=relay, site_errors=site_errors, stored=events.stored(db))
     if not history:
         return dict(data, checked=PR.D.get_meta(db, "checked"))
-    import experiments
     moves = []
-    plan = dict(experiments.saved_plan() or {}, stored=data["stored"])
+    plan = dict(stored=data["stored"])
     probs, checked = PR.problems(db)
     since = now.timestamp() - P.SUMMARY_WINDOW
     return dict(data, problems=PR.problem_rows(probs), checked=checked,

@@ -5,7 +5,6 @@ site_ops probe).
 
     python3 queue/test_check.py
 """
-import copy
 import os
 import shutil
 import sys
@@ -27,10 +26,7 @@ def run(*a, env=None):
 
 import check as C  # noqa: E402
 import relay_bundle as B  # noqa: E402
-PLUG = os.path.relpath(os.path.join(HERE, "testdata", "plugins", "recipes.py"), B.REPO)
 _files = B.contents(None)
-ok("bundle: plugin modules left out of the bundle (bundle_skip) are reported; the full bundle misses none",
-   C.missing_plugins(_files) == [] and C.missing_plugins({k: v for k, v in _files.items() if k != PLUG}) == [PLUG])
 account = os.path.expanduser("~/.taskq/plugins/demo/readers")
 os.makedirs(account)
 with open(os.path.join(account, "extra.py"), "w") as f:
@@ -47,28 +43,19 @@ ok("bundle: tracked files left out by suffix or size and named in bundled code a
    _named == [("a/big.json", "too large", "a/x.py"), ("a/model.digest", "suffix", "a/run.sh")])
 ok("bundle: left_out lists none of the bundle's files", not set(B.left_out(None)) & set(_files))
 
-FAST = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps")
+FAST = ("machines", "project", "plugins")
 rc, out, err = run("--quick")
 ok("fixed config: exit 0, every --quick group checked, no ERROR", rc == 0 and "ERROR [" not in err and all(g in out for g in FAST))
 ok("--quick: does not run inputs, raw, bundle", not any(g in out for g in ("inputs ", "raw ", "bundle ")))
-rc, out, err = run("--only", "inputs")
-ok("inputs: every step with inputs_cmd really runs once (in an empty data dir) and lists inputs", rc == 0 and "inputs" in out and "ERROR [" not in err)
-with patch.object(C, "PLUGIN_ERR", RuntimeError("fixture plugin unavailable")):
-    blocked = C.run(["tasks", "inputs"])
-    ok("selected dependent checks fail if plugins block their execution",
-       len(blocked.problems) == 1 and "blocked checks" in blocked.problems[0][1] and "fixture plugin unavailable" in blocked.problems[0][1])
-    all_selected = C.run(["plugins", "tasks"])
-    ok("the full prerequisite check does not count the same blocked group twice",
-       sum("fixture plugin unavailable" in error for _, error in all_selected.problems) == 1)
 rc, out, err = run("--only", "project")
 ok("--only: checks just that group", rc == 0 and out.splitlines()[0].startswith("project") and "machines" not in out)
-workflow = os.path.expanduser("~/.taskq/workflows/workflow.json")
+workflow = os.path.expanduser("~/.taskq/runtime/settings.json")
 os.makedirs(os.path.dirname(workflow))
 with open(workflow, "w") as f:
-    f.write('{"version":1,"tables":[],"settings":{"task_vars":{"nosuch":{"X":"1"}}}}')
+    f.write('{"task_vars":{"nosuch":{"X":"1"}}}')
 rc, out, err = run("--only", "project", env={"TASKQ_STANDALONE": "1"})
 ok("standalone: validate workflow settings and point at the account file",
-   rc == 1 and "workflow.json task_vars names 'nosuch'" in err, err)
+   rc == 1 and "settings.json task_vars names 'nosuch'" in err, err)
 
 # broken config copies
 bad = fixture.tmpdir()
@@ -84,7 +71,8 @@ def edit(name, old, new, d=cfgdir):
     open(p, "w", encoding="utf-8").write(t.replace(old, new, 1))
 
 
-pdir = fixture.project_reading("exps/*/experiments.py")
+pdir = fixture.tmpdir()
+shutil.copy(os.path.join(fixture.FIX, ".taskq.toml"), pdir)
 edit(".taskq.toml", '["30 8-20/2 * * *", "registry"]', '["30 8-20/2 * * *", "registry", "nosuch"], ["0 * * * *", "x", "site-slurm"]', d=pdir)
 edit(".taskq.toml", 'name = "Demo"\n', 'name = "Demo"\norigin = "git@example.org:demo/demo.git"\n\n[auto]\nledger = true\nadvance = "yes"\n', d=pdir)
 edit(".taskq.toml", 'site-res = ["DEMO_UNSET"]\n', 'site-res = ["DEMO_UNSET", "1X"]\nnosuch = ["X"]\n\n[task_vars.nosuch2]\nY = "1"\n', d=pdir)
@@ -283,142 +271,6 @@ with open(os.path.join(imp, "bad_import.py"), "w", encoding="utf-8") as f:
     f.write("import taskq_api\nimport refill\n")
 rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": os.environ["TASKQ_PLUGINS"] + os.pathsep + imp})
 ok("a plugin imports a core module directly: reported (import taskq_api only)", "bad_import.py imports core ['refill'] directly" in err)
-fn = os.path.join(fixture.tmpdir(), "plugins")
-os.makedirs(fn)
-with open(os.path.join(fn, "recipes.py"), "w", encoding="utf-8") as f:
-    f.write('RECIPES = {"odd": dict(params={}, key="odd", env="base", cmd="true", out="o/x", done="D", verify="nope", pick="toy")}\n'
-            'VERIFY = {"half": 1}\n')
-rc, out, err = run("--only", "plugins", env={"TASKQ_PLUGINS": os.environ["TASKQ_PLUGINS"] + os.pathsep + fn})
-ok("recipes plugin: a VERIFY entry that is not a function and a recipe verify naming no VERIFY function are reported; a known pick is fine",
-   rc == 1 and "VERIFY['half'] is not a function" in err and "recipe odd: verify nope is not in recipes.py VERIFY" in err
-   and "pick toy" not in err)
-
-# store operations really run: the store root's (~/demo_root) code/current is a hand-made bundle (fixture.store_bundle)
-STORE_ROOT = os.path.join(os.environ["HOME"], "demo_root")
-fixture.store_bundle(STORE_ROOT)
-
-# raw data: really run probe on the store; the store's data dir points at a temp dir
-data = fixture.tmpdir()
-rawc = os.path.join(fixture.tmpdir(), "config")
-shutil.copytree(os.environ["TASKQ_CONFIG"], rawc, ignore=shutil.ignore_patterns("__pycache__"))
-edit("machines.py", 'data=DATA,', f'data={data!r},', d=rawc)
-for p in ("raw/holdout/A/inputs/a.in", "raw/labels/x/1-lab.dat", "raw/ext/E/labels/1.dat", "demo/probe/p1/inputs/a",
-          "demo/probe/p1/targets.csv", "demo/probe/p2/inputs/a", "demo/probe/p2/items/a"):
-    os.makedirs(os.path.dirname(os.path.join(data, p)), exist_ok=True)
-    open(os.path.join(data, p), "w").close()
-rc, out, err = run("--only", "raw", env={"TASKQ_CONFIG": rawc})
-miss = [ln for ln in err.splitlines() if ln.startswith("ERROR [raw]")]
-ok("raw: files on the store (wildcards included) are not reported; missing ones are reported by path with who needs them",
-   rc == 1 and miss and all("splits_final.json" in ln for ln in miss) and "prepared/D101_alpha/splits_final.json" in err
-   and "p1/arch_m" in err and "raw/labels" not in err)
-for d in ("D101_alpha", "D103_alpha_one", "D111_beta", "D116_gamma"):
-    os.makedirs(os.path.join(data, "prepared", d))
-    open(os.path.join(data, "prepared", d, "splits_final.json"), "w").close()
-rc, out, err = run("--only", "raw", env={"TASKQ_CONFIG": rawc})
-ok("raw: all there -> pass", rc == 0 and "ERROR [" not in err)
-
-# broken experiment tables (edit cached experiments and order in-process)
-import check as K  # noqa: E402
-import experiments as E  # noqa: E402
-exps, final = E.load()
-saved = copy.deepcopy(exps), copy.deepcopy(final)
-
-
-def problems(*groups):
-    K._FLOW.clear()
-    return "\n".join(m for _, m in K.run(only=list(groups)).problems)
-
-
-def restore():
-    exps[:], final[:] = copy.deepcopy(saved[0]), copy.deepcopy(saved[1])
-    E._cache.pop("named", None)
-    K._FLOW.clear()
-
-
-ok("unchanged: experiments, flow, steps have no problems", not problems("experiments", "flow", "steps"))
-e0 = exps[0]
-e0["after"][0] = dict(e0["after"][0], device="tpu", out=[])
-e0["after"][-1] = dict(e0["after"][-1], cmd="echo {nosuch}")
-e0["each"] = dict(frag="0")
-msgs = problems("experiments", "steps")
-ok("step has the wrong type (device), out is empty, each is not a list", f"step {e0['after'][0]['name']}: device must be gpu or cpu" in msgs
-   and "out and done each need at least one entry" in msgs and f"experiment {e0['id']}: each['frag'] must be a non-empty list" in msgs)
-restore()
-exps[0]["nice"] = "high"
-ok("an experiment field of the wrong type (nice) is reported", f"experiment {exps[0]['id']}: nice must be an integer, got 'high'" in problems("experiments"))
-restore()
-e0 = exps[0]
-e0["after"][-1] = dict(e0["after"][-1], cmd="echo {nosuch}")
-ok("unknown name in a step command: reported when compiling the order (flow), not again under steps",
-   "cmd: unknown {nosuch}" in problems("flow") and "{nosuch}" not in problems("steps"))
-restore()
-
-ev = next(st for st in exps[0]["after"] if st["name"] == "eval")
-for st in exps[0]["after"]:
-    if st["name"] == "lprob":
-        st["out"] = [ev["out"][0] + "/sub"]               # output inside another step's output
-        st["inputs"] = st["inputs"] + [st["out"][0] + "/x"]  # input inside its own output
-msgs = problems("flow")
-ok("order: overlapping outputs, an input inside its own output", "is inside output" in msgs and "of lprob/t0_f0" in msgs and "falls in its own output" in msgs)
-restore()
-
-oof = next(st for e in exps for st in e["group_after"] if st["name"] == "oof")
-pai = next(st for e in exps for st in e["group_after"] if st["name"] == "paired")
-oof["inputs"] = oof["inputs"] + [pai["out"][0]]  # oof <- paired <- oof
-ok("order has a cycle", "cycle in the order" in problems("flow"))
-restore()
-
-for e in exps:
-    for st in e["after"]:
-        if st["name"] == "eval":
-            st["env"] = ["base", "nosuch_env"]
-ok("no executor with such a worker has all the envs a step needs", "nosuch_env" in problems("steps"))
-restore()
-
-for e in exps:
-    for st in e["after"]:
-        if st["name"] == "eval":
-            st.update(place=["site-res"], env=["x3"])
-msgs = problems("steps")
-ok("a worker on the requested site and the right env only elsewhere do not qualify",
-   "site-res" in msgs and "x3" in msgs and "no executor satisfies" in msgs, msgs)
-restore()
-expanded = [i for i in K.flow().instances.values() if i.step and i.rule == "eval"]
-late = next(i for i in expanded[1:] if i.exp == expanded[0].exp)
-late.step = dict(late.step, env=["missing_late_env"])
-ok("a later instance of the same step with a different constraint is also checked",
-   late.id in "\n".join(m for _, m in K.run(only=["steps"]).problems))
-restore()
-
-for e in exps:
-    for st in e["after"]:
-        if st["name"] == "eval":
-            st["place"] = ["nosuch", "site-slurm2"]
-msgs = problems("flow")
-ok("step place: a name that is not an executor, executors none of which has a worker of the step's device",
-   "step eval: place has ['nosuch'], not executors" in msgs and "step eval: none of its place ['site-slurm2'] has a cpu worker" in msgs)
-restore()
-evals = [st for e in exps for st in e["after"] if st["name"] == "eval"]
-evals[-1]["label"], evals[-1]["quiet"], evals[-1]["place"] = "other words", True, ["site-res"]
-msgs = problems("experiments")
-ok("steps with one name that differ in place, label or quiet: reported (they share them)",
-   len(evals) > 1 and "steps named eval differ in place, label, quiet" in msgs and "label 'evaluation' and 'other words'" in msgs)
-restore()
-ok("after restoring there are no problems", not problems("experiments", "flow", "steps"))
-
-# tables with errors next to the test table (fixture.BAD_TABLES; last: experiments' cache is replaced): each entry left out is
-# reported once under experiments, the later groups check what loaded
-fixture.read_tables(fixture.exp_tables(fixture.BAD_TABLES))
-K._FLOW.clear()
-rep = K.run(only=["experiments", "flow", "tasks"])
-by = {}
-for g, m in rep.problems:
-    by.setdefault(g, []).append(m)
-ok(f"bad tables: experiments lists each entry left out, flow only the instances' errors, tasks still checked ({by})",
-   len(by.get("experiments", [])) == 5 and any("SyntaxError" in m for m in by["experiments"])
-   and sorted(m.split(":")[0] for m in by.get("flow", [])) == ["xa1/xa_f0", "xc1/xc_f0"] and "tasks" not in by)
-fixture.read_tables(None)
-
 # preflight: what taskq add refuses before an executor would find out
 PF = fixture.tmpdir()
 for f in ("scripts/run.py", "notshipped.py"):

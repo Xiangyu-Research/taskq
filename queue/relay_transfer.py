@@ -73,9 +73,7 @@ def saved_definition(key, k, *, worker):
         except (KeyError, S.SpecError):
             raise RelayError(f"{key}: unusable frozen placement") from None
     else:
-        spec = S.resolve(k["recipe"], k["params"])
-        if list(S.outputs(spec)["outs"]) != list(k.get("outs") or []):
-            raise RelayError(f"{key}: cannot reconcile the legacy output layout")
+        raise RelayError(f"{key}: placement is missing its saved pipeline")
     if spec["key"] != key:
         raise RelayError(f"{key}: recorded placement resolves to a different task")
     return spec
@@ -429,7 +427,7 @@ def layout(ex):
 
 def resend(name, say=print):
     """Replace the specs of tasks staged to this machine in the remote queue (only existing ones, add nothing) with what staging
-    would send now: the hub's current recipe and params (same lookup as stage, so taskq set on the hub reaches the executor);
+    would send now using the frozen definition on the hub, or
     the params recorded at staging only when the key is gone from the hub. Not replaced: tasks whose input files, views, placed
     paths, outputs or cleanup paths changed since staging (stage them again), and specs that queue refuses (it keeps the old one). The recorded
     params follow what was sent."""
@@ -450,10 +448,6 @@ def _resend(name, say):
                 real = saved_definition(key, k, worker=False)
                 spec = S.sendable(saved_definition(key, k, worker=True))
                 rec, params = k["recipe"], k["params"]
-                if not k.get("frozen"):
-                    ex = RM.store_op("export", dict(spec=real))
-                    if layout(ex) != {f: k.get(f) for f in ("views", "placed", "outs", "cleanup")}:
-                        raise RelayError(f"{key}: cannot reconcile the legacy placement")
             else:
                 ex = RM.store_op("export", dict(spec=real))
                 lay = layout(ex)
@@ -463,11 +457,10 @@ def _resend(name, say):
                     raise RelayError(f"its inputs or outputs changed since staging ({', '.join(moved)}); stage it again")
                 rec, params = real["recipe"], ex["params"]
                 spec = remote_spec(real, ex, name)
-                if k.get("frozen"):
-                    previous = saved_definition(key, k, worker=True).get("env_pins")
-                    current = spec.get("env_pins")
-                    if previous and previous != current:
-                        raise RelayError(f"{key}: the pinned environment changed; re-stage it explicitly")
+                previous = saved_definition(key, k, worker=True).get("env_pins")
+                current = spec.get("env_pins")
+                if previous and previous != current:
+                    raise RelayError(f"{key}: the pinned environment changed; re-stage it explicitly")
         except (RelayError, RuntimeError, S.SpecError, KeyError) as e:
             say(f"{key} not updated: {e}")
             continue

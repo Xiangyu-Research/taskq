@@ -18,7 +18,6 @@ import summary as SU  # noqa: E402
 import hubapi as HA  # noqa: E402
 import views as V  # noqa: E402
 import taskstate as TS  # noqa: E402
-import spec as S  # noqa: E402
 import events  # noqa: E402
 import db as D  # noqa: E402
 
@@ -39,12 +38,12 @@ def train(epochs, total=1000, last=NOW, per_10=600, final=False):
                 final=final, resumable=True, ran=True, debug={}, since=(last - timedelta(hours=3)).timestamp())
 
 
-keys = [t["key"] for t in S.all_tasks()]
+keys = [f"demo/run-{i}@1" for i in range(25)]
 RUN, LATE, WAIT, SEND, HELD, BACK, FAIL, FREE, DONE = keys[:9]
 
 
 def q(key, state, assigned=None):
-    return dict(key=key, state=state, assigned=assigned, nice=0, note="", worker=None, host=None)
+    return dict(key=key, recipe="toy", state=state, assigned=assigned, nice=0, note="", worker=None, host=None)
 
 
 queue = dict(enabled=True, tasks=[q(RUN, "claimed", "site-res"), q(LATE, "claimed", "site-slurm"), q(WAIT, "claimed", "site-res"),
@@ -71,8 +70,7 @@ ok("words: running / being sent / ready / done, coming back / failed / pending /
 for raw, expected in [("busy", TS.RUNNING), ("input", TS.MISSING), ("bad", TS.BAD), ("stopped", TS.STOPPED)]:
     rows = TS.compute([q(WAIT, "claimed", "site-res")], {"site-res": {"tasks": {WAIT: dict(state=raw)}}}, set(), NOW)
     ok(f"an executor reporting {raw} is not shown as ready", rows[WAIT]["word"] == expected)
-ok("a task in the experiment table but not in the hub queue: not queued yet; done when its results are on the store",
-   T[keys[20]]["word"] == TS.NOT_QUEUED and T[keys[21]]["word"] == TS.DONE)
+ok("only submitted steps are counted", keys[20] not in T and keys[21] not in T)
 _q2 = dict(queue, tasks=queue["tasks"] + [dict(q(keys[22], "claimed"), host="hubhost"), q(keys[23], "busy")])
 _T2 = SU.build(dict(d, queue=_q2), NOW)["tasks"]
 ok("claimed by a worker on the hub itself, or unclaimed with its log still changing (busy): running",
@@ -110,7 +108,7 @@ ok("due in the next 24 hours: only running tasks with a future estimate", [t["ke
 ok("last 24 hours: done changes and failed tasks (hub queue or released by an executor, once per task)",
    (o["done"], o["failed"]) == (1, 1))
 steps = o["steps"]["toy"]
-ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 2)
+ok("progress per step (recipe when there is no step): totals add up", steps["total"] == sum(steps[w] for w in TS.ORDER) and steps[TS.DONE] == 1)
 txt = V.summary(S)
 ok("summary text: head counts what needs you, machines, due list, progress, pointers",
    txt.splitlines()[0].endswith("4 things need you") and txt.splitlines()[1] == "as of the pass at 2026-10-16 11:35"
@@ -120,7 +118,7 @@ ok("machine heads: free slots on a resident executor, jobs on Slurm, tasks its q
    "free 2/3" in txt and "jobs 1 running, 1 queued" in txt
    and f"held: {HELD} (its bundle b2 cannot read the spec (the spec is missing fields res); waits for its next bundle, since" in txt
    and any(RUN in x and "running  50%  done ~" in x for x in txt.splitlines()))
-ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 2 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
+ok("progress lines: done / all and the words of the rest", any(x.startswith("  toy ") and " 1 / " in x and all(w in x for w in ("1 running", "1 overdue", "1 failed", "1 done, coming back"))
                                                              for x in txt.splitlines()), txt)
 _one = [dict(step=n, total=1, count=c) for n, c in (("a1", {"done": 1}), ("a2", {"done": 1}), ("a3", {"not_queued": 1}),
                                                      ("a4", {"failed": 1}), ("a5", {"running": 1}), ("ws/", {"done": 1}))]
@@ -136,7 +134,7 @@ ok("progress: a single step of one task keeps its own row", V.lone_steps([("b", 
 TD = HA.tasks(NOW, d)
 lst = V.listing(TD, TD["tasks"], "every task")
 ok("listing: grouped by state in screen order, overdue first, with each task's machine",
-   lst.index("overdue (1)") < lst.index("running (1)") < lst.index("done (2)") and any(x.startswith("    res    " + RUN) for x in lst.splitlines()), lst)
+   lst.index("overdue (1)") < lst.index("running (1)") < lst.index("done (1)") and any(x.startswith("    res    " + RUN) for x in lst.splitlines()), lst)
 ok("listing of nothing says so", V.listing(TD, [], "x").endswith("no such task"))
 unknown = dict(TD, queue_ok=False)
 view, rc = V.status(lambda _: unknown, words=("not-in-the-observed-table",))

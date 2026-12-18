@@ -78,8 +78,6 @@ class Records:
         with self.tx():
             for kind in kinds:
                 self.drop(kind, key)
-            if self.db:
-                self.drop("deferred_spec", key)
             self.claim_drop(key)
 
 
@@ -315,7 +313,7 @@ class DbStore(Records):
     def _read_tasks(self, *, keys=None, snapshot=False):
         """Only status readers share nested definitions. Reuse exactly matching SQLite rows from the last scan."""
         previous = getattr(self._local, "definitions", {}) if snapshot else {}
-        out, missing, current = [], [], {}
+        out, current = [], {}
         for row in self.select(",".join(COLS), keys):
             t = previous.get(row)
             if t is None:
@@ -323,20 +321,12 @@ class DbStore(Records):
                 t = dict(order=o, nice=n, key=key, exp=exp, recipe=recipe, params=json.loads(params), added=added)
                 if spec is not None:
                     t["spec"] = frozen.unpack_task(t, json.loads(spec))
-                else:
-                    missing.append(t)
             if snapshot and "spec" in t:
                 current[row] = t
                 t = t.copy()
             out.append(t)
         if snapshot:
             self._local.definitions = current
-        if missing:
-            deferred = dict(self.q("SELECT name,body FROM mark WHERE kind='deferred_spec' AND name IN (SELECT value FROM json_each(?))",
-                                   (json.dumps([safe(t["key"]) for t in missing]),)))
-            for t in missing:
-                if raw := deferred.get(safe(t["key"])):
-                    t["resolved"] = json.loads(raw)
         return out, []
 
     @staticmethod
@@ -409,13 +399,6 @@ class DbStore(Records):
         with self.tx():
             if not self.q("DELETE FROM claim WHERE name=?", (safe(key),)).rowcount:
                 return False
-            body = self.get("deferred_spec", key)
-            if body:
-                row = self.q("SELECT exp, recipe, params FROM task WHERE key=? AND spec IS NULL", (key,)).fetchone()
-                if row:
-                    t = dict(key=key, exp=row[0], recipe=row[1], params=json.loads(row[2]), spec=json.loads(body))
-                    self.q("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(t), key))
-                self.drop("deferred_spec", key)
             return True
 
     def claim_put(self, key, info):

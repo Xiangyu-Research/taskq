@@ -1,5 +1,5 @@
 """Where config, plugins and state live: the project file .taskq.toml (settings, schema.PROJECT_FIELDS), TASKQ_CONFIG (the dir
-holding machines.py), TASKQ_PLUGINS (dirs holding recipes and progress readers, several separated by :), TASKQ_STATE (this
+holding machines.py), TASKQ_PLUGINS (dirs holding labels and progress readers, several separated by :), TASKQ_STATE (this
 machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root). See "Switches and config" in queue/README.md.
 
     cfg.setting(key), cfg.auto(name) one project setting; machine table via cfg.mtab() (sites/mtab.py)
@@ -14,9 +14,6 @@ machine's state dir), TASKQ_ROOT (processes on an executor: that machine's root)
 Plugins: each TASKQ_PLUGINS dir is searched by filename and only the names below (KINDS) are taken for each kind; other names
 (helpers, imports) do not enter the core; a plugin exporting none is an error. A plugin imports only taskq_api (taskq_api.py) from
 the core, never other core modules.
-  recipes.py         RECIPES  {recipe name: recipe} (fields at the top of recipes.py)
-                     VERIFY   {name: function(spec, src, root)} checks fetched results (a recipe's or step's verify; optional)
-                     PICK     {name: function(spec, root) -> [files]} which files of the input dirs to send (a recipe's pick; optional)
   labels.py          PLAN_TITLES  function() -> {analysis number: title} (a hub job label <number> or <number>_... becomes "analysis <number> <title>")
   readers/*.py       PROGRESS, INFO (read by spec.py; stdlib only, carried to executors in the bundle)
 Merging duplicate keys is an error; a function (a name that is None in the core) may come from one plugin only.
@@ -51,7 +48,7 @@ def _project():
 
 
 def _user_repo():
-    """A bundle always uses its own root. Without a project, run account workflows from their own directory."""
+    """A bundle always uses its own root. Without a project, read account settings from their own directory."""
     if not _no_project():
         v = os.environ.get("TASKQ_REPO")
         if v and not _BUNDLED:
@@ -61,7 +58,7 @@ def _user_repo():
         project = _project().find()
         if project:
             return project
-    return P.path("workflows") if os.path.isfile(P.path("workflows", P.WORKFLOW_FILE)) else CORE
+    return P.path("runtime") if os.path.isfile(P.path("runtime", P.SETTINGS_FILE)) else CORE
 
 
 REPO = _user_repo()
@@ -120,28 +117,26 @@ def standalone():
     return project_conf() is None
 
 
-def workflow_file():
-    """Only a standalone account or its packaged copy can supply the default workflow."""
-    p = os.path.join(REPO, P.WORKFLOW_FILE)
+def settings_file():
+    """Only a standalone account or its packaged copy can supply runtime settings."""
+    p = os.path.join(REPO, P.SETTINGS_FILE)
     return p if (_BUNDLED or standalone()) and os.path.isfile(p) else None
 
 
-WORKFLOW_SETTINGS = ("bundle", "bundle_skip", "task_vars", "task_unset")
+ACCOUNT_SETTINGS = ("bundle", "bundle_skip", "task_vars", "task_unset")
 
 
 @lru_cache(maxsize=1)
-def workflow():
-    """Data only. The workflow cannot redirect the queue, site configuration or plugin loader."""
-    path = workflow_file()
+def account_settings():
+    """Standalone runtime settings. Project definitions never enter the scheduler."""
+    path = settings_file()
     if not path:
         return {}
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("tables"), list):
-        raise ValueError(f"{path}: expected version 1 and a list of tables")
-    conf = data.get("settings", {})
-    if not isinstance(conf, dict) or set(conf).difference(WORKFLOW_SETTINGS):
-        raise ValueError(f"{path}: allowed settings are {', '.join(WORKFLOW_SETTINGS)}")
+    conf = data
+    if not isinstance(conf, dict) or set(conf).difference(ACCOUNT_SETTINGS):
+        raise ValueError(f"{path}: allowed settings are {', '.join(ACCOUNT_SETTINGS)}")
     for key in ("bundle", "bundle_skip"):
         value = conf.get(key, [])
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
@@ -160,7 +155,7 @@ def settings():
         from schema import PROJECT_FIELDS, PROJECT_PATHS, defaults
         conf = project_conf()
         if conf is None:
-            conf = workflow().get("settings", {})
+            conf = account_settings()
         out = defaults(PROJECT_FIELDS, {k: v for k, v in conf.items() if k in PROJECT_FIELDS})
         if "state" not in conf:
             out["state"] = P.hub_state_dir(expand=False) + "/"
@@ -403,7 +398,6 @@ def plugin_dirs():
 
 
 KINDS = {
-    "recipes": ("RECIPES", "VERIFY", "PICK"),
     "labels": ("PLAN_TITLES",),
 }
 

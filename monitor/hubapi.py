@@ -91,19 +91,15 @@ def task_times(keys):
 
 def rower(d, times=None):
     """What summary.read_local read -> a function turning one taskstate.compute row into API_TASK."""
-    import experiments
     import taskstate as TS
-    from workflows import labels
     queue = list((d["queue"] or {}).get("tasks") or [])
-    titles, steps = labels()
-    nodes = (d.get("plan") or experiments.saved_plan() or {}).get("nodes", {})
     qt = {t["key"]: t for t in queue}
     rank = TS.ranks(queue)
     done, sites = times if times is not None else ({c["key"]: c["t"] for c in d.get("changes", ()) if c["state"] == P.S_DONE}, {})
 
     def row(t):
         x = qt.get(t["key"]) or {}
-        exp = t["exp"] or nodes.get(t["key"], {}).get("exp")
+        exp = t["exp"]
         finished, last_site = None, None
         added = x.get("added")
         if t["word"] == TS.DONE:
@@ -115,7 +111,7 @@ def rower(d, times=None):
                 last_site = site
         return cut(P.API_TASK, dict(key=t["key"], exp=exp, step=t["step"],
                                     finished=finished, added=epoch(added), last_site=last_site,
-                                    experiment_title=titles.get(exp), stage_title=steps.get((exp, t["step"])), phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
+                                    experiment_title=None, stage_title=None, phase=t.get("phase"), title=t.get("title"), group=t.get("group"),
                                     word=TS.WORD_NAME[t["word"]], where=t["where"],
                                     frac=None if t["frac"] is None else round(t["frac"], 4), eta=epoch(t["eta"]), since=epoch(t["since"]),
                                     last=epoch(t["last"]), epochs=t["epochs"], total=t["total"], nice=x.get("nice"),
@@ -192,65 +188,43 @@ def tasks(now, d=None, rows=None):
     return cut(P.API_TASKS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]), tasks=[row(t) for t in rows.values()]))
 
 
-def catalog(d, rows):
-    import experiments
-    import problems
-    import workflows
-    db = problems.open_db(write=False)
-    try:
-        return workflows.Catalog(d.get("plan") or experiments.saved_plan() or {}, db,
-                                 (d["queue"] or {}).get("tasks") or [], rows, d.get("stored", ()))
-    finally:
-        if db is not None:
-            db.close()
-
-
-def workflows(now, d=None):
-    import summary as SU
-    d = SU.read_local(now, history=False) if d is None else d
-    row = rower(d)
-    c = catalog(d, {k: row(t) for k, t in SU.task_rows(d, now).items()})
-    return cut(P.API_WORKFLOWS, dict(head(now), checked=epoch(d["checked"]), queue_ok=SU.TS.queue_readable(d["queue"]),
-                                     workflows=[c.summary(group) for group in c.groups]))
-
-
 def task(now, key, d=None):
     import cfg
     import problems
     import summary as SU
     import show
-    import workflows as WF
+    import task_detail
     from relay_flow import task_transfer_job
     d = SU.read_local(now, (key,), history=False) if d is None else d
     queue_ok = SU.TS.queue_readable(d["queue"])
     q = (d["queue"] or {}).get("tasks") or []
     rows = SU.task_rows(d, now)
     row = rower(d, task_times([key]))
-    c = catalog(d, {k: row(t) for k, t in rows.items()})
+    queue = {t["key"]: t for t in q}
     db = problems.open_db(write=False)
     try:
-        workflow = c.detail(key, db)
-        changes = WF.progress(db, key, c.queue.get(key, {}).get("added"))
+        pipeline, node = task_detail.detail(db, key, queue, {k: row(t) for k, t in rows.items()}, d.get("stored", ()))
+        changes = task_detail.progress(db, key, queue.get(key, {}).get("added"))
     finally:
         if db is not None:
             db.close()
     o = show.gather(key, q, rows, queue_ok=queue_ok)
-    if not o and workflow:
-        o = dict(key=key, word=c.word(key), text="No queue record", queued=False)
+    if not o and pipeline:
+        o = dict(key=key, word=next(n["word"] for n in pipeline["nodes"] if n["key"] == key), text="No queue record", queued=False)
     if o is None:
         if not queue_ok:
             raise Refused("failed", "hub queue unavailable; cannot confirm whether this task exists, please retry")
-        raise Refused("not_found", f"no task {key}: neither in the hub queue nor in the experiment table")
+        raise Refused("not_found", f"no task {key}: neither in the hub queue nor in a submitted pipeline")
     t = rows.get(key)
     try:
-        since = c.queue.get(key, {}).get("added") or 0
+        since = queue.get(key, {}).get("added") or 0
         related = [job_row(j, ref) for j, ref in displayed_jobs(cfg.state(P.JOBS))
                    if task_transfer_job(j, key) and j["started"] >= since] if t else []
     except Refused:
         related = None
     return cut(P.API_TASK_PAGE, dict(head(now), queue_ok=queue_ok, key=key, task=row(t) if t else None, why=o,
-                                     page=show.show(o) if t else o["text"], workflow=workflow, jobs=related,
-                                     execution=dict(WF.execution(c.queue.get(key, {}), c.nodes.get(key, {}), d, now), changes=changes)))
+                                     page=show.show(o) if t else o["text"], pipeline=pipeline, jobs=related,
+                                     execution=dict(task_detail.execution(queue.get(key, {}), node, d, now), changes=changes)))
 
 
 XFER_LOG = 2 * 10 ** 6  # bytes read from the end of a transfer job's log
@@ -492,7 +466,7 @@ def activity(now, source=None, site=None, key=None):
 
 
 DOCS = dict(index=index, summary=summary, tasks=tasks, task=task, transfers=transfers, transfer_log=transfer_log,
-            workflows=workflows, jobs=jobs_page, job=job_page, activity=activity)
+            jobs=jobs_page, job=job_page, activity=activity)
 
 
 def get(name, params=None, now=None):

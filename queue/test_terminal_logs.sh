@@ -9,17 +9,17 @@ export TASKQ_DATA=$D TASK_JOBTAG=fixture-logs
 unset TASK_PART SLURM_JOB_ID CUDA_VISIBLE_DEVICES
 RUN=(bash "$HERE/run_task.sh")
 
-"${RUN[@]}" command key=fixture/done 'cmd=printf hello; touch {data}/fixture/done/DONE' env=base out=fixture/done 'done=["DONE"]' >/dev/null || exit 1
-"${RUN[@]}" command key=fixture/failed 'cmd=printf problem; exit 7' env=base out=fixture/failed 'done=["DONE"]' >/dev/null
+python3 "$HERE/testdata/sample.py" run key=fixture/done 'cmd=printf hello; touch {data}/fixture/done/DONE' env=base out=fixture/done 'done=["DONE"]' >/dev/null || exit 1
+python3 "$HERE/testdata/sample.py" run key=fixture/failed 'cmd=printf problem; exit 7' env=base out=fixture/failed 'done=["DONE"]' >/dev/null
 [[ $? == 1 ]] || exit 1
-"${RUN[@]}" command key=fixture/wait 'cmd=printf "DONE preparing"' env=base out=fixture/wait 'done=["DONE"]' >/dev/null
+python3 "$HERE/testdata/sample.py" run key=fixture/wait 'cmd=printf "DONE preparing"' env=base out=fixture/wait 'done=["DONE"]' >/dev/null
 [[ $? == 3 ]] || exit 1
-"${RUN[@]}" command key=fixture/missing 'cmd=touch {data}/fixture/missing/should-not-run' env=base out=fixture/missing 'done=["DONE"]' 'inputs=["fixture/unavailable.txt"]' >/dev/null
+python3 "$HERE/testdata/sample.py" run key=fixture/missing 'cmd=touch {data}/fixture/missing/should-not-run' env=base out=fixture/missing 'done=["DONE"]' 'inputs=["fixture/unavailable.txt"]' >/dev/null
 [[ $? == 4 && ! -e "$D/fixture/missing/should-not-run" ]] || exit 1
-"${RUN[@]}" command key=fixture/again 'cmd=printf first' env=base out=fixture/again 'done=["DONE"]' >/dev/null
+python3 "$HERE/testdata/sample.py" run key=fixture/again 'cmd=printf first' env=base out=fixture/again 'done=["DONE"]' >/dev/null
 [[ $? == 3 ]] || exit 1
-"${RUN[@]}" command key=fixture/again 'cmd=printf second; touch {data}/fixture/again/DONE' env=base out=fixture/again 'done=["DONE"]' >/dev/null || exit 1
-"${RUN[@]}" command key=fixture/stopped 'cmd=printf active; touch {data}/fixture/stopped/started; sleep 30' env=base out=fixture/stopped 'done=["DONE"]' >/dev/null &
+python3 "$HERE/testdata/sample.py" run key=fixture/again 'cmd=printf second; touch {data}/fixture/again/DONE' env=base out=fixture/again 'done=["DONE"]' >/dev/null || exit 1
+python3 "$HERE/testdata/sample.py" run key=fixture/stopped 'cmd=printf active; touch {data}/fixture/stopped/started; sleep 30' env=base out=fixture/stopped 'done=["DONE"]' >/dev/null &
 runner=$!
 for ((i=0; i<300; i++)); do
     [[ ! -f "$D/fixture/stopped/started" ]] || break

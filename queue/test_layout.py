@@ -96,7 +96,7 @@ class Layout(unittest.TestCase):
         specs.mkdir()
         (specs / "demo.yml").touch()
         self.assertEqual(self.cli("path", "envs"), str(specs))
-        for key in ("plugins", "workflows"):
+        for key in ("plugins", "runtime"):
             self.assertEqual(self.cli("path", key), str(self.base / key))
         self.assertFalse(self.base.exists())
         self.cli("self", "layout", "--apply")

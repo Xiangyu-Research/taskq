@@ -6,7 +6,6 @@ Only exists on the hub. Only create=True calls (a real pass, `taskq self migrate
 import atexit
 from contextlib import suppress
 from pathlib import Path
-from functools import lru_cache
 import json
 import os
 import shutil
@@ -258,20 +257,12 @@ def writable(db):
                 db.execute("ROLLBACK")
 
 
-@lru_cache(maxsize=1)
-def _plan(text):
-    """Share only read-only experiment plans. Exact bytes invalidate on another writer or transaction rollback."""
-    return frozen.unpack_plan(json.loads(text))
-
-
 def get_meta(db, k, default=None, *, readonly=False):
     if db is None:
         return default
     r = db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
     if not r:
         return default
-    if readonly and k == frozen.PLAN and r[0] != "null":
-        return _plan(r[0])
     value = json.loads(r[0])
     return frozen.unpack_plan(value) if frozen.is_plan(k) and value is not None else value
 

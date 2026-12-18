@@ -1775,7 +1775,17 @@ def walk(d):
 
 def test_e2e():
     TN.setup()
-    sp = S.resolve("toy", dict(ds=TN.DS, frag="0"))
+    from testdata.sample import transfer
+    def prepare(f):
+        return transfer(dict(key=f"{TN.DS}/V_save/{f}", env="base", cmd="true", out=f"results/{TN.DS}/V_save/{f}",
+                             inputs=["prepared/"+TN.DS], done=["final.ckpt", "check/summary.json"],
+                             fetch=dict(exclude=["latest.ckpt"], extra=["plans.json"])))
+    # This file-transfer fixture has no workspace on the store. Give the worker a frozen step.
+    original_remote = RT.remote_spec
+    def for_worker(real, ex, name=None):
+        return dict(original_remote(real, ex, name), ws=real["params"]["ws"])
+    RT.remote_spec = for_worker
+    sp = prepare(0)
     RT.lookup = lambda k: sp
     relay.taskq.ST().claim_new(sp["key"], dict(worker=NAME))
     bid, path = relay_bundle.build(None, os.path.join(T, "bundles"))
@@ -1909,7 +1919,7 @@ def test_e2e():
             return [json.loads(line) for line in f if line.strip()]
 
     recs = records()
-    want = S.sendable(S.resolve(sp["recipe"], sp["params"]))
+    want = dict(S.sendable(sp), ws=sp["params"]["ws"])
     assert len(recs) == 1 and recs[0]["spec"] == want and recs[0]["recipe"] == sp["recipe"] and recs[0]["params"] == sp["params"], recs
     assert not {"place", "after", "names", "exp"} & set(recs[0]["spec"]), recs[0]["spec"]
     ok("remote queue records carry the hub-resolved spec (without place/after/names/exp), and keep the recipe and params")
@@ -1922,12 +1932,12 @@ def test_e2e():
     assert len(recs) == 1 and recs[0]["spec"] == want, recs
     ok("resend: replace remote queue specs with the current resolution, add no new tasks")
 
-    sp2 = S.resolve("toy", dict(sp["params"], code="other/code"))  # taskq set on the hub after staging, same key
+    sp2 = transfer(dict(sp["params"], cmd="echo other"))  # taskq set on the hub after staging, same key
     RT.lookup = lambda k: sp2
     said = []
     RT.resend(NAME, say=said.append)
     recs = records()
-    assert len(recs) == 1 and recs[0]["spec"] == S.sendable(S.resolve("toy", sp2["params"])) and recs[0]["spec"] != want, (recs, said)
+    assert len(recs) == 1 and recs[0]["spec"] == dict(S.sendable(sp2), ws=sp2["params"]["ws"]) and recs[0]["spec"] != want, (recs, said)
     assert ST.keys_of(ST.load_state(), NAME)[sp["key"]]["params"] == sp2["params"]
 
     def gone(k):
@@ -1977,7 +1987,7 @@ def test_e2e():
     assert len(recs) == 1, recs
     ok("staging again: no retransfer and no duplicate add")
 
-    sp3 = S.resolve("toy", dict(ds=TN.DS, frag="1"))
+    sp3 = prepare(1)
     relay.taskq.ST().claim_new(sp3["key"], dict(worker=NAME))
     RT.lookup = lambda k: sp3 if k == sp3["key"] else sp
     real_sendable = S.sendable
@@ -2108,6 +2118,7 @@ def test_e2e():
     assert sp["key"] in st["tasks"] and st["tasks"][sp["key"]]["final"], st
     assert [x["name"] for x in st["seglogs"]] == [log] and log.startswith(proto.safe(sp["key"]) + proto.SAFE), st["seglogs"]
     ok("the task is in what relay read there (hubstate.sites), with its part logs over there (taskq status --all --json parts)")
+    RT.remote_spec = original_remote
     return pre
 
 
@@ -2752,16 +2763,6 @@ def test_place_lock():
     ok("place: waits for the data lock while another holds it, then writes the texts (no temp file left) and reports the files not there")
 
 
-def test_export_plugin_error():
-    """A recipe's pick raises during export on the store (cannot read a file): report one line (pick name, error) without a
-    traceback."""
-    R, D = fixture.tmpdir(dir=T, prefix="ex_"), fixture.tmpdir(dir=T, prefix="exd_")
-    rc, res, err = run_op("export", R, dict(spec=S.resolve("toy", dict(ds="D404_none", frag="0")), data=D))
-    assert rc != 0 and res is None and "Traceback" not in err and len(err.strip().splitlines()) == 1, (rc, err)
-    assert "pick toy failed: FileNotFoundError" in err and "dataset.json" in err, err
-    ok("export when a pick cannot read a file: one line (pick name, error), no traceback")
-
-
 def test_list():
     """List results before fetching: the done decision (string, a|b, missing item, empty done); symlinks become logical
     paths; an unreadable subdir → error."""
@@ -3348,7 +3349,6 @@ if __name__ == "__main__":
     test_env_problem()
     test_copy_isolation()
     test_place_lock()
-    test_export_plugin_error()
     test_list()
     test_logs_exact()
     test_parallel_same_target(psp)

@@ -102,19 +102,18 @@ waitfor 30 '! kill -0 $wpid 2> /dev/null'; wait $wpid; rc=$?
 check "GPU free: claim and finish" '[[ $rc == 0 ]] && grep -q "done t/i" $T/widle.out'
 touch "$T/busy"
 TASK_JOBTAG=x TASK_KEY=t/r CUDA_VISIBLE_DEVICES=1 PATH=$T/bini:$PATH \
-  timeout 8 bash "$HERE/run_task.sh" command key=t/r "cmd=bash $T/fake_train.sh t/r" env=base out=runs/t/r 'done=["DONE"]' device=gpu > "$T/rt.out" 2>&1; rc=$?
+  timeout 8 python3 "$HERE/testdata/sample.py" run key=t/r "cmd=bash $T/fake_train.sh t/r" env=base out=runs/t/r 'done=["DONE"]' device=gpu > "$T/rt.out" 2>&1; rc=$?
 check "run_task.sh does not check the GPU itself (the worker did before claiming)" '[[ $rc == 0 ]] && ! grep -q "GPU 1 busy" $T/rt.out && grep -q "^end .* t/r" $T/train.log'
 fi
 
 # slurm. Slurm job: the job id is the name, 1 slot when its jobs entry sets none, an unknown time limit checked again later, the local staging dir handed to run_task.sh and removed at the end
 if want slurm; then
 reset
-python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
+PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
 import json, sys
 p, t = sys.argv[1:]
 cmd = f'echo "$TASKQ_STAGE_ROOT" > {t}/stage; mkdir -p "$TASKQ_DATA/runs/t/s"; touch "$TASKQ_DATA/runs/t/s/DONE"'
-open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/s", exp=None, recipe="command",
-                                   params=dict(key="t/s", cmd=cmd, env="base", out="runs/t/s", done=["DONE"], device="gpu"))) + "\n")
+open(p, "w").write(json.dumps(__import__("sample").row(dict(key="t/s", cmd=cmd, env="base", out="runs/t/s", done=["DONE"], device="gpu"))) + "\n")
 EOT
 eval "$(python3 "$HERE/proto.py" sh)"
 mkdir -p "$TMPDIR/${TQ_STAGE_DIR_PREFIX}900300" "$T/bins"; printf '#!/bin/bash\nexit 1\n' > "$T/bins/squeue"; chmod +x "$T/bins/squeue"
@@ -136,12 +135,11 @@ fi
 #   env unchanged; an unexpected error in the main loop itself stops training, releases the claim, runs on_exit and exits 1
 if want hookerr; then
 reset
-python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
+PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T" << 'EOT'
 import json, sys
 p, t = sys.argv[1:]
 cmd = f'echo "${{DEMO_HALF:-unset}}" > {t}/envseen; mkdir -p "$TASKQ_DATA/runs/t/k"; touch "$TASKQ_DATA/runs/t/k/DONE"'
-open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/k", exp=None, recipe="command",
-                                   params=dict(key="t/k", cmd=cmd, env="base", out="runs/t/k", done=["DONE"], device="gpu"))) + "\n")
+open(p, "w").write(json.dumps(__import__("sample").row(dict(key="t/k", cmd=cmd, env="base", out="runs/t/k", done=["DONE"], device="gpu"))) + "\n")
 EOT
 K=$T/corek; mkdir -p "$K"; cp -r "$CORE/." "$K/"
 sed -i 's/^\(    from consumers import .*\)$/\1, shaky/; s/, gpu_share)]$/, gpu_share, shaky)]/' "$K/queue/consume.py"
@@ -347,7 +345,7 @@ check "start: run_task.sh --stdin gets the arguments from a 0600 unlinked file, 
   '[[ $secret_unit_status == 0 ]] && grep -qx ok $T/secret_unit.out || { cat $T/secret_unit.out; false; }'
 reset
 SECRET=sec-$RANDOM$RANDOM$RANDOM  # its own token: ps sees other tests' processes too
-python3 - "$TASKQ_DIR/tasks.jsonl" "$T" "$HERE" "$SECRET" << 'EOT'
+PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T" "$HERE" "$SECRET" << 'EOT'
 import json, sys
 p, t, here, secret = sys.argv[1:]
 sys.path.insert(0, here)
@@ -355,8 +353,8 @@ import spec as S
 cmd = (f'tr "\\0" " " < /proc/$PPID/cmdline > {t}/rt_cmdline; ps -eo args > {t}/ps_seen; printf %s "$TOKEN" > {t}/token_seen; '
        'mkdir -p "$TASKQ_DATA/runs/t/sec"; touch "$TASKQ_DATA/runs/t/sec/DONE"')
 params = dict(key="t/sec", cmd=cmd, env="base", out="runs/t/sec", done=["DONE"], device="gpu", vars={"TOKEN": secret})
-open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/sec", exp=None, recipe="command", params=params,
-                                   spec=S.sendable(S.resolve("command", params)))) + "\n")
+open(p, "w").write(json.dumps(dict(order=1, nice=0, key="t/sec", exp=None, recipe="ws", params=params,
+                                   spec=S.sendable(__import__("testdata.sample", fromlist=["step"]).step(params)))) + "\n")
 EOT
 (WORKER_ID=site-res-gpu1 TASKQ_CONFIG=$(slots_cfg 1) TASKQ_IDLE_POLL=0.3 TASKQ_IDLE_EXIT=1 exec bash "$HERE/worker_start.sh") > "$T/wsec.out" 2>&1
 rc=$?

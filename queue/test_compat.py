@@ -156,7 +156,7 @@ def add(core, q, data, *keys):
     """Add command tasks (device cpu, env base) with core's spec.py resolve and taskq.py add --spec-stdin, as the hub sends them."""
     env = env_for(core, q, data)
     for k in keys:
-        r = run([os.path.join(core, "queue", "spec.py"), "resolve", "command", f"key={k}", "cmd=true", "env=base",
+        r = run([os.path.join(HERE, "testdata", "sample.py"), "spec", f"key={k}", "cmd=true", "env=base",
                  f"out=out/{k}", "done=ok.txt", "device=cpu"], env)
         assert r.returncode == 0, (core, r.stderr[-500:])
         a = run([os.path.join(core, "queue", "taskq.py"), "add", "--nice", "0", "--spec-stdin"], env, stdin=r.stdout)

@@ -27,7 +27,7 @@ HOME, PROJ, TQ, DATA, TMP = (os.path.join(T, x) for x in ("home", "proj", "tq", 
 for d in (HOME, PROJ, TQ, DATA, TMP):
     os.makedirs(d)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
-    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\nexperiments = "{fixture.EXPS}/*/experiments.py"\n')
+    f.write(f'config = "{fixture.CONFIG}"\nplugins = ["{fixture.PLUGINS}"]\n')
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
 ENV = dict(CLEAN, HOME=HOME, TMPDIR=TMP, TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_MACHINE="hub", PYTHONDONTWRITEBYTECODE="1")
 OLD_ENV = dict(ENV, TASKQ_CONFIG=fixture.CONFIG, TASKQ_PLUGINS=fixture.PLUGINS, TASKQ_REPO=PROJ)  # old scripts: given the vars that project lookup exports
@@ -40,8 +40,8 @@ def seed():
     with open(os.path.join(TQ, "tasks.jsonl"), "w") as f:
         for order, nice, key in TASKS:
             ds, var, frag = key.split("/")
-            f.write(json.dumps(dict(order=order, nice=nice, key=key, exp=None, recipe="toy",
-                                    params=dict(ds=ds, variant=var, frag=frag))) + "\n")
+            from testdata.sample import row
+            f.write(json.dumps(row(dict(key=key, env="base", out="results/"+key, cmd="true", done="DONE"), order, nice)) + "\n")
 
 
 def taskq(*args, cwd=PROJ, env=None, exe=BIN):
@@ -105,19 +105,19 @@ class Help(unittest.TestCase):
         cwd.mkdir()
         env = dict(CLEAN, HOME=str(home), TMPDIR=TMP, PYTHONDONTWRITEBYTECODE="1")
         before = tree(str(setup))
-        for path in (("add",), ("submit",), ("patch",), ("intents",), ("self", "repath"), ("site", "env"), ("status",)):
+        for path in (("submit",), ("patch",), ("intents",), ("self", "repath"), ("site", "env"), ("status",)):
             for flag in ("--help", "-h"):
                 r = taskq(*path, flag, cwd=str(cwd), env=env)
                 self.assertEqual(r.returncode, 0, (path, r.stderr))
                 self.assertIn(" ".join(("taskq", *path)), r.stdout.splitlines()[0])
-        r = taskq("add", "--exp", "missing", cwd=str(cwd), env=env)
+        r = taskq("submit", "missing", cwd=str(cwd), env=env)
         self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
         self.assertIn("machines.py missing", r.stderr)
         self.assertEqual(tree(str(setup)), before)
 
     def test_top_page_hides_plumbing(self):
         out = taskq("--help").stdout
-        for name in ("add", "status", "plan", "site", "exp", "self"):
+        for name in ("submit", "status", "plan", "site", "self"):
             self.assertIn(f"  {name} ", out)
         for name in ("worker", "spec", "internal"):
             self.assertNotIn(f"  {name} ", out)
@@ -223,18 +223,6 @@ class Routing(unittest.TestCase):
         self.assertEqual(json.loads(taskq("show", key, "--json").stdout.split("@@JSON ")[1])["why"]["word"], "bad")
         self.assertEqual(taskq("wait", key, "--until", "failed", "--timeout", "0").returncode, 0)
 
-    def test_dag_who(self):
-        """taskq dag --who FILE: the instance whose declared output holds the file; nobody's -> exit 4; goes alone."""
-        inst = json.loads(taskq("dag", "--json").stdout)["instances"]
-        i = next(x for x in inst if x["outputs"])
-        r = taskq("dag", "--who", i["outputs"][0] + "/x", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(i["id"], [o["id"] for o in json.loads(r.stdout)["owners"]])
-        self.assertIn(i["id"], taskq("dag", "--who", i["outputs"][0] + "/x").stdout)
-        self.assertEqual(taskq("dag", "--who", "nowhere/x").returncode, GONE)
-        self.assertEqual(taskq("dag", "--who", "nowhere/x", "--check").returncode, 2)
-        self.assertEqual(taskq("who", "nowhere/x").returncode, 2)
-
     def test_unknown_site_name(self):
         """A name that is not an executor (such as a display label): exit code 4 (internal stage is frozen, still 2), lists what exists, connects to nothing."""
         for args in (("site", "status", "NOPE2"), ("site", "bundle", "NOPE2"), ("site", "resend", "NOPE2"),
@@ -247,16 +235,6 @@ class Routing(unittest.TestCase):
     def test_worker_next_exit_code(self):
         r = taskq("worker", "next", "--worker", "w1", "--envs", "nothing-here")
         self.assertEqual(r.returncode, 10)
-
-    def test_spec_resolve_same_as_script(self):
-        args = ("resolve", "toy", "ds=D1", "variant=V", "frag=0")
-        a, b = taskq("spec", *args), old("queue/spec.py", *args)
-        self.assertEqual((a.returncode, a.stdout), (b.returncode, b.stdout))
-
-    def test_exp_env_of_same_as_script(self):
-        a, b = taskq("exp", "env-of", "/no/such/model"), old("queue/experiments.py", "env-of", "/no/such/model")
-        self.assertEqual((a.returncode, a.stdout), (b.returncode, b.stdout))
-        self.assertNotEqual(a.returncode, 0)
 
     def test_unknown(self):
         r = taskq("statsu")
@@ -292,13 +270,9 @@ class Errors(unittest.TestCase):
             self.assertIn(x, r.stderr, args)
         return r
 
-    def test_exp(self):
-        r = self.check(("exp", "name-of", "nosuch"), 2, "taskq exp name-of")
-        self.assertNotIn("experiments.py", r.stderr)
-        self.check(("exp", "env-of"), 2, "taskq exp env-of")
-        self.check(("exp", "name-of", "/no/such/model", "x"), GONE, "/no/such/model")
-        self.check(("exp", "env-of", "/no/such/model"), GONE, "MODEL_ENV")
-        self.check(("exp", "tasks", "--exp", "NOPE"), GONE, "NOPE")
+    def test_retired_commands(self):
+        for words in (("add",), ("exp",), ("dag",), ("set",), ("self", "export")):
+            self.check(words, 2, "unknown command")
 
     def test_machines(self):
         for args in (("activate",), ("get", "hub"), ("whoami", "x")):
@@ -311,13 +285,9 @@ class Errors(unittest.TestCase):
         self.assertEqual(taskq("machines", "get", "site-slurm", "root").stdout.strip(), "~/q")
 
     def test_queue(self):
-        self.check(("show", "nokey"), GONE, "nokey: neither in the hub queue nor in the experiment table")
-        for args in (("show", "--spec", "nokey"), ("show", "--spec", "--json", "nokey"), ("set", "nokey", "a=1")):
-            self.check(args, GONE, "no nokey in the queue")
-        self.check(("set", "D1/V/0", "bad"), 2, "k=v")
-        self.check(("add",), 2, "--exp")
-        self.check(("add", "--exp", "NOPE"), GONE, "no NOPE in the experiment table")
-        self.check(("add", "--recipe", "toy", "ds=D1"), 2, "--nice")
+        self.check(("show", "nokey"), GONE, "nokey")
+        for args in (("show", "--spec", "nokey"), ("show", "--spec", "--json", "nokey")):
+            self.check(args, GONE, "nokey")
         for args in (("nice", "--nice", "1", "nokey"), ("stop", "nokey"), ("rm", "nokey")):
             self.check(args, GONE, "not in queue: nokey")
         r = self.check(("status", "--bogus"), 2, "usage: taskq status")
@@ -403,8 +373,8 @@ class HubCommands(unittest.TestCase):
         hc = proto.hub_command
         self.assertEqual([hc("jobs", a) for a in ([], ["log", "1", "stop"], ["stop", "1"], ["stop", "--help"])],
                          ["read", "read", "change", None])
-        self.assertEqual([hc("status", []), hc("add", ["x"]), hc("intents", []), hc("intents", ["--drop", "i1"]), hc("exp", []),
-                          hc("add", ["--help"]), hc("note", ["--", "-h"]), hc("site setup", []), hc("site setup", ["res"])],
+        self.assertEqual([hc("status", []), hc("submit", ["x"]), hc("intents", []), hc("intents", ["--drop", "i1"]), hc("exp", []),
+                          hc("submit", ["--help"]), hc("note", ["--", "-h"]), hc("site setup", []), hc("site setup", ["res"])],
                          ["read", "change", "read", "change", None, None, "change", None, "change"])
         m = cli()
         for words in proto.HUB_COMMANDS:
@@ -456,8 +426,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             f.write(f'config = "{fixture.CONFIG}"\nplugins = "{fixture.PLUGINS}"\nstate = "{repo}/fresh-state"\n')
         env = dict(ENV, TASKQ_AT="fresh", TASKQ_QSTORE="db")
         env.pop("TASKQ_DIR")
-        r = subprocess.run([sys.executable, "-c", code, BIN, "--project", repo, "add", "--nice", "0", "--recipe",
-                            "toy", "ds=A", "variant=B", "frag=0"], cwd=repo, env=env, capture_output=True, text=True, timeout=20)
+        (Path(repo) / "pipeline.toml").write_text('[[step]]\ncommand = "true"\nenv = "base"\n')
+        r = subprocess.run([sys.executable, "-c", code, BIN, "--project", repo, "submit", repo], cwd=repo, env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(os.path.join(repo, "old-state", "taskq.db")))
         with sqlite3.connect(os.path.join(repo, "fresh-state", "taskq.db")) as db:
@@ -597,54 +567,6 @@ class Project(unittest.TestCase):
             self.assertIn("no project found", r.stderr, name)
             explicit = taskq("--project", PROJ, "status", "--json", cwd=empty, env=env)
             self.assertEqual((explicit.returncode, explicit.stdout, explicit.stderr), (0, want, ""), name)
-
-    def test_account_export(self):
-        import proto
-        home = Path(T) / "account"
-        root = home / ".taskq"
-        wake = root / "hub" / "state" / proto.WAKE
-        target = root / "workflows" / "workflow.json"
-        r = taskq("--project", PROJ, "self", "export", str(root))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(target.is_file())
-        self.assertTrue((root / "plugins" / "plugins" / "recipes.py").is_file())
-        before = target.read_bytes()
-        self.assertNotEqual(taskq("self", "export", str(root)).returncode, 0)
-        self.assertEqual(before, target.read_bytes())
-        env = dict(ENV, HOME=str(home), TASKQ_DIR=str(home / "queue"), TASKQ_CONFIG=fixture.CONFIG)
-        (home / ".taskq.toml").write_text("invalid")
-        def account(*args):
-            return taskq(*args, cwd=str(home), env=env)
-        r = account("exp", "list", "--json")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([e["id"] for e in json.loads(r.stdout)["experiments"]],
-                         [e["id"] for e in json.loads(taskq("exp", "list", "--json").stdout)["experiments"]])
-        args = ("--exp", "t0", "--only", "frag=0")
-        r = account("submit", str(target), *args, "-n")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("would add", r.stdout)
-        self.assertFalse((home / "queue" / "tasks.jsonl").exists())
-        self.assertFalse(list(wake.glob("cmd.submit.*")))
-        for opt in ([], ["-n"]):
-            r = account("submit", "--exp", "t0", "--only", "frag=57320", *opt)
-            self.assertEqual(r.returncode, EXIT["spec_refused"], r.stdout + r.stderr)
-            self.assertIn("no tasks in t0 match --only frag=57320", r.stderr)
-            self.assertFalse((home / "queue" / "tasks.jsonl").exists())
-        r = account("submit", "--exp", "t0", "--only", "frag=0,57320", "-n")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("did not select frag=57320", r.stderr)
-        self.assertIn("would add", r.stdout)
-        self.assertEqual(account("submit", "other.json", *args).returncode, 2)
-        before_wakes = set(wake.glob("cmd.submit.*"))
-        r = account("submit", *args)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(set(wake.glob("cmd.submit.*")) - before_wakes), 1)
-        self.assertEqual(len((home / "queue" / "tasks.jsonl").read_text().splitlines()), 1)
-        self.assertEqual(account("--no-project", "status", "--json").returncode, 0)
-        target.write_text(json.dumps(dict(version=1, settings={"state": "/x"}, tables=[])))
-        self.assertIn("allowed settings", account("exp", "list").stderr)
-        target.write_text(json.dumps(dict(version=1, tables=[{}])))
-        self.assertIn("expected rq", account("exp", "list").stderr)
 
     def test_older_database_left_alone(self):
         """A hub database older than this code is never changed: read-only commands, taskq plan and a command that changes

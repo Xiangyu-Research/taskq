@@ -18,7 +18,6 @@ from testdata import fixture  # noqa: E402
 fixture.use()
 sys.path.insert(0, HERE)
 import relay_store as G  # noqa: E402
-import spec as S  # noqa: E402
 
 GB = 10 ** 9
 
@@ -252,8 +251,11 @@ def pull_listing(tmp):
     src = os.path.join(home, M.machine(M.hub())["root"].replace("~/", ""), "data")
     D = os.path.join(tmp, "pull_store")
     os.makedirs(D)
-    sp = S.resolve("command", dict(key="probe/pull1", cmd="true", env="base", out="proj/a/run1", done=["DONE"],
+    from testdata.sample import step
+    sp = step(dict(key="probe/pull1", cmd="true", env="base", out="proj/a/run1", done=["DONE"],
                                    fetch=dict(exclude=[], extra=["*.json"], also=[])))
+
+    sp.pop("ws")  # transport without a workspace manifest
 
     def put(rel):
         os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)

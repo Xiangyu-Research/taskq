@@ -13,29 +13,29 @@ ok=1
 check() { if eval "$2"; then echo "PASS:$1"; else echo "FAIL:$1"; ok=0; fi; }
 R="bash $HERE/run_task.sh"
 
-$R command key=toy/a 'cmd=echo "venv=${DEMO_ACTIVE_VENV:-none}"; touch $TASKQ_DATA/toy/a/DONE' env=base out=toy/a 'done=["DONE"]' > "$T/o1"; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/a 'cmd=echo "venv=${DEMO_ACTIVE_VENV:-none}"; touch $TASKQ_DATA/toy/a/DONE' env=base out=toy/a 'done=["DONE"]' > "$T/o1"; rc=$?
 L=$T/logs/tasks/toy__a__test-1_part1.log
 check "done: exit 0" "(( rc == 0 ))"
 check "the first part log line records job, task, env and code" "head -1 '$L' | grep -q '^job test-1_1 @ .*task=toy/a, part 1, env base, code '"
 check "the command runs in the base env (machine table: local base is venv base0)" "grep -q '^venv=base0$' '$L'"
 check "the log ends with done" "tail -1 '$L' | grep -q '^DONE'"
-$R command key=toy/a 'cmd=false' env=base out=toy/a 'done=["DONE"]' > "$T/o2"; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/a 'cmd=false' env=base out=toy/a 'done=["DONE"]' > "$T/o2"; rc=$?
 check "already done: not run again, exit 0" "(( rc == 0 )) && grep -q 'already done' '$T/o2'"
-$R command key=toy/b 'cmd=true' env=base out=toy/b 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/b 'cmd=true' env=base out=toy/b 'done=["DONE"]' > /dev/null; rc=$?
 check "command exited normally but training did not finish: exit 3" "(( rc == 3 ))"
-$R command key=toy/c 'cmd=echo run >> $TASKQ_DATA/toy/c/n; exit 7' env=base out=toy/c 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/c 'cmd=echo run >> $TASKQ_DATA/toy/c/n; exit 7' env=base out=toy/c 'done=["DONE"]' > /dev/null; rc=$?
 check "training fails: run once, exit 1, the command exit code is in the log" "(( rc == 1 )) && (( \$(wc -l < '$T/toy/c/n') == 1 )) && grep -q 'exit 7' $T/logs/tasks/toy__c__test-1_part1.log"
-$R command key=toy/f 'cmd=exit 2' env=base out=toy/f 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/f 'cmd=exit 2' env=base out=toy/f 'done=["DONE"]' > /dev/null; rc=$?
 check "training command exits 2: run_task exits 1 (2 is only for bad spec or env)" "(( rc == 1 )) && grep -q 'exit 2' $T/logs/tasks/toy__f__test-1_part1.log"
-$R command key=toy/g 'cmd=kill -KILL $$' env=base out=toy/g 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/g 'cmd=kill -KILL $$' env=base out=toy/g 'done=["DONE"]' > /dev/null; rc=$?
 check "training command killed by a signal: exit code passed through (137)" "(( rc == 137 ))"
-env -u TASK_JOBTAG $R command key=toy/j 'cmd=touch $TASKQ_DATA/toy/j/ran' env=base out=toy/j 'done=["DONE"]' > /dev/null 2> "$T/oj"; rc=$?
+env -u TASK_JOBTAG python3 "$HERE/testdata/sample.py" run key=toy/j 'cmd=touch $TASKQ_DATA/toy/j/ran' env=base out=toy/j 'done=["DONE"]' > /dev/null 2> "$T/oj"; rc=$?
 check "TASK_JOBTAG not set (not started by a worker): exit 2, command not run" "(( rc == 2 )) && [[ ! -e $T/toy/j/ran ]] && grep -q 'TASK_JOBTAG is not set' $T/oj"
-$R command key=toy/d 'cmd=true' env=nosuchenv out=toy/d 'done=["DONE"]' > /dev/null 2>&1; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/d 'cmd=true' env=nosuchenv out=toy/d 'done=["DONE"]' > /dev/null 2>&1; rc=$?
 check "env missing on this machine: exit 2" "(( rc == 2 ))"
 $R toy ds=D101_alpha frag=0 variantt=x > /dev/null 2>&1; rc=$?
 check "bad params: exit 2" "(( rc == 2 ))"
-SP=$(python3 "$HERE/spec.py" resolve command key=toy/s 'cmd=touch {data}/toy/s/DONE' env=base out=toy/s 'done=["DONE"]')
+SP=$(python3 "$HERE/testdata/sample.py" spec key=toy/s 'cmd=touch {data}/toy/s/DONE' env=base out=toy/s 'done=["DONE"]')
 mkdir -p "$T/noplug"; TASKQ_PLUGINS=$T/noplug $R --spec "$SP" > /dev/null; rc=$?
 check "--spec: run the spec resolved by the hub, without the recipe plugin on the executor" "(( rc == 0 )) && [[ -e $T/toy/s/DONE ]] && head -1 $T/logs/tasks/toy__s__test-1_part1.log | grep -q 'task=toy/s'"
 $R --spec '{"key": "x"}' > /dev/null 2>&1; rc=$?
@@ -46,14 +46,14 @@ SPV=$(python3 -c 'import json, sys
 s = json.loads(sys.argv[1]); s.update(key="toy/v1", out="toy/v1", vars={"A; touch " + sys.argv[2] + "; B": "1"}); print(json.dumps(s))' "$SP" "$T/pwned")
 $R --spec "$SPV" > /dev/null 2>&1; rc=$?
 check "a vars name that is not a shell variable name: exit 2, none of it runs" "(( rc == 2 )) && [[ ! -e $T/pwned ]] && grep -q 'not started: bad task spec: .*vars name' $T/logs/tasks/toy__v1__test-1_part1.log"
-$R command key=toy/v2 'cmd=printf %s "$V" > $TASKQ_DATA/toy/v2.txt; touch $TASKQ_DATA/toy/v2/DONE' env=base out=toy/v2 'done=["DONE"]' \
+python3 "$HERE/testdata/sample.py" run key=toy/v2 'cmd=printf %s "$V" > $TASKQ_DATA/toy/v2.txt; touch $TASKQ_DATA/toy/v2/DONE' env=base out=toy/v2 'done=["DONE"]' \
   "vars={\"V\": \"\$(touch $T/pwned) \`touch $T/pwned\` ; it's\"}" > /dev/null; rc=$?
 check "vars values reach the command literally (run_task.sh evaluates quoted shell lines)" "(( rc == 0 )) && [[ ! -e $T/pwned && \$(cat $T/toy/v2.txt) == \"\\\$(touch $T/pwned) \\\`touch $T/pwned\\\` ; it's\" ]]"
 # --stdin (how a worker starts it): the arguments as a JSON list on stdin, handed on to spec.py on stdin; no command line holds the
 #   spec. python3 on PATH is a spy that records the command line of every python3 run_task.sh starts
 mkdir -p "$T/spy"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> %q\nexec %q "$@"\n' "$T/spy.log" "$(command -v python3)" > "$T/spy/python3"; chmod +x "$T/spy/python3"
-SPS=$(python3 "$HERE/spec.py" resolve command key=toy/st 'cmd=printf %s "$TOKEN" > {data}/toy/st.txt; touch {data}/toy/st/DONE' env=base out=toy/st \
+SPS=$(python3 "$HERE/testdata/sample.py" spec key=toy/st 'cmd=printf %s "$TOKEN" > {data}/toy/st.txt; touch {data}/toy/st/DONE' env=base out=toy/st \
       'done=["DONE"]' 'vars={"TOKEN": "s3cr3t-st"}')
 python3 -c 'import json, sys; print(json.dumps(["--spec", sys.argv[1]]))' "$SPS" > "$T/st.json"
 : > "$T/spy.log"; PATH=$T/spy:$PATH $R --stdin < "$T/st.json" > /dev/null; rc=$?
@@ -63,7 +63,7 @@ check "--stdin: spec.py shell and done get the spec on stdin, no python3 command
 python3 -c 'import json; print(json.dumps(["command", "key=toy/st2", "cmd=printf %s \"$TOKEN\" > $TASKQ_DATA/toy/st2.txt; touch $TASKQ_DATA/toy/st2/DONE",
                                            "env=base", "out=toy/st2", "done=[\"DONE\"]", "vars={\"TOKEN\": \"s3cr3t-st2\"}"]))' > "$T/st2.json"
 : > "$T/spy.log"; PATH=$T/spy:$PATH $R --stdin < "$T/st2.json" > /dev/null; rc=$?
-check "--stdin with <recipe> k=v... arguments: runs, nothing on a python3 command line" "(( rc == 0 )) && [[ \$(cat $T/toy/st2.txt) == s3cr3t-st2 ]] && ! grep -q s3cr3t $T/spy.log"
+check "old argument list is refused" "(( rc == 2 ))"
 SPS3=$(python3 -c 'import json, sys; s = json.loads(sys.argv[1]); s.update(key="toy/st3", out="toy/st3", cmd="touch {data}/toy/st3/DONE"); print(json.dumps(s))' "$SPS")
 : > "$T/spy.log"; PATH=$T/spy:$PATH $R --spec "$SPS3" > /dev/null; rc=$?
 check "--spec <JSON> by hand: spec.py still gets it on stdin" "(( rc == 0 )) && [[ -e $T/toy/st3/DONE ]] && grep -q 'spec.py shell --stdin' $T/spy.log && ! grep -q s3cr3t $T/spy.log"
@@ -74,12 +74,12 @@ check "--stdin with more arguments: usage, exit 2" "(( rc == 2 ))"
 # unreadable disk (spec.py done exits 5): the copy's spec.py exits 5 from done while the FAKE_DONE5 file exists
 mkdir -p "$T/core"; cp -r "$HERE" "$T/core/queue"; cp -r "$HERE/../sites" "$T/core/sites"
 sed -i '1a import os, sys\nif __name__ == "__main__" and sys.argv[1:2] == ["done"] and os.path.exists(os.environ.get("FAKE_DONE5", "/nonexistent")): sys.exit(5)' "$T/core/queue/spec.py"
-R5="env FAKE_DONE5=$T/unreadable bash $T/core/queue/run_task.sh"
+R5="env FAKE_DONE5=$T/unreadable python3 $T/core/queue/testdata/sample.py"
 touch "$T/unreadable"
-$R5 command key=toy/u1 'cmd=touch $TASKQ_DATA/toy/u1/ran' env=base out=toy/u1 'done=["DONE"]' > /dev/null 2>&1; rc=$?
+$R5 run key=toy/u1 'cmd=touch $TASKQ_DATA/toy/u1/ran' env=base out=toy/u1 'done=["DONE"]' > /dev/null 2>&1; rc=$?
 check "unreadable before start: exit 5, command not run, reason in the log" "(( rc == 5 )) && [[ ! -e $T/toy/u1/ran ]] && grep -q 'not started: disk unreadable' $T/logs/tasks/toy__u1__test-1_part1.log"
 rm -f "$T/unreadable"
-$R5 command key=toy/u2 "cmd=touch $T/unreadable; exit 1" env=base out=toy/u2 'done=["DONE"]' > /dev/null 2>&1; rc=$?
+$R5 run key=toy/u2 "cmd=touch $T/unreadable; exit 1" env=base out=toy/u2 'done=["DONE"]' > /dev/null 2>&1; rc=$?
 check "unreadable after the command: exit 5 (not treated as not done)" "(( rc == 5 )) && grep -q 'disk unreadable, cannot tell whether training finished' $T/logs/tasks/toy__u2__test-1_part1.log && ! grep -q 'not done' $T/logs/tasks/toy__u2__test-1_part1.log"
 rm -f "$T/unreadable"
 # desc: all descendants of a process; started: wait for a descendant whose command line is exactly $2 (up to 60 seconds) and print descendants whose command line contains $2
@@ -97,13 +97,13 @@ started() {
     done
     return 1
 }
-$R command key=toy/e 'cmd=sleep 300' env=base out=toy/e 'done=["DONE"]' > /dev/null & rp=$!
+python3 "$HERE/testdata/sample.py" run key=toy/e 'cmd=sleep 300' env=base out=toy/e 'done=["DONE"]' > /dev/null & rp=$!
 child=$(started $rp "sleep 300" | tr '\n' ' ')
 kill -TERM $rp; wait $rp; rc=$?
 for _ in $(seq 10); do ps -o args= -p ${child// /,}0 2> /dev/null | grep -q 'sleep 300' || break; sleep 0.1; done
 check "SIGTERM: exit 143, the training process stops too" "(( rc == 143 )) && [[ -n '$child' ]] && ! pgrep -P $rp > /dev/null && ! ps -o args= -p ${child// /,}0 2> /dev/null | grep -q 'sleep 300'"
 # training ignores SIGTERM: run_task.sh waits RUN_TASK_STOP_WAIT seconds, SIGKILLs the whole process group, and training is gone when it exits
-RUN_TASK_STOP_WAIT=2 $R command key=toy/i "cmd=trap '' TERM; sleep 307 & wait; sleep 307" env=base out=toy/i 'done=["DONE"]' > /dev/null & rp=$!
+RUN_TASK_STOP_WAIT=2 python3 "$HERE/testdata/sample.py" run key=toy/i "cmd=trap '' TERM; sleep 307 & wait; sleep 307" env=base out=toy/i 'done=["DONE"]' > /dev/null & rp=$!
 kids=$(started $rp "sleep 307" | tr '\n' ' ')
 kill -TERM $rp; wait $rp; rc=$?
 check "training ignores SIGTERM: forced stop, no training processes left when run_task.sh exits" "(( rc == 143 )) && [[ -n '$kids' ]] && ! ps -o pid= -p ${kids// /,}0 2> /dev/null | grep -q . && grep -q forcing $T/logs/tasks/toy__i__test-1_part1.log"
@@ -118,15 +118,15 @@ gone_in() {
     return 1
 }
 printf '#!/bin/bash\n"$@" > /dev/null &\nwait\n' > "$T/boss.sh"  # a stand-in worker: starts run_task.sh and waits
-RUN_TASK_BOSS_POLL=1 bash "$T/boss.sh" $R command key=toy/k1 'cmd=sleep 317' env=base out=toy/k1 'done=["DONE"]' & boss=$!
+RUN_TASK_BOSS_POLL=1 bash "$T/boss.sh" python3 "$HERE/testdata/sample.py" run key=toy/k1 'cmd=sleep 317' env=base out=toy/k1 'done=["DONE"]' & boss=$!
 kids=$(started $boss "sleep 317" | tr '\n' ' '); rt=$(pgrep -P $boss)
 kill -KILL $boss; wait $boss 2> /dev/null
 check "the worker is killed (SIGKILL): run_task.sh notices it has another parent and stops the training" "[[ -n '$kids' && -n '$rt' ]] && gone_in 20 $rt $kids && grep -q 'the worker that started this task is gone' $T/logs/tasks/toy__k1__test-1_part1.log"
-RUN_TASK_BOSS_POLL=1 $R command key=toy/k2 'cmd=sleep 318' env=base out=toy/k2 'done=["DONE"]' > /dev/null & rp=$!
+RUN_TASK_BOSS_POLL=1 python3 "$HERE/testdata/sample.py" run key=toy/k2 'cmd=sleep 318' env=base out=toy/k2 'done=["DONE"]' > /dev/null & rp=$!
 kids=$(started $rp "sleep 318" | tr '\n' ' ')
 kill -KILL $rp; wait $rp 2> /dev/null
 check "run_task.sh itself is killed (SIGKILL): its watcher stops the training" "[[ -n '$kids' ]] && gone_in 20 $kids && grep -q 'run_task.sh is gone' $T/logs/tasks/toy__k2__test-1_part1.log"
-$R command key=toy/l 'cmd=sleep 319 & echo $! > $TASKQ_DATA/toy/l/pid; touch $TASKQ_DATA/toy/l/DONE' env=base out=toy/l 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/l 'cmd=sleep 319 & echo $! > $TASKQ_DATA/toy/l/pid; touch $TASKQ_DATA/toy/l/DONE' env=base out=toy/l 'done=["DONE"]' > /dev/null; rc=$?
 lp=$(cat "$T/toy/l/pid" 2> /dev/null)
 check "the command exits leaving a background process: it is stopped, done as usual" "(( rc == 0 )) && [[ -n '$lp' ]] && gone_in 5 $lp && grep -q 'left processes in its session' $T/logs/tasks/toy__l__test-1_part1.log"
 
@@ -134,13 +134,13 @@ check "the command exits leaving a background process: it is stopped, done as us
 # the test project file gives site-res task_vars DEMO_FAST, DEMO_FAST_LOADER and task_unset DEMO_UNSET
 is_machine() { [[ $(TASKQ_MACHINE=$1 python3 "$HERE/../sites/mtab.py" whoami) == "$1" ]]; }
 VC='cmd=echo "${DEMO_FAST:-none}/${DEMO_FAST_LOADER:-none}" > $TASKQ_DATA/toy/v.vars; echo "${DEMO_UNSET:-none}" > $TASKQ_DATA/toy/v.unset; touch $TASKQ_DATA/toy/v/DONE'
-tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_MACHINE=$1 "${@:2}" $R command key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
+tvrun() { rm -rf "$T/toy/v"; env -u DEMO_FAST -u DEMO_FAST_LOADER DEMO_UNSET=job TASKQ_MACHINE=$1 "${@:2}" python3 "$HERE/testdata/sample.py" run key=toy/v "$VC" env=base out=toy/v 'done=["DONE"]' > /dev/null; }
 check "test machine table: TASKQ_MACHINE resolves to site-res / hub / site-slurm" "is_machine site-res && is_machine hub && is_machine site-slurm"
 tvrun site-res; rc=$?
-check "site-res (task_vars in .taskq.toml): exported to the task" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 1/1 ]]"
-check "site-res (task_unset in .taskq.toml): set in the worker env, removed from the task" "[[ \$(cat $T/toy/v.unset) == none ]]"
+check "workspace does not inherit project task_vars" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
+check "workspace ignores task_unset" "[[ \$(cat $T/toy/v.unset) == job ]]"
 tvrun site-res DEMO_FAST=0; rc=$?
-check "site-res: already set values kept, unset ones exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/1 ]]"
+check "site-res: already set values kept" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == 0/none ]]"
 tvrun hub; rc=$?
 check "hub (no task_vars): not exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
 check "hub (no task_unset): passed to the task as usual" "[[ \$(cat $T/toy/v.unset) == job ]]"
@@ -148,12 +148,12 @@ tvrun site-slurm; rc=$?
 check "site-slurm (no task_vars): not exported" "(( rc == 0 )) && [[ \$(cat $T/toy/v.vars) == none/none ]]"
 
 # the task's command sees the core: TASKQ_LIB = the core's queue/, the core's bin/ first on PATH; TASKQ_PROGRESS = its progress file
-$R command key=toy/lib 'cmd=echo "$TASKQ_LIB|${PATH%%:*}" > $TASKQ_DATA/toy/lib.txt; echo "$TASKQ_PROGRESS" > $TASKQ_DATA/toy/lib.pf; echo "$TASKQ_TASK" > $TASKQ_DATA/toy/lib.key; touch $TASKQ_DATA/toy/lib/DONE' env=base out=toy/lib 'done=["DONE"]' > /dev/null; rc=$?
+python3 "$HERE/testdata/sample.py" run key=toy/lib 'cmd=echo "$TASKQ_LIB|${PATH%%:*}" > $TASKQ_DATA/toy/lib.txt; echo "$TASKQ_PROGRESS" > $TASKQ_DATA/toy/lib.pf; echo "$TASKQ_TASK" > $TASKQ_DATA/toy/lib.key; touch $TASKQ_DATA/toy/lib/DONE' env=base out=toy/lib 'done=["DONE"]' > /dev/null; rc=$?
 check "task env: TASKQ_LIB and the core's bin/ first on PATH" "(( rc == 0 )) && [[ \$(cat $T/toy/lib.txt) == \"$(cd "$HERE" && pwd)|$(cd "$HERE/.." && pwd)/bin\" ]]"
 check "task env: TASKQ_PROGRESS = PROGRESS.json in its out dir" "[[ \$(cat $T/toy/lib.pf) == $T/toy/lib/PROGRESS.json ]]"
 check "task env: TASKQ_TASK = the task's key" "[[ \$(cat $T/toy/lib.key) == toy/lib ]]"
 
-TASK_PART=2 $R command key=toy/o2 'cmd=touch $TASKQ_DATA/toy/o2/DONE' env=base out=toy/o2 'done=["DONE"]' > /dev/null; rc=$?
+TASK_PART=2 python3 "$HERE/testdata/sample.py" run key=toy/o2 'cmd=touch $TASKQ_DATA/toy/o2/DONE' env=base out=toy/o2 'done=["DONE"]' > /dev/null; rc=$?
 check "new worker: TASK_PART=2 -> _part2.log, the first line says part 2" "(( rc == 0 )) && head -1 $T/logs/tasks/toy__o2__test-1_part2.log | grep -q 'part 2'"
 SPW=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])

@@ -24,11 +24,11 @@ ENV.pop("DEMO_RESULTS", None)
 sys.path.insert(0, HERE)
 fixture.use()
 ENV.update({k: os.environ[k] for k in ("TASKQ_PROJECT", "TASKQ_REPO", "TASKQ_CONFIG", "TASKQ_PLUGINS")})
-os.environ.update(TASKQ_DIR=TQ, TASKQ_LOCK_WAIT="0.05")  # lock retry interval in this process (try_lock cases that must not get it)
+os.environ.update(TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_LOCK_WAIT="0.05")  # lock retry interval in this process (try_lock cases that must not get it)
 import taskq  # noqa: E402
 from common import write_json  # noqa: E402
 import spec as S  # noqa: E402
-import experiments as E  # noqa: E402
+from testdata.sample import step, row as sample_row  # noqa: E402
 
 check = fixture.ok
 
@@ -94,8 +94,10 @@ def write_jsonl(path, rows):
     with open(path, "w") as f:
         for order, nice, key, *env in rows:
             ds, tr, fo = key.split("/")
-            p = dict(ds=ds, variant=tr, frag=fo, **(dict(env=env[0]) if env else {}))
-            f.write(json.dumps(dict(order=order, nice=nice, key=key, exp=None, recipe="toy", params=p)) + "\n")
+            data = dict(key=key, env=env[0] if env else "base", cmd="true",
+                        out=f"results/{ds}/{tr}__PlanM__full/frag_{fo}", log="train_log_*.txt",
+                        done=["final.ckpt", "check/summary.json"])
+            f.write(json.dumps(sample_row(data, order, nice)) + "\n")
 
 
 tasks = [(10, 0, "D121_x/V_save/0"), (11, 0, "D121_x/V_save/1"),
@@ -127,7 +129,7 @@ def claim(worker, expected, reason, *args):
 K103, key2 = "D103_y/V_save/0", "D121_x/V_save/2"
 claim("100", key2, "claim by nice first, skip done and freshly logged")
 claim("101", K103, "an already claimed task is skipped")
-check("claim V_s with env alt", "env=alt" in claim("103", "D101_z/V_s/0", "claim V_s in order"))
+check("claim V_s with env alt", "alt" in claim("103", "D101_z/V_s/0", "claim V_s in order"))
 claim("102", 10, "nothing to claim")
 
 # claim expired (heartbeat 30 minutes ago, log not updated either) -> can be claimed again
@@ -214,17 +216,9 @@ os.makedirs(TQ2)
 write_jsonl(os.path.join(TQ2, "tasks.jsonl"), [(486191, 0, "D116_gamma/V_save/4"),
                                                (486300, 2000, "D101_alpha/V_s/0", "alt")])
 os.environ["TASKQ_DIR"] = TQ2
-rc, out = tq2("add", "--nice", "50", "--exp", "arch_m", "--only", "frag=0")
-rc2, out2 = tq2("add", "--nice", "50", "--exp", "arch_m", "--only", "frag=0")
-ts = records(TQ2)
-um = ts[1]
-check("add --exp: follows the experiment table (arch_m: env alt2, experiment arch_m), ordered by nice, existing ones skipped",
-      rc == 0 and [t["key"].split("/")[1] for t in ts] == ["V_save", "V_m", "V_s"]
-      and um["exp"] == "arch_m" and um["params"]["env"] == "alt2" and um["order"] == 486301 and "exists, skipped" in out2)
-rc, out = tq2("add", "--nice", "0", "--exp", "nosuch")
-check("add: an experiment not in the table is an error", rc != 0)
-rc, out = tq2("add", "--nice", "0", "D101_alpha/V_m/0")
-check("add: no --exp / --recipe is an error", rc != 0)
+um = step(dict(key="D101_alpha/V_m/0", env="alt2", cmd="true", out="results/D101_alpha/V_m/0", done=["DONE"]))
+rc, out = tq2("add", "--nice", "50", "--spec-stdin", stdin=json.dumps(S.sendable(um)))
+check("receive inserts a frozen step in priority order", rc == 0 and records(TQ2)[1]["order"] == 486301, out)
 rc, out = tq2("set-nice", "--nice", "100", "D101_alpha/V_s/0")
 ts = records(TQ2)
 check("set-nice: reorders after the nice change", rc == 0 and "V_s" in ts[2]["key"] and ts[2]["nice"] == 100)
@@ -250,9 +244,6 @@ rc, out = tq2("take", "--worker", "other", UM)
 check("take on one assigned to someone else: cannot assign (exit code 10)", rc == 10)
 rc, _ = tq2("take", "--worker", "other", "--from", "res-host", UM)
 check("take has no --from (an assigned task cannot be reassigned in the queue): argument error", rc == 2)
-rc, out = tq2("set", UM, "env=alt")
-check("set cannot replace an assigned command", rc == taskq.REFUSED and "wait for release" in out
-      and next(t["params"] for t in records(TQ2) if t["key"] == UM) == um["params"])
 with patch.object(taskq, "TQ", TQ2):
     check("unwanted: assigned to this executor and not stopped -> None; asked for another executor -> says who holds it",
           taskq.unwanted(UM, "res-host") is None and taskq.unwanted(UM, "other") == "claimed by res-host")
@@ -262,7 +253,6 @@ with patch.object(taskq, "TQ", TQ2):
     check("unwanted: stop undone -> None again; a task nobody claims -> no longer claimed",
           taskq.unwanted(UM, "res-host") is None and taskq.unwanted(SWK, "res-host") == "no longer claimed")
 tq2("release", "--worker", "res-host", UM)
-check("set works after release", tq2("set", UM, "env=")[0] == 0)
 rc, out = tq2("next", "--worker", "501", "--envs", ALL, "--exclude", "D101_alpha/V_s/0", "D116_gamma/V_save/4")
 check("after release a Slurm job can claim it again", rc == 0 and out.startswith(UM))
 rc, out = tq2("take", "--worker", "res-host", "D116_gamma/V_save/9")
@@ -354,25 +344,6 @@ r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--w
                    env=dict(ENV, TASKQ_DIR=NOQ), capture_output=True, text=True)
 check("no task table: next exits 2 (an error, not 10 'no tasks', so jobs do not end early because of it)", r.returncode == 2)
 
-EMPTY = os.path.join(T, "hub_tq")  # on the hub: an empty queue dir without a task table
-os.makedirs(EMPTY)
-r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "add", "--nice", "100", "--recipe", "toy",
-                    "ds=D113_delta", "variant=V_save", "frag=0"],
-                   env=dict(os.environ, TASKQ_DIR=EMPTY, TASKQ_MACHINE="hub"), capture_output=True, text=True)
-check("add on the hub (the machine with the hub queue): creates the hub queue locally (no forwarding)", r.returncode == 0 and "added:" in r.stdout
-      and "D113_delta" in open(os.path.join(EMPTY, "tasks.jsonl")).read())
-NOWHERE = os.path.join(T, "no_queue_here")
-r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "add", "--nice", "100", "--recipe", "toy",
-                    "ds=D113_delta", "variant=V_save", "frag=0"],
-                   env=dict(os.environ, TASKQ_DIR=NOWHERE, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
-check("not on the hub and no local queue: add exits 2, says (on stderr) that it runs on the hub, creates no dir", r.returncode == 2 and "taskq add: runs on the hub (hub)" in r.stderr
-      and "hub's container" in r.stderr and r.stdout == "" and not os.path.exists(NOWHERE), (r.returncode, r.stdout, r.stderr))
-J = '{"tasks": [], "enabled": true}'
-check("other output around the @@JSON line: only that line is read", taskq.S.json_in(f"warning: x {{1}}\n@@JSON {J}\n{{other}}\n") == json.loads(J))
-check("no @@JSON line: not read (does not look for the first {)", taskq.S.json_in(f"x\n{J}\n") is None)
-
-
-# ---------------- task specs (next, set, show, add --exp / --recipe) ----------------
 TQ3 = os.path.join(T, "taskq3")
 ENV3 = dict(ENV, TASKQ_DIR=TQ3)
 
@@ -382,90 +353,25 @@ tq3 = runner(ENV3, "split")
 
 os.makedirs(TQ3)
 open(os.path.join(TQ3, "tasks.jsonl"), "w").close()
-rc, out, _ = tq3("add", "--nice", "0", "--exp", "t15b", "--only", "frag=1,2")
-ts = records(TQ3)
-check("add --exp --only: expands from the experiment table, records the experiment id", rc == 0 and [t["key"] for t in ts] ==
-      ["D111_beta/V_save_n470/1", "D111_beta/V_save_n470/2"] and ts[0]["exp"] == "t15b")
-rc, out, _ = tq3("add", "--nice", "5", "--recipe", "command", "key=toy/a", "cmd=python3 -c 1", "env=stats", "out=toy/a", 'done=["DONE"]')
-check("add --recipe: a task outside the experiment table", rc == 0 and "toy/a" in out and "env stats" in out)
-rc, out, err = tq3("add", "--nice", "5", "--recipe", "toy", "ds=D101_alpha", "frag=0", "variantt=x")
-check("add --recipe: a wrong param name is an error and adds nothing", rc == 2 and "variantt" in err and len(records(TQ3)) == 3)
-rc, out, err = tq3("add", "--nice", "5", "--recipe", "command", "key=toy__a", "cmd=python3 -c 1", "env=stats", "out=toy/a2", 'done=["DONE"]')
-check("add: the file name clashes with an existing task (toy/a and toy__a) -> error, not added", rc == 2 and "file name" in err
-      and len(records(TQ3)) == 3)
-rc, out, _ = tq3("add", "--nice", "5", "--recipe", "command", "key=toy/a", "cmd=python3 -c 1", "env=stats", "out=toy/a", 'done=["DONE"]')
-rc2, _, out2 = tq3("add", "--nice", "5", "--recipe", "command", "key=toy/a", "cmd=python3 -c 2", "env=stats", "out=toy/a", 'done=["DONE"]')
-check("add --recipe with the same name: same spec -> skipped; different spec -> reported, exit code 2, original unchanged",
-      rc == 0 and "exists, skipped" in out and rc2 == 2 and "different spec" in out2
-      and next(x for x in records(TQ3) if x["key"] == "toy/a")["params"]["cmd"] == "python3 -c 1")
-assert tq3("stop", "toy/a")[0] == 0
-for command in ("resume", "retry", "forget", "input-ok"):
-    rc, _, err = tq3(command, "toy__a")
-    check(f"{command}: a different key with the same encoded name cannot clear markers",
-          rc == taskq.REFUSED and "file name" in err and os.path.isfile(os.path.join(TQ3, "stopped", "toy__a")))
-assert tq3("resume", "toy/a")[0] == 0
-check("same_file: two keys in one batch mapping to the same file name are caught", taskq.same_file(["x/y", "x__y"], set()) and not taskq.same_file(["x/y"], {"x/y"}))
-rc, out, _ = tq3("next", "--worker", "700", "--envs", "base,alt")
-lines = out.splitlines()
-check("next: prints the key and run_task.sh arguments", rc == 0 and lines[0] == "D111_beta/V_save_n470/1"
-      and lines[1] == "toy ds=D111_beta variant=V_save_n470 frag=1")
-rc, out, _ = tq3("next", "--worker", "701", "--envs", "base,alt")
-rc2, out2, _ = tq3("next", "--worker", "702", "--envs", "base")
-check("next: an env this machine does not have (stats) is not claimed", rc == 0 and rc2 == 10)
-rc, out, _ = tq3("next", "--worker", "703", "--envs", "stats")
-check("next: a machine with this env can claim it; JSON values are passed as is", rc == 0 and out.splitlines()[1] == "command key=toy/a 'cmd=python3 -c 1' env=stats out=toy/a 'done=[\"DONE\"]'")
-tq3("release", "--worker", "700", "D111_beta/V_save_n470/1")
-rc, out, _ = tq3("set", "D111_beta/V_save_n470/1", "env=alt2")
-ts = {t["key"]: t for t in records(TQ3)}
-check("set: changes one task's params", rc == 0 and ts["D111_beta/V_save_n470/1"]["params"]["env"] == "alt2")
-saved_queue, taskq.TQ = taskq.TQ, TQ3
-check("spec lookup: the queue (with taskq set changes) before the experiment table",
-      taskq.S.lookup("D111_beta/V_save_n470/1")["env"] == "alt2" != E.tasks()["D111_beta/V_save_n470/1"]["spec"]["env"])
-taskq.TQ = saved_queue
-rc, out, _ = tq3("next", "--worker", "705", "--envs", "alt2")
-check("next: after the env change it is claimed with the new env", rc == 0 and out.startswith("D111_beta/V_save_n470/1"))
-tq3("release", "--worker", "705", "D111_beta/V_save_n470/1")
-rc, out, _ = tq3("set", "D111_beta/V_save_n470/1", "env=")
-rc, out, _ = tq3("next", "--worker", "706", "--envs", "base")
-check("set k= (empty value) deletes the param and returns to the default env", rc == 0 and out.startswith("D111_beta/V_save_n470/1\n"))
-rc, out, _ = tq3("set", "D111_beta/V_save_n470/1", "frag=3")
-check("set: a change that would rename the task is refused", rc == 2)
-rc, out, _ = tq3("show", "--json", "toy/a")
-sj = taskq.S.json_in(out)
-check("show --json: full spec on the line starting with @@JSON", rc == 0 and out.startswith("@@JSON ") and sj["out"] == "toy/a" and sj["env"] == "stats")
-rc, out, _ = tq3("show", "D111_beta/V_save_n470/2")
-check("show: spec, state, run_task.sh form", rc == 0 and "claimed" in out and "run_task.sh toy" in out and "train.sh" in out)
-d = os.path.join(DATA, "toy", "a")
-os.makedirs(d)
-open(os.path.join(d, "DONE"), "w").close()
-s3 = taskq.S.json_in(subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "status", "--json"], env=ENV3, capture_output=True, text=True).stdout)
-st3 = {t["key"]: t for t in s3["tasks"]}
-check("status --json: includes the spec; a command task is done by its done files", st3["toy/a"]["state"] == "done" and st3["toy/a"]["spec"]["recipe"] == "command"
-      and st3["D111_beta/V_save_n470/2"]["spec"]["out"].startswith("results/D111_beta/"))
-with open(os.path.join(TQ3, "tasks.jsonl"), "a") as f:
-    f.write(json.dumps(dict(order=99, nice=1, key="bad/x", exp=None, recipe="toy", params=dict(frag="0"))) + "\n")
-rc, out, _ = tq3("status")
-check("a task that cannot be resolved shows bad and does not affect others", rc == 0 and "bad" in out)
+def receive_cpu(nice, *kv):
+    try:
+        spec = S.sendable(step(S.parse_kv(kv)))
+    except S.SpecError as exc:
+        return 2, "", str(exc)
+    return tq3("add", "--nice", nice, "--spec-stdin", stdin=json.dumps(spec))
 
-# place restricts which machines may claim it (inference only on Slurm)
-tq3("add", "--nice", "-100", "--recipe", "command", "key=toy/m", "cmd=true", "env=base", "out=toy/m", 'done=["DONE"]', 'place=["slurm-login"]')
-r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "710", "--envs", "base"],
-                   env=dict(ENV3, TASKQ_MACHINE="res-host"), capture_output=True, text=True)
-check("next: not claimed when place does not list this machine", r.returncode == 10)
-r = subprocess.run([sys.executable, os.path.join(HERE, "taskq.py"), "next", "--worker", "711", "--envs", "base"],
-                   env=dict(ENV3, TASKQ_MACHINE="slurm-login"), capture_output=True, text=True)
-check("next: claimed by nice order when place lists this machine", r.returncode == 0 and r.stdout.startswith("toy/m"))
+
 # device=cpu tasks go only to CPU workers (--device cpu); without --device (GPU workers, older running workers) they are not claimed
-tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/c", "cmd=true", "env=base", "out=toy/c", 'done=["DONE"]', "device=cpu")
+receive_cpu("-200", "key=toy/c", "cmd=true", "env=base", "out=toy/c", 'done=["DONE"]', "device=cpu")
 rc, out, _ = tq3("next", "--worker", "712", "--envs", "base")
 check("next: without --device (GPU worker), device=cpu tasks are not claimed even when first", rc != 0 or not out.startswith("toy/c"))
 if rc == 0:
     tq3("release", "--worker", "712", out.splitlines()[0])
 rc, out, _ = tq3("next", "--worker", "713", "--envs", "base", "--device", "cpu")
-check("next --device cpu: claims only device=cpu", rc == 0 and out.startswith("toy/c\n") and "device=cpu" in out)
+check("next --device cpu: claims only device=cpu", rc == 0 and out.startswith("toy/c\n") and '"device":"cpu"' in out)
 rc, out, _ = tq3("next", "--worker", "714", "--envs", "base", "--device", "cpu")
 check("next --device cpu: no other CPU-only task -> 10", rc == 10)
-rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/e", "cmd=true", 'env=["base","stats"]', "out=toy/e",
+rc, out, _ = receive_cpu("-200", "key=toy/e", "cmd=true", 'env=["base","stats"]', "out=toy/e",
                  'done=["DONE"]', "device=cpu")
 check("add: env can be a list of several envs", rc == 0 and "env base,stats" in out)
 rc, out, _ = tq3("next", "--worker", "715", "--envs", "base", "--device", "cpu")
@@ -474,12 +380,12 @@ rc, out, _ = tq3("next", "--worker", "715", "--envs", "base,stats", "--device", 
 check("next: all envs in the list are ready -> claimed", rc == 0 and out.startswith("toy/e\n"))
 rc, out, _ = tq3("status")
 check("status: an env list shows as a,b", rc == 0 and "base,stats" in out)
-rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/ne", "cmd=true", "env=[]", "out=toy/ne", 'done=["DONE"]', "device=cpu")
+rc, out, _ = receive_cpu("-200", "key=toy/ne", "cmd=true", "env=[]", "out=toy/ne", 'done=["DONE"]', "device=cpu")
 rc, out, _ = tq3("next", "--worker", "716", "--envs", "", "--device", "cpu")
 check("next: a task without env is claimed by a worker with no env ready", rc == 0 and out.startswith("toy/ne\n"))
 
 for done in ("[]", '["DONE"]'):
-    rc, out, _ = tq3("add", "--nice", "-200", "--recipe", "command", "key=toy/csv", "cmd=true",
+    rc, out, _ = receive_cpu("-200", "key=toy/csv", "cmd=true",
                      "env=base,stats", "out=toy/csv", "done=" + done, "device=cpu")
     check("add: a runnable command must declare at least one done marker", (rc == 0) == (done != "[]"))
 rc, out, _ = tq3("show", "--json", "toy/csv")
@@ -489,38 +395,6 @@ rc, out, _ = tq3("next", "--worker", "717", "--envs", "base,stats", "--device", 
 check("next: a worker with both envs claims the command", rc == 0 and out.startswith("toy/csv\n"))
 
 # do not claim when the main data dir cannot be read
-# add without --nice: --exp uses the table's nice, anything else is an error (a separate queue, does not affect the above)
-TQ3B = os.path.join(T, "taskq3b")
-os.makedirs(TQ3B)
-open(os.path.join(TQ3B, "tasks.jsonl"), "w").close()
-
-
-tq3b = runner(dict(ENV, TASKQ_DIR=TQ3B), "split")
-
-
-rc, out, _ = tq3b("add", "--exp", "t15g", "--only", "frag=0", "-n")
-check("preview expands the requested subset without writing or locking the queue",
-      rc == 0 and out.count("would add:") == 1 and "D116_gamma/V_save_n470/0" in out
-      and os.listdir(TQ3B) == ["tasks.jsonl"] and not records(TQ3B))
-rc, out, _ = tq3b("add", "--exp", "t15g", "--only", "frag=0")
-ts = records(TQ3B)
-check("add --exp without --nice: uses the nice from the experiment table", rc == 0 and [t["key"] for t in ts] == ["D116_gamma/V_save_n470/0"]
-      and ts[0]["nice"] == E.experiment("t15g")["nice"])
-rc, out, err = tq3b("add", "--recipe", "command", "key=toy/n", "cmd=true", "env=base", "out=toy/n", 'done=["DONE"]')
-check("add --recipe without --nice: error, not added", rc != 0 and "--nice" in err and len(records(TQ3B)) == 1)
-rc, out, _ = tq3b("add", "--dry-run", "--exp", "t15g", "--only", "frag=0,1", "--nice", "8")
-check("preview lists existing and new keys separately and preserves the existing queue",
-      rc == 0 and "exists, skipped: D116_gamma/V_save_n470/0" in out and "would add:     8 D116_gamma/V_save_n470/1" in out
-      and len(records(TQ3B)) == 1)
-want = [t["key"] for t in E.expand(E.experiment("t16"))]
-rc, out, _ = tq3b("add", "--exp", "t16")
-rc2, out2, _ = tq3b("add", "--exp", "t16")
-ts = [t for t in records(TQ3B) if t["exp"] == "t16"]
-check("add --exp (whole experiment): all expanded tasks added with the table's nice; a second add skips them all",
-      rc == 0 and rc2 == 0 and len(want) == 5 and sorted(t["key"] for t in ts) == sorted(want)
-      and {t["nice"] for t in ts} == {E.experiment("t16")["nice"]} and out2.count("exists, skipped") == len(want)
-      and len(records(TQ3B)) == 1 + len(want))
-
 TQ4, D4 = os.path.join(T, "taskq4"), os.path.join(T, "data4")
 os.makedirs(D4)
 ks4 = ["D121_x/V_save/0", "D121_x/V_save/1", "D121_x/V_save/2"]
@@ -580,11 +454,10 @@ part(*kt.split("/"))
 
 
 def cmdtask(order, key, device="gpu"):
-    return dict(order=order, nice=-100, key=key, exp=None, recipe="command",
-                params=dict(key=key, cmd="true", env="base", out=f"out/{key}", done=[".done"], device=device))
+    return sample_row(dict(key=key, cmd="true", env="base", out=f"out/{key}", done=[".done"], device=device), order, -100)
 
 
-rows = [dict(order=1, nice=0, key=kt, exp=None, recipe="toy", params=dict(ds="D121_x", variant="V_save", frag="4")),
+rows = [dict(cmdtask(1, kt), nice=0),
         cmdtask(2, "infer/x/frag_4"), cmdtask(3, "eval/x/frag_4", "cpu")]
 with open(os.path.join(TQ6, "tasks.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in rows)
@@ -596,8 +469,7 @@ tq6 = runner(ENV6)
 
 rc, out = tq6("remove", "nosuch/key")
 check("remove: an absent key exits 4", rc == taskq.GONE and "not in queue" in out)
-rows2 = rows + [dict(order=5, nice=-100, key="free/z", exp=None, recipe="command",
-                     params=dict(key="free/z", cmd="true", env="base", out="out/free/z", done=[".done"], device="cpu"))]
+rows2 = rows + [cmdtask(5, "free/z", "cpu")]
 with open(os.path.join(TQ6, "tasks.jsonl"), "a") as f:
     f.write(json.dumps(rows2[-1]) + "\n")
 rc, out = tq6("next", "--worker", "970", "--envs", ALL, "--device", "cpu", "--exclude", "eval/x/frag_4")
@@ -613,7 +485,7 @@ check("remove: several in one batch -> all removed, others untouched; ones alrea
 TQ7 = os.path.join(T, "taskq7")
 os.makedirs(TQ7)
 kt7 = "D121_x/V_save/3"
-r7 = [dict(order=1, nice=0, key=kt7, exp=None, recipe="toy", params=dict(ds="D121_x", variant="V_save", frag="3")),
+r7 = [dict(cmdtask(1, kt7), nice=0),
       cmdtask(2, "infer/x/frag_3")]
 with open(os.path.join(TQ7, "tasks.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in r7)
@@ -681,7 +553,7 @@ tqf = runner(dict(ENV, TASKQ_DIR=TQF), "split")
 
 
 def addc(t, nice="40"):
-    return tqf("add", "--nice", nice, "--recipe", *S.kv_args("command", t))
+    return tqf("add", "--nice", nice, "--spec-stdin", stdin=json.dumps(S.sendable(step(t))))
 
 
 sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
@@ -690,17 +562,12 @@ sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {da
 rc, out, _ = addc(sheet)
 tf = records(TQF)
 check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
-      and tf[0]["recipe"] == "command" and tf[0]["nice"] == 40)
+      and tf[0]["recipe"] == "ws" and tf[0]["nice"] == 40)
 sf = S.resolve(tf[0]["recipe"], tf[0]["params"])
 check("add --recipe command: inputs, res, resume go into the spec", sf["inputs"] == ["guest/alice/in"]
       and sf["res"] == dict(cpus=8, mem="32G") and sf["device"] == "gpu" and sf["params"]["res"] == sheet["res"] and sf["resume"] == ["ckpt_*.pt"])
-check("add --recipe command: without verify or pick given, inputs go whole and only done markers are checked (not added to params)",
-      sf["verify"] is None and sf["pick"] is None and "verify" not in tf[0]["params"])
 for k in ("b", "c"):
     addc(dict(sheet, key=f"guest/alice/{k}", out=f"guest/alice/{k}"), nice="7")
-rc, _, err = addc(dict(sheet, key="guest/alice/d", res=dict(gpu=1)))
-check("add --recipe command: a wrong res field is an error and adds nothing", rc == 2 and "res" in err and len(records(TQF)) == 3)
-
 # ---------------- a line of tasks.jsonl that cannot be read is never dropped by a rewrite ----------------
 tjf = os.path.join(TQF, "tasks.jsonl")
 good = open(tjf).read()
@@ -942,14 +809,14 @@ open(os.path.join(TQS, "tasks.jsonl"), "w").close()
 tqs = runner(ENVS_, "split")
 
 
-sp_a = S.sendable(S.resolve("command", S.parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
+sp_a = S.sendable(step(S.parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
 sp_a["hours"] = 8
-sp_b = S.sendable(S.resolve("toy", dict(ds="D101_alpha", frag="2")))
+sp_b = S.sendable(step(dict(key="D101_alpha/V_save/2", cmd="true", out="results/x", done="DONE", env="base")))
 rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", stdin=json.dumps([sp_a, sp_b]))
 ts = {t["key"]: t for t in records(TQS)}
 check("add --spec-stdin: records the spec, keeps recipe and params too (workers still on an old bundle can claim it)",
       rc == 0 and set(ts) == {"sp/a", sp_b["key"]} and ts["sp/a"]["spec"]["cmd"] == "python3 -c 1"
-      and ts["sp/a"]["recipe"] == "command" and ts["sp/a"]["params"]["key"] == "sp/a")
+      and ts["sp/a"]["recipe"] == "ws" and ts["sp/a"]["params"]["key"] == "sp/a")
 check("sendable: drops fields that only mean something on the hub", not set(S.SENT_DROP) & set(sp_a))
 nop = dict(ENVS_, TASKQ_PLUGINS=os.path.join(T, "no_plugins"))  # no recipe or experiment table plugins there
 os.makedirs(nop["TASKQ_PLUGINS"], exist_ok=True)
@@ -962,9 +829,7 @@ check("next: a task with a spec gives run_task.sh --spec <JSON>, without looking
 rc, sh, err = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", "--spec", json.dumps(sp_a)], env=nop,
                              capture_output=True, text=True).returncode, None, None
 r1 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", "--spec", json.dumps(sp_b)], env=nop, capture_output=True, text=True)
-r2 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "shell", *S.kv_args("toy", dict(ds="D101_alpha", frag="2"))], env=ENVS_,
-                    capture_output=True, text=True)
-check("spec.py shell --spec and <recipe> k=v give the same shell line (works without plugins)", rc == 0 and r1.returncode == 0 and r1.stdout == r2.stdout)
+check("executor can read a frozen spec without plugins", rc == 0 and r1.returncode == 0 and "TASK_KEY=" in r1.stdout)
 os.makedirs(os.path.join(DATA, "sp/a"), exist_ok=True)
 r3 = subprocess.run([sys.executable, os.path.join(HERE, "spec.py"), "done", "--spec", json.dumps(sp_a)], env=nop)
 open(os.path.join(DATA, "sp/a", "ALT"), "w").close()
@@ -980,20 +845,11 @@ rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", stdin=json.dumps(sp_a2))
 ts = {t["key"]: t for t in records(TQS)}
 check("add --spec-stdin for an existing task: replaces the spec, nice and order unchanged", rc == 0 and "spec replaced" in out and ts["sp/a"]["spec"]["cmd"] == "python3 -c 2"
       and ts["sp/a"]["nice"] == 9)
-open(os.path.join(TQS, "tasks.jsonl"), "a").write(json.dumps(dict(order=99, nice=1, key="old/c", exp=None, recipe="command",
-                                                                    params=dict(key="old/c", cmd="true", env="stats", out="old/c", done="D"))) + "\n")
-rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", stdin=json.dumps(S.sendable(S.resolve("command", dict(key="old/c", cmd="true", env="stats", out="old/c", done="D")))))
-ts = {t["key"]: t for t in records(TQS)}
-check("add --spec-stdin: an existing old record (no spec) gets a spec", rc == 0 and ts["old/c"].get("spec", {}).get("key") == "old/c" and ts["old/c"]["nice"] == 1)
 rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", "--update-only",
-                stdin=json.dumps([dict(sp_a, cmd="python3 -c 3"), S.sendable(S.resolve("command", dict(key="gone/x", cmd="true", env="stats", out="gone/x", done="D")))]))
+                stdin=json.dumps([dict(sp_a, cmd="python3 -c 3"), S.sendable(step(dict(key="gone/x", cmd="true", env="stats", out="gone/x", done="D")))]))
 ts = {t["key"]: t for t in records(TQS)}
 check("add --update-only: replaces existing specs, reports partial refusal, and does not add absent keys",
       rc == taskq.REFUSED and "gone/x" not in ts and ts["sp/a"]["spec"]["cmd"] == "python3 -c 3")
-rc, _, err = tqs("set", sp_b["key"], "env=alt2")
-ts = {t["key"]: t for t in records(TQS)}
-check("set: does not change a spec sent by the hub (change the hub queue, then resend)", rc == 2 and "resend" in err and ts[sp_b["key"]]["spec"] == sp_b
-      and "env" not in ts[sp_b["key"]]["params"])
 rc, out, _ = tqs("show", "sp/a")
 check("show: a task with a spec shows run_task.sh --spec", rc == 0 and "run_task.sh --spec" in out)
 
@@ -1008,7 +864,7 @@ tqx = runner(ENVX)
 
 
 def cspec(key, **kw):
-    return S.sendable(S.resolve("command", dict(key=key, cmd="true", env="stats", out=f"x/{key}", done="DONE", **kw)))
+    return S.sendable(step(dict(key=key, cmd="true", env="stats", out=f"x/{key}", done="DONE", **kw)))
 
 
 def xp(sub, key):
@@ -1044,21 +900,13 @@ left = [sub for sub in ("failtail", "stopped", "inputs", "released", "skips", "c
 tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(xb))
 check("remove: deletes the failure, stop, missing-input, release, skip records and the stale claim; adding it back is a new task (free)", rc == 0 and not left
       and status(ENVX, rows=True)["x/b"]["state"] == "free" and status(ENVX, rows=True)["x/b"]["failures"] == 0)
-tqx("add", "--nice", "0", "--recipe", "command", "key=x/c", "cmd=true", "env=stats", "out=x/x/c", "done=DONE")
-os.makedirs(os.path.dirname(xp("failtail", "x/c")), exist_ok=True)
-open(xp("failtail", "x/c"), "w").write(json.dumps(dict(time=now_s, job="1", lines=[], why="x")))
-open(xp("skips", "x/c"), "w").write(f"{now_s}\tw\tx\n")
-rc, out = tqx("remove", "x/c")
-check("remove: a hub queue record (no spec) deletes the failure record, skips stay", rc == 0 and not os.path.exists(xp("failtail", "x/c"))
-      and os.path.exists(xp("skips", "x/c")))
-
 for field, raw in (("done", dict(cspec("x/d"), done=5)), ("res", dict(cspec("x/e"), res="abc")), ("vars", dict(cspec("x/e"), vars=["A=1"])),
-                   ("JSON", None), ("cannot add: bad", dict(cspec("x/g"), key="x/g\nx/h"))):
+                   ("JSON", None), ("bad task name", dict(cspec("x/g"), key="x/g\nx/h"))):
     rc, out = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(raw) if raw else "{oops")
-    check(f"invalid spec on stdin: {field}", rc == 2 and field in out)
+    check(f"invalid spec on stdin: {field}", rc == 2 and field in out, (rc,out))
 for name, target in (("..", "x/x/g"), ("--help", "x/x/g"), ("x/g", "/etc/x")):
-    rc, out = tqx("add", "--nice", "0", "--recipe", "command", "key=" + name, "cmd=true", "env=stats", "out=" + target, "done=DONE")
-    check(f"bad task name or output: {name}, {target}", rc == 2 and "cannot add: bad" in out)
+    rc, out = tqx("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(dict(cspec("x/g"), key=name, out=target)))
+    check(f"bad task name or output: {name}, {target}", rc == 2 and "bad" in out, (rc,out))
 check("bad specs leave the queue readable and unchanged", tqx("status")[0] == 0
       and not any(k.startswith(("x/d", "x/e", "x/g", "-", "..")) for k in status(ENVX)))
 with open(os.path.join(TQX, "tasks.jsonl"), "a") as f:
@@ -1202,7 +1050,7 @@ tqp = runner(EP, "stdout")
 
 
 def pspec(key):
-    return dict(S.sendable(S.resolve("command", dict(key=key, cmd="true", env="stats", out=f"p/{key}", done="DONE"))), resume=["ckpt_*.pt"])
+    return dict(S.sendable(step(dict(key=key, cmd="true", env="stats", out=f"p/{key}", done="DONE"))), resume=["ckpt_*.pt"])
 
 
 tqp("add", "--nice", "70", "--spec-stdin", stdin=json.dumps([pspec("p/new1"), pspec("p/half"), pspec("p/new2")]))
@@ -1222,7 +1070,7 @@ check("next: an earlier nice (a new task without a checkpoint) is still claimed 
 
 # steps without resume (inference and the like): one that ran here (has a part log) and was released is claimed first within its nice; ones that failed are not moved up; a/b's log does not count for a/b/c
 def sspec(key):
-    return S.sendable(S.resolve("command", dict(key=key, cmd="true", env="stats", out=f"s/{key}", done="DONE")))
+    return S.sendable(step(dict(key=key, cmd="true", env="stats", out=f"s/{key}", done="DONE")))
 
 
 tqp("add", "--nice", "80", "--spec-stdin", stdin=json.dumps([sspec("s/new"), sspec("s/half"), sspec("s/bad"), sspec("s/half/sub")]))
@@ -1426,9 +1274,9 @@ def keys_in(q):
 
 XQ = os.path.join(XR, proto.ROOT["queue"])
 in_task = dict(TASKQ_ROOT=XR, TASKQ_TASK="j2/job", TASKQ_MACHINE="site-slurm2")
-rc, out = tqh("add", "--nice", "0", "--recipe", "command", "key=x/h1", "cmd=true", "env=stats", "out=x/x/h1", "done=DONE", env=in_task)
+rc, out = tqh("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h1")), env=in_task)
 rcs = [tqh(*c, env=in_task)[0] for c in (("rm", "x/h1"), ("stop", "x/h1"), ("resume", "x/h1"), ("nice", "--nice", "1", "x/h1"),
-                                     ("set", "x/h1", "cmd=false"), ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
+                                     ("retry", "x/h1"), ("take", "--worker", "w", "x/h1"))]
 check("inside a task's command on an executor: add and the other hub queue edits are refused (exit 2), the executor queue is unchanged",
       rc == X_NOQ and set(rcs) == {X_NOQ} and "edits the hub" in out and "j2/job" in out and "without TASKQ_ROOT" in out
       and not keys_in(XQ))
@@ -1436,11 +1284,9 @@ rc2, out2 = tqh("status", env=in_task)
 rc3, _ = tqh("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h2")), env=dict(TASKQ_ROOT=XR, TASKQ_MACHINE="site-slurm2"))
 check("reads stay allowed there; the hub's own calls into an executor queue (TASKQ_ROOT, no TASKQ_TASK) still add", rc2 == 0 and rc3 == 0
       and keys_in(XQ) == {"x/h2"})
-rc4, out4 = tqh("add", "--nice", "0", "--recipe", "command", "key=x/h3", "cmd=true", "env=stats", "out=x/x/h3", "done=DONE",
+rc4, out4 = tqh("add", "--nice", "0", "--spec-stdin", stdin=json.dumps(cspec("x/h3")),
                 env=dict(TASKQ_TASK="j2/job", TASKQ_STATE=HS, TASKQ_DB=""))
-check("a task's command calling taskq without TASKQ_ROOT (the project's hub() helper): adds to the hub queue", rc4 == 0
-      and {t["key"] for t in HDB.read_tasks()[0]} == {"x/h3"}
-      and keys_in(XQ) == {"x/h2"})
+check("worker transport cannot edit the hub queue", rc4 != 0 and not HDB.read_tasks()[0] and keys_in(XQ) == {"x/h2"})
 check("a local executor's calls drop TASKQ_TASK with the other hub-only variables", "TASKQ_TASK" in proto.HUB_ONLY_ENV)
 
 

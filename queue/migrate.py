@@ -161,78 +161,6 @@ def snapshot(home, v, say):
     return to
 
 
-def freeze_tasks(apply):
-    """One transaction, with no worker commands. Preserve live rows byte for byte through release."""
-    import cfg
-    import db as D
-    import experiments as E
-    import frozen
-    import taskq
-    import ws
-    store = taskq.ST()
-    if not store.db or not store.exists():
-        raise Stop("run --tasks on the hub with its existing database")
-    try:
-        hub, me = taskq.configured_hub()
-    except LookupError as e:
-        raise Stop(f"run --tasks on the hub with its existing database: {e}") from None
-    if me != hub:
-        raise Stop("run --tasks on the hub with its existing database")
-    with contextlib.ExitStack() as stack:
-        if apply:
-            stack.callback(pass_lock().close)
-        db = store.conn() if apply else D.connect(ro=True)
-        if db is None:
-            raise Stop("cannot open the hub queue")
-        if not apply:
-            stack.callback(db.close)
-        tasks = taskq.read_tasks()
-        pending = {}
-        for t in tasks:
-            if not t.get("spec") and not t.get("resolved"):
-                sp = taskq.spec_of(t)
-                if not sp:
-                    raise Stop(f"{t['key']}: {t.get('bad', 'cannot resolve task')}")
-                if t.get("exp"):
-                    # A changed expansion can leave the old key as an independent source without its consumers.
-                    source = E.tasks().get(t["key"])
-                    # Preserve per-task placement overrides. Compare resolved dependencies, not raw recipe templates.
-                    if (not source or source["exp"] != t["exp"] or source["recipe"] != t["recipe"]
-                            or any(source["spec"].get(field) != sp.get(field) for field in ("inputs", "metrics"))):
-                        raise Stop(f"{t['key']}: restore the matching definition of experiment {t['exp']} before migrating")
-                pending[t["key"]] = dict(t, spec=sp)
-        plan = None if D.get_meta(db, E.PLAN) is not None else E.compile_plan(queue_tasks=tasks)
-        if plan:
-            independent = {t["key"] for t in tasks if not t.get("exp")}
-            legacy_sources = {k for k, node in plan["nodes"].items()
-                              if k in independent and node["scope"] == "source" and not node["exp"]}
-            E.register_plan(db, plan, dry=True, legacy_sources=legacy_sources)
-        paths, errors = ws.freeze_existing(tasks, db, dry=True)
-        if errors:
-            raise Stop(f"{len(errors)} workspace plans unavailable: " + "; ".join(f"{p}: {v}" for p, v in list(errors.items())[:5]))
-        claimed = store.claim_names()
-        print(f"{len(pending)} tasks ({sum(safe(k) in claimed for k in pending)} held until release), "
-              f"{len(paths)} workspaces, {len(plan['nodes']) if plan else 0} experiment nodes")
-        if not apply or not (pending or paths or plan):
-            return
-        snapshot(cfg.state(), proto.FORMAT, print)
-        with store.tx():
-            if tasks != taskq.read_tasks() or claimed != store.claim_names():
-                raise Stop("queue changed during the audit, retry --tasks")
-            if plan:
-                E.register_plan(db, plan, legacy_sources=legacy_sources)
-                db.execute("DELETE FROM meta WHERE k='exp_nice'")
-            _, errors = ws.freeze_existing(tasks, db)
-            if errors:
-                raise Stop(f"workspace changed during the audit: {next(iter(errors.values()))}")
-            for key, task in pending.items():
-                if safe(key) in claimed:
-                    store.put("deferred_spec", key, json.dumps(task["spec"], ensure_ascii=False, sort_keys=True))
-                else:
-                    db.execute("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(task), key))
-        print("saved task definitions, active claims untouched")
-
-
 def check_format(label, version):
     if isinstance(version, str):
         return f"{label}: {version}"
@@ -311,7 +239,6 @@ def migrate_hub(apply):
 
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq self migrate", description=__doc__.split("\n")[0])
-    ap.add_argument("--tasks", action="store_true", help="freeze the existing hub queue and its dependencies without stopping workers")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="only list what is pending and what it would change (the default)")
     g.add_argument("--apply", action="store_true", help="run the pending steps (snapshot of the hub state first)")
@@ -320,66 +247,11 @@ def main(argv):
     cfg.use_config()
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "sites"))
     try:
-        if a.tasks:
-            freeze_tasks(a.apply)
-        else:
-            migrate_hub(a.apply)
+        migrate_hub(a.apply)
     except (Stop, ValueError, OSError, sqlite3.Error) as e:
         print(f"taskq self migrate: {e}", file=sys.stderr)
         return 1
     return 0
-
-
-def export_main(argv):
-    """Snapshot a trusted project into a fresh staging directory. No queue or live account writes."""
-    from pathlib import Path
-    import cfg
-    import experiments as E
-    import relay_bundle as B
-    import schema
-
-    parser = argparse.ArgumentParser(description="Export the project's experiment data, scripts and plugins. Reads trusted Python tables.")
-    parser.add_argument("out", type=Path, help="new directory for workflows/ and plugins/")
-    args = parser.parse_args(argv)
-    if cfg.standalone():
-        parser.error("pass --project DIR before self export")
-    if args.out.exists():
-        parser.error(f"{args.out} already exists")
-    errs = []
-    rows = list(E.tables(errs))
-    if errs:
-        parser.error("\n".join(errs))
-    settings = {k: cfg.setting(k) for k in cfg.WORKFLOW_SETTINGS if cfg.setting(k)}
-    settings["bundle"] = list(schema.strings(settings.get("bundle")))
-    doc = dict(version=1, settings=settings, tables=[t for _, t in rows])
-    skip = {rel for rel, _ in rows}
-    dirs = [Path(d).resolve() for d in cfg.plugin_dirs()]
-    files = {}
-    for d in dirs:
-        for path in [d / "recipes.py", d / "labels.py", *sorted(d.glob("readers/*.py"))]:
-            if not path.is_file() or path.name.startswith((".", "test_")):
-                continue
-            name = f"plugins/{d.name}/{path.relative_to(d)}"
-            if name in files:
-                parser.error(f"duplicate plugin file {name}")
-            files[name] = (path.read_bytes(), False)
-    entries = B.project_entries(None, specs=settings["bundle"])
-    scripts = B._load([e for e in entries if e[0] not in skip and e[1].startswith("100") and B._wanted(e[0], e[3])
-                       and not any(d in Path(e[5]).resolve().parents for d in dirs)])
-    settings["bundle"] = [path for path in settings["bundle"] if B._inside(scripts, os.path.normpath(path)) or path == "."]
-    content = json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    files.update({"workflows/" + k: v for k, v in scripts.items()})
-    files[f"workflows/{proto.WORKFLOW_FILE}"] = (content.encode(), False)
-    hits = B.secret_hits({k: (data.decode(errors="replace"),) for k, (data, _) in files.items()})
-    if hits:
-        parser.error(f"possible secret in {hits[0][0]} line {hits[0][1]}")
-    args.out.mkdir(mode=0o700, parents=True)
-    for name, (data, executable) in files.items():
-        dest = args.out / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        dest.chmod(0o700 if executable else 0o600)
-    print(f"{args.out}: {sum(len(t['experiments']) for _, t in rows)} experiments, {len(scripts)} runtime files, {len(dirs)} plugin directories")
 
 
 if __name__ == "__main__":

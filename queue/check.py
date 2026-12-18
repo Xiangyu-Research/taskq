@@ -21,7 +21,6 @@ import shutil
 import sys
 import tempfile
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -32,18 +31,11 @@ import cfg  # noqa: E402
 import common as C  # noqa: E402
 import proto as PR  # noqa: E402
 cfg.use_config()
-# Import core modules first: a project's experiment table may add plugin dirs to sys.path with a same-named recipes.py
-try:  # wrong or duplicate plugin tables raise on import; report them as a plugins problem
-    import recipes  # noqa: E402
-    PLUGIN_ERR = None
-except Exception as e:  # noqa: BLE001
-    PLUGIN_ERR = e
 import schema  # noqa: E402
 from schema import TYPES, wrong_types, _tup, _sched  # noqa: E402
 
-GROUPS = ("machines", "project", "plugins", "experiments", "flow", "tasks", "steps", "inputs", "raw", "bundle")
-SLOW = ("inputs", "raw", "bundle")
-NEED_EXPS = ("flow", "tasks", "steps", "inputs", "raw")
+GROUPS = ("machines", "project", "plugins", "bundle")
+SLOW = ("bundle",)
 
 
 class Report:
@@ -330,8 +322,8 @@ def check_project(r):
     try:
         conf = cfg.project_conf()
         if conf is None:
-            source = PR.WORKFLOW_FILE
-            conf = cfg.workflow().get("settings", {})
+            source = PR.SETTINGS_FILE
+            conf = cfg.account_settings()
     except Exception as e:  # noqa: BLE001
         r.bad(g, f"cannot read {source}: {type(e).__name__}: {e}")
         return
@@ -385,28 +377,10 @@ def check_labels(r):
             r.bad(g, f"PLAN_TITLES() in the labels plugin must return {{number: title}} (all strings), got {type(got).__name__}")
 
 
-def check_functions(r):
-    """recipes.py VERIFY and PICK hold functions, and every recipe's verify and pick name one of them."""
-    g = "plugins"
-    for what in ("verify", "pick"):
-        table = getattr(recipes, what.upper())
-        r.checked(g)
-        for k, v in table.items():
-            if not callable(v):
-                r.bad(g, f"recipes plugin {what.upper()}[{k!r}] is not a function")
-        for name, rc in recipes.RECIPES.items():
-            if rc.get(what) is not None and rc[what] not in table:
-                r.bad(g, f"recipe {name}: {what} {rc[what]} is not in recipes.py {what.upper()} (have: {', '.join(table) or 'none'})")
-
-
 def check_plugins(r):
     g = "plugins"
     core = core_modules() - {"taskq_api"}
     r.checked(g, 2)
-    if PLUGIN_ERR is not None:
-        r.bad(g, f"merging plugins into the core failed: {PLUGIN_ERR}")
-    else:
-        check_functions(r)
     check_labels(r)
     for d in cfg.plugin_dirs():
         for p in sorted(glob.glob(os.path.join(d, "*.py")) + glob.glob(os.path.join(d, "readers", "*.py"))):
@@ -430,192 +404,6 @@ def check_plugins(r):
                 r.bad(g, f"{os.path.relpath(p, cfg.REPO)} imports core {bad} directly: a plugin imports taskq_api only")
 
 
-# ---------------- experiment table ----------------
-def check_experiments(r):
-    import experiments as E
-    g = "experiments"
-    try:
-        exps, final = E.load()  # fields (EXP_FIELDS, STEP_FIELDS) are checked on load; an entry with an error is left out (E.errors)
-        ts = E.tasks()
-    except Exception as e:  # noqa: BLE001
-        r.bad(g, f"cannot read the experiment tables: {e}")
-        return False
-    for x in E.errors():  # the later groups check what loaded
-        r.bad(g, x)
-    if not exps:
-        r.note(g, f"no experiments (.taskq.toml experiments = {cfg.setting('experiments')!r})")
-    for e in exps:
-        r.checked(g)
-        for error in E.field_errors(e, schema.EXP_FIELDS):
-            r.bad(g, f"experiment {e['id']}: {error}")
-    for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
-        r.checked(g)
-        for error in E.field_errors(st, schema.STEP_FIELDS):
-            r.bad(g, f"step {st['name']}: {error}")
-    named = E.named_steps()
-    for st in [st for e in exps for st in e["after"] + e["group_after"]] + final:
-        first = named.get(st["name"])
-        diff = [k for k in ("place", "label", "quiet") if first is not None and st.get(k) != first.get(k)]
-        if diff:
-            r.bad(g, f"steps named {st['name']} differ in {', '.join(diff)} ({', '.join(f'{k} {first.get(k)!r} and {st.get(k)!r}' for k in diff)}): "
-                     f"steps with one name share them")
-            named = {**named, st["name"]: st}
-    labels = {}
-    for k, t in ts.items():
-        labels.setdefault(E.label(E.experiment(t["exp"]), t), []).append(k)
-    dup = {lb: ks for lb, ks in labels.items() if len(ks) > 1}
-    if dup:
-        r.bad(g, f"duplicate task short names (step instance ids would collide): {dict(list(dup.items())[:5])}")
-    return True
-
-
-# ---------------- order ----------------
-_FLOW = {}
-
-
-def flow():
-    if "f" not in _FLOW:
-        from flow import compile as FC
-        _FLOW["f"] = FC.build()
-    return _FLOW["f"]
-
-
-def check_flow(r):
-    """Instances and order: overlapping outputs, an input inside its own output, cycles, names a template cannot fill (errors from
-    flow/compile.py); a step's place names executors, one of which has a worker of its device."""
-    M = cfg.mtab()
-    import experiments as E
-    g = "flow"
-    f = flow()
-    r.checked(g, len(f.instances))
-    for e in f.errors:
-        if e not in E.errors():  # entries left out of the tables: reported under experiments
-            r.bad(g, e)
-    exps, final = E.load()
-    steps = {st["name"]: st for e in exps for st in e["after"] + e["group_after"]} | {st["name"]: st for st in final}
-    ex = M.executors()
-    for k, st in steps.items():
-        p, dev = st.get("place"), st["device"]
-        if p is None:
-            if not any(M.workers(n, dev) for n in ex):
-                r.bad(g, f"step {k} needs a {dev} worker but no executor has one")
-            continue
-        bad = [n for n in p if n not in ex]
-        if bad:
-            r.bad(g, f"step {k}: place has {bad}, not executors")
-        cand = [n for n in p if n in ex]
-        if cand and not any(M.workers(n, dev) for n in cand):
-            r.bad(g, f"step {k}: none of its place {cand} has a {dev} worker")
-    for i in f.instances.values():
-        if i.step and not i.inputs and not i.step.get("inputs_cmd"):
-            r.note(g, f"{i.id} has no inputs: it only follows the previous step of the same task and gets no other inputs on the executor")
-            break
-
-
-# ---------------- each task ----------------
-def check_destination(r, g, spec, memo):
-    """Intersect constraints on each machine, memoizing repeated routes across expanded instances."""
-    import refill
-    import spec as S
-    if not refill.static_options(spec, memo):
-        r.bad(g, f"{spec['key']}: no executor satisfies place {spec.get('step_place')}, allowed sites {spec.get('place')}, "
-              f"{S.kind_of(spec)} worker, resources {spec.get('res')}, envs {S.envs_of(spec)} and job time together")
-
-
-def check_tasks(r):
-    import experiments as E
-    import spec as S
-    g, memo = "tasks", {}
-    for k, t in E.tasks().items():
-        r.checked(g)
-        sp = t["spec"]
-        for name, fn in (("spec", lambda: sp),
-                         ("the spec sent to an executor (--spec)", lambda: S.from_sent(json.dumps(S.sendable(sp))))):
-            try:
-                S.shell_lines(fn(), "/d")
-            except Exception as e:  # noqa: BLE001
-                r.bad(g, f"{k}: cannot turn {name} into shell variables: {type(e).__name__}: {e}")
-        try:
-            S.export_dirs(sp)
-            check_destination(r, g, sp, memo)
-        except Exception as e:  # noqa: BLE001
-            r.bad(g, f"{k}: cannot export: {e}")
-
-
-# ---------------- each step ----------------
-def one_per_step():
-    """One instance of each step of each experiment (one of each FINAL step); instances with errors are left out (check_flow reports them)."""
-    seen = {}
-    for i in flow().instances.values():
-        if i.step and not i.errors:
-            seen.setdefault((i.exp, i.rule), i)
-    return list(seen.values())
-
-
-def check_steps(r):
-    """Check every expanded step, including its actual frozen placement preferences."""
-    import experiments as E
-    import spec as S
-    g, memo = "steps", {}
-    for i in flow().instances.values():
-        if not i.step or i.errors:
-            continue
-        r.checked(g)
-        try:
-            s = E.resolve_task("command", E.queue_params(i))
-            S.shell_lines(s, "/d")
-            S.export_dirs(s)
-            check_destination(r, g, s, memo)
-        except Exception as e:  # noqa: BLE001
-            r.bad(g, f"{i.id} cannot become a hub queue task: {type(e).__name__}: {e}")
-
-
-def check_inputs(r):
-    """Run each step's inputs_cmd once per experiment (in an empty temp data dir, listing inputs only, reading and writing no data);
-    it must list inputs."""
-    import spec as S
-    g = "inputs"
-    root = tempfile.mkdtemp(prefix="check_data.")
-    todo = [i for i in one_per_step() if i.step.get("inputs_cmd")]
-
-    def run(i):
-        try:
-            return S.listed_inputs(i.step["inputs_cmd"], root, i.step.get("vars"), timeout=120), None
-        except Exception as e:  # noqa: BLE001
-            return None, str(e)
-    try:
-        with ThreadPoolExecutor(8) as ex:
-            res = list(ex.map(run, todo))
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-    for i, (got, err) in zip(todo, res):
-        r.checked(g)
-        if err:
-            r.bad(g, f"{i.id}: {err}")
-        elif not got:
-            r.note(g, f"{i.id}: inputs_cmd listed no inputs")
-
-
-def check_raw(r):
-    """Inputs in no output (raw data) all exist on the store (via site_ops probe, read-only)."""
-    import relay_remote as RM
-    g = "raw"
-    raw = sorted({p for i in flow().instances.values() for p in i.raw})
-    r.checked(g, len(raw))
-    if not raw:
-        return
-    try:
-        got = RM.store_op("probe", dict(pats=raw, inputs=True))
-    except Exception as e:  # noqa: BLE001
-        r.bad(g, f"cannot connect to the store to check raw data: {e}")
-        return
-    for p in raw:
-        if not (got.get(p) or {}).get("n"):
-            who = [i.id for i in flow().instances.values() if p in i.raw]
-            r.bad(g, f"raw data {p} is not on the store ({', '.join(who[:3])}{' and others' if len(who) > 3 else ''} need it; it is no step's output)")
-
-
-# ---------------- bundle ----------------
 def check_bundle(r):
     import relay_bundle as B
     g = "bundle"
@@ -713,35 +501,25 @@ def missing_plugins(files):
     return [p for p in expected if p not in files]
 
 
-CHECKS = dict(machines=check_machines, project=check_project, plugins=check_plugins, experiments=check_experiments, flow=check_flow,
-              tasks=check_tasks, steps=check_steps, inputs=check_inputs, raw=check_raw, bundle=check_bundle)
+CHECKS = dict(machines=check_machines, project=check_project, plugins=check_plugins, bundle=check_bundle)
 
 
 def run(only=None, quick=False):
     """-> Report."""
     r = Report()
     groups = [x for x in GROUPS if (not only or x in only) and not (quick and x in SLOW and not only)]
-    ok_exps, blocked = None, []
     for x in groups:
-        if x in NEED_EXPS and (ok_exps is False or PLUGIN_ERR is not None):
-            r.note(x, "blocked: cannot read the experiment tables")
-            blocked.append(x)
-            continue
         try:
-            got = CHECKS[x](r)
-            if x == "experiments":
-                ok_exps = got
+            CHECKS[x](r)
         except Exception as e:  # noqa: BLE001
             r.bad(x, f"the check of this group failed: {type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
         r.counts.setdefault(x, 0)
-    if blocked and PLUGIN_ERR is not None and "plugins" not in groups:
-        r.bad(blocked[0], f"blocked checks ({', '.join(blocked)}): plugin loading failed: {PLUGIN_ERR}")
     return r
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="check machine table, project file, plugins, experiment table, order, tasks, steps, raw data and bundle (read-only)")
-    ap.add_argument("--quick", action="store_true", help="do not run inputs, raw, bundle")
+    ap = argparse.ArgumentParser(description="check machine table, project file, plugins and bundle (read-only)")
+    ap.add_argument("--quick", action="store_true", help="do not check the bundle")
     ap.add_argument("--only", nargs="+", choices=GROUPS, metavar="group", help=" ".join(GROUPS))
     a = ap.parse_args(argv)
     r = run(a.only, a.quick)

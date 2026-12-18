@@ -595,6 +595,7 @@ os.makedirs(os.path.join(home, ".config/taskq"))
 os.replace(live, os.path.join(home, ".config/taskq/live.json"))
 s, o = doc("summary")
 ok("summary: the same file service finds the previous live.json location", s == 200 and tuple(o) == P.API_SUMMARY and o["hub"] == "hub", (s, o))
+subprocess.run([sys.executable, os.path.join(HERE, "../queue/testdata/sample.py"), "submit"], env=env, check=True)
 s, o = doc("tasks")
 ok("tasks", s == 200 and tuple(o) == P.API_TASKS and len(o["tasks"]) > 0 and all(tuple(t) == P.API_TASK for t in o["tasks"]), (s, str(o)[:300]))
 key = o["tasks"][0]["key"] if s == 200 else "none"

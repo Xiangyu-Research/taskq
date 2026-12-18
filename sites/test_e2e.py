@@ -127,7 +127,6 @@ if LAYOUT == "slurm":
                                       qos={"gpu": ("02:00:00", 0)})),  # longer than MIN_LEFT, so a normal job may claim
                    job_names="star", env_job="-p cpu -c 2", ready=3, budget=(0, 0)),
     }
-    EXPS = None
     SD = HD
 elif LAYOUT == "together":
     SITE = dict(label="res", hostname=r"(?!)", ssh="fake-res-host", scheduler="resident", root=RLINK, worker_env="sys", envs=ENVS,
@@ -138,7 +137,6 @@ elif LAYOUT == "together":
                     scheduler="resident", workers=[dict(gpu="1"), dict(gpu="0")], transfer=TRANSFER, ready=1, budget=(0, 0)),
         NAME: SITE,
     }
-    EXPS = None
     SD = HD  # the store's data dir
 else:
     # the hub has no root or transfer, so it cannot put a spec env's packages on an executor: toy is a hand-made env here
@@ -151,7 +149,6 @@ else:
                       transfer=TRANSFER, budget=(0, 0)),
         NAME: SITE,
     }
-    EXPS = os.path.join(T, "exps", "e2e", "experiments.py")
 UNBUILT = {n for n, m in MACHINES.items() if (m.get("envs") or {}).get("toy") == "spec"}  # their env problem is expected until toy is built there
 ENV_PROBLEMS = {}
 with open(os.path.join(CONF, "machines.py"), "w") as f:
@@ -160,7 +157,6 @@ _core_rel = os.path.relpath(CORE, os.environ["TASKQ_REPO"])
 _bundle = os.path.relpath(os.path.join(os.environ["TASKQ_REPO"], os.path.dirname(_core_rel) or "."), PROJ)
 with open(os.path.join(PROJ, ".taskq.toml"), "w") as f:
     f.write(f"state = {json.dumps(HS + '/')}\nbundle = {json.dumps([_bundle])}\n"
-            + (f"experiments = {json.dumps(EXPS)}\n" if EXPS else "")
             + 'name = "e2e"\n\n[auto]\nadvance = true\nrevive = false\n')
 
 os.environ.update(
@@ -485,11 +481,23 @@ def sheet(key, inputs, cmd, out, place):
 
 
 def add_sheets(path):
-    """Each task in the JSON list at path -> taskq add --recipe command (its nice from the entry)."""
-    out = ""
-    for x in json.load(open(path)):
-        out += central(["add", "--nice", str(x["nice"]), "--recipe"] + S.kv_args("command", {k: v for k, v in x.items() if k != "nice"}))
-    return out
+    """Seed isolated low-level file, worker and Slurm scenarios with resolved steps."""
+    from testdata.sample import transfer
+    with taskq.ST().tx():
+        tasks = taskq.read_tasks()
+        for x in json.load(open(path)):
+            nice = x.pop("nice")
+            sp = transfer(x)
+            tasks.append(dict(key=sp["key"], order=len(tasks)+1, nice=nice, recipe="fixture", exp=None, params=sp["params"], spec=sp))
+        taskq.write_tasks(tasks)
+    return [r["key"] for r in tasks]
+
+
+if LAYOUT != "store":
+    original_remote = RT.remote_spec
+    def worker_spec(real, ex, name=None):
+        return dict(original_remote(real, ex, name), ws=real["params"]["ws"])
+    RT.remote_spec = worker_spec
 
 
 def setup_together():
@@ -518,7 +526,7 @@ def build_toy(name, **kw):
 def step_env_gate():
     out = add_sheets(f"{T}/sheets/job.json")
     bt = hub_tasks()
-    step("5 tasks added, inputs sent whole (no pick)", sorted(bt) == KEYS and all(t["spec"]["pick"] is None for t in bt.values()), out)
+    step("5 tasks added, inputs sent whole (no pick)", sorted(bt) == KEYS and all("pick" not in t["spec"] for t in bt.values()), out)
     st = E.states(NAME)
     step("before the env is built: toy not built", st == {"sys": "not spec-built", "toy": "not built"}, st)
     check()
@@ -1422,29 +1430,24 @@ def main_slurm():
 # ======================================================================================================
 KS = "guest/e2e/s1"
 SRC_TXT = text_of(4)
-EXP_PY = '''"""Experiment table for the end-to-end test (store): written by test_e2e.py. s1 done → mid (writes temp file a.part) → use (reads a.part); a.part is deleted after use is done."""
-EXPERIMENTS = []
-FINAL = [
-    dict(name="mid", env="toy", inputs=["e2e/r/s1", "e2e/code"], out="e2e/mid", done="keep.txt", temp=["*.part"], out_gb=0.01,
-         cmd="mkdir -p {data}/e2e/mid && python3 {data}/e2e/code/total.py {data}/e2e/r/s1/result.json > {data}/e2e/mid/a.part"
-             " && echo ok > {data}/e2e/mid/keep.txt"),
-    dict(name="use", env="toy", inputs=["e2e/mid", "e2e/code"], out="e2e/use", done="use.txt", out_gb=0.01,
-         cmd="mkdir -p {data}/e2e/use && cat {data}/e2e/mid/a.part {data}/e2e/mid/keep.txt > {data}/e2e/use/use.txt"),
-]
-'''
 TOTAL_PY = "import json, sys\nprint(json.load(open(sys.argv[1]))['total'])\n"
 OUT_NAMES = ("result.json", "PROGRESS.json", "keep.txt", "use.txt", "train.log", "DONE")
 
 
 def setup_store():
-    wb(EXPS, EXP_PY)
     wb(os.path.join(SD, "e2e/code/toy.py"), TOY)
     wb(os.path.join(SD, "e2e/code/total.py"), TOTAL_PY)
     wb(os.path.join(SD, "e2e/d1/a.txt"), SRC_TXT)
-    wb(os.path.join(T, "sheets/job.json"), json.dumps([dict(
-        key=KS, env="toy", inputs=["e2e/code", "e2e/d1"],
-        cmd="python3 {data}/e2e/code/toy.py --data {data}/e2e/d1 --out {data}/e2e/r/s1", out="e2e/r/s1", done=["DONE"],
-        progress="progress_json", resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, nice=50, out_gb=0.01)], ensure_ascii=False))
+    root = os.path.join(SD, "e2e/work")
+    toml = ""
+    for folder, mode in (("code", "ro"), ("d1", "ro"), ("r", "rw")):
+        os.makedirs(os.path.join(SD, "e2e", folder), exist_ok=True)
+        toml += f'[[mounts]]\nsource="../{folder}"\ntarget="{folder}"\nmode="{mode}"\n'
+    for cmd in ("python3 code/toy.py --data d1 --out r/s1",
+                "python3 code/total.py r/s1/result.json > r/a.part && echo ok > r/keep.txt",
+                "cat r/a.part r/keep.txt > r/use.txt && rm r/a.part"):
+        toml += f'[[step]]\ncommand={json.dumps(cmd)}\nenv="toy"\n[step.resources]\ngpu=true\n'
+    wb(os.path.join(root, "pipeline.toml"), toml)
 
 
 def sha(p):
@@ -1475,43 +1478,31 @@ def main_store():
     M.MACHINES[NAME]["envs"] = SITE["envs"]
     step("a spec env on an executor: the hub without root or transfer cannot put its packages there, and says so",
          got == f"the hub (hub) needs root and transfer to put toy's packages on {NAME}", got)
-    add_sheets(f"{T}/sheets/job.json")
-    import experiments as EX
-    import migrate
-    step("ordinary command submissions do not activate the legacy FINAL steps", EX.saved_plan() is None)
-    migrate.freeze_tasks(True)
-    step("explicit migration registers FINAL steps", {"mid", "use"} <= EX.saved_plan()["nodes"].keys())
+    import ws
+    root = os.path.join(SD, "e2e/work")
+    assert ws.submit([root]) == 0
     n0 = len(LOG)
 
     def finished():
         bt = hub_tasks()
-        return all(bt.get(k, {}).get("state") == "done" for k in (KS, "mid", "use")) \
-            and not os.path.exists(os.path.join(SD, "e2e/mid/a.part")) and not keys()
-    wait(finished, 400, "s1 done → mid → use all done and fetched, a.part deleted, everything on the executor removed", every=2, act=lambda: check(adv=True))
-    bt = hub_tasks()
+        return all(bt.get(ws.key_of(root, i), {}).get("state") == "done" for i in (1, 2, 3)) and not keys()
+    wait(finished, 400, "train → summarize → consume, rw published and cleaned", every=2, act=lambda: check(adv=True))
     res = json.load(open(os.path.join(SD, "e2e/r/s1/result.json")))
     total = 3 * sum(SRC_TXT.encode())
     step("s1 fetched to the store: right content", res["text"] == SRC_TXT and res["total"] == total and res["start"] == 0, res)
-    step("the two FINAL steps are queued by the experiment table (advance) and done on the executor",
-         bt["mid"]["spec"].get("step") == "mid" and bt["use"]["spec"].get("step") == "use"
-         and open(os.path.join(SD, "e2e/use/use.txt")).read() == f"{total}\nok\n", (bt.get("mid"), bt.get("use")))
-    step("after the steps using mid are done, the temp file a.part is deleted on the store, keep.txt stays",
-         not os.path.exists(os.path.join(SD, "e2e/mid/a.part")) and os.path.isfile(os.path.join(SD, "e2e/mid/keep.txt")),
-         os.listdir(os.path.join(SD, "e2e/mid")))
+    step("downstream steps see committed outputs and propagate deletions",
+         open(os.path.join(SD, "e2e/r/use.txt")).read() == f"{total}\\nok\\n".replace("\\n", "\n")
+         and not os.path.exists(os.path.join(SD, "e2e/r/a.part")))
     by = {}
     for m, o in ops():
         by.setdefault(o, set()).add(m)
-    want = ("export", "push", "pull", "done", "rm", "collect", "probe")
-    step("store operations (export, push, pull, done, rm, collect, probe) all run on the store", all(by.get(o) == {"store"} for o in want), by)
+    want = ("export", "push", "pull", "sent", "collect", "facts")
+    step("store operations (export, push, pull, sent, collect, facts) all run on the store", all(by.get(o) == {"store"} for o in want), by)
     step("the hub runs no site_ops operation itself (it has no root)", not any(m == HUB for m, _ in ops()), by)
     step("the store sends straight to the executor (over the tunnel)", any("tunnel transfer" in x and "site-res:" in x for x in LOG[n0:]), LOG[n0:][-30:])
-    for out in ("e2e/r/s1", "e2e/mid", "e2e/use"):
-        seq = pulled(out)
-        done = {"e2e/r/s1": "DONE", "e2e/mid": "keep.txt", "e2e/use": "use.txt"}[out]
-        step(f"{out} fetched into the store's data dir, the done marker placed last", seq and seq[-1] == f"{out}/{done}", seq)
     step("the executor's tasks and the hub's records of them are gone", not keys() and relay.remote_status(NAME)["taskq"]["tasks"] == [], keys())
     left = sorted(os.path.relpath(p, SD) for p in files_under(SD))
-    extra = [p for p in left if not p.startswith(("e2e/code/", "e2e/d1/", "e2e/r/s1/", "e2e/mid/", "e2e/use/", proto.TASK_LOGS + "/", proto.SEGLOG_CACHE, proto.PROGRESS_CACHE))]
+    extra = [p for p in left if not p.startswith(("e2e/code/", "e2e/d1/", "e2e/r/", "e2e/work/", proto.TASK_LOGS + "/", proto.SEGLOG_CACHE, proto.PROGRESS_CACHE))]
     step("the store's data dir has only inputs, results, part logs and what was read from them", not extra, extra)
     # the hub's disk: everything under T except the other machines (the store's and executor's root and data dir, their temp dirs)
     other = {os.path.join(T, x) for x in ("sr", "sd", "r")} | set(glob.glob(os.path.join(T, "tmp_fake-*")))

@@ -140,11 +140,6 @@ def sub(mod, alias=None):
     return invoke
 
 
-def cmd_submit(argv, prog):
-    module = "taskq" if proto.given(argv, ("--exp",)) else "ws"
-    return call(module, ["submit", *argv], "taskq")
-
-
 def cmd_status(argv, prog):
     tq = load("taskq")
     hub = tq.here() == tq.queue_host()
@@ -211,8 +206,7 @@ proto = load("proto")  # A standalone --version also works with just bin/taskq a
 JSON_MARK = getattr(proto, "JSON_MARK", "").strip()
 
 SPEC_DOC = {
-    "shell": ("<recipe> k=v... | --spec <JSON> | --stdin", "shell line for run_task.sh (expanded for this machine)"),
-    "resolve": ("<recipe> k=v...", "resolved spec (JSON, one line)"),
+    "shell": ("--spec <JSON> | --stdin", "shell line for run_task.sh (expanded for this machine)"),
     "collect": ("--json < input.json", f"this machine's training state (for cross-version reads): prints one {JSON_MARK} line"),
 }
 
@@ -220,12 +214,10 @@ RELAY_DOC = {"export": "what sending a task needs: files to transfer, views, dir
 
 SECTIONS = {
     "queue": {
-        "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", sub("taskq")),
-        "submit": Cmd("queue a directory, a pipeline TOML file or a saved experiment (--exp NAME). Preview with -n",
-                      cmd_submit, paths=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var", "--exp", "--only", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
+        "submit": Cmd("queue a workspace, a pipeline TOML file, or a command. Preview with -n",
+                      sub("ws"), paths=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
         "patch": Cmd("send a workspace's files changed since its step went out (or the named ones) into that step's copy on its executor, "
                      "so they come back without side files (-n: only show)", sub("ws"), paths=True),
-        "set": Cmd("change a task's params", sub("taskq")),
         "nice": Cmd("change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show)", sub("taskq")),
         "show": Cmd("one task on one page: its state, claim, marks, failures, why the last pass sent it nowhere, switches, intents, events, next step "
                     "(--spec: its spec and state; --log: its training parts, events and hub jobs)", py("show")),
@@ -239,7 +231,7 @@ SECTIONS = {
         "stop": Cmd("stop a task (not claimed again; running in this queue: its worker stops and releases it within seconds; sent to an executor: by the pass the command starts)", sub("taskq")),
         "resume": Cmd("undo a stop", sub("taskq")),
         "retry": Cmd("run failed or skipped tasks again now: clears skips and the failure record here, the hub's next pass clears it on the executor (<key>...; removes the key's failed hub jobs; worker <machine>/<worker>: restart a failed worker)", sub("taskq")),
-        "rm": Cmd("remove tasks, or an experiment's tasks (--exp, --only); one in use is stopped "
+        "rm": Cmd("remove tasks by key; one in use is stopped "
                   "(on its executor at the hub's next pass) and removed once released (-n: only show)", sub("intents")),
         "wait": Cmd("wait until tasks are running, done, failed or settled, then exit (reads only; exit code says which)", py("wait")),
     },
@@ -276,7 +268,7 @@ SECTIONS = {
             "status": Cmd("that executor's queue, disk, code and jobs",
                           sub("relay")),
             "bundle": Cmd("build, push and switch current", sub("relay")),
-            "resend": Cmd("re-resolve sent tasks with current recipes and replace their specs there", sub("relay")),
+            "resend": Cmd("resend frozen steps to an executor", sub("relay")),
             "env": Cmd("build envs on that machine as one hub job and return (<machine> [<env>...]; none named: every spec env not ready, "
                        "base envs first; --wait: build here; -n: the commands only; <machine> -n: each env's state)",
                        sub("envs_cli")),
@@ -290,16 +282,6 @@ SECTIONS = {
             "lock": Cmd("resolve an env description into a lock <name>.<variant>.lock.json and download the files into the wheelhouse (not installed anywhere)",
                         sub("envlock")),
         }),
-        "exp": Group("experiment table", {
-            "list": Cmd("list experiments", sub("experiments")),
-            "tasks": Cmd("expanded tasks (--json)", sub("experiments")),
-            "env-of": Cmd("model dir -> the env used to train it", sub("experiments"), "<model dir>"),
-            "name-of": Cmd("model dir -> those entries of its experiment's names (one per line)", sub("experiments"), "<model dir> <name>..."),
-            "steps": Cmd("steps with commands filled from names (--done checks done files, --needs lists inputs; JSON)", sub("cli_json", "exp-steps")),
-        }),
-    },
-    "dependencies": {
-        "dag": Cmd("order between instances (--dot draws it, --check verifies, --who FILE: whose output a file is)", sub("flow.cli")),
     },
     "other": {
         "copy": Cmd("copy a file or a tree to or from a machine, skipping files with the same size and mtime (SRC DST, one side <machine>:<path>)",
@@ -308,13 +290,11 @@ SECTIONS = {
             "room": Cmd("let the pad drop to floor and wait for it to say so ([--wait seconds]; does nothing without a pad)", py("consumers.gpu_pad"), project=False),
         }),
         "check": Cmd("check the whole project (config, plugins, experiment table, all tasks)", py("check")),
-        "path": Cmd("list paths or print one (api, core, db, home, site, config, plugins, envs, workflows, project, projects, agent, state, hub, store, executor, data, logs, cache, tmp)",
+        "path": Cmd("list paths or print one (api, core, db, home, site, config, plugins, envs, runtime, project, projects, agent, state, hub, store, executor, data, logs, cache, tmp)",
                     cmd_path, "[NAME] [--machine MACHINE]",
                     project=lambda rest: rest[:1] == ["db"]),
         "machines": Cmd("machine table (get, names, activate, show...)", cmd_machines),
         "self": Group("taskq itself", {
-            "export": Cmd("export a trusted legacy project into a new directory for standalone use",
-                          py("migrate", entry="export_main")),
             "update": Cmd("fast-forward a clean checkout to origin/main (up to 5 fetch attempts)", cmd_update, "", project=False),
             "version": Cmd("version", cmd_version, "", project=False),
             "test": Cmd("run all core tests (each with its own temp HOME, several at a time, result table)", py("run_tests"), project=False),
@@ -528,7 +508,7 @@ def use_project(explicit):
         os.environ.pop("TASKQ_STANDALONE", None)
     elif os.environ.get("TASKQ_STANDALONE") == "1" or (
             not os.environ.get("TASKQ_PROJECT") and not os.environ.get("TASKQ_REPO")
-            and os.path.isfile(proto.path("workflows", proto.WORKFLOW_FILE))):
+            and os.path.isfile(proto.path("runtime", proto.SETTINGS_FILE))):
         os.environ["TASKQ_STANDALONE"] = "1"
         if os.environ.get("TASKQ_PROJECT"):
             for key in ("TASKQ_PLUGINS", "TASKQ_CONFIG"):
@@ -611,7 +591,7 @@ def main(argv):
         if why:
             print(f"{prog}: {why}", file=sys.stderr)
             return USAGE
-        if prog == "taskq submit" and not proto.given(rest, ("--exp",)):
+        if prog == "taskq submit":
             rest = load("pipeline").pin_options(rest, node.takes)
         rest, seen = real_paths(node, rest, workspace=prog == "taskq patch")
     cmd = prog[len("taskq "):]

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { chromium, webkit } = require("playwright");
 const path = require("node:path");
 const now = 1800000000;
-const base = { version: 6, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
+const base = { version:7, now, checked: now - 30, queue_ok: true, labels: { one: "First", two: "Second" },
   words: ["overdue", "running", "ready", "failed", "pending", "done"].map(w => [w, w]) };
 const running = [
   { key: "train/small", step: "train", exp: "sun", where: "one", word: "running", frac: 0.45, eta: now + 90000 },
@@ -14,7 +14,7 @@ Object.assign(tasks[2],{finished:now-90000,added:now-92000,last_site:"one"});
 Object.assign(tasks[3],{finished:now-130,added:now-300,last_site:"two"});
 Object.assign(tasks[4],{finished:now-260,added:now-1000,last_site:"one"});
 const flow = {name:"sun",kind:"Experiment",key:running[0].key,total:2,authors:["tester"],counts:{running:1,planned:1},current:["train"],machines:["one"]};
-const workflow = {...flow,nodes:[
+const pipeline = {...flow,nodes:[
   {...running[0],step:"training",own:true,known:true,scope:"source",deps:[],requires:[],origin:"submitted",actor:"tester"},
   {key:"eval/small",word:"planned",step:"evaluation",own:true,known:true,scope:"each",root:flow.key,deps:[flow.key],requires:[flow.key]},
 ]};
@@ -73,7 +73,6 @@ async function test(browser) {
       if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Could not read log"}}});
       return r.fulfill({json:{...base,id,log:"job " + id + "\n<em>finished</em>"}});
     }
-    if (filename === "workflows") return r.fulfill({json:{...base,workflows:[flow]}});
     if (filename === "jobs") return r.fulfill({json:{...base,jobs:[buildJob],executors:[{name:"two",scheduler:"slurm",slurm:summary.machines[1].squeue}]}});
     if (filename === "job") {
       assert.equal(url.searchParams.get("record"),buildJob.record);
@@ -86,9 +85,9 @@ async function test(browser) {
     if (unavailable) return r.fulfill({status:500,json:{error:{kind:"failed",text:"Hub queue unavailable"}}});
     const task = tasks.find(t => t.key === url.searchParams.get("key"));
     if (url.searchParams.get("key")==="eval/small")
-      return r.fulfill({json:{...base,task:null,workflow,why:{word:"planned",queued:false}}});
+      return r.fulfill({json:{...base,task:null,pipeline,why:{word:"planned",queued:false}}});
     if (!task) return r.fulfill({status:404,json:{error:{kind:"not_found", text:"No such task"}}});
-    return r.fulfill({json:{...base,task,workflow:task.key===flow.key ? workflow : null,why:{next:"Look at progress",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
+    return r.fulfill({json:{...base,task,pipeline:task.key===flow.key ? pipeline : null,why:{next:"Look at progress",queued:true,state:"claimed",claim:{assigned:"one",since:now-1000},places:["one","two"],
       timeline:[{at:now-30,source:"relay",message:"<em>Event</em>"},{at:now,source:"health",message:"Last reading"}]},page:"<em>diagnostics</em>"},headers:{ETag:'W/"task"'}});
   });
 
@@ -236,14 +235,16 @@ async function test(browser) {
   await p.click(".matches > button");
   await p.click('[aria-label="Recently added"]');
   assert.equal(await p.locator(".task-row .identity").first().getAttribute("aria-label"),"run/1");
-  await p.click('[data-view="workflows"]');
-  await p.click(".flow-row");
-  await p.click('.lane [data-state="planned"]');
-  await p.waitForSelector(".context-grid");
-  assert.match(await text(".context-grid"),/training[\s\S]*evaluation[\s\S]*branch ends/);
-  await p.click('.context-grid a[data-state="running"]');
-  await p.waitForSelector(".context-grid .selected[data-state=running]");
-  assert.match(await text(".context-grid"),/tester[\s\S]*Next stages[\s\S]*evaluation/);
+  assert.equal(await p.locator('[data-view="workflows"]').count(),0);
+  await p.evaluate(key => { location.hash = "task?key="+encodeURIComponent(key); }, flow.key);
+  await p.waitForSelector(".lane .selected[data-state=running]");
+  assert.match(await text(".lane"),/training[\s\S]*evaluation/);
+  assert.match(await text("#view"),/Step 1 of 2 · tester/);
+  await p.click('.lane a[data-state="planned"]');
+  await p.waitForSelector(".lane .selected[data-state=planned]");
+  assert.match(await text("#view"),/Step 2 of 2/);
+  await p.click('.lane a[data-state="running"]');
+  await p.waitForSelector(".lane .selected[data-state=running]");
   await fits(390);
   await p.click('[data-view="machines"]');
   await p.click(".env");

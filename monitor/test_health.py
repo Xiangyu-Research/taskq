@@ -628,10 +628,10 @@ relay_calls.clear()
 H.main(["-n"])
 ok("a dry run (taskq plan) pushes no bundle", "code" not in relay_calls and "gather" in relay_calls)
 with patch.object(cfg, "standalone", return_value=True), patch.object(adv, "run", return_value=([], {})) as advance:
-    for i, path in enumerate((None, "workflow.json"), 1):
-        with patch.object(cfg, "workflow_file", return_value=path):
+    for i, path in enumerate((None, "settings.json"), 1):
+        with patch.object(cfg, "settings_file", return_value=path):
             H.main(["-n"])
-            ok(f"standalone workflow {path} advances once", advance.call_count == i)
+            ok(f"standalone runtime {path} advances once", advance.call_count == i)
 sys.modules["relay"] = None  # import fails
 got.clear()
 H.main()
@@ -684,9 +684,8 @@ ok("lock free: the pass runs, takes the lock (its pid in the lock file), records
    and PR.D.get_meta(_db, "pass_running") == 0)
 # Both follow-up reads happen after an initially good scan; health and progress
 # must reflect the last available authoritative view rather than the first scan.
-def queue_edit(s, dry=False, say=None, invalidated=None):
-    invalidated.add("edited")
-    return [], {}
+def queue_edit(s, dry=False, say=None):
+    return ["edited"], {}
 
 
 _editdb = PR.open_db()
@@ -781,14 +780,8 @@ with patch("plain._plan", {"A_B": "specific", "A": "general"}):
        _PL_MATCH.plan_of("A_B_run") == "A_B specific")
 
 import plain as PL  # noqa: E402
-import experiments as EX  # noqa: E402
-_k, _t = next(iter(EX.tasks().items()))
-_e = EX.experiment(_t["exp"])
-_n = PL.exp_name(_e)
-ok("plain: task key -> experiment name + short name (e.g. f0)", PL.key_name(_k) == f"{_n} {EX.short(_t)}" and EX.short(_t))
-ok("plain: a per-task step label -> (experiment name, step, short name); an experiment-level one -> short name None",
-   PL.label(f"eval:{EX.label(_e, _t)}") == (_n, PL.step_name("eval"), EX.short(_t)) and PL.label(f"eval:{_e['id']}") == (_n, PL.step_name("eval"), None))
-ok("plain: an unrecognized label -> Other", PL.label("eval:nope_f1") == ("Other", "eval:nope_f1", None))
+_k = "fixture/run@1"
+ok("plain: task identity survives without a table", PL.key_name(_k) == _k)
 
 # plain wording from structured data: the push text of each problem kind
 _ki = "infer/" + _k
@@ -833,24 +826,10 @@ ok("a stuck report from an executor may be a message or dict(msg, data)", H.from
    and H.from_step(dict(msg="m", data=dict(n=1)))["data"] == dict(n=1))
 ok("an executor report that is only waiting (level=info) is recorded, not pushed; posted problems are not pushed",
    H.from_step(dict(msg="m", data=dict(n=1), level="info"))["level"] == "info" and not H.proto.alert_push("posted:x"))
-ok("plain: every step in the experiment table has a display name (its label)",
-   all(PL.step_name(n) != n for n in PL.table_steps()) and PL.step_name("nope") == "nope")
-
-# Step names and quiet steps come from the experiment table's step fields label and quiet, analysis titles from plugin labels.py;
-# experiment names omit the most common model
-ok("plain: step names come from core STEPS, else the table step's label, else the step name itself",
-   PL.step_name("lprob") == PL.table_steps()["lprob"]["label"] != "lprob" and PL.step_name("relay_fetch") == "fetch results"
-   and PL.step_name(H.proto.ENV_BUILD) == "build env")
-ok("plain: core QUIET plus table steps with quiet are not listed (-> None)",
-   PL.QUIET == ["train"] and PL.quiet("infer") and not PL.quiet("eval") and PL.label(f"infer:{_e['id']}") is None)
-ok("plain: a final experiment-table step (no second half) -> All experiments; other no-second-half labels -> Other",
-   PL.label("compare_all") == ("All experiments", PL.step_name("compare_all"), None) and PL.label("nope") == ("Other", "nope", None))
+ok("plain: transfer labels", PL.step_name("relay_fetch") == "fetch results")
 ok("plain: analysis titles come from plugin PLAN_TITLES: <id> or <id>_... only",
    PL.label("sens:X1") == ("Analysis", f"X1 {PL.plan_items()['X1']}", None) and PL.label("sens:X12_b") == ("Analysis", f"X12 {PL.plan_items()['X12']}", None)
    and PL.label("sens:X1b") == ("Other", "sens:X1b", None) and PL.label("sens:X3_a") == ("Other", "sens:X3_a", None))
-_t0, _as = EX.experiment("t0"), EX.experiment("arch_s")
-ok("plain: experiment names omit the most common model, other models are kept", PL.usual_model() == "base"
-   and PL.exp_name(_t0) == f"{_t0['exp']} {_t0['label']}" and PL.exp_name(_as) == f"{_as['exp']} {_as['label']} s")
 _ke = "eval/" + _k
 ok("plain: all possible executors skipped (tqblocked) is worded by key; without data the key comes from the id",
    PL.problem(f"tqblocked:{_ke}", dict(msg="m", data=dict(key=_ke))) == f"{PL.key_name(_ke)}: every executor it can go to was tried and could not run it (skipped), so it will not start on its own"

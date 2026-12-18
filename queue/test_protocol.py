@@ -119,7 +119,7 @@ class ProtoAlone(unittest.TestCase):
 
     def test_account_paths(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, TASKQ_HOME=""):
-            for name in ("config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "workflows", "executor", "store", "hub", "agent"):
+            for name in ("config", "core", "state", "logs", "cache", "tmp", "projects", "plugins", "envs", "runtime", "executor", "store", "hub", "agent"):
                 self.assertEqual(proto.path(name), os.path.join(home, ".taskq", name))
                 self.assertEqual(proto.path(name, "file", expand=False), f"~/.taskq/{name}/file")
             self.assertEqual(proto.hub_state_dir(), os.path.join(home, ".taskq/hub/state"))

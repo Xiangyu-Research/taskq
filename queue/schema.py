@@ -1,5 +1,4 @@
-"""Config field tables: machine table (MACHINES in machines.py), each machine's workers, the project file (.taskq.toml), experiment
-table (experiments and steps).
+"""Config field tables: machine table (MACHINES in machines.py), each machine's workers, the project file (.taskq.toml), pipelines and frozen workspace steps.
 Each entry is (type, default, one-line description). taskq check verifies against it (unknown fields are errors), taskq machines fields
 prints it, and a test checks the README config tables match it. Type names are in TYPES below.
 """
@@ -61,7 +60,6 @@ AUTO_SWITCHES = proto.AUTO_SWITCHES
 PROJECT_FIELDS = {
     "config": ("str?", None, f"config dir (machines.py, specs/); None = the site settings dir {proto.CONFIG_DIR}"),
     "plugins": ("strs", (), "plugin dirs"),
-    "experiments": ("str?", None, "wildcard path of the experiment tables"),
     "bundle": ("strs", (), "extra dirs or files carried in the executor bundle"),
     "bundle_skip": ("strs", (), "left out of the bundle (fnmatch wildcards over paths from the project root)"),
     "entry": ("str?", None, "main loop entry (relative to the repo of each machine in cron)"),
@@ -74,11 +72,10 @@ PROJECT_FIELDS = {
     "task_vars": ("strmaps", {}, "[task_vars.<machine>] tables of NAME = \"value\": env vars set for this project's tasks run on that machine (a value already set is kept); never for workspace steps"),
     "task_unset": ("strsmap", {}, "[task_unset] table of <machine> = [NAME, ...]: env vars dropped from this project's tasks run on that machine (set for the whole job, the task computes its own); never for workspace steps"),
 }
-PROJECT_PATHS = ("config", "plugins", "experiments", "bundle")  # relative to the dir holding .taskq.toml
+PROJECT_PATHS = ("config", "plugins", "bundle")  # relative to the dir holding .taskq.toml
 
 
 _INPUTS_CMD = ("str?", None, "command that prints inputs too (one path per line relative to the data dir), run on the store to list what to send")
-_VERIFY = ("str?", None, "recipes.py VERIFY function that checks fetched results on the store (None = the done markers only)")
 _DEVICE = ("device", "gpu", "gpu (needs a GPU) or cpu (CPU only)")
 _PLACE = ("strs?", None, "allowed executors, None allows any executor with a worker of its device")
 RESOURCE_KEYS = ("cpus", "mem", "gpu_mem", "local_inputs")
@@ -112,50 +109,11 @@ def resources(res):
 
 
 # ---------------- experiment table (each module in .taskq.toml's experiments: EXPERIMENTS, FINAL) ----------------
-EXP_FIELDS = {
-    "id": ("str", REQUIRED, "unique short name (instance id, taskq add --exp)"),
-    "recipe": ("str", REQUIRED, "training recipe (recipes.py)"),
-    "params": ("dict", {}, "recipe params; a name of a recipe field that is not a recipe param sets that field on every task (e.g. "
-                           "metrics, vars, inputs)"),
-    "each": ("dict", {}, "{param: [values...]}: expand into one task per combination; absent = one task"),
-    "after": ("steps", (), "steps after each task is done (STEP_FIELDS), done in order"),
-    "group_after": ("steps", (), "experiment-wide steps (STEP_FIELDS); order follows inputs and outputs"),
-    "names": ("dict", {}, "extra names available in step templates (analysis scripts also read name-of)"),
-    "nice": ("int", 0, "nice when taskq add --exp has no --nice"),
-    "meta": ("dict", {}, "the project's own entries (e.g. exp, label, model, hours, design for its ledger): the loaded entry and exp "
-                         "list --json carry them as top-level keys; exp is {exp} in step templates"),
-}
-
-STEP_FIELDS = {
-    "name": ("str", REQUIRED, "step name (steps with one name share place, label and quiet)"),
-    "cmd": ("str", REQUIRED, "command to run on the executor (template; working dir is the project in the bundle, {data} is the data dir there)"),
-    "out": ("strs", REQUIRED, "outputs (relative to the data dir; several allowed, the first is the main dir). A path belongs to one step only"),
-    "done": ("strs", REQUIRED, "done markers: files under the first output, every item required; 'a|b' needs one; may use {param}"),
-    "inputs": ("strs", (), "inputs (relative to the data dir, wildcards allowed); an input inside another step's output runs after it, "
-                           "across experiments too; in experiment-wide steps {param} (of each) expands over every value"),
-    "inputs_cmd": _INPUTS_CMD,
-    "verify": _VERIFY,
-    "env": ("strs", REQUIRED, "env name (one or several; may use {param} like cmd)"),
-    "device": _DEVICE,
-    "res": _RES,
-    "out_gb": _OUT_GB,
-    "temp": ("strs", (), "temp files under the first output (wildcards; dir/** for everything under a dir; never a done marker): after "
-                         "every step using them is done and they are fetched, the store deletes them and records it in the event log"),
-    "rerun": ("bool", False, "redo when an input is newer than the output"),
-    "nice": ("int", 0, "priority for independent FINAL tasks; experiment stages inherit their source priority"),
-    "only": ("dict?", None, "per-task steps: only for tasks where each takes these values ({param: [values...]})"),
-    "place": ("strs?", None, "allowed executors in preference order, frozen at submission"),
-    "label": ("str?", None, "plain name in pushes and progress reports; None = the step name"),
-    "quiet": ("bool", False, "left out of progress reports"),
-    **_TIME,
-}
-
-
-# ---------------- a recipe (each RECIPES entry in recipes.py) and a task spec ----------------
+# ---------------- frozen workspace step ----------------
 # Fields of a recipe other than params (RECIPE_KEYS); all may use {param}, plus {data} (the executor's data dir) and {repo} (the
 # project in the bundle). A task param named after a field sets that field (dicts merge, everything else is replaced). A recipe that
 # omits a field takes the default here.
-RECIPE_FIELDS = {
+SPEC_FIELDS = {
     "key": ("str", REQUIRED, "task name (queue, claims, ledger all use it; must be unique): parts separated by /, none empty, . or ..; no spaces; not starting with -"),
     "env": ("strs", REQUIRED, "env name (each machine's envs; several comma-separated or a list)"),
     "cmd": ("str", REQUIRED, "command run with bash in the project root in the bundle; a rerun continues from the last run (after release another worker continues from the checkpoint)"),
@@ -172,9 +130,6 @@ RECIPE_FIELDS = {
     "inputs_cmd": _INPUTS_CMD,
     "fetch": ("dict", {"exclude": [], "extra": []}, "fetch to the store: exclude (not fetched), extra (next to out, fetched too, e.g. *.json), "
                                                     "also (other dirs to fetch, relative to the data dir)"),
-    "verify": _VERIFY,
-    "pick": ("str?", None, "recipes.py PICK function listing the files of the input dirs to send (relative to the data dir); those "
-                           "dirs stay views; None = every file"),
     "trained": ("strs", [], "a part log line containing one of these = at least one round finished (lines starting with run_task.sh's "
                             "DONE_LINE count too)"),
     "place": _PLACE,
@@ -227,7 +182,7 @@ WS_STEP_FIELDS = {
     "name": ("str?", None, "plain name of the step in status and pushes; None = its number"),
     "after": ("strs", [], "prerequisites by name; each must be an earlier step in this pipeline"),
     "gather": ("bool", False, "run once after all parameter combinations; gather steps must come last"),
-    "progress": RECIPE_FIELDS["progress"],
+    "progress": SPEC_FIELDS["progress"],
     **_TIME,
 }
 
@@ -253,9 +208,7 @@ TABLES = {  # taskq machines fields prints these
     "MACHINE_FIELDS": "machine table (MACHINES in machines.py, one entry per machine)",
     "WORKER_FIELDS": "resident executor workers (each workers entry)",
     "PROJECT_FIELDS": "the project file (.taskq.toml at the project root)",
-    "EXP_FIELDS": "experiments (EXPERIMENTS in each experiment table)",
-    "STEP_FIELDS": "steps (after, group_after, FINAL in the experiment tables)",
-    "RECIPE_FIELDS": "recipes (RECIPES in recipes.py)",
+    "SPEC_FIELDS": "resolved fields for a workspace step",
     "PIPELINE_FIELDS": "mounted pipeline",
     "PIPELINE_MOUNT_FIELDS": "mounted pipeline directories and files",
     "PIPELINE_STEP_FIELDS": "mounted pipeline steps",

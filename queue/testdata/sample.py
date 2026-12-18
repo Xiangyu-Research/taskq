@@ -1,0 +1,69 @@
+"""Frozen workspace rows for isolated transport and worker tests."""
+import json
+import os
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+import spec as S  # noqa: E402
+
+
+def step(params):
+    p = dict(ws=os.path.join(os.getenv("TASKQ_DATA", "/fixture"), params["out"]), n="1", step="1")
+    p.update(params)
+    return S.resolve("ws", p)
+
+
+def transfer(params):
+    """Exercise file operations independently of workspace scanning."""
+    result = step(params)
+    result.pop("ws")
+    return result
+
+
+def row(params, order=1, nice=0):
+    sp = step(params)
+    return dict(key=sp["key"], exp=None, order=order, nice=nice, recipe="ws",
+                params=sp["params"], spec=S.sendable(sp))
+
+
+def enqueue(key, nice=2, **kw):
+    import taskq
+    params = dict(key=key, cmd="true", env="base", out=key, done="DONE")
+    sp = step(dict(params, **kw))
+    rc, messages, errors = taskq.add_tasks([dict(nice=nice, params=sp["params"], recipe="ws", exp=None, resolved=sp)])
+    assert not rc and not errors, (messages, errors)
+    return key
+
+
+def submit(count=5, nice=50, steps=1):
+    import ws
+    import taskq
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(count):
+            folder = root / f"run-{i}"
+            folder.mkdir()
+            (folder / "pipeline.toml").write_text('[[step]]\ncommand = "true"\nenv = "base"\n[step.resources]\ngpu = true\n' * steps)
+        rc = ws.submit(["--nice", str(nice), str(root)])
+        assert rc == 0
+    return [t["key"] for t in taskq.read_tasks()]
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "submit":
+        submit()
+    else:
+        try:
+            obj = S.sendable(step(S.parse_kv(sys.argv[2:])))
+        except (ValueError, KeyError):
+            sys.exit(2)
+        if mode == "spec":
+            print(json.dumps(obj))
+        elif mode == "run":
+            os.execvp("bash", ["bash", str(HERE / "run_task.sh"), "--spec", json.dumps(obj)])
+        else:
+            raise ValueError(mode)

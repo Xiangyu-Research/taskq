@@ -1,0 +1,8 @@
+[[mounts]]
+source = "../example-results"
+target = "results"
+mode = "rw"
+
+[[step]]
+command = "bash bin/count.sh 100 results"
+env = "base"

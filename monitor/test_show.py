@@ -39,13 +39,14 @@ def why(*a):
     return rc, out + err
 
 
-taskq.run(["add", "--nice", "50", "--exp", "arch_m"])
+import sample  # noqa: E402
+sample.submit(steps=2)
 K = [t["key"] for t in taskq.read_tasks()]
 k0, k1, k2 = K[0], K[1], K[2]
 
 # ---- 1 ----
 rc, out = why("nope/x/0")
-ok("unknown key: exit 4", rc == taskq.GONE and "neither in the hub queue" in out, out)
+ok("unknown key: exit 4", rc == taskq.GONE and "not in the hub queue" in out, out)
 rc, out = why(k0)
 ok("in the queue, no pass recorded yet: pending, where it can go, says nothing is recorded",
    rc == 0 and "pending" in out and "can go to: " in out and "not recorded yet" in out, out)
@@ -62,8 +63,8 @@ d = json.loads(out.split(proto.JSON_MARK, 1)[1])["why"]
 ok("--json: word, placement and next", d["word"] == "pending" and d["placement"]["by_site"][0] == ["site-res", "full"]
    and d["next"].startswith("taskq nice"), d)
 
-ok("current candidates exclude a site missing the env but keep its historical diagnostics",
-   "site-slurm2" not in d["places"] and "site-slurm2" in d["placement"]["sites"], d)
+ok("current candidates include a site with the requested environment and keep its historical diagnostics",
+   "site-slurm2" in d["places"] and "site-slurm2" in d["placement"]["sites"], d)
 
 # ---- 3 ----
 taskq.run(["stop", "--why", "testing", "--", k1])
@@ -82,8 +83,7 @@ I.main(["intents", "--drop", str(I.rows(key=k2)[0]["id"])])
 taskq.run(["release", "--worker", "site-res", k2])
 taskq.run(["rm", k2])
 rc, out = why(k2)
-ok("not queued: reports known absence without guessing about dependencies", rc == 0 and "not queued yet" in out
-   and "shows the last known state" in out and "upstream steps" not in out, out)
+ok("a removed key is absent from the queue", rc == taskq.GONE, out)
 
 
 with patch.object(taskq, "display_status", side_effect=taskq.DiskError("unreadable fixture storage")):

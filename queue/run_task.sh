@@ -5,7 +5,7 @@
 #   run_task.sh --stdin           either form's arguments as one JSON list on stdin (["--spec", "<JSON>"] or ["<recipe>", "k=v", ...]):
 #                                 the worker starts it so, as the spec (tokens in vars) must not appear on a command line, which every
 #                                 user of the node can read; this script hands them to spec.py on stdin too
-# From the task spec (queue/spec.py, recipes in queue/recipes.py): activate the env (machine table machines.py's envs), set env vars,
+# From the task spec (queue/spec.py): activate the env (machine table machines.py's envs), set env vars,
 # run the command at the repo root (a workspace step: in its copy, TASK_OUT). Command output goes to the part log <data dir>/logs/tasks/<key>__<job>_part<part>.log (part number
 # TASK_PART); the first line records job, machine, task and code version (read by taskq log and the user's ledger). Job = TASK_JOBTAG,
 # which the worker sets (the job id in Slurm, "worker id-time" for a resident worker); without it this script does not start.

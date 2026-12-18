@@ -349,9 +349,32 @@ def waits_of(path, db=None):
     return needs
 
 
+def traverse(roots, dependencies, *, ordered=True):
+    """Yield dependency-order nodes and exact cycle rings, or just nodes in visit order."""
+    end = object()
+    frames, seen, path = [(end, iter(roots))], set(), {}
+    while frames:
+        parent, children = frames[-1]
+        key = next(children, end)
+        if key is end:
+            frames.pop()
+            if ordered and parent is not end:
+                del path[parent]
+                yield parent, None
+        elif key in path:
+            yield key, list(path)[path[key]:]
+        elif key not in seen:
+            seen.add(key)
+            if (deps := dependencies(key)) is not None:
+                if ordered:
+                    path[key] = len(path)
+                else:
+                    yield key, None
+                frames.append((key, iter(deps)))
+
+
 def cycle(path, w, db=None):
     """Refuse only a dependency cycle through the workspace being submitted."""
-    from flow.graph import traverse
 
     def deps(node):
         if node == path:
@@ -563,7 +586,7 @@ def submit(argv):
     import taskq
     ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
                                  f"({P.WS_DONE}/<step>); each later step is queued once the one before is back",
-                                 epilog="Saved experiments: taskq submit [workflow.json] --exp NAME [--only PARAM=VALUE] [--nice N] [-n]")
+                                 epilog="Use --cmd to submit a command without a pipeline file.")
     ap.add_argument("dir", nargs="?", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
@@ -671,43 +694,6 @@ def staged_dirs(keys):
     return {directory(x[0]): key for key in keys if (x := parse_key(key))}
 
 
-def freeze_existing(tasks, db, dry=False):
-    """One-time migration. Never change queued commands or create environment locks during an audit."""
-    import cfg
-    import db as D
-    M = cfg.mtab()
-    import envs
-    errors, heads, paths = {}, {}, []
-    for t in tasks:
-        x = of_task(t)
-        if not x:
-            continue
-        path, i = step_source(x["ws"], t["params"]["step"])
-        heads[path] = max((i, x["n"]), heads.get(path, (0, 0)))
-    for path, (i, n) in heads.items():
-        if i >= n and (not os.path.isfile(pipeline(path)) or os.path.isfile(os.path.join(directory(path), done_rel(step_id(path, i))))):
-            continue
-        if saved(path, db):
-            continue
-        paths.append(path)
-        try:
-            w = load(path, lock=False)
-            if len(w["steps"]) != n:
-                raise WsError(f"expected {n} steps, found {len(w['steps'])}")
-            for e in {env for st in w["steps"] for env in st["env"] if P.is_ws_env(env)}:
-                if not os.path.isfile(M.spec_path(e)):
-                    raise WsError(f"missing environment spec for {e}")
-                for v in envs.ws_variants(e):
-                    if envs.load_lock(e, v) is None:
-                        raise WsError(f"missing environment lock for {e} ({v})")
-            plan = freeze(path, w, store_data(), db=db)
-            if not dry:
-                D.set_meta(db, plan_key(path), plan)
-        except (ValueError, OSError, envs.EnvError) as e:
-            errors[path] = str(e)
-    return paths, errors
-
-
 def next_spec(t):
     """Get the successor of a completed workspace task without consulting the submitted files."""
     path, i = parse_key(t["key"])
@@ -717,7 +703,7 @@ def next_spec(t):
         raise WsError(f"{marker} is not in the workspace")
     plan = saved(path)
     if not plan or i >= len(plan["steps"]):
-        raise WsError(f"missing submitted plan for {path} step {i + 1}: run taskq self migrate --tasks")
+        raise WsError(f"missing submitted plan for {path} step {i + 1}: restore its saved pipeline from backup")
     sp = plan["steps"][i]
     version = (t.get("spec") or {}).get("plan_id")
     if sp["key"] != key_of(path, i + 1) or version and version != sp["plan_id"]:

@@ -36,10 +36,7 @@ bin/taskq self test --gpu        # also run tests that need a real GPU (files st
 ```
 
 - Run the full suite once per change; when it fails, find the cause and then rerun that one file.
-- Core tests use only the fixed config and small experiment table in `queue/testdata/`; they never read the user's project config,
-  experiment table or plugins. Checks about a real project belong in that project's own tests.
-- Every external command a test replaces must also run for real at least once: project scripts the scheduler calls (such as a step's
-  `inputs_cmd`) run for real against each experiment in the test experiment table, with state "just finished, files still on another machine".
+- Core tests use the fixed config and temporary workspaces. Exercise real commands with isolated inputs.
 - Tests kill only PIDs they recorded themselves (`$!`, `pgrep` limited to the test dir); never use broad matches such as `pkill -f`:
   real tasks run the same commands.
 
@@ -77,9 +74,8 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/consume.py`, `queue/consumers/`, `queue/worker_start.sh` | `test_consume.sh`, `test_consume_oom.py`, `test_worker.sh`, `test_worker_code.sh`, `test_worker_stall.sh`, `test_worker_stop.sh` |
 | `queue/run_task.sh`, `queue/inputs.py` | `test_run_task.sh`, `test_terminal_logs.sh`, `test_inputs.py` |
 | `queue/gpu_pad.py`, `queue/gpu_pad_start.sh` | `test_gpu_pad.py`, `test_pad_room.py`, `test_gpu_pad_launcher.sh`; with a GPU also `test_gpu_pad_integration.sh` (`--gpu`) |
-| `queue/spec.py`, `queue/recipes.py` | `test_spec.py` |
-| `queue/experiments.py` | `test_experiments_cli.py`, `test_example.py` |
-| `queue/flow/` | `test_flow_compile.py`, `test_advance.py` |
+| `queue/spec.py` | `test_spec.py` |
+| `queue/advance.py` | `test_example.py`, `test_advance.py` |
 | `queue/ws.py` | `test_ws.py`, `test_health.py` |
 | `queue/refill.py` | `test_refill.py`, `test_relay.py` |
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_races.py`, `test_bundle_paths.py` |

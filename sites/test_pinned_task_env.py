@@ -37,7 +37,7 @@ def main():
         active.symlink_to("demo-" + later[:12])
         marker = state / "demo.ok"
         marker.write_text(later + "\n")
-        argv = [sys.executable, str(CORE / "queue" / "spec.py"), "resolve", "command", "key=toy/pin",
+        argv = [sys.executable, str(CORE / "queue" / "testdata" / "sample.py"), "spec", "key=toy/pin",
                 'cmd=printf %s "$TASKQ_FIXTURE_PIN" > {data}/toy/pin/active; touch {data}/toy/pin/DONE',
                 "env=demo", "out=toy/pin", 'done=["DONE"]']
         spec = json.loads(subprocess.run(argv, env=env, capture_output=True, text=True, check=True).stdout)

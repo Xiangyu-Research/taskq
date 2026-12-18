@@ -246,20 +246,6 @@ for dest in (os.path.join(DATA, "first"), os.path.join(DATA, "second"), os.path.
            rc == P.EXIT["refused"] and "output conflict" in out and keys("task") == original, out)
         with D.tx(d):
             d.execute("DELETE FROM meta WHERE k=?", (ws.plan_key(other),))
-        never_queued = "fixture/unsubmitted"
-        for target in (expected, expected + "/child", os.path.dirname(expected)):
-            with D.tx(d):
-                D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint", target])}, external=[]))
-            rc, out = run(tree, dest, "--apply")
-            ok("unsubmitted frozen experiment output blocks same-path and ancestor collisions",
-               rc == P.EXIT["refused"] and never_queued in out and "output conflict" in out and keys("task") == original)
-        with D.tx(d):
-            D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint"], inputs=[tree + "/input"])}, external=[]))
-        rc, out = run(tree, dest, "--apply")
-        ok("a frozen experiment definition affected by the move is not silently changed",
-           rc == P.EXIT["refused"] and never_queued in out and "frozen experiment definition" in out and keys("task") == original)
-        with D.tx(d):
-            D.set_meta(d, frozen.PLAN, dict(nodes={never_queued: dict(outputs=["fixture/disjoint"])}, external=[]))
     rc, out = run(tree, dest, "--apply")
     disk = [(json.loads(p), frozen.unpack_task(dict(key=k, params=json.loads(p), recipe=P.WS_RECIPE), json.loads(s)))
             for k, p, s in db().execute("SELECT key, params, spec FROM task")]

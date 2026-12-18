@@ -100,14 +100,15 @@ want() { [[ -z ${WORKER_TEST_ONLY:-} || " $WORKER_TEST_ONLY " == *" $1 "* ]]; }
 table() {  # rows from arguments or stdin: task name env [device]
     local -a rows=("$@")
     if (( ! ${#rows[@]} )); then mapfile -t rows; fi
-    python3 - "$TASKQ_DIR/tasks.jsonl" "$T/fake_train.sh" "${rows[@]}" << 'EOT'
+    PYTHONPATH="$HERE/testdata" python3 - "$TASKQ_DIR/tasks.jsonl" "$T/fake_train.sh" "${rows[@]}" << 'EOT'
 import json, sys
+from sample import row as sample_row
 path, fake, *rows = sys.argv[1:]
 with open(path, "w") as f:
     for i, row in enumerate(rows, 1):
         name, env, *device = row.split(maxsplit=2)
         params = dict(key=name, cmd=f"bash {fake} {name}", env=env, out=f"runs/{name}", done=["DONE"], device=device[0] if device else "gpu")
-        f.write(json.dumps(dict(order=i, nice=0, key=name, exp=None, recipe="command", params=params)) + "\n")
+        f.write(json.dumps(sample_row(params, i)) + "\n")
 EOT
 }
 fresh_queue() { reset; table "$@"; }

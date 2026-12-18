@@ -31,7 +31,7 @@ from hubloop import mark_live  # noqa: E402
 from push import logged, once, push, quiet  # noqa: E402  (falls back to the defaults when the project file cannot be read)
 
 PR = None
-try:  # everything that reads the config dir, the experiment table or plugins: when any of it is broken the pass must still push (load_failed)
+try:  # everything that reads the config dir or plugins: when any of it is broken the pass must still push (load_failed)
     cfg.use_config()
     import mtab as M  # noqa: E402
     import remote as R  # noqa: E402  sites/remote.py
@@ -62,8 +62,8 @@ def broken(msg, key, dry=False):
 
 
 def load_failed(e, dry=False):
-    """Loading the config, experiment table or plugins failed: the whole check (sending, fetching, downstream steps) is stopped."""
-    broken("The pass cannot run: loading the config, experiment table or plugins failed; sending, fetching and downstream "
+    """Loading the config or plugins failed: the whole check (sending, fetching, downstream steps) is stopped."""
+    broken("The pass cannot run: loading the config or plugins failed; sending, fetching and downstream "
            f"steps are stopped.\n{type(e).__name__}: {e}", "load_error", dry)
 
 
@@ -832,15 +832,13 @@ def one_pass(a):
             if pid in P:
                 P[pid]["msg"] += f"; {why}"
     lap("revive")
-    invalidated, done = set(), []
+    done = []
     with pass_step(stuck, "advance"):  # queue downstream steps first so this pass can send them
         import advance
-        done, st = advance.run(s, dry=a.dry_run, say=after, invalidated=invalidated)
+        done, st = advance.run(s, dry=a.dry_run, say=after)
         stuck.update(st)
-    if (done or invalidated) and not a.dry_run:
+    if done and not a.dry_run:
         with pass_step(stuck, "advance-refresh"):
-            if invalidated:
-                s["taskq"][M.hub()] = None
             refresh_queue(s)
     lap("advance")
     with pass_step(stuck, "intent"):

@@ -150,14 +150,8 @@ def _clear_skips(key, site):
 
 # ---------------- commands ----------------
 def cmd_rm(a):
-    if a.exp:
-        if a.keys:
-            return taskq._err("taskq rm: give keys or --exp, not both", 2)
-        return rm_exp(a)
-    if a.only:
-        return taskq._err("taskq rm: --only goes with --exp", 2)
     if not a.keys:
-        return taskq._err("taskq rm: give keys or --exp", 2)
+        return taskq._err("taskq rm: give task keys", 2)
     hub, me = None, None
     if taskq.ST().db:
         try:
@@ -212,40 +206,6 @@ def remove(keys, dry):
                 args["stop"] = taskq.ST().get("stopped", k)
                 save(db, it)
                 print(f"{k}: {_stopping(ci)}; removed once it is released (taskq intents)")
-    return rc
-
-
-def rm_exp(a):
-    if taskq.off_hub("rm --exp"):
-        return proto.EXIT["no_queue"]
-    import experiments as E
-    try:
-        want = taskq.only_of(a.only) or {}
-    except taskq.S.SpecError as err:
-        return taskq._err(f"taskq rm: {err}", 2)
-    hub = _hub()
-    flow = E.registered_flow(list(hub.values()))
-    selected = {k for k, i in flow.instances.items() if i.exp == a.exp and not i.step and E.matches(i.spec["params"], want)}
-    derived = {i.id: i.rule for i in flow.instances.values() if i.exp == a.exp and i.step and i.id not in flow.blocked
-               and (not want or i.task in selected)}
-
-    def mine(t):
-        if t.get("exp") == a.exp:
-            return E.matches(t.get("params") or {}, want)
-        return (not t.get("exp") and t.get("recipe") == "command" and t["key"] in derived
-                and (t.get("params") or {}).get("step") == derived[t["key"]])
-    keys = [k for k, t in hub.items() if mine(t)]
-    pending = derived.keys() - hub.keys() - flow.external
-    if not keys and not pending:
-        return taskq._err(f"nothing of {a.exp} in the hub queue", taskq.GONE)
-    rc = remove(keys, a.dry_run)
-    if not rc and pending:
-        if not a.dry_run:
-            db = _edit_db()
-            with D.tx(db):
-                E.deactivate(db, pending)
-        for k in sorted(pending):
-            print(f"{'would deactivate' if a.dry_run else 'deactivated'} pending step {k}")
     return rc
 
 
@@ -463,10 +423,8 @@ def run(dry=False, kinds=None):
 def main(argv):
     ap = argparse.ArgumentParser(prog="taskq", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("rm", help="remove tasks, or an experiment's tasks (--exp); one in use is stopped now and removed once released")
+    p = sub.add_parser("rm", help="remove tasks by key; one in use is stopped now and removed once released")
     p.add_argument("keys", nargs="*")
-    p.add_argument("--exp", help="every task of this experiment in the hub queue")
-    p.add_argument("--only", action="append", default=[], metavar="PARAM=VALUE[,VALUE...]", help="with --exp: only these tasks")
     p.add_argument("-n", "--dry-run", action="store_true", help="only show what would be done")
     p = sub.add_parser("move", help="send a task to one executor (stops it where it is first)")
     p.add_argument("key")

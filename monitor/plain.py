@@ -3,7 +3,6 @@ Used by health.py (problem pushes) and overview.py; the detailed descriptions st
 """
 import os
 import sys
-from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)  # root of the scheduling code
@@ -13,7 +12,6 @@ import proto  # noqa: E402
 cfg.use_config()
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import mtab as M  # noqa: E402
-import experiments as E  # noqa: E402
 
 # Display names of core steps; experiment-table steps use their label, else their name
 STEPS = {"train": "training", "relay_fetch": "fetch results", "relay_stage": "stage data",
@@ -21,77 +19,15 @@ STEPS = {"train": "training", "relay_fetch": "fetch results", "relay_stage": "st
 QUIET = ["train"]  # core intermediate steps: not listed in progress reports (table steps set quiet)
 PLAN_TITLES = None  # plugin function: () -> {analysis id: title}
 cfg.extend(globals(), "labels")
-_tasks = _plan = _steps = _model = None
-
-
-def table_steps():
-    """Steps in the experiment table (per task, per experiment, final) -> {name: definition}."""
-    global _steps
-    if _steps is None:
-        exps, final = E.load()
-        _steps = {}
-        for st in [x for e in exps for x in e["after"] + e["group_after"]] + final:
-            _steps.setdefault(st["name"], st)
-    return _steps
-
-
-def _table_step(step):
-    try:
-        return table_steps().get(step) or {}
-    except Exception:  # noqa: BLE001
-        return {}
+_plan = None
 
 
 def step_name(step):
-    """Step name -> display name (core STEPS, else the table step's label, else the name itself)."""
-    return STEPS.get(step) or _table_step(step).get("label") or step
-
-
-def quiet(step):
-    return step in QUIET or bool(_table_step(step).get("quiet"))
-
-
-def known_step(step):
-    try:
-        return step in STEPS or step in table_steps()
-    except Exception:  # noqa: BLE001
-        return step in STEPS
-
-
-def final_step(step):
-    try:
-        return any(st["name"] == step for st in E.load()[1])
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def usual_model():
-    """Most common model in the experiment table (left out of experiment names); None when the table is unreadable or has no model."""
-    global _model
-    if _model is None:
-        try:
-            n = Counter(e["model"] for e in E.load()[0] if e.get("model"))
-        except Exception:  # noqa: BLE001
-            n = Counter()
-        _model = [n.most_common(1)[0][0] if n else None]
-    return _model[0]
-
-
-def exp_name(e):
-    m = e.get("model")
-    return f"{e['exp']} {e['label']}" + (f" {m}" if m and m != usual_model() else "")
+    return STEPS.get(step, step)
 
 
 def key_name(key):
-    """Task key -> experiment name + short name (e.g. "exp1 s0"); keys not in the experiment table are returned as is."""
-    global _tasks
-    try:
-        if _tasks is None:
-            _tasks = E.tasks()
-        t = _tasks[key]
-        return " ".join(x for x in (exp_name(E.experiment(t["exp"])), E.short(t)) if x)
-    except Exception:  # noqa: BLE001
-        return key
+    return plan_of(key) or key
 
 
 def plan_items():
@@ -109,28 +45,18 @@ def plan_of(who):
 
 
 def label(lab):
-    """Hub job label (<step>:<task name>) -> (experiment name, what was done, task short name (E.short, e.g. "f1") or None); intermediate step -> None.
-    A final step of the experiment table (no second half) -> ("All experiments", step, None); an analysis with a title
-    -> ("Analysis", "id title", None); other one-off tasks -> ("Other", label, None)."""
-    step, _, who = lab.partition(":")
-    if not who:
-        return ("All experiments", step_name(step), None) if final_step(step) else ("Other", lab, None)
-    if quiet(step):
+    step, sep, who = lab.partition(":")
+    if sep and step in QUIET:
         return None
-    if not known_step(step):
-        what = plan_of(who)
-        return ("Analysis", what, None) if what else ("Other", lab, None)
-    e, t = E.parse_label(who)
-    if not e:
-        return ("Other", lab, None)
-    return exp_name(e), step_name(step), (E.short(t) or None) if t else None
+    if sep and step in STEPS:
+        return key_name(who), step_name(step), None
+    if sep and (title := plan_of(who)):
+        return "Analysis", title, None
+    return "Other", lab, None
 
 
 def _who(key):
-    if "/" in key:
-        return key_name(key)
-    e = E.experiment(key)
-    return exp_name(e) if e else ("all experiments" if key == "all" else key)
+    return key_name(key)
 
 
 def problem(pid, p):

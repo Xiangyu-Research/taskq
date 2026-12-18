@@ -15,7 +15,6 @@ fixture.use()
 sys.path.insert(0, HERE)
 os.environ["TASKQ_LAST"] = os.path.join(fixture.tmpdir(), "last")
 import refill as R  # noqa: E402
-import experiments as E  # noqa: E402
 import slurm as SL  # noqa: E402
 
 D = fixture.tmpdir()
@@ -37,7 +36,7 @@ def site(name, room, **kw):
 
 def ctq(key, nice=50, order=1, **sp):
     if sp.get("step"):
-        sp["step_place"] = E.place_of(sp["step"])
+        sp["step_place"] = {"infer": ["site-slurm", "site-res"], "p1": ["site-slurm"]}.get(sp["step"])
     return dict(tq(key, nice, order, skipped_by=sp.pop("skipped_by", ())), spec=dict(dict(key=key, env="base"), **sp))
 
 
@@ -49,8 +48,8 @@ def pick(tasks, sites, **kw):
 
 ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places({}) == ["site-res", "site-slurm", "site-slurm2"])
 ok("places: CPU-only goes only to executors with CPU workers", R.places(dict(device="cpu")) == ["site-res"])
-ok("places: the step's place in the experiment table is followed (infer: slurm first)", R.places(dict(step="infer", step_place=E.place_of("infer"))) == ["site-slurm", "site-res"])
-ok("places: then intersected with the spec's place", R.places(dict(step="infer", step_place=E.place_of("infer"), place=["site-res"])) == ["site-res"])
+ok("places: the submitted step preference is followed (infer: slurm first)", R.places(dict(step="infer", step_place=["site-slurm", "site-res"])) == ["site-slurm", "site-res"])
+ok("places: then intersected with the spec's place", R.places(dict(step="infer", step_place=["site-slurm", "site-res"], place=["site-res"])) == ["site-res"])
 ok("places: a submitted preference takes precedence over any later table edit",
    R.places(dict(step="infer", step_place=["site-slurm2"])) == ["site-slurm2"])
 ok("place filters available machines in their order, step_place sets preference, empty intersections never fall back",
@@ -60,7 +59,8 @@ ok("place filters available machines in their order, step_place sets preference,
    and not R.places(dict(place=[])) and not R.places(dict(step_place=[])))
 cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
 for place in ("site-slurm2", ["site-slurm2"]):
-    sp = R.S.resolve("command", dict(cmd, place=place))
+    from testdata.sample import step
+    sp = step(dict(cmd, place=place))
     ok(f"places: {place!r} does not also allow site-slurm", R.places(sp) == ["site-slurm2"])
 ok("places: a table step without place, or a step not in the tables = any executor with this worker kind",
    R.places(dict(step="eval")) == R.places(dict(step="nosuch")) == ["site-res", "site-slurm", "site-slurm2"])

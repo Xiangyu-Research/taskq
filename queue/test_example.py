@@ -35,22 +35,17 @@ def queued():
 os.makedirs(os.path.join(HOME, ".taskq", "example", "data"))
 r = tq("check", "--quick")
 ok("check --quick: no problems", r.returncode == 0 and "no problems" in r.stdout)
-r = tq("exp", "tasks")
-ok("exp tasks: two experiments expand to 5 tasks", r.returncode == 0 and len(r.stdout.split("\n")) - 1 == 5)
-r = tq("add", "--exp", "small")
-ok("add --exp small: 2 added", r.returncode == 0 and r.stdout.count("added:") == 2)
-ok("the queue lives in the example's own state dir", os.path.isfile(os.path.join(HOME, ".taskq", "example", "state", "taskq.db")))
-ok("status --json: the 2 tasks in the hub queue", queued() == ["count/small/0", "count/small/1"])
-r = tq("status")
-ok("status (the hub's summary): machines and progress per step", r.returncode == 0 and "Machines" in r.stdout and "Progress (done / all)" in r.stdout)
-r = tq("show", "count/small/0", "--spec")
-ok("show: the command is filled from the recipe", r.returncode == 0 and "bash bin/count.sh 100 {data}/results/small/seed_0" in r.stdout)
+r = tq("submit", EXAMPLE)
+key = EXAMPLE.lstrip("/")+"@1"
+ok("submit one workspace", r.returncode == 0 and queued() == [key], r.stdout+r.stderr)
+r = tq("show", key, "--spec")
+ok("show frozen command", r.returncode == 0 and "count.sh" in r.stdout, r.stdout+r.stderr)
 r = tq("plan")
 ok("plan: GPU workstation probe failed, no bundle on the store yet (cannot check results), nothing changes",
    r.returncode == 0 and "down:gpubox" in r.stdout and "Cannot check GPU workstation" in r.stdout
-   and "cannot check results" in r.stdout and "not queueing this pass" in r.stdout
-   and all(f"== {x}" in r.stdout for x in ("problems (", "downstream steps", "send tasks")))
-r = tq("rm", "count/small/0", "count/small/1")
+   and "no bundle in use yet" in r.stdout and queued() == [key]
+   and all(f"== {x}" in r.stdout for x in ("problems (", "downstream steps", "send tasks")), r.stdout)
+r = tq("rm", key)
 ok("rm: removed", r.returncode == 0 and queued() == [])
 data = os.path.join(HOME, ".taskq", "example", "data", "results", "x")
 r = subprocess.run(["bash", "bin/count.sh", "25", data], cwd=EXAMPLE, capture_output=True, text=True)

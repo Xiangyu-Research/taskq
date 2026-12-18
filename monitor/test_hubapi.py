@@ -33,7 +33,6 @@ import events  # noqa: E402
 import hubapi as HA  # noqa: E402
 import proto as P  # noqa: E402
 import show as W  # noqa: E402
-import spec as S  # noqa: E402
 import taskq  # noqa: E402
 import backup  # noqa: E402
 import summary as SU  # noqa: E402
@@ -72,12 +71,12 @@ ok("epoch: datetime, seconds and the core's time text become whole seconds; noth
    and HA.epoch("2026-10-16 12:00") == int(NOW.timestamp()) and HA.epoch(None) is None and HA.epoch("soon") is None)
 
 # ---- 2 ----
-keys = [t["key"] for t in S.all_tasks()]
+keys = [f"demo/run-{i}@1" for i in range(25)]
 RUN, LATE, WAIT, HELD, FAIL, FREE, DONE = keys[:7]
 
 
 def q(key, state, assigned=None, nice=0, note=""):
-    return dict(key=key, state=state, assigned=assigned, nice=nice, note=note, worker=None, host=None)
+    return dict(key=key, recipe="toy", state=state, assigned=assigned, nice=nice, note=note, worker=None, host=None)
 
 
 queue = dict(enabled=True, tasks=[q(DONE, "done"), q(RUN, "claimed", "site-res", 5, "assigned to site-res"), q(LATE, "claimed", "site-slurm"),
@@ -136,7 +135,6 @@ ok("an unreadable hub queue: queue_ok false, the documents are still made",
 _ls = taskq.local_status
 taskq.local_status = lambda *a, **k: (_ for _ in ()).throw(taskq.DiskError("unreadable"))
 try:
-    _tp = HA.task(NOW, RUN, dict(d, queue=None))
     for status, kind in [(None, "failed"), ({}, "failed"), ({"tasks": []}, "not_found")]:
         try:
             HA.task(NOW, "workspace/not-in-table", dict(d, queue=status))
@@ -145,25 +143,22 @@ try:
             ok(f"missing standalone task: {status} gives {kind}", e.kind == kind)
 finally:
     taskq.local_status = _ls
-ok("an unreadable hub queue: the task document is still made (queue_ok false), the queue is not read again",
-   _tp["queue_ok"] is False and tuple(_tp) == P.API_TASK_PAGE and _tp["key"] == RUN
-   and "upstream steps" not in _tp["page"] and "not possible to confirm" in _tp["why"]["next"])
-
 t = HA.tasks(NOW, d)
 T = {x["key"]: x for x in t["tasks"]}
-ok("tasks: the fields of API_TASKS, plain JSON, every task of the experiment table once",
-   tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and [x["key"] for x in t["tasks"]] == keys and t["queue_ok"] is True
+ok("tasks: the fields of API_TASKS, plain JSON, every submitted key once",
+   tuple(t) == P.API_TASKS and json.loads(json.dumps(t)) == t and sorted(x["key"] for x in t["tasks"]) == keys[:7] and t["queue_ok"] is True
    and all(tuple(x) == P.API_TASK for x in t["tasks"]))
-ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE, keys[20], keys[21])]
-   == ["running", "overdue", "ready", "sending", "failed", "pending", "done", "done", "not_queued"], [T[k]["word"] for k in keys[:8]])
+ok("tasks: words by name", [T[k]["word"] for k in (RUN, LATE, WAIT, HELD, FAIL, FREE, DONE)]
+   == ["running", "overdue", "ready", "sending", "failed", "pending", "done"], [T[k]["word"] for k in keys[:7]])
 ok("rank counts the unfinished tasks of the hub queue in its order; a task not in the queue has no nice, rank or note",
    [T[k]["rank"] for k in (DONE, RUN, LATE, FREE)] == [None, 1, 2, 6] and T[FREE]["nice"] == 9 and T[FREE]["note"] is None
-   and (T[keys[21]]["nice"], T[keys[21]]["rank"], T[keys[21]]["note"]) == (None, None, None), [T[k]["rank"] for k in keys[:7]])
+   and keys[21] not in T, [T[k]["rank"] for k in keys[:7]])
 ok("a failed task keeps the hub queue's note", T[FAIL]["note"] == "failed 10-16 11:00 on site-res", T[FAIL])
-ok("tasks: the experiment each task belongs to", all(x["exp"] for x in t["tasks"]), t["tasks"][0])
+ok("tasks: no project table required", all(not x["exp"] for x in t["tasks"]), t["tasks"][0])
 
 # ---- 3 ----
-taskq.run(["add", "--nice", "50", "--exp", "arch_m"])
+import sample  # noqa: E402
+sample.submit(steps=2)
 K = [x["key"] for x in taskq.read_tasks()]
 rc, out, err = hub("tasks")
 o = json.loads(out)
@@ -465,14 +460,14 @@ with patch.object(taskq.cfg, "data_dir", return_value=""), patch.object(RM, "sto
 c.close()
 
 # Console documents. These use the same fixture and queue transaction as the CLI.
-import workflows as WF  # noqa: E402
+import task_detail as WF  # noqa: E402
 
 page = HA.task(NOW, K[0])
-group = page["workflow"]
+group = page["pipeline"]
 origin = next(n for n in group["nodes"] if n["key"] == K[0])
 ok("the task recovers its submitter from this queue generation", origin["origin"] == "submitted" and origin["actor"])
-ok("workflow counts include future stages", any(g["name"] == group["name"] and g["total"] == group["total"]
-                                                for g in HA.workflows(NOW)["workflows"]))
+ok("task includes its next step without creating a queue row",
+   [n["word"] for n in group["nodes"] if n["own"]] == ["pending", "planned"], group)
 ok("activity events filter on task and source", any(e["key"] == K[0] and e["kind"] == "submitted"
                                                   for e in HA.activity(NOW, source="taskq", key=K[0])["events"]))
 c = D.connect(create=True)
@@ -492,21 +487,8 @@ ok("workspace dependencies include the required final step and the previous step
    nodes["work/demo@1"]["deps"] == ["work/parent@3"] and nodes["work/demo@2"]["deps"] == ["work/demo@1"])
 c.close()
 
-def stage(k, deps=(), scope="each", exp="trial"):
-    return dict(id=k, rule=k, deps=list(deps), scope=scope, exp=exp, spec={"device":"cpu"})
-
-plan = dict(nodes={x["id"]: x for x in [
-    stage("a", scope="source"), stage("b", scope="source"), stage("predict", ["a"]),
-    stage("score", ["a","predict"]), stage("merge", ["predict","b"], "gather"),
-    stage("report", ["merge"], "global", "")]}, external=["b"])
-view = WF.Catalog(plan, None, [], {}, {"a","predict"}).detail("score")
-by_key = {n["key"]:n for n in view["nodes"]}
-ok("a terminal branch is separate from a parallel aggregate and an external dependency",
-   by_key["score"]["deps"] == ["predict"] and by_key["merge"]["deps"] == ["predict","b"]
-   and by_key["b"]["external"] and not by_key["report"]["own"] and view["total"] == 4
-   and view["counts"] == {"done":2,"planned":2})
-preview = HA.task(NOW, "merge", dict(d, plan=plan))
-ok("a future stage has a detail page without a queue record", preview["task"] is None and preview["why"]["word"] == "planned")
+preview = HA.task(NOW, "work/demo@2", d)
+ok("a future stage has details without a queue record", preview["task"] is None and preview["why"]["word"] == "planned")
 with patch.object(SU.TS, "claim_site", return_value="site-res"):
     sample = dict(relay={"site-res":dict(tasks={"a":dict(claim_token="old", worker="w")},
                                         tails={"a":{"run.log":["old"]}})})

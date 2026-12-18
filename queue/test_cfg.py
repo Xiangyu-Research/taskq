@@ -52,7 +52,7 @@ ok("TASKQ_CONFIG missing: still returned, no error", cfg.config_dir() == os.path
 setenv(TASKQ_PLUGINS=None)
 ok("TASKQ_PLUGINS unset and no .taskq.toml -> no plugins", cfg.plugin_dirs() == [])
 setenv(TASKQ_PLUGINS="")
-ok("TASKQ_PLUGINS empty -> no plugins", cfg.plugin_dirs() == [] and cfg.plugins("recipes") == [])
+ok("TASKQ_PLUGINS empty -> no plugins", cfg.plugin_dirs() == [] and cfg.plugins("labels") == [])
 setenv(TASKQ_PLUGINS="~/p1::/abs/p2:rel/p3")
 ok("TASKQ_PLUGINS splits on :, expands ~, skips empty entries, keeps relative paths as-is",
    cfg.plugin_dirs() == [os.path.join(HOME, "p1"), "/abs/p2", "rel/p3"])
@@ -60,7 +60,7 @@ ok("TASKQ_PLUGINS splits on :, expands ~, skips empty entries, keeps relative pa
 
 def plugin_error():
     try:
-        cfg.plugins("recipes")
+        cfg.plugins("labels")
     except ValueError as e:
         return str(e)
     return None
@@ -72,7 +72,7 @@ setenv(TASKQ_PLUGINS="rel/p3")
 ok("TASKQ_PLUGINS relative path: error", "absolute path" in (plugin_error() or ""))
 os.makedirs(os.path.join(T, "noplug"))
 setenv(TASKQ_PLUGINS=os.path.join(T, "noplug"))
-ok("TASKQ_PLUGINS empty dir: no plugins, no error", cfg.plugins("recipes") == [])
+ok("TASKQ_PLUGINS empty dir: no plugins, no error", cfg.plugins("labels") == [])
 
 # where the scheduler code sits in the user's repo: embedded (<repo>/scripts/taskq) and standalone (the core is the repo)
 lay = {}
@@ -170,10 +170,10 @@ short = project("short", 'bundle = "bin"\nbundle_skip = "*.bak"\n[task_unset]\nh
 ok("one string per list field is normalized once",
    setting_in(short, "(cfg.setting('bundle'), cfg.setting('bundle_skip'), cfg.setting('task_unset'))", TASKQ_REPO=short)
    == repr((["bin"], ["*.bak"], {"hub": ["NAME"]})))
-cp = project(os.path.join("rr", "proj"), 'experiments = "exps/*.py"\nbundle = ["bin", "/abs/x"]\n')
+cp = project(os.path.join("rr", "proj"), 'bundle = ["bin", "/abs/x"]\n')
 ok("setting: paths are relative to the project dir, given relative to the repo root; absolute ones stay",
-   setting_in(cp, "(cfg.setting('experiments'), cfg.setting('bundle'))", TASKQ_REPO=os.path.join(T, "rr"))
-   == repr(("proj/exps/*.py", ["proj/bin", "/abs/x"])))
+   setting_in(cp, "cfg.setting('bundle')", TASKQ_REPO=os.path.join(T, "rr"))
+   == repr(["proj/bin", "/abs/x"]))
 ca = project("c_auto", "[auto]\nrevive = false\n")
 ok("auto: each part on unless set false", setting_in(ca, "[cfg.auto(k) for k in ('advance', 'revive')]") == "[True, False]"
    and setting_in(c1, "[cfg.auto(k) for k in ('advance', 'revive')]") == "[True, True]")
@@ -364,16 +364,7 @@ for name, body, prior, errors in (
     ok(f"extend rejects {name}", isinstance(error, ValueError) and all(word in str(error) for word in errors), error)
 
 
-# names exported by each plugin kind: cfg.KINDS matches the core modules and test plugins
-ok("KINDS: recipes exports RECIPES, VERIFY, PICK; labels exports PLAN_TITLES",
-   cfg.KINDS == {"recipes": ("RECIPES", "VERIFY", "PICK"), "labels": ("PLAN_TITLES",)})
-setenv(TASKQ_PLUGINS=fixture.PLUGINS)
-r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import recipes; "
-                    "print(sorted(recipes.RECIPES), sorted(recipes.VERIFY), sorted(recipes.PICK), "
-                    "hasattr(recipes, 'check_toy'), hasattr(recipes, 'listed_inputs'))", HERE],
-                   capture_output=True, text=True, env=dict(os.environ))
-ok("test plugins: recipes and their verify and pick functions merge; plugin functions do not enter the core module",
-   r.stdout.split() == ["['command',", "'toy',", "'ws']", "['toy',", "'toy_infer']", "['toy']", "False", "False"])
+ok("plugin extensions are labels only", cfg.KINDS == {"labels": ("PLAN_TITLES",)})
 
 # project lookup (project.py): --project (passed to child processes via TASKQ_PROJECT) > find .taskq.toml upwards from the current dir; cfg's repo root: TASKQ_REPO > embedded > found project > CORE
 import project  # noqa: E402
@@ -500,20 +491,20 @@ ok("cfg: embedded, no .taskq.toml at the repo root -> the site settings dir",
 account = os.path.join(T, "account")
 base = os.path.join(account, ".taskq")
 plugins = os.path.join(base, "plugins")
-workflows = os.path.join(base, "workflows")
-workflow = write(os.path.join(workflows, "workflow.json"), "{}")
-for rel in ("recipes.py", "a/recipes.py", "b/readers/r.py", "ignored/deeper/recipes.py", ".old/recipes.py"):
-    write(os.path.join(plugins, rel), "RECIPES = {}")
+runtime = os.path.join(base, "runtime")
+workflow = write(os.path.join(runtime, "settings.json"), "{}")
+for rel in ("labels.py", "a/labels.py", "b/readers/r.py", "ignored/deeper/labels.py", ".old/labels.py"):
+    write(os.path.join(plugins, rel), "PLAN_TITLES = None")
 ok("cfg: account plugins may be flat or one directory deep, in deterministic order",
-   cfg_in(T, "(cfg.plugin_dirs(), len(cfg.plugins('recipes')))", HOME=account)
+   cfg_in(T, "(cfg.plugin_dirs(), len(cfg.plugins('labels')))", HOME=account)
    == repr(([plugins, plugins + "/a", plugins + "/b"], 2)))
 ok("cfg: named plugins or an explicit empty plugin list replace global plugins",
    cfg_in(PJ, "cfg.plugin_dirs()", HOME=account) == repr([os.path.join(PJ, "p1"), os.path.join(PJ, "p/two")])
    and cfg_in(T, "cfg.plugin_dirs()", HOME=account, TASKQ_PLUGINS="") == "[]")
 ok("cfg: --no-project ignores a parent project and inherited repo, picks the account runtime",
-   cfg_in(PJ, "(cfg.standalone(), cfg.REPO, cfg.project_dir(), cfg.workflow_file())", HOME=account,
-          TASKQ_PROJECT=PJ, TASKQ_REPO=PJ, TASKQ_STANDALONE="1") == repr((True, workflows, workflows, workflow)))
-ok("cfg: normal project selection isolates the workflow", cfg_in(PJ, "cfg.workflow_file()", HOME=account) == "None")
+   cfg_in(PJ, "(cfg.standalone(), cfg.REPO, cfg.project_dir(), cfg.settings_file())", HOME=account,
+          TASKQ_PROJECT=PJ, TASKQ_REPO=PJ, TASKQ_STANDALONE="1") == repr((True, runtime, runtime, workflow)))
+ok("cfg: normal project selection isolates the workflow", cfg_in(PJ, "cfg.settings_file()", HOME=account) == "None")
 old = os.path.join(base, "config", "specs")
 write(os.path.join(old, "base.yml"), "")
 ok("cfg: legacy specs stay active until the new directory contains files",

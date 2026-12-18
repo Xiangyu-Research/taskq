@@ -112,7 +112,7 @@ python3 - "$TASKQ_DIR/tasks.jsonl" << 'PY'
 import json, sys
 p = sys.argv[1]
 ts = [json.loads(l) for l in open(p)]
-ts[0]["params"]["inputs"] = ["in/nothere"]
+ts[0]["spec"]["inputs"] = ["in/nothere"]
 open(p, "w").write("".join(json.dumps(t) + "\n" for t in ts))
 PY
 SLURM_JOB_ID=900110 TASKQ_IDLE_MAX=8 FAKE_SECS=0.5 TASKQ_CONFIG=$(slots_cfg 1) timeout 60 bash "$HERE/worker_start.sh" > "$T/w2m.out" 2>&1 &
@@ -139,7 +139,7 @@ python3 - "$TASKQ_DIR/tasks.jsonl" <<'PYTEST'
 import json, sys
 p = sys.argv[1]
 row = json.load(open(p))
-row["params"]["inputs"] = ["in/present"]
+row["spec"]["inputs"] = ["in/present"]
 with open(p, "w") as f:
     json.dump(row, f)
     f.write("\n")
