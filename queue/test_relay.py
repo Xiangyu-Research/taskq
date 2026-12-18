@@ -2201,74 +2201,6 @@ def test_e2e_path(pre):
     return sp
 
 
-def test_ws():
-    """Workspace steps end to end (queue/ws.py): stage the workspace dir (inside the store data dir, and outside it under abs/), run the
-    step's command in the copy, fetch it back and merge, judge done on the store, drop the copy; the second step sees the first's
-    results and a file the first deleted stays deleted."""
-    import ws as WS
-    steps = [dict(cmd=["cat in.txt > out1.txt", "echo one >> out1.txt", "rm rm_me.txt", "mkdir -p sub && echo s > sub/s.txt", "ln -s out1.txt latest"],
-                  env=["pt"], device="cpu"),
-             dict(cmd=["test ! -e rm_me.txt", "test -L latest", "cat latest sub/s.txt > out2.txt"], env=["pt"], device="cpu")]
-    D = os.path.join(RROOT, "data")
-    wss = [os.path.join(TN.ROOT, "proj", "wsA"), os.path.join(T, "elsewhere", "wsB")]
-    specs = {}
-    for ws in wss:
-        for rel, text in (("in.txt", "input\n"), ("rm_me.txt", "x"), ("code/run.sh", "true"), (proto.WS_FILE, "")):
-            TN.wb(os.path.join(ws, rel), text.encode())
-        TN.wb(os.path.join(ws, proto.WS_DONE, "0"), b"")
-        for n in (1, 2):
-            sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(ws), n, steps, TN.ROOT))
-            specs[sp["key"]] = sp
-    RT.lookup = lambda k: specs[k]
-    assert [specs[k]["out"].startswith(proto.ABS + "/") for k in specs] == [False, False, True, True], list(specs)
-
-    def run(sp):
-        copy = os.path.join(D, sp["out"])
-        r = subprocess.run(["bash", "-c", sp["cmd"]], cwd=copy, capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        TN.wb(os.path.join(D, "logs", "tasks", S.safe(sp["key"]) + "__77_part1.log"), b"log")
-
-    for n in (1, 2):
-        for ws in wss:
-            sp = specs[WS.key_of(os.path.realpath(ws), n)]
-            key = sp["key"]
-            relay.taskq.ST().claim_new(key, dict(worker=NAME))
-            with patch.object(RM, "store_op", wraps=RM.store_op) as store:
-                assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
-            pushes = [args[1] for args, _ in store.call_args_list if args[0] == "push"]
-            assert pushes and all(p.get("copy") for p in pushes), "a workspace copy is pushed as a copy, never hard-linked"
-            sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
-            copy = os.path.join(D, sp["out"])
-            assert sent["step"] == n and sent["to"] == NAME and sorted(f[0] for f in sent["files"]) == sorted(
-                os.path.relpath(os.path.join(dp, f), copy) for dp, _, fs in os.walk(copy) for f in fs if not os.path.islink(os.path.join(dp, f))), sent
-            assert not os.path.exists(os.path.join(copy, proto.WS_DIR)), "taskq's own dir is not sent"
-            run(sp)
-            TN.wb(os.path.join(ws, "local.txt"), b"mine")
-            RT.fetch(NAME, key, say=lambda m: None)
-            assert os.path.exists(os.path.join(ws, proto.WS_DONE, str(n))) and not os.path.exists(os.path.join(ws, proto.WS_SENT))
-            assert not os.path.exists(os.path.join(ws, "rm_me.txt")) and open(os.path.join(ws, "local.txt")).read() == "mine"
-            assert open(os.path.join(ws, "out1.txt")).read() == "input\none\n"
-            if n == 2:
-                assert open(os.path.join(ws, "out2.txt")).read() == "input\none\ns\n"
-            assert os.path.exists(os.path.join(ws, proto.WS_LOGS, S.safe(key) + "__77_part1.log"))
-            assert os.path.exists(os.path.join(TN.ROOT, "logs", "tasks", S.safe(key) + "__77_part1.log"))
-            item = dict(spec=S.sendable(sp), since=None, tags=[])
-            assert RM.store_op("facts", dict(items=[item]))[key]["done"] and S.facts([dict(item, spec=S.at_store(sp))], TN.ROOT)[key]["done"]
-            assert RM.store_op("done", dict(items={key: dict(out=sp["out"], done=sp["done"], ws=sp["ws"])})) == {key: []}
-            col = RM.store_op("collect", dict(specs=[{k: sp.get(k) for k in proto.COLLECT_FIELDS}]))
-            assert col["tasks"][key]["final"], col
-            before = walk(D)
-            assert RT.drop_remote(NAME, key) is None
-            gone = {p for p, _ in before} - {p for p, _ in walk(D)}
-            assert not os.path.exists(copy) and all(C.under(p, sp["out"]) or S.safe(key) in p for p in gone), gone
-            assert not os.path.exists(os.path.join(D, proto.ABS)) or not os.listdir(os.path.join(D, proto.ABS)), "empty parents go"
-            relay.taskq.ST().claim_drop(key)
-    ok("workspace steps (inside the store data dir and outside it): staged as a copy (pushed with copy: no hard link on the same disk) without taskq's own dir, the sent list recorded; "
-       "the command runs in the copy; fetched back and merged (a file the task deleted is deleted, a local file stays), done marker "
-       "last, part logs in both log dirs; done on the store by facts, done and collect; drop removes the copy over there, its "
-       "logs and the dirs it leaves empty, nothing else; the second step sees the first step's results and the deleted file stays deleted")
-
-
 def test_mounted():
     """Run on fake remote roots with real tunnel, stage/list/pull and claim-token checks."""
     import ws as WS
@@ -2351,7 +2283,7 @@ def test_ws_links():
         os.symlink("zdir", os.path.join(w, "adirectory"))
         os.makedirs(os.path.join(w, "zdir"))
         os.symlink("../keep.txt", os.path.join(w, "zdir", "only-link.txt"))
-        sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, TN.ROOT))
+        sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, dict(virtual=False, mounts=[])))
         specs[sp["key"]] = sp
     RT.lookup = lambda k: specs[k]
     k1, k2 = sorted(specs)
@@ -2400,10 +2332,10 @@ def test_ws_links():
     assert r.returncode == 0 and open(os.path.join(copy, "out.txt")).read() == "F1G", r.stderr
     TN.wb(os.path.join(D, "logs", "tasks", S.safe(k1) + "__77_part1.log"), b"log")
     RT.fetch(NAME, k1, say=said.append)
-    assert open(os.path.join(ws1, "out.txt")).read() == "F1G" and os.readlink(os.path.join(ws1, "in", "f.txt")) == os.path.join(shared, "f.txt")
+    assert not os.path.exists(os.path.join(ws1, "out.txt")) and os.readlink(os.path.join(ws1, "in", "f.txt")) == os.path.join(shared, "f.txt")
     assert os.readlink(os.path.join(ws1, "ds")) == outside and os.path.exists(os.path.join(ws1, proto.WS_DONE, "1"))
     assert not any(".from-" in f for f in os.listdir(ws1)) and not any("conflict" in m for m in said), said
-    ok("workspace links: the step reads through the links; fetched back, its results are merged and the links stay as they are here (not taken, no conflicts)")
+    ok("workspace links: the step reads through the links; fetched back, scratch results are discarded and the original links are preserved")
     assert RT.drop_remote(NAME, k1) is None
     relay.taskq.ST().claim_drop(k1)
     assert RT.stage(NAME, k2, nice=5, say=lambda m: None) == k2 and open(os.path.join(D, "shared/lk/f.txt")).read() == "F2-new"
@@ -2436,122 +2368,6 @@ def test_ws_waits():
     assert ops(acts) == [("beat", ka), ("stage", ka)], acts
     ok("workspace waits: a step whose workspace waits for another is not assigned (reason recorded for taskq show), a claimed one not "
        "yet over there is handed back with it; once the other is done it is staged")
-
-
-def test_patch(filename=proto.WS_FILE):
-    """taskq patch (ws.patch): files changed in a workspace after its step went out reach the copy over there and the sent list records
-    them, so the copy comes back without side files for them; a file the step changed over there is kept; -n changes nothing; a
-    finished step is refused; a running one gets a warning; an executor whose bundle lacks ws_patch refuses and says to try again."""
-    import ws as WS
-    import ws_merge as W
-    D = os.path.join(RROOT, "data")
-    ws = os.path.realpath(os.path.join(TN.ROOT, "proj", "wsP", filename[:-5]))
-    t0 = time.time() - 100
-
-    def put(p, text, dt=0):
-        TN.wb(p, text.encode())
-        os.utime(p, (t0 + dt, t0 + dt))
-    for rel, text in (("run.sh", "v1"), ("cfg.txt", "c1"), ("old.txt", "o"), ("sub/a.txt", "a"), (filename, "")):
-        put(os.path.join(ws, rel), text)
-    steps = [dict(cmd=["cat run.sh new.txt > out.txt"], env=["pt"], device="cpu")]
-    source = WS.source(os.path.join(ws, filename))
-    sp = S.resolve(proto.WS_RECIPE, WS.params_for(source, 1, steps, TN.ROOT))
-    token = sp["params"]["step"]
-    key, copy = sp["key"], os.path.join(D, sp["out"])
-    relay.taskq.ST().claim_new(key, dict(worker=NAME))
-    with patched(RT, lookup=lambda k: sp):
-        assert RT.stage(NAME, key, nice=5, say=lambda m: None) == key
-    sent0 = json.load(open(os.path.join(ws, proto.WS_SENT)))
-    real_op, L = RM.op, M.machine(NAME)["label"]
-
-    def run(*argv, state=None, finish=False):
-        def op(name, what, data=None, *a, **kw):
-            if finish and what == "ws_patch" and data.get("apply"):
-                put(os.path.join(copy, WS.done_rel(token)), "")
-            r = real_op(name, what, data, *a, **kw)
-            return dict(r, state=state) if what == "ws_patch" and state else r
-        o = io.StringIO()
-        with patched(RM, op=op), contextlib.redirect_stdout(o), contextlib.redirect_stderr(o):
-            rc = WS.patch([source, *argv])
-        return rc, o.getvalue()
-    put(os.path.join(ws, "run.sh"), "v22", 10)
-    put(os.path.join(ws, "new.txt"), "n", 10)
-    put(os.path.join(ws, "cfg.txt"), "c2", 10)
-    put(os.path.join(copy, "cfg.txt"), "step's", 20)
-    os.remove(os.path.join(ws, "old.txt"))
-    rc, out = run("-n")
-    assert rc == 0 and "would replace 2 files" in out and "\n  new.txt\n  run.sh" in out and "cfg.txt: changed in the copy" in out, out
-    assert f"left in the copy on {L}: old.txt" in out, out
-    assert open(os.path.join(copy, "run.sh")).read() == "v1" and not os.path.exists(os.path.join(copy, "new.txt"))
-    assert json.load(open(os.path.join(ws, proto.WS_SENT))) == sent0
-    ok("taskq patch -n: names the files it would send (changed or new since the step went out), the one the step changed over there "
-       "and the one deleted here; changes nothing")
-    rc, out = run(state=proto.S_CLAIMED)
-    assert rc == proto.EXIT["refused"] and f"replaced 2 files in its copy on {L}:{RROOT}/data/{sp['out']}" in out, out
-    assert f"warning: {key} is running on {L}" in out and f"taskq stop {key}" in out, out
-    assert [open(os.path.join(copy, r)).read() for r in ("run.sh", "new.txt", "cfg.txt")] == ["v22", "n", "step's"]
-    assert not os.path.exists(os.path.join(copy, proto.WS_IN)), "the inbox in the copy goes"
-    sent = json.load(open(os.path.join(ws, proto.WS_SENT)))
-    have, now = {f[0]: f[1:] for f in sent["files"]}, W.scan(ws)
-    assert (sent["step"], sent["to"]) == (token, NAME) and have["run.sh"] == now["run.sh"] and have["new.txt"] == now["new.txt"], sent
-    assert have["cfg.txt"] == {f[0]: f[1:] for f in sent0["files"]}["cfg.txt"] and "old.txt" in have, sent
-    ok("taskq patch: changed and new files replace the copy's (its inbox goes), the sent list records their new versions, a file the "
-       "step changed over there is kept (exit 3), a running step gets a warning with taskq stop / resume")
-    rc, out = run()
-    assert rc == proto.EXIT["refused"] and "cfg.txt: changed in the copy" in out and "nothing sent" in out, out
-    rc, out = run("run.sh", "sub")
-    assert rc == 0 and "nothing to send, the named files are as sent" in out, out
-    rc, out = run("nope.txt")
-    assert rc == proto.EXIT["spec_refused"] and "nope.txt is no file or dir of" in out, out
-    put(os.path.join(ws, "sub/a.txt"), "a2", 30)
-    rc, out = run(os.path.join(ws, "sub"), state=proto.S_FAILED)
-    assert rc == 0 and "replaced 1 files" in out and "\n  sub/a.txt" in out and f"taskq retry {key} runs it again" in out, out
-    import events
-    evs = [e["msg"] for e in events.query(HDB.connect(), key=key, source="ws")]
-    assert evs[-1] == f"taskq patch: replaced 1 files in the copy on {L}: sub/a.txt" and len(evs) == 2, evs
-    ok("taskq patch again: only the kept file is left (nothing sent, exit 3); named files as sent: nothing to send; a name outside the "
-       "workspace: exit 2; a named dir sends the changed files under it; a failed step: says taskq retry runs it with them; each patch is an event of the task")
-    put(os.path.join(ws, "hand.txt"), "h", 35)
-    put(os.path.join(copy, "hand.txt"), "h", 35)
-    rc, out = run()
-    assert rc == proto.EXIT["refused"] and f"already in its copy on {L}, now recorded as sent: hand.txt" in out and "cfg.txt: changed" in out, out
-    assert "hand.txt" in {f[0] for f in json.load(open(os.path.join(ws, proto.WS_SENT)))["files"]} and "replaced" not in out.replace("not replaced", ""), out
-    ok("taskq patch: a file the copy already has in that version (copied by hand, mtime kept) is not sent, only recorded as sent")
-    so = os.path.join(RROOT, proto.ROOT["current"], BQ, "site_ops.py")
-    text = open(so).read()
-    os.chmod(so, 0o644)
-    with open(so, "w") as f:
-        f.write(text.replace("def op_ws_patch(", "def old_ws_patch("))
-    put(os.path.join(ws, "run.sh"), "v333", 40)
-    try:
-        rc, out = run()
-    finally:
-        with open(so, "w") as f:
-            f.write(text)
-    assert rc == 1 and f"try again after {L} switches to the current bundle" in out, out
-    rc, out = run(state=proto.S_DONE)
-    assert rc == proto.EXIT["refused"] and "has finished on" in out and open(os.path.join(copy, "run.sh")).read() == "v22", out
-    before = W.read_sent(ws)
-    rc, out = run(finish=True)
-    assert rc == proto.EXIT["refused"] and "nothing patched" in out and W.read_sent(ws) == before, out
-    assert open(os.path.join(copy, "run.sh")).read() == "v22" and not os.path.exists(os.path.join(copy, proto.WS_IN))
-    os.remove(os.path.join(copy, WS.done_rel(token)))
-    ok("taskq patch: completion during upload leaves the copy and sent list unchanged")
-    ok("taskq patch: an executor whose bundle has no ws_patch refuses and the command says to try again once it switches bundle; a step "
-       "that finished over there is not patched")
-    r = subprocess.run(["bash", "-c", sp["cmd"]], cwd=copy, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
-    with patched(RT, lookup=lambda k: sp):
-        RT.fetch(NAME, key, say=lambda m: None)
-    side = sorted(os.path.relpath(os.path.join(dp, f), ws) for dp, _, fs in os.walk(ws) for f in fs if proto.WS_FROM in f)
-    assert side == [f"cfg.txt{proto.WS_FROM}{NAME}"], side
-    assert [open(os.path.join(ws, r)).read() for r in ("out.txt", "run.sh", "new.txt", "sub/a.txt")] == ["v22n", "v333", "n", "a2"]
-    assert not os.path.exists(os.path.join(ws, "old.txt")) and os.path.exists(os.path.join(ws, WS.done_rel(token)))
-    with patched(RT, lookup=lambda k: sp):
-        assert RT.drop_remote(NAME, key) is None
-    relay.taskq.ST().claim_drop(key)
-    ok("a patched copy comes back: the step's results are taken, the patched files cause no side file (only the file changed on both "
-       "sides gets one), a file changed here after the patch stays, a file deleted here stays deleted")
 
 
 def test_outputs_used():
@@ -3338,12 +3154,9 @@ if __name__ == "__main__":
     test_run_lines()
     test_err_tail()
     psp = test_e2e_path(test_e2e())
-    test_ws()
     test_mounted()
     test_ws_links()
     test_ws_waits()
-    test_patch()
-    test_patch("extra.toml")
     test_outputs_used()
     test_env_remote()
     test_env_problem()

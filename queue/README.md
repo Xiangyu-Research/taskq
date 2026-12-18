@@ -419,7 +419,6 @@ A worker inherits these from its launcher, `run_task.sh` from the worker, and th
 `RUN_TASK_STOP_WAIT`, `RUN_TASK_BOSS_POLL` and `WORKER_TEST_GPU` replace timings and GPU records in tests only. The shell
 variables `spec.py shell` prints for `run_task.sh` (`TASK_CMD`, `TASK_OUT`, ...) are in `proto.SHELL_VARS`.
 `run_task.sh` runs the command once: the worker checks the GPU before claiming and handles a failure. Use `device` to choose a CPU or GPU worker.
-Older inputs with `res.wait_gpu` or a single GPU count still load. These hints are omitted from the execution requirements.
 Each GPU worker provides one GPU per task.
 
 #### Consumers
@@ -646,13 +645,13 @@ Submitting a pipeline.toml file is equivalent to submitting its directory.
 An explicitly named TOML file in the same directory has its own task keys.
 Only one pipeline in a directory may be active at a time.
 The hub freezes the plan at submission and starts at the first incomplete step.
-Keep files stable until staging finishes. Use taskq patch for deliberate changes to a staged copy.
+Keep files stable until staging finishes.
 
 ### Store and site_ops
 
 All operations that read or write data run on the machine holding the data: the hub runs `queue/site_ops.py <op>` inside that machine's
 bundle through `relay_remote.op` (executor) or `store_op` (store) (arguments are JSON on stdin, the result one `@@JSON` line). The list of
-operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`, `ws_patch`;
+operations is at the top of `site_ops.py`: for an executor root, `status`, `states`, `have`, `place`, `ws_links`, `list`, `drop`, `gc`, `env_mark`, `env_states`;
 for the store, `done`, `probe`, `rm`, `export`, `pull`, `sent`, `collect`, `backup`; and `push` for sending files.
 
 ### Data: inputs, cleanup, fetching
@@ -775,7 +774,7 @@ The commands that read or change the hub queue (`proto.HUB_COMMANDS`: `status`, 
 docker container on a machine's host (the hub's `container` in the machine table, and neither it nor this machine has `ssh`),
 `taskq` on that host runs such a command in the container instead, as typed: `docker exec -i [-t] -e TASKQ_BY=<user>@<host>
 <container> taskq --project <the hub's repo> <command> <arguments>` (`proto.HUB_EXEC`), so stdin, the output and the exit code
-are the command's own and Ctrl-C stops it. A dir it names (`taskq submit`, `taskq patch`) goes as its real path, with that path's
+are the command's own and Ctrl-C stops it. A dir it names (`taskq submit`) goes as its real path, with that path's
 device and inode (`TASKQ_SEEN`): the container refuses a path that is not the same file or dir there (its own home, say, is
 another dir at the same path). Not with `--here` (this machine's own state), with `TASKQ_ROOT` set (a task on its
 executor's own queue), or for `--help`, which runs here. Outside a project the installed client uses
@@ -945,7 +944,7 @@ When a dir tree on the hub's host moves (every `OLD/x` becomes `NEW/x`: a disk m
 lock (a pass running: exit code `pass_busy`). It rewrites, in one transaction of the hub database, every absolute path under `OLD` and every
 workspace step key whose workspace is under `OLD` (`ws.key_of`): the hub queue's tasks (key, params, spec), the records named after
 a task (marks, lines, progress, stored), intents (key and arguments) and the relay records' task keys; then, in each workspace of the
-hub queue's tasks, `.taskq/linked.json` and every absolute symlink pointing under `OLD` (relative links stay). It leaves the event log and
+hub queue's tasks and every absolute symlink pointing under `OLD` (relative links stay). It leaves the event log and
 the executors' paths (`abs/...` copies on an executor stay as they are; inputs are sent again under the new path, the old copies go cold),
 and lists the lines of `pipeline.toml` files naming `OLD` for editing by hand. It refuses, changing nothing, while a task under `OLD`
 is claimed, in an executor's queue, placed on an executor (relay record) or has a hub job running: run it once they are back. Run

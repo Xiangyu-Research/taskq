@@ -81,7 +81,7 @@ finds it), plus those in the table (run the full suite once at the end of a chan
 | `queue/relay.py`, `queue/relay_remote.py`, `queue/relay_transfer.py` | `test_relay.py`, `test_races.py`, `test_bundle_paths.py` |
 | `queue/relay_store.py`, `queue/site_ops.py` | `test_relay_store.py`, `test_relay.py` |
 | `queue/relay_bundle.py` | `test_relay_bundle.py`, `test_bundle_paths.py` |
-| `queue/ws_merge.py` | `test_ws_merge.py`, `test_relay.py` |
+| `queue/ws_files.py` | `test_ws_files.py`, `test_relay.py` |
 | `queue/switches.py`, `queue/consumers/drain.py` | `test_switches.py` |
 | `queue/intents.py` | `test_intents.py`, `test_refill.py` |
 | `queue/db.py`, `queue/events.py`, `queue/tasklog.py`, `queue/hubstate.py` | `test_db.py`, `test_tasklog.py`, `test_common.py`, `test_relay.py` |

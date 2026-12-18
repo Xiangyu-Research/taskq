@@ -100,7 +100,7 @@ def environment(name, sp, available):
 
 def routing_key(sp):
     """Static constraints that affect destinations. No per-pass state belongs in this key."""
-    return (kind_of(sp), *(tuple(sp[f]) if sp.get(f) is not None else None for f in ("step_place", "place")),
+    return (kind_of(sp), tuple(sp["place"]) if sp.get("place") is not None else None,
             S.uninterrupted_seconds(sp))
 
 

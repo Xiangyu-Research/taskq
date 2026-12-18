@@ -9,7 +9,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -105,7 +104,7 @@ class Help(unittest.TestCase):
         cwd.mkdir()
         env = dict(CLEAN, HOME=str(home), TMPDIR=TMP, PYTHONDONTWRITEBYTECODE="1")
         before = tree(str(setup))
-        for path in (("submit",), ("patch",), ("intents",), ("self", "repath"), ("site", "env"), ("status",)):
+        for path in (("submit",), ("intents",), ("self", "repath"), ("site", "env"), ("status",)):
             for flag in ("--help", "-h"):
                 r = taskq(*path, flag, cwd=str(cwd), env=env)
                 self.assertEqual(r.returncode, 0, (path, r.stderr))
@@ -501,25 +500,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn(f"taskq submit: the hub does not see {real}: in its container that path is another dir", r.stderr)
 
-    def test_patch_positionals_are_not_options_and_resolve_inside_workspace(self):
-        m = cli()
-        with tempfile.TemporaryDirectory(dir=T) as cwd:
-            from pathlib import Path
-            p = Path(cwd)
-            root = p / "workspace"
-            root.mkdir()
-            for n in ("sample.txt", "--dry-run", "--literal.txt"):
-                (p / n).write_text("local")
-                (root / n).write_text("workspace")
-            orig = os.getcwd()
-            try:
-                os.chdir(cwd)
-                args, seen = m.real_paths(m.TREE["patch"], ["workspace", "--dry-run", "sample.txt", "--", "--literal.txt"], workspace=True)
-            finally:
-                os.chdir(orig)
-            self.assertEqual(args, [str(root), "--dry-run", str(root / "sample.txt"), "--", str(root / "--literal.txt")])
-            self.assertEqual(set(seen), {str(root), str(root / "sample.txt"), str(root / "--literal.txt")})
-
+    def test_no_hot_patch_command(self):
+        self.assertNotIn("patch", cli().TREE)
 
 
 class Project(unittest.TestCase):

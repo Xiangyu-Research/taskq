@@ -352,9 +352,9 @@ def rtask(inputs, local, *, manifest=None, read_dynamic=False, **e):
     args = ["command", "key=t/one", "env=stats", "out=jobs/t", "done=DONE", f"inputs={json.dumps(inputs)}",
             f"res={json.dumps(dict(local_inputs=local))}",
             'cmd=cat "$TASK_INPUTS_ROOT/in/ds1/dataset.json" > "$TASKQ_DATA/jobs/t/seen"; echo "$TASK_INPUTS_ROOT" > "$TASKQ_DATA/jobs/t/root"; touch "$TASKQ_DATA/jobs/t/DONE"']
-    from testdata.sample import step
+    from testdata.sample import parse_kv, step
     import spec as S
-    values = S.parse_kv(args[1:])
+    values = parse_kv(args[1:])
     if manifest:
         if read_dynamic:
             values["cmd"] = 'cat "$TASK_INPUTS_ROOT/in/dynamic.txt" > "$TASKQ_DATA/jobs/t/seen"; touch "$TASKQ_DATA/jobs/t/DONE"'

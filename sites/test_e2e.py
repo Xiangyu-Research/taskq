@@ -476,7 +476,7 @@ RROOT = RLINK
 
 def sheet(key, inputs, cmd, out, place):
     return dict(key=key, env="toy", inputs=inputs, cmd=cmd, out=out, done=["DONE"], progress="progress_json",
-                resume=["ckpt_*.json"], log="train.log", res={"gpus": 1}, place=place, nice=50,
+                resume=["ckpt_*.json"], log="train.log", device="gpu", place=place, nice=50,
                 out_gb=0.01)  # space left for outputs when choosing an executor: anything fits on the test disk
 
 

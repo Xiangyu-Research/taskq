@@ -135,7 +135,7 @@ ok("load refuses: the data dir itself", refused(DATA) is not None)
 outside = os.path.join(os.path.realpath(fixture.tmpdir()), "w9")
 write(os.path.join(outside, P.WS_FILE), PIPE)
 ok("load: a workspace outside the data dir is fine", refused(outside) is None
-   and ws.params_for(outside, 1, ws.load(outside, DATA)["steps"], DATA)["out"] == f"{P.ABS}/{outside.lstrip('/')}")
+   and ws.params_for(outside, 1, ws.load(outside, DATA)["steps"], w["mounted"])["out"] == ws.mounted_copy(ws.key_of(outside, 1)))
 os.chmod(os.path.join(W1, "train.py"), 0)
 if not os.access(os.path.join(W1, "train.py"), os.R_OK):
     why = refused(W1)

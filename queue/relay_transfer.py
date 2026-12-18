@@ -20,7 +20,6 @@ cfg.use_config()
 import proto  # noqa: E402
 sys.path.insert(0, os.path.join(CORE, "sites"))
 import common as C  # noqa: E402
-import events  # noqa: E402
 import mtab as M  # noqa: E402
 import spec as S  # noqa: E402
 import taskq  # noqa: E402
@@ -49,8 +48,9 @@ def lookup(key):
 
 def remote_spec(real, ex, name=None):
     """Keep the submitted command and pin this placement's managed environments."""
-    spec = (ex.get("spec") or S.sendable(
-        real if real["params"] == ex["params"] else S.resolve(real["recipe"], ex["params"])))
+    if not ex.get("spec") and real["params"] != ex["params"]:
+        raise RelayError(f"{real['key']}: export changed the frozen step")
+    spec = ex.get("spec") or S.sendable(real)
     if name is None:
         return spec
     pins = M.environment_pins(name, S.envs_of(spec))
@@ -115,11 +115,11 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
     if cancelled():
         return None
     real = lookup(key)
+    mounted = pipeline_mounts(real)
     ex = meta_op(None, "export", dict(spec=real), 0)
-    mounted = real.get("ws") and real["params"].get("mounted")
     if mounted and "mounted_dirs" not in ex:
         raise RelayError("store bundle does not support mounts yet")
-    if real.get("ws") and waiting(key, real["ws"], ex, say, explicit=bool(mounted)):
+    if real.get("ws") and waiting(key, say):
         return None
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
@@ -193,7 +193,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             kept = True
             if real.get("ws"):
                 RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                         **(dict(virtual=mounted["virtual"], token=token, writable=ex["writable"]) if mounted else {}),
+                                         virtual=mounted["virtual"], token=token, writable=ex["writable"],
                                          files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
                                          links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
             if cancelled():
@@ -334,13 +334,9 @@ def refuse(name, key, err, say=print, *, bundle=None):
     say(f"the {RM.conf(name)['label']} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
-def waiting(key, path, ex, say=print, *, explicit=False):
-    """A workspace step about to be sent (ex: its export): record the other workspaces its links point into now (ws.put_linked), then
-    → whether it waits for another workspace (ws.wait_reasons; the next pass hands it back, with the reason)."""
+def waiting(key, say=print):
+    """Recheck explicit dependencies just before sending."""
     import ws as WS
-    external = (t for _, _, t in ex.get("links") or [] if not C.under(t, path))
-    if not explicit:
-        WS.put_linked(path, sorted({o for o in map(WS.owner, external) if o and o != path}))
     why = WS.wait_reasons([key], taskq.read_tasks(), WS.relay_keys()).get(key)
     if why:
         say(f"{key}: {why}; not sending it")
@@ -488,6 +484,16 @@ def _resend(name, say):
 
 
 # ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------
+def pipeline_mounts(real):
+    if not real.get("ws"):
+        return None
+    try:
+        S.check_pipeline(real)
+    except S.SpecError as e:
+        raise RelayError(str(e)) from None
+    return real["params"]["mounted"]
+
+
 def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
@@ -507,7 +513,7 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     if not k:
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)
-    mounted = real.get("ws") and real["params"].get("mounted")
+    mounted = pipeline_mounts(real)
     if partial and (not mounted or placement or not token):
         raise RelayError("partial sync requires an assigned mounted workspace")
     if mounted:
@@ -572,12 +578,6 @@ def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     if record:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, *record, confirmed=True)
-    if r.get("conflicts"):
-        both = [b for _, b in r["conflicts"]]
-        msg = (f"{key}: {len(both)} files changed both in the workspace dir and on {RM.conf(name)['label']} since it was sent; the "
-               f"workspace's stay, the executor's are beside them: {', '.join(both[:5])}{' ...' if len(both) > 5 else ''}")
-        say(msg)
-        events.add("relay", msg, key=key, site=name)
     say(f"{key} fetched {r['files']} files and {r['links']} links" + (f", deleted {len(r['deleted'])}" if r.get("deleted") else ""))
 
 

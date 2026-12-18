@@ -98,7 +98,7 @@ def load(path, data, doc, lock=True, virtual=False):
         s["env"] = ws.env_files(base, s["env"], lock)
     after = [dependency(base, a) for a in schema.strings(doc.get("after"))]
     return dict(label=doc.get("name"), steps=st, bytes=0 if virtual else ws.size_of(root),
-                after=after, linked=[], mounted=dict(mounts=mounts, virtual=virtual))
+                after=after, mounted=dict(mounts=mounts, virtual=virtual))
 
 
 def command(a):

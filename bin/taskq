@@ -216,8 +216,6 @@ SECTIONS = {
     "queue": {
         "submit": Cmd("queue a workspace, a pipeline TOML file, or a command. Preview with -n",
                       sub("ws"), paths=True, takes=("--nice", "--cmd", "--env", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
-        "patch": Cmd("send a workspace's files changed since its step went out (or the named ones) into that step's copy on its executor, "
-                     "so they come back without side files (-n: only show)", sub("ws"), paths=True),
         "nice": Cmd("change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show)", sub("taskq")),
         "show": Cmd("one task on one page: its state, claim, marks, failures, why the last pass sent it nowhere, switches, intents, events, next step "
                     "(--spec: its spec and state; --log: its training parts, events and hub jobs)", py("show")),
@@ -396,9 +394,9 @@ def ident(path):
     return f"{st.st_dev}:{st.st_ino}"
 
 
-def real_paths(node, rest, *, workspace=False):
+def real_paths(node, rest):
     """Pin path positionals only, keeping options, their values and '--' intact."""
-    out, seen, value, literal, root = [], {}, False, False, None
+    out, seen, value, literal = [], {}, False, False
     for x in rest:
         if value:
             value = False
@@ -406,21 +404,9 @@ def real_paths(node, rest, *, workspace=False):
             literal = True
         elif not literal and len(x) > 1 and x.startswith("-"):
             value = x in node.takes
-        else:
-            # Patch file names are workspace-relative before considering cwd names.
-            candidate = os.path.join(root, x) if workspace and root is not None else x
-            if workspace and root is not None and not os.path.isabs(x) and not os.path.exists(candidate):
-                local = os.path.realpath(x)
-                if os.path.exists(local) and os.path.commonpath((root, local)) == root:
-                    candidate = local
-            if os.path.exists(candidate):
-                x = os.path.realpath(candidate)
-                if not workspace or root is None or os.path.commonpath((root, x)) == root:
-                    seen[x] = ident(x)
-                else:
-                    x = candidate
-            if workspace and root is None:
-                root = os.path.realpath(x)
+        elif os.path.exists(x):
+            x = os.path.realpath(x)
+            seen[x] = ident(x)
         out.append(x)
     return out, seen
 
@@ -593,7 +579,7 @@ def main(argv):
             return USAGE
         if prog == "taskq submit":
             rest = load("pipeline").pin_options(rest, node.takes)
-        rest, seen = real_paths(node, rest, workspace=prog == "taskq patch")
+        rest, seen = real_paths(node, rest)
     cmd = prog[len("taskq "):]
     kind = proto.hub_command(cmd, rest) if proto else None
     if kind == "read":

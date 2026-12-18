@@ -9,8 +9,23 @@ sys.path.insert(0, str(HERE))
 import spec as S  # noqa: E402
 
 
+def parse_kv(args):
+    out = {}
+    for a in args:
+        if "=" not in a:
+            raise ValueError(f"a param must be written k=v: {a}")
+        k, v = a.split("=", 1)
+        out[k] = v
+        if v[:1] in ("[", "{"):
+            try:
+                out[k] = json.loads(v)
+            except ValueError:
+                pass
+    return out
+
+
 def step(params):
-    p = dict(ws=os.path.join(os.getenv("TASKQ_DATA", "/fixture"), params["out"]), n="1", step="1")
+    p = dict(ws=os.path.join(os.getenv("TASKQ_DATA", "/fixture"), params["out"]), n="1", step="1", mounted=dict(virtual=False, mounts=[]))
     p.update(params)
     return S.resolve("ws", p)
 
@@ -58,7 +73,7 @@ if __name__ == "__main__":
         submit()
     else:
         try:
-            obj = S.sendable(step(S.parse_kv(sys.argv[2:])))
+            obj = S.sendable(step(parse_kv(sys.argv[2:])))
         except (ValueError, KeyError):
             sys.exit(2)
         if mode == "spec":

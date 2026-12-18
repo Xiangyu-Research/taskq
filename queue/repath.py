@@ -128,12 +128,11 @@ class OutputPaths:
             try:
                 if os.path.realpath(target) != target:
                     raise ws.WsError(f"{target} resolves to {os.path.realpath(target)}; use the real workspace path")
-                out = ws.validate_identity(target, self.data)
+                ws.validate_identity(target, self.data)
             except ws.WsError as e:
                 self.blockers.append(str(e))
                 return
-            if old.get("mounted") or (old.get("params") or {}).get("mounted"):
-                out = ws.mounted_copy((spec or params)["key"])
+            out = ws.mounted_copy((spec or params)["key"])
             self.changed[root] = out
             for item in (params, spec, (spec or {}).get("params")):
                 if item is not None:
@@ -294,17 +293,9 @@ def links(top, mv):
     return out
 
 
-def read_linked(path):
-    with open(path, encoding="utf-8") as f:
-        value = json.load(f)
-    if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
-        raise ValueError(f"{path}: expected a list of workspace paths")
-    return value
-
-
 def files(wss, mv, apply):
     """Plan every file change before committing; fall back to OLD only in previews."""
-    res = dict(linked=[], links=[], named=[], missing=[])
+    res = dict(links=[], named=[], missing=[])
     seen, scanned = set(), set()
     for old, new in wss:
         d = new if apply or os.path.isdir(new) else old
@@ -318,16 +309,6 @@ def files(wss, mv, apply):
         if d in scanned:
             continue
         scanned.add(d)
-        f = os.path.join(d, P.WS_LINKED)
-        try:
-            got = read_linked(f)
-        except FileNotFoundError:
-            if os.path.lexists(f):
-                raise
-        else:
-            new_items, count = walk(got, mv.path)
-            if count:
-                res["linked"].append((f, got, sorted(new_items)))
         pipeline = os.path.join(d, P.WS_FILE)
         try:
             with open(pipeline, encoding="utf-8") as file:
@@ -344,13 +325,6 @@ def files(wss, mv, apply):
 
 def apply_files(plan):
     touched = set()
-    for path, old, new in plan["linked"]:
-        current = read_linked(path)
-        if current != new:
-            if current != old:
-                raise OSError(f"{path}: changed since migration was planned")
-            C.atomic_write(path, json.dumps(new))
-        touched.add(os.path.dirname(path))
     for path, old, new in plan["links"]:
         current = os.readlink(path)
         if current != new:
@@ -405,7 +379,7 @@ def main(argv):
                     raise ValueError("resolve blockers before retrying:\n  " + "\n  ".join(p["blockers"]))
                 f = files(p["wss"], mv, a.apply)
                 if a.apply:
-                    if f["linked"] or f["links"]:
+                    if f["links"]:
                         D.set_meta(db, PENDING, dict(move=[old, new], files=f))
                         planned_files = True
                     write(db, p["rows"])
@@ -428,9 +402,8 @@ def main(argv):
     say(f"taskq self repath {old} {new}: " + ("changed" if a.apply else "would change (nothing changed; add --apply)"))
     for t, rs in sorted(p["rows"].items()):
         say(f"  hub database {t}: {len(rs)} rows" + "".join(f"\n    {rid} -> {next(iter(v.values()))[:160]}" for rid, v in rs[:EXAMPLES]))
-    say(f"  workspace link records ({P.WS_LINKED}): {len(f['linked'])}" + "".join(f"\n    {path}" for path, _, _ in f["linked"][:EXAMPLES]))
     say(f"  links in workspaces re-pointed: {len(f['links'])}" + "".join(f"\n    {path} -> {dst}" for path, _, dst in f["links"][:EXAMPLES]))
-    if not p["rows"] and not f["linked"] and not f["links"]:
+    if not p["rows"] and not f["links"]:
         say("  nothing to change")
     if f["missing"]:
         say(f"  workspaces of the hub queue's tasks not found (not moved yet, or deleted): {len(f['missing'])}"

@@ -125,7 +125,6 @@ ones never change the hub database (queue/README.md "Commands on the hub"). Comm
 | command | what it does |
 |---|---|
 | `taskq submit` | queue a pipeline file, a directory of pipelines, or one command with explicit mounts. Preview with `-n` |
-| `taskq patch` | send the files of a workspace changed since its current step went to an executor (or only the named files or dirs) into that step's copy there and record them as sent, so the copy comes back without side files for them; says which files went where, keeps a file the step changed over there, warns when the step is running (`-n`: only show) |
 | `taskq nice` | change nice (order); a task sent to an executor changes there at the hub's next pass (-n: only show) |
 | `taskq show` | one task on one page: its state, claim, marks, failures and retry times, why the last pass sent it to no executor (each executor's reason), switches and intents touching it, recent events, one suggested next command; `--spec`: its spec and state in the queue here, failure and skip records, the end of the last failed run's log (`--json`: the resolved spec); `--log [--data DIR]`: training history, events and jobs. Text output on the Hub includes a recent executor log snapshot unless you specify `--data` |
 | `taskq status` | on the hub or another machine on its host: a one-screen summary (--all: every task by state; <words>: the tasks whose key or label holds every word, their counts first) |
@@ -253,7 +252,6 @@ Exit codes (`proto.EXIT`):
 | `taskq` itself | 0 fine; 1 error; 2 usage error, no project found, not on the hub and no local queue; 5 data dir unreadable (not created, disk not mounted) |
 | `taskq show`, `stop`, `nice` | 4 not in the queue (several keys: 4 when any is missing) |
 | `taskq submit` | 0 queued or previewed; 2 invalid submission; 3 already queued; 6 every step done |
-| `taskq patch` | 0 sent (or nothing changed, or shown with `-n`); 1 the executor cannot be reached, a file did not arrive, or the code in use there cannot patch yet (try again once it switches bundle); 2 a named file is not in the workspace, or the hub does not see a path it names; 3 nothing to patch (no step out, the step finished there) or a file was kept because the step changed it over there |
 | `taskq rm` | 0 removed, or stopped and removed once released (assigned or claimed tasks); 3 not removed (its part log changed within `FRESH_LOG`, or its files could not be read); 4 none of them in the queue. Dependent pipelines wait until their prerequisites finish |
 | `taskq status` | 1 queue unreadable |
 | `taskq worker next` | 0 claimed; 10 nothing to claim; 11 wait first (leave room for queued, recently stopped tasks); 12 paused (data dir unreadable, or the on-disk format is not this code's: `taskq self migrate`) |

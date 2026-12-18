@@ -8,11 +8,20 @@ import tempfile
 
 import common as C
 import proto as P
-import ws_merge as W
+import ws_files as W
 
 
 def config(spec):
-    return (spec.get("params") or {}).get("mounted") if spec.get("ws") else None
+    """Reject unsupported definitions before touching a source or result."""
+    m = (spec.get("params") or {}).get("mounted")
+    if (not isinstance(m, dict) or set(m) != {"virtual", "mounts"}
+            or not isinstance(m["virtual"], bool) or not isinstance(m["mounts"], list)):
+        raise ValueError("a pipeline requires explicit mount metadata")
+    for item in m["mounts"]:
+        if (not isinstance(item, dict) or set(item) != {"source", "target", "mode"}
+                or not all(isinstance(v, str) and v for v in item.values()) or item["mode"] not in ("ro", "rw")):
+            raise ValueError("invalid pipeline mount")
+    return m
 
 
 def validate(mounts, root, data):
@@ -95,7 +104,7 @@ def export(spec, data, base):
             raise ValueError(f"missing ro source: {src}")
         directory = os.path.isdir(src)
         members = W.tree(src) if directory else [("", src)]
-        # Immutable views keep old datasets and the legacy cache independent. A removed
+        # Immutable views keep different dataset versions independent. A removed
         # member must never survive in a new view of the same directory.
         digest = hashlib.sha256(os.fsencode(src))
         for rel, path in members:

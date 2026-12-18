@@ -28,7 +28,7 @@ os.environ.update(TASKQ_DIR=TQ, TASKQ_DATA=DATA, TASKQ_LOCK_WAIT="0.05")  # lock
 import taskq  # noqa: E402
 from common import write_json  # noqa: E402
 import spec as S  # noqa: E402
-from testdata.sample import step, row as sample_row  # noqa: E402
+from testdata.sample import parse_kv, step, row as sample_row  # noqa: E402
 
 check = fixture.ok
 
@@ -355,7 +355,7 @@ os.makedirs(TQ3)
 open(os.path.join(TQ3, "tasks.jsonl"), "w").close()
 def receive_cpu(nice, *kv):
     try:
-        spec = S.sendable(step(S.parse_kv(kv)))
+        spec = S.sendable(step(parse_kv(kv)))
     except S.SpecError as exc:
         return 2, "", str(exc)
     return tq3("add", "--nice", nice, "--spec-stdin", stdin=json.dumps(spec))
@@ -558,7 +558,7 @@ def addc(t, nice="40"):
 
 sheet = dict(key="guest/alice/toy", env="base", cmd="python3 train.py --data {data}/guest/alice/in --out {data}/guest/alice/toy",
              inputs=["guest/alice/in"], out="guest/alice/toy", done=["DONE"], progress="progress_json", resume=["ckpt_*.pt"],
-             res=dict(gpus=1, cpus=8, mem="32G"))
+             res=dict(cpus=8, mem="32G"))
 rc, out, _ = addc(sheet)
 tf = records(TQF)
 check("add --recipe command: a command task with its params", rc == 0 and len(tf) == 1 and tf[0]["key"] == "guest/alice/toy"
@@ -809,7 +809,7 @@ open(os.path.join(TQS, "tasks.jsonl"), "w").close()
 tqs = runner(ENVS_, "split")
 
 
-sp_a = S.sendable(step(S.parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
+sp_a = S.sendable(step(parse_kv(["key=sp/a", "cmd=python3 -c 1", "env=stats", "out=sp/a", 'done=["DONE|ALT"]'])))
 sp_a["hours"] = 8
 sp_b = S.sendable(step(dict(key="D101_alpha/V_save/2", cmd="true", out="results/x", done="DONE", env="base")))
 rc, out, _ = tqs("add", "--nice", "3", "--spec-stdin", stdin=json.dumps([sp_a, sp_b]))

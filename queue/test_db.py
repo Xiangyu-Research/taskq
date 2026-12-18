@@ -471,7 +471,7 @@ ok("result keys and marks survive without their write times or a second table",
 store = qstore.DbStore(path)
 row = store.read_tasks(keys=["queued"])[0][0]
 ok("unclaimed task and independent plan restore all but obsolete execution hints",
-   row["params"] == params and row["spec"] == dict(sp, key="queued", res={}) and D.get_meta(old, "ws:/fixture") == plan)
+   row["params"] == params and row["spec"] == dict(sp, key="queued") and D.get_meta(old, "ws:/fixture") == plan)
 store.add_line("skips", "a", "third")
 with store.status_reads():
     ok("an old skip list stays ordered across new appends and batched reads", store.lines("skips", "a") == ["first", "second", "third"])

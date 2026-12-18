@@ -5,7 +5,7 @@ only what they need, and progress goes to stderr.
 
     python3 site_ops.py <op>    args are one JSON object on stdin; the result is one line starting with proto.JSON_MARK;
                                 on failure: non-zero exit, error on stderr. Operations: status, states, have, place, ws_links,
-                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, ws_patch, collect, facts,
+                                list, drop, gc, env_mark, env_states, done, probe, rm, export, pull, sent, collect, facts,
                                 backup, push
 """
 import base64
@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import proto  # noqa: E402
 import common as C  # noqa: E402
-import ws_merge as W  # noqa: E402
+import ws_files as W  # noqa: E402
 
 
 class Bad(Exception):
@@ -193,6 +193,8 @@ def op_list(A):
         to = next((r for r in ins if a.endswith("/" + r)), None)
         (links.append([rel, to]) if to else bad.append(rel))
 
+    if A.get("workspace") and "rw_targets" not in A:
+        raise Bad("missing writable mount targets")
     if "rw_targets" in A:
         import mounted
         try:
@@ -214,15 +216,12 @@ def op_list(A):
             continue
         for p, st in C.walk_files(top):
             f = os.path.basename(p)
-            # A workspace omission means "delete on the store". Its .tmp files are ordinary user files.
-            if not A.get("workspace") and (f.endswith(proto.TMP) or any(fnmatch.fnmatch(f, x) for x in A["exclude"])):
+            if f.endswith(proto.TMP) or any(fnmatch.fnmatch(f, x) for x in A["exclude"]):
                 continue
             if stat.S_ISLNK(st.st_mode):
                 link(p)
             elif stat.S_ISREG(st.st_mode):
                 add(p, st)
-            elif A.get("workspace"):
-                raise Bad(f"{p} is not a regular file or link")
     for x in A["extra"]:
         for p in glob.glob(os.path.join(os.path.dirname(os.path.join(D, outs[0])), x)):
             if os.path.isfile(p) and not os.path.islink(p):
@@ -230,10 +229,7 @@ def op_list(A):
     for p in proto.part_files(D, proto.safe(A["key"])):
         add(p)
     miss = done_missing(D, outs[0], A["done"])
-    res = dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
-    if A.get("workspace"):
-        res["workspace"] = True
-    return res
+    return dict(done=not miss, missing=miss, items=items, links=links, bad=bad)
 
 
 def remove(D, rel):
@@ -805,14 +801,12 @@ def op_pull(A):
     _, N, S, T = mods()
     D = store_dir(A)
     sp = A["spec"]
-    if sp.get("ws") and sp.get("params", {}).get("mounted"):
+    if sp.get("ws"):
         import mounted
         try:
             return mounted.publish(A, D, sp, T, sys.modules[__name__])
         except ValueError as e:
             raise Bad(str(e)) from None
-    if sp.get("ws"):
-        return pull_ws(A, D, sp, S, T)
     o = S.outputs(sp)
     links = [(rel_ok(r), rel_ok(t)) for r, t in A["links"]]
     off = [r for r, _ in links if not any(C.under(r, x) for x in o["outs"])]
@@ -915,121 +909,6 @@ def fetch(T, frm, src, inbox, want):
             raise Bad(f"{len(missing)} files missing or changed after transfer ({missing[:3]})")
 
 
-def pull_ws(A, D, sp, S, T):
-    """pull for a workspace step (queue/ws.py): the copy's listing over there (items and links under out) is merged into the workspace
-    dir against what was sent (ws_merge.plan): the files needed land in its proto.WS_IN first, then move into place; part logs go to
-    the store's part log dir and the workspace's proto.WS_LOGS; the done markers come last → dict(files, links, deleted, conflicts).
-    Links sent with the copy (sent's links) stay as they are; a file or dir in their place over there, or anything that would be
-    written or deleted through a link in the workspace dir, stops the merge before anything is written."""
-    ws, out, frm = sp["ws"], rel_ok(sp["out"], 2), A["frm"]
-    o = S.outputs(sp)
-    done = [item[0] for item in o["done"]]
-    token = A.get("token")
-    def digest(contents):
-        return hashlib.sha256(json.dumps(contents, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-    signature = proto.result_receipt(token, frm, sp, A["items"], A["links"]) if token else None
-    receipt_path = os.path.join(ws, proto.WS_RECEIPT)
-
-    def identities():
-        return marker_identity(ws, [os.path.join(ws, rel_ok(r)) for r in done])
-
-    sent = W.read_sent(ws)
-    if signature:
-        with result_lock(D), lock(root()):
-            sent = W.read_sent(ws)
-            try:
-                with open(receipt_path) as f:
-                    last = json.load(f)
-                if (last.get("digest") == signature and (sent is None or last.get("sent") == digest(sent))
-                        and last.get("markers") == identities()):
-                    flush_result_receipt(receipt_path)
-                    if sent is not None:
-                        os.unlink(os.path.join(ws, proto.WS_SENT))
-                    shutil.rmtree(os.path.join(ws, proto.WS_IN), ignore_errors=True)
-                    return dict(last["result"], receipt=signature)
-            except (FileNotFoundError, ValueError, AttributeError, KeyError):
-                pass
-    if sent is None:
-        raise Bad(f"{sp['key']}: no {proto.WS_SENT} in {ws} (what its copy was sent with), cannot merge it back")
-    if sent["to"] != frm or sent["step"] != sp["params"]["step"]:
-        raise Bad(f"{sp['key']}: {proto.WS_SENT} in {ws} belongs to another step or executor")
-    sl = {r for r, _ in sent.get("links") or []}
-    dev, logs, off = {}, {}, []
-    for rel, size, mtime in A["items"]:
-        r = rel_ok(rel)
-        if C.under(r, out) and r != out:
-            if not W.own(os.path.relpath(r, out)):
-                dev[os.path.relpath(r, out)] = [size, mtime]
-        elif o["logs"] and r.startswith(o["logs"]) and proto.SAFE not in r[len(o["logs"]):]:
-            logs[os.path.basename(r)] = [size, mtime]
-        else:
-            off.append(rel)
-    if off:
-        raise Bad(f"files listed for {sp['key']} are not in its workspace copy: {off[:3]}")
-    for rel, t in A["links"]:
-        r, t = rel_ok(rel), rel_ok(t)
-        if C.under(r, out) and r != out and os.path.relpath(r, out) in sl:
-            continue
-        if not C.under(r, out) or r == out or not C.under(t, out):
-            raise Bad(f"{sp['key']}: link {rel} in the workspace copy points outside it ({t}); only links within the copy come back")
-        if C.under(r, t) or C.under(t, os.path.join(out, proto.WS_DIR)):
-            raise Bad(f"{sp['key']}: invalid internal link {r} -> {t}")
-        if not W.own(os.path.relpath(r, out)):
-            dev[os.path.relpath(r, out)] = os.path.relpath(t, out)
-    listed = {os.path.relpath(rel_ok(i[0]), out) for i in A["items"]}
-    miss = proto.done_missing(o["done"], lambda a: os.path.normpath(a) in listed)
-    if miss:
-        raise Bad(f"{sp['key']}: the workspace copy over there has no done marker {miss}")
-    odd = sorted(r for r in dev if any(C.under(r, x) for x in sl))
-    if odd:
-        raise Bad(f"{sp['key']}: {odd[0]} came back where a link was sent; a step must not replace a linked file or dir")
-    have = {x[0]: list(x[1:]) for x in sent.get("files") or []}
-    rels = set(dev) | set(have)
-    local = {r: W.entry(os.path.join(ws, r), ws) for r in rels}
-    p = W.plan(have, dev, local)
-    conflicts = {r: W.beside(r, frm) for r in p["both"] if not isinstance(dev[r], str)}
-    if conflicts:
-        dev = {r: conflicts.get(target, target) if isinstance(target, str) else target for r, target in dev.items()}
-        p = W.plan(have, dev, local)
-    via = next(((r, v) for r in p["take"] + p["both"] + p["gone"] for v in [W.via_link(ws, r)] if v), None)
-    if via:
-        raise Bad(f"{sp['key']}: {via[0]} would be written or deleted through the link {via[1]} in {ws}; replace that link by a dir, then retry")
-    need = {r: dev[r] for r in p["take"] if not isinstance(dev[r], str)}
-    for r in p["both"]:
-        side = W.beside(r, frm)
-        local[side] = W.entry(os.path.join(ws, side), ws)
-        if not isinstance(dev[r], str) and (local[side] is None or W.same(local[side], dev[r])):
-            need[r] = dev[r]
-    inbox = os.path.join(ws, proto.WS_IN)
-    logd = os.path.join(ws, proto.WS_LOGS)
-    troot = reach(frm)
-    fetch(T, frm, f"{troot}/{proto.ROOT['data']}/{out}", inbox, need)
-    bad = T.pull(frm, f"{troot}/{proto.ROOT['data']}/{proto.TASK_LOGS}", logd, [(n, *v) for n, v in logs.items()]) if logs else []
-    if bad:
-        raise Bad(f"{len(bad)} files were not fetched ({bad[:3]})")
-    result = dict(files=sum(1 for r in p["take"] if not isinstance(dev[r], str)),
-                  links=sum(1 for r in p["take"] if isinstance(dev[r], str)),
-                  deleted=p["gone"], conflicts=[[r, W.beside(r, frm)] for r in p["both"]])
-
-    if signature:
-        result["receipt"] = signature
-
-    def receipt():
-        durable_result_receipt(receipt_path, dict(digest=signature, sent=digest(sent), markers=identities(), result=result))
-
-    with result_lock(D), lock(root()):
-        if W.read_sent(ws) != sent:
-            raise Bad(f"{sp['key']}: {proto.WS_SENT} changed while fetching; retry the merge")
-        try:
-            W.apply(ws, inbox, p, dev, frm, local, logs=[os.path.join(logd, n) for n in sorted(logs)],
-                    log_dirs=[os.path.join(D, proto.TASK_LOGS), logd], done=done, sent=have,
-                    receipt=receipt if signature else None)
-        except W.Unsent as e:
-            raise Bad(str(e)) from None
-    return result
-
-
 def op_sent(A):
     """ws, step, to, files [[rel to ws, size, mtime ns]], links [[rel to ws, target rel to the data dir over there]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
     if A.get("virtual"):
@@ -1037,64 +916,11 @@ def op_sent(A):
     if not os.path.isdir(A["ws"]):
         raise Bad(f"no workspace dir {A['ws']}")
     with lock(root()):
-        if "expected" in A and W.read_sent(A["ws"]) != A["expected"]:
-            raise Bad(f"{proto.WS_SENT} changed during patch; retry the patch")
-        if "writable" in A:
-            import mounted
-            mounted.remember(A)
-        else:
-            W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
+        if "writable" not in A:
+            raise Bad("missing writable mount inventory")
+        import mounted
+        mounted.remember(A)
     return True
-
-
-def op_ws_patch(A):
-    """key, out (a workspace copy here, relative to the data dir), files [[rel to the copy, size, mtime ns, its entry as sent or
-    None]] (taskq patch): without apply -> dict(state: key's state in this queue, there: the rels the copy already has in that version,
-    changed: the others whose version in the copy is no longer the one sent). apply: under the data lock each file the store pushed
-    under <copy>/proto.WS_IN with that size and mtime replaces the copy's, except where the copy changed since it was sent; the inbox
-    goes -> dict(state, moved, changed, missing). Refuse if the checked task instance (added) left or finished meanwhile."""
-    R = root()
-    out = rel_ok(A["out"], 2)
-    copy = os.path.join(sub(R, "data"), out)
-    if not os.path.isdir(copy):
-        raise Bad(f"no workspace copy {out} here")
-    files = [(rel_ok(f[0]), f[1], f[2], f[3]) for f in A["files"]]
-    if any(r == proto.WS_DIR or r.startswith(proto.WS_DIR + "/") for r, *_ in files):
-        raise Bad(f"taskq's own files ({proto.WS_DIR}) are not patched")
-
-    inbox = os.path.join(copy, proto.WS_IN)
-    apply = A.get("apply")
-    moved, chg, miss = [], [], []
-    with lock(R):
-        check_inbox(inbox)
-        task = next((t for t in local_status()["tasks"] if t["key"] == A["key"]), {})
-        state, added = task.get("state"), task.get("added")
-        if apply and (state in (None, proto.S_DONE) or added is None or added != A.get("added")):
-            if state == proto.S_DONE and added is not None and added == A.get("added"):
-                shutil.rmtree(inbox, ignore_errors=True)
-            return dict(state=state, refused=True, moved=[], changed=[], missing=[])
-        for rel, size, mtime, was in files:
-            dst, src = os.path.join(copy, rel), os.path.join(inbox, rel)
-            if W.via_link(copy, rel):
-                chg.append(rel)
-                continue
-            now = W.entry(dst, copy)
-            if W.same(now, [size, mtime]):
-                moved.append(rel)  # already applied, even if its receipt was lost
-            elif now != was and not W.same(now, was):
-                chg.append(rel)
-            elif apply:
-                if W.via_link(inbox, rel) or not W.same(W.entry(src, inbox), [size, mtime]):
-                    miss.append(rel)
-                    continue
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                os.replace(src, dst)
-                moved.append(rel)
-        if not apply:
-            return dict(state=state, added=added, there=sorted(moved), changed=chg)
-        C.fsync_paths([os.path.join(copy, r) for r in moved] + W.dirs_up(copy, moved))
-        shutil.rmtree(inbox, ignore_errors=True)
-    return dict(state=state, moved=moved, changed=chg, missing=miss)
 
 
 def op_collect(A):

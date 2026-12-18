@@ -81,15 +81,17 @@ def _rel(spec, what, r, depth=1):
 
 
 def export_ws(spec, root):
-    """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; the whole
-    copy is its output. Internal links point into the copy, external targets go to their own paths (ws.exec_rel) shared like
+    """A workspace step (queue/ws.py): every file of its workspace dir but the top-level proto.WS_DIR, at out over there; only rw
+    targets return to the store. Internal links point into the copy, external targets go to their own paths (ws.exec_rel) shared like
     other inputs. links lists [the link in the copy, its target, the real path on the store]."""
     import ws as WS
-    import ws_merge as W
+    import ws_files as W
     out = _rel(spec, "output dir", spec["out"], 2)
+    if out != WS.mounted_copy(spec["key"]):
+        raise RelayError(f"{spec['key']}: invalid pipeline copy path")
     links = {}
     try:
-        mounted = spec["params"].get("mounted") or {}
+        mounted = spec["params"]["mounted"]
         files = {} if mounted.get("virtual") else W.scan(spec["ws"], links, sendable=True)
         got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
         for r, t in sorted(links.items()):
@@ -120,15 +122,13 @@ def export_ws(spec, root):
 
 def export(spec, root):
     if spec.get("ws"):
-        base = export_ws(spec, root)
-        if spec["params"].get("mounted"):
-            import mounted
-            from ws_merge import Unsent as WError
-            try:
-                return mounted.export(spec, root, base)
-            except (ValueError, OSError, WError) as e:
-                raise RelayError(f"{spec['key']}: {e}") from None
-        return base
+        import mounted
+        from ws_files import Unsent
+        try:
+            mounted.config(spec)
+            return mounted.export(spec, root, export_ws(spec, root))
+        except (ValueError, OSError, Unsent) as e:
+            raise RelayError(f"{spec['key']}: {e}") from None
     remote, got, vs = _inputs(spec, root)
     files, seen = [], {}
     for a, p in got:

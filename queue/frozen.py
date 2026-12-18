@@ -29,8 +29,6 @@ def _same(a, b):
 def _pack(s, identity, submitted):
     if not isinstance(s, dict):
         return s
-    if isinstance(s.get("res"), dict):
-        s = dict(s, res=schema.resources(s["res"]))
     params = s.get("params")
     if (not isinstance(params, dict) or not isinstance(submitted, dict) or not submitted.keys() <= params.keys()
             or not all(k in s and _same(s[k], v) for k, v in identity.items())):

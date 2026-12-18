@@ -9,7 +9,6 @@ import os
 import re
 import shlex
 
-import common as C
 import frozen
 import proto as P
 import schema
@@ -79,19 +78,15 @@ def commands_of(cmd):
     return [base64.b64decode(b).decode() for b in _RUN_RE.findall(cmd or "")]
 
 
-def params_for(path, step, steps, data, label=None):
-    """Hub queue params of step `step` (from 1) of the workspace dir `path` (real absolute path), whose pipeline steps are `steps` (dicts with
-    normalized command and resource fields), for a store whose data dir is `data`."""
+def params_for(path, step, steps, mounted, label=None):
+    """Build the executor copy identity and parameters for a single step."""
     s = steps[step - 1]
     root, token = directory(path), step_id(path, step)
     p = dict(key=key_of(path, step), ws=root, step=token, n=len(steps), cmd=step_cmd(schema.strings(s["cmd"]), token),
-             env=schema.strings(s["env"]), out=exec_rel(root, data), done=[done_rel(token)], device=s["device"])
-    if s.get("place") is not None:
-        p["place"] = s["place"]
-    for k in ("res", "out_gb", "vars", "progress"):
+             env=schema.strings(s["env"]), out=mounted_copy(key_of(path, step)), mounted=mounted, done=[done_rel(token)], device=s["device"])
+    for k in ("res", "out_gb", "vars"):
         if s.get(k):
             p[k] = s[k]
-    p.update(schema.time_params(s))
     if label:
         p["label"] = label
     if s.get("name"):
@@ -148,7 +143,7 @@ def load(path, data=None, doc=None, lock=True):
 
 
 def size_of(root, links=None):
-    import ws_merge as W
+    import ws_files as W
     try:
         return sum(n for n, _ in W.scan(root, links, sendable=True).values())
     except (W.Unsent, OSError) as e:
@@ -167,27 +162,10 @@ def env_files(path, envs, lock=True):
         raise WsError(str(e)) from None
 
 
-def owner(t):
-    """A real path -> the nearest dir at or above it with a pipeline file (the workspace it lies in), or None."""
-    d = t if os.path.isdir(t) else os.path.dirname(t)
-    while not os.path.isfile(os.path.join(d, P.WS_FILE)):
-        if d == "/":
-            return None
-        d = os.path.dirname(d)
-    return d
-
-
 def after_of(path, doc):
     """A pipeline file's after (doc) -> real paths (relative ones from the workspace dir path)."""
     root = directory(path)
     return [source(os.path.realpath(os.path.join(root, a))) for a in schema.strings(doc.get("after"))]
-
-
-def put_linked(path, dirs):
-    """Record the other workspaces the links of the workspace dir path point into (proto.WS_LINKED; its steps wait for them)."""
-    f = os.path.join(directory(path), P.WS_LINKED)
-    if dirs or os.path.exists(f):
-        C.atomic_write(f, json.dumps(sorted(dirs)))
 
 
 def plan_key(path):
@@ -228,24 +206,11 @@ def count(path, db=None):
 
 
 def waits_of(path, db=None):
-    """Frozen dependencies plus any new external link targets seen while staging the workspace."""
+    """Only after declares dependencies. Workspace links are inputs."""
     plan = saved(path, db)
-    if plan and plan.get("mounted"):
+    if plan is not None:
         return dict(plan["needs"])
-    needs = dict(plan["needs"]) if plan else dict.fromkeys(after_of(path, definition(path)))
-    try:
-        with open(os.path.join(directory(path), P.WS_LINKED)) as fh:
-            got = json.load(fh)
-        if not isinstance(got, list) or not all(isinstance(d, str) for d in got):
-            raise WsError("invalid linked workspaces")
-        for d in got:
-            needs.setdefault(d, None)
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as e:
-        raise WsError(f"cannot read linked workspaces in {directory(path)}: {e}") from None
-    needs.pop(path, None)
-    return needs
+    return dict.fromkeys(after_of(path, definition(path)))
 
 
 def traverse(roots, dependencies, *, ordered=True):
@@ -277,7 +242,7 @@ def cycle(path, w, db=None):
 
     def deps(node):
         if node == path:
-            return sorted(set(w["after"]) | set(w["linked"]), reverse=True)
+            return sorted(set(w["after"]), reverse=True)
         try:
             return list(waits_of(node, db))[::-1]
         except WsError:
@@ -286,7 +251,7 @@ def cycle(path, w, db=None):
     for _, ring in traverse((path,), deps):
         if ring and ring[0] == path:
             trail = " -> ".join([*ring, path])
-            raise WsError(f"after and links make a cycle ({trail}): none of them would ever be sent")
+            raise WsError(f"after dependencies make a cycle ({trail}): none of them would ever be sent")
 
 
 def left(d, n, tasks, relay, failed):
@@ -342,31 +307,20 @@ def mounted_copy(key):
     return f"{P.WS_COPIES}/{hashlib.sha256(key.encode()).hexdigest()}"
 
 
-def freeze(path, w, data, warnings=None, db=None):
+def freeze(path, w, data, db=None):
     """Resolve once, including the number of steps required from each external pipeline."""
     import spec as S
     cycle(path, w, db)
-    needs = {d: count(d, db) for d in sorted(set(w["after"]) | set(w["linked"]))}
+    needs = {d: count(d, db) for d in sorted(set(w["after"]))}
     steps = []
     for i in range(1, len(w["steps"]) + 1):
-        p = params_for(path, i, w["steps"], data, w["label"])
-        if "mounted" in w:
-            p["mounted"] = w["mounted"]
-            p["out"] = mounted_copy(p["key"])
+        p = params_for(path, i, w["steps"], w["mounted"], w["label"])
         try:
             sp = S.resolve(P.WS_RECIPE, p)
         except S.SpecError as e:
             raise WsError(f"step {i}: {e}") from None
         steps.append(sp)
-        if warnings is not None and sp.get("hours"):
-            import refill
-            opts, limits = refill.destinations(sp)
-            if not opts and limits:
-                name = f" ({p['name']})" if p.get("name") else ""
-                warnings.append(f"step {i}{name} {refill.long_why(sp, limits)}")
     plan = dict(steps=steps, needs=needs)
-    if "mounted" in w:
-        plan["mounted"] = True
     version = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:24]
     for sp in steps:
         sp["plan_id"] = version
@@ -426,13 +380,8 @@ def describe(nice, p):
     _, i = step_source(p["ws"], p["step"])
     bits = [f"step {i}/{p['n']}" + (f" ({p['name']})" if p.get("name") else ""), p["device"],
             f"env {','.join(p['env'])}" if p["env"] else "no env"]
-    if p.get("place") is not None:
-        bits.append(f"place {','.join(p['place']) or 'none'}")
-    for k, values in (("res", schema.resources(p.get("res") or {})), ("vars", p.get("vars"))):
-        if values:
-            bits.append(f"{k} " + ",".join(f"{n}={v}" for n, v in values.items()))
-    bits.append(f"out_gb {p['out_gb']}")
-    bits += [f"{k} {p[k]}" for k in ("progress", "quiet_min", "hours") if p.get(k)] + (["resumable"] if p.get("resumable") else [])
+    if p.get("res"):
+        bits.append("res " + ",".join(f"{n}={v}" for n, v in p["res"].items()))
     return f"{p['key']} (nice {nice}): {', '.join(bits)}; " + " && ".join(commands_of(p["cmd"]))
 
 
@@ -492,164 +441,13 @@ def next_spec(t):
         raise WsError(f"missing submitted plan for {path} step {i + 1}: restore its saved pipeline from backup")
     sp = plan["steps"][i]
     version = (t.get("spec") or {}).get("plan_id")
-    if sp["key"] != key_of(path, i + 1) or version and version != sp["plan_id"]:
+    if sp["key"] != key_of(path, i + 1) or not version or version != sp["plan_id"]:
         raise WsError(f"submitted plan changed for {path}, refusing to mix versions")
     return with_size(sp, size_of(root))
-
-
-def to_patch(path, sent, names=()):
-    """The workspace dir's files against what its step's copy was sent with (sent: proto.WS_SENT) -> (send {rel: [size, mtime ns]}: the
-    files whose version is not the one sent, only those under names (paths, or relative to the workspace dir) when given; gone: sent
-    files no longer here). A name that is no file or dir of the workspace, or a workspace that cannot be sent -> WsError."""
-    import ws_merge as W
-    try:
-        now = W.scan(path)
-    except (W.Unsent, OSError) as e:
-        raise WsError(str(e)) from None
-    have = {f[0]: f[1:] for f in sent.get("files") or []}
-    pick = set(now)
-    if names:
-        pick = set()
-        for n in names:
-            rels = [os.path.relpath(os.path.realpath(c), path) for c in ([n] if os.path.isabs(n) else [os.path.join(path, n), n])
-                    if os.path.exists(c)]
-            rel = next((r for r in rels if r != ".." and not r.startswith("../")), None)
-            hit = {r for r in now if rel in (".", r) or r.startswith(f"{rel}/")} if rel else set()
-            if not hit:
-                raise WsError(f"{n} is no file or dir of {path} (taskq's own {P.WS_DIR} is never sent)")
-            pick |= hit
-    return {r: now[r] for r in sorted(pick) if not W.same(now[r], have.get(r))}, sorted(set(have) - set(now))
-
-
-def patch(argv):
-    """taskq patch <dir> [file...] [-n]: send the files of a workspace changed since its step went out (or the named ones) into that step's
-    copy on its executor and record them as sent, so the copy comes back without side files for them."""
-    import argparse
-    import sys
-    import relay_remote as RM
-    import relay_store as ST
-    import taskq
-    import ws_merge as W
-    ap = argparse.ArgumentParser(prog="taskq patch", description="send the files of a workspace changed since its current step went "
-                                 "to an executor into that step's copy there (the copy then comes back without side files for them)")
-    ap.add_argument("dir", metavar="DIR|FILE.toml", help="the workspace directory or its active pipeline TOML")
-    ap.add_argument("files", nargs="*", help="only these files or dirs (paths, or relative to the workspace dir); default: every file "
-                    "changed since the step went out")
-    ap.add_argument("-n", "--dry-run", action="store_true", help="only show what would be sent")
-    a = ap.parse_args(argv)
-    if taskq.off_hub("patch"):
-        return P.EXIT["no_queue"]
-    target = os.path.realpath(a.dir)
-    path = directory(target)
-
-    def refuse(msg, rc=P.EXIT["refused"]):
-        print(f"taskq patch: {msg}", file=sys.stderr)
-        return rc
-    sent = W.read_sent(path)
-    if sent and "writable" in sent:
-        return refuse("mounted pipelines cannot be patched during execution")
-    if sent is None:
-        return refuse(f"no step of {path} is at an executor (no {P.WS_SENT}): nothing to patch")
-    try:
-        identity, step = step_source(path, sent["step"])
-    except (KeyError, ValueError):
-        return refuse(f"{path}: invalid step in {P.WS_SENT}")
-    if path != target and source(target) != identity:
-        return refuse(f"{target} has no copy on an executor; the current step belongs to {pipeline(identity)}")
-    key, to = key_of(identity, step), sent["to"]
-    rec = ST.keys_of(ST.load_state(), to).get(key)
-    if not rec or not rec.get("outs"):
-        return refuse(f"{key}: the hub has no record of its copy on {to} (back already, or not staged yet): nothing to patch")
-    try:
-        send, gone = to_patch(path, sent, a.files)
-        L = RM.conf(to)["label"]
-    except WsError as e:
-        return refuse(e, P.EXIT["spec_refused"])
-    except KeyError:
-        return refuse(f"{key} was sent to {to}, which is not in the machine table any more")
-    if gone and not a.files:
-        print(f"deleted here, left in the copy on {L}: {', '.join(gone)}")
-    if not send:
-        print(f"{key}: nothing to send, " + ("the named files are" if a.files else "every file is") + f" as sent to {L}")
-        return 0
-    why = RM.unreachable(to)
-    if why:
-        return refuse(f"{L} cannot be reached now ({why}); nothing sent", 1)
-    have = {f[0]: f[1:] for f in sent.get("files") or []}
-    out = rec["outs"][0]
-    args = dict(key=key, out=out, files=[[r, *e, have.get(r)] for r, e in send.items()])
-
-    def op(extra):
-        try:
-            return RM.op(to, "ws_patch", dict(args, **extra)), None
-        except RuntimeError as e:
-            old = isinstance(e, RM.OldBundle) or "usage: site_ops.py" in str(e)
-            return None, refuse(f"the code in use on {L} cannot patch a copy yet: try again after {L} switches to the current bundle "
-                                "(an executor switches when its workers are idle)" if old else e, 1)
-    chk, rc = op({})
-    if chk is None:
-        return rc
-    if chk["state"] is None:
-        return refuse(f"{key} is not in the {L} queue (staging it may not have ended): nothing sent")
-    if chk["state"] == P.S_DONE:
-        return refuse(f"{key} has finished on {L} and its copy comes back with a coming pass: nothing sent")
-    if chk.get("added") is None:
-        return refuse(f"{key}: cannot identify this step on {L}: try again after {L} switches to the current bundle", 1)
-    for r in chk["changed"]:
-        print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
-    todo = [f for f in args["files"] if f[0] not in chk["changed"] and f[0] not in chk["there"]]
-    where = f"{L}:{RM.root(to)}/{P.ROOT['data']}/{out}"
-    if a.dry_run:
-        print(f"{key}: would replace {len(todo)} files in its copy on {where}" + (" (running there)" if chk["state"] == P.S_CLAIMED else "")
-              + "".join(f"\n  {f[0]}" for f in todo) + "".join(f"\n  {r} (already there, only recorded as sent)" for r in chk["there"]))
-        return 0
-    if not todo and not chk["there"]:
-        return refuse(f"{key}: nothing sent")
-    res = dict(state=chk["state"], moved=[], changed=[], missing=[])
-    if todo:
-        try:
-            bad = RM.store_op("push", dict(to=to, files=[[f"{out}/{P.WS_IN}/{f[0]}", os.path.join(path, f[0])] for f in todo],
-                                           into="data", copy=True), timeout=P.MOVE_TIMEOUT)
-        except RuntimeError as e:
-            return refuse(f"sending to {L} failed, nothing replaced: {e}", 1)
-        if bad:
-            return refuse(f"{len(bad)} files did not reach {L} ({', '.join(bad[:3])}), nothing replaced: run taskq patch again", 1)
-        res, rc = op(dict(files=todo, apply=True, added=chk["added"]))
-        if res is None:
-            return rc
-        if res.get("refused"):
-            return refuse(f"{key}: the step finished, was removed or was replaced on {L} during the upload; nothing patched")
-    for r in res["changed"]:
-        print(f"{r}: changed in the copy on {L} since it was sent, not replaced")
-    for r in res["missing"]:
-        print(f"{r}: changed here while it was being sent, not replaced: run taskq patch again")
-    done = res["moved"] + chk["there"]
-    if done:
-        if W.read_sent(path) != sent:
-            return refuse(f"{key}: its copy came back or was sent again meanwhile; {P.WS_SENT} left as it is", 1)
-        have.update({r: send[r] for r in done})
-        try:
-            RM.store_op("sent", dict(sent, ws=path, expected=sent, files=[[r, *e] for r, e in sorted(have.items())]))
-        except RuntimeError as e:
-            return refuse(f"the copy on {L} has the files, but {P.WS_SENT} was not updated ({e}): run taskq patch again", 1)
-    if chk["there"]:
-        print(f"{key}: already in its copy on {L}, now recorded as sent: {', '.join(chk['there'])}")
-    if res["moved"]:
-        print(f"{key}: replaced {len(res['moved'])} files in its copy on {where}" + "".join(f"\n  {r}" for r in res["moved"]))
-        import events
-        events.add("ws", f"taskq patch: replaced {len(res['moved'])} files in the copy on {L}: {', '.join(res['moved'][:10])}", key=key, site=to)
-    if res["moved"] and res["state"] == P.S_CLAIMED:
-        print(f"warning: {key} is running on {L}: what it has read already stays the old version; to start it again with these files: "
-              f"taskq stop {key}, and once it shows stopped, taskq resume {key}", file=sys.stderr)
-    elif done and res["state"] == P.S_FAILED:
-        print(f"{key} failed on {L}: taskq retry {key} runs it again now with these files")
-    return 1 if res["missing"] else P.EXIT["refused"] if res["changed"] or chk["changed"] else 0
 
 
 def main(argv):
     if argv[:1] == ["submit"]:
         return submit(argv[1:])
-    if argv[:1] == ["patch"]:
-        return patch(argv[1:])
     print(__doc__.strip())
     return 2

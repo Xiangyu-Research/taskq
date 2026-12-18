@@ -80,7 +80,6 @@ r = subprocess.run([TQ, "submit", W], capture_output=True, text=True, env=CLI)
 os.makedirs(os.path.join(W, os.path.dirname(ws.done_rel(1))), exist_ok=True)
 open(os.path.join(W, ws.done_rel(1)), "w").close()
 advance.run(snap())
-ws.put_linked(W, [os.path.join(OLD, "proj", "w0")])
 d = db()
 with D.tx(d):
     d.execute("INSERT INTO progress(t, key, state) VALUES(?, ?, 'done')", (time.time(), K1))
@@ -98,7 +97,7 @@ before = (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt")))
 rc, out = run(OLD, NEW)
 ok(f"dry run: lists each table, the link record and the link, changes nothing ({rc} {out})",
    rc == 0 and "would change" in out and "hub database task: 2 rows" in out and "progress: 1 rows" in out
-   and "intent: 1 rows" in out and "mark: 1 rows" in out and f"link records ({P.WS_LINKED}): 1" in out
+   and "intent: 1 rows" in out and "mark: 1 rows" in out
    and "links in workspaces re-pointed: 1" in out
    and before == (keys("task"), os.readlink(os.path.join(W, "sub", "abs.txt"))))
 for args in ((OLD, OLD), ("rel", NEW), (OLD, os.path.join(OLD, "x")), ("/", NEW)):
@@ -164,15 +163,6 @@ rc, out = run(OLD, NEW, "--apply")
 ok("a partially moved queued workspace is rejected before any database edit",
    rc == P.EXIT["refused"] and "has not moved" in out and keys("task") == sorted(before[0] + [ordinary]))
 os.rename(saved_subdir, W2)
-linked = os.path.join(W2, P.WS_LINKED)
-original_linked = open(linked, encoding="utf-8").read()
-with open(linked, "w") as f:
-    f.write("{")
-rc, out = run(OLD, NEW, "--apply")
-ok("invalid linked-workspace metadata is not reported as an empty scan",
-   rc == P.EXIT["refused"] and "nothing changed" in out and keys("task") == sorted(before[0] + [ordinary]))
-with open(linked, "w") as f:
-    f.write(original_linked)
 interrupt = """
 import sys
 from unittest.mock import patch
@@ -219,7 +209,6 @@ ok("--apply: the absolute link points under NEW, the relative one is untouched",
    os.readlink(os.path.join(W2, "sub", "abs.txt")) == os.path.join(NEW, "inputs", "in.txt")
    and os.readlink(os.path.join(W2, "sub", "rel.txt")) == "../../../inputs/in.txt"
    and open(os.path.join(W2, "sub", "abs.txt")).read() == "x")
-ok("--apply: the link record names NEW", json.load(open(os.path.join(W2, P.WS_LINKED))) == [os.path.join(NEW, "proj", "w0")])
 ok("moved: step 1 reads as done, advance queues nothing again",
    q[N1]["state"] == "done" and advance.run(snap()) == ([], {}) and sorted(queue()) == [N1, N2])
 r = subprocess.run([TQ, "show", N1], capture_output=True, text=True, env=CLI)

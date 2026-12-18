@@ -6,12 +6,10 @@
   spec.py collect --json < input.json machine-local collect() (cross-version reads use it): input {"specs": [spec...], "root": data dir
                                      (optional, as done), "wait": seconds (optional, default COLLECT_WAIT)}; output one @@JSON line
                                      {"version": ..., "tasks", "seglogs"[, "stuck", "errors"]}
-A k=v value starting with [ or { is read as JSON (e.g. done='["a","b|c"]'); everything else is a string.
 """
 import bisect
 import fnmatch
 import glob
-import itertools
 import json
 import math
 import os
@@ -57,16 +55,6 @@ _REF = re.compile(r"(?<!\$)\{(\w+)(:q)?\}")  # {name} puts the value in as is, {
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # an env var name in vars (it becomes a shell variable)
 
 
-def combinations(each):
-    """Yield parameter combinations in declaration order, including one empty combination for a single task."""
-    for values in itertools.product(*each.values()):
-        yield dict(zip(each, values))
-
-
-def list_names(each):
-    return {f"{k}_list": " ".join(map(str, vs)) for k, vs in each.items()}
-
-
 def fill(v, names, keep=BUILTIN):
     """Replace {name} with its value and {name:q} with its value shell-quoted (one shell word whatever it holds); lists and dicts
     recursively. ${X} belongs to the shell and is left alone; names in keep stay as they are. If the whole value is one {name} and
@@ -96,74 +84,26 @@ def resolve(recipe, params, exp=None):
     import copy
     if recipe != P.WS_RECIPE or exp is not None:
         raise SpecError("only workspace steps can be submitted")
-    required = schema.REQUIRED
-    r = dict(params=dict(key=required, ws=required, step=required, n=required, cmd=required,
-                         env=required, out=required, done=required, label=None, name=None, mounted=None),
-             key="{key}", env="{env}", cmd="{cmd}", out="{out}", done="{done}", ws="{ws}", log=None)
-    fields = list(schema.SPEC_FIELDS)
-    over = {k: v for k, v in params.items() if k in fields and k not in r["params"]}
-    p = {k: v for k, v in r["params"].items()}
-    extra = [k for k in params if k not in p and k not in over]
-    taken = sorted(set(params) & set(BUILTIN))
-    if taken:
-        raise SpecError(f"a param cannot be named {', '.join(taken)} ({{{taken[0]}}} is expanded per executor; write inputs in inputs)")
-    if extra:
-        raise SpecError(f"recipe {recipe} has no params {', '.join(extra)} (have: {', '.join(p)}; a param named after a field sets it)")
-    p.update({k: v for k, v in params.items() if k not in over})
-    missing = [k for k, v in p.items() if v is required]
+    required = {"key", "ws", "step", "n", "cmd", "env", "out", "done", "mounted"}
+    missing = required - params.keys()
     if missing:
-        raise SpecError(f"recipe {recipe} is missing params {', '.join(missing)}")
-    p = {k: (str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in p.items()}
-    p = fill_params(p)  # a default referring to another param (e.g. model)
-    s = {}
-    for k in fields:
-        if k not in r and schema.SPEC_FIELDS[k][1] is schema.REQUIRED:
-            raise SpecError(f"recipe {recipe} is missing field {k}")
-        v = copy.deepcopy(r[k] if k in r else schema.SPEC_FIELDS[k][1])
-        if k in over:
-            v = {**v, **over[k]} if isinstance(v, dict) and isinstance(over[k], dict) else over[k]
-        s[k] = fill(v, p)
+        raise SpecError(f"missing workspace fields: {', '.join(sorted(missing))}")
+    extra = params.keys() - schema.SPEC_FIELDS.keys() - {"n", "name", "label", "mounted"}
+    if extra:
+        raise SpecError(f"unknown workspace fields: {', '.join(sorted(extra))}")
+    s = {k: copy.deepcopy(params.get(k, default)) for k, (_, default, _) in schema.SPEC_FIELDS.items()}
+    # The step token lives in params, not in the worker's progress reader.
+    s["step"] = None
+    s["log"] = params.get("log")
     if s["place"] is not None:
         if not schema.is_strs(s["place"]):
             raise SpecError(f"place must name executors: {s['place']!r}")
         s["place"] = schema.strings(s["place"])
     _check(s)
-    s.update(recipe=recipe, params={k: v for k, v in params.items()}, exp=exp, names=p)
+    s.update(recipe=P.WS_RECIPE, params=dict(params), exp=None)
+    check_pipeline(s)
     _size_ok(sendable(s))
     return s
-
-
-def refs(v, raw=False):
-    """Template names in v (str, list or dict) -> list; raw: only those put in as is ({name}, not {name:q})."""
-    if isinstance(v, str):
-        return [m.group(1) for m in _REF.finditer(v) if not (raw and m.group(2))]
-    if isinstance(v, (list, tuple)):
-        return [n for x in v for n in refs(x, raw)]
-    if isinstance(v, dict):
-        return [n for x in v.values() for n in refs(x, raw)]
-    return []
-
-
-def fill_params(p):
-    """Params whose values refer to other params ({name}, e.g. a default model="{ds}/{variant}") -> every value filled once, from the
-    filled values of the params it names; text filled in is never read as a template again (a quoted {x:q} stays quoted). Params that
-    refer to each other in a loop -> SpecError."""
-    out, busy = {}, []
-
-    def get(k):
-        if k in out:
-            return
-        if k in busy:
-            raise SpecError(f"params refer to each other in a loop: {' -> '.join(busy[busy.index(k):] + [k])}")
-        busy.append(k)
-        for n in refs(p[k]):
-            if n in p:
-                get(n)
-        out[k] = fill(p[k], {**p, **out})
-        busy.pop()
-    for k in p:
-        get(k)
-    return {k: out[k] for k in p}
 
 
 def _size_ok(sent):
@@ -256,9 +196,9 @@ def _check(s, progress=True):
 
 
 def _resources(raw):
-    """Validate old GPU hints on input. Only actual requirements enter the execution spec."""
+    """Normalize the declared requirements and reject unknown keys."""
     res = dict(raw)
-    if set(res).difference(schema.RESOURCE_KEYS, ("gpus", "wait_gpu")):
+    if set(res).difference(schema.RESOURCE_KEYS):
         raise SpecError(f"res may only hold {', '.join(schema.RESOURCE_KEYS)}: {res!r}")
     for k, v in res.items():
         if v is None:
@@ -274,9 +214,7 @@ def _resources(raw):
             raise SpecError(f"res.{k} must be a number: {v!r}") from None
         if not 0 <= res[k] < math.inf or (isinstance(v, float) and res[k] != v):
             raise SpecError(f"invalid res.{k}: {v!r}")
-    if (res.get("gpus") or 0) > 1:
-        raise SpecError(f"res.gpus is at most 1 (a worker gives each task one GPU): {res['gpus']!r}")
-    return schema.resources(res)
+    return res
 
 
 def _check_run(s):
@@ -318,10 +256,9 @@ def kind_of(s):
 
 
 def places(s, available):
-    """Order available machines by the submitted step. An explicit empty list permits no machine."""
-    order, allowed = s.get("step_place"), s.get("place")
-    names = available if order is None else [n for n in order if n in available]
-    return [n for n in names if allowed is None or n in allowed]
+    """Apply the Hub's placement restriction in machine order."""
+    allowed = s.get("place")
+    return [n for n in available if allowed is None or n in allowed]
 
 
 def envs_of(s):
@@ -363,26 +300,6 @@ def fits(res, cpus=None, mem_mb_=None, gpu_mem=None):
             ("gpu_mem", res.get("gpu_mem"), gpu_mem, " GB GPU memory")]
     short = [f"{k} needs {n}{u}, only {h}" for k, n, h, u in need if n is not None and h is not None and n > h]
     return not short, "; ".join(short)
-
-
-def parse_kv(args):
-    out = {}
-    for a in args:
-        if "=" not in a:
-            raise SpecError(f"a param must be written k=v: {a}")
-        k, v = a.split("=", 1)
-        out[k] = v
-        if v[:1] in ("[", "{"):
-            try:
-                out[k] = json.loads(v)
-            except ValueError:
-                pass
-    return out
-
-
-def kv_args(recipe, params):
-    """recipe + params -> command-line args (run_task.sh <recipe> k=v...)."""
-    return [recipe] + [f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}" for k, v in params.items()]
 
 
 def expand(v, data, repo=REPO):
@@ -975,7 +892,7 @@ def seg_logs(root, specs=()):
 
 # ---------------- looking up tasks ----------------
 SENT_REQUIRED = frozenset(("key", "cmd", "out", "done", "inputs", "res", "vars"))
-SENT_DROP = ("archive", "place", "step_place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
+SENT_DROP = ("archive", "place", "plan_id", "names", "exp")  # fields only meaningful on the hub: allowed executors, names used for expansion, experiment id
 
 
 def sendable(s):
@@ -991,12 +908,29 @@ def from_sent(text):
         raise SpecError(f"the spec is not a JSON object: {e}")
     if not isinstance(s, dict):
         raise SpecError(f"the spec is not a JSON object: {s!r:.80}")
-    check_sent(s)
+    check_fields(s)
+    if s.get("ws"):
+        check_pipeline(s)
     _size_ok(sendable(s))
     return s
 
 
-def check_sent(s):
+def check_pipeline(s):
+    import mounted
+    params = s.get("params")
+    if not isinstance(params, dict):
+        raise SpecError("missing pipeline parameters")
+    removed = {"step_place", "archive", "pick", "verify", "workflow", "gather", "after", "gpus", "wait_gpu"}
+    invalid = removed.intersection(s.keys() | params.keys())
+    if invalid:
+        raise SpecError(f"unsupported pipeline fields: {', '.join(sorted(invalid))}")
+    try:
+        mounted.config(s)
+    except ValueError as e:
+        raise SpecError(str(e)) from None
+
+
+def check_fields(s):
     """Validate decoded fields. At submission and on receipt, from_sent also checks the wire size."""
     miss = sorted(SENT_REQUIRED - s.keys())
     if miss:

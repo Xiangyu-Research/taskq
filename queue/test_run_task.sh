@@ -159,19 +159,20 @@ SPW=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])
 import spec, ws
 st = [dict(cmd=["pwd > where.txt", "rm gone.txt", "echo {data} > made.txt"], env=["base"], device="cpu")]
-print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsx", 1, st, sys.argv[2]))))' "$HERE" "$T")
-mkdir -p "$T/abs/nowhere/wsx" && touch "$T/abs/nowhere/wsx/gone.txt"
+print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsx", 1, st, dict(virtual=False, mounts=[])))))' "$HERE" "$T")
+W=$T/$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["out"])' "$SPW")
+mkdir -p "$W" && touch "$W/gone.txt"
 $R --spec "$SPW" > /dev/null; rc=$?
-W=$T/abs/nowhere/wsx
 check "workspace step: runs its commands in its copy (TASK_OUT), not the repo; the done marker in the copy" \
   "(( rc == 0 )) && [[ \$(cat $W/where.txt) == $W && ! -e $W/gone.txt && -e $W/.taskq/done/1 && \$(cat $W/made.txt) == '{data}' ]]"
 SPW2=$(python3 -c 'import json, sys
 sys.path.insert(0, sys.argv[1])
 import spec, ws
 st = [dict(cmd=["echo \"${DEMO_FAST:-none}/${DEMO_UNSET:-none}/${DEMO_ACTIVE_VENV:-none}/$MINE/$WHERE\" > seen.txt"], env=[], device="cpu", vars={"MINE": "x y", "WHERE": "{data}/w"})]
-print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsy", 1, st, sys.argv[2]))))' "$HERE" "$T")
-mkdir -p "$T/abs/nowhere/wsy"
+print(json.dumps(spec.resolve("ws", ws.params_for("/nowhere/wsy", 1, st, dict(virtual=False, mounts=[])))))' "$HERE" "$T")
+W=$T/$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["out"])' "$SPW2")
+mkdir -p "$W"
 env -u DEMO_FAST -u DEMO_FAST_LOADER -u DEMO_ACTIVE_VENV DEMO_UNSET=job TASKQ_MACHINE=site-res $R --spec "$SPW2" > /dev/null; rc=$?
 check "workspace step on a machine with task_vars and task_unset: neither applies, its own vars ({data} expanded), no env: nothing activated" \
-  "(( rc == 0 )) && [[ \$(cat $T/abs/nowhere/wsy/seen.txt) == 'none/job/none/x y/$T/w' ]]"
+  "(( rc == 0 )) && [[ \$(cat $W/seen.txt) == 'none/job/none/x y/$T/w' ]]"
 (( ok )) && echo "all pass" || { echo "failed"; exit 1; }

@@ -335,7 +335,7 @@ def spec_of(t):
     try:
         if _DB and isinstance(frozen, dict):
             s = frozen.copy()
-            S.check_sent(s)
+            S.check_fields(s)
         else:
             k = json.dumps(frozen or [t.get("recipe"), t.get("params"), t.get("exp")], sort_keys=True)
             if k not in _specs:
@@ -1169,6 +1169,7 @@ def add_tasks(new, *, update_only=False, partial=False, dry_run=False):
             step = _resolve_new(t)
             if t.get("recipe") != proto.WS_RECIPE or step.get("recipe") != proto.WS_RECIPE or not step.get("ws") or t.get("exp"):
                 raise S.SpecError("only workspace steps are accepted")
+            S.check_pipeline(step)
             pairs.append((t, step))
         except S.SpecError as e:
             if not (partial or update_only):

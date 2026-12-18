@@ -14,6 +14,7 @@ import proto as P  # noqa: E402
 import taskq  # noqa: E402
 import ws  # noqa: E402
 import pipeline  # noqa: E402
+import spec  # noqa: E402
 
 m = cfg.mtab()
 m.MACHINES[m.hub()]["data"] = str(data)
@@ -69,6 +70,25 @@ assert "0/2" in ws.wait_reasons([key], tasks, set())[key]
 plan = ws.saved(str(one))
 assert plan["steps"][0]["res"] == {"mem": "16G", "gpu_mem": 8}
 assert plan["steps"][1]["device"] == "cpu"
+step = plan["steps"][0]
+no_mounts = {k: v for k, v in step["params"].items() if k != "mounted"}
+for incorrect in (no_mounts, dict(no_mounts, mounted={"virtual": 0, "mounts": []}),
+                  dict(no_mounts, mounted={"virtual": False, "mounts": [], "linked": []}),
+                  *(dict(step["params"], **{k: True}) for k in ("gpus", "wait_gpu", "workflow", "step_place", "pick"))):
+    invalid = dict(step, params=incorrect)
+    try:
+        spec.from_sent(spec.sendable(invalid))
+    except spec.SpecError:
+        pass
+    else:
+        raise AssertionError(incorrect)
+    try:
+        taskq.add_tasks([dict(recipe=P.WS_RECIPE, resolved=invalid, nice=50)], dry_run=True)
+    except spec.SpecError:
+        pass
+    else:
+        raise AssertionError(incorrect)
+fixture.ok("Hub and executor reject removed fields, implicit copies and malformed mounts", True)
 assert not (data / "outputs").exists()
 assert len(ws.saved(str(two))["needs"]) == 1
 fixture.ok("batch validation, deferred mounts, resource mapping, ordered steps and cross-pipeline dependency", True)

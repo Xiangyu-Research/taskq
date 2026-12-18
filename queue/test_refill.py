@@ -35,8 +35,6 @@ def site(name, room, **kw):
 
 
 def ctq(key, nice=50, order=1, **sp):
-    if sp.get("step"):
-        sp["step_place"] = {"infer": ["site-slurm", "site-res"], "p1": ["site-slurm"]}.get(sp["step"])
     return dict(tq(key, nice, order, skipped_by=sp.pop("skipped_by", ())), spec=dict(dict(key=key, env="base"), **sp))
 
 
@@ -48,15 +46,8 @@ def pick(tasks, sites, **kw):
 
 ok("places: a step with no entry = executors with this worker kind, in machine-table order", R.places({}) == ["site-res", "site-slurm", "site-slurm2"])
 ok("places: CPU-only goes only to executors with CPU workers", R.places(dict(device="cpu")) == ["site-res"])
-ok("places: the submitted step preference is followed (infer: slurm first)", R.places(dict(step="infer", step_place=["site-slurm", "site-res"])) == ["site-slurm", "site-res"])
-ok("places: then intersected with the spec's place", R.places(dict(step="infer", step_place=["site-slurm", "site-res"], place=["site-res"])) == ["site-res"])
-ok("places: a submitted preference takes precedence over any later table edit",
-   R.places(dict(step="infer", step_place=["site-slurm2"])) == ["site-slurm2"])
-ok("place filters available machines in their order, step_place sets preference, empty intersections never fall back",
-   R.places(dict(place=["site-slurm", "site-res"])) == ["site-res", "site-slurm"]
-   and R.places(dict(place=["site-res", "site-slurm"], step_place=["site-slurm", "site-res"])) == ["site-slurm", "site-res"]
-   and not R.places(dict(place=["site-res"], step_place=["site-slurm"]))
-   and not R.places(dict(place=[])) and not R.places(dict(step_place=[])))
+ok("place filters in machine order and an empty allowlist cannot run",
+   R.places(dict(place=["site-slurm", "site-res"])) == ["site-res", "site-slurm"] and not R.places(dict(place=[])))
 cmd = dict(cmd="true", key="cmd/test", env="base", out="cmd/test", done="done")
 for place in ("site-slurm2", ["site-slurm2"]):
     from testdata.sample import step
@@ -84,7 +75,7 @@ got, res = pick([ctq("s/1", skipped_by=["site-res"])], [site("site-res", dict(gp
 ok("skipped by one: send to another that can take it", got == {"s/1": "site-slurm"})
 got, res = pick([ctq("s/2", skipped_by=["site-res", "site-slurm", "site-slurm2"])], [site("site-res", dict(gpu=1))])
 ok("every candidate skipped it: not sent, recorded as skipped (relay alerts)", got == {} and res["blocked"] == {"s/2": "skipped"})
-got, res = pick([ctq("s/3", step="p1", skipped_by=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
+got, res = pick([ctq("s/3", place=["site-slurm"], skipped_by=["site-slurm"])], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))])
 ok("its step's place allows one only and it skipped: also skipped, do not go elsewhere", got == {} and res["blocked"] == {"s/3": "skipped"})
 ts = [ctq("h/1", order=2), ctq("h/2", order=1)]
 got, res = pick(ts, [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"h/1": ["site-slurm"]})
@@ -117,7 +108,7 @@ ok("hours above every allowed executor's job time limit: not sent, why names the
 got, _ = pick([ctq("l/3", hours=80, resumable=True, place=["site-slurm"]), ctq("l/4", hours=80, resume=["ckpt*"], place=["site-slurm2"]),
                ctq("l/5", hours=70, place=["site-slurm"])], three())
 ok("resumable (or resume set), or hours within the limit: sent as usual", got == {"l/3": "site-slurm", "l/4": "site-slurm2", "l/5": "site-slurm"})
-got, res = pick([ctq("o/3", step="p1")], [site("site-res", dict(gpu=1))], only={"o/3": dict(to="site-res", restart=False)})
+got, res = pick([ctq("o/3", place=["site-slurm"])], [site("site-res", dict(gpu=1))], only={"o/3": dict(to="site-res", restart=False)})
 ok("only, an executor its step's place does not allow: not sent, say so", got == {} and res["why"]["o/3"].startswith("moved to site-res, which cannot take it"))
 got, _ = pick([ctq("o/4")], [site("site-res", dict(gpu=1)), site("site-slurm", dict(gpu=1))], held={"o/4": ["site-slurm"]},
               only={"o/4": dict(to="site-res", restart=True)})

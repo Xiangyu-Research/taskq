@@ -103,7 +103,7 @@ ok(f"every TIMINGS constant is named in the READMEs, not named: {sorted(set(prot
 
 # ---------------- exit-code table ----------------
 
-EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq submit`": ["spec_refused", "refused", "ws_done"], "`taskq patch`": ["spec_refused", "refused"],
+EXIT_ROWS = {"`taskq` itself": ["no_queue"], "`taskq submit`": ["spec_refused", "refused", "ws_done"],
              "`taskq rm`": ["refused", "gone"], "`taskq worker next`": ["next_ok", "nothing", "wait", "paused"],
              "`taskq worker beat --strict`": ["lost"], "`queue/run_task.sh`": [k for k in proto.EXIT if k.startswith("run_")],
              "`queue/spec.py done`": [k for k in proto.EXIT if k.startswith("done_")], "`taskq internal pass`": ["pass_busy"],

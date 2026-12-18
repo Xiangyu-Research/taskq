@@ -88,31 +88,12 @@ _TIME = {
 }
 
 
-def time_params(step):
-    """Step limits carried into both workspace and experiment submissions."""
-    return {k: step[k] for k in _TIME if step.get(k) is not None and step.get(k) is not False}
-
-
 def output_dirs(sp):
     """The main output followed by the extra directories returned with it."""
     also = (sp.get("fetch") or {}).get("also") or []
     return [os.path.normpath(o.strip("/")) for o in [sp["out"], *also]]
 
 
-def resources(res):
-    """Execution requirements of a validated spec. Device selects the worker. Old GPU hints survive only in the original params."""
-    out = dict(res)
-    out.pop("wait_gpu", None)
-    if out.get("gpus") in (None, 0, 1, "0", "1"):
-        out.pop("gpus", None)
-    return out
-
-
-# ---------------- experiment table (each module in .taskq.toml's experiments: EXPERIMENTS, FINAL) ----------------
-# ---------------- frozen workspace step ----------------
-# Fields of a recipe other than params (RECIPE_KEYS); all may use {param}, plus {data} (the executor's data dir) and {repo} (the
-# project in the bundle). A task param named after a field sets that field (dicts merge, everything else is replaced). A recipe that
-# omits a field takes the default here.
 SPEC_FIELDS = {
     "key": ("str", REQUIRED, "task name (queue, claims, ledger all use it; must be unique): parts separated by /, none empty, . or ..; no spaces; not starting with -"),
     "env": ("strs", REQUIRED, "env name (each machine's envs; several comma-separated or a list)"),
@@ -136,10 +117,9 @@ SPEC_FIELDS = {
     "device": _DEVICE,
     "step": ("str?", None, "experiment step name, None for training"),
     "out_gb": _OUT_GB,
-    "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and the whole copy comes back to the workspace dir"),
+    "ws": ("str?", None, "workspace step (queue/ws.py): the workspace dir on the hub; the command runs in its copy at out, and only rw mounts are synchronized"),
     **_TIME,
 }
-RECIPE_KEYS = ("params",)
 
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
 PIPELINE_FIELDS = {

@@ -44,7 +44,7 @@ ok("command: missing cmd is an error", raises(lambda: step({"key": "a", "env": "
 
 # ---------------- common spec fields ----------------
 G = dict(key="guest/x", cmd="python3 t.py", env="base", out="guest/x", done="DONE", log="train.log")
-g = step(dict(G, inputs="guest/in", res={"gpus": "1", "mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
+g = step(dict(G, inputs="guest/in", res={"mem": "16G"}, resume="ckpt_*.pt", progress="progress_json"))
 ok("spec: inputs and resume become lists, device alone selects GPU", g["inputs"] == ["guest/in"]
    and g["device"] == "gpu" and g["res"] == {"mem": "16G"} and g["resume"] == ["ckpt_*.pt"])
 g0 = step(G)
@@ -52,7 +52,7 @@ ok("a new task cannot request an individual backup", raises(lambda: step(dict(G,
 ok("spec: command sends its inputs whole and checks only done markers (no pick, no verify), needs a GPU, empty res, no checkpoint, no archive, any machine",
    "pick" not in g0 and "verify" not in g0 and g0["trained"] == [] and g0["device"] == "gpu" and g0["res"] == {} and g0["resume"] is None and "archive" not in g0
    and g0["place"] is None and g0["inputs"] == [])
-p = S.parse_kv(["env=base, alt"])
+p = {"env": "base, alt"}
 sent = S.sendable(step({**G, **p}))
 ok("comma-separated env names reach the worker in order",
    sent["env"] == ["base", "alt"] and S.envs_of(S.from_sent({**sent, **p})) == ["base", "alt"])
@@ -82,11 +82,10 @@ ok("fits: unstated items are not checked; CPU, memory or GPU memory over the lim
    and not S.fits({"cpus": 64}, cpus=16)[0] and not S.fits({"mem": "200G"}, mem_mb_=64 * 1024)[0]
    and not S.fits({"gpu_mem": 40}, gpu_mem=32)[0] and S.fits({"cpus": 8, "mem": "32G", "gpu_mem": 20}, 16, 64 * 1024, 80)[0]
    and S.mem_mb("2T") == 2 * 1024 ** 2)
-legacy = {"wait_gpu": "120", "gpus": 1, "cpus": "2"}
-w = step(dict(G, device="cpu", res=legacy))
-ok("legacy GPU hints are kept in submitted params only, preserving device and other requirements",
-   w["res"] == {"cpus": 2} and w["device"] == "cpu" and w["params"]["res"] == legacy
-   and "WAIT_GPU" not in S.shell_lines(w, "/d") and S.from_sent(dict(S.sendable(w), res=legacy)) == S.sendable(w))
+for removed in ("wait_gpu", "gpus"):
+    bad = {removed: 1}
+    ok(f"reject removed {removed} on submission and receipt",
+       raises(lambda: step(dict(G, res=bad))) and raises(lambda: S.from_sent(dict(S.sendable(g), res=bad))))
 valid = step(dict(G, key="D101_alpha/V-save.n4+x/0", out="guest/x/", done=["sub/DONE|ALT"],
                                   fetch={"extra": ["*.json"], "also": ["guest/y"]}, out_gb="5"))
 ok("valid key, relative paths and numeric text survive the round trip", S.from_sent(S.sendable(valid)) == S.sendable(valid)
@@ -360,12 +359,6 @@ def broken_stat(p, *a, **k):
 os.stat = broken_stat
 ok("result dir unreadable (BeeGFS down, errno 70): error", oserr(lambda: S.is_done(s, root)))
 os.stat = real_stat
-
-# ---------------- command-line args round-trip ----------------
-args = S.kv_args("command", {"key": "a", "done": ["x", "y|z"]})
-ok("kv_args -> parse_kv round-trips (lists as JSON)", S.parse_kv(args[1:]) == {"key": "a", "done": ["x", "y|z"]})
-args = S.kv_args("command", {"key": "{ds}_r25", "tag": "[draft", "e": ""})
-ok("a value starting with { or [ that is not JSON stays text", S.parse_kv(args[1:]) == {"key": "{ds}_r25", "tag": "[draft", "e": ""})
 
 # ---------------- outputs (out, done, fetch are interpreted only here) ----------------
 o = S.outputs(dict(key="a/b/0", out="/res/a//b/", done="x|y", fetch=dict(also=["pred/a/"], exclude=["big.pth"], extra=["*.json"]),

@@ -30,7 +30,7 @@ ok("task identity and repeated command live only on the row, supplemental and ov
    and values["params"] == dict(metrics=params["metrics"], device="cpu"))
 with patch.object(spec, "resolve", side_effect=AssertionError("reloaded recipe")), patch.dict(schema.SPEC_FIELDS, {}, clear=True):
     got = store.read_tasks(keys=[s["key"]])[0][0]
-want = dict(task, spec=dict(s, res=dict(cpus=3)))
+want = dict(task, spec=s)
 ok("explicit null, nested bool, defaults and original GPU parameters survive independently of schema",
    got == want and got["spec"]["vars"]["flag"] is True and got["params"]["vars"]["flag"] == 1
    and s["res"] == submitted["res"])
