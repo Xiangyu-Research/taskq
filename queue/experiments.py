@@ -268,12 +268,11 @@ def experiment(eid):
 
 
 def resolve_task(recipe, params, exp=None):
-    """A queued task (recipe, params, owning experiment) -> spec. When it belongs to an experiment, the fields its params set (e.g.
-    metrics) are added from the current table. Its experiment missing while the tables have errors -> SpecError (it may be an experiment left out, whose
-    fields would change the spec): this task is not resolved, the others are."""
+    """Resolve a recipe and its owning experiment. Legacy rows omit experiment fields such as inputs and metrics.
+    Even an error-free table can predate the submission, so a named experiment must always be present."""
     e = experiment(exp) if exp else None
-    if exp and e is None and errors():
-        raise _missing(f"experiment {exp} of this task is not in the experiment tables")
+    if exp and e is None:
+        raise _missing(f"experiment {exp} of this task is not in the experiment tables; restore its definition before retrying")
     s = spec.resolve(recipe, {**((e or {}).get("fields") or {}), **params}, exp=exp)
     if s.get("step") and not s.get("ws") and "pending" not in _cache:
         s["step_place"] = place_of(s["step"])
@@ -349,7 +348,7 @@ def _same_work(a, b):
     return work(a) == work(b)
 
 
-def register_plan(db, plan, dry=False):
+def register_plan(db, plan, dry=False, *, legacy_sources=()):
     """Merge under the queue transaction. A repeated submission cannot change what an existing step does; its priority
     (the table's nice) and the inputs and dependencies of cross-experiment summaries can change.
     Only conflicts involving a step this submission adds or changes are refused."""
@@ -399,7 +398,10 @@ def register_plan(db, plan, dry=False):
     # ownership map inside the same transaction that publishes the plan and queue.
     from flow.compile import overlaps
     from flow.model import Instance
-    conflicts = [c for c in overlaps({k: Instance(**node) for k, node in plan["nodes"].items()}) if touched & set(c[1])]
+    # On first import retain the compiler's exception for two existing, independent queue entries.
+    # A new submission or an existing plan always gets the full ownership check.
+    instances = {k: Instance(**node) for k, node in plan["nodes"].items()}
+    conflicts = [c for c in overlaps(instances, legacy_sources if old is None else ()) if touched & set(c[1])]
     if conflicts:
         raise spec.SpecError(conflicts[0][0])
     if not dry:

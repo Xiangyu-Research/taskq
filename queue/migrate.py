@@ -187,14 +187,26 @@ def freeze_tasks(apply):
         if not apply:
             stack.callback(db.close)
         tasks = taskq.read_tasks()
-        plan = None if D.get_meta(db, E.PLAN) is not None else E.compile_plan(queue_tasks=tasks)
         pending = {}
         for t in tasks:
             if not t.get("spec") and not t.get("resolved"):
                 sp = taskq.spec_of(t)
                 if not sp:
                     raise Stop(f"{t['key']}: {t.get('bad', 'cannot resolve task')}")
+                if t.get("exp"):
+                    # A changed expansion can leave the old key as an independent source without its consumers.
+                    source = E.tasks().get(t["key"])
+                    # Preserve per-task placement overrides. Compare resolved dependencies, not raw recipe templates.
+                    if (not source or source["exp"] != t["exp"] or source["recipe"] != t["recipe"]
+                            or any(source["spec"].get(field) != sp.get(field) for field in ("inputs", "metrics"))):
+                        raise Stop(f"{t['key']}: restore the matching definition of experiment {t['exp']} before migrating")
                 pending[t["key"]] = dict(t, spec=sp)
+        plan = None if D.get_meta(db, E.PLAN) is not None else E.compile_plan(queue_tasks=tasks)
+        if plan:
+            independent = {t["key"] for t in tasks if not t.get("exp")}
+            legacy_sources = {k for k, node in plan["nodes"].items()
+                              if k in independent and node["scope"] == "source" and not node["exp"]}
+            E.register_plan(db, plan, dry=True, legacy_sources=legacy_sources)
         paths, errors = ws.freeze_existing(tasks, db, dry=True)
         if errors:
             raise Stop(f"{len(errors)} workspace plans unavailable: " + "; ".join(f"{p}: {v}" for p, v in list(errors.items())[:5]))
@@ -208,7 +220,7 @@ def freeze_tasks(apply):
             if tasks != taskq.read_tasks() or claimed != store.claim_names():
                 raise Stop("queue changed during the audit, retry --tasks")
             if plan:
-                E.register_plan(db, plan)
+                E.register_plan(db, plan, legacy_sources=legacy_sources)
                 db.execute("DELETE FROM meta WHERE k='exp_nice'")
             _, errors = ws.freeze_existing(tasks, db)
             if errors:

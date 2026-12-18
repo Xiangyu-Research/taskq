@@ -46,8 +46,9 @@ ok("status (the hub's summary): machines and progress per step", r.returncode ==
 r = tq("show", "count/small/0", "--spec")
 ok("show: the command is filled from the recipe", r.returncode == 0 and "bash bin/count.sh 100 {data}/results/small/seed_0" in r.stdout)
 r = tq("plan")
-ok("plan: executors unreachable, no bundle on the store yet (cannot check results), nothing changes",
-   r.returncode == 0 and "unreachable" in r.stdout and "cannot check results" in r.stdout and "not queueing this pass" in r.stdout
+ok("plan: GPU workstation probe failed, no bundle on the store yet (cannot check results), nothing changes",
+   r.returncode == 0 and "down:gpubox" in r.stdout and "Cannot check GPU workstation" in r.stdout
+   and "cannot check results" in r.stdout and "not queueing this pass" in r.stdout
    and all(f"== {x}" in r.stdout for x in ("problems (", "downstream steps", "send tasks")))
 r = tq("rm", "count/small/0", "count/small/1")
 ok("rm: removed", r.returncode == 0 and queued() == [])

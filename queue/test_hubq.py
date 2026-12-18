@@ -365,6 +365,50 @@ import experiments as E  # noqa: E402
 import jobs  # noqa: E402
 import migrate  # noqa: E402
 
+# A valid but older account export can lack an experiment. Its legacy row only kept recipe parameters.
+legacy = qstore.DbStore(os.path.join(T, "legacy.db"))
+weight = "pretrained/demo/part_0.pth"
+entry = dict(id="fine", recipe="toy", params=dict(ds="X9", frag="0", inputs=[weight]),
+             after=[dict(name="validate", env="base", device="cpu", cmd="true", out="x/validation", done="ok.txt",
+                         inputs=["results/{model}/frag_{frag}/final.ckpt"])])
+row = dict(key="X9/V_save/0", recipe="toy", params=dict(ds="X9", frag="0", place=["siteA"]), exp="fine", order=1, nice=7, added=1)
+legacy.write_tasks([row])
+with patch.object(taskq, "_DB", legacy), patch.dict(os.environ, TASKQ_DB=legacy.p), patch.object(migrate, "snapshot") as backup:
+    for table, reason in [(None, "missing"), (dict(entry, params=dict(entry["params"], frag="1")), "changed expansion")]:
+        fixture.read_tables(fixture.exp_tables(dict(extra=f"EXPERIMENTS = {[table]!r}")) if table else None)
+        assert not E.errors(), E.errors()
+        for apply in (False, True):
+            try:
+                migrate.freeze_tasks(apply)
+                message = ""
+            except migrate.Stop as err:
+                message = str(err)
+            ok(f"{reason}, apply={apply}: refuse before writing a partial definition or plan",
+               "fine" in message and row["key"] in message and not backup.called and not D.get_meta(legacy.conn(), E.PLAN)
+               and not taskq.find_task(row["key"]).get("spec"), message)
+    fixture.read_tables(fixture.exp_tables(dict(extra=f"EXPERIMENTS = {[entry]!r}")))
+    taskq._specs.clear()
+    legacy.write_tasks([dict(row, params=dict(row["params"], inputs=["data/only"]))])
+    try:
+        migrate.freeze_tasks(True)
+        message = ""
+    except migrate.Stop as err:
+        message = str(err)
+    ok("a conflicting input override cannot silently drop the declared weight", "fine" in message and not backup.called)
+    # The compiler permits nested historical outputs only between independent queue entries.
+    nested = dict(tasks[1], params=dict(tasks[1]["params"], out="out/0/subdir"))
+    legacy.write_tasks([row, tasks[0], nested])
+    migrate.freeze_tasks(True)
+    nodes = D.get_meta(legacy.conn(), E.PLAN)["nodes"]
+    ok("first import preserves existing independent jobs with nested output directories", {"cmd/0", "cmd/1"} <= nodes.keys())
+    fixture.read_tables(None)
+    taskq._specs.clear()
+    saved = taskq.spec_of(taskq.find_task(row["key"]))
+    ok("restored experiment freezes its weight and validation, preserving the queued placement without the table",
+       saved["place"] == ["siteA"] and saved["inputs"] == nodes[row["key"]]["spec"]["inputs"] == [weight] and nodes[row["key"]]["exp"] == "fine"
+       and any(node["rule"] == "validate" and row["key"] in node["deps"] for node in nodes.values()))
+legacy.conn().close()
+
 db = store.conn()
 assert taskq.run(["take", "--worker", "siteA", "--token", "original", "cmd/0"])[0] == 0
 held = list(db.execute("SELECT * FROM claim"))

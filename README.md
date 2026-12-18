@@ -90,6 +90,8 @@ Keep the file for future submissions and runtime files in the bundle. A changed 
 To adjust an existing job, use `taskq nice`, `taskq move` or `taskq stop`. New independent jobs can use any workspace TOML file.
 
 For an existing hub, run `taskq self migrate --tasks` to preview the import of the previous table and queue.
+Legacy rows can omit inputs and metrics declared by their experiment. If a named experiment is missing or
+its expansion no longer matches a queued task, restore the original experiment table and repeat the preview.
 Run `taskq self migrate --tasks --apply` between scheduling passes. It takes a snapshot, retains assignments and
 freezes the definitions in a single database transaction. It never restarts workers. Repeating the command is safe.
 The separate format migration below is only needed for a format or schema change.

@@ -96,6 +96,13 @@ ok(f"bad tables: a queued task whose experiment is not found is an error (it may
    got is not None and not isinstance(got, E.NotFound) and "xe" in str(got) and "SyntaxError" in str(got))
 fixture.read_tables(None)
 ok("whole tables again: no errors", E.errors() == [] and [e["id"] for e in E.load()[0]] == ids)
+try:
+    E.resolve_task("toy", dict(ds="X5", frag="0"), "xe")
+    got = None
+except E.NotFound as err:
+    got = err
+ok("a valid but stale table cannot turn a named task into a plain recipe", "xe" in str(got)
+   and E.resolve_task("toy", dict(ds="X5", frag="0"))["key"] == "X5/V_save/0")
 BAD_ENV = dict(os.environ, TASKQ_PROJECT=fixture.project_reading(PAT))
 r = subprocess.run([sys.executable, os.path.join(HERE, "experiments.py"), "list"], capture_output=True, text=True, env=BAD_ENV)
 ok("bad tables: list prints what loaded, the entries left out and why on stderr, exit 1",
