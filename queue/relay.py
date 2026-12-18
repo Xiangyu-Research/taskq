@@ -375,7 +375,7 @@ def plan(s, name, rs, st, now=None):
                     steps.append(act(FETCH.op, key, partial=sync))
                 elif phase is Phase.STUCK:
                     complaint(FETCH, job, key)
-                return steps
+                return []
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return [beat, act("rstop", key)]

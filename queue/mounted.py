@@ -190,7 +190,7 @@ def publish(a, data, sp, tunnel, ops):
         raise ValueError("linked metadata dir")
     os.makedirs(meta, exist_ok=True)
     # Reusing the previous response after a disconnected transfer requires the
-    # same generation and a full match of all results, including empty folders.
+    # same generation and a full match of all results, including empty directories.
     current = {t: list(tree(src)) for t, src in rw.items()}
     unchanged = set()
     for target, (fs, ds, ls) in current.items():
