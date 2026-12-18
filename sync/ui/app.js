@@ -314,10 +314,9 @@
     });
     if (d.checked && d.now - d.checked > 900) issues.unshift(notice("Last scheduling pass was " + span(d.now - d.checked) + " ago. These readings may be out of date."));
     if (!d.queue_ok) issues.unshift(notice("Hub queue unavailable. Task counts may be incomplete."));
-    if (blocked.length || d.failed) {
+    if (blocked.length) {
       const facts = blocked.map(w => `${n[w]} ${said(w)}`);
-      if (d.failed) facts.push(`${d.failed} failed in the last ${d.window / 3600}h`);
-      issues.push(notice(facts.join(" · "), blocked.length && jump(taskList(blocked), "Review tasks")));
+      issues.push(notice(facts.join(" · "), jump(taskList(blocked), "Review tasks")));
     }
     if (!issues.length && machineIssues.length) issues.push(notice("Check machines · " + machineIssues.map(m => m.label).join(", ")));
     return issues;
@@ -421,7 +420,7 @@
   }
 
   const recentLink = hours => taskList(["done"],{sort:"finished",dir:"desc",period:hours});
-  function activityWindow(d) {
+  function activityWindow(d, n) {
     const bins = d.completions || [], peak = Math.max(1,...bins);
     const hours = Math.round(d.window/3600);
     const step = d.window / (bins.length || 12);
@@ -432,9 +431,11 @@
       bar.style.height=(value/peak*100)+"%";
       return h("div",{title:text,"aria-label":text},h("b",null,value),h("span",null,bar));
     });
-    return section("Finished · "+hours+"h",[
+    return section("Last "+hours+"h",[
       h("div",{class:"trend"},bars),
       bins.length ? h("div",{class:"axis"},time(d.now-d.age-d.window,d.now),h("span",null,step/3600+"h intervals"),time(d.now-d.age,d.now)) : null,
+      d.failed ? h("p",{class:"failure-history muted"},plural(d.failed,"task")+" failed in the last "+hours+"h",
+        n.failed ? null : " · No current failures") : null,
       (d.recent || []).slice(0,4).map(t=>h("div",{class:"digest"},identity(t),time(t.finished,d.now)))],
       jump(recentLink(hours),fmt(d.done || 0)+" finished →"));
   }
@@ -464,7 +465,7 @@
       paint(d) {
         const n = totals(d), issues = attention(d,n), running = d.running || d.machines.flatMap(m => m.running);
         document.title = d.queue_ok ? "taskq · " + ((n.running || 0) + (n.overdue || 0)) + " running" : "taskq · Queue unavailable";
-        const pulse = d.queue_ok ? [activityWindow(d),upNext(d,running)] : [empty("Running tasks unavailable")];
+        const pulse = d.queue_ok ? [activityWindow(d,n),upNext(d,running)] : [empty("Running tasks unavailable")];
         root.replaceChildren(...issues.slice(0, 2),
           issues.length > 2 ? h("details", {class:"alerts",open:root.querySelector(".alerts")?.open},
             h("summary",null,plural(issues.length-2,"more alert")), issues.slice(2)) : "",

@@ -905,7 +905,9 @@ its own:
   A previous success up to `API_STALE` seconds old can stand in after `API_WAIT` seconds. `Age` reports the age of the
   answer in seconds. Refusals carry the HTTP status of their kind (`proto.API_ERRORS`).
 - **Page** (`sync/ui/`) shows alerts, running, waiting and unfinished task counts, estimated time remaining, running
-  tasks in stage ETA order, machines and transfers. Selecting a machine shows its latest reading and a link to its tasks.
+  tasks in stage ETA order, machines and transfers. The task alert links to currently blocked tasks. The 24-hour
+  panel counts distinct tasks that failed during that period, including tasks that have since been retried.
+  Selecting a machine shows its latest reading and a link to its tasks.
   Resident executors report host CPU and memory, load and individual GPU readings. Slurm executors report the configured
   account's jobs and the resource allocations on each visible node. After Slurm denies node access, the hub remembers
   the restriction in that executor's saved report. Subsequent checks skip the node query and read personal allocations
