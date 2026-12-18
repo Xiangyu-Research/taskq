@@ -2227,6 +2227,7 @@ command="test -f out/result && mkdir out/empty"
 """)
     path = str(hub)
     plan = WS.freeze(path, WS.load(path, TN.ROOT), TN.ROOT)
+    HDB.set_meta(HDB.connect(create=True), WS.plan_key(path), plan)
     for index, spec in enumerate(plan["steps"]):
         key = spec["key"]
         RT.lookup = lambda k: spec
@@ -2284,6 +2285,7 @@ def test_ws_links():
         os.makedirs(os.path.join(w, "zdir"))
         os.symlink("../keep.txt", os.path.join(w, "zdir", "only-link.txt"))
         sp = S.resolve(proto.WS_RECIPE, WS.params_for(os.path.realpath(w), 1, steps, dict(virtual=False, mounts=[])))
+        HDB.set_meta(HDB.connect(create=True), WS.plan_key(sp["ws"]), dict(steps=[sp], needs={}))
         specs[sp["key"]] = sp
     RT.lookup = lambda k: specs[k]
     k1, k2 = sorted(specs)
@@ -2353,6 +2355,8 @@ def test_ws_waits():
     TN.wb(os.path.join(b, proto.WS_FILE), b'[[step]]\ncommand = "x"\nenv = "e"\n')
     TN.wb(os.path.join(a, proto.WS_FILE), b'after = ["../b"]\n[[step]]\ncommand = "x"\nenv = "e"\n')
     ka = WS.key_of(os.path.realpath(a), 1)
+    HDB.set_meta(HDB.connect(create=True), WS.plan_key(os.path.realpath(a)),
+                 WS.freeze(a, WS.load(a, TN.ROOT), TN.ROOT))
     why = f"waiting for {os.path.realpath(b)} (0/1 steps done; none of its steps is in the hub queue)"
 
     def probe(what, data, **kw):

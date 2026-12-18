@@ -516,7 +516,7 @@ def plan(s, name, rs, st, now=None):
 
 
 def ws_waits(tasks, mtq, st, failed=()):
-    """Workspace steps among tasks that wait for another workspace (pipeline after, links into it: ws.wait_reasons) → {key: why}."""
+    """Workspace steps among tasks that wait for another workspace (frozen pipeline after: ws.wait_reasons) → {key: why}."""
     keys = [t["key"] for t in tasks if t.get("recipe") == proto.WS_RECIPE]
     if not keys:
         return {}

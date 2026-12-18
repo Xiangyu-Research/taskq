@@ -2,7 +2,7 @@
 """Task queue: one queue dir per host; the hub holds the main queue.
 
 Worker calls: next / beat / release / missing. Queue edits: add / set / show / remove / stop / resume / status.
-Each task is a recipe plus params; the spec decides env, command, outputs and done.
+Each task executes one frozen pipeline step.
 """
 import argparse
 import fcntl
@@ -1224,7 +1224,7 @@ def add_tasks(new, *, update_only=False, partial=False, dry_run=False):
                     if outputs_changed:
                         old["added"] = time.time()  # outputs changed: older logs do not count as half-done for this run
                     messages.append(f"{'would replace spec' if dry_run else 'spec replaced'}: {s['key']}")
-                elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):  # name clash with --recipe
+                elif not t.get("spec") and not t.get("exp") and _differs(spec_of(old), s):
                     errors[s["key"]] = f"a task with this name and a different spec exists, not added: {s['key']} (existing {old.get('recipe')} {json.dumps(old.get('params'), ensure_ascii=False)})"
                 else:
                     messages.append(f"exists, skipped: {s['key']}")

@@ -162,12 +162,6 @@ def env_files(path, envs, lock=True):
         raise WsError(str(e)) from None
 
 
-def after_of(path, doc):
-    """A pipeline file's after (doc) -> real paths (relative ones from the workspace dir path)."""
-    root = directory(path)
-    return [source(os.path.realpath(os.path.join(root, a))) for a in schema.strings(doc.get("after"))]
-
-
 def plan_key(path):
     return frozen.WS_PREFIX + path
 
@@ -206,11 +200,14 @@ def count(path, db=None):
 
 
 def waits_of(path, db=None):
-    """Only after declares dependencies. Workspace links are inputs."""
+    """Scheduling reads only the frozen plan, even if the workspace still exists."""
     plan = saved(path, db)
-    if plan is not None:
-        return dict(plan["needs"])
-    return dict.fromkeys(after_of(path, definition(path)))
+    if plan is None:
+        raise WsError(f"missing submitted plan for {path}")
+    needs = plan.get("needs")
+    if not isinstance(needs, dict) or any(type(n) is not int or n < 1 for n in needs.values()):
+        raise WsError(f"invalid frozen dependencies for {path}")
+    return dict(needs)
 
 
 def traverse(roots, dependencies, *, ordered=True):
@@ -238,25 +235,27 @@ def traverse(roots, dependencies, *, ordered=True):
 
 
 def cycle(path, w, db=None):
-    """Refuse only a dependency cycle through the workspace being submitted."""
+    """Check the whole graph. Only submission can read unsubmitted prerequisites."""
+    import pipeline as pipelines
 
     def deps(node):
         if node == path:
             return sorted(set(w["after"]), reverse=True)
-        try:
-            return list(waits_of(node, db))[::-1]
-        except WsError:
-            return ()
+        plan = saved(node, db)
+        if plan is not None:
+            return list(plan["needs"])[::-1]
+        doc = definition(node)
+        pipelines.steps(doc)
+        return [pipelines.dependency(directory(node), a) for a in schema.strings(doc.get("after"))]
 
     for _, ring in traverse((path,), deps):
-        if ring and ring[0] == path:
-            trail = " -> ".join([*ring, path])
+        if ring:
+            trail = " -> ".join([*ring, ring[0]])
             raise WsError(f"after dependencies make a cycle ({trail}): none of them would ever be sent")
 
 
 def left(d, n, tasks, relay, failed):
     """Done markers and removal of the final copy determine whether a prerequisite is satisfied."""
-    n = n or count(d)
     k = len(done_steps(d, n))
     bad = sorted(t["key"] for t in tasks if t["key"] in failed or t.get("state") in (P.S_FAILED, P.S_BAD) or t.get("bad"))
     if bad and k < n:

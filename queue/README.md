@@ -598,9 +598,7 @@ The hub freezes all steps at submission. It queues the next step only after the 
 and its results have reached the store. Failed, stopped or unpublished steps block their successors.
 Use `taskq plan` to preview this decision and `taskq show KEY` to inspect a task.
 
-### Workspaces
-
-### Explicit mounts
+### Workspaces and explicit mounts
 
 Use `[[step]]` with a single `command`, an optional `name`, one optional `env`, and optional
 `[step.resources]` (`gpu` defaults to false, `memory_gb` and `vram_gb` accept positive integers).
@@ -620,7 +618,8 @@ Targets are disjoint relative paths below the workspace, outside its reserved `.
 A source may be a file or directory, including a hidden path. A missing writable source starts
 as a directory. Mount its parent to produce a new file. Input availability is checked during
 staging, so a previous pipeline can create it. Submission freezes the plan and does not snapshot
-file contents. Leave the sources alone once submitted. Do not patch a mounted step.
+file contents. Leave the sources alone once submitted. Missing plans block dispatch and
+advancement. Only submission reads pipeline files to discover prerequisites.
 
 * `ro` shares a cached copy per executor and input version. The command must never modify it.
   TaskQ does not impose OS-level write protection. External links in the workspace also share
