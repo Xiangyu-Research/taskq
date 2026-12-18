@@ -291,9 +291,10 @@ try:
         different.append((q["clocked"],q["last"],q["speed"],q["average"],q["sent"]))
     ok("absolute transfer samples survive UTC+8 switches and DST rollback without changing rates or totals",
        different == [(True, int(before_rollback+1800), 166666, 227272, 500000008)] * 3, different)
+    ok("transfer time uses the verified batch start across retries", q["batch_started"] == before_rollback - 600)
     old = "\n".join(ln for ln in emitted.splitlines() if not ln.startswith(P.XFER_CLOCK))
     ok("old transfer logs remain readable but do not claim a proven timing basis",
-       not HA.moving(old)["clocked"] and P.XFER_CLOCK not in HA.recent_log(emitted.encode()))
+       not HA.moving(old)["clocked"] and HA.moving(old)["batch_started"] is None and P.XFER_CLOCK not in HA.recent_log(emitted.encode()))
 finally:
     if old_zone is None:
         os.environ.pop("TZ", None)
@@ -312,6 +313,9 @@ ok("transfers: the fields of API_TRANSFERS and API_TRANSFER, plain JSON", tuple(
    and all(tuple(r) == P.API_TRANSFER for r in x["transfers"]) and json.loads(json.dumps(x)) == x, x)
 ok("transfers: the running hub jobs that move data, oldest first; env builds and ended jobs left out", list(X) == [1, 3, 5], list(X))
 b = X[1]
+ok("task transfers show actual direction, task key and physical store host",
+   X[3]["key"] == "e1/train/0" and X[3]["source"] == "site-res" and X[3]["destination"] == X[5]["source"] == _machines.backup_host()
+   and b["key"] is None and b["destination"] == "site-slurm")
 ok("a transfer: its job's id, name, step, machine, label and start", (b["name"], b["step"], b["to"], b["label"], b["started"])
    == (f"{P.BACKUP}:site-slurm", P.BACKUP, "site-slurm", f"{P.BACKUP} of site-slurm", 1_800_000_000), b)
 ok("the batch under way: bytes moved and in all from its last progress line (an older line with one decimal read too)",

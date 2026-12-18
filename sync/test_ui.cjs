@@ -31,7 +31,7 @@ summary.machines[0].resources = {cpus:32,cpu:23,load:[2,1,1],memory:32*2**30,ava
 Object.assign(summary.machines[1],{scheduler:"slurm",jobs:{running:1,queued:1},squeue:[["101","test","PENDING","0:00","long","(Priority)"]],
   resources:{user:"myuser",nodes:[{name:"node1",state:"MIXED",cpus:64,cpu_alloc:16,gpus:4,gpu_alloc:1}]}});
 const backups = [{machine:"two",state:"done",success:now-600,next:now+600}];
-const transfer = { id:7, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30, clocked:true,
+const transfer = { id:7, source:"store", destination:"one", started:now-600, batch_started:now-120, step:"backup", name:"backup:one", channel:"one", to:"one", total:200, moved:50, sent:650, batches:3, speed:1, last:now-30, clocked:true,
   log:"reading files\n".repeat(35) + "transferred <b>50</b> bytes" };
 
 async function test(browser) {
@@ -262,10 +262,30 @@ async function test(browser) {
   await p.waitForSelector(".timeline");
   assert.match(await text(".timeline"),/<test>/);
   await fits(390);
-  transfers = [transfer, {id:8, name:"stage:one", step:"relay_stage", to:"one", channel:"one", waiting:"transfer",sent:0}];
+  transfers = [transfer,
+    {id:8, name:"stage:one", key:"runs/worker/train", step:"relay_stage", source:"store", destination:"one", to:"one", channel:"one", waiting:"transfer",sent:0},
+    {id:9, name:"fetch:two", key:"a/very/long/parent/experiment/score", step:"relay_fetch", source:"two", destination:"store",
+      to:"two", total:12e9, moved:3e9, sent:3e9, batches:0, speed:30e6, last:now, clocked:true, batch_started:now-100}];
   await p.click('[data-view="transfers"]');
   await p.waitForSelector(".transfer.panel");
   await ready();
+  const active = p.locator(".transfer.panel");
+  assert.equal(await active.count(),3);
+  assert.equal(await p.locator(".transfer[open]").count(),0);
+  assert.equal(await p.locator(".transfer pre").isVisible(),false);
+  for (const width of [320,390,768,960,1024,1140,1440]) {
+    await fits(width);
+    assert.ok(await active.evaluateAll(nodes => nodes.every(row => row.offsetHeight <= 160)));
+  }
+  assert.ok(await active.evaluateAll(nodes => nodes.every(row => row.offsetHeight <= 60)));
+  const first = active.nth(0).locator("summary");
+  assert.match(await first.innerText(),/store → First[\s\S]*Batch 4 · 50 B \/ 200 B[\s\S]*25%[\s\S]*1 B\/s/);
+  assert.equal(await first.locator("time").getAttribute("datetime"),new Date((now-120)*1000).toISOString());
+  assert.match(await active.nth(2).innerText(),/worker\/train[\s\S]*Waiting/);
+  assert.match(await active.nth(1).innerText(),/Second → store[\s\S]*experiment\/score[\s\S]*3.00 \/ 12.00 GB[\s\S]*25%[\s\S]*30 MB\/s/);
+  await first.click();
+  await active.nth(2).locator("summary").press("Enter");
+  await p.waitForFunction(() => document.querySelector(".transfer[open] pre")?.scrollTop > 0, null, {timeout:3000});
   const log = p.locator(".transfer.panel pre");
   assert.match(await log.innerText(), /transferred <b>50<\/b> bytes/);
   assert.equal(await log.locator("b").count(),0);
@@ -281,6 +301,7 @@ async function test(browser) {
   await p.click(".refresh");
   await ready();
   assert.match(await log.innerText(),/more output/);
+  assert.equal(await p.locator(".transfer[open]").count(),2);
   assert.equal(await log.evaluate(el => el.scrollTop),17);
   assert.match(await text(".transfers"),/Waiting for transfer channel · First/);
   assert.match(await text(".transfers"),/Est. batch finish .*2 min left/);
@@ -290,6 +311,7 @@ async function test(browser) {
   transfers = [];
   history.unshift({id:7,step:transfer.step,to:transfer.to,name:transfer.name,state:"done",started:now-20,ended:now});
   await p.waitForSelector(".transfers .empty",{timeout:9000});
+  await p.click(".x-backups summary");
   assert.match(await text(".transfers"), /No active transfers[\s\S]*Earliest next run [0-9]/);
   assert.match(await text(".history"),/Job #7[\s\S]*Completed[\s\S]*20s[\s\S]*Job #6/);
   assert.match(await text(".history pre"),/job 6/);

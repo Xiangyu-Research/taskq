@@ -375,6 +375,7 @@ def moving(text):
     elif batch:
         out.update(moved=0, total=batch[1])
         out["sent"] += round_base
+    out["batch_started"] = epoch(batch[0]) if batch and batch[2] else None
     return out
 
 
@@ -383,7 +384,10 @@ def transfers(now, d=None):
     import cfg
     import backup
     d = d or cfg.state(P.JOBS)
-    enabled = set(backup.targets(cfg.mtab()))
+    machines = cfg.mtab()
+    enabled = set(backup.targets(machines))
+    store = machines.store()
+    host = machines.MACHINES[store].get("backup_host") or store
     rows, backups, history = [], {}, []
     for j, ref in displayed_jobs(d):
         if j.get("step") == P.BACKUP and j.get("to") in enabled and j["state"] != "lost":
@@ -402,15 +406,19 @@ def transfers(now, d=None):
         last = text.rstrip().splitlines()[-1] if text.strip() else ""
         waiting = None
         channel = j.get("to")
+        receiving = job["step"] == "relay_fetch"
         if m := re.search(r"another tunnel transfer to (\S+) is running", last):
             channel, waiting = m[1], "transfer"
         elif "another transfer to " in last and "waiting for it" in last:
             waiting = "staging"
         elif "backup waiting for task transfers" in last:
             waiting = "foreground"
-        elif m := re.search(r"tunnel transfer of .* (?:to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
-            channel = m[1]
-        rows.append(cut(P.API_TRANSFER, dict(job, **moving(text), waiting=waiting, channel=channel, log=recent_log(data))))
+        elif m := re.search(r"tunnel transfer of .*? GB (to|from) ([^: ]+):", text[text.rfind("tunnel transfer of "):]):
+            receiving, channel = m[1] == "from", m[2]
+        source, destination = (channel, host) if receiving else (host, channel)
+        key = j.get("key") if job["step"] in ("relay_stage", "relay_fetch") else None
+        rows.append(cut(P.API_TRANSFER, dict(job, **moving(text), waiting=waiting, channel=channel, log=recent_log(data),
+                                             key=key, source=source, destination=destination)))
     history.sort(key=lambda j: (j["ended"] or j["started"] or 0, j["id"]), reverse=True)
     return cut(P.API_TRANSFERS, dict(head(now), transfers=rows, backups=list(backups.values()), history=history))
 

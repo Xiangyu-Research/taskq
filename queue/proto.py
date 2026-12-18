@@ -1116,7 +1116,10 @@ API_TRANSFERS = ("version", "now", "hub", "labels", "transfers", "backups", "his
 # two progress lines (null: fewer than two); average: bytes per second over the batch so far; last: its latest progress line;
 # sent: bytes of the batches this job finished, plus moved; batches: how many it finished; log: up to 50 recent lines
 API_TRANSFER_JOB = ("id", "name", "step", "to", "label", "started", "record")
-API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked", "log")
+# key: associated task, if any. source and destination: machine IDs for the current leg.
+# batch_started: verified start of this transfer batch, excluding time waiting for a channel (null when unknown).
+API_TRANSFER = API_TRANSFER_JOB + ("moved", "total", "speed", "average", "last", "sent", "batches", "waiting", "channel", "clocked", "log",
+                                   "key", "source", "destination", "batch_started")
 API_TRANSFER_HISTORY = API_TRANSFER_JOB + ("state", "ended", "rc")
 API_TRANSFER_LOG = ("version", "now", "id", "record", "log")
 UI_PREFIX = "/ui/"            # the mount for people: the console page (sync/ui/) and the API. The rest of the file service is transfers and agents
