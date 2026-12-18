@@ -22,6 +22,28 @@ import common as C  # noqa: E402
 import remote as R  # noqa: E402
 
 
+class OperationError(RuntimeError):
+    """Keep the remote diagnostic local. Only reason is suitable for an alert."""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
+def failure_reason(rc, err):
+    if rc in (124, proto.EXIT["timeout"]):
+        return "operation timed out"
+    if rc == 255:
+        return "transport or command launch failed"
+    if "ModuleNotFoundError:" in err:
+        return "executor program failed (ModuleNotFoundError)"
+    if "Traceback (most recent call last):" in err:
+        return "executor program raised an exception"
+    if "cannot read a complete task queue" in err:
+        return "executor queue is incomplete"
+    return f"executor command failed (exit {rc})"
+
+
 class OldBundle(RuntimeError):
     """The bundle in use on that machine has no such script (it is older than this core); bundle None: there is no bundle in use
     there yet (a new root, before a pass first pushes one)."""
@@ -205,11 +227,13 @@ def op(name, what, data=None, timeout=600, say=None):
     if rc == proto.EXIT["old_bundle"]:
         raise OldBundle(out.strip().splitlines()[-1] if out.strip() else None, "site_ops.py", what)
     if rc:
-        raise RuntimeError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}")
+        raise OperationError(f"{what} failed on {conf(name)['label']} ({rc}): {err_tail(err or out, own=(f'{what}: ',))}",
+                             failure_reason(rc, err))
     try:
         return operation_reply(out)
     except ValueError as e:
-        raise RuntimeError(f"{what}: {conf(name)['label']} returned an invalid operation reply; outcome unknown") from e
+        raise OperationError(f"{what}: {conf(name)['label']} returned an invalid operation reply; outcome unknown",
+                             "invalid executor reply") from e
 
 
 def store_op(what, data, timeout=600, say=None):

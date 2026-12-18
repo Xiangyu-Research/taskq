@@ -140,7 +140,7 @@ def problem(pid, p):
     kind = part[0]
     try:
         if kind == "down":
-            return f"Cannot read the status of {M.label(part[1])}: the network is down or its storage is stuck, so it is unknown whether its jobs are still running"
+            return f"Cannot read the status of {M.label(part[1])} ({d.get('reason') or 'health probe unavailable'}). Job status is unknown"
         if kind == "unread" and "n" in d:
             return f"{d['n']} tasks on {M.label(part[1])} have unreadable files (its storage is probably stuck); they are not sent out for now, the rest continue"
         if kind == "tqblocked":
@@ -166,7 +166,8 @@ def problem(pid, p):
         if kind == "site":  # executor (relay.py): site:<machine>:<sub>[:<key>]
             site, sub, key = M.label(part[1]), part[2], ":".join(part[3:])
             if sub == "down":
-                return f"Cannot read {site}, so it is unknown whether the jobs assigned to it are still running"
+                reason = d.get("reason") or "status unavailable"
+                return f"Cannot read {site} ({reason}). Progress of assigned tasks is unknown"
             if sub == "env":
                 return (f"Envs on {site} are not ready ({', '.join(f'{k}: {v}' for k, v in (d.get('envs') or {}).items())}), so tasks using "
                         f"them are not sent there; build them with taskq site env {part[1]}")

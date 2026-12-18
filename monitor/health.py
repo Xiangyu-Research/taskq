@@ -357,8 +357,8 @@ def check(s):
 
     for name, ok in s["ok"].items():
         if not ok and not M.paused(name):
-            add(alert_id("down", name), f"{L(name)} unreachable ({(s.get('why') or {}).get(name) or 'health probe unavailable'})",
-                after=30)
+            reason = (s.get("why") or {}).get(name) or "health probe unavailable"
+            add(alert_id("down", name), f"Cannot check {L(name)} ({reason})", after=30, data=dict(reason=reason))
     for name, d in (s.get("src") or {}).items():  # storage stuck, unreadable task files (spec.collect's stuck)
         missing = [k for k in d.get("stuck") or () if k != "@seglogs"]
         errors = d.get("errors") or {}

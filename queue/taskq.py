@@ -473,10 +473,14 @@ def retry_at(key, tail, history=None, *, added=None):
     """{executor: when the hub runs key again there} for a failure record the relay copied from that executor, when it is retried
     automatically; otherwise {}."""
     m = (tail or {}).get("machine")
-    if not m:
+    if not m or cfg.on_executor():
         return {}
-    import events
-    due = retry_due(tail, events.retries(key, m, added=added) if history is None else history.get(key, ()))
+    if history is None:
+        import events
+        done = events.retries(key, m, added=added)
+    else:
+        done = history.get(key, ())
+    due = retry_due(tail, done)
     return {m: due} if due else {}
 
 
@@ -1016,11 +1020,12 @@ def cmd_retry(a):
     keys = list(dict.fromkeys(a.keys))
     if not keys:
         return _err("nothing to retry (give keys)", GONE)
-    import events
     sites, summaries = {}, []
-    central = here() == queue_host()
-    rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here",
-                        kind=proto.EV_RETRY_CLEAR, key=k) for k in keys] if central else []
+    central = not cfg.on_executor() and here() == queue_host()
+    if central:
+        import events
+        rows = [events._row("taskq", f"taskq retry {k}: automatic retries count from here",
+                            kind=proto.EV_RETRY_CLEAR, key=k) for k in keys]
     try:
         with Lock():
             if why := ST().check_keys(keys):
@@ -1671,7 +1676,8 @@ def _status(tasks, full, snapshot):
     tails = ST().names("failtail")
     failures = {k: fail_tail(k) for k in specs if safe(k) in tails and (full is None or k in full)}
     history = {}
-    if failures:
+    # Executor bundles report local failures but have no Hub event log.
+    if failures and not cfg.on_executor():
         import events
         history = events.retry_times({k: ft["machine"] for k, ft in failures.items() if ft and ft.get("machine")},
                                      added={t["key"]: t.get("added") for t in tasks if t["key"] in failures})

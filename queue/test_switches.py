@@ -213,6 +213,24 @@ sent.clear()
 msgs, stuck = relay.push_switches("site-res", dict(jobs=[dict(wj, state="stopped", rc=0)]), dry=False, run=run)
 ok("push again, nothing changed and the worker stopped: nothing sent", sent == [] and msgs == [], sent)
 
+with patch.object(RM, "unreachable", return_value=None):
+    msgs, stuck = relay.push_switches("site-res", None, dry=False, run=run)
+    ok("unknown executor state reapplies the drain even after acknowledgment and targets only this worker",
+       not stuck and len(sent) == 2 and json.loads(sent[0][1]) == doc and sent[1][0].endswith(" " + g0["id"]), sent)
+    sent.clear()
+    with patch.object(SW, "site_doc", return_value={}):
+        ok("an unread executor never gets a blind clear",
+           relay.push_switches("site-res", None, dry=False, run=run) == ([], {}) and not sent)
+    with patch.object(RM, "unreachable", return_value="its agent has not called lately"):
+        _, stuck = relay.push_switches("site-res", None, dry=False, run=run)
+        ok("a blocked stop is urgent and never bypasses connectivity checks",
+           not sent and stuck["site:site-res:switches"]["level"] == "urgent", stuck)
+    _, stuck = relay.push_switches("site-res", None, dry=False,
+                                   run=lambda c, i=None: (1, "", "fixture") if i else run(c))
+    ok("a failed control write still requests the worker stop and alerts",
+       len(sent) == 1 and " stop " in sent[0][0] and stuck["site:site-res:switches"]["level"] == "urgent")
+    sent.clear()
+
 
 # A new status reading wins over an old successful acknowledgment, including when the expected state is empty.
 with patch.object(SW, "fresh_rows", side_effect=OSError("fixture unavailable")):

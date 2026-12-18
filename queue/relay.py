@@ -61,11 +61,15 @@ import jobs  # noqa: E402
 
 
 # ---------------- remote state ----------------
-def remote_status(name, ws=()):
+def remote_status(name, ws=(), *, errors=None):
     """→ remote status dict; unreachable (relay_remote.unreachable) or failed → None. ws: envs made from workspace env files
     whose marker files are read too."""
     c = RM.conf(name)
-    if RM.unreachable(name):
+    if errors is None:
+        errors = {}
+    errors.pop(name, None)
+    if why := RM.unreachable(name):
+        errors[name] = why
         return None
     display = bool(M.machine(M.hub()).get("ui_proxy"))
     restricted = display and c["scheduler"] == "slurm" and HS.nodes_restricted(name)
@@ -73,7 +77,14 @@ def remote_status(name, ws=()):
         rs = RM.op(name, "status", dict(sched=c["scheduler"], **EX.of(name).status_args(name), env_root=M.env_root(name),
                                              resources=display and not restricted, account_only=restricted,
                                              envs=sorted(set(EV.wanted(name)) | set(ws))), timeout=proto.SITE_STATUS_TIMEOUT)
+    except RM.OperationError as e:
+        errors[name] = e.reason
+        return None
+    except RM.OldBundle:
+        errors[name] = "executor bundle missing or outdated"
+        return None
     except RuntimeError:
+        errors[name] = "status request failed"
         return None
     if restricted:
         # Keep the denial even when squeue fails or the old bundle doesn't know account_only yet.
@@ -255,9 +266,11 @@ def plan(s, name, rs, st, now=None):
         acts = [dict(op="beat", key=t["key"]) for t in mine if t["state"] != "done"]
         last = (st.get("last_ok") or {}).get(name, 0)
         if acts and now - last > proto.SITE_FRESH:
+            reason = s.get("status_errors", {}).get(name, "executor queue is incomplete" if rs else "status unavailable")
             stuck[alert_id("site", name, "down")] = alert(
-                f"cannot read {L}'s status{f' for {(now - last) / 3600:.0f} h' if last else ''} (ssh down, or its storage hangs);"
-                f" it has {len(acts)} claimed tasks and their progress is invisible", hours=round((now - last) / 3600, 1) if last else None, tasks=len(acts))
+                f"cannot read {L}'s status{f' for {(now - last) / 3600:.1f} h' if last else ''} ({reason})."
+                f" Progress is unknown for {len(acts)} claimed tasks", reason=reason,
+                hours=round((now - last) / 3600, 1) if last else None, tasks=len(acts))
         return acts, stuck
     rt = {t["key"]: t for t in rs["taskq"]["tasks"]}
     view = site_view(name, rs, st)  # half-done is judged on these entries (they carry ran), never on raw rs["tasks"]
@@ -625,7 +638,7 @@ def assign(s, ctxs, stuck=None, placed=None):
     sites, why = {}, {}
     for n, c in ctxs.items():
         if c.get("rs") is None:
-            why[n] = "unreachable"
+            why[n] = s.get("status_errors", {}).get(n, "status unavailable")
             continue
         drain = next((a for a in c.get("acts", ()) if a["op"] == "drain"), None)
         if drain:
@@ -1013,15 +1026,14 @@ def run_all(s, dry=False, times=None):
         t0[0] = t
     s["unread"] = [n for n in M.executors() if not M.paused(n)]
     hub_queue = (s.get("taskq") or {}).get(taskq.queue_host()) or {}
-    if not s["ok"].get(M.hub()) or not hub_queue or hub_queue.get("unreadable_rows"):
-        return events, stuck
     drains = {}
     try:
         events += switches.window_drains(dry, planned=drains)
     except Exception as e:  # noqa: BLE001
         stuck[alert_id("relay", "window")] = f"worker windows not applied: {type(e).__name__}: {e}"[:300]
+    ready = s["ok"].get(M.hub()) and hub_queue and not hub_queue.get("unreadable_rows")
     wanted = cache(wanted_bundle)  # resolve one revision per pass, only if an executor is reachable
-    for name in s["unread"]:
+    for name in s["unread"] if ready else ():
         try:
             ctxs[name] = prepare(s, name, dry, wanted)
             ctxs[name]["drains"] = drains
@@ -1029,6 +1041,19 @@ def run_all(s, dry=False, times=None):
             stuck[alert_id("relay", name)] = f"queue/relay.py ({name}) failed: {type(e).__name__}: {e}"[:300]
         lap(f"prepare:{name}")
     s["unread"] = [n for n in s["unread"] if (ctxs.get(n) or {}).get("rs") is None]
+    # A failed queue read must not suppress an active stop. This path never
+    # assigns work or clears controls based on an unknown executor state.
+    for name in s["unread"]:
+        try:
+            lines, problems = push_switches(name, None, dry)
+            events += lines
+            stuck.update(problems)
+            if lines and not dry:
+                log(lines, name)
+        except Exception as e:  # noqa: BLE001
+            stuck[alert_id("site", name, "switches")] = f"Cannot apply drains on {name} ({type(e).__name__})"
+    if not ready:
+        return events, stuck
     placed = {}
     try:
         more, why = assign(s, ctxs, stuck, placed)
@@ -1086,7 +1111,8 @@ def prepare(s, name, dry, wanted=None):
     machine's actions → dict(rs, st, acts, stuck, notes)."""
     L = RM.conf(name)["label"]
     wse = EV.ws_of((s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks"))
-    rs = remote_status(name, wse)
+    errors = s.setdefault("status_errors", {})
+    rs = remote_status(name, wse, errors=errors)
     notes = []
     if not dry:
         # A fresh root or an incompatible old bundle may be reachable even if status failed.
@@ -1095,9 +1121,10 @@ def prepare(s, name, dry, wanted=None):
             switched = bundle(name, current, claim_times(rs), wanted) if rs is not None or current is not None else None
             if switched:
                 notes.append(switched)
-                rs = remote_status(name, wse)
+                rs = remote_status(name, wse, errors=errors)
         except Exception as e:  # noqa: BLE001
             notes.append(f"building or pushing the bundle to {L} failed: {e}")
+            errors[name] = "bundle build or deployment failed"
             rs = None  # keep the claims and try again next pass
     if rs is not None and not dry:
         ST.update_state(lambda x: (x.setdefault("last_ok", {}).update({name: time.time()}), RT.keep_refused(x, name, rs.get("bundle"))),
@@ -1105,7 +1132,7 @@ def prepare(s, name, dry, wanted=None):
         msg, freed = cleanup(name, rs)
         notes += msg
         if freed:
-            rs = remote_status(name, wse)
+            rs = remote_status(name, wse, errors=errors)
             if rs is None:
                 notes.append(f"{L}: status unavailable after cleanup; keeping claims and skipping new assignments")
     st = ST.load_state("keys", "bundle_since", "last_ok", "refused", "in_use", "jobfate", "stalls")
@@ -1150,7 +1177,7 @@ def push_switches(name, rs, dry, now=False, run=None):
     and stop the resident workers a drain "on" covers that still run (SIGTERM: they release their tasks and
     exit 0; a Slurm worker stops on reading the file). Compare with actual controls when the remote version reports them;
     older versions compare to the last acknowledged write. rs: this pass's remote state (worker jobs and observed controls), or None
-    (now=True: right after this pass drained it; a machine not reachable now, relay_remote.unreachable, is left to the next pass).
+    (now=True: right after an automatic drain; otherwise only enforce hard drains when status is missing).
     → (lines, {problem id: alert}); dry: the lines only."""
     m = RM.conf(name)
     L = m["label"]
@@ -1160,20 +1187,29 @@ def push_switches(name, rs, dry, now=False, run=None):
         doc = switches.site_doc(name, {w["name"]: w["id"] for w in ws}, current=True)
     except Exception:  # noqa: BLE001
         return [], {aid: alert(f"cannot read Hub switches for {L}; existing executor restrictions were not changed", after=60)}
-    was = (switches.pushed(name) or {}).get("doc", {})
+    drains = doc.get("drain", {})
+    fallback = rs is None and not now
+    if fallback and not any(d.get("value") == "on" for d in drains.values()):
+        return [], {}
     live = (rs or {}).get("jobs")
     live = None if live is None else {j["name"] for j in live if j["state"] == "running"}
-    drains = doc.get("drain", {})
     kill = [w for w in ws if (drains.get(w["id"]) or drains.get("*") or {}).get("value") == "on" and EX.of(name).RESIDENT
             and (live is None or w["id"] in live)]
-    write = (rs["overrides_digest"] != C.controls_digest(doc)) if rs is not None and "overrides_digest" in rs else doc != was
+    if fallback:
+        write = True  # no observed digest, and the last acknowledged file may have been lost
+    elif rs is not None and "overrides_digest" in rs:
+        write = rs["overrides_digest"] != C.controls_digest(doc)
+    else:
+        write = doc != (switches.pushed(name) or {}).get("doc", {})
     if not write and not kill:
         return [], {}
     what = (["switches" if doc else "no switches"] if write else []) + [f"stop {w['id']}" for w in kill]
     if dry:
         return [f"{L}: would push {', '.join(what)}"], {}
-    why = now and RM.unreachable(name)
+    why = rs is None and RM.unreachable(name)
     if why:
+        if fallback:
+            return [], {aid: alert(f"Cannot enforce drain on {L} ({why}). Will retry next pass", level="urgent")}
         return [f"{L}: not contacted now ({why}); the next pass pushes it"], {}
     run = run or (lambda c, i=None: RM.rsh(name, c, input=i))
     msgs, stuck = [], {}
@@ -1181,13 +1217,15 @@ def push_switches(name, rs, dry, now=False, run=None):
         r, f = R.q(RM.root(name)), proto.ROOT["overrides"]
         res = run(f"mkdir -p {r}/{os.path.dirname(f)} && cat > {r}/{f}.tmp && mv {r}/{f}.tmp {r}/{f}", json.dumps(doc, ensure_ascii=False))
         if res[0] != 0:
-            stuck[aid] = alert(f"cannot write the switches on {L} ({RM.err_tail(res[1] + res[2], 150)}); a drain or GPU pad change"
-                               " there waits until it can", after=60)
-            return [], stuck
-        switches.mark_pushed(name, dict(doc=doc))
-        msgs.append(f"{L}: pushed {', '.join(x for x in what if not x.startswith('stop '))}")
+            stuck[aid] = alert(f"cannot write the switches on {L} ({RM.failure_reason(res[0], res[2])})",
+                               after=0 if kill else 60, level="urgent" if kill else None)
+        else:
+            switches.mark_pushed(name, dict(doc=doc))
+            msgs.append(f"{L}: pushed switches" if doc else f"{L}: pushed no switches")
     for w in kill:
         ok, out = EX.of(name).stop_worker(name, lambda c: (lambda r: (r[0], r[1] + r[2]))(run(c)), w)
+        if not ok:
+            stuck[aid] = alert(f"Cannot confirm stop of {w['id']} on {L}. Will retry next pass", level="urgent")
         msgs.append(f"{L}: {'stopped' if ok else 'could not stop'} {w['id']} (drained){'' if ok else ': ' + out}")
     return msgs, stuck
 
@@ -1343,7 +1381,7 @@ def unsafe_worker_targets(s, name, rs, st, *, live=False):
 
 def plan_worker_start(s, name, rs, state, *, live=False):
     if rs is None:
-        return [], "unreachable", {}
+        return [], s.get("status_errors", {}).get(name, "status unavailable"), {}
     if (rs.get("taskq") or {}).get("unreadable_rows"):
         return [], "executor queue observation is incomplete", {}
     unsafe = unsafe_worker_targets(s, name, rs, state, live=live)
@@ -1460,9 +1498,10 @@ def status_cmd(prog, name):
     if not M.is_exec(name):
         print(f"{prog} status: no executor {name} (have: {', '.join(M.executors()) or 'none'})", file=sys.stderr)
         return proto.EXIT["gone"]
-    rs = remote_status(name)
+    errors = {}
+    rs = remote_status(name, errors=errors)
     if rs is None:
-        print(f"cannot read {name}", file=sys.stderr)
+        print(f"cannot read {name}: {errors.get(name, 'status unavailable')}", file=sys.stderr)
         return 1
     print(taskq.queue_text(rs["taskq"]))
     sq, more = rs.get("squeue"), ""

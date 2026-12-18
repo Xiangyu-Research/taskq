@@ -237,6 +237,10 @@ with patch.object(H, "run_on", side_effect=lambda name, script: (0, "BOOT|2026-1
     _failed = H.gather()
     ok("gather's health alert carries the timeout classification but not raw output",
        _failed["why"][PH] == "health probe timed out" and "private fixture detail" not in H.check(_failed)[f"down:{PH}"]["msg"])
+    import plain
+    notice = plain.problem(f"down:{PH}", H.check(_failed)[f"down:{PH}"])
+    ok("a timeout push makes no claim about network or storage failure",
+       "timed out" in notice and "network" not in notice and "private fixture detail" not in notice, notice)
 with patch.object(H, "run_on", side_effect=lambda name, script: (0, "BOOT|2026-10-01 08:00:00")
                   if name == H.M.hub() else (0, "banner containing BOOT| but not the marker")):
     _failed = H.gather()

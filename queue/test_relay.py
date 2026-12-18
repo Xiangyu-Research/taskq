@@ -701,6 +701,19 @@ def test_plan():
     acts, stuck = relay.plan(S0([mtask(K)]), NAME, None, dict(st, last_ok={NAME: time.time() - 600}))
     assert ops(acts) == [("beat", K)] and not stuck
     ok("unreachable: only renew hub claims; alert after 2 hours")
+    for rc, diagnostic, cause in [(1, "ModuleNotFoundError: private detail", "ModuleNotFoundError"),
+                                  (255, "private detail", "transport"), (124, "private detail", "timed out"),
+                                  (0, "private detail", "invalid executor reply")]:
+        s = S0([mtask(K)])
+        errors = s["status_errors"] = {}
+        with patch.object(RM, "unreachable", return_value=None), patch.object(C, "run", return_value=(rc, "", diagnostic)):
+            assert relay.remote_status(NAME, errors=errors) is None
+        _, stuck = relay.plan(s, NAME, None, dict(st, last_ok={NAME: time.time() - 3 * 3600}))
+        problem = stuck[f"site:{NAME}:down"]
+        import plain
+        assert cause in problem["msg"] and cause in plain.problem(f"site:{NAME}:down", problem)
+        assert "private detail" not in str(problem)
+    ok("status alerts preserve the failure category without forwarding remote stderr")
 
 
 def test_assign():
@@ -868,7 +881,7 @@ def test_assign():
         ok("existing reservations count across sites sharing a disk, each task offsets at most its own reservation")
 
         out, why, _ = run([mtask(K)] + cands, {NAME: (None, st)})
-        assert out == {} and why[NAME] == "unreachable", (out, why)
+        assert out == {} and why[NAME] == "status unavailable", (out, why)
         ok("no assignment to unreachable machines")
 
 
@@ -1244,7 +1257,7 @@ def test_fresh_site():
                 raise subprocess.TimeoutExpired("ssh", 600)
             calls.append(("deploy", n, b))
         with patched(relay.RM, current_bundle=lambda n: calls.append(("cur",)) or cur), \
-                patched(relay, remote_status=lambda n, ws=(): seq.pop(0) if seq else None,
+                patched(relay, remote_status=lambda n, ws=(), errors=None: seq.pop(0) if seq else None,
                      wanted_bundle=wanted, deploy=dep, write_status=lambda n, rs, st: calls.append(("status", rs.get("bundle"))),
                      plan=lambda s, n, rs, st: calls.append(("plan", rs and rs.get("bundle"))) or ([], {})), \
                 patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {}):
@@ -1279,7 +1292,7 @@ def test_status_after_cleanup():
     snapshot = S0([mtask(key)])
     for after in (None, fresh):
         seq, published = [prior, after], []
-        with (patched(relay, remote_status=lambda n, ws=(): seq.pop(0),
+        with (patched(relay, remote_status=lambda n, ws=(), errors=None: seq.pop(0),
                       bundle=lambda *args: None, cleanup=lambda *_: (["cleaned"], True),
                       write_status=lambda n, rs, st: published.append(rs)),
               patched(ST, update_state=lambda fn, *fields: None, load_state=lambda *fields: {})):
@@ -1359,14 +1372,14 @@ def test_log_site():
         relay.finish({}, NAME, dict(rs={}, acts=[], stuck={}, notes=["a note"]), [], "", False)
     assert seen == [("relay", ["a note", "submitted"], {"site": NAME})], seen
     ok("a machine's relay lines go to the event log with its key in the site field")
-    with patched(relay, remote_status=lambda n, ws=(): asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
+    with patched(relay, remote_status=lambda n, ws=(), errors=None: asked.append(n)), contextlib.redirect_stderr(io.StringIO()):
         assert relay.main(["status", M.machine(NAME)["label"]]) == 1 and asked == [NAME], asked
     ok("taskq site status takes the machine's label as well as its key")
     err = io.StringIO()
 
     def no_push(*a, **k):
         raise RuntimeError("could not push bundle b2 to the machine: unreachable")
-    with patched(relay, remote_status=lambda n, ws=(): None, bundle=no_push), contextlib.redirect_stderr(err):
+    with patched(relay, remote_status=lambda n, ws=(), errors=None: None, bundle=no_push), contextlib.redirect_stderr(err):
         rc = relay.main(["bundle", NAME])
     assert rc == 1 and err.getvalue().count("\n") == 1 and "unreachable" in err.getvalue(), (rc, err.getvalue())
     ok("taskq site bundle: a push that fails is one line and exit 1 (taskq site setup <name> stops on it)")
@@ -1404,7 +1417,7 @@ def test_windows():
     wl = M.MACHINES[R2]["workers"]
     wl[1]["window"] = (hm(now + 7200), hm(now + 10800))
     try:
-        with patched(relay, prepare=lambda s, n, dry, wanted: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
+        with mpatch(R2, root=os.path.join(T, "window-executor")), patched(relay, prepare=lambda s, n, dry, wanted: (seen.append((n, SW.drained(R2, "gpu0"))), ctx)[1],
                      assign=lambda s, ctxs, stuck, placed=None: ({}, {}), finish=lambda s, n, c, more, why, dry: ([], {})):
             ev, stuck = relay.run_all(s, dry=True)
             assert any(e.startswith(f"would drain {R2}/gpu0") for e in ev) and SW.drained(R2, "gpu0") is None and not stuck, (ev, stuck)
@@ -1765,6 +1778,39 @@ def test_e2e():
     assert rs and rs["bundle"] == bid and rs["taskq"]["enabled"] and rs["taskq"]["tasks"] == [], rs
     ok(f"bundle {bid} pushed to the store (hub root) and the executor, current switched; the remote queue is enabled and empty")
 
+    # Exercise real control delivery even when the executor status program crashes.
+    site, worker = "site-res", "site-res-gpu0"
+    d = os.path.join(RROOT, proto.ROOT["jobs"])
+    jid = relay.jobs.start(d, worker, "exec sleep 45")
+    controls = Path(RROOT, proto.ROOT["overrides"])
+    original = RM.op
+
+    def broken_status(n, what, *args, **kwargs):
+        if what == "status":
+            raise RM.OperationError("fixture", "executor program raised an exception")
+        return original(n, what, *args, **kwargs)
+
+    now = time.time()
+    window = tuple(time.strftime("%H:%M", time.localtime(now + offset)) for offset in (7200, 10800))
+    try:
+        with (mpatch(site, root=RROOT), patch.dict(M.MACHINES[site]["workers"][1], window=window),
+              patch.object(M, "executors", return_value=[site]), patch.object(RM, "op", side_effect=broken_status),
+              patch.object(relay, "wanted_bundle", return_value=(bid, path))):
+            snap = S0([])
+            lines, problems = relay.run_all(snap)
+            assert snap["unread"] == [site] and snap["status_errors"][site] == "executor program raised an exception", (lines, problems)
+            assert set(json.loads(controls.read_text())["drain"]) == {worker}, (lines, problems)
+            for _ in range(50):
+                if relay.jobs.get(d, jid)["state"] == "stopped":
+                    break
+                time.sleep(.05)
+            assert relay.jobs.get(d, jid)["state"] == "stopped", (lines, problems)
+    finally:
+        relay.jobs.stop(d, jid)
+        relay.switches.drop("drain", site + "/gpu0")
+        controls.unlink(missing_ok=True)
+    ok("window drain reaches the bundled jobs command and stops its target despite a failed status read")
+
     assert M.machine(NAME).get("ssh_master")
     open(os.path.join(T, "master_down"), "w").close()
     assert relay.remote_status(NAME) is None
@@ -1817,6 +1863,15 @@ def test_e2e():
     assert open(os.path.join(pre, "gt", TN.CASES[0] + ".dat"), "rb").read() == b"gt" + TN.CASES[0].encode()
     rs = relay.remote_status(NAME)
     assert [(t["key"], t["state"]) for t in rs["taskq"]["tasks"]] == [(sp["key"], "free")], rs["taskq"]["tasks"]
+    key = shlex.quote(sp["key"])
+    for args in (f"take --worker fixture -- {key}", f"release --worker fixture --failed boom -- {key}"):
+        result = RM.rtq(NAME, args)
+        assert result and result[0] == 0, result
+    failed = relay.remote_status(NAME)["taskq"]["tasks"][0]
+    assert failed["state"] == "failed" and failed["fail_tail"] and failed["retry_at"] == {}, failed
+    result = RM.rtq(NAME, f"retry -- {key}")
+    assert result and result[0] == 0 and relay.remote_status(NAME)["taskq"]["tasks"][0]["state"] == "free", result
+    ok("a real executor bundle reports failed tasks and clears a local failure without Hub event modules")
     k = ST.keys_of(ST.load_state(), NAME)[sp["key"]]
     assert k["views"] == [f"prepared/{TN.DS}"] and k["outs"] == [sp["out"]] and k["params"] == sp["params"], k
     assert ST.files_of(k) == sorted(f[0] for f in ex["files"]) and "links" not in k and not ST.cold_of(ST.load_state(), NAME), k
@@ -2472,7 +2527,7 @@ def test_env_problem():
         ts = {"ok": {hub: True}, "taskq": {Q: {"tasks": []}}, "jobs": {hub: []}}
 
         def pass_(envs_st, dry=False):
-            with patched(relay, remote_status=lambda n, ws=(): dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
+            with patched(relay, remote_status=lambda n, ws=(), errors=None: dict(envs_st=envs_st, now=now, bundle="bX"), wanted_bundle=lambda: ("bX", "/nonexistent"),
                          write_status=lambda *a: None, plan=lambda *a: ([], {})):
                 return relay.prepare(ts, NAME, dry)
         pid = proto.alert_id("site", NAME, "env")
@@ -2502,7 +2557,7 @@ def test_env_problem():
         ok("placement and alerts agree on ready, building, missing activation and legacy hash-only status")
         M.MACHINES[NAME]["envs"] = {"base": ("spec", "cu128")}
         with patch.object(RM, "op", return_value=dict(freed=2e9, removed=["zz/old/b", "zz/new/a"], free=2e9)) as gc, \
-                patched(relay, remote_status=lambda n, ws=(): dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
+                patched(relay, remote_status=lambda n, ws=(), errors=None: dict(envs_st={}, now=now, bundle="bX", free=0), wanted_bundle=lambda: ("bX", "/nonexistent"),
                         write_status=lambda *a: None, plan=lambda *a: ([], {})):
             with mpatch(NAME, budget=None):
                 assert relay.cleanup(NAME, dict(free=0)) == ([], False)
@@ -3160,7 +3215,7 @@ def test_site_status_format():
               free=5e9, bundle="b1", squeue=[["1", "a", "RUNNING", "1:00", "q", "n1"], ["2", "b", "PENDING", "0:00", "q", "(Priority)"],
                                              ["3", "c", "PENDING", "0:00", "q", "(Priority)"]])
     buf = io.StringIO()
-    with patched(relay, remote_status=lambda name, ws=(): rs), contextlib.redirect_stdout(buf):
+    with patched(relay, remote_status=lambda name, ws=(), errors=None: rs), contextlib.redirect_stdout(buf):
         assert relay.main(["status", M.executors()[0]]) == 0
     out = buf.getvalue()
     assert out.startswith(taskq.queue_text(rs["taskq"]) + "\n"), out

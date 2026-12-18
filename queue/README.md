@@ -132,7 +132,8 @@ force; `proto.SWITCHES` lists the kinds:
 Executors get their part in each pass (`relay.push_switches`; `taskq drain` wakes the hub, so the pass it starts brings it): `R/state/overrides.json`
 (`ROOT["overrides"]`: under `drain` each drained worker id, or `*` for the whole machine, each with its value, end time, reason and who set it); a
 write that fails alerts `site:<machine>:switches` and is retried by the next pass. The end time travels with the entry, so a drain ends
-on time even while the hub cannot reach the machine.
+on time even while the hub cannot reach the machine. When a queue status read fails, the hub still sends active hard drains
+to reachable, unpaused executors and asks the affected resident workers to stop. A blocked stop raises an urgent alert.
 A resident worker with a `window` (`WORKER_FIELDS`) is drained by each pass, before anything is sent, while the hub's clock is outside
 it (`switches.window_drains`): `on`, by `proto.WINDOW_BY`, until the window next starts, so its own end time lifts it; a worker or
 machine with any drain already is left alone, so a drain set by hand is never changed.
