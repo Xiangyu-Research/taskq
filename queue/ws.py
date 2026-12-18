@@ -211,6 +211,9 @@ def load(path, data=None, doc=None, lock=True):
         raise WsError(f"no {os.path.basename(f)} in {root} (taskq submit {root} --cmd <command> writes {P.WS_FILE})")
     if doc is None:
         doc = definition(path)
+    import pipeline as pipelines
+    if pipelines.modern(doc):
+        return pipelines.load(path, data, doc, lock)
     out = expand(doc, os.path.basename(f))
     envs = {}
     for st in out:
@@ -318,12 +321,18 @@ def definition(path):
 
 def count(path, db=None):
     plan = saved(path, db)
-    return len(plan["steps"]) if plan else len(expand(definition(path), os.path.basename(pipeline(path))))
+    if plan:
+        return len(plan["steps"])
+    import pipeline as pipelines
+    doc = definition(path)
+    return len(pipelines.steps(doc) if pipelines.modern(doc) else expand(doc, os.path.basename(pipeline(path))))
 
 
 def waits_of(path, db=None):
     """Frozen dependencies plus any new external link targets seen while staging the workspace."""
     plan = saved(path, db)
+    if plan and plan.get("mounted"):
+        return dict(plan["needs"])
     needs = dict(plan["needs"]) if plan else dict.fromkeys(after_of(path, definition(path)))
     try:
         with open(os.path.join(directory(path), P.WS_LINKED)) as fh:
@@ -415,6 +424,9 @@ def freeze(path, w, data, warnings=None, db=None):
     steps = []
     for i in range(1, len(w["steps"]) + 1):
         p = params_for(path, i, w["steps"], data, w["label"])
+        if "mounted" in w:
+            p["mounted"] = w["mounted"]
+            p["out"] = f"{P.WS_COPIES}/{hashlib.sha256(p['key'].encode()).hexdigest()}"
         try:
             sp = S.resolve(P.WS_RECIPE, p)
         except S.SpecError as e:
@@ -427,6 +439,8 @@ def freeze(path, w, data, warnings=None, db=None):
                 name = f" ({p['name']})" if p.get("name") else ""
                 warnings.append(f"step {i}{name} {refill.long_why(sp, limits)}")
     plan = dict(steps=steps, needs=needs)
+    if "mounted" in w:
+        plan["mounted"] = True
     version = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:24]
     for sp in steps:
         sp["plan_id"] = version
@@ -550,7 +564,7 @@ def submit(argv):
     ap = argparse.ArgumentParser(prog="taskq submit", description="queue a workspace: its first step without a done marker "
                                  f"({P.WS_DONE}/<step>); each later step is queued once the one before is back",
                                  epilog="Saved experiments: taskq submit [workflow.json] --exp NAME [--only PARAM=VALUE] [--nice N] [-n]")
-    ap.add_argument("dir", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
+    ap.add_argument("dir", nargs="?", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
     ap.add_argument("--cmd", action="append", help=f"the dir has no {P.WS_FILE}: write one with one step running this command with "
@@ -561,15 +575,35 @@ def submit(argv):
     ap.add_argument("--place", action="append", help="with --cmd: an executor it may run on (again for more, in preference order); "
                     "none = any with a worker of its device")
     ap.add_argument("--var", action="append", metavar="NAME=VALUE", help="with --cmd: an env var for its commands (again for more)")
+    ap.add_argument("--mount", action="append", help="with directory-free --cmd: SOURCE:TARGET:ro|rw")
+    ap.add_argument("--after", action="append", help="pipeline directory or submitted workspace key")
+    ap.add_argument("--memory-gb", type=int)
+    ap.add_argument("--vram-gb", type=int)
+    ap.add_argument("--name")
     a = ap.parse_args(argv)
     if taskq.off_hub("submit"):
         return P.EXIT["no_queue"]
-    path = source(os.path.realpath(a.dir))
+    path = source(os.path.realpath(a.dir)) if a.dir else None
 
     def refuse(msg, rc):
         print(f"taskq submit: {msg}", file=sys.stderr)
         return rc
     flags = [f"--{k}" for k in ("gpu", "env", "hours", "place", "var") if getattr(a, k) not in (None, False)]
+    import pipeline as pipelines
+    try:
+        if path is None:
+            return pipelines.submit(a, None)
+        if any(x is not None for x in (a.mount, a.after, a.memory_gb, a.vram_gb, a.name)):
+            raise WsError("use --mount/--after/--name/--memory-gb/--vram-gb with --cmd and no directory")
+        if not a.cmd and not flags:
+            if os.path.isfile(pipeline(path)):
+                doc = definition(path)
+                if pipelines.modern(doc):
+                    return pipelines.submit(a, path, doc)
+            elif os.path.isdir(path):
+                return pipelines.submit(a, path)
+    except (OSError, ValueError) as e:
+        return refuse(str(e), P.EXIT["spec_refused"])
     if flags and not a.cmd:
         return refuse(f"{', '.join(flags)} go with --cmd (the step it writes); without it {P.WS_FILE} says how the steps run",
                       P.EXIT["spec_refused"])

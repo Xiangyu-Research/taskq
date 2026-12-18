@@ -37,6 +37,7 @@ class Transfer(NamedTuple):
         parser.add_argument("--token")
         if self.verb == "fetch":
             parser.add_argument("--placement")
+            parser.add_argument("--partial")
 
     def command(self, site, key, action):
         arg = shlex.quote(key)

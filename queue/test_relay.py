@@ -2238,6 +2238,59 @@ def test_ws():
        "logs and the dirs it leaves empty, nothing else; the second step sees the first step's results and the deleted file stays deleted")
 
 
+def test_mounted():
+    """Run on fake remote roots with real tunnel, stage/list/pull and claim-token checks."""
+    import ws as WS
+    hub = Path(TN.ROOT) / "proj" / "mounted-test"
+    hub.mkdir(parents=True)
+    shared, output = hub.parent / ".shared", hub.parent / "results"
+    shared.mkdir()
+    (shared / "input").write_text("abc")
+    output.mkdir()
+    (output / "prior").write_text("old")
+    (hub / proto.WS_FILE).write_text("""
+[[mounts]]
+source="../.shared"
+target="data"
+mode="ro"
+[[mounts]]
+source="../results"
+target="out"
+mode="rw"
+[[step]]
+command="cat data/input > out/result && rm out/prior && echo temp > ignored"
+[[step]]
+command="test -f out/result && mkdir out/empty"
+""")
+    path = str(hub)
+    plan = WS.freeze(path, WS.load(path, TN.ROOT), TN.ROOT)
+    for index, spec in enumerate(plan["steps"]):
+        key = spec["key"]
+        RT.lookup = lambda k: spec
+        token = f"mount{index}"
+        relay.taskq.ST().claim_new(key, dict(worker=NAME, token=token))
+        assert RT.stage(NAME, key, nice=5, token=token) == key
+        copy = Path(RROOT) / "data" / spec["out"]
+        assert (copy / "data").is_symlink()
+        if index == 0:
+            cached = (copy / "data").resolve()
+            (copy / "out" / "partial").write_text("restart")
+            RT.fetch(NAME, key, token=token, partial="failed-1")
+            assert (output / "partial").read_text() == "restart" and not WS.done_steps(path, 2)
+            assert ST.keys_of(ST.load_state("keys"), NAME)[key]["synced_failure"] == "failed-1"
+        else:
+            assert (copy / "data").resolve() == cached and not (copy / "ignored").exists()
+        subprocess.run(["bash", "-c", spec["cmd"]], cwd=copy, check=True)
+        RT.fetch(NAME, key, token=token)
+        assert WS.done_steps(path, 2) == list(range(1, index + 2))
+        assert (output / "result").read_text() == "abc" and not (output / "prior").exists()
+        assert not (hub / "out").exists() and not (hub / "ignored").exists()
+        RT.drop_remote(NAME, key)
+        relay.taskq.ST().claim_drop(key)
+    assert (output / "empty").is_dir() and (cached / "input").read_text() == "abc"
+    ok("mounted steps reuse input, sync incomplete writes without success, propagate deletion and omit scratch")
+
+
 def test_ws_links():
     """Workspace links end to end: what a link points to (a file in the store data dir, a dir outside it) is placed at its own path over
     there and the copy gets links to it; an executor whose bundle lacks ws_links fails the stage before the task is added (the copy
@@ -3258,6 +3311,7 @@ if __name__ == "__main__":
     test_err_tail()
     psp = test_e2e_path(test_e2e())
     test_ws()
+    test_mounted()
     test_ws_links()
     test_ws_waits()
     test_patch()

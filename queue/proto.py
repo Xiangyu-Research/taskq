@@ -192,6 +192,8 @@ WS_IN = ".taskq/in"           # in the workspace dir: files coming back land her
 WS_LOGS = ".taskq/logs"       # in the workspace dir: the steps' part logs, brought back with it
 WS_FROM = ".from-"            # <name>.from-<machine>: the executor's version of a file changed on both sides (the workspace's stays)
 WS_SEP = "@"                  # task key of a step: <workspace dir path without the leading />@<step> (steps count from 1)
+WS_COMMANDS = "commands"  # state metadata for directory-free submissions
+WS_COPIES = "mounted"  # executor-private step copies, distinct from source data
 WS_RECIPE = "ws"              # the recipe of workspace steps (queue/recipes.py)
 ABS = "abs"                   # a path outside the store data dir sits under <data dir>/abs/<path without the leading /> on executors
 
@@ -199,12 +201,14 @@ ABS = "abs"                   # a path outside the store data dir sits under <da
 SAFE = "__"
 
 
-def result_receipt(token, site, spec, items, links):
+def result_receipt(token, site, spec, items, links, dirs=None):
     """Stable identity for this generation, result specification and listed inventory."""
     import hashlib
     import json
 
     fields = [token, site, spec, sorted(items), sorted(links)]
+    if dirs is not None:
+        fields.append(sorted(dirs))
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(encoded).hexdigest()
 

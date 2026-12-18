@@ -222,7 +222,7 @@ SECTIONS = {
     "queue": {
         "add": Cmd("add a task: experiment table (--exp) or recipe (--recipe)", sub("taskq")),
         "submit": Cmd("queue a directory, a pipeline TOML file or a saved experiment (--exp NAME). Preview with -n",
-                      cmd_submit, paths=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var", "--exp", "--only")),
+                      cmd_submit, paths=True, takes=("--nice", "--cmd", "--env", "--hours", "--place", "--var", "--exp", "--only", "--mount", "--after", "--memory-gb", "--vram-gb", "--name")),
         "patch": Cmd("send a workspace's files changed since its step went out (or the named ones) into that step's copy on its executor, "
                      "so they come back without side files (-n: only show)", sub("ws"), paths=True),
         "set": Cmd("change a task's params", sub("taskq")),
@@ -611,6 +611,8 @@ def main(argv):
         if why:
             print(f"{prog}: {why}", file=sys.stderr)
             return USAGE
+        if prog == "taskq submit" and not proto.given(rest, ("--exp",)):
+            rest = load("pipeline").pin_options(rest, node.takes)
         rest, seen = real_paths(node, rest, workspace=prog == "taskq patch")
     cmd = prog[len("taskq "):]
     kind = proto.hub_command(cmd, rest) if proto else None

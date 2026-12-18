@@ -187,6 +187,29 @@ RECIPE_FIELDS = {
 RECIPE_KEYS = ("params",)
 
 # ---------------- a workspace's pipeline file (proto.WS_FILE at the top of the workspace dir; queue/ws.py) ----------------
+PIPELINE_FIELDS = {
+    "name": ("str", None, "display name"),
+    "after": ("strs", (), "pipeline paths or submitted workspace task keys"),
+    "mounts": ("steps", (), "sources mapped into the workspace"),
+    "step": ("steps", REQUIRED, "commands executed in order"),
+}
+PIPELINE_MOUNT_FIELDS = {
+    "source": ("str", REQUIRED, "store path, relative to this pipeline or absolute"),
+    "target": ("str", REQUIRED, "relative path inside the copy"),
+    "mode": ("str", REQUIRED, "ro shares input, rw synchronizes changes including deletions"),
+}
+PIPELINE_STEP_FIELDS = {
+    "name": ("str", None, "display name of this step"),
+    "env": ("str", None, "one environment"),
+    "command": ("str", REQUIRED, "shell command in the workspace"),
+    "resources": ("dict", {}, "requirements of this step"),
+}
+PIPELINE_RESOURCE_FIELDS = {
+    "gpu": ("bool", False, "requires one GPU"),
+    "memory_gb": ("int+", None, "minimum RAM in GB"),
+    "vram_gb": ("int+", None, "minimum GPU memory in GB"),
+}
+
 WS_FIELDS = {
     "label": ("str?", None, "plain name in status, pushes and progress reports; None = the workspace dir name"),
     "step": ("steps", REQUIRED, "the steps in order ([[step]] tables, fields WS_STEP_FIELDS); each runs after the one before is back"),
@@ -233,6 +256,10 @@ TABLES = {  # taskq machines fields prints these
     "EXP_FIELDS": "experiments (EXPERIMENTS in each experiment table)",
     "STEP_FIELDS": "steps (after, group_after, FINAL in the experiment tables)",
     "RECIPE_FIELDS": "recipes (RECIPES in recipes.py)",
+    "PIPELINE_FIELDS": "mounted pipeline",
+    "PIPELINE_MOUNT_FIELDS": "mounted pipeline directories and files",
+    "PIPELINE_STEP_FIELDS": "mounted pipeline steps",
+    "PIPELINE_RESOURCE_FIELDS": "resources for one step",
     "WS_FIELDS": "a workspace's pipeline file (default pipeline.toml at the top of the workspace dir)",
     "WS_STEP_FIELDS": "the steps of a pipeline file ([[step]] tables)",
 }

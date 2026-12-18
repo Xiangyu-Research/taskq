@@ -360,6 +360,21 @@ def plan(s, name, rs, st, now=None):
             if running(history.last(STAGE, key, since)):
                 return [beat]
             return [beat, act("drop", key, gone=True), act("release", key, why="confirming prior remote removal")]
+        # Keep partial output acknowledgements separate from successful publication.
+        # A failed step retains its original claim; never let a retry race the pull.
+        mounted = ((k or {}).get("params") or {}).get("mounted")
+        if mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
+            if a.get("worker") or proto.worker_holds(a, now):
+                return [beat]
+            sync = f"{ast}-{at if at is not None else a.get('added', since)}"
+            if k.get("synced_failure") != sync:
+                phase, job = history.status(FETCH, key, since, now, sync)
+                steps.append(beat)
+                if phase in (Phase.START, Phase.DONE):
+                    steps.append(act(FETCH.op, key, partial=sync))
+                elif phase is Phase.STUCK:
+                    complaint(FETCH, job, key)
+                return steps
         if tstate == "stopped" and ast != "done":
             if a and ast != "stopped":
                 return [beat, act("rstop", key)]
@@ -790,12 +805,15 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
     rows = {t["key"]: t for t in (s.get("taskq", {}).get(taskq.queue_host()) or {}).get("tasks", [])}
     tokens = {k: t["claim_token"] for k, t in rows.items() if t.get("worker") == name and t.get("claim_token")}
 
-    def add(op, k, args, lab, placement=None):
+    def add(op, k, args, lab, placement=None, partial=None):
         step = op.step
         meta = {}
         if token := tokens.get(k):
             meta["claim_token"] = token
             args += " --token " + shlex.quote(token)
+        if partial:
+            meta["placement"] = partial
+            args += " --partial " + shlex.quote(partial)
         if placement:
             meta["placement"] = placement
             args += " --placement " + shlex.quote(placement)
@@ -880,7 +898,10 @@ def execute(name, acts, s, run_add=None, stuck=None, unavailable=None):
                 op = STAGE.op
             if transfer := TRANSFERS.get(op):
                 doing = transfer.doing.format(key=k, label=L)
-                job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"))
+                job = add(transfer, k, transfer.command(name, k, a), doing, a.get("placement_id"), a.get("partial"))
+                if a.get("partial"):
+                    msgs.append(events.KeyedLine(f"syncing incomplete {k} from {L} ({job})", k))
+                    continue
                 msgs.append(events.KeyedLine(transfer.started.format(key=k, label=L, doing=doing, job=job), k))
             elif op == "abandon":
                 RT.abandon(name, k, a["token"], a["staged"])
@@ -1481,7 +1502,7 @@ def transfer_cmd(ap, op, a):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     try:
         if op is FETCH:
-            RT.fetch(a.name, a.key, token=a.token, placement=a.placement)
+            RT.fetch(a.name, a.key, token=a.token, placement=a.placement, partial=a.partial)
         else:
             RT.stage(a.name, a.key, a.nice, add=not a.no_add, token=a.token)
     except (RuntimeError, RelayError, S.SpecError, OSError, subprocess.SubprocessError) as e:

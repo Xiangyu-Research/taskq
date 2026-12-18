@@ -103,7 +103,8 @@ def op_have(A):
         return absent(D, A["files"], A.get("copy"))
     with lock(R):
         check_workspace_manifest(D, manifest)
-        return dict(missing=absent(D, A["files"], A.get("copy")), workspace_checked=True)
+        return dict(missing=absent(D, A["files"], A.get("copy")), workspace_checked=True,
+                    **({"mounted": True} if "mounted_dirs" in A else {}))
 
 
 def op_place(A):
@@ -114,6 +115,11 @@ def op_place(A):
     with lock(R):
         if (manifest := A.get("workspace_manifest")) is not None:
             check_workspace_manifest(D, manifest)
+        for d in A.get("mounted_dirs", ()):
+            path = os.path.join(D, rel_ok(d, 2))
+            if not C.under(d, proto.WS_COPIES) or W.via_link(D, d) or os.path.islink(path):
+                raise Bad(f"invalid mounted directory: {d}")
+            os.makedirs(path, exist_ok=True)
         for rel, b in A["texts"].items():
             C.atomic_write(os.path.join(D, rel_ok(rel)), base64.b64decode(b))
         return dict(missing=absent(D, A["files"], A.get("copy")), **({"workspace_checked": True} if manifest is not None else {}))
@@ -187,6 +193,21 @@ def op_list(A):
         to = next((r for r in ins if a.endswith("/" + r)), None)
         (links.append([rel, to]) if to else bad.append(rel))
 
+    if "rw_targets" in A:
+        import mounted
+        try:
+            items, dirs, links = mounted.inventory(D, outs[0], A["rw_targets"])
+        except ValueError as e:
+            raise Bad(str(e)) from None
+        marker = os.path.join(D, outs[0], rel_ok(A["done"][0][0]))
+        miss = done_missing(D, outs[0], A["done"])
+        if not miss:
+            if not stat.S_ISREG(os.lstat(marker).st_mode):
+                raise Bad("invalid completion marker")
+            add(marker)
+        for p in proto.part_files(D, proto.safe(A["key"])):
+            add(p)
+        return dict(done=not miss, missing=miss, items=items, links=links, bad=[], mounted_dirs=dirs, workspace=True)
     for o in outs:
         top = os.path.join(D, o)
         if not C.exists(top):
@@ -666,7 +687,7 @@ def op_export(A):
         files.append([rel, x.st_size, x.st_mtime_ns, p])
     texts = {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in ex["texts"].items()}
     return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files,
-                links=ex.get("links") or [], **({"spec": ex["spec"]} if "spec" in ex else {}))
+                links=ex.get("links") or [], **({"mounted_dirs": ex["mounted_dirs"]} if "mounted_dirs" in ex else {}), **({"spec": ex["spec"]} if "spec" in ex else {}))
 
 
 def op_push(A):
@@ -784,6 +805,12 @@ def op_pull(A):
     _, N, S, T = mods()
     D = store_dir(A)
     sp = A["spec"]
+    if sp.get("ws") and sp.get("params", {}).get("mounted"):
+        import mounted
+        try:
+            return mounted.publish(A, D, sp, T, sys.modules[__name__])
+        except ValueError as e:
+            raise Bad(str(e)) from None
     if sp.get("ws"):
         return pull_ws(A, D, sp, S, T)
     o = S.outputs(sp)
@@ -1005,6 +1032,8 @@ def pull_ws(A, D, sp, S, T):
 
 def op_sent(A):
     """ws, step, to, files [[rel to ws, size, mtime ns]], links [[rel to ws, target rel to the data dir over there]]: record in the workspace dir what its copy was sent with (proto.WS_SENT)."""
+    if A.get("virtual"):
+        os.makedirs(A["ws"], exist_ok=True)
     if not os.path.isdir(A["ws"]):
         raise Bad(f"no workspace dir {A['ws']}")
     with lock(root()):

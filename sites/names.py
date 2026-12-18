@@ -126,7 +126,8 @@ def export_ws(spec, root):
     out = _rel(spec, "output dir", spec["out"], 2)
     links = {}
     try:
-        files = W.scan(spec["ws"], links, sendable=True)
+        mounted = spec["params"].get("mounted") or {}
+        files = {} if mounted.get("virtual") else W.scan(spec["ws"], links, sendable=True)
         got, views, ls = [(f"{out}/{r}", os.path.join(spec["ws"], r)) for r in sorted(files)], [], []
         for r, t in sorted(links.items()):
             if C.under(t, spec["ws"]):
@@ -156,7 +157,15 @@ def export_ws(spec, root):
 
 def export(spec, root):
     if spec.get("ws"):
-        return export_ws(spec, root)
+        base = export_ws(spec, root)
+        if spec["params"].get("mounted"):
+            import mounted
+            from ws_merge import Unsent as WError
+            try:
+                return mounted.export(spec, root, base)
+            except (ValueError, OSError, WError) as e:
+                raise RelayError(f"{spec['key']}: {e}") from None
+        return base
     remote, got, vs = _inputs(spec, root)
     files, seen = [], {}
     for a, p in got:

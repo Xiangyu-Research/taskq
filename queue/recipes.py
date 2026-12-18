@@ -25,7 +25,7 @@ RECIPES = {
     # a workspace step (queue/ws.py params_for builds the params from the pipeline file)
     "ws": dict(
         params=dict(key=REQUIRED, ws=REQUIRED, step=REQUIRED, n=REQUIRED, cmd=REQUIRED, env=REQUIRED, out=REQUIRED, done=REQUIRED,
-                    label=None, name=None),
+                    label=None, name=None, mounted=None),
         key="{key}", env="{env}", cmd="{cmd}", out="{out}", done="{done}", ws="{ws}", log=None,
     ),
 }

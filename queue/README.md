@@ -58,7 +58,7 @@ the workflow directory. Only explicitly listed runtime files and directories are
 
 Fields, types, defaults and meanings are in `queue/schema.py`:
 `taskq machines fields [table...]` prints them (MACHINE_FIELDS, WORKER_FIELDS, PROJECT_FIELDS, EXP_FIELDS, STEP_FIELDS,
-RECIPE_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
+RECIPE_FIELDS, PIPELINE_FIELDS, PIPELINE_STEP_FIELDS, PIPELINE_RESOURCE_FIELDS, PIPELINE_MOUNT_FIELDS, and WS_FIELDS and WS_STEP_FIELDS for a workspace's pipeline file), and `taskq check` verifies against it (unknown fields are errors).
 Fields marked `strs` accept a single string as a one-item list. The loader normalizes both forms before use.
 Changes in the machine table or specs outside the project also invalidate the bundle cache. The bundle uses the same files
 that determined the cache key.

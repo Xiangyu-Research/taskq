@@ -118,7 +118,10 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
         return None
     real = lookup(key)
     ex = meta_op(None, "export", dict(spec=real), 0)
-    if real.get("ws") and waiting(key, real["ws"], ex, say):
+    mounted = real.get("ws") and real["params"].get("mounted")
+    if mounted and "mounted_dirs" not in ex:
+        raise RelayError("store bundle does not support mounts yet")
+    if real.get("ws") and waiting(key, real["ws"], ex, say, explicit=bool(mounted)):
         return None
     lay = layout(ex)
     views, placed, outs, cleanup = lay["views"], lay["placed"], lay["outs"], lay["cleanup"]
@@ -138,6 +141,8 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
                 hold(name, key, readers, say, why=f"its output overlaps inputs still reserved by {', '.join(readers[:3])} on {label}")
                 return None
             request = dict(files=want, copy=bool(real.get("ws")))
+            if mounted:
+                request["mounted_dirs"] = ex["mounted_dirs"]
             if add and real.get("ws"):
                 out = outs[0]
                 members = {p for p in (*src, *ex["texts"], *(x[0] for x in ex.get("links") or ())) if p != out and C.under(p, out)}
@@ -146,6 +151,8 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             if "workspace_manifest" in request:
                 if not isinstance(miss, dict) or not miss.get("workspace_checked"):
                     raise RelayError("executor did not confirm the workspace inventory; update its bundle before staging")
+                if mounted and not miss.get("mounted"):
+                    raise RelayError("executor bundle does not support mounts yet")
                 miss = miss["missing"]
             say(f"{key}: {len(want)} input files, {len(miss)} not over there yet")
             users = in_use(name, key, miss, bool(real.get("ws"))) if miss else []
@@ -188,6 +195,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             kept = True
             if real.get("ws"):
                 RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
+                                         **({"virtual": mounted["virtual"]} if mounted else {}),
                                          files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
                                          links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
             if cancelled():
@@ -328,12 +336,13 @@ def refuse(name, key, err, say=print, *, bundle=None):
     say(f"the {RM.conf(name)['label']} queue (bundle {bundle}) refused the spec for {key}: {err}; handed back until it switches bundles")
 
 
-def waiting(key, path, ex, say=print):
+def waiting(key, path, ex, say=print, *, explicit=False):
     """A workspace step about to be sent (ex: its export): record the other workspaces its links point into now (ws.put_linked), then
     → whether it waits for another workspace (ws.wait_reasons; the next pass hands it back, with the reason)."""
     import ws as WS
     external = (t for _, _, t in ex.get("links") or [] if not C.under(t, path))
-    WS.put_linked(path, sorted({o for o in map(WS.owner, external) if o and o != path}))
+    if not explicit:
+        WS.put_linked(path, sorted({o for o in map(WS.owner, external) if o and o != path}))
     why = WS.wait_reasons([key], taskq.read_tasks(), WS.relay_keys()).get(key)
     if why:
         say(f"{key}: {why}; not sending it")
@@ -486,7 +495,7 @@ def _resend(name, say):
 
 
 # ---------------- fetch (queued in the hub's IO group; data moves between the store and the executor) ----------------
-def fetch(name, key, say=print, token=None, *, placement=None):
+def fetch(name, key, say=print, token=None, *, placement=None, partial=None):
     """Results finished over there → the store data dir (site_ops list on the remote side, pull on the store, verify, place).
     Any failure (not done, cannot list, pull or verify) raises RelayError. A key gone from the hub queue and the experiment table
     is fetched by the recipe and params it was sent with: finished results are brought back before they are dropped over there."""
@@ -505,11 +514,18 @@ def fetch(name, key, say=print, token=None, *, placement=None):
     if not k:
         raise RelayError(f"no record of {key} staged to {RM.conf(name)['label']}")
     o = S.outputs(real)
+    mounted = real.get("ws") and real["params"].get("mounted")
+    if partial and (not mounted or placement or not token):
+        raise RelayError("partial sync requires an assigned mounted workspace")
+    if mounted:
+        o["rw_targets"] = [m["target"] for m in mounted["mounts"] if m["mode"] == "rw"]
     try:
         res = RM.op(name, "list", dict(o, out=real["out"], outs=k.get("outs") or o["outs"], key=key, inputs=ST.files_of(k)))
     except RuntimeError as e:
         raise RelayError(f"could not list outputs of {key}: {e}") from None
-    if not res["done"]:
+    if mounted and "mounted_dirs" not in res:
+        raise RelayError("executor did not report mounted inventory")
+    if not res["done"] and not partial:
         raise RelayError(f"{key} is not done on {RM.conf(name)['label']} yet")
     if real.get("ws") and not res.get("workspace"):
         raise RelayError(f"{key}: incomplete workspace listing, wait for {name} to switch to the current bundle")
@@ -517,7 +533,7 @@ def fetch(name, key, say=print, token=None, *, placement=None):
         raise RelayError(f"outputs of {key} contain links pointing elsewhere (not into the data dir or this task's inputs): {res['bad'][:3]}")
     # cmd_release checks for a running fetch under the same lock. Once accepted here,
     # the assignment cannot change while the store verifies and commits the results.
-    record = (token, k.get("staged")) if token and k.get("claim_token") == token else None
+    record = (token, k.get("staged")) if not partial and token and k.get("claim_token") == token else None
     with taskq.Lock():
         check_claim(name, key, token)
         if not token and (taskq.claim_info(key) or {}).get("token"):
@@ -533,7 +549,8 @@ def fetch(name, key, say=print, token=None, *, placement=None):
                 raise RelayError(f"{key}: the orphan placement changed while listing results")
             ST.orphan_receipt(name, key, placement)
         try:
-            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token or placement),
+            r = RM.store_op("pull", dict(frm=name, spec=real, items=res["items"], links=res["links"], token=token or placement,
+                                         **(dict(mounted_dirs=res["mounted_dirs"], partial=partial) if mounted else {})),
                             timeout=proto.MOVE_TIMEOUT, say=say)
         except RuntimeError as e:
             raise RelayError(f"could not fetch {key} to the store: {e}") from None
@@ -542,13 +559,23 @@ def fetch(name, key, say=print, token=None, *, placement=None):
                 or any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[1], str)
                        for pair in r.get("conflicts", []))):
             raise RelayError(f"{key}: the Store did not provide a valid completion acknowledgement")
-        proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"]) if token or placement else None
+        proof = proto.result_receipt(token or placement, name, real, res["items"], res["links"], res.get("mounted_dirs")) if token or placement else None
         if proof and r.get("receipt") != proof:
             raise RelayError(f"{key}: the Store did not confirm the exact result inventory and generation; update its bundle before retrying")
         if placement:
             if taskq.claim_info(key) is not None:
                 raise RelayError(f"{key}: the task was reassigned before its orphan receipt; retaining the executor copy")
             ST.orphan_receipt(name, key, placement, proof)
+    if partial:
+        check_claim(name, key, token)
+
+        def mark_sync(st):
+            row = ST.keys_of(st, name).get(key)
+            if not row or row.get("claim_token") != token or row.get("staged") != k.get("staged"):
+                raise RelayError("assignment changed while synchronizing failed task")
+            row["synced_failure"] = partial
+
+        ST.update_state(mark_sync, "keys")
     if record:
         check_claim(name, key, token)
         ST.fetch_receipt(name, key, *record, confirmed=True)

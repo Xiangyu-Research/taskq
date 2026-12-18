@@ -122,7 +122,7 @@ RUNTIME = (
     "monitor/gpu_log.sh", "monitor/show.py", "queue/tasklog.py", "queue/relay_flow.py", "bin/taskq",
     # used by store operations (site_ops export, push, pull, collect; workspace copies and merges)
     "sites/names.py", "sync/tunnel.py", "sync/agent_box.py", "sync/agent.py", "sync/xssh",
-    "queue/ws_merge.py", "queue/ws.py")
+    "queue/ws_merge.py", "queue/ws.py", "queue/mounted.py", "queue/pipeline.py")
 CODE = (".py", ".sh", ".R", ".sbatch")
 SMALL = (".json", ".csv", ".txt", ".yaml", ".yml")
 SMALL_MAX = 8 << 20  # tables listing the items of each data split run past 1 MB; data proper is not git-tracked
