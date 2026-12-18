@@ -195,7 +195,7 @@ def stage(name, key, nice=None, add=True, say=print, token=None):
             kept = True
             if real.get("ws"):
                 RM.store_op("sent", dict(ws=real["ws"], step=real["params"].get("step"), to=name,
-                                         **({"virtual": mounted["virtual"]} if mounted else {}),
+                                         **(dict(virtual=mounted["virtual"], token=token, writable=ex["writable"]) if mounted else {}),
                                          files=[[os.path.relpath(rel, outs[0]), size, mtime] for rel, size, mtime, _ in ex["files"] if C.under(rel, outs[0])],
                                          links=[[os.path.relpath(r, outs[0]), to] for r, to, _ in ex.get("links") or []]))
             if cancelled():

@@ -567,8 +567,8 @@ def submit(argv):
     ap.add_argument("dir", nargs="?", metavar="DIR|FILE.toml", help=f"workspace dir ({P.WS_FILE} at its top) or a pipeline TOML in that dir")
     ap.add_argument("--nice", type=int, default=0, help="nice of its steps (default 0)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="print what would be added, change nothing")
-    ap.add_argument("--cmd", action="append", help=f"the dir has no {P.WS_FILE}: write one with one step running this command with "
-                    "bash (again for more, run one after another) and the flags below, then queue it")
+    ap.add_argument("--cmd", action="append", help=f"without DIR: run one command using --mount, without writing a local "
+                    f"pipeline. With DIR: write a {P.WS_FILE} there before queueing (legacy mode)")
     ap.add_argument("--gpu", action="store_true", help="with --cmd: the step needs a GPU (default: CPU only)")
     ap.add_argument("--env", action="append", help="with --cmd: " + schema.WS_STEP_FIELDS["env"][2])
     ap.add_argument("--hours", type=float, help="with --cmd: " + schema.WS_STEP_FIELDS["hours"][2])
@@ -774,6 +774,8 @@ def patch(argv):
         print(f"taskq patch: {msg}", file=sys.stderr)
         return rc
     sent = W.read_sent(path)
+    if sent and "writable" in sent:
+        return refuse("mounted pipelines cannot be patched during execution")
     if sent is None:
         return refuse(f"no step of {path} is at an executor (no {P.WS_SENT}): nothing to patch")
     try:

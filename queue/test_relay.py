@@ -418,6 +418,26 @@ def test_plan():
         when = time.strftime("%F %T", time.localtime(time.time() - ago))
         return dict(rtask(key, "failed"), fail_tail=dict(time=when, lines=list(lines), **tail))
     first = proto.RETRY_WAITS[0]
+    mounted = keymap(K)
+    rec = mounted["keys"][NAME][K]
+    rec.update(params=dict(mounted=dict(mounts=[dict(mode="rw")])), claim_token="leased")
+    hub = mtask(K, claim_token="leased")
+    remote = failed_at(first + 60)
+    with patched(relay.events, **quiet):
+        acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
+        assert nf(acts) == [("beat", K), ("fetch", K)], acts
+        sync = acts[-1]["partial"]
+        job = dict(fj("running"), placement=sync, claim_token="leased")
+        acts, _ = relay.plan(S0([hub], [job]), NAME, RS(remote), mounted)
+        assert nf(acts) == [("beat", K)], acts
+        rec["synced_failure"] = sync
+        acts, _ = relay.plan(S0([hub]), NAME, RS(remote), mounted)
+        assert nf(acts) == [("beat", K), ("forget", K)], acts
+        acts, _ = relay.plan(S0([hub], [dict(job, state="done")]), NAME, RS(rtask(K, "done")), mounted)
+        assert nf(acts) == [("beat", K), ("fetch", K)] and not acts[-1].get("partial"), acts
+        acts, _ = relay.plan(S0([dict(hub, state="stopped")]), NAME, RS(rtask(K, "stopped")), mounted)
+        assert nf(acts) == [("beat", K), ("fetch", K)] and acts[-1]["partial"], acts
+    ok("failed or stopped mounted tasks sync before release or retry; a partial receipt never completes a step")
     with patched(relay.events, **quiet):
         for task, retry, error in (
             (failed_at(first + 60), ("(oom)", "retry 1 of 3"), None),
@@ -2281,6 +2301,13 @@ command="test -f out/result && mkdir out/empty"
         else:
             assert (copy / "data").resolve() == cached and not (copy / "ignored").exists()
         subprocess.run(["bash", "-c", spec["cmd"]], cwd=copy, check=True)
+        if not index:
+            (output / "concurrent").write_text("never drop")
+            with raises_regex(RelayError, "changed outside"):
+                RT.fetch(NAME, key, token=token)
+            assert not WS.done_steps(path, 2) and (output / "concurrent").is_file()
+            (output / "concurrent").unlink()
+            assert (output / "prior").exists()
         RT.fetch(NAME, key, token=token)
         assert WS.done_steps(path, 2) == list(range(1, index + 2))
         assert (output / "result").read_text() == "abc" and not (output / "prior").exists()

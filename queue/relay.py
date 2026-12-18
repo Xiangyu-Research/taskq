@@ -364,9 +364,10 @@ def plan(s, name, rs, st, now=None):
         # A failed step retains its original claim; never let a retry race the pull.
         mounted = ((k or {}).get("params") or {}).get("mounted")
         if mounted and ast in ("failed", "stopped") and any(m["mode"] == "rw" for m in mounted["mounts"]):
-            if a.get("worker") or proto.worker_holds(a, now):
+            if a.get("worker"):
                 return [beat]
-            sync = f"{ast}-{at if at is not None else a.get('added', since)}"
+            generation = at if at is not None else a.get("note") or a.get("added", since)
+            sync = f"{ast}-{generation}"
             if k.get("synced_failure") != sync:
                 phase, job = history.status(FETCH, key, since, now, sync)
                 steps.append(beat)

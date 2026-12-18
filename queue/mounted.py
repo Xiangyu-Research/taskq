@@ -71,16 +71,18 @@ def export(spec, data, base):
     mounts, out, root = config(spec)["mounts"], spec["out"], spec["ws"]
     validate(mounts, root, data)
     files, links, views, dirs = dict(base["files"]), list(base["links"]), list(base["views"]), {out}
+    writable = {}
     for m in mounts:
         src, target = m["source"], join(out, m["target"])
         if C.under(src, root):
             local = join(out, os.path.relpath(src, root))
             files = {r: p for r, p in files.items() if not C.under(r, local)}
-            links = [l for l in links if not C.under(l[0], local)]
-        if any(C.under(r, target) or C.under(target, r) for r in [*files, *(l[0] for l in links)]):
+            links = [link for link in links if not C.under(link[0], local)]
+        if any(C.under(r, target) or C.under(target, r) for r in [*files, *(link[0] for link in links)]):
             raise ValueError(f"mount shadows another workspace entry: {target}")
         if m["mode"] == "rw":
             fs, ds, ls = tree(src)
+            writable[m["target"]] = [fs, ds, ls]
             if not fs and not ds:
                 ds = [""]  # a not-yet-created writable source is a directory
             dirs.update(join(target, d) for d in ds)
@@ -105,7 +107,7 @@ def export(spec, data, base):
             dirs.add(cache)
         files.update((join(cache, rel), p) for rel, p in members)
         links.append([target, cache, src])
-    return dict(base, files=list(files.items()), links=links, views=sorted(set(views)), mounted_dirs=sorted(dirs))
+    return dict(base, files=list(files.items()), links=links, views=sorted(set(views)), mounted_dirs=sorted(dirs), writable=writable)
 
 
 def inventory(data, out, targets):
@@ -125,6 +127,13 @@ def inventory(data, out, targets):
     return files, dirs, links
 
 
+def remember(a):
+    """The generation and pre-transfer inventory fence publication and partial retries."""
+    fields = ("step", "to", "files", "links", "writable", "token")
+    record = {k: a.get(k) for k in fields}
+    C.atomic_write(join(a["ws"], P.WS_SENT), json.dumps(record))
+
+
 def publish(a, data, sp, tunnel, ops):
     """Pull into a private inbox and verify everything before mirroring. Publish success last."""
     root, out, frm = sp["ws"], sp["out"], a["frm"]
@@ -133,7 +142,7 @@ def publish(a, data, sp, tunnel, ops):
     rw = {m["target"]: m["source"] for m in mounts if m["mode"] == "rw"}
     dirs = a["mounted_dirs"]
     sent = W.read_sent(root)
-    if not sent or sent["to"] != frm or sent["step"] != sp["params"]["step"]:
+    if not sent or sent.get("token") != a.get("token") or sent["to"] != frm or sent["step"] != sp["params"]["step"]:
         raise ValueError("wrong mounted workspace generation")
     marker = sp["done"][0]
     success = not a.get("partial")
@@ -180,15 +189,37 @@ def publish(a, data, sp, tunnel, ops):
     if os.path.islink(meta):
         raise ValueError("linked metadata dir")
     os.makedirs(meta, exist_ok=True)
+    # Reusing the previous response after a disconnected transfer requires the
+    # same generation and a full match of all results, including empty folders.
+    current = {t: list(tree(src)) for t, src in rw.items()}
+    unchanged = set()
+    for target, (fs, ds, ls) in current.items():
+        prefix = join(out, target)
+        for rel, value in fs.items():
+            if want.get(join(prefix, rel)) == value:
+                unchanged.add(join(prefix, rel))
+    incoming = {r: row for r, row in want.items() if r not in unchanged}
     with tempfile.TemporaryDirectory(dir=meta) as inbox:
-        ops.fetch(tunnel, frm, remote, inbox, {**want, **logs})
+        ops.fetch(tunnel, frm, remote, inbox, {**incoming, **logs})
         with ops.result_lock(data), ops.lock(ops.root()):
             if W.read_sent(root) != sent:
                 raise ValueError("mounted generation changed while fetching")
             validate(mounts, root, data)
             old, old_dirs = set(), set()
             for tgt, src in rw.items():
-                fs, ds, ls = tree(src)
+                observed = list(tree(src))
+                if current[tgt] != observed:
+                    raise ValueError(f"writable source changed during sync: {src}")
+                fs, ds, ls = observed
+                # Never delete or overwrite Store-only entries created after staging.
+                before_files, before_dirs, before_links = sent["writable"][tgt]
+                for rel, value in {**fs, **ls}.items():
+                    r = join(join(out, tgt), rel)
+                    if (value != before_files.get(rel) and value != before_links.get(rel)
+                            and value != want.get(r) and value != links.get(r)):
+                        raise ValueError(f"writable source changed outside this task: {join(src, rel)}")
+                if any(join(join(out, tgt), d) not in dirs for d in set(ds) - set(before_dirs)):
+                    raise ValueError(f"unexpected directory in writable source: {src}")
                 old.update(join(src, rel) for rel in (*fs, *ls))
                 old_dirs.update(join(src, d) for d in ds)
             new_dirs = {targets[d] for d in dirs}
@@ -202,16 +233,18 @@ def publish(a, data, sp, tunnel, ops):
                 os.makedirs(path, exist_ok=True)
             def copy(r, dst):
                 C.atomic_put(dst, lambda tmp: shutil.copy2(join(inbox, r), tmp))
-            for r in want:
+            for r in incoming:
                 copy(r, targets[r])
             for r, dest in links.items():
                 C.atomic_link(dest, targets[r])
             for r in logs:
                 copy(r, join(root, P.WS_LOGS + "/" + os.path.basename(r)))
                 copy(r, join(data, r))
-            C.fsync_paths([targets[r] for r in want])
+            C.fsync_paths([targets[r] for r in incoming])
             C.fsync_paths({os.path.dirname(p) for p in old | old_dirs | new | new_dirs} | new_dirs, missing_ok=True)
+            sent["writable"] = {t: list(tree(src)) for t, src in rw.items()}
+            C.atomic_write(join(root, P.WS_SENT), json.dumps(sent))
             if success:
                 C.atomic_write(join(root, marker), "")
                 C.fsync_paths([os.path.dirname(join(root, marker))])
-    return dict(files=len(want), links=len(links), deleted=gone, conflicts=[], receipt=proof)
+    return dict(files=len(incoming), links=len(links), deleted=gone, conflicts=[], receipt=proof)

@@ -59,7 +59,7 @@ command = "cat input/value"
 bad = create(root / "three", script.replace('target = "out"', 'target = "../out"'))
 submit(root, success=False)
 assert not taskq.read_tasks()
-bad.joinpath(P.WS_FILE).write_text('[[' + 'step]]\ncommand = "true"')
+bad.joinpath(P.WS_FILE).write_text('[[step]]\ncommand = "true"')
 assert "would add" in submit(root, "-n") and not taskq.read_tasks()
 submit(root)
 tasks = taskq.read_tasks()

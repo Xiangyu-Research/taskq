@@ -687,7 +687,7 @@ def op_export(A):
         files.append([rel, x.st_size, x.st_mtime_ns, p])
     texts = {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in ex["texts"].items()}
     return dict(params=ex["params"], views=ex["views"], outs=ex["outs"], cleanup=ex["cleanup"], texts=texts, files=files,
-                links=ex.get("links") or [], **({"mounted_dirs": ex["mounted_dirs"]} if "mounted_dirs" in ex else {}), **({"spec": ex["spec"]} if "spec" in ex else {}))
+                links=ex.get("links") or [], **({"mounted_dirs": ex["mounted_dirs"], "writable": ex["writable"]} if "mounted_dirs" in ex else {}), **({"spec": ex["spec"]} if "spec" in ex else {}))
 
 
 def op_push(A):
@@ -1039,7 +1039,11 @@ def op_sent(A):
     with lock(root()):
         if "expected" in A and W.read_sent(A["ws"]) != A["expected"]:
             raise Bad(f"{proto.WS_SENT} changed during patch; retry the patch")
-        W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
+        if "writable" in A:
+            import mounted
+            mounted.remember(A)
+        else:
+            W.write_sent(A["ws"], A["step"], A["to"], A["files"], A.get("links") or [])
     return True
 
 
