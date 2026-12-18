@@ -790,8 +790,7 @@ step now (wake kind `git`), which runs at once or when the running pass ends, an
 early, saying why, when that step failed or ended without the commit. A checkout of another repo than the one the hub runs is
 refused. Read commands (`status`, `problems`, `events`, `show`, `log`, `progress`, `wait`, ...) run at once, and they and `taskq plan`
 never change the hub database (`TASKQ_DRY`, `db.dry_path`: with none yet they use a private one in a temp dir). A database older
-than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. Changes not committed in the experiment table (or in a config dir inside the repo) are not
-used; the site settings dir is read as it is. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
+than the code running it is refused (migrate it with an older taskq first); one newer opens read-only. The site settings directory is read as it is. Who typed it (`TASKQ_BY`) goes into the switches and intents it sets.
 
 #### The web console
 
