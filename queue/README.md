@@ -661,6 +661,49 @@ advancement without applying it. Worker capacity and available machines are eval
 
 ### Workspaces
 
+### Explicit mounts
+
+Use `[[step]]` with a single `command`, an optional `name`, one optional `env`, and optional
+`[step.resources]` (`gpu` defaults to false, `memory_gb` and `vram_gb` accept positive integers).
+The project generates combinations and verifies its own results. A nonzero exit fails that step.
+Keep scripts idempotent and resume from files under writable targets. Later steps run in order,
+possibly on another executor. Only confirmed success advances the pipeline.
+
+A pipeline can name itself with `name`. Its top-level `after` names other pipelines by directory,
+TOML path or a submitted workspace key printed by submit. A key waits for the entire pipeline.
+Relative paths start at the pipeline directory. Submit a directory with no pipeline at the top
+to discover mounted pipelines beneath it. Discovery skips hidden and linked directories and stops
+at each pipeline. The hub checks the batch before inserting all first steps in one transaction.
+Existing task keys keep their identity. Use separate directories for distinct runs.
+
+Declare `[[mounts]]` with `source`, `target` and `mode`. Sources must be visible to the store.
+Targets are disjoint relative paths below the workspace, outside its reserved `.taskq` directory.
+A source may be a file or directory, including a hidden path. A missing writable source starts
+as a directory. Mount its parent to produce a new file. Input availability is checked during
+staging, so a previous pipeline can create it. Submission freezes the plan and does not snapshot
+file contents. Leave the sources alone once submitted. Do not patch a mounted step.
+
+* `ro` shares a cached copy per executor and input version. The command must never modify it.
+  TaskQ does not impose OS-level write protection. External links in the workspace also share
+  inputs. Specify dependencies with `after` even for linked data.
+* `rw` starts from the store's contents. Only one task may use the writable source at a time.
+  Arrange this in the project using separate directories or dependencies. The executor sends
+  its inventory, the store verifies incoming files and applies additions, changes and deletions.
+  Internal relative links are allowed. Keep links inside their own writable mount.
+  An unreachable executor retains its claim. Failed or stopped tasks synchronize available
+  results before retry or release, without publishing a success marker. Do not change a
+  writable source concurrently. Unexpected local additions can block publication.
+* Unmounted files belong to the step. Keep cross-step outputs and checkpoints under `rw`.
+  A pipeline with no mounts only returns task metadata and logs.
+
+Use `taskq submit --cmd 'sh run.sh' --mount ./run.sh:run.sh:ro --mount ./out:out:rw` to send
+one command without a local workspace. Relative paths start at the calling directory.
+Repeat `--mount` and `--after` as needed. Optional flags include `--name`, `--env`, `--gpu`,
+`--memory-gb`, `--vram-gb`, `--nice` and `-n`. Only declared files reach the executor.
+The hub keeps the frozen plan and creates bookkeeping under its state directory at staging.
+
+### Whole-workspace pipelines using cmd
+
 `taskq submit DIR` and `taskq submit DIR/pipeline.toml` use the same task keys and markers.
 `taskq submit DIR/trial.toml` takes the containing directory as the workspace and uses `trial.toml@N` as its step token.
 Two files in one directory share data, so only one can be active at a time. Use `taskq patch DIR/trial.toml` for its running step.

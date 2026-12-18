@@ -1,29 +1,48 @@
 # taskq
 
-taskq queues work on a hub, runs it on workstations or Slurm and brings results back to the workspace.
-Put a file named `pipeline.toml` beside your scripts and input files in a directory the hub can see.
+taskq queues work on a hub and runs it on workstations or Slurm. Place a `pipeline.toml` next to your scripts in a directory the hub can see.
 
 ```toml
-[params]
-seed = [1, 2]
+name = "example"
+
+[[mounts]]
+source = "../inputs"
+target = "data"
+mode = "ro"
+
+[[mounts]]
+source = "../results"
+target = "results"
+mode = "rw"
 
 [[step]]
 name = "run"
-cmd = "python run.py --seed {seed:q}"
+env = "python"
+command = "python run.py --data data --output results"
+
+[step.resources]
+gpu = true
+memory_gb = 16
+vram_gb = 8
 
 [[step]]
-gather = true
-cmd = "python report.py --seeds {seed_list}"
+command = "ls results"
 ```
 
 ```bash
 taskq submit ./job -n                 # preview
-taskq submit ./job                    # same work as taskq submit ./job/pipeline.toml
-taskq submit ./other/trial.toml       # a named pipeline in its own input directory
+taskq submit ./job                    # same as ./job/pipeline.toml
+taskq submit ./batch                  # discover independent pipeline directories
+taskq submit --cmd 'sh run.sh' --mount ./run.sh:run.sh:ro --mount ./output:out:rw
 taskq status --all
 ```
 
-The hub queues one step at a time and runs the last step once after both seeds.
+With `command`, keep every result and checkpoint in an `rw` mount. Each step gets a fresh copy.
+The hub synchronizes writable files, including deletions. Treat shared `ro` inputs as immutable.
+An omitted mount means scratch space. Use explicit `after = ["../prepare"]` above the first table
+for dependencies. A directory-free command submits metadata without writing a local pipeline.
+Pipelines using `cmd` retain their whole-directory merge. Review [workspace semantics](queue/README.md#workspaces)
+before converting existing jobs.
 A workspace needs no Git checkout, project file or plugin. Configure the machines once on the account.
 For scheduling, transfers and task configuration see [how taskq works](queue/README.md).
 

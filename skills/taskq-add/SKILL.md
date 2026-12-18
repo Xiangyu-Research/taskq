@@ -13,6 +13,11 @@ For a directory or TOML file, read the site notes in `$(taskq path site)/notes/a
 Inspect the input files and commands. Use a local `pipeline.toml` or a named pipeline, and shared environments
 from `taskq path envs`. Run `taskq submit PATH -n`, then `taskq submit PATH` when authorized and check
 `taskq status --all`. For a saved experiment use `taskq submit --exp NAME`, with `-n` for preview.
+For new pipelines use one `command` per step. Mount every persistent output with `mode = "rw"`
+and treat shared `ro` inputs as immutable. A failed or stopped step can propagate deletions too.
+For batch submission, preview the parent and check explicit dependencies and independent write paths.
+Use `taskq submit --cmd COMMAND --mount SOURCE:TARGET:MODE` without a directory for a single command.
+Keep existing `cmd` pipelines and saved experiments on their original semantics until migrated.
 Use the project procedure below only for a legacy checkout.
 
 ## Project notes
