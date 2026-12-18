@@ -2303,7 +2303,7 @@ command="test -f out/result && mkdir out/empty"
         subprocess.run(["bash", "-c", spec["cmd"]], cwd=copy, check=True)
         if not index:
             (output / "concurrent").write_text("never drop")
-            with raises_regex(RelayError, "changed outside"):
+            with raises_regex(RT.RelayError, "changed outside"):
                 RT.fetch(NAME, key, token=token)
             assert not WS.done_steps(path, 2) and (output / "concurrent").is_file()
             (output / "concurrent").unlink()

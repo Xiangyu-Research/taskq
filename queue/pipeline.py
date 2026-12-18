@@ -3,7 +3,6 @@ import os
 import sys
 import uuid
 
-import common as C
 import proto as P
 import schema
 import ws
