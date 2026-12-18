@@ -749,10 +749,12 @@ def step_ws_links():
     left (show says why); then the link targets go to their own places over there, B's step reads them through the links in its copy,
     and fetched back B's links stay links with no conflict; the targets go cold once B is dropped."""
     wa, wbs = os.path.realpath(os.path.join(HD, "guest/e2e/wsA")), os.path.realpath(os.path.join(HD, "guest/e2e/wsB"))
-    wb(os.path.join(wa, proto.WS_FILE), f'[[step]]\ncmd = "cat in.txt > made.txt"\nenv = "toy"\nplace = ["{NAME}"]\n')
+    output = '[[mounts]]\nsource = "../result{}"\ntarget = "out"\nmode = "rw"\n'
+    step_def = '\nenv = "toy"\n[step.resources]\ngpu = true\n'
+    wb(os.path.join(wa, proto.WS_FILE), output.format("A") + '[[step]]\ncommand = "cat in.txt > out/made.txt"' + step_def)
     wb(os.path.join(wa, "in.txt"), "from A\n")
-    wb(os.path.join(wbs, proto.WS_FILE), f'after = ["../wsA"]\n[[step]]\ncmd = ["cat a.txt code/toy.py > got.txt", "ls code > ls.txt"]\n'
-                                         f'env = "toy"\nplace = ["{NAME}"]\n')
+    wb(os.path.join(wbs, proto.WS_FILE), 'after = ["../wsA"]\n' + output.format("B")
+       + '[[step]]\ncommand = "cat a.txt code/toy.py > out/got.txt && ls code > out/ls.txt && touch scratch"' + step_def)
     os.symlink("../wsA/in.txt", os.path.join(wbs, "a.txt"))
     os.symlink("../code", os.path.join(wbs, "code"))
     ka, kb = wa.lstrip("/") + "@1", wbs.lstrip("/") + "@1"
@@ -771,15 +773,15 @@ def step_ws_links():
     wait(lambda: hub_tasks()[kb]["state"] == "done", 300, "A then B run and are fetched back", every=2, act=check)
     D = os.path.join(RROOT, "data")
     step("B's step read the link targets through its links over there; back here its links are still links, nothing in conflict",
-         open(os.path.join(wbs, "got.txt")).read() == "from A\n" + TOY and open(os.path.join(wbs, "ls.txt")).read() == "toy.py\n"
+         open(os.path.join(wbs, "../resultB/got.txt")).read() == "from A\n" + TOY and open(os.path.join(wbs, "../resultB/ls.txt")).read() == "toy.py\n"
          and os.readlink(os.path.join(wbs, "a.txt")) == "../wsA/in.txt" and os.readlink(os.path.join(wbs, "code")) == "../code"
-         and not os.path.exists(os.path.join(wbs, proto.WS_SENT)) and not any("changed both" in x for x in LOG[n0:]),
+         and not os.path.exists(os.path.join(wbs, "scratch")) and open(os.path.join(wa, "../resultA/made.txt")).read() == "from A\n" and not any("changed both" in x for x in LOG[n0:]),
          lambda: LOG[n0:][-20:])
     wait(lambda: kb not in keys(), 60, "B is removed over there after the fetch", every=2, act=check)
     cold = ST.cold_of(ST.load_state(), NAME)
     step("the link targets sat at their own places over there as plain files and go cold with B, its copy is gone",
          plain(os.path.join(D, "guest/e2e/wsA/in.txt")) and "guest/e2e/wsA/in.txt" in cold and "guest/e2e/code" in cold
-         and not os.path.exists(os.path.join(D, "guest/e2e/wsB")), lambda: sorted(cold))
+         and not os.path.exists(os.path.join(D, WS.mounted_copy(kb))), lambda: sorted(cold))
 
 
 K7 = "guest/e2e/t7"
