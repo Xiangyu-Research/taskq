@@ -488,7 +488,7 @@ c = sqlite3.connect(":memory:", isolation_level=None)
 c.executescript(D.SCHEMA)
 c.execute("PRAGMA user_version=11")
 cmd = 'bash -c "$(printf %s ZWNobyB7ZGF0YX0= | base64 -d)" && mkdir -p .taskq/done && : > .taskq/done/1.part && mv -f .taskq/done/1.part .taskq/done/1'
-sp = dict(key="a@1", cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"])
+sp = dict(key="a@1", cmd=cmd, params=dict(step=1, cmd=cmd, ws="/a", n=1), plan_id="v1", place=["cpu"], names=dict(cmd=cmd, n="1"))
 D.set_meta(c, ws.plan_key("/a"), dict(steps=[sp], needs={}))
 D.set_meta(c, ws.plan_key("/b"), dict(steps=[dict(sp, key="b@1", cmd="?", plan_id="v2")], needs={"/a": 1}))
 c.execute("INSERT INTO task(key,ord,nice,params,spec) VALUES('a@1',2,3,?,?)", (json.dumps(sp["params"]), json.dumps(sp)))
@@ -505,6 +505,8 @@ migrate.upgrade_db(c, print)
 ok("bind the precise upstream plan, recover literal commands and retain submitted restrictions",
    D.get_meta(c, ws.plan_key("/b"))["needs"] == {"/a": "v1"}
    and D.get_meta(c, ws.plan_key("/a"))["steps"][0]["cmd"] == "echo {data}"
+   and "names" not in D.get_meta(c, ws.plan_key("/a"))["steps"][0]
+   and "names" not in json.loads(c.execute("SELECT spec FROM task").fetchone()[0])
    and json.loads(c.execute("SELECT spec FROM task").fetchone()[0])["place"] == ["cpu"]
    and c.execute("SELECT * FROM claim").fetchone() == ("a", "token", 1)
    and c.execute("SELECT * FROM placed").fetchone() == ("site", "a@1", "immutable"))

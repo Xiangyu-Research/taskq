@@ -950,7 +950,8 @@ without changing the queue. If a root is unreachable or uses another format, res
 With `--apply` it holds the scheduling lock, snapshots the database and format stamp under the Hub state directory and
 runs the pending schema upgrades in one transaction. It keeps the newest `proto.SNAPSHOT_KEEP` snapshots. Repeating
 the command after a successful upgrade leaves the existing database and executor roots untouched.
-Schema 12 stores literal pipeline commands and prerequisite plan IDs. The upgrade preserves
+Schema 12 stores literal pipeline commands and prerequisite plan IDs. Schema 13 removes the old
+template expansion data from these steps. The upgrade preserves
 claims and frozen placements so existing executor copies finish under their original assignments.
 Rolling back across the schema boundary requires restoring the matching Hub snapshot.
 

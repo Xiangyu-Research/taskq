@@ -76,6 +76,15 @@ def db_11(db, say, dry):
         D.set_meta(db, k, D.get_meta(db, k))
 
 
+def submitted_tasks(db):
+    import frozen
+    for key, recipe, exp, params, raw in db.execute("SELECT key,recipe,exp,params,spec FROM task WHERE spec IS NOT NULL").fetchall():
+        t = dict(key=key, recipe=recipe, exp=exp, params=json.loads(params))
+        s = frozen.unpack_task(t, json.loads(raw))
+        if s and s.get("plan_id"):
+            yield dict(t, spec=s)
+
+
 def db_12(db, say, dry):
     """Convert only Hub definitions. Executor copies, claims and signed placements are immutable."""
     import base64
@@ -106,20 +115,41 @@ def db_12(db, say, dry):
         if not dry:
             D.set_meta(db, ws.plan_key(path), plan)
     count = 0
-    for key, recipe, exp, params, raw in db.execute("SELECT key,recipe,exp,params,spec FROM task WHERE spec IS NOT NULL").fetchall():
-        t = dict(key=key, recipe=recipe, exp=exp, params=json.loads(params))
-        s = frozen.unpack_task(t, json.loads(raw))
-        if s and s.get("plan_id"):
-            convert(s)
-            s["out_gb"] = proto.OUT_GB  # the copy is now measured at dispatch
-            count += 1
-            if not dry:
-                t.update(params=s["params"], spec=s)
-                db.execute("UPDATE task SET params=?,spec=? WHERE key=?", (json.dumps(t["params"]), frozen.task_json(t), key))
+    for t in submitted_tasks(db):
+        s = t["spec"]
+        convert(s)
+        s["out_gb"] = proto.OUT_GB  # the copy is now measured at dispatch
+        count += 1
+        if not dry:
+            t["params"] = s["params"]
+            db.execute("UPDATE task SET params=?,spec=? WHERE key=?", (json.dumps(t["params"]), frozen.task_json(t), t["key"]))
     say(f"bind prerequisites in {len(plans)} plans and restore literal commands in {count} Hub tasks")
 
 
+def db_13(db, say, dry):
+    """The old template expansion context can still contain an entire encoded launcher."""
+    import db as D
+    import frozen
+    count = 0
+    for k, in db.execute("SELECT k FROM meta").fetchall():
+        if frozen.is_plan(k):
+            plan = D.get_meta(db, k)
+            stale = [s for s in plan["steps"] if s.get("plan_id") and "names" in s]
+            if stale and not dry:
+                for s in stale:
+                    del s["names"]
+                D.set_meta(db, k, plan)
+    for task in submitted_tasks(db):
+        if "names" in task["spec"]:
+            count += 1
+            if not dry:
+                del task["spec"]["names"]
+                db.execute("UPDATE task SET spec=? WHERE key=?", (frozen.task_json(task), task["key"]))
+    say(f"remove obsolete template fields from {count} Hub tasks and their frozen plans")
+
+
 DB_STEPS = {
+    13: ("remove unused pipeline template data", db_13),
     12: ("bind frozen dependencies to plan versions and store literal commands", db_12),
     10: ("notices become problems posted by hand (taskq problems post); hold and GPU pad off switches go", db_10),
     11: ("compact frozen definitions and plans, merge skip records and remove unused timestamps", db_11),
